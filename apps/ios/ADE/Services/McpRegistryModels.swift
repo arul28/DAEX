@@ -46,403 +46,6 @@ enum McpTransport: String, CaseIterable, Codable, Identifiable {
   }
 }
 
-enum IntegrationWhereMode: String, Codable, Equatable, Hashable, CaseIterable {
-  case everywhere
-  case except
-  case only
-
-  var segmentLabel: String {
-    switch self {
-    case .everywhere: return "All"
-    case .except: return "All except"
-    case .only: return "Only"
-    }
-  }
-}
-
-struct IntegrationWhereScope: Codable, Equatable, Hashable {
-  static let cloudKey = ADECloudMachine.id
-  /// Sentinel key used by pre-scope provider logins (`WHERE_AS_BEFORE_KEY` in `whereScope.ts`).
-  static let asBeforeKey = "__as_before__"
-  static let everywhere = IntegrationWhereScope(whereMode: .everywhere, machines: [])
-
-  var whereMode: IntegrationWhereMode
-  var machines: [String]
-
-  /// Wire-compatible string form (`"everywhere" | "only" | "except"`).
-  var mode: String { whereMode.rawValue }
-
-  private enum CodingKeys: String, CodingKey {
-    case whereMode = "mode"
-    case machines
-  }
-
-  init(whereMode: IntegrationWhereMode = .everywhere, machines: [String] = []) {
-    let clean = Self.dedupe(machines)
-    switch whereMode {
-    case .only:
-      self.whereMode = .only
-      self.machines = clean
-    case .except:
-      if clean.isEmpty {
-        self.whereMode = .everywhere
-        self.machines = []
-      } else {
-        self.whereMode = .except
-        self.machines = clean
-      }
-    case .everywhere:
-      self.whereMode = .everywhere
-      self.machines = []
-    }
-  }
-
-  init(mode: String, machines: [String] = []) {
-    let parsed = IntegrationWhereMode(rawValue: mode) ?? .everywhere
-    self.init(whereMode: parsed, machines: machines)
-  }
-
-  init?(json: [String: Any]?) {
-    guard let json, let rawMode = json["mode"] as? String else { return nil }
-    let rawMachines = Self.dedupe((json["machines"] as? [Any] ?? []).compactMap { $0 as? String })
-    if rawMode == "except", rawMachines.count > McpRegistryLimits.maxWhereMachines {
-      self.init(whereMode: .only, machines: [])
-    } else {
-      self.init(mode: rawMode, machines: Array(rawMachines.prefix(McpRegistryLimits.maxWhereMachines)))
-    }
-  }
-
-  var json: [String: Any] {
-    ["mode": whereMode.rawValue, "machines": machines]
-  }
-
-  var isEverywhere: Bool {
-    whereMode == .everywhere || (whereMode == .except && realMachineKeys.isEmpty)
-  }
-
-  /// Keys excluding sentinel markers such as `__as_before__`.
-  var realMachineKeys: [String] {
-    machines.filter { $0 != Self.asBeforeKey }
-  }
-
-  func allowsMachine(_ key: String, keptSeparate: Bool = false) -> Bool {
-    switch whereMode {
-    case .only:
-      return machines.contains(key)
-    case .except:
-      return !keptSeparate && !machines.contains(key)
-    case .everywhere:
-      return !keptSeparate
-    }
-  }
-
-  func allowsMachine(_ machine: IntegrationMachineOption) -> Bool {
-    allowsMachine(machine.key, keptSeparate: machine.keptSeparate)
-  }
-
-  var allowsCloud: Bool {
-    allowsMachine(Self.cloudKey)
-  }
-
-  func selectedCount(in options: [IntegrationMachineOption]) -> Int {
-    options.filter { allowsMachine($0) }.count
-  }
-
-  /// True only when current AND future computers are included (`.everywhere`).
-  /// A `.only` scope that happens to list every current computer still excludes
-  /// future computers, so it must NOT report as all default computers.
-  func isAllDefault(in _: [IntegrationMachineOption]) -> Bool {
-    isEverywhere
-  }
-
-  /// Keys referenced by this scope that are not in the currently loaded machine options.
-  func unknownMachineKeys(in options: [IntegrationMachineOption]) -> [String] {
-    guard !options.isEmpty else { return [] }
-    let known = Set(options.map(\.key))
-    return realMachineKeys.filter { $0 != Self.cloudKey && !known.contains($0) }
-  }
-
-  /// Strictest `IntegrationWhereScope` allowing a computer only when BOTH `a`
-  /// and `b` allow it (mirrors `intersectWhereScopes` in desktop `whereScope.ts`).
-  static func intersecting(
-    _ a: IntegrationWhereScope?,
-    _ b: IntegrationWhereScope?
-  ) -> IntegrationWhereScope {
-    let left = a ?? .everywhere
-    let right = b ?? .everywhere
-    if left.isEverywhere { return right }
-    if right.isEverywhere { return left }
-    switch (left.whereMode, right.whereMode) {
-    case (.only, .only):
-      let allowed = Set(right.machines)
-      return IntegrationWhereScope(whereMode: .only, machines: left.machines.filter { allowed.contains($0) })
-    case (.only, .except):
-      let blocked = Set(right.machines)
-      return IntegrationWhereScope(whereMode: .only, machines: left.machines.filter { !blocked.contains($0) })
-    case (.except, .only):
-      let blocked = Set(left.machines)
-      return IntegrationWhereScope(whereMode: .only, machines: right.machines.filter { !blocked.contains($0) })
-    case (.except, .except):
-      return IntegrationWhereScope(whereMode: .except, machines: left.machines + right.machines)
-    default:
-      return right
-    }
-  }
-
-  func summary(machines options: [IntegrationMachineOption]) -> String {
-    if isEverywhere { return "All computers" }
-    let namesByKey = Dictionary(uniqueKeysWithValues: options.map { ($0.key, $0.name) })
-    func resolveName(_ key: String) -> String {
-      if let known = namesByKey[key] { return known }
-      if key == Self.cloudKey { return Brand.cloudName }
-      return "Removed computer"
-    }
-    let keys = realMachineKeys
-    switch whereMode {
-    case .everywhere:
-      return "All computers"
-    case .only:
-      if keys.isEmpty { return "No computers" }
-      if keys.count == 1, let first = keys.first {
-        return "Only \(resolveName(first))"
-      }
-      return "Only \(keys.count) computers"
-    case .except:
-      if keys.isEmpty { return "All computers" }
-      if keys.count == 1, let first = keys.first {
-        return "All except \(resolveName(first))"
-      }
-      return "All except \(keys.count) computers"
-    }
-  }
-
-  private static func dedupe(_ list: [String]) -> [String] {
-    var seen = Set<String>()
-    var out: [String] = []
-    for raw in list {
-      let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
-      out.append(trimmed)
-    }
-    return out
-  }
-}
-
-enum IntegrationProjectsMode: String, Codable, Equatable, Hashable, CaseIterable {
-  case all
-  case except
-  case only
-
-  var segmentLabel: String {
-    switch self {
-    case .all: return "All"
-    case .except: return "All except"
-    case .only: return "Only"
-    }
-  }
-}
-
-struct IntegrationProjectsScope: Codable, Equatable, Hashable {
-  /// Default for new direct MCP connections: all current & future projects,
-  /// without explicitly promising personal chat availability.
-  static let all = IntegrationProjectsScope(projectsMode: .all, projects: [], personalChats: nil)
-
-  var projectsMode: IntegrationProjectsMode
-  var projects: [String]
-  /// Preserved verbatim across round trips (`nil` = omitted on wire, defaulting to `mode != .only`).
-  var personalChats: Bool?
-
-  /// Wire-compatible string form (`"all" | "only" | "except"`).
-  var mode: String { projectsMode.rawValue }
-
-  private enum CodingKeys: String, CodingKey {
-    case projectsMode = "mode"
-    case projects
-    case personalChats
-  }
-
-  init(projectsMode: IntegrationProjectsMode = .all, projects: [String] = [], personalChats: Bool? = nil) {
-    let clean = Self.dedupe(projects)
-    switch projectsMode {
-    case .only:
-      self.projectsMode = .only
-      self.projects = clean
-      self.personalChats = personalChats
-    case .except:
-      self.projectsMode = clean.isEmpty ? .all : .except
-      self.projects = clean
-      self.personalChats = personalChats
-    case .all:
-      self.projectsMode = .all
-      self.projects = []
-      self.personalChats = personalChats
-    }
-  }
-
-  init(mode: String, projects: [String] = [], personalChats: Bool? = nil) {
-    let parsed = IntegrationProjectsMode(rawValue: mode) ?? .all
-    self.init(projectsMode: parsed, projects: projects, personalChats: personalChats)
-  }
-
-  init?(json: [String: Any]?) {
-    guard let json, let rawMode = json["mode"] as? String else { return nil }
-    let rawProjects = Self.dedupe((json["projects"] as? [Any] ?? []).compactMap { $0 as? String })
-    if rawMode == "except", rawProjects.count > McpRegistryLimits.maxProjectScopeKeys {
-      self.init(projectsMode: .only, projects: [], personalChats: false)
-    } else {
-      self.init(mode: rawMode, projects: Array(rawProjects.prefix(McpRegistryLimits.maxProjectScopeKeys)), personalChats: json["personalChats"] as? Bool)
-    }
-  }
-
-  var json: [String: Any] {
-    var out: [String: Any] = [
-      "mode": projectsMode.rawValue,
-      "projects": projects,
-    ]
-    if let personalChats {
-      out["personalChats"] = personalChats
-    }
-    return out
-  }
-
-  var allowsPersonalChats: Bool {
-    personalChats ?? (projectsMode != .only)
-  }
-
-  var isAll: Bool {
-    projectsMode == .all && allowsPersonalChats
-  }
-
-  /// True when this scope matches the default "all projects" with no explicit
-  /// `personalChats` value that must be preserved on wire.
-  var isOmissibleDefault: Bool {
-    projectsMode == .all && personalChats == nil
-  }
-
-  /// Mirrors `normalizeProjectScopeKey` in `apps/account-directory/src/whereScope.ts`.
-  static func normalizeProjectKey(_ raw: String) -> String {
-    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return "" }
-    let lower = trimmed.lowercased()
-    if lower.hasPrefix("local:") {
-      var rest = String(trimmed.dropFirst("local:".count))
-        .replacingOccurrences(of: "\\", with: "/")
-        .lowercased()
-      while rest.hasSuffix("/") { rest.removeLast() }
-      return rest.isEmpty ? "" : "local:\(rest)"
-    }
-    return lower
-  }
-
-  /// Mirrors `projectsAllowsProject` in `apps/account-directory/src/whereScope.ts`.
-  func allowsProject(keys projectKeys: [String], isPersonalChat: Bool = false) -> Bool {
-    if isPersonalChat {
-      return allowsPersonalChats
-    }
-    if projectsMode == .all {
-      return true
-    }
-    let normalizedKeys = projectKeys.map(Self.normalizeProjectKey).filter { !$0.isEmpty }
-    if normalizedKeys.isEmpty {
-      return projectsMode == .except
-    }
-    let listed = normalizedKeys.contains { projects.contains($0) }
-    return projectsMode == .only ? listed : !listed
-  }
-
-  func allowsProject(_ project: AccountProject) -> Bool {
-    allowsProject(keys: project.mcpScopeKeys)
-  }
-
-  /// Keys stored in `projects` that do not match any known account project (or its aliases).
-  func unknownProjectKeys(in knownProjects: [AccountProject]) -> [String] {
-    let known = Set(knownProjects.flatMap(\.mcpScopeKeys))
-    return projects.filter { !known.contains($0) }
-  }
-
-  func summary(knownProjects: [AccountProject], includePersonalChats: Bool = true) -> String {
-    var namesByKey: [String: String] = [:]
-    for project in knownProjects {
-      for key in project.mcpScopeKeys where namesByKey[key] == nil {
-        namesByKey[key] = project.shownName
-      }
-    }
-    func resolveName(_ key: String) -> String {
-      namesByKey[Self.normalizeProjectKey(key)] ?? "Removed project"
-    }
-    let personal = allowsPersonalChats
-    let base: String
-    switch projectsMode {
-    case .all:
-      base = "All projects"
-    case .except:
-      if projects.isEmpty {
-        base = "All projects"
-      } else if projects.count == 1, let first = projects.first {
-        base = "All except \(resolveName(first))"
-      } else {
-        base = "All except \(projects.count) projects"
-      }
-    case .only:
-      if projects.isEmpty {
-        return (includePersonalChats && personal) ? "Personal chats only" : "No projects"
-      }
-      if projects.count == 1, let first = projects.first {
-        base = "Only \(resolveName(first))"
-      } else {
-        base = "Only \(projects.count) projects"
-      }
-    }
-
-    guard includePersonalChats else { return base }
-    if projectsMode == .only {
-      return personal ? "\(base) + personal chats" : base
-    }
-    return personal ? base : "\(base), no personal chats"
-  }
-
-  private static func dedupe(_ list: [String]) -> [String] {
-    var seen = Set<String>()
-    var out: [String] = []
-    for raw in list {
-      let normalized = Self.normalizeProjectKey(raw)
-      guard !normalized.isEmpty, seen.insert(normalized).inserted else { continue }
-      out.append(normalized)
-    }
-    return out
-  }
-}
-
-struct IntegrationMachineOption: Identifiable, Equatable, Hashable {
-  let key: String
-  let name: String
-  let subtitle: String
-  let symbol: String
-  let isCloud: Bool
-  let online: Bool
-  let keptSeparate: Bool
-
-  var id: String { key }
-
-  init(
-    key: String,
-    name: String,
-    subtitle: String,
-    symbol: String,
-    isCloud: Bool,
-    online: Bool,
-    keptSeparate: Bool = false
-  ) {
-    self.key = key
-    self.name = name
-    self.subtitle = subtitle
-    self.symbol = symbol
-    self.isCloud = isCloud
-    self.online = online
-    self.keptSeparate = keptSeparate
-  }
-}
-
 enum McpSecretField: String {
   case header
   case env
@@ -470,6 +73,7 @@ struct McpAccessRow: Equatable, Hashable {
   let key: String
 
   static let settingKey = "mcp.access"
+  static let registry = McpAccessRow(scope: "all", key: "mcp.servers")
 
   /// Mirrors `mcpAccessRow` in `apps/desktop/src/shared/mcpProjectAccess.ts`.
   static func forProjectKey(_ projectKey: String) -> McpAccessRow? {
@@ -504,11 +108,48 @@ struct McpAccessRow: Equatable, Hashable {
   }
 }
 
+struct McpSettingRevision: Equatable {
+  let row: McpAccessRow
+  let revision: String?
+}
+
+/// Non-secret settings fetched in one paginated read. The order of proved
+/// addresses matters, including an explicitly empty exception list.
+struct McpSettingsIndex {
+  var servers: [McpRegistryServerItem] = []
+  var access: [McpAccessRow: McpProjectAccess] = [:]
+  var off: [McpAccessRow: Set<String>] = [:]
+  var revisions: [McpAccessRow: String] = [:]
+  var canWrite = true
+
+  func comparedRows(_ rows: [McpAccessRow] = []) -> [McpSettingRevision] {
+    var seen: Set<McpAccessRow> = []
+    return ([.registry] + rows).compactMap { row in
+      guard seen.insert(row).inserted else { return nil }
+      return McpSettingRevision(row: row, revision: revisions[row])
+    }
+  }
+
+  func project(_ project: AccountProject, includeDeviceRules: Bool = true) -> McpProjectSnapshot {
+    let rows = project.mcpReadAccessRows
+    let offRows = rows.filter { $0.scope != "all" }.map { McpAccessRow(scope: $0.scope, key: "mcp.off") }
+    return McpProjectSnapshot(
+      servers: servers,
+      access: rows.lazy.compactMap { access[$0] }.first ?? .defaultAccess,
+      off: offRows.lazy.compactMap { off[$0] }.first ?? [],
+      deviceOff: includeDeviceRules ? off.filter { $0.key.scope == "all" } : [:],
+      revisions: comparedRows(rows + offRows)
+    )
+  }
+}
+
 /// Settings needed to review one project. No machine or vault lookup.
 struct McpProjectSnapshot: Equatable {
   let servers: [McpRegistryServerItem]
   let access: McpProjectAccess
   let off: Set<String>
+  var deviceOff: [McpAccessRow: Set<String>] = [:]
+  var revisions: [McpSettingRevision] = []
 
   func includes(_ server: McpRegistryServerItem, keys: [String]) -> Bool {
     !off.contains(server.name) && server.effectiveProjects.allowsProject(keys: keys)
@@ -639,7 +280,10 @@ extension AccountProject {
   /// Primary canonical project scope key (`repo:<host>/<owner>/<name>` or `local:<machineKey>:<checkoutId>`).
   var mcpPrimaryScopeKey: String {
     let normalized = IntegrationProjectsScope.normalizeProjectKey(repoKey)
-    if !normalized.isEmpty { return normalized }
+    // A directory alias set that no longer includes the primary GitHub
+    // address means someone reclaimed it. Never write to that new owner.
+    if isGitHub && !aliases.isEmpty && !aliases.contains(repoKey) { return "" }
+    if McpAccessRow.forProjectKey(normalized) != nil { return normalized }
     if storageKind == "local", let copy = copies.first {
       return IntegrationProjectsScope.normalizeProjectKey("local:\(copy.machineKey):\(copy.checkoutId)")
     }
@@ -647,23 +291,20 @@ extension AccountProject {
   }
 
   /// Every scope key this project can match (primary key, rename aliases, and
-  /// local checkout/path keys for legacy local scopes).
+  /// machine-bound checkout keys for legacy local scopes).
   var mcpScopeKeys: [String] {
     var seen = Set<String>()
     var keys: [String] = []
     func push(_ raw: String) {
       let normalized = IntegrationProjectsScope.normalizeProjectKey(raw)
-      guard !normalized.isEmpty, seen.insert(normalized).inserted else { return }
+      guard McpAccessRow.forProjectKey(normalized) != nil, seen.insert(normalized).inserted else { return }
       keys.append(normalized)
     }
-    push(repoKey)
+    push(mcpPrimaryScopeKey)
     for alias in aliases { push(alias) }
     if storageKind == "local" {
       for copy in copies {
         push("local:\(copy.machineKey):\(copy.checkoutId)")
-        if !copy.rootPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-          push("local:\(copy.rootPath)")
-        }
       }
     }
     return keys
@@ -671,7 +312,7 @@ extension AccountProject {
 
   /// Canonical settings row where this project's `mcp.access` rule is written.
   var mcpAccessRow: McpAccessRow? {
-    mcpReadAccessRows.first
+    McpAccessRow.forProjectKey(mcpPrimaryScopeKey)
   }
 
   /// Ordered settings rows to read for `mcp.access`: current canonical address
@@ -723,6 +364,30 @@ enum McpCatalogueLookup {
   private static let byTarget: [String: Entry] = Dictionary(entries.compactMap { entry in
     (entry.isStdio ? entry.runnerPackage : entry.normalizedUrl).map { ($0, entry) }
   }, uniquingKeysWith: { first, _ in first })
+
+  static func vendorName(for service: String) -> String? {
+    guard service.hasPrefix("vendor.") else { return nil }
+    return byId[String(service.dropFirst("vendor.".count))]?.name
+  }
+
+  /// Preserve query and user info for identity comparisons. The catalogue
+  /// lookup alone can ignore them when identifying a service logo.
+  static func sameEndpoint(_ left: String?, _ right: String?) -> Bool {
+    func key(_ raw: String?) -> String? {
+      guard let raw, var url = URLComponents(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+            let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased() else { return nil }
+      url.host = host
+      url.scheme = scheme
+      url.fragment = nil
+      if (scheme == "https" && url.port == 443) || (scheme == "http" && url.port == 80) { url.port = nil }
+      var path = url.percentEncodedPath
+      while path.hasSuffix("/") { path.removeLast() }
+      url.percentEncodedPath = path
+      return url.string
+    }
+    guard let target = key(left) else { return false }
+    return target == key(right)
+  }
 
   static func match(server: McpRegistryServerItem) -> McpCatalogueMatch? {
     if let catalogueId = server.catalogueId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
@@ -851,6 +516,21 @@ struct McpRegistryServerItem: Identifiable, Equatable {
       return connectionId
     }
     return "legacy:\(name)"
+  }
+
+  /// Group a second custom connection by the same target as the reviewed one.
+  /// A URL alone never identifies a sign-in.
+  func groupedWith(_ servers: [McpRegistryServerItem]) -> Self {
+    guard matchedCatalogue?.isNative != false, groupId == nil else { return self }
+    let same = servers.first { other in
+      transport == .stdio
+        ? other.transport == .stdio && other.command == command && other.args == args
+        : other.transport != .stdio && McpCatalogueLookup.sameEndpoint(other.url, url)
+    }
+    guard let same else { return self }
+    var grouped = self
+    grouped.groupId = same.groupId ?? same.name
+    return grouped
   }
 
   var matchedCatalogue: McpCatalogueMatch? {
@@ -1221,48 +901,4 @@ struct McpServiceGroup: Identifiable, Equatable {
 
 private extension String {
   var nilIfEmpty: String? { isEmpty ? nil : self }
-}
-
-// MARK: - Account machine list for scope pickers
-
-@MainActor
-func integrationMachineOptions(
-  account: AccountService,
-  syncService: SyncService,
-  override: [IntegrationMachineOption]? = nil
-) -> [IntegrationMachineOption] {
-  if let override { return override }
-  var seen = Set<String>()
-  var own: [IntegrationMachineOption] = []
-  for machine in account.machines {
-    guard !settingsMachineIsCloud(machine, syncService: syncService) else { continue }
-    let key = machine.machineKey.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !key.isEmpty, seen.insert(key).inserted else { continue }
-    let symbol = machineDeviceSymbol(deviceType: machine.deviceType, platform: machine.platform)
-    let subtitle: String = {
-      let plat = (machine.platform ?? "").lowercased()
-      if plat.contains("darwin") || plat.contains("mac") { return machine.online ? "Mac · Online" : "Mac" }
-      if plat.contains("win") { return machine.online ? "Windows · Online" : "Windows" }
-      if plat.contains("linux") { return machine.online ? "Linux · Online" : "Linux" }
-      return machine.online ? "Online" : "Computer"
-    }()
-    own.append(IntegrationMachineOption(
-      key: key,
-      name: machine.displayName,
-      subtitle: subtitle,
-      symbol: symbol,
-      isCloud: false,
-      online: machine.online
-    ))
-  }
-  own.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-  own.append(IntegrationMachineOption(
-    key: IntegrationWhereScope.cloudKey,
-    name: Brand.cloudName,
-    subtitle: "Cloud computers",
-    symbol: "cloud.fill",
-    isCloud: true,
-    online: true
-  ))
-  return own
 }

@@ -74,7 +74,11 @@ describe("account settings store", () => {
     expect(store.set(scope, "mcp.access", pinned, { expectedValue: { ...original } })).toBe(true);
     expect(store.set(scope, "mcp.access", original, { expectedValue: null })).toBe(false);
     expect(store.set(scope, "mcp.access", original, { expectedValue: original })).toBe(false);
+    // Rollback of an interrupted registration can only remove its own write.
+    expect(store.remove(scope, "mcp.access", { expectedValue: original })).toBe(false);
     expect(store.get(scope, "mcp.access")).toEqual(pinned);
+    expect(store.remove(scope, "mcp.access", { expectedValue: pinned })).toBe(true);
+    expect(store.get(scope, "mcp.access")).toBeUndefined();
   });
 
   it("drops a new scout the account's cap refused, with its row here, and parks any other refusal", async () => {

@@ -144,17 +144,6 @@ function effectiveTrackedCliProjectRoot(cwd: string, projectRoot?: string | null
   return projectRoot?.trim() || mainCheckoutOf(cwd) || cwd;
 }
 
-/**
- * Tracked CLI MCP payload returned by {@link resolveTrackedCliUserMcp}.
- * Extends `TrackedCliUserMcp` with Claude's native server denials so
- * `cliLaunch.ts` can merge them into Claude's `--settings` `deniedMcpServers`
- * without putting any secrets on the command line.
- */
-export type ResolvedTrackedCliUserMcp = TrackedCliUserMcp & {
-  /** Claude native server names in `.claude.json` to suppress via `--settings` `deniedMcpServers`. */
-  claudeDeniedMcpServers?: string[] | null;
-};
-
 /** The tracked CLIs ADE hands MCP servers to. */
 type TrackedCliMcpProvider = "claude" | "codex" | "copilot" | "qwen" | "muse";
 const TRACKED_CLI_MCP_PROVIDERS: ReadonlySet<string> = new Set<TrackedCliMcpProvider>(["claude", "codex", "copilot", "qwen", "muse"]);
@@ -277,10 +266,11 @@ export async function resolveTrackedCliUserMcp(args: {
   provider: string;
   cwd: string | null | undefined;
   projectRoot?: string | null;
+  primaryRoot?: () => string | null | undefined;
   instance?: ProviderInstanceLaunchTarget | null;
   /** A harness preset's env, which can name its own config home. */
   presetEnv?: Record<string, string> | null;
-}): Promise<ResolvedTrackedCliUserMcp | null> {
+}): Promise<TrackedCliUserMcp | null> {
   const cwd = args.cwd?.trim();
   const provider = args.provider;
   if (!cwd || !trackedCliTakesMcpServers(provider)) return null;
@@ -290,13 +280,22 @@ export async function resolveTrackedCliUserMcp(args: {
     ...providerInstanceLaunchEnv(provider, args.instance),
     ...(args.presetEnv ?? {}),
   };
-  const canonicalProjectRoot = args.projectRoot?.trim() || mainCheckoutOf(cwd);
+  let projectRoot = args.projectRoot?.trim();
+  if (!projectRoot && args.primaryRoot) {
+    try {
+      projectRoot = args.primaryRoot()?.trim();
+    } catch (error) {
+      captureError(error, { fingerprint: ["mcp", "tracked_cli_primary_root"], handled: true });
+    }
+  }
+  const canonicalProjectRoot = projectRoot || mainCheckoutOf(cwd);
   const effectiveProjectRoot = canonicalProjectRoot ?? cwd;
   const chatUserMcp = createChatUserMcp({ projectRoot: effectiveProjectRoot });
   const launchRegistry = (blocked?: NativeMcpBlock | null, settingSources?: readonly string[]): CallerMcpServers => {
     try {
       return trackedCliRegistryServers({ provider, cwd, projectRoot: effectiveProjectRoot, env, blocked, settingSources });
     } catch (error) {
+      if (blocked) throw error;
       captureError(error, {
         fingerprint: ["mcp", "tracked_cli_registry_servers", args.provider],
         tags: { provider: args.provider },
@@ -307,12 +306,17 @@ export async function resolveTrackedCliUserMcp(args: {
   // Off, unselected, or withheld (missing-credential) registry servers are
   // neither inherited from the machine login nor allowed to start from
   // Claude's or Codex's own config when the CLI supports launch-time denial.
-  const switchedOff = (): NativeMcpBlock | null => resolveNativeMcpBlock({
-    adeHome: resolveMachineAdeLayout().adeDir,
-    projectRoot: effectiveProjectRoot,
-    readSecret: readRegistrySecret,
-  });
+  // If access cannot be determined, do not silently start a terminal
+  // with the provider's unrestricted configuration. When there is no
+  // policy the overlay is still optional, as before.
+  let enforcing = provider === "claude" || provider === "codex";
   try {
+    const blocked = enforcing ? resolveNativeMcpBlock({
+      adeHome: resolveMachineAdeLayout().adeDir,
+      projectRoot: effectiveProjectRoot,
+      readSecret: readRegistrySecret,
+    }) : null;
+    enforcing = blocked != null;
     if (args.provider === "copilot") {
       const registry = launchRegistry();
       const servers = Object.fromEntries(Object.entries(registry).map(([name, server]) => [name, copilotFileServer(server)]));
@@ -352,7 +356,6 @@ export async function resolveTrackedCliUserMcp(args: {
     }
     if (args.provider === "codex") {
       const cliCommand = resolveDaexCliCommand(env.ADE_CLI_PATH);
-      const blocked = switchedOff();
       const safeRegistry = Object.fromEntries(
         Object.entries(launchRegistry(blocked))
           .filter(([name]) => name !== "computer_use")
@@ -381,7 +384,7 @@ export async function resolveTrackedCliUserMcp(args: {
         cwd,
         skipNames: new Set([...daexNames, ...disabled]),
         blocked,
-      });
+      }).catch((error: unknown) => registryServersFailed("codex", error) ?? {});
       const safeOverlay = Object.fromEntries(
         Object.entries(overlay).filter(([, entry]) => !codexEntryCarriesSecret(entry, cliCommand)),
       );
@@ -389,7 +392,6 @@ export async function resolveTrackedCliUserMcp(args: {
       const safe = { ...disabledEntries, ...safeOverlay, ...safeRegistry };
       return Object.keys(safe).length ? { codex: safe } : null;
     }
-    const blocked = switchedOff();
     const registry = Object.fromEntries(
       Object.entries(launchRegistry(blocked, CLAUDE_TERMINAL_SETTING_SOURCES))
         .map(([name, server]) => [name, claudeFileServer(server)]),
@@ -413,7 +415,7 @@ export async function resolveTrackedCliUserMcp(args: {
       skipNames: new Set([...Object.keys(registry), ...denied]),
       launchServers: registry,
       blocked,
-    });
+    }).catch((error: unknown) => registryServersFailed("claude", error) ?? { servers: {}, standIns: new Map<string, string>() });
     const servers = mergeClaudeLaunchServers(registry, user);
     const claudeConfigPath = Object.keys(servers).length ? writeClaudeMcpConfigFile(servers) : null;
     if (!claudeConfigPath && !denied.length) return null;
@@ -422,11 +424,13 @@ export async function resolveTrackedCliUserMcp(args: {
       ...(denied.length ? { claudeDeniedMcpServers: denied } : {}),
     };
   } catch (error) {
-    // The CLI still starts with the servers its own config gives it.
     captureError(error, {
       fingerprint: ["mcp", "tracked_cli_user_servers", args.provider],
       tags: { provider: args.provider },
     });
+    if (enforcing) {
+      throw new Error("Couldn’t apply this project’s MCP access settings. Check Integrations and retry the terminal launch.", { cause: error });
+    }
     return null;
   }
 }

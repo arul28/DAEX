@@ -13,6 +13,11 @@ export function mcpSettingsStore(owner: string | null) {
       if (!result.ok) throw new Error(result.message);
       return result.value;
     },
+    async remove(row: McpAccessRow, expectedValue: unknown): Promise<void> {
+      if (!isAdeAvailable(settings.remove)) throw new Error("Reload Integrations and check project access.");
+      const result = await settings.remove({ ...row, expectedValue, expectedAccountUserId: owner ?? undefined });
+      if (!result.ok) throw new Error("rejected" in result ? MCP_EDIT_CONFLICT : result.message);
+    },
     async set(row: McpAccessRow, value: unknown, expectedValue: unknown): Promise<void> {
       checkMcpSettingSize(value);
       const result = await settings.set({

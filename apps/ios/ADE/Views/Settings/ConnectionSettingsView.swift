@@ -372,7 +372,9 @@ struct ConnectionSettingsView: View {
     case .chat: SettingsChatPage(syncService: syncService)
     case .voice: SettingsVoicePage()
     case .providers: SettingsProvidersPage(syncService: syncService)
-    case .integrations: SettingsIntegrationsPage(syncService: syncService)
+    case .integrations:
+      SettingsIntegrationsPage(syncService: syncService)
+        .id(account.currentPairingAuthorization?.generation)
     case .passwords:
       // A stale link from before a sign-out still lands on the page, which
       // says it needs an account rather than showing an empty vault.
@@ -384,6 +386,7 @@ struct ConnectionSettingsView: View {
       }
     case .projects:
       SettingsProjectsPage(syncService: syncService)
+        .id(account.currentPairingAuthorization?.generation)
     case .notifications:
       ADESettingsPage(route: .notifications) {
         SettingsPushDeliverySection(

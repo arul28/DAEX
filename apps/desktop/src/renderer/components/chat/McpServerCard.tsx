@@ -14,6 +14,7 @@ import {
   mcpServerRequestAnswers,
   type McpServerRequestCard,
 } from "../../../shared/mcpServerRequest";
+import { captureProblem } from "../../../shared/sentry/capture";
 import { ownQuestionValue } from "../../../shared/pendingInputAnswers";
 import { providerDisplayName } from "../../../shared/pendingInputLabels";
 import { navigateToAppTarget, openExternalUrl } from "../../lib/openExternal";
@@ -130,6 +131,7 @@ export function McpServerRequestComposer({
         dismissToast(id);
       }
     }).catch(() => {
+      captureProblem("mcp_card_sign_in_failed", { fingerprint: ["mcp_registry", "card_sign_in"] });
       showToast({ tone: "error", title: "Check the connection in Integrations", message: "Sign-in did not finish." });
     });
   }, [access, asked, busy, computers, homePin?.kind, needsConfirmation, onAdd, projects, server, signsIn, values]);

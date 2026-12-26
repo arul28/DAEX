@@ -242,6 +242,7 @@ describe("push relay", () => {
     ["PUT", "/attention/account/devices/abc", 403],
     ["POST", "/attention/account/notify", 403],
     ["DELETE", "/attention/account/settings", 403],
+    ["PUT", "/attention/account/settings/mcp", 403],
     ["OPTIONS:GET", "/attention/account/vault", 403],
     ["OPTIONS:POST", "/attention/account/passwords/key", 403],
     ["OPTIONS:PUT", "/attention/account/snapshot", 405],

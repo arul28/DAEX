@@ -448,7 +448,9 @@ export function resolveNativeMcpBlock(args: {
     else if (projectUnknown) callers.push(server);
     else blocked.push(server);
   }
-  if (!blocked.length && (!kept.size || (!args.readSecret && !launchScope.projectAccess))) return null;
+  if (!blocked.length && (!kept.size || (
+    !args.readSecret && !launchScope.projectAccess && ![...kept.values()].some((server) => server.connectionId)
+  ))) return null;
   const blockedNames = new Set(blocked.map((server) => server.name));
   // Check readiness only for a matching provider config. Most chats have no
   // collisions and should not pay for a second read of every credential.

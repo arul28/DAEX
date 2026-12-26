@@ -10,8 +10,6 @@ import {
   nextUniqueMcpServerName,
   type McpRegistryServer,
 } from "../../../shared/mcpRegistry";
-import { defaultProjectScopeForMcpCatalogue, mcpCatalogueEntry } from "../../../shared/mcpCatalogue";
-import { defaultProjectScopeForComposioApp } from "../../../shared/composioConnections";
 import { DAEX_CLOUD_WHERE_KEY, normalizeLocalProjectKey } from "../../../shared/whereScope";
 
 const OLD = "repo:github.com/acme/project";
@@ -148,11 +146,6 @@ describe("Vendor MCP multi-account naming and Computers/Projects scoping", () =>
     );
     expect(Object.keys(homePersonalLaunch.servers ?? {})).toEqual(["sentry-personal"]);
 
-    // Direct MCP shares one default. Connected apps retain their own defaults.
-    expect(defaultProjectScopeForMcpCatalogue(mcpCatalogueEntry("sentry")!)).toBe("all_projects");
-    expect(defaultProjectScopeForMcpCatalogue(mcpCatalogueEntry("notion")!)).toBe("all_projects");
-    expect(defaultProjectScopeForComposioApp("asana")).toBe("current_project");
-    expect(defaultProjectScopeForComposioApp("gmail")).toBe("all_projects");
   });
 
   it("launches only explicitly chosen sign-ins, including after expiry, deletion or a third account", () => {
@@ -165,12 +158,12 @@ describe("Vendor MCP multi-account naming and Computers/Projects scoping", () =>
     const servers = ["work", "personal", "third"].map((name) => ({
       name, connectionId: `id-${name}`, transport: "http", url, enabled: true,
     }));
-    function write(selections: Record<string, string[]>, mode = "all") {
+    function write(selections: Record<string, string[]>, mode = "all", deleted = false) {
       fs.writeFileSync(path.join(home, "account-settings.json"), JSON.stringify({
         accountUserId: "user_a",
         settings: {
           "all\u0000mcp.servers": { value: servers },
-          [`${NEW}\u0000mcp.access`]: { value: { version: 1, mode, selections } },
+          [`${NEW}\u0000mcp.access`]: { deleted, value: { version: 1, mode, selections } },
         },
       }));
     }
@@ -203,6 +196,10 @@ describe("Vendor MCP multi-account naming and Computers/Projects scoping", () =>
     expect(launch().servers).toBeNull();
     write({ "vendor.sentry": ["id-personal", "id-third"] }, "only");
     expect(launch().withheld.map(({ server }) => server)).toEqual(["personal", "third"]);
+    // A removed rule no longer pins the remaining accounts, even if its old
+    // payload is still present in the same cache entry during sync.
+    write({ "vendor.sentry": ["id-personal", "id-third"] }, "only", true);
+    expect(launch().withheld.map(({ server }) => server).sort()).toEqual(["personal", "third", "work"]);
   });
 
   it("enforces DAEX Cloud env, local-only project keys, missing machine keys, and proved-only repo aliases at launch", () => {

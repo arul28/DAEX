@@ -1,6 +1,10 @@
-import { useMemo, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { useNavigate } from "react-router-dom";
 import { CaretRight, Plugs } from "@phosphor-icons/react";
+import { captureProblem } from "../../../../shared/sentry/capture";
+import { MCP_EDIT_CONFLICT } from "../../../../shared/mcpRegistration";
+import { compareTextInsensitive } from "../../../../shared/formatting";
+import { Banner } from "../../ui/notice";
 import { BRAND } from "../../../../shared/brand";
 import { accountDeviceSettingKey } from "../../../../shared/accountSettingsScope";
 import { mcpCatalogueEntry } from "../../../../shared/mcpCatalogue";
@@ -13,8 +17,10 @@ import {
 import {
   DAEX_CLOUD_WHERE_KEY, formatWhereLabel, normalizeWhereScope, projectsAllowsProject, type WhereMachineOption,
 } from "../../../../shared/whereScope";
-import { cachedAccountMachinesNow, onAccountMachinesRead } from "../../../lib/account";
+import { cachedAccountMachinesNow, fetchAccountMachines, onAccountMachinesRead } from "../../../lib/account";
 import { plainErrorText } from "../../../lib/plainError";
+import { useAdeCloudLaneComputers } from "../../../state/adeCloudLaneIndex";
+import { cloudRunnerMachineKeys, isCloudAccountMachine } from "../integrations/useIntegrationScopes";
 import type { RepositoryCopySources } from "../../../state/useRepositoryCopies";
 import { showToast } from "../../app/toast/toastStore";
 import { ModernRows, ModernSection } from "../primitives";
@@ -41,21 +47,27 @@ export function projectConnectionSummary(entry: ProjectEntry, index: McpSettings
 /** The directory already holds the names, identities and copies. Never connect
  * to a computer just to explain what its settings allow. */
 function usePreviewOptions(entry: ProjectEntry, sources: RepositoryCopySources) {
+  const isCloud = sources.isAdeCloudMachine;
+  const cloudIndex = useAdeCloudLaneComputers();
+  // Fetch only when a detail is open. This coalesced directory read
+  // neither wakes a computer nor opens a project's folder.
+  useEffect(() => { void fetchAccountMachines(); }, []);
   const directory = useSyncExternalStore(onAccountMachinesRead, cachedAccountMachinesNow);
   return useMemo(() => {
     const choices = new Map<string, WhereMachineOption>();
+    const runners = cloudRunnerMachineKeys(cloudIndex);
     const local = sources.thisMachine?.machineKey;
     if (local) choices.set(local, { key: local, name: "This computer", isThisMachine: true });
     for (const copy of entry.copies) {
-      if (!copy.machineKey || copy.isAdeCloud) continue;
+      if (!copy.machineKey || copy.machineKey === DAEX_CLOUD_WHERE_KEY || runners.has(copy.machineKey) || copy.isAdeCloud) continue;
       choices.set(copy.machineKey, {
         key: copy.machineKey, name: copy.machineName, isThisMachine: copy.isThisMachine,
       });
     }
     for (const machine of directory ?? []) {
       const key = machine.machineKey;
-      if (!key || machine.cloud != null || machine.deviceType?.toLowerCase() === "cloud"
-        || sources.isAdeCloudMachine?.({ machineKey: key, hostname: machine.name })
+      if (!key || isCloudAccountMachine(machine, cloudIndex, runners)
+        || isCloud?.({ machineKey: key, hostname: machine.name })
         || entry.copies.some((c) => c.isAdeCloud && c.machineKey === key)) {
         choices.delete(key);
         continue;
@@ -65,9 +77,9 @@ function usePreviewOptions(entry: ProjectEntry, sources: RepositoryCopySources) 
         deviceId: machine.deviceId, isThisMachine: key === local,
       });
     }
-    choices.set(DAEX_CLOUD_WHERE_KEY, { key: DAEX_CLOUD_WHERE_KEY, name: BRAND.CLOUD_NAME, platform: "cloud" });
-    return [...choices.values()];
-  }, [directory, entry.copies, sources.isAdeCloudMachine, sources.thisMachine?.machineKey]);
+    const cloud: WhereMachineOption = { key: DAEX_CLOUD_WHERE_KEY, name: BRAND.CLOUD_NAME, platform: "cloud" };
+    return { machines: [...choices.values(), cloud], first: choices.values().next().value ?? cloud };
+  }, [cloudIndex, directory, entry.copies, isCloud, sources.thisMachine?.machineKey]);
 }
 
 type ProjectMcpSettings = ReturnType<typeof useProjectMcpSettings>;
@@ -84,8 +96,8 @@ export function ProjectConnections({ entry, sources, settings, webMode }: {
   const [saving, setSaving] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const [preview, setPreview] = useState<string>("");
-  const machines = usePreviewOptions(entry, sources);
-  const machine = machines.find((option) => option.key === preview) ?? machines[0]!;
+  const { machines, first } = usePreviewOptions(entry, sources);
+  const machine = machines.find((option) => option.key === preview) ?? first;
   const keys = projectKeys(entry);
   const access = draft?.access ?? index?.access(keys);
   const groups = useMemo(() => {
@@ -105,13 +117,18 @@ export function ProjectConnections({ entry, sources, settings, webMode }: {
       const vendor = service.startsWith("vendor.") ? mcpCatalogueEntry(service.slice(7)) : null;
       const name = vendor?.name ?? service.slice(7);
       return { service, accounts, name, vendor };
-    }).sort((a, b) => a.name.localeCompare(b.name));
+    }).sort((a, b) => compareTextInsensitive(a.name, b.name));
   }, [access, index]);
 
+  const readError = settings.error ? (
+    <Banner layout="inline" model={{
+      id: "project-mcp-load", tone: "error", title: "Couldn’t read connections", detail: settings.error,
+      actions: [{ label: "Try again", onClick: () => void settings.refresh() }],
+    }} />
+  ) : null;
   if (!index || !access) return (
     <ModernSection group="Connections" anchor="projects-connections" title="Connections">
-      <p role="status">{settings.error || "Loading connections…"}</p>
-      {settings.error ? <button className="ade-modern-btn" onClick={() => void settings.refresh()}>Try again</button> : null}
+      {readError ?? <p role="status">Loading connections…</p>}
     </ModernSection>
   );
   const deviceOffKey = accountDeviceSettingKey(machine.deviceId, MCP_OFF_SETTING_KEY);
@@ -133,6 +150,9 @@ export function ProjectConnections({ entry, sources, settings, webMode }: {
       setProblem(null);
       showToast({ tone: "success", title: `Updated connections for ${entry.name}`, message: "Refresh running chats to pick up the change." });
     } catch (error) {
+      if (!(error instanceof Error && error.message === MCP_EDIT_CONFLICT)) {
+        captureProblem("mcp_project_write_failed", { fingerprint: ["mcp_registry", "project_write"] });
+      }
       setProblem(plainErrorText(error, "Couldn’t update this project."));
     } finally {
       setSaving(false);
@@ -169,9 +189,9 @@ export function ProjectConnections({ entry, sources, settings, webMode }: {
           </select>
         </div>
       </ModernRows>
-      {!writable || settings.error ? (
-        <p className="ade-project-mcp-note">{settings.error || (webMode ? "Edit project access on your computer." : "Sync this project to choose connections.")}</p>
-      ) : null}
+      {readError ?? (!writable ? (
+        <p className="ade-project-mcp-note">{webMode ? "Edit project access on your computer." : "Publish this project before choosing connections."}</p>
+      ) : null)}
       {groups.length ? (
         <ModernRows>
           {groups.map(({ service, accounts, name, vendor }) => {
@@ -225,7 +245,7 @@ export function ProjectConnections({ entry, sources, settings, webMode }: {
                           disabled={locked || excluded || (explicit?.length === 1 && checked)}
                           onClick={() => choose([id])}>Use only</button>
                         <button type="button" className="ade-modern-btn" data-variant="ghost"
-                          onClick={() => navigate(`/settings?tab=integrations&integration=${encodeURIComponent(page)}&mcpServer=${encodeURIComponent(account.name)}`)}>Manage</button>
+                          onClick={() => navigate(`/settings?tab=integrations&integration=${encodeURIComponent(page)}&mcpServer=${encodeURIComponent(account.name)}`)}>{webMode ? "View" : "Manage"}</button>
                       </div>
                     );
                   })}
@@ -240,7 +260,9 @@ export function ProjectConnections({ entry, sources, settings, webMode }: {
       ) : <p className="ade-project-mcp-note">No MCP connections yet. Add one in Integrations.</p>}
       {draft ? (
         <div className="ade-project-mcp-actions">
-          <span role={problem ? "alert" : "status"}>{problem ?? `Unsaved changes for ${entry.name}`}</span>
+          {problem
+            ? <Banner layout="inline" model={{ id: "project-mcp-save", tone: "error", title: problem }} />
+            : <span role="status">Unsaved changes for {entry.name}</span>}
           <button type="button" className="ade-modern-btn" disabled={saving}
             onClick={() => { setDraft(null); setProblem(null); }}>Cancel</button>
           <button type="button" className="ade-modern-btn" data-tone="primary" disabled={locked}

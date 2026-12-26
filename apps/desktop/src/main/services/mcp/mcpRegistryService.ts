@@ -18,6 +18,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
+import { MCP_PROJECT_ACCESS_KEY, mcpConnectionId } from "../../../shared/mcpProjectAccess";
 import {
   MCP_SECRET_VAULT_KIND,
   MCP_SERVERS_SETTING_KEY,
@@ -93,6 +94,24 @@ export {
   type McpRegistryAuthLookup,
   type McpRegistryAuthLookupContext,
 } from "./mcpOAuthRenewal";
+
+/** Classify a committed Settings change here so only the decision reaches analytics.
+ * A reservation or its cleanup isn't a new account. */
+export function mcpSettingsDecision(
+  key: string, before: unknown, after: unknown,
+): "account_created" | "run_on_changed" | null {
+  if (key === MCP_PROJECT_ACCESS_KEY || key.startsWith(`${MCP_PROJECT_ACCESS_KEY}.`)) return "run_on_changed";
+  if (key !== MCP_SERVERS_SETTING_KEY || before === undefined) return null;
+  const previous = new Map(normalizeMcpRegistry(before).map((item) => [mcpConnectionId(item), item]));
+  for (const item of normalizeMcpRegistry(after)) {
+    if (item.pendingSince != null) continue;
+    const old = previous.get(mcpConnectionId(item));
+    if (!old || old.pendingSince != null) return "account_created";
+    if (old.enabled !== item.enabled || JSON.stringify(old.projects) !== JSON.stringify(item.projects)
+      || JSON.stringify(old.where) !== JSON.stringify(item.where)) return "run_on_changed";
+  }
+  return null;
+}
 
 /** The vault calls this service makes. `createAccountVaultBridge` satisfies it. */
 export type McpRegistryVault = RotatingCredentialVault & {
@@ -459,10 +478,12 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
       const batchSize = 8;
       for (let start = 0; start < keys.length; start += batchSize) {
         const batch = keys.slice(start, start + batchSize);
-        const values = await Promise.all(batch.map((key) => vault.get(ACCOUNT_SCOPE_ALL, MCP_SECRET_VAULT_KIND, key)));
-        for (const [index, value] of values.entries()) {
+        const values = await Promise.all(batch.map(async (key) => ({
+          key, value: await vault.get(ACCOUNT_SCOPE_ALL, MCP_SECRET_VAULT_KIND, key),
+        })));
+        for (const { key, value } of values) {
           if (!value.ok) return value;
-          if (value.value) heldSecretKeys.push(batch[index]!);
+          if (value.value) heldSecretKeys.push(key);
         }
       }
       const missingCommands = servers
@@ -528,41 +549,34 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
       }
       const owner = options.accountUserId?.();
       const changed = { ok: false, rejected: true, message: "The connection changed during sign-in. Review it and sign in again." } as const;
-      // A successful answer in a remote chat may precede local sync. Never
-      // open a browser for a different registration under the requested name.
-      if (options.settings) {
-        const before = await options.settings.get(ACCOUNT_SCOPE_ALL, MCP_SERVERS_SETTING_KEY);
-        if (!before.ok) return before;
-        const live = normalizeMcpRegistry(before.value).find((item) => item.name === server.name);
-        if (!live || live.connectionId !== server.connectionId || live.url !== server.url) return changed;
-      }
+      // A remote approval can precede local sync. Check the registration
+      // before opening the browser and again after it returns. A missing
+      // entry in a readable registry is a removal, not a new sign-in.
+      const readTarget = async () => {
+        let servers: McpRegistryServer[] | undefined;
+        if (options.settings) {
+          const row = await options.settings.get(ACCOUNT_SCOPE_ALL, MCP_SERVERS_SETTING_KEY);
+          if (!row.ok) return row;
+          servers = normalizeMcpRegistry(row.value);
+        } else {
+          servers = readCachedMcpRegistry(options.adeHome, null).cached?.servers;
+        }
+        const current = servers?.find((item) => item.name === server.name);
+        if (options.accountUserId?.() !== owner || (servers && (!current
+          || current.connectionId !== server.connectionId || current.url !== server.url))) return changed;
+        return { ok: true as const, where: (current ?? server).where };
+      };
+      const before = await readTarget();
+      if (!before.ok) return before;
       const outcome = await signIns.signIn({ name: server.name, url: server.url });
       if (!outcome.ok) {
         return outcome.cancelled
           ? { ok: false, rejected: true, cancelled: true, message: outcome.message }
           : { ok: false, rejected: true, message: outcome.message };
       }
-      // Resolve the server's freshest `where` from live brain settings when
-      // available (falling back to cache), so a stale renderer snapshot can
-      // never widen a server restricted on another computer.
-      let effectiveWhere: WhereScope | undefined = server.where;
-      if (options.settings) {
-        const liveRow = await options.settings.get(ACCOUNT_SCOPE_ALL, MCP_SERVERS_SETTING_KEY);
-        if (!liveRow.ok) return liveRow;
-        const live = normalizeMcpRegistry(liveRow.value).find((entry) => entry.name === server.name);
-        if (!live || live.connectionId !== server.connectionId || live.url !== server.url) {
-          return { ok: false, rejected: true, message: "The connection changed during sign-in. Review it and sign in again." };
-        }
-        effectiveWhere = live.where;
-      } else {
-        const cachedServer = readCachedMcpRegistry(options.adeHome, null).cached?.servers
-          .find((entry) => entry.name === server.name);
-        if (cachedServer && (cachedServer.connectionId !== server.connectionId || cachedServer.url !== server.url)) {
-          return { ok: false, rejected: true, message: "The connection changed during sign-in. Review it and sign in again." };
-        }
-        if (cachedServer) effectiveWhere = cachedServer.where;
-      }
-      if (options.accountUserId?.() !== owner) return changed;
+      const after = await readTarget();
+      if (!after.ok) return after;
+      const effectiveWhere = after.where;
       const where = vaultWhereFor(effectiveWhere);
       // If a token row already exists and `where` is null ("everywhere"), omit
       // `where` so a concurrent narrowing edit's tighter vault `where_scope`
@@ -622,7 +636,7 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
             options.logger?.warn("mcp_registry.oauth_renewal_failed", { reason: error instanceof Error ? error.message : String(error) });
             return null;
           });
-          const checkedKey = `${server.name}\n${server.url}`;
+          const checkedKey = `${server.name}\n${server.connectionId ?? ""}\n${server.url}`;
           if (!current?.ok || backgroundChecked.has(checkedKey)) continue;
           backgroundChecked.add(checkedKey);
           // One real handshake per server per run: it keeps the sign-in mark
@@ -658,31 +672,26 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
       // writes an unrestricted secret into the vault.
       let effectiveWhere: WhereScope | null | undefined = writeOptions?.where;
       if (effectiveWhere === undefined) {
+        let servers: McpRegistryServer[];
         if (options.settings) {
           const row = await options.settings.get(ACCOUNT_SCOPE_ALL, MCP_SERVERS_SETTING_KEY);
-          if (!row.ok) {
-            return { ok: false, unavailable: true, message: row.message };
-          }
-          const serverEntry = normalizeMcpRegistry(row.value).find((entry) => entry.name === ref.server);
-          if (!serverEntry || serverEntry.connectionId !== ref.connectionId) {
-            return { ok: false, rejected: true, message: `${ref.server} was removed or replaced on another computer.` };
-          }
-          effectiveWhere = serverEntry.where ?? null;
+          if (!row.ok) return { ok: false, unavailable: true, message: row.message };
+          servers = normalizeMcpRegistry(row.value);
         } else {
           const cached = readCachedMcpRegistry(options.adeHome, null).cached;
-          const serverEntry = cached?.servers.find((entry) => entry.name === ref.server);
           if (!cached) {
             return {
-              ok: false,
-              unavailable: true,
+              ok: false, unavailable: true,
               message: `${BRAND.NAME} couldn't read ${ref.server}'s computer scope, so the credential wasn't saved.`,
             };
           }
-          if (!serverEntry || serverEntry.connectionId !== ref.connectionId) {
-            return { ok: false, rejected: true, message: `${ref.server} was removed or replaced on another computer.` };
-          }
-          effectiveWhere = serverEntry.where ?? null;
+          servers = cached.servers;
         }
+        const serverEntry = servers.find((entry) => entry.name === ref.server);
+        if (!serverEntry || serverEntry.connectionId !== ref.connectionId) {
+          return { ok: false, rejected: true, message: `${ref.server} was removed or replaced on another computer.` };
+        }
+        effectiveWhere = serverEntry.where ?? null;
       }
       return await vault.set(
         ACCOUNT_SCOPE_ALL,

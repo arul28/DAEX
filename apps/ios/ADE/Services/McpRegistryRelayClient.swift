@@ -25,10 +25,9 @@ protocol McpRegistryClient {
   /// mutations abort instead of writing Account A's data into Account B.
   func currentAccountFence() -> String?
   func isAccountFenceValid(_ fence: String?) -> Bool
-  func readServers(fence: String?) async throws -> [McpRegistryServerItem]
-  func writeServers(_ servers: [McpRegistryServerItem], pin: McpProjectPin?, fence: String?) async throws
-  func readProjectSettings(rows: [McpAccessRow], fence: String?) async throws -> McpProjectSnapshot
-  func writeProjectAccess(_ access: McpProjectAccess, row: McpAccessRow, fence: String?) async throws
+  func readSettings(fence: String?) async throws -> McpSettingsIndex
+  func writeSettings(servers: [McpRegistryServerItem]?, pin: McpProjectPin?,
+                     expected: [McpSettingRevision], fence: String?) async throws
   func listSecretVaultKeys(fence: String?) async throws -> Set<String>
   func putSecrets(server: String, secrets: [McpSecretDraft], whereScope: IntegrationWhereScope?, fence: String?) async throws
   func syncVaultWhere(keys: [String], whereScope: IntegrationWhereScope?, fence: String?) async throws
@@ -67,126 +66,87 @@ struct McpRegistryRelayClient: McpRegistryClient {
     return current == fence
   }
 
-  /// Reads all live key -> value rows for a single settings scope, following
-  /// `cursor` across every page while `truncated` is true so rows past the
-  /// 1,000-row page limit are never missed.
+  /// One filtered read covers the registry, aliases, per-project rules and
+  /// device exceptions. Older relays ignore the filter, so filter locally too.
   @MainActor
-  private func readScopeSettings(scope: String, fence: String?) async throws -> [String: Any] {
+  func readSettings(fence: String?) async throws -> McpSettingsIndex {
     guard let base = AccountConfig.attentionRelayBaseURL else { throw ClientError.signedOut }
     var cursor: String?
-    var values: [String: Any] = [:]
-    var pages = 0
-
-    while true {
-      pages += 1
-      if pages > Self.maxSettingsPages {
-        throw ClientError.transport
-      }
+    var index = McpSettingsIndex()
+    for _ in 0..<Self.maxSettingsPages {
       var components = URLComponents(url: settingsURL(base), resolvingAgainstBaseURL: false)
-      var queryItems = [URLQueryItem(name: "scope", value: scope)]
-      if let cursor, !cursor.isEmpty {
-        queryItems.append(URLQueryItem(name: "since", value: cursor))
-      }
-      components?.queryItems = queryItems
+      var query = [URLQueryItem(name: "mcp", value: "1")]
+      if let cursor { query.append(URLQueryItem(name: "since", value: cursor)) }
+      components?.queryItems = query
       guard let url = components?.url else { throw ClientError.transport }
       let data = try await send(url: url, method: "GET", body: nil, fence: fence)
-      let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-      guard let rows = object?["settings"] as? [[String: Any]] else { throw ClientError.transport }
+      guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let rows = object["settings"] as? [[String: Any]] else { throw ClientError.transport }
+      index.canWrite = index.canWrite && object["conditionalMcpWrites"] as? Bool == true
       for row in rows {
-        guard let key = row["key"] as? String else { continue }
-        if (row["deleted"] as? Bool) == true {
-          values.removeValue(forKey: key)
-        } else if let value = row["value"], !(value is NSNull) {
-          values[key] = value
+        guard let key = row["key"] as? String, let scope = row["scope"] as? String,
+              let revision = row["updatedAt"] as? String else { throw ClientError.transport }
+        let ref = McpAccessRow(scope: scope, key: key)
+        let deleted = row["deleted"] as? Bool == true
+        let value = deleted ? nil : row["value"]
+        if ref == .registry {
+          index.servers = try decodeServers(value)
+        } else if key == "mcp.access" || key.hasPrefix("mcp.access.") {
+          index.access[ref] = value.map(McpProjectAccess.normalize)
+        } else if key == "mcp.off" || (key.hasPrefix("device.") && key.hasSuffix(".mcp.off")) {
+          index.off[ref] = (value as? [Any]).map { entries in
+            Set(entries.compactMap { $0 as? String }.filter(McpRegistryServerItem.isValidName))
+          }
         } else {
-          values.removeValue(forKey: key)
+          continue
         }
+        index.revisions[ref] = deleted ? nil : revision
       }
-      let truncated = (object?["truncated"] as? Bool) == true
-      let nextCursor = (object?["cursor"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-      if !truncated {
-        break
-      }
-      guard let nextCursor, !nextCursor.isEmpty, nextCursor != cursor else {
-        throw ClientError.transport
-      }
-      cursor = nextCursor
+      guard object["truncated"] as? Bool == true else { return index }
+      guard let next = object["cursor"] as? String, !next.isEmpty, next != cursor else { throw ClientError.transport }
+      cursor = next
     }
-    return values
+    throw ClientError.transport
   }
 
-  /// Reads the account's `mcp.servers` setting row.
-  @MainActor
-  func readServers(fence: String?) async throws -> [McpRegistryServerItem] {
-    let values = try await readScopeSettings(scope: Self.scopeAll, fence: fence)
-    return try decodeServers(in: values)
-  }
-
-  private func decodeServers(in values: [String: Any]) throws -> [McpRegistryServerItem] {
-    guard let stored = values[Self.settingKey] else { return [] }
-    guard let rawList = stored as? [Any] else { throw ClientError.transport }
+  private func decodeServers(_ stored: Any?) throws -> [McpRegistryServerItem] {
+    guard let stored else { return [] }
+    guard let rawList = stored as? [[String: Any]], rawList.count <= McpRegistryLimits.maxServers else {
+      throw ClientError.refused("Update \(Brand.name) before editing these connections.")
+    }
     var seen = Set<String>()
-    var servers: [McpRegistryServerItem] = []
-    for entry in rawList {
-      if let raw = entry as? [String: Any], let item = McpRegistryServerItem(json: raw), seen.insert(item.name).inserted {
-        servers.append(item)
-        if servers.count >= McpRegistryLimits.maxServers { break }
+    // Never save a partial registry over a newer or unreadable one.
+    return try rawList.map { raw in
+      guard let item = McpRegistryServerItem(json: raw), seen.insert(item.name).inserted else {
+        throw ClientError.refused("Reload the connections on a computer before editing them here.")
       }
+      return item
     }
-    return servers
-  }
-
-  /// Fetch each scope at most once. Resolve current and renamed project
-  /// addresses in order, independently for the rule and the older off-list.
-  @MainActor
-  func readProjectSettings(rows: [McpAccessRow], fence: String?) async throws -> McpProjectSnapshot {
-    let all = try await readScopeSettings(scope: Self.scopeAll, fence: fence)
-    let servers = try decodeServers(in: all)
-    var access: McpProjectAccess?
-    var off: Set<String>?
-    for row in rows {
-      let values: [String: Any]
-      if row.scope == Self.scopeAll {
-        values = all
-      } else {
-        values = try await readScopeSettings(scope: row.scope, fence: fence)
-      }
-      if access == nil, let raw = values[row.key] { access = McpProjectAccess.normalize(raw) }
-      if off == nil, row.scope != Self.scopeAll, let names = values["mcp.off"] as? [String] {
-        off = Set(names)
-      }
-      if access != nil && off != nil { break }
-    }
-    return McpProjectSnapshot(servers: servers, access: access ?? .defaultAccess, off: off ?? [])
   }
 
   @MainActor
-  func writeServers(_ servers: [McpRegistryServerItem], pin: McpProjectPin?, fence: String?) async throws {
-    // One relay batch for a new account and the project's selection.
-    let registry = McpAccessRow(scope: Self.scopeAll, key: Self.settingKey)
-    var rows: [(McpAccessRow, Any)] = []
-    if let pin { rows.append((pin.row, pin.access.json)) }
-    rows.append((registry, servers.map(\.json)))
-    try await writeSettings(rows, fence: fence)
-  }
-
-  @MainActor
-  func writeProjectAccess(_ access: McpProjectAccess, row: McpAccessRow, fence: String?) async throws {
-    try await writeSettings([(row, access.json)], fence: fence)
-  }
-
-  @MainActor
-  private func writeSettings(_ rows: [(McpAccessRow, Any)], fence: String?) async throws {
+  func writeSettings(servers: [McpRegistryServerItem]?, pin: McpProjectPin?,
+                     expected: [McpSettingRevision], fence: String?) async throws {
     guard let base = AccountConfig.attentionRelayBaseURL else { throw ClientError.signedOut }
     let changedAt = ISO8601DateFormatter().string(from: Date())
-    let payload: [String: Any] = [
+    var rows: [[String: Any]] = []
+    if let servers {
+      rows.append(["scope": Self.scopeAll, "key": Self.settingKey, "value": servers.map(\.json), "changedAt": changedAt])
+    }
+    if let pin {
+      rows.append(["scope": pin.row.scope, "key": pin.row.key, "value": pin.access.json, "changedAt": changedAt])
+    }
+    let body = try JSONSerialization.data(withJSONObject: [
       "deviceId": AccountService.shared.attentionDeviceId,
-      "settings": rows.map { row, value in
-        ["scope": row.scope, "key": row.key, "value": value, "changedAt": changedAt] as [String: Any]
+      "settings": rows,
+      "expected": expected.map { condition -> [String: Any] in
+        ["scope": condition.row.scope, "key": condition.row.key, "revision": condition.revision as Any? ?? NSNull()]
       },
-    ]
-    let body = try JSONSerialization.data(withJSONObject: payload)
-    _ = try await send(url: settingsURL(base), method: "PUT", body: body, fence: fence)
+    ] as [String: Any])
+    let result = try await send(url: settingsURL(base).appendingPathComponent("mcp"), method: "PUT", body: body, fence: fence)
+    guard let answer = try JSONSerialization.jsonObject(with: result) as? [String: Any],
+          answer["written"] as? Int == rows.count else { throw ClientError.transport }
+    ProductAnalytics.shared.captureFeature(.mcpServers, outcome: .completed)
   }
 
   /// Lists live secret vault keys under scope `all` (key names only — never decrypts values).
@@ -327,6 +287,9 @@ struct McpRegistryRelayClient: McpRegistryClient {
       } catch let err as ClientError {
         throw err
       } catch {
+        if !(error is CancellationError) {
+          CrashReporting.capture(error, context: ["area": "mcp.relay.request"], withText: false)
+        }
         throw ClientError.transport
       }
     }
@@ -348,7 +311,11 @@ struct McpRegistryRelayClient: McpRegistryClient {
       let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
       let message = ((object?["error"] as? [String: Any])?["message"] as? String) ?? (object?["error"] as? String)
       throw ClientError.refused(message ?? "\(Brand.name) couldn't save that change.")
+    case 401: throw ClientError.signedOut
     default:
+      if http.statusCode != 429 {
+        CrashReporting.capture(ClientError.transport, context: ["area": "mcp.relay.response"], withText: false)
+      }
       throw ClientError.transport
     }
   }
@@ -372,25 +339,30 @@ final class PreviewMcpRegistryClient: McpRegistryClient {
     self.storedProjectAccess = projectAccess
   }
 
-  func currentAccountFence() -> String? { "preview" }
-  func isAccountFenceValid(_ fence: String?) -> Bool { fence == nil || fence == "preview" }
+  var accountFence = "preview"
+  func currentAccountFence() -> String? { isSignedIn ? accountFence : nil }
+  func isAccountFenceValid(_ fence: String?) -> Bool { isSignedIn && fence == accountFence }
 
-  func readServers(fence _: String?) async throws -> [McpRegistryServerItem] {
-    storedServers
+  func readSettings(fence _: String?) async throws -> McpSettingsIndex {
+    McpSettingsIndex(servers: storedServers, access: storedProjectAccess, revisions: revisions)
   }
 
-  func writeServers(_ servers: [McpRegistryServerItem], pin: McpProjectPin?, fence _: String?) async throws {
-    if let pin { storedProjectAccess[pin.row] = pin.access }
-    storedServers = servers
-  }
+  private var revisions: [McpAccessRow: String] = [:]
 
-  func readProjectSettings(rows: [McpAccessRow], fence _: String?) async throws -> McpProjectSnapshot {
-    let access = rows.compactMap { storedProjectAccess[$0] }.first ?? .defaultAccess
-    return McpProjectSnapshot(servers: storedServers, access: access, off: [])
-  }
-
-  func writeProjectAccess(_ access: McpProjectAccess, row: McpAccessRow, fence _: String?) async throws {
-    storedProjectAccess[row] = access
+  func writeSettings(servers: [McpRegistryServerItem]?, pin: McpProjectPin?,
+                     expected: [McpSettingRevision], fence: String?) async throws {
+    guard isAccountFenceValid(fence) else { throw McpRegistryClientError.signedOut }
+    guard expected.allSatisfy({ revisions[$0.row] == $0.revision }) else {
+      throw McpRegistryClientError.refused("Connections changed on another device.")
+    }
+    if let pin {
+      storedProjectAccess[pin.row] = pin.access
+      revisions[pin.row] = UUID().uuidString
+    }
+    if let servers {
+      storedServers = servers
+      revisions[.registry] = UUID().uuidString
+    }
   }
 
   func listSecretVaultKeys(fence _: String?) async throws -> Set<String> {
@@ -410,7 +382,12 @@ final class PreviewMcpRegistryClient: McpRegistryClient {
 
   func syncVaultWhere(keys _: [String], whereScope _: IntegrationWhereScope?, fence _: String?) async throws {}
 
+  var failNextVaultDelete = false
   func deleteVaultKeys(_ keys: [String], fence _: String?) async throws {
+    if failNextVaultDelete {
+      failNextVaultDelete = false
+      throw McpRegistryClientError.transport
+    }
     for key in keys {
       storedVaultKeys.remove(key)
     }

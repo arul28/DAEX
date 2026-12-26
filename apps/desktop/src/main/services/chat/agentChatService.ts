@@ -828,6 +828,7 @@ import { assembleAdeChatContextParts, type AdeChatContextPart, type AdeChatConte
 import { codexConfiguredMcpServers, codexHomeDir } from "../mcp/codexMcpOff";
 import { providerOwnMcpServerNames } from "../mcp/mcpProviderConfigScan";
 import {
+  mcpOAuthTokenState,
   mcpOAuthVaultKey,
   mcpRegistrySignInGap,
   mcpRegistrationSlot,
@@ -15988,9 +15989,11 @@ export function createAgentChatService(args: {
     const servers = readCachedMcpRegistry(adeHome, args.projectRoot).cached?.servers ?? [];
     return Object.fromEntries(names.map((name) => {
       const server = servers.find((entry) => entry.name === name);
-      const token = parseMcpOAuthToken(args.readAccountSecret?.(mcpOAuthVaultKey(name)));
-      const signIn = token && token.url === server?.url ? token.signedInAt ?? token.clientId : null;
-      return [name, createHash("sha256").update(JSON.stringify([server?.url ?? null, signIn])).digest("hex").slice(0, 16)];
+      const token = server ? parseMcpOAuthToken(args.readAccountSecret?.(mcpOAuthVaultKey(server))) : null;
+      const signIn = server && token && mcpOAuthTokenState(token, server) !== "none"
+        ? token.signedInAt ?? token.clientId : null;
+      const identity = [server?.connectionId ?? null, server?.url ?? null, signIn];
+      return [name, createHash("sha256").update(JSON.stringify(identity)).digest("hex").slice(0, 16)];
     }));
   };
 

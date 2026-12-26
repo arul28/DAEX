@@ -10,7 +10,6 @@ import {
   sameMcpServerTarget,
   isValidMcpRegistryName,
   type McpRegistryServer,
-  type McpRegistryState,
 } from "../../../../shared/mcpRegistry";
 import {
   DEFAULT_PROJECTS_SCOPE,
@@ -30,6 +29,7 @@ import { READABLE_TOAST_DURATION_MS, showToast } from "../../app/toast/toastStor
 import { ProviderLogo } from "../../shared/ProviderLogos";
 import { Button } from "../../ui/Button";
 import { Dialog } from "../../ui/dialog";
+import { isWebClientMode } from "../../../lib/webClientMode";
 import { Banner } from "../../ui/notice";
 import { ModernPage, ModernRow, ModernRows, ModernSection } from "../primitives/SettingsModern";
 import { SolidLogo } from "../providers/ProviderHero";
@@ -45,7 +45,7 @@ import { launchScopeFromContext, type McpRegistryApi } from "./useMcpRegistry";
 import {
   mcpServerPageId,
   mcpServerStatus,
-  mcpServerStatusView,
+  mcpAccountStatus,
   mcpServerTargetLine,
   mcpStatusWantsSignIn,
 } from "./mcpServerStatus";
@@ -60,13 +60,6 @@ import "../integrations/connectApps.css";
  * unified detail page with Computers + Projects pickers and credentials), plus
  * the filtered "Found on this computer" import flow and "Who gets them".
  */
-
-const STATE_LABEL: Record<McpRegistryState, string> = {
-  on: "On",
-  "off-account": "Turned off",
-  "off-machine": "Off on this computer",
-  "off-project": "Off in this project",
-};
 
 const PROVIDER_NAME: Record<string, string> = {
   claude: "Claude",
@@ -163,7 +156,7 @@ export function McpServersSection({
   const [importError, setImportError] = useState<string | null>(null);
 
   const { signingIn, signIn: handleSignIn } = useMcpSignIn({ signIn: registry.signIn });
-  const ready = registry.phase === "ready";
+  const ready = !isWebClientMode() && registry.phase === "ready";
   const [query, setQuery] = useState("");
   const needle = query.trim().toLowerCase();
   const [serverPage, setServerPage] = useState(0);
@@ -495,14 +488,9 @@ function CompactServerRow({
 
   const state = mcpRegistryState(server, registry.off, launchScopeFromContext(registry.context));
   const status = mcpServerStatus(server, registry);
-  const statusView = mcpServerStatusView(status);
-  const wantsSignIn = state === "on" && mcpStatusWantsSignIn(status);
-
-  const badge = useMemo(() => {
-    if (signingIn) return { tone: "checking" as const, label: "Waiting for sign-in…" };
-    if (state !== "on") return { tone: state === "off-account" ? "warn" as const : "neutral" as const, label: STATE_LABEL[state] };
-    return { tone: status.kind === "checking" ? "checking" as const : statusView.tone, label: statusView.label };
-  }, [ signingIn, state, status.kind, statusView.label, statusView.tone]);
+  const web = isWebClientMode();
+  const badge = mcpAccountStatus(state, status, signingIn, web, scopes.currentProject?.name);
+  const wantsSignIn = !web && state === "on" && mcpStatusWantsSignIn(status);
 
   const scopeSummary = useMemo(() => {
     const parts: string[] = [mcpServerTargetLine(server, { compact: true })];
@@ -539,7 +527,7 @@ function CompactServerRow({
         </span>
         <span className="ade-mcp-list-status" data-tone={badge.tone}>
           <i className="ade-ig-dot" data-tone={badge.tone} aria-hidden />
-          <span>{badge.label}</span>
+          <span title={badge.text}>{badge.text}</span>
         </span>
       </button>
       {wantsSignIn ? (

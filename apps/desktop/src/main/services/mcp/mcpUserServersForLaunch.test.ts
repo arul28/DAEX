@@ -578,7 +578,7 @@ describe("the user's MCP servers at launch", () => {
     setTrackedCliRegistrySecretReader((vaultKey) => (vaultKey === "mcp/_conn_personal/oauth/token" ? oauthToken : null));
 
     const codex = await resolveTrackedCliUserMcp({ provider: "codex", cwd: subdir, projectRoot: project });
-    const claude = await resolveTrackedCliUserMcp({ provider: "claude", cwd: subdir, projectRoot: project });
+    const claude = await resolveTrackedCliUserMcp({ provider: "claude", cwd: subdir, primaryRoot: () => project });
 
     expect(codex?.codex?.sentry).toEqual({ enabled: false });
     expect(codex?.codex?.["sentry-work"]).toEqual({ enabled: false });
@@ -661,5 +661,12 @@ describe("the user's MCP servers at launch", () => {
 
     expect(claude?.claudeConfigPath).toBeUndefined();
     expect([...(claude?.claudeDeniedMcpServers ?? [])].sort()).toEqual(["sentry", "sentry-personal"]);
+
+    // A provider would otherwise start with both native copies.
+    setTrackedCliRegistrySecretReader(() => { throw new Error("vault unavailable"); });
+    for (const provider of ["claude", "codex"] as const) {
+      await expect(resolveTrackedCliUserMcp({ provider, cwd: project, projectRoot: project }))
+        .rejects.toThrow(/MCP access/);
+    }
   });
 });

@@ -500,8 +500,8 @@ export function createMcpOAuthSignIns(options: {
           const ok = typeof token !== "string" && !signal.aborted;
           res.writeHead(ok ? 200 : 502, SIGN_IN_RETURN_HEADERS).end(ok
             ? signInReturnPage({
-                title: "Authorization complete",
-                detail: `Return to ${BRAND.NAME} to finish connecting ${serviceName}. You can close this tab.`,
+                title: `Authorization complete for ${serviceName}`,
+                detail: `Return to ${BRAND.NAME} to finish setup. You can close this tab.`,
               })
             : signInReturnPage({
                 title: signal.aborted ? "Sign-in cancelled" : "Sign-in did not finish",

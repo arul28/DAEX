@@ -357,7 +357,7 @@ function IntegrationsTabContent({
   const composio = useComposioConnections(needsApps);
   const directory = useIntegrationScopes({ enabled: mcpPage || needsApps || needsMacs });
   const macApps = useAllMacApps(directory.machines, needsMacs);
-  const registry = useMcpRegistry(requested, directory.currentProjectKeys, directory.thisComputerKeptSeparate, mcpPage);
+  const registry = useMcpRegistry(requested, directory.currentProjectKeys, mcpPage);
   const scopes = React.useMemo(() => mcpPage
     ? mcpIntegrationScopes(directory, registry.context.projectKeys ?? [])
     : directory, [directory, mcpPage, registry.context.projectKeys]);

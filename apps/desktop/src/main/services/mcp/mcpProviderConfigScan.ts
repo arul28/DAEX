@@ -14,6 +14,7 @@
  * shape expected contributes nothing; it never fails the scan.
  */
 
+import { compareTextInsensitive } from "../../../shared/formatting";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -497,9 +498,9 @@ export function scanProviderMcpConfigs(args: ProviderMcpScanArgs = {}): Provider
       bySource.set(key, { ...definition, providers: [source.provider] });
     }
   }
-  const servers = [...bySource.values()].sort((left, right) => left.name.localeCompare(right.name));
+  const servers = [...bySource.values()].sort((left, right) => compareTextInsensitive(left.name, right.name));
   const names = new Set(servers.map((server) => server.name));
-  return { servers, skipped: skipped.filter((name) => !names.has(name)).sort((left, right) => left.localeCompare(right)) };
+  return { servers, skipped: skipped.filter((name) => !names.has(name)).sort(compareTextInsensitive) };
 }
 
 /** The scan as the renderer may see it: every value dropped, names kept. */

@@ -230,9 +230,11 @@ function registryRowStatus(
   const statuses = enabled
     .map((server) => ({ server, status: mcpServerStatus(server, registry) }))
     .sort((a, b) => MCP_STATUS_RANK[a.status.kind] - MCP_STATUS_RANK[b.status.kind]);
-  const worst = statuses[0]!.status;
+  const [first] = statuses;
+  if (!first) return { statusKind: "idle" };
+  const worst = first.status;
   // When several accounts are available, the account page names each one.
-  const signIn = statuses.length === 1 && mcpStatusWantsSignIn(worst) ? statuses[0]!.server : undefined;
+  const signIn = statuses.length === 1 && mcpStatusWantsSignIn(worst) ? first.server : undefined;
   const many = enabled.length > 1 ? `${enabled.length} accounts` : null;
   switch (worst.kind) {
     case "connected":
@@ -447,7 +449,6 @@ export function buildUnifiedIntegrationRows({
   const activeMcp = (server: McpRegistryServer) => mcpRegistryState(server, registry.off, {
     machineKey: registry.context.machineKey ?? scopes.thisMachineKey,
     isCloud: registry.context.isCloud,
-    keptSeparate: scopes.thisComputerKeptSeparate,
     projectKeys: registry.context.projectKeys ?? scopes.currentProjectKeys,
     projectAccess: registry.context.projectAccess,
   }) === "on";
@@ -477,8 +478,9 @@ export function buildUnifiedIntegrationRows({
       : null;
 
     const activeHere = enabledList.length > 0;
-    const hereName = list.length > 1 && enabledList.length === 1
-      ? `Here · ${enabledList[0]!.label || enabledList[0]!.name}` : null;
+    const [only] = enabledList;
+    const hereName = list.length > 1 && enabledList.length === 1 && only
+      ? `Here · ${only.label || only.name}` : null;
 
     rows.push({
       key: `vendor:${entry.id}`,

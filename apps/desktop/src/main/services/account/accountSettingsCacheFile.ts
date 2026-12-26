@@ -140,5 +140,5 @@ export function readAccountSettingsLookup(adeHome: string, accountUserId?: strin
 /** One setting's value out of the rows, or `undefined` when there is no such row. */
 export function accountSettingsCacheValue(rows: Record<string, unknown>, scope: string, key: string): unknown {
   const row = rows[`${scope}${ACCOUNT_SETTINGS_KEY_SEPARATOR}${key}`];
-  return isRecord(row) ? row.value : undefined;
+  return isRecord(row) && row.deleted !== true ? row.value : undefined;
 }

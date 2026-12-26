@@ -33,6 +33,7 @@ function accountSettings(sync: (rows: Map<string, unknown>) => Promise<"ready" |
       rows.set(`${scope}\u0000${key}`, value);
       return true;
     },
+    remove: (scope, key) => rows.delete(`${scope}\u0000${key}`),
     sync: () => sync(rows),
   };
   return { rows, store };
@@ -210,6 +211,14 @@ describe("mcp_registry for agents", () => {
     const approve = personApproves(refusals, {
       [MCP_SERVER_PROJECT_QUESTION_ID]: ["project"], [MCP_SERVER_COMPUTER_QUESTION_ID]: ["machine"],
     });
+    const excluded = { version: 1, mode: "all", selections: { "server.other": [] } };
+    rows.set(projectRow, excluded);
+    await expect(requestMcpServer({
+      ...runtime, requestChatInput: async () => { throw new Error("Must explicitly request another account"); },
+    }, { ...args, another: undefined })).resolves.toMatchObject({ added: false, already: true, existing: "other" });
+    expect(rows.get(projectRow)).toEqual(excluded);
+    expect(rows.get(LIST_KEY)).toEqual([otherMachineServer]);
+    rows.delete(projectRow);
     await expect(requestMcpServer({ ...runtime, requestChatInput: approve }, args))
       .resolves.toMatchObject({ added: true, name: "other-personal" });
     const [first, second] = normalizeMcpRegistry(rows.get(LIST_KEY));

@@ -2,8 +2,7 @@
  * Multi-account detail page for any direct vendor MCP server in DAEX's
  * catalogue (Sentry, Supabase, Stripe, Notion, PostHog, Cloudflare, Trello, …).
  *
- * Shares `useNewAccountDraft`, `IntegrationScopeRows`, and `IntegrationAccountHeader`
- * with `ComposioAppPage`.
+ * Uses the same account setup and access controls as custom MCP servers.
  */
 
 import { useEffect, useMemo, useState } from "react";
@@ -29,14 +28,13 @@ import { McpAccessEditor } from "../mcp/McpConnectionAccess";
 import { McpServerDialog } from "../mcp/McpServerDialog";
 import { useMcpSignIn } from "../mcp/mcpSignIn";
 import { launchScopeFromContext, type McpRegistryApi } from "../mcp/useMcpRegistry";
-import { mcpServerStatus, mcpServerStatusView, mcpStatusWantsSignIn } from "../mcp/mcpServerStatus";
+import { mcpServerStatus, mcpAccountStatus, mcpStatusWantsSignIn } from "../mcp/mcpServerStatus";
 import type { IntegrationScopesState } from "./useIntegrationScopes";
 import "./integrationPage.css";
 import "./connectApps.css";
 import "../mcp/mcpServers.css";
 import {
   IntegrationAccountHeader,
-  type IntegrationStatusTone,
 } from "./integrationAppShared";
 
 function VendorAccountCard({
@@ -54,6 +52,7 @@ function VendorAccountCard({
 }) {
   const [label, setLabel] = useState(server.label || (server.name === entry.id ? entry.name : server.name));
   const [busy, setBusy] = useState(false);
+  const [editingAccess, setEditingAccess] = useState(false);
   const [editing, setEditing] = useState<McpRegistryServer | null>(null);
   const { signingIn: signingInName, signIn: signInWithToast } = useMcpSignIn({ signIn: registry.signIn });
   const signingIn = signingInName === server.name;
@@ -67,15 +66,7 @@ function VendorAccountCard({
   // "Connected" only after a real handshake (`mcpServerStatus`); a command server is "On".
   const status = mcpServerStatus(server, registry);
   const wantsSignIn = mcpStatusWantsSignIn(status);
-  const statusView = useMemo((): { tone: IntegrationStatusTone; text: string } => {
-    if (!server.enabled) return { tone: "warn", text: "Turned off" };
-    if (state === "off-machine") return { tone: "neutral", text: "Off on this computer" };
-    if (state === "off-project") return { tone: "neutral", text: scopes.currentProject ? `Off in ${scopes.currentProject.name}` : "Limited to selected projects" };
-    if (signingIn) return { tone: "checking", text: "Waiting for sign-in…" };
-    if (isWeb) return { tone: "neutral", text: "On your computers" };
-    const view = mcpServerStatusView(status);
-    return { tone: status.kind === "checking" ? "checking" : view.tone, text: view.detail ? `${view.label}: ${view.detail}` : view.label };
-  }, [isWeb, scopes.currentProject, server.enabled, signingIn, state, status]);
+  const statusView = mcpAccountStatus(state, status, signingIn, isWeb, scopes.currentProject?.name);
 
   const savePatch = async (patch: Partial<McpRegistryServer>) => {
     setBusy(true);
@@ -124,7 +115,7 @@ function VendorAccountCard({
       <IntegrationAccountHeader
         label={label}
         placeholder={entry.name}
-        disabled={busy || signingIn || registry.phase !== "ready"}
+        disabled={editingAccess || busy || signingIn || registry.phase !== "ready"}
         readOnly={isWeb}
         onChangeLabel={setLabel}
         onCommitLabel={commitLabel}
@@ -160,7 +151,7 @@ function VendorAccountCard({
               </Button>
             ) : null}
             {!isWeb ? (
-              <Button size="sm" variant="outline" casing="sentence" disabled={busy || signingIn || registry.phase !== "ready"}
+              <Button size="sm" variant="outline" casing="sentence" disabled={editingAccess || busy || signingIn || registry.phase !== "ready"}
                 onClick={() => setEditing(server)}>Edit connection</Button>
             ) : null}
             {!isWeb ? (
@@ -168,7 +159,7 @@ function VendorAccountCard({
                 size="sm"
                 variant="danger"
                 casing="sentence"
-                disabled={busy || signingIn || registry.phase !== "ready"}
+                disabled={editingAccess || busy || signingIn || registry.phase !== "ready"}
                 onClick={() => void handleDisconnect()}
               >
                 Disconnect
@@ -179,7 +170,7 @@ function VendorAccountCard({
       />
 
       <ModernRows>
-        <McpAccessEditor server={server} registry={registry} scopes={scopes} disabled={busy || signingIn} readOnly={isWeb} />
+        <McpAccessEditor server={server} onDraftChange={setEditingAccess} registry={registry} scopes={scopes} disabled={busy || signingIn} readOnly={isWeb} />
         <ModernRow
           title="Permissions"
           hint={`Direct ${entry.publisher} connector.`}
@@ -281,7 +272,7 @@ export function VendorMcpAppPage({
             registry={registry} scopes={scopes} isWeb={isWeb} />
         ))
       ) : (
-        <McpAccountSetup entry={entry} template={template} registry={registry} scopes={scopes} readOnly={isWeb} />
+        <McpAccountSetup key={entry.id} entry={entry} template={template} registry={registry} scopes={scopes} readOnly={isWeb} />
       )}
 
       <div className="ade-app-footer-row">
@@ -305,7 +296,7 @@ export function VendorMcpAppPage({
       </div>
 
       {adding ? (
-        <McpAccountSetup entry={entry} template={template} registry={registry} scopes={scopes} onClose={() => setAdding(false)} />
+        <McpAccountSetup key={entry.id} entry={entry} template={template} registry={registry} scopes={scopes} onClose={() => setAdding(false)} />
       ) : null}
     </div>
   );

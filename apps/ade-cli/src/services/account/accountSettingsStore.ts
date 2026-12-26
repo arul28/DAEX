@@ -423,6 +423,29 @@ export function createAccountSettingsStore(args: {
     }
   };
 
+  // A rollback can need to delete a row that didn't exist before the edit.
+  // Apply the same comparison to sets and tombstones, inside the mutation.
+  function changeSetting(
+    scope: string, key: string, options: AccountSettingsWriteOptions | undefined,
+    mutate: Parameters<typeof cache.mutate>[0],
+  ): boolean {
+    try {
+      const written = cache.mutate((current, queue) => {
+        if (options?.expectedValue !== undefined) {
+          const before = current.rows[cacheKey(scope, key)];
+          const previous = before?.deleted ? null : before?.value ?? null;
+          if (JSON.stringify(previous) !== JSON.stringify(options.expectedValue)) throw EXPECTED_VALUE_MISMATCH;
+        }
+        mutate(current, queue);
+      }, { expectedAccountUserId: options?.expectedAccountUserId });
+      if (written) noteLocalChange(scope, key);
+      return written;
+    } catch (error) {
+      if (error === EXPECTED_VALUE_MISMATCH) return false;
+      throw error;
+    }
+  }
+
   return {
     /** The whole cached view, optionally narrowed to one scope. */
     list(scope?: string): AccountSettingRecord[] {
@@ -477,44 +500,30 @@ export function createAccountSettingsStore(args: {
       options?: AccountSettingsWriteOptions,
     ): boolean {
       const composite = cacheKey(scope, key);
-      let written: boolean;
-      try {
-        written = cache.mutate((current, queue) => {
-          const before = current.rows[composite];
-          if (options?.expectedValue !== undefined) {
-            const previous = before?.deleted ? null : before?.value ?? null;
-            if (JSON.stringify(previous) !== JSON.stringify(options.expectedValue)) {
-              throw EXPECTED_VALUE_MISMATCH;
+      return changeSetting(scope, key, options, (current, queue) => {
+        const before = current.rows[composite];
+        const changedAt = new Date(now()).toISOString();
+        const last: LastOnAccount = key === LANE_TEMPLATES_KEY
+          ? {
+              ...lastOnAccount(current, scope, key),
+              times: editedLaneTemplateTimes(value, before, changedAt),
             }
-          }
-          const changedAt = new Date(now()).toISOString();
-          const last: LastOnAccount = key === LANE_TEMPLATES_KEY
-            ? {
-                ...lastOnAccount(current, scope, key),
-                times: editedLaneTemplateTimes(value, before, changedAt),
-              }
-            : {};
-          current.rows[composite] = {
-            value,
-            // Provisional until the relay stamps it. Marked with the local clock so
-            // a later pull, whose stamps come from the Worker, always wins a tie.
-            updatedAt: changedAt,
-            changedAt,
-            writerDeviceId: args.getDeviceId?.() ?? null,
-            ...(last.times ? { times: last.times } : {}),
-          };
-          queue({ scope, key, value, deleted: false, changedAt, ...last });
-        }, { expectedAccountUserId: options?.expectedAccountUserId });
-      } catch (error) {
-        if (error === EXPECTED_VALUE_MISMATCH) return false;
-        throw error;
-      }
-      if (written) noteLocalChange(scope, key);
-      return written;
+          : {};
+        current.rows[composite] = {
+          value,
+          // Provisional until the relay stamps it. Marked with the local clock so
+          // a later pull, whose stamps come from the Worker, always wins a tie.
+          updatedAt: changedAt,
+          changedAt,
+          writerDeviceId: args.getDeviceId?.() ?? null,
+          ...(last.times ? { times: last.times } : {}),
+        };
+        queue({ scope, key, value, deleted: false, changedAt, ...last });
+      });
     },
 
     remove(scope: string, key: string, options?: AccountSettingsWriteOptions): boolean {
-      const removed = cache.mutate((current, queue) => {
+      return changeSetting(scope, key, options, (current, queue) => {
         // Keep a tombstone rather than dropping the row, for the same reason the
         // vault store does: a dropped row leaves nothing for a stale page from a
         // pre-delete cursor to lose against, so the key comes back.
@@ -533,9 +542,7 @@ export function createAccountSettingsStore(args: {
           deleted: true,
           changedAt: new Date(now()).toISOString(),
         });
-      }, { expectedAccountUserId: options?.expectedAccountUserId });
-      if (removed) noteLocalChange(scope, key);
-      return removed;
+      });
     },
 
     /**

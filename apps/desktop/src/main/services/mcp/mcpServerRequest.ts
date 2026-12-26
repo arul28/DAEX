@@ -96,6 +96,7 @@ const MCP_SERVER_ADDED_NEXT = "Added. Ask the person to press Refresh chat to lo
 export type McpRegistrySettingsStore = {
   get(scope: string, key: string): unknown;
   set(scope: string, key: string, value: unknown, options?: { expectedValue?: unknown }): boolean;
+  remove(scope: string, key: string, options?: { expectedValue?: unknown }): boolean;
   /** Pull the account's rows into the local cache. */
   sync?(): Promise<"ready" | "unavailable" | "failed">;
 };
@@ -204,20 +205,20 @@ function readRegistry(deps: McpServerRequestDeps): {
       live: false,
     };
   }
-  const projectOff = [...new Set([context.repoScope, ...context.projectKeys ?? []])]
+  const { settings } = deps;
+  const projectOff = [...new Set([context.repoScope, ...context.projectKeys ?? [], ...context.unprovenProjectKeys ?? []])]
     .filter((key): key is string => !!key && key.startsWith("repo:"))
-    .map((key) => deps.settings!.get(key, MCP_OFF_SETTING_KEY))
+    .map((key) => settings.get(key, MCP_OFF_SETTING_KEY))
     .find((value) => value != null);
   return {
     servers: normalizeMcpRegistry(deps.settings.get(ACCOUNT_SCOPE_ALL, MCP_SERVERS_SETTING_KEY)),
     off: {
       machine: context.deviceOffKey ? normalizeMcpOffList(deps.settings.get(ACCOUNT_SCOPE_ALL, context.deviceOffKey)) : [],
-      project: projectOff == null ? context.cached?.off.project ?? [] : normalizeMcpOffList(projectOff),
+      project: normalizeMcpOffList(projectOff),
     },
     context: {
       ...context,
-      projectAccess: readMcpProjectAccess((scope, key) => deps.settings!.get(scope, key), context.projectKeys ?? [])
-        ?? context.projectAccess,
+      projectAccess: readMcpProjectAccess((scope, key) => settings.get(scope, key), context.projectKeys ?? [], context.unprovenProjectKeys),
     },
     live: true,
   };
@@ -563,7 +564,7 @@ export async function requestMcpServer(
     const active = servers.filter((s) => sameMcpServerTarget(s, proposal.server) && mcpRegistryState(s, off, context) === "on");
     const available = findSameMcpServer(active, proposal.server);
     if (available) return already(available, name);
-    if (!target || !context.projectKeys?.some((key) => mcpAccessRow(key))) return already(match, name, false);
+    return already(match, name, false);
   }
   const additional = Boolean(another || accounts.length);
   if (additional) {
@@ -711,6 +712,9 @@ async function askToAdd(
     const saved = await registerMcpConnection({
       store: {
         get: async (row) => current.settings.get(row.scope, row.key),
+        remove: async (row, expectedValue) => {
+          if (!current.settings.remove(row.scope, row.key, { expectedValue })) throw new Error(MCP_EDIT_CONFLICT);
+        },
         set: async (row, value, expectedValue) => {
           if (!current.settings.set(row.scope, row.key, value, { expectedValue })) throw new Error(MCP_EDIT_CONFLICT);
         },
@@ -719,7 +723,8 @@ async function askToAdd(
       reviewedServers: snapshot.servers,
       reservationId: server.connectionId,
       choice: here && (additional || access.restricted) ? {
-        projectKey: here, previous, keep: projects === "both" ? existing.map(mcpConnectionId) : [],
+        projectKey: here, aliases: keys.filter((key) => key !== here), unproven: context.unprovenProjectKeys,
+        previous, keep: projects === "both" ? existing.map(mcpConnectionId) : [],
       } : undefined,
       prepare: proposal.source === "imported" || asked.length ? async (reserved) => {
         if (proposal.source === "imported") {
@@ -760,7 +765,7 @@ async function askToAdd(
         .filter((secret) => !secret.copied && !typed.has(secret.questionId))
         .map((secret) => secret.name),
       next: mcpRegistryState(saved, current.off, {
-        ...context, projectAccess: readMcpProjectAccess((scope, key) => current.settings.get(scope, key), keys) ?? previous,
+        ...context, projectAccess: readMcpProjectAccess((scope, key) => current.settings.get(scope, key), keys, context.unprovenProjectKeys),
       }) !== "on" ? "Saved to the account. This project or computer has no access to this connection."
         : browserSignIn ? "Saved. The person must finish signing in before refreshing this chat." : MCP_SERVER_ADDED_NEXT,
     };

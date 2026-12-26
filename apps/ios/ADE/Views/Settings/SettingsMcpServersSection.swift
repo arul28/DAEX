@@ -3,9 +3,26 @@ import SwiftUI
 /// Settings › Integrations › MCP servers section on iOS.
 /// Works directly against the account push-relay (no computer needs to be awake)
 /// and opens the unified `SettingsMcpDetailPage` for every server.
-struct SettingsMcpServersSection: View {
+struct AccountMcpServersSection: View {
   let syncService: SyncService
-  @ObservedObject var store: McpRegistryStore
+  let store: McpRegistryStore?
+  @ObservedObject private var account = AccountService.shared
+
+  var body: some View {
+    SettingsMcpServersSection(syncService: syncService, store: store)
+      .id(account.currentPairingAuthorization?.generation)
+  }
+}
+
+private struct SettingsMcpServersSection: View {
+  let syncService: SyncService
+  @StateObject private var store: McpRegistryStore
+
+  init(syncService: SyncService, store: McpRegistryStore?) {
+    self.syncService = syncService
+    _store = StateObject(wrappedValue: store ?? McpRegistryStore.sharedForCurrentAccount())
+  }
+
   @ObservedObject private var account = AccountService.shared
   @ObservedObject private var accountProjects = AccountProjectStore.shared
   @State private var searchQuery = ""
@@ -48,7 +65,7 @@ struct SettingsMcpServersSection: View {
       symbol: "puzzlepiece.extension",
       tint: .violet,
       trailing: {
-        if store.phase == .ready {
+        if store.phase == .ready && store.settings.canWrite {
           Button {
             showingAdd = true
           } label: {
@@ -112,6 +129,13 @@ struct SettingsMcpServersSection: View {
         }
       }
     }
+    .task { await store.load() }
+    .task {
+      #if DEBUG
+      if store.previewProjects != nil { return }
+      #endif
+      accountProjects.refreshIfStale()
+    }
     .sheet(isPresented: $showingAdd) {
       SettingsMcpAddEditSheet(
         mode: .create,
@@ -136,6 +160,7 @@ struct SettingsMcpServersSection: View {
           showingAdd = true
         }
         .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
+        .disabled(!store.settings.canWrite)
       }
       .padding(ADEKit.inset)
     }
@@ -254,6 +279,7 @@ struct SettingsProjectDetailPage: View {
   @ObservedObject private var projectStore = AccountProjectStore.shared
   @ObservedObject private var account = AccountService.shared
   @StateObject private var mcpStore: McpRegistryStore
+  @State private var previewKey = ""
   @State private var showingLocation = false
   @State private var snapshot: McpProjectSnapshot?
   @State private var draft = McpProjectAccess.defaultAccess
@@ -269,6 +295,9 @@ struct SettingsProjectDetailPage: View {
   }
 
   private var project: AccountProject? {
+    #if DEBUG
+    if let projects = mcpStore.previewProjects { return projects.first { $0.id == projectId } }
+    #endif
     let resolvedId = projectStore.mergedTargets[projectId] ?? projectId
     return projectStore.liveProjects.first { $0.id == resolvedId }
   }
@@ -282,7 +311,9 @@ struct SettingsProjectDetailPage: View {
 
   var body: some View {
     Group {
-      if let project {
+      if !mcpStore.isCurrent {
+        ADESettingsPage(title: "Project") { ADESettingsNotice(message: "Reopen this project in your current account.", tone: .neutral) }
+      } else if let project {
         projectBody(project)
       } else {
         ADESettingsPage(title: "Project") {
@@ -290,8 +321,10 @@ struct SettingsProjectDetailPage: View {
         }
       }
     }
-    .task(id: project?.mcpPrimaryScopeKey) {
-      if let project { await reload(project) }
+    .task(id: project?.mcpReadAccessRows) {
+      guard let project, mcpStore.isCurrent else { return }
+      if let snapshot, draft != snapshot.access, snapshot.revisions.map(\.row) == mcpStore.settings.project(project).revisions.map(\.row) { return }
+      await reload(project)
     }
     .sheet(isPresented: $showingLocation) {
       ProjectLocationScreen(projectId: project?.id ?? projectId)
@@ -333,7 +366,7 @@ struct SettingsProjectDetailPage: View {
 
       ADESettingsSection(
         "\(Brand.name) MCP connections",
-        hint: "Choose which accounts agents can use in this project. Each connection’s computer limits still apply.",
+        hint: "Choose which accounts agents can use here. Preview checks access rules only. Sign-ins and installed commands may differ.",
         symbol: "puzzlepiece.extension", tint: .violet
       ) {
         if let accessError {
@@ -345,10 +378,33 @@ struct SettingsProjectDetailPage: View {
           ADESettingsRows { ADESettingsLoadingRow(title: "Loading connections…") }
         } else if let snapshot {
           let groups = McpRegistryStore.serviceGroups(snapshot)
+          if !mcpStore.settings.canWrite {
+            ADESettingsNotice(message: McpRegistryClientError.unsupported.userMessage, tone: .neutral)
+          }
+          if let preview = previewMachine {
+            ADESettingsRows {
+              Menu {
+                ForEach(machines) { machine in
+                  Button { previewKey = machine.key } label: {
+                    if machine.key == preview.key { Label(machine.name, systemImage: "checkmark") }
+                    else { Text(machine.name) }
+                  }
+                }
+              } label: {
+                ADESettingsRow(title: "Preview on", hint: preview.name, symbol: preview.symbol, tint: .violet) {
+                  Image(systemName: "chevron.up.chevron.down").font(.footnote.weight(.semibold))
+                }
+                .multilineTextAlignment(.leading)
+                .contentShape(Rectangle())
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Preview on " + preview.name)
+              }
+            }
+          }
           if project.mcpAccessRow != nil {
-            projectRule
+            projectRule.disabled(!mcpStore.settings.canWrite)
           } else {
-            ADESettingsNotice(message: "Sync this folder to your account to choose connections.", tone: .neutral)
+            ADESettingsNotice(message: "Publish this project to choose connections.", tone: .neutral)
           }
           if groups.isEmpty {
             ADESettingsRows {
@@ -357,7 +413,7 @@ struct SettingsProjectDetailPage: View {
           }
           ForEach(groups) { group in
             serviceCard(group, project: project, snapshot: snapshot)
-              .disabled(project.mcpAccessRow == nil || mcpStore.saving)
+              .disabled(project.mcpAccessRow == nil || mcpStore.saving || !mcpStore.settings.canWrite)
           }
         }
       }
@@ -381,13 +437,13 @@ struct SettingsProjectDetailPage: View {
               guard !Task.isCancelled else { return }
               accessError = error
               if error == nil {
-                self.snapshot = McpProjectSnapshot(servers: snapshot.servers, access: change, off: snapshot.off)
+                await reload(project)
               }
             }
           }
           .buttonStyle(.borderedProminent)
         }
-        .disabled(mcpStore.saving || loading)
+        .disabled(mcpStore.saving || loading || !mcpStore.settings.canWrite)
         .padding()
         .background(.regularMaterial)
       }
@@ -431,6 +487,26 @@ struct SettingsProjectDetailPage: View {
     }
   }
 
+  private var previewMachine: IntegrationMachineOption? {
+    let options = machines
+    return options.first { $0.key == previewKey } ?? options.first
+  }
+
+  private func accessSummary(
+    _ server: McpRegistryServerItem, snapshot: McpProjectSnapshot, selected: Bool,
+    eligible: Bool, preview: IntegrationMachineOption?
+  ) -> String {
+    if !eligible { return "Excluded in the connection’s settings" }
+    if !server.enabled { return "Paused across your account" }
+    if !selected { return "Off here" }
+    guard let machine = preview else { return server.effectiveWhere.summary(machines: machines) }
+    let disabled = machine.deviceId.map {
+      snapshot.deviceOff[McpAccessRow(scope: "all", key: "device.\($0).mcp.off")]?.contains(server.name) == true
+    } ?? false
+    return !disabled && server.effectiveWhere.allowsMachine(machine)
+      ? "Allowed on \(machine.name)" : "Off on \(machine.name)"
+  }
+
   private func serviceCard(
     _ group: McpServiceGroup, project: AccountProject, snapshot: McpProjectSnapshot
   ) -> some View {
@@ -439,15 +515,15 @@ struct SettingsProjectDetailPage: View {
     let ids = explicit ?? group.servers.filter {
       snapshot.includes($0, keys: keys) && draft.allowsConnection($0, projectKeys: keys)
     }.map(\.effectiveConnectionId)
-    let missing = ids.contains { id in !snapshot.servers.contains { $0.effectiveConnectionId == id } }
-    let options = machines
+    let missing = ids.contains { id in !group.servers.contains { $0.effectiveConnectionId == id } }
+    let preview = previewMachine
 
+    let single = group.servers.count == 1 && !missing
+    let rule = explicit == nil ? "Following project rule" : ids.isEmpty ? "Off for this project" : "Only selected accounts"
     return ADESettingsRows {
-      ADESettingsRow(
-        group.displayName,
-        hint: explicit == nil ? "Following project rule" : ids.isEmpty ? "Off for this project" : "Only selected accounts",
-        symbol: "puzzlepiece.extension", tint: .violet
-      )
+      if !single {
+        ADESettingsRow(group.displayName, hint: rule, symbol: "puzzlepiece.extension", tint: .violet)
+      }
       if missing {
         ADESettingsRow(
           "Selected account removed",
@@ -459,13 +535,18 @@ struct SettingsProjectDetailPage: View {
         let id = server.effectiveConnectionId
         let selected = ids.contains(id)
         let eligible = snapshot.includes(server, keys: keys)
-        let hint = !eligible ? "Excluded in the connection’s settings" : !server.enabled
-          ? "Paused across your account" : server.effectiveWhere.summary(machines: options)
+        let hint = accessSummary(server, snapshot: snapshot, selected: selected, eligible: eligible, preview: preview)
+        let label = server.accountDisplayLabel
+        let name = single && group.displayName.localizedCaseInsensitiveCompare(label) != .orderedSame
+          ? "\(group.displayName) · \(label)" : label
         Button {
           let next = selected ? ids.filter { $0 != id } : ids + [id]
           draft = draft.selectingAccounts(service: group.serviceKey, ids: next)
         } label: {
-          ADESettingsRow(title: server.accountDisplayLabel, hint: hint) {
+          ADESettingsRow(
+            title: name, hint: single && explicit == nil ? "\(hint) · Project rule" : hint,
+            symbol: single ? "puzzlepiece.extension" : nil, tint: .violet
+          ) {
             Image(systemName: selected ? "checkmark.circle.fill" : "circle")
               .font(.system(size: 20))
               .foregroundStyle(selected ? ADEColor.accent : ADEColor.textMuted)
@@ -475,6 +556,27 @@ struct SettingsProjectDetailPage: View {
         .buttonStyle(ADEKitRowButtonStyle())
         .accessibilityValue(selected ? "Selected" : "Not selected")
         .disabled(!selected && !eligible)
+        HStack {
+          Button(single ? "Only this account" : "Use only") {
+            draft = draft.selectingAccounts(service: group.serviceKey, ids: [id])
+          }
+          .accessibilityLabel("Use only \(server.accountDisplayLabel)")
+          .disabled(!eligible || explicit == [id])
+          Spacer()
+          NavigationLink("Manage") {
+            SettingsMcpDetailPage(serverName: server.name, syncService: syncService, store: mcpStore)
+          }
+          .disabled(draft != snapshot.access)
+          .accessibilityLabel("Manage \(server.accountDisplayLabel)")
+        }
+        .padding(.horizontal, ADEKit.inset)
+        .font(.subheadline.weight(.medium))
+        .frame(minHeight: 44)
+      }
+      if !single && !group.servers.isEmpty && explicit != [] {
+        ADESettingsActionRow(title: "Turn off here") {
+          draft = draft.selectingAccounts(service: group.serviceKey, ids: [])
+        }
       }
       if explicit != nil {
         ADESettingsActionRow(title: "Follow project rule") {

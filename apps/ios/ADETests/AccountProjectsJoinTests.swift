@@ -27,7 +27,7 @@ final class AccountProjectsJoinTests: XCTestCase {
     let before = try await store.projectSettings(for: storeProject)
     let error = await store.saveServer(
       personal, secrets: [McpSecretDraft(field: .header, name: "Authorization", value: "personal-example")],
-      editing: nil, replacingIn: storeProject, confirmedAccounts: [work.effectiveConnectionId]
+      editing: nil, replacingIn: storeProject, confirmedAccounts: [work], reviewedProject: before
     )
     XCTAssertNil(error)
     XCTAssertTrue(store.hasSavedAuthHeader(for: personal))
@@ -47,10 +47,47 @@ final class AccountProjectsJoinTests: XCTestCase {
     var replacement = personal
     replacement.connectionId = "id-replacement"
     XCTAssertFalse(store.hasSavedAuthHeader(for: replacement))
-    try await client.writeServers([work, replacement], pin: nil, fence: client.currentAccountFence())
+    let current = try await client.readSettings(fence: client.currentAccountFence())
+    try await client.writeSettings(servers: [work, replacement], pin: nil,
+                                   expected: current.comparedRows(), fence: client.currentAccountFence())
     let after = try await store.projectSettings(for: storeProject)
     XCTAssertFalse(after.access.allowsConnection(work, projectKeys: storeProject.mcpScopeKeys))
     XCTAssertFalse(after.access.allowsConnection(replacement, projectKeys: storeProject.mcpScopeKeys))
+
+    // Old editors cannot update the sign-in that took over the same name.
+    var paused = personal
+    paused.enabled = false
+    let stale = await store.saveServer(paused, secrets: [], editing: personal)
+    XCTAssertNotNil(stale)
+    XCTAssertEqual(store.server(named: personal.name), replacement)
+    client.accountFence = "next-account"
+    let switched = await store.removeServer(work)
+    XCTAssertFalse(switched)
+    let unchanged = try await client.readSettings(fence: client.currentAccountFence())
+    XCTAssertEqual(unchanged.servers, [work, replacement])
+    XCTAssertEqual(unchanged.project(storeProject).access, after.access)
+  }
+  @MainActor
+  func testMcpDestinationChangeRetriesOnlyTheOldAccountsSignInCleanup() async throws {
+    let original = try XCTUnwrap(McpRegistryServerItem(json: [
+      "name": "errors", "url": "https://old.example/mcp", "transport": "http",
+      "connectionId": "original", "enabled": true,
+    ]))
+    let token = McpRegistryServerItem.oauthTokenKey(server: original.vaultSlot)
+    let marker = McpRegistryServerItem.oauthRequiredKey(server: original.vaultSlot)
+    let unrelated = McpRegistryServerItem.oauthTokenKey(server: "another")
+    let client = PreviewMcpRegistryClient(servers: [original], vaultKeys: [token, marker, unrelated])
+    let store = McpRegistryStore(client: client)
+    var moved = original
+    moved.url = "https://new.example/mcp"
+    client.failNextVaultDelete = true
+    let error = await store.saveServer(moved, secrets: [], editing: original)
+    XCTAssertNil(error)
+    XCTAssertEqual(store.retryCredentialsFor?.url, moved.url)
+    await store.retryCredentialUpdate()
+    let keys = try await client.listSecretVaultKeys(fence: client.currentAccountFence())
+    XCTAssertEqual(keys, [unrelated])
+    XCTAssertNil(store.retryCredentialsFor)
   }
   #endif
 

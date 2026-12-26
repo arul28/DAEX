@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { accountReadStamp, isAccountReadCurrent } from "../../../state/accountScopedStorage";
 import { useAccountUserId } from "../../../lib/account";
 import { isAdeAvailable } from "../../../lib/adeAvailability";
+import { captureProblem } from "../../../../shared/sentry/capture";
 import { plainErrorText } from "../../../lib/plainError";
 import type { AccountSettingRow } from "../../../../shared/types/accountSettings";
 import {
@@ -30,7 +32,7 @@ export function indexMcpSettings(rows: readonly AccountSettingRow[]) {
   return {
     get, rawServers,
     servers: normalizeMcpRegistry(rawServers).filter((server) => !isPendingMcpRegistration(server)),
-    access: (keys: readonly string[]) => readMcpProjectAccess(get, keys) ?? DEFAULT_MCP_PROJECT_ACCESS,
+    access: (keys: readonly string[], unproven?: readonly string[]) => readMcpProjectAccess(get, keys, unproven) ?? DEFAULT_MCP_PROJECT_ACCESS,
     off: (keys: readonly string[]) => {
       for (const key of keys) {
         const value = get(key, MCP_OFF_SETTING_KEY);
@@ -54,18 +56,21 @@ async function readProjectMcpSettings() {
 export function useProjectMcpSettings() {
   const owner = useAccountUserId();
   const generation = useRef(0);
+  const invalidate = useCallback(() => { generation.current += 1; }, []);
   const [snapshot, setSnapshot] = useState<{ owner: string | null; index: McpSettingsIndex } | null>(null);
   const index = snapshot?.owner === owner ? snapshot.index : null;
   const [error, setError] = useState<string | null>(null);
   const refresh = useCallback(async () => {
+    const stamp = accountReadStamp();
     const request = ++generation.current;
     try {
       const latest = await readProjectMcpSettings();
-      if (generation.current !== request) return;
+      if (generation.current !== request || !isAccountReadCurrent(stamp)) return;
       setSnapshot({ owner, index: latest });
       setError(null);
     } catch (cause) {
-      if (generation.current !== request) return;
+      if (generation.current !== request || !isAccountReadCurrent(stamp)) return;
+      captureProblem("mcp_project_read_failed", { fingerprint: ["mcp_registry", "project_read"] });
       setError(plainErrorText(cause, "Couldn’t read project connections."));
     }
   }, [owner]);
@@ -79,22 +84,24 @@ export function useProjectMcpSettings() {
       clearTimeout(timer);
       timer = setTimeout(() => void refresh(), 200);
     });
-    return () => { generation.current++; clearTimeout(timer); if (typeof stop === "function") stop(); };
-  }, [owner, refresh]);
+    return () => { invalidate(); clearTimeout(timer); if (typeof stop === "function") stop(); };
+  }, [invalidate, owner, refresh]);
   const save = async (projectKeys: readonly string[], access: McpProjectAccess, original: McpSettingsIndex) => {
+    const stamp = accountReadStamp();
     const row = mcpAccessRow(projectKeys[0] ?? "");
-    if (!row) throw new Error("Sync this project to your account before choosing connections.");
+    if (!row) throw new Error("Publish this project before choosing connections.");
     // Do not commit a draft made against renamed/removed accounts or an
     // inherited rule that changed on another machine. The conditional write
     // below also guards the primary row during the final settings round trip.
     const latest = await readProjectMcpSettings();
+    if (!isAccountReadCurrent(stamp)) throw new Error(MCP_EDIT_CONFLICT);
     if (JSON.stringify(original.servers) !== JSON.stringify(latest.servers)
       || JSON.stringify(original.access(projectKeys)) !== JSON.stringify(latest.access(projectKeys))) {
       await refresh();
       throw new Error(MCP_EDIT_CONFLICT);
     }
     await mcpSettingsStore(owner).set(row, access, original.get(row.scope, row.key));
-    await refresh();
+    if (isAccountReadCurrent(stamp)) await refresh();
   };
   return { owner, index, error, refresh, save };
 }

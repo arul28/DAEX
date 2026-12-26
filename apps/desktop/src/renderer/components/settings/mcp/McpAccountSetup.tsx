@@ -4,16 +4,14 @@ import { BRAND } from "../../../../shared/brand";
 import { mcpCatalogueSecretValue, mcpCatalogueServer, type McpCatalogueEntry } from "../../../../shared/mcpCatalogue";
 import { mcpServiceKey } from "../../../../shared/mcpProjectAccess";
 import { nextUniqueMcpServerName, type McpRegistryServer } from "../../../../shared/mcpRegistry";
-import {
-  normalizeProjectsScope, normalizeWhereScope, type ProjectsScope,
-} from "../../../../shared/whereScope";
+import type { WhereScope, ProjectsScope } from "../../../../shared/whereScope";
 import { openExternalUrl } from "../../../lib/openExternal";
 import { showToast } from "../../app/toast/toastStore";
 import { Button } from "../../ui/Button";
 import { Dialog } from "../../ui/dialog";
 import { Banner } from "../../ui/notice";
 import { ModernRow, ModernRows, ModernSection } from "../primitives";
-import { IntegrationScopeRows, useNewAccountDraft } from "../integrations/integrationAppShared";
+import { accountLabelHints, IntegrationScopeRows } from "../integrations/integrationAppShared";
 import type { IntegrationScopesState } from "../integrations/useIntegrationScopes";
 import { McpProjectExceptions, useMcpAccountChoice } from "./McpConnectionAccess";
 import { mcpServerStatus, mcpStatusWantsSignIn } from "./mcpServerStatus";
@@ -39,24 +37,19 @@ export function McpAccountSetup({ entry, template, scopes, registry, onClose, on
   const baseName = entry?.id ?? template.groupId ?? template.name;
   const title = entry?.name ?? baseName;
   const accounts = useMemo(() => registry.servers.filter((server) => mcpServiceKey(server) === service), [registry.servers, service]);
-  const draft = useNewAccountDraft({
-    resetKey: service, appName: title, scopes, defaultScopeKind: "all_projects",
-    accounts: accounts.map((server) => ({
-      displayName: server.label || server.name, active: server.enabled,
-      where: normalizeWhereScope(server.where), projects: normalizeProjectsScope(server.projects),
-    })),
-  });
+  const [accountName, setAccountName] = useState("");
+  const [chosenWhere, setWhere] = useState<WhereScope | null>(null);
+  const { suggestedPlaceholder, duplicateNameError: duplicate } = accountLabelHints(
+    accounts.map((server) => server.label || server.name), accountName,
+  );
   const [override, setOverride] = useState<ProjectsScope | null>(null);
   const [values, setValues] = useState<Record<string, string>>({});
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const abort = useRef<AbortController | null>(null);
-  const where = draft.preWhere;
-  const projects: ProjectsScope = override ?? (additional && scopes.currentProject
-    ? { mode: "only", projects: [scopes.currentProject.key], personalChats: false }
-    : draft.preProjects);
-  const label = draft.addLabel.trim();
-  const duplicate = draft.duplicateNameError;
+  const where = chosenWhere ?? scopes.defaultWhereForNewConnection();
+  const projects = override ?? scopes.defaultProjectsForApp(additional ? "current_project" : "all_projects");
+  const label = accountName.trim();
   const command = template.transport === "stdio";
   const specs = entry?.secrets ?? (command ? template.envNames : template.headerNames).map((name) => ({ name, label: name }));
   // A plain URL does not imply OAuth. Follow the original account's
@@ -83,7 +76,7 @@ export function McpAccountSetup({ entry, template, scopes, registry, onClose, on
       : { ...template, name, label, groupId: baseName, enabled: true, where, projects };
     const secrets: McpSecretValue[] = specs.map((spec) => ({
       name: spec.name, field: command ? "env" : "header",
-      value: mcpCatalogueSecretValue(entry ?? null, spec.name, values[spec.name]!.trim()),
+      value: mcpCatalogueSecretValue(entry ?? null, spec.name, values[spec.name]?.trim() ?? ""),
     }));
     const controller = new AbortController();
     abort.current = controller;
@@ -135,15 +128,15 @@ export function McpAccountSetup({ entry, template, scopes, registry, onClose, on
       <ModernRows>
         <ModernRow title="Account name" hint={duplicate || (additional ? "Give this account a distinct name." : "Optional. Helps tell accounts apart.")}
           control={(
-            <input type="text" className="kit-input" data-ph-mask="" data-size="sm" maxLength={80} value={draft.addLabel}
-              placeholder={additional ? draft.suggestedPlaceholder : title} aria-label="Account name"
-              aria-invalid={Boolean(duplicate)} disabled={locked} onChange={(event) => draft.setAddLabel(event.target.value)} />
+            <input type="text" className="kit-input" data-ph-mask="" data-size="sm" maxLength={80} value={accountName}
+              placeholder={additional ? suggestedPlaceholder : title} aria-label="Account name"
+              aria-invalid={Boolean(duplicate)} disabled={locked} onChange={(event) => setAccountName(event.target.value)} />
           )}
         />
         <IntegrationScopeRows where={where} projects={projects} scopes={scopes} disabled={locked} inDialog={additional}
           hidePersonalChats defaultScopeKind="all_projects" appName={title}
           readOnlyHint={readOnly ? "Set on your computer." : null}
-          onChangeWhere={draft.setPreWhere}
+          onChangeWhere={setWhere}
           onChangeProjects={setOverride}
         />
         {!review.choice ? (

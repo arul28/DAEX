@@ -45,7 +45,7 @@ export const MCP_SECRET_VAULT_KIND = "secret";
 
 export const MCP_REGISTRY_LABEL_MAX_LENGTH = 80;
 
-const MCP_REGISTRY_LIMITS = {
+export const MCP_REGISTRY_LIMITS = {
   maxServers: 32,
   maxNameLength: 64,
   maxFieldNameLength: 128,
@@ -505,7 +505,7 @@ export function expectsMcpBrowserSignIn(server: McpRegistrySignInServer): boolea
  * never held back, and its refusal is a wrong key, not a sign-in DAEX can do.
  */
 export function mcpOwnAuthHeaderHeld(
-  server: Pick<McpRegistryServer, "name" | "headerNames">,
+  server: Pick<McpRegistryServer, "name" | "headerNames" | "connectionId">,
   secret: (vaultKey: string) => string | null,
 ): boolean {
   return server.headerNames.some((name) => isMcpAuthHeaderName(name) && secret(mcpSecretVaultKey(server, "header", name)) != null);

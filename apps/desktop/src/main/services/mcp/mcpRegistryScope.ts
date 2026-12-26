@@ -18,7 +18,6 @@ export function readScopedMcpRegistry(args: {
   const launchScope: McpLaunchScope = {
     machineKey: context.machineKey ?? null,
     isCloud: context.isCloud === true,
-    keptSeparate: context.keptSeparate,
     projectAccess: scoutScope ? scoutScope.projectAccess : context.projectAccess,
     projectKeys: scoutScope ? scoutScope.projectKeys : (context.projectKeys ?? []),
     isPersonalChat: scoutScope ? scoutScope.isPersonalChat : args.isPersonalChat === true,

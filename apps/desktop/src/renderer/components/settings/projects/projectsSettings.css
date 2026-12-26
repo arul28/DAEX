@@ -137,7 +137,6 @@
   z-index: 1;
   overflow-wrap: anywhere;
 }
-.ade-project-mcp-actions > [role="alert"] { color: var(--color-danger); }
 @container (max-width: 510px) {
   .ade-projects-row-count { display: none; }
   .ade-projects-row-summary { min-width: 0; }

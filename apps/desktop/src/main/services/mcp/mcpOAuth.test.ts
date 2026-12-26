@@ -694,6 +694,11 @@ describe("MCP sign-in renewal across machines", () => {
       .toEqual({ registryConfigured: true, unmatched: true });
     expect(await resolve(URL_, { serverName: "sentry-personal", isPersonalChat: true }))
       .toEqual({ registryConfigured: true, serverName: "sentry-personal", off: true });
+    const personalChat = { isPersonalChat: true, expected: { accountUserId: null } };
+    expect(await resolve(URL_, { ...personalChat, serverName: "sentry-personal" }))
+      .toMatchObject({ registryConfigured: true, accessToken: "at-personal" });
+    expect(await resolve(URL_, { ...personalChat, serverName: "sentry-alpha" }))
+      .toEqual({ registryConfigured: true, serverName: "sentry-alpha", off: true });
     const lookup = await resolve(URL_, { serverName: "sentry-personal", projectRoot: betaDir });
     expect(lookup).toMatchObject({ registryConfigured: true, accessToken: "at-personal" });
     expect(lookup.off).toBeUndefined();

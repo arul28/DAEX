@@ -15,7 +15,7 @@
 
 import type { ConnectProviderId } from "./integrationConnect";
 import type { McpRegistryServer, McpRegistryTransport } from "./mcpRegistry";
-import type { DefaultAppProjectScope, ProjectsScope, WhereScope } from "./whereScope";
+import type { ProjectsScope, WhereScope } from "./whereScope";
 import { mcpCatalogueIdentity } from "./mcpServiceIdentity";
 import { MCP_CATALOGUE_ENTRIES } from "./mcpCatalogueEntries";
 
@@ -73,13 +73,6 @@ export type McpCatalogueEntry = {
   /** ADE has this as an integration; asking for it opens the connect card. */
   native?: ConnectProviderId;
 };
-
-/** All direct MCP connections share the same default. Native apps have their own flows. */
-export function defaultProjectScopeForMcpCatalogue(
-  _entry: Pick<McpCatalogueEntry, "id"> | null | undefined,
-): DefaultAppProjectScope {
-  return "all_projects";
-}
 
 export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = MCP_CATALOGUE_ENTRIES;
 

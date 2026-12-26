@@ -12,7 +12,10 @@
  *   default to Only this computer).
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { isAdeCloudBinding } from "../../../../shared/adeCloud/binding";
+import { useRemoteConnectionSnapshot } from "../../../state/projectMachines";
+import { readWebAccountMachineKeys, subscribeWebAccountMachineKeys } from "../../../state/webAccountMachineKeys";
 import type { AdeAccountMachine } from "../../../../shared/types";
 import {
   DAEX_CLOUD_WHERE_KEY,
@@ -32,6 +35,7 @@ import {
   type WhereScope,
 } from "../../../../shared/whereScope";
 import { BRAND } from "../../../../shared/brand";
+import { compareTextInsensitive } from "../../../../shared/formatting";
 import { accountRepoScopeKey } from "../../../../shared/accountSettingsScope";
 import { captureError } from "../../../../shared/sentry/capture";
 import {
@@ -111,7 +115,16 @@ function unnamedComputerLabel(platform: WhereMachineOption["platform"]): string 
   return "Unnamed computer";
 }
 
-function isCloudAccountMachine(
+export function cloudRunnerMachineKeys(cloudIndex: Pick<AdeCloudIndexState, "runners">): Set<string> {
+  const keys = new Set<string>();
+  for (const runner of cloudIndex.runners) {
+    const key = runner.machineKey?.trim();
+    if (key) keys.add(key);
+  }
+  return keys;
+}
+
+export function isCloudAccountMachine(
   machine: AdeAccountMachine,
   cloudIndex: Pick<AdeCloudIndexState, "computers" | "cloudComputers">,
   runnerMachineKeys: ReadonlySet<string>,
@@ -199,7 +212,17 @@ export function useIntegrationScopes(options?: UseIntegrationScopesOptions): Int
   const openProjectOrigin = useAppStore((s) => originUrlForBinding(s.projectBinding));
   const openProjectRoot = useAppStore((s) => s.project?.rootPath ?? s.projectBinding?.rootPath ?? null);
   const openProjectName = useAppStore((s) => s.project?.displayName?.trim() || s.projectBinding?.displayName?.trim() || null);
-  const openProjectIsRemote = useAppStore((s) => s.projectBinding?.kind === "remote");
+  const remoteBinding = useAppStore((s) => s.projectBinding?.kind === "remote" ? s.projectBinding : null);
+  const openProjectIsRemote = remoteBinding != null;
+  const remoteFolder = remoteBinding && !openProjectOrigin && !isAdeCloudBinding(remoteBinding) ? remoteBinding : null;
+  const { snapshot } = useRemoteConnectionSnapshot(enabled && remoteFolder != null);
+  const webKeys = useSyncExternalStore(subscribeWebAccountMachineKeys, readWebAccountMachineKeys, readWebAccountMachineKeys);
+  const remoteMachineKey = remoteFolder
+    ? snapshot?.connections.find((c) => c.target.id === remoteFolder.targetId)?.target.pairedMachine?.machineKey
+      ?? webKeys.get(remoteFolder.targetId)
+    : null;
+  const checkoutMachineKey = openProjectIsRemote ? remoteMachineKey : thisMachineKey;
+  const checkoutId = remoteFolder?.projectId;
 
   const [rawAccountMachines, setRawAccountMachines] = useState<readonly AdeAccountMachine[]>(() => (
     enabled ? (cachedAccountMachinesNow() ?? EMPTY_ACCOUNT_MACHINES) : EMPTY_ACCOUNT_MACHINES
@@ -315,11 +338,7 @@ export function useIntegrationScopes(options?: UseIntegrationScopesOptions): Int
   }, [enabled, retryTick]);
 
   const machines = useMemo<WhereMachineOption[]>(() => {
-    const runnerMachineKeys = new Set<string>();
-    for (const runner of cloudIndex.runners) {
-      const key = runner.machineKey?.trim();
-      if (key) runnerMachineKeys.add(key);
-    }
+    const runnerMachineKeys = cloudRunnerMachineKeys(cloudIndex);
     const seen = new Set<string>();
     const tagged: WhereMachineOption[] = [];
     for (const m of rawAccountMachines) {
@@ -340,7 +359,7 @@ export function useIntegrationScopes(options?: UseIntegrationScopesOptions): Int
     // This computer first, then the rest alphabetically, then one logical DAEX Cloud option.
     tagged.sort((a, b) => {
       if (a.isThisMachine !== b.isThisMachine) return a.isThisMachine ? -1 : 1;
-      return a.name.localeCompare(b.name);
+      return compareTextInsensitive(a.name, b.name);
     });
     return [...tagged, { key: DAEX_CLOUD_WHERE_KEY, name: BRAND.CLOUD_NAME, platform: "cloud" }];
   }, [cloudIndex, rawAccountMachines, thisMachineKey]);
@@ -370,18 +389,18 @@ export function useIntegrationScopes(options?: UseIntegrationScopesOptions): Int
       )];
       const matchesOpenLocalCopy = Boolean(
         !openRepoKey
-        && !openProjectIsRemote
-        && thisMachineKey
+        && checkoutMachineKey
         && openLocalKey
         && proj.copies.some((copy) =>
-          copy.machineKey === thisMachineKey
+          copy.machineKey === checkoutMachineKey
+          && (!openProjectIsRemote || copy.checkoutId === checkoutId)
           && normalizeLocalProjectKey(copy.rootPath) === openLocalKey,
         ),
       );
       const isCurrent = Boolean(
         (matchedOpen && (matchedOpen.id === proj.id || matchedOpen.repoKey === proj.repoKey))
         || (openRepoKey && (key === openRepoKey || aliases.includes(openRepoKey)))
-        || (!openRepoKey && openLocalKey && (key === openLocalKey || aliases.includes(openLocalKey)))
+        || (!openProjectIsRemote && !openRepoKey && openLocalKey && (key === openLocalKey || aliases.includes(openLocalKey)))
         || matchesOpenLocalCopy,
       );
       options.push({
@@ -417,7 +436,7 @@ export function useIntegrationScopes(options?: UseIntegrationScopesOptions): Int
 
     options.sort((a, b) => {
       if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
-      return a.name.localeCompare(b.name);
+      return compareTextInsensitive(a.name, b.name);
     });
 
     const includeLocalKey = Boolean(openLocalKey && (!openProjectIsRemote || !openRepoKey));
@@ -434,7 +453,7 @@ export function useIntegrationScopes(options?: UseIntegrationScopesOptions): Int
         ])];
 
     return { projects: options, currentProject: current, currentProjectKeys: keys };
-  }, [accountProjectsState, openProjectIsRemote, openProjectName, openProjectOrigin, openProjectRoot, thisMachineKey]);
+  }, [accountProjectsState, checkoutId, checkoutMachineKey, openProjectIsRemote, openProjectName, openProjectOrigin, openProjectRoot]);
 
   const defaultWhereForNewConnection = useCallback((): WhereScope => {
     if (thisComputerKeptSeparate && thisMachineKey) {

@@ -238,7 +238,11 @@ export function createMcpRegistryAuthTokenResolver(args: {
         if (!server || (expected && (!requestedName || expected.accountUserId !== accountUserId || expected.connectionId !== server.connectionId))) {
           return { refused: { registryConfigured: true, unmatched: true } };
         }
-        if ((lookupContext?.isPersonalChat && !lookupContext.scoutBotId) || mcpRegistryState(server, off, launchScope) !== "on") {
+        // A provider's own personal-chat server has no DAEX launch binding.
+        // Only a bound registration or a scoped Scout can use a saved sign-in,
+        // and the connection must still allow that context.
+        const unboundPersonal = lookupContext?.isPersonalChat && !lookupContext.scoutBotId && !expected;
+        if (unboundPersonal || mcpRegistryState(server, off, launchScope) !== "on") {
           return { refused: { registryConfigured: true, serverName: server.name, off: true } };
         }
         return { server };

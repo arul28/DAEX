@@ -114,6 +114,7 @@ export function readCachedMcpRegistry(
     isCloud,
     repoScope: keys?.write ?? own ?? null,
     projectKeys,
+    unprovenProjectKeys: keys?.unproven?.slice(),
     projectAccess: cache ? readMcpProjectAccess(cache.get, projectKeys, keys?.unproven) : undefined,
     cached: cache ? {
       servers: normalizeMcpRegistry(cache.get(ACCOUNT_SCOPE_ALL, MCP_SERVERS_SETTING_KEY)),

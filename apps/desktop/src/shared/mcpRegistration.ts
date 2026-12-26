@@ -15,7 +15,9 @@ import {
   mcpAccessRow,
   mcpConnectionId,
   mcpServiceKey,
+  DEFAULT_MCP_PROJECT_ACCESS,
   normalizeMcpProjectAccess,
+  readMcpProjectAccess,
   selectMcpAccounts,
   type McpAccessRow,
   type McpProjectAccess,
@@ -23,6 +25,8 @@ import {
 
 export type McpAccountChoice = {
   projectKey: string;
+  aliases?: readonly string[];
+  unproven?: readonly string[];
   /** Other explicitly selected accounts. Empty replaces the current selection. */
   keep: string[];
   /** What the user was shown before deciding, including a proved alias. */
@@ -33,6 +37,7 @@ type RegistrationStore = {
   get: (row: McpAccessRow) => Promise<unknown>;
   /** Throws if the write failed, including an intervening edit. */
   set: (row: McpAccessRow, value: unknown, expectedValue: unknown) => Promise<void>;
+  remove: (row: McpAccessRow, expectedValue: unknown) => Promise<void>;
 };
 
 const registryRow = { scope: "all", key: MCP_SERVERS_SETTING_KEY };
@@ -109,14 +114,34 @@ export async function registerMcpConnection(args: {
       const row = mcpAccessRow(choice.projectKey);
       if (!row) throw new Error("Select a project that is on your account.");
       const raw = await store.get(row);
-      const previous = raw == null ? choice.previous : normalizeMcpProjectAccess(raw);
+      // A reset while the card or browser was open invalidates the
+      // old choice. Only a still-present inherited rule may replace it.
+      let previous = normalizeMcpProjectAccess(raw);
+      if (raw == null) {
+        const aliases = choice.aliases ?? [];
+        const unproven = choice.unproven ?? [];
+        const inherited = new Map<string, unknown>();
+        for (const key of [...aliases, ...unproven]) {
+          const alias = mcpAccessRow(key);
+          if (!alias) continue;
+          const value = await store.get(alias);
+          if (value != null) {
+            inherited.set(`${alias.scope}\0${alias.key}`, value);
+            break;
+          }
+        }
+        previous = readMcpProjectAccess((scope, key) => inherited.get(`${scope}\0${key}`), aliases, unproven)
+          ?? DEFAULT_MCP_PROJECT_ACCESS;
+      }
       if (JSON.stringify(previous) !== JSON.stringify(choice.previous)) throw new Error(MCP_EDIT_CONFLICT);
       const access = selectMcpAccounts(previous, service, [...choice.keep, mcpConnectionId(server)]);
       checkMcpSettingSize(access);
       // A replacement must take effect before the new name can launch. If
       // interrupted here, the old account stays off rather than both working.
       await store.set(row, access, raw ?? null);
-      rollback = () => store.set(row, previous, access);
+      // Inherited rules belong to the alias. Copying its effective value here
+      // would mask later changes, especially while a rename is unconfirmed.
+      rollback = () => raw == null ? store.remove(row, access) : store.set(row, raw, access);
     }
     await finish(true);
     return server;

@@ -5424,19 +5424,13 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       // balance never double-counts this launch.
       resolvedInstance = resolveProviderInstanceForLaunch(provider, requestedInstanceId);
     }
-    const trackedCliProjectRoot = args.projectRoot?.trim() || (() => {
-      try {
-        return args.laneService?.getPrimaryLane?.()?.worktreePath?.trim() || null;
-      } catch {
-        return null;
-      }
-    })();
     const userMcp = provider === "shell"
       ? null
       : await resolveTrackedCliUserMcp({
         provider,
         cwd: resolveLaneWorktreePathForSync(args, parsed.laneId),
-        projectRoot: trackedCliProjectRoot,
+        projectRoot: args.projectRoot,
+        primaryRoot: () => args.laneService?.getPrimaryLane?.()?.worktreePath,
         instance: resolvedInstance,
         presetEnv: remotePreset?.env ?? null,
       });

@@ -47,10 +47,18 @@ export type DraftExistingAccount = {
   projects: ProjectsScope;
 };
 
-/**
- * Shared pre-connect + "Add another account" draft state for multi-account
- * app detail pages (Composio apps and direct Vendor MCP servers).
- */
+/** Use the same naming guidance across direct MCP and connected apps. */
+export function accountLabelHints(names: readonly string[], value: string) {
+  const existing = new Set(names.map((name) => name.trim().toLowerCase()).filter(Boolean));
+  const suggestedPlaceholder = ["Personal", "Work", "Secondary"].find((name) => !existing.has(name.toLowerCase()))
+    ?? `Account ${names.length + 1}`;
+  const label = value.trim();
+  const duplicateNameError = label && existing.has(label.toLowerCase())
+    ? `An account named "${label}" already exists.` : null;
+  return { suggestedPlaceholder, duplicateNameError };
+}
+
+/** Pre-connect and additional account drafts for connected apps. */
 export function useNewAccountDraft({
   resetKey,
   appName,
@@ -108,26 +116,7 @@ export function useNewAccountDraft({
     setAddOpen(true);
   }, [defaultProjectsForApp, defaultScopeKind, defaultWhereForNewConnection]);
 
-  const existingAccountNames = useMemo(
-    () => new Set(accounts.map((a) => a.displayName.trim().toLowerCase()).filter(Boolean)),
-    [accounts],
-  );
-
-  const suggestedPlaceholder = useMemo(() => {
-    for (const candidate of ["Personal", "Work", "Secondary"]) {
-      if (!existingAccountNames.has(candidate.toLowerCase())) return candidate;
-    }
-    return `Account ${accounts.length + 1}`;
-  }, [accounts.length, existingAccountNames]);
-
-  const duplicateNameError = useMemo(() => {
-    const trimmed = addLabel.trim();
-    if (!trimmed) return null;
-    if (existingAccountNames.has(trimmed.toLowerCase())) {
-      return `An account named "${trimmed}" already exists.`;
-    }
-    return null;
-  }, [addLabel, existingAccountNames]);
+  const { suggestedPlaceholder, duplicateNameError } = accountLabelHints(accounts.map((account) => account.displayName), addLabel);
 
   const overlapNote = useMemo(() => {
     if (!addOpen || accounts.length === 0) return null;

@@ -1,7 +1,4 @@
 import Foundation
-import OSLog
-
-private let mcpRegistryLog = Logger(subsystem: "com.ade.ios", category: "McpRegistry")
 
 // MARK: - Store
 
@@ -14,7 +11,10 @@ final class McpRegistryStore: ObservableObject {
     case failed(String)
   }
 
-  @Published private(set) var servers: [McpRegistryServerItem] = []
+  @Published private(set) var settings = McpSettingsIndex()
+  var servers: [McpRegistryServerItem] { settings.servers }
+  @Published private var credentialRetry: (item: McpRegistryServerItem, clearOAuth: Bool)?
+  var retryCredentialsFor: McpRegistryServerItem? { credentialRetry?.item }
   @Published private(set) var vaultKeys: Set<String> = []
   @Published private(set) var phase: Phase = .loading
   @Published private(set) var saving = false
@@ -23,6 +23,11 @@ final class McpRegistryStore: ObservableObject {
   private static let editConflict = "Connections changed while you were editing. Reload and review access before saving."
 
   private let client: any McpRegistryClient
+  // The view cannot adopt a later login, even if the user id is reused.
+  private let owner: String?
+  private var loadGeneration = 0
+  var isCurrent: Bool { owner != nil && client.isAccountFenceValid(owner) }
+  private var signedOut: String { McpRegistryClientError.signedOut.userMessage }
   /// Serializes read-modify-write mutations so rapid taps (e.g. toggling
   /// multiple projects or computers) never race and let an older write win.
   private var mutationTail: Task<Void, Never>?
@@ -32,7 +37,9 @@ final class McpRegistryStore: ObservableObject {
   private static let maxSettingValueBytes = 16_000
 
   init(client: (any McpRegistryClient)? = nil) {
-    self.client = client ?? McpRegistryRelayClient()
+    let source = client ?? McpRegistryRelayClient()
+    self.client = source
+    self.owner = source.currentAccountFence()
   }
 
   /// Shares one live store per signed-in account across Settings › Integrations
@@ -42,7 +49,7 @@ final class McpRegistryStore: ObservableObject {
       return McpRegistryStore()
     }
     let scope = "account:\(userId)"
-    if let kept = ScreenMemory.shared.value("settings-mcp-servers", scope: scope, as: McpRegistryStore.self) {
+    if let kept = ScreenMemory.shared.value("settings-mcp-servers", scope: scope, as: McpRegistryStore.self), kept.isCurrent {
       return kept
     }
     let store = McpRegistryStore()
@@ -51,7 +58,8 @@ final class McpRegistryStore: ObservableObject {
   }
 
   private func enqueueMutation<T>(_ work: @escaping (String?) async -> T) async -> T {
-    let fence = client.currentAccountFence()
+    let fence = owner
+    loadGeneration += 1
     activeMutations += 1
     saving = true
     let previous = mutationTail
@@ -138,7 +146,7 @@ final class McpRegistryStore: ObservableObject {
       projectAccess: seedAccess
     ))
     store.phase = .ready
-    store.servers = seedServers
+    store.settings = McpSettingsIndex(servers: seedServers, access: seedAccess)
     store.vaultKeys = seedKeys
     store.previewMachines = [
       IntegrationMachineOption(key: "mac_studio", name: "Arul’s Mac Studio", subtitle: "Mac", symbol: "desktopcomputer", isCloud: false, online: true),
@@ -191,10 +199,13 @@ final class McpRegistryStore: ObservableObject {
           ? lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
           : cmp == .orderedAscending
       }
-      let title = members.first?.serviceDisplayName ?? String(key.drop(while: { $0 != "." }).dropFirst())
+      let title = members.first?.serviceDisplayName ?? McpCatalogueLookup.vendorName(for: key)
+        ?? String(key.drop(while: { $0 != "." }).dropFirst())
       return McpServiceGroup(serviceKey: key, displayName: title, servers: sorted)
     }
     .sorted { lhs, rhs in
+      // Put services with a choice of accounts first.
+      if (lhs.servers.count > 1) != (rhs.servers.count > 1) { return lhs.servers.count > 1 }
       let cmp = lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName)
       return cmp == .orderedSame ? lhs.serviceKey < rhs.serviceKey : cmp == .orderedAscending
     }
@@ -239,6 +250,7 @@ final class McpRegistryStore: ObservableObject {
     let prefix = McpRegistryServerItem.vaultPrefix(server: server.vaultSlot)
     var keys = vaultKeys.filter { $0.hasPrefix(prefix) }
     keys.insert(McpRegistryServerItem.oauthTokenKey(server: server.vaultSlot))
+    keys.insert(McpRegistryServerItem.oauthRequiredKey(server: server.vaultSlot))
     keys.insert(McpRegistryServerItem.oauthClientKey(server: server.vaultSlot))
     for h in server.headerNames {
       keys.insert(McpRegistryServerItem.vaultSecretKey(server: server.vaultSlot, field: .header, name: h))
@@ -279,35 +291,42 @@ final class McpRegistryStore: ObservableObject {
 
   // MARK: - Project access (`mcp.access`)
 
-  func projectSettings(for project: AccountProject) async throws -> McpProjectSnapshot {
-    guard let fence = client.currentAccountFence() else { throw McpRegistryClientError.signedOut }
-    let snapshot = try await client.readProjectSettings(rows: project.mcpReadAccessRows, fence: fence)
-    guard client.isAccountFenceValid(fence) else { throw McpRegistryClientError.signedOut }
-    return snapshot
+  private func read(forWrite: Bool = false) async throws -> McpSettingsIndex {
+    guard isCurrent else { throw McpRegistryClientError.signedOut }
+    let result = try await client.readSettings(fence: owner)
+    guard isCurrent else { throw McpRegistryClientError.signedOut }
+    if forWrite && !result.canWrite { throw McpRegistryClientError.unsupported }
+    return result
   }
 
-  /// Apply all toggles together. A removed account stays pinned and unavailable
-  /// until the person deliberately changes the selection.
+  func projectSettings(for project: AccountProject) async throws -> McpProjectSnapshot {
+    let generation = loadGeneration
+    let index = try await read()
+    if generation == loadGeneration && !saving { settings = index }
+    return index.project(project)
+  }
+
   func saveProjectAccess(
     _ access: McpProjectAccess,
     for project: AccountProject,
     original: McpProjectSnapshot
   ) async -> String? {
-    guard let row = project.mcpAccessRow else { return "Sync this project before editing access." }
+    guard let row = project.mcpAccessRow else { return "Publish this project before editing access." }
     return await enqueueMutation { [self] fence in
       do {
-        let latest = try await client.readProjectSettings(rows: project.mcpReadAccessRows, fence: fence)
-        guard client.isAccountFenceValid(fence) else { return McpRegistryClientError.signedOut.userMessage }
-        guard latest == original else { return Self.editConflict }
-        guard try JSONSerialization.data(withJSONObject: access.json).count <= Self.maxSettingValueBytes else {
-          return "These selections exceed the account settings limit. Reduce the selections and try again."
-        }
-        try await client.writeProjectAccess(access, row: row, fence: fence)
+        var index = try await read(forWrite: true)
+        let latest = index.project(project)
+        guard latest == original else { settings = index; return Self.editConflict }
+        let pin = McpProjectPin(row: row, access: access)
+        try Self.checkSize(access.json)
+        try await client.writeSettings(servers: nil, pin: pin, expected: latest.revisions, fence: fence)
+        guard isCurrent else { return signedOut }
+        index.access[row] = access
+        settings = index
         return nil
-      } catch let err as McpRegistryClientError {
-        return err.userMessage
       } catch {
-        return "Couldn't save project access. Try again."
+        guard isCurrent else { return signedOut }
+        return (error as? McpRegistryClientError)?.userMessage ?? "Couldn't save project access. Try again."
       }
     }
   }
@@ -315,142 +334,50 @@ final class McpRegistryStore: ObservableObject {
   // MARK: - Registry loading & mutations
 
   func load() async {
-    guard client.isSignedIn, let fence = client.currentAccountFence() else {
+    loadGeneration += 1
+    let generation = loadGeneration
+    guard isCurrent, client.isSignedIn else {
       phase = .signedOut
-      servers = []
+      settings = McpSettingsIndex()
       vaultKeys = []
+      credentialRetry = nil
+      errorMessage = nil
       return
     }
+    guard !saving else { return }
     if servers.isEmpty, phase != .ready { phase = .loading }
     errorMessage = nil
     do {
-      let existingKeys = vaultKeys
-      async let fetchedServers = client.readServers(fence: fence)
-      async let fetchedKeys: Set<String> = {
-        do {
-          return try await client.listSecretVaultKeys(fence: fence)
-        } catch {
-          mcpRegistryLog.warning("mcp vault key list failed during load: \(error.localizedDescription, privacy: .public)")
-          return existingKeys
-        }
-      }()
-      let (nextServers, nextKeys) = try await (fetchedServers, fetchedKeys)
-      guard client.isAccountFenceValid(fence) else { return }
-      servers = nextServers
-      vaultKeys = nextKeys
+      async let fetchedKeys = client.listSecretVaultKeys(fence: owner)
+      let index = try await read()
+      let keys = try? await fetchedKeys
+      guard generation == loadGeneration, isCurrent else { return }
+      settings = index
+      if let keys { vaultKeys = keys }
+      if keys == nil { errorMessage = "Couldn’t check the saved credentials. Reload to try again." }
+      if !index.canWrite { errorMessage = McpRegistryClientError.unsupported.userMessage }
       phase = .ready
-    } catch let err as McpRegistryClientError {
-      if case .signedOut = err {
-        phase = .signedOut
-      } else {
-        phase = servers.isEmpty ? .failed(err.userMessage) : .ready
-        errorMessage = err.userMessage
-      }
-      mcpRegistryLog.warning("mcp load failed: \(err.userMessage, privacy: .public)")
     } catch {
-      let msg = "Couldn't load MCP servers. Try again."
+      guard generation == loadGeneration, isCurrent else { return }
+      let msg = (error as? McpRegistryClientError)?.userMessage ?? "Couldn't load MCP servers. Try again."
       phase = servers.isEmpty ? .failed(msg) : .ready
       errorMessage = msg
-      mcpRegistryLog.warning("mcp load failed: \(error.localizedDescription, privacy: .public)")
     }
   }
 
-  func toggleEnabled(name: String, on: Bool) async {
-    await mutateServer(name: name) { server in
-      server.enabled = on
-      if on {
-        server.pendingSince = nil
-      }
+  private static func checkSize(_ value: Any) throws {
+    guard try JSONSerialization.data(withJSONObject: value).count <= maxSettingValueBytes else {
+      throw McpRegistryClientError.refused("These connections exceed the account settings limit. Reduce the configuration and try again.")
     }
   }
 
-  func updateLabel(name: String, label: String?) async {
-    let clean = label?.trimmingCharacters(in: .whitespacesAndNewlines)
-    let normalized = (clean?.isEmpty == false) ? String(clean!.prefix(80)) : nil
-    await mutateServer(name: name) { server in
-      server.label = normalized
-    }
-  }
-
-  func updateWhere(name: String, whereScope: IntegrationWhereScope) async {
-    guard let idx = servers.firstIndex(where: { $0.name == name }) else { return }
-    let storedWhere: IntegrationWhereScope? = whereScope.isEverywhere ? nil : whereScope
-    let optimisticPrevious = servers[idx]
-    servers[idx].whereScope = storedWhere
-    errorMessage = nil
-
-    await enqueueMutation { [self] fence in
-      do {
-        var fresh = try await client.readServers(fence: fence)
-        guard client.isAccountFenceValid(fence) else { return }
-        guard let freshIdx = fresh.firstIndex(where: { $0.name == name }) else {
-          servers.removeAll { $0.name == name }
-          errorMessage = "\(name) was removed on another computer."
-          return
-        }
-        let target = fresh[freshIdx]
-        let previousWhere = target.effectiveWhere
-        let preSaveWhere = IntegrationWhereScope.intersecting(previousWhere, whereScope)
-        if preSaveWhere.whereMode == .except && preSaveWhere.machines.count > Self.maxWhereMachines {
-          if let restoreIdx = servers.firstIndex(where: { $0.name == name }) {
-            servers[restoreIdx] = optimisticPrevious
-          }
-          errorMessage = "Too many excluded computers to update in one step. Pick specific computers instead."
-          return
-        }
-        // Security ordering: exclude newly-removed computers from the vault BEFORE
-        // writing the server list; reconcile after it lands so widening succeeds
-        // only post-save, retries heal interrupted syncs, and concurrent writes
-        // during a narrowing window are also restricted.
-        if preSaveWhere != previousWhere {
-          do {
-            try await syncCredentialScope(for: target, whereScope: preSaveWhere, fence: fence)
-          } catch let err as McpRegistryClientError {
-            if let restoreIdx = servers.firstIndex(where: { $0.name == name }) {
-              servers[restoreIdx] = optimisticPrevious
-            }
-            errorMessage = "Couldn't restrict credential sync: \(err.userMessage)"
-            return
-          } catch {
-            if let restoreIdx = servers.firstIndex(where: { $0.name == name }) {
-              servers[restoreIdx] = optimisticPrevious
-            }
-            errorMessage = "Couldn't restrict credential sync. Try again."
-            return
-          }
-        }
-
-        fresh[freshIdx].whereScope = storedWhere
-        try await client.writeServers(fresh, pin: nil, fence: fence)
-        guard client.isAccountFenceValid(fence) else { return }
-        servers = fresh
-
-        do {
-          try await syncCredentialScope(for: fresh[freshIdx], whereScope: storedWhere, fence: fence)
-        } catch let err as McpRegistryClientError {
-          errorMessage = "Saved computers, but couldn't update credential sync scope: \(err.userMessage)"
-        } catch {
-          errorMessage = "Saved computers, but couldn't update credential sync scope. Try again."
-        }
-      } catch let err as McpRegistryClientError {
-        if client.isAccountFenceValid(fence), let restoreIdx = servers.firstIndex(where: { $0.name == name }) {
-          servers[restoreIdx] = optimisticPrevious
-        }
-        errorMessage = err.userMessage
-      } catch {
-        if client.isAccountFenceValid(fence), let restoreIdx = servers.firstIndex(where: { $0.name == name }) {
-          servers[restoreIdx] = optimisticPrevious
-        }
-        errorMessage = "Couldn't save changes to \(name). Try again."
-      }
-    }
-  }
-
-  func updateProjects(name: String, projects: IntegrationProjectsScope) async {
-    let stored: IntegrationProjectsScope? = projects.isOmissibleDefault ? nil : projects
-    await mutateServer(name: name) { server in
-      server.projects = stored
-    }
+  func updateLabel(original: McpRegistryServerItem, label: String) async {
+    var item = original
+    let clean = label.trimmingCharacters(in: .whitespacesAndNewlines)
+    item.label = clean.isEmpty ? nil : String(clean.prefix(80))
+    guard item != original else { return }
+    let message = await saveServer(item, secrets: [], editing: original)
+    if isCurrent, let message { errorMessage = message }
   }
 
   func saveServer(
@@ -458,7 +385,8 @@ final class McpRegistryStore: ObservableObject {
     editing original: McpRegistryServerItem?,
     replacingIn project: AccountProject? = nil,
     keepOthers: Bool = false,
-    confirmedAccounts: [String]? = nil
+    confirmedAccounts: [McpRegistryServerItem]? = nil,
+    reviewedProject: McpProjectSnapshot? = nil
   ) async -> String? {
     let isNew = original == nil
     let trimmedName = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -483,19 +411,18 @@ final class McpRegistryStore: ObservableObject {
     errorMessage = nil
     return await enqueueMutation { [self] fence in
       do {
-        let current: [McpRegistryServerItem]
-        let projectSettings: McpProjectSnapshot?
-        if let project {
-          let snapshot = try await client.readProjectSettings(rows: project.mcpReadAccessRows, fence: fence)
-          current = snapshot.servers
-          projectSettings = snapshot
-        } else {
-          current = try await client.readServers(fence: fence)
-          projectSettings = nil
+        var index = try await read(forWrite: true)
+        // Keep the server list fresh on a conflict, but the editor keeps the
+        // exact snapshot that the user reviewed until it is dismissed.
+        settings = index
+        let current = index.servers
+        let projectSettings = project.map { index.project($0) }
+        if let projectSettings, projectSettings.access != reviewedProject?.access
+          || projectSettings.off != reviewedProject?.off {
+          return Self.editConflict
         }
-        guard client.isAccountFenceValid(fence) else { return McpRegistryClientError.signedOut.userMessage }
         var next = current
-        var item = draft
+        var item = isNew ? draft.groupedWith(current) : draft
         item.name = trimmedName
         if let whereScope = item.whereScope, whereScope.isEverywhere {
           item.whereScope = nil
@@ -507,11 +434,11 @@ final class McpRegistryStore: ObservableObject {
         var previousWhere: IntegrationWhereScope?
         var previousItem: McpRegistryServerItem?
         let siblings = current.filter { $0.serviceKey == item.serviceKey && (isNew || $0.name != item.name) }
-        if let label = item.label, siblings.contains(where: { $0.accountDisplayLabel.caseInsensitiveCompare(label) == .orderedSame }) {
+        if siblings.contains(where: { $0.accountDisplayLabel.caseInsensitiveCompare(item.accountDisplayLabel) == .orderedSame }) {
           return "Choose a different label for this account."
         }
         if isNew {
-          if Set(siblings.map(\.effectiveConnectionId)) != Set(confirmedAccounts ?? []) { return Self.editConflict }
+          if siblings != (confirmedAccounts ?? []) { return Self.editConflict }
           if current.contains(where: { $0.name == item.name }) {
             return "You already have a server named \(item.name)."
           }
@@ -544,13 +471,14 @@ final class McpRegistryStore: ObservableObject {
         }
 
         var pin: McpProjectPin?
-        if let project, let snapshot = projectSettings {
+        if let project, let snapshot = projectSettings,
+           !siblings.isEmpty || snapshot.access.selections[item.serviceKey] != nil {
           guard let row = project.mcpAccessRow, project.mcpScopeKeys.contains(where: item.effectiveProjects.projects.contains) else {
             return "Reload projects before choosing this account."
           }
           let service = item.serviceKey
           let keys = project.mcpScopeKeys
-          let others = snapshot.access.selections[service] ?? siblings.filter {
+          let others = siblings.filter {
             snapshot.includes($0, keys: keys) && snapshot.access.allowsConnection($0, projectKeys: keys)
           }.map(\.effectiveConnectionId)
           let ids = (keepOthers ? others : []) + [item.effectiveConnectionId]
@@ -567,8 +495,8 @@ final class McpRegistryStore: ObservableObject {
         let effectiveNext = item.effectiveWhere
         let whereChanged = !isNew && (effectivePrevious.whereMode != effectiveNext.whereMode
           || Set(effectivePrevious.machines) != Set(effectiveNext.machines))
-        let fieldsChanged = previousItem?.declaredSecretVaultKeys != item.declaredSecretVaultKeys
-          || previousItem?.transport != item.transport
+        let destinationChanged = previousItem.map { $0.url != item.url || ($0.transport == .stdio) != (item.transport == .stdio) } ?? false
+        let fieldsChanged = previousItem?.declaredSecretVaultKeys != item.declaredSecretVaultKeys || destinationChanged
         let preSaveWhere: IntegrationWhereScope? = isNew
           ? item.whereScope
           : (whereChanged ? IntegrationWhereScope.intersecting(effectivePrevious, effectiveNext) : previousWhere)
@@ -577,89 +505,62 @@ final class McpRegistryStore: ObservableObject {
           return "Too many excluded computers to update in one step. Pick specific computers instead."
         }
 
-        if let encoded = try? JSONSerialization.data(withJSONObject: next.map(\.json)),
-           encoded.count > Self.maxSettingValueBytes {
-          return "These connections exceed the account settings limit. Reduce the configuration and try again."
-        }
-
+        try Self.checkSize(next.map(\.json))
+        if let pin { try Self.checkSize(pin.access.json) }
         if whereChanged, let preSaveWhere, preSaveWhere != effectivePrevious {
-          try await syncCredentialScope(for: item, whereScope: preSaveWhere, fence: fence)
+          try await restrictCredentials(for: item, to: preSaveWhere, fence: fence)
         }
 
-        let nonEmptySecrets = secrets.filter { !$0.value.isEmpty }
-        if !nonEmptySecrets.isEmpty {
-          try await client.putSecrets(server: item.vaultSlot, secrets: nonEmptySecrets, whereScope: preSaveWhere, fence: fence)
+        let additions = secrets.filter { !$0.value.isEmpty }
+        let newKeys = additions.map {
+          McpRegistryServerItem.vaultSecretKey(server: item.vaultSlot, field: $0.field, name: $0.name)
         }
-
-        try await client.writeServers(next, pin: pin, fence: fence)
-        guard client.isAccountFenceValid(fence) else {
-          return McpRegistryClientError.signedOut.userMessage
-        }
-        servers = next
-        for secret in nonEmptySecrets {
-          vaultKeys.insert(McpRegistryServerItem.vaultSecretKey(server: item.vaultSlot, field: secret.field, name: secret.name))
-        }
-
-        if !isNew {
-          if whereChanged || fieldsChanged || !nonEmptySecrets.isEmpty || previousItem == item {
-            try await syncCredentialScope(for: item, whereScope: item.whereScope, fence: fence)
+        do {
+          if !additions.isEmpty {
+            try await client.putSecrets(server: item.vaultSlot, secrets: additions, whereScope: preSaveWhere, fence: fence)
           }
-          // Prune secret env/header vault keys removed during edit (never drop OAuth keys on edit).
-          if fieldsChanged, let previousItem {
-            let kept = item.declaredSecretVaultKeys
-            let prefix = McpRegistryServerItem.vaultPrefix(server: item.vaultSlot)
-            let envPrefix = "\(prefix)env/"
-            let headerPrefix = "\(prefix)header/"
-            let candidates = previousItem.declaredSecretVaultKeys.union(
-              vaultKeys.filter { $0.hasPrefix(envPrefix) || $0.hasPrefix(headerPrefix) }
-            )
-            let stale = Array(candidates.subtracting(kept)).sorted()
-            if !stale.isEmpty {
-              do {
-                try await client.deleteVaultKeys(stale, fence: fence)
-                if client.isAccountFenceValid(fence) {
-                  for key in stale { vaultKeys.remove(key) }
-                }
-              } catch {
-                mcpRegistryLog.warning("mcp edit secret prune failed for \(item.name, privacy: .public): \(error.localizedDescription, privacy: .public)")
-              }
-            }
+          try await client.writeSettings(servers: next, pin: pin,
+                                         expected: projectSettings?.revisions ?? index.comparedRows(), fence: fence)
+        } catch {
+          // A lost response may mean the save landed. Only clean a new
+          // registration's own keys after confirming the slot is unused.
+          if isNew && isCurrent, try await reconcileRegistration(item, pin: pin, keys: newKeys, error: error) {
+            return nil
           }
+          throw error
         }
-
+        guard isCurrent else { return signedOut }
+        index.servers = next
+        if let pin { index.access[pin.row] = pin.access }
+        settings = index
+        vaultKeys.formUnion(newKeys)
+        if !isNew && (whereChanged || fieldsChanged || !additions.isEmpty || previousItem == item) {
+          await finishCredentialUpdate(item, destinationChanged: destinationChanged)
+        }
         return nil
-      } catch let err as McpRegistryClientError {
-        errorMessage = err.userMessage
-        return err.userMessage
       } catch {
-        let msg = "Couldn't save \(draft.name). Try again."
-        errorMessage = msg
-        return msg
+        guard isCurrent else { return signedOut }
+        let message = (error as? McpRegistryClientError)?.userMessage ?? "Couldn't save \(draft.name). Try again."
+        errorMessage = message
+        return message
       }
     }
   }
 
-  func setSecret(server name: String, field: McpSecretField, fieldName: String, value: String) async -> String? {
+  func setSecret(server original: McpRegistryServerItem, field: McpSecretField, fieldName: String, value: String) async -> String? {
     let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return "Enter a value first." }
     errorMessage = nil
-    guard let original = server(named: name) else { return Self.editConflict }
+    let name = original.name
     let key = McpRegistryServerItem.vaultSecretKey(server: original.vaultSlot, field: field, name: fieldName)
     return await enqueueMutation { [self] fence in
       do {
         // Read the account's current server list before writing so a computer
         // restriction added on another device is never undone by a stale copy.
-        let fresh = try await client.readServers(fence: fence)
-        guard client.isAccountFenceValid(fence) else {
-          return McpRegistryClientError.signedOut.userMessage
-        }
-        servers = fresh
-        guard let target = fresh.first(where: { $0.name == name }) else {
-          let msg = "\(name) was removed on another computer."
-          errorMessage = msg
-          return msg
-        }
-        guard target.connectionId == original.connectionId else { return Self.editConflict }
+        let fresh = try await read()
+        settings = fresh
+        guard let target = fresh.servers.first(where: { $0.name == name }), target == original,
+              target.declaredSecretVaultKeys.contains(key) else { return Self.editConflict }
         try await client.putSecrets(
           server: target.vaultSlot,
           secrets: [McpSecretDraft(field: field, name: fieldName, value: trimmed)],
@@ -672,9 +573,11 @@ final class McpRegistryStore: ObservableObject {
         vaultKeys.insert(key)
         return nil
       } catch let err as McpRegistryClientError {
+        guard isCurrent else { return signedOut }
         errorMessage = err.userMessage
         return err.userMessage
       } catch {
+        guard isCurrent else { return signedOut }
         let msg = "Couldn't save that credential. Try again."
         errorMessage = msg
         return msg
@@ -682,113 +585,138 @@ final class McpRegistryStore: ObservableObject {
     }
   }
 
-  func signOut(name: String) async {
+  func signOut(_ original: McpRegistryServerItem) async {
     errorMessage = nil
-    guard let original = server(named: name) else { return }
     let oauthKeys = [
       McpRegistryServerItem.oauthTokenKey(server: original.vaultSlot),
       McpRegistryServerItem.oauthClientKey(server: original.vaultSlot),
     ]
     await enqueueMutation { [self] fence in
       do {
+        let latest = try await read()
+        settings = latest
+        guard latest.servers.contains(original) else { errorMessage = Self.editConflict; return }
         try await client.deleteVaultKeys(oauthKeys, fence: fence)
-        guard client.isAccountFenceValid(fence) else { return }
-        for k in oauthKeys { vaultKeys.remove(k) }
-      } catch let err as McpRegistryClientError {
-        errorMessage = err.userMessage
+        if isCurrent { vaultKeys.subtract(oauthKeys) }
       } catch {
-        errorMessage = "Couldn't sign out of \(name). Try again."
+        guard isCurrent else { return }
+        errorMessage = (error as? McpRegistryClientError)?.userMessage ?? "Couldn't sign out. Try again."
       }
     }
   }
 
-  func removeServer(name: String) async -> Bool {
+  func removeServer(_ original: McpRegistryServerItem) async -> Bool {
     errorMessage = nil
-    guard let removed = server(named: name) else { return false }
     return await enqueueMutation { [self] fence in
       do {
-        let current = try await client.readServers(fence: fence)
-        guard client.isAccountFenceValid(fence) else { return false }
-        guard current.first(where: { $0.name == name }) == removed else {
-          errorMessage = Self.editConflict
-          return false
-        }
-        let next = current.filter { $0.name != name }
-        try await client.writeServers(next, pin: nil, fence: fence)
-        guard client.isAccountFenceValid(fence) else { return false }
-        servers = next
-        let prefix = McpRegistryServerItem.vaultPrefix(server: removed.vaultSlot)
-        let keysToDelete = heldVaultKeys(for: removed)
+        var index = try await read(forWrite: true)
+        guard index.servers.contains(original) else { settings = index; errorMessage = Self.editConflict; return false }
+        index.servers.removeAll { $0.name == original.name }
+        // An inventory includes obsolete field names too. If the inventory
+        // fails, still delete all deterministic keys and the local inventory.
+        if let keys = try? await client.listSecretVaultKeys(fence: fence), isCurrent { vaultKeys = keys }
+        let removed = heldVaultKeys(for: original)
+        try await client.writeSettings(servers: index.servers, pin: nil, expected: index.comparedRows(), fence: fence)
+        guard isCurrent else { return false }
+        settings = index
+        if retryCredentialsFor?.vaultSlot == original.vaultSlot { credentialRetry = nil }
         do {
-          try await client.deleteVaultKeys(keysToDelete, fence: fence)
-          if client.isAccountFenceValid(fence) {
-            vaultKeys = vaultKeys.filter { !$0.hasPrefix(prefix) }
-          }
-        } catch let err as McpRegistryClientError {
-          mcpRegistryLog.error("mcp removeServer(\(name, privacy: .public)) vault cleanup failed: \(err.userMessage, privacy: .public)")
-          errorMessage = "Removed \(name), but couldn't clear its saved credentials: \(err.userMessage)"
+          try await client.deleteVaultKeys(removed, fence: fence)
+          if isCurrent { vaultKeys.subtract(removed) }
         } catch {
-          mcpRegistryLog.error("mcp removeServer(\(name, privacy: .public)) vault cleanup failed: \(error.localizedDescription, privacy: .public)")
-          errorMessage = "Removed \(name), but couldn't clear its saved credentials. Try again."
+          guard isCurrent else { return false }
+          errorMessage = "Removed \(original.accountDisplayLabel), but couldn't clear all of its saved credentials."
         }
         return true
-      } catch let err as McpRegistryClientError {
-        errorMessage = err.userMessage
-        return false
       } catch {
-        errorMessage = "Couldn't remove \(name). Try again."
+        guard isCurrent else { return false }
+        errorMessage = (error as? McpRegistryClientError)?.userMessage ?? "Couldn’t remove the connection. Try again."
         return false
       }
     }
   }
 
-  private func syncCredentialScope(
-    for server: McpRegistryServerItem,
-    whereScope: IntegrationWhereScope?,
-    fence: String?
-  ) async throws {
-    // Require a fresh key inventory before syncing `where_scope` so credentials
-    // added on another computer aren't silently omitted.
-    let freshKeys = try await client.listSecretVaultKeys(fence: fence)
-    guard client.isAccountFenceValid(fence) else { throw McpRegistryClientError.signedOut }
-    vaultKeys = freshKeys
-    try await client.syncVaultWhere(keys: heldVaultKeys(for: server), whereScope: whereScope, fence: fence)
+  private func reconcileRegistration(
+    _ item: McpRegistryServerItem, pin: McpProjectPin?, keys: [String], error: Error
+  ) async throws -> Bool {
+    do {
+      if case .refused? = error as? McpRegistryClientError {
+        if !keys.isEmpty { try await client.deleteVaultKeys(keys, fence: owner) }
+        return false
+      }
+      let index = try await read()
+      settings = index
+      if index.servers.contains(item), pin.map({ index.access[$0.row] == $0.access }) ?? true {
+        vaultKeys.formUnion(keys)
+        return true
+      }
+      if !keys.isEmpty && !index.servers.contains(where: { $0.vaultSlot == item.vaultSlot }) {
+        try await client.deleteVaultKeys(keys, fence: owner)
+      }
+      return false
+    } catch {
+      throw McpRegistryClientError.refused("Couldn't confirm the save or clear the new credentials. Review the connection on a computer.")
+    }
   }
 
-  private func mutateServer(name: String, transform: @escaping (inout McpRegistryServerItem) -> Void) async {
-    guard let idx = servers.firstIndex(where: { $0.name == name }) else { return }
-    let previous = servers[idx]
-    var optimistic = previous
-    transform(&optimistic)
-    servers[idx] = optimistic
-    errorMessage = nil
+  private func restrictCredentials(
+    for server: McpRegistryServerItem, to whereScope: IntegrationWhereScope, fence: String?
+  ) async throws {
+    let keys = try await client.listSecretVaultKeys(fence: fence)
+    guard isCurrent else { throw McpRegistryClientError.signedOut }
+    vaultKeys = keys
+    // The sign-in-required marker is non-secret and must reach computers
+    // that don't hold the token, just as it does on the desktop.
+    let marker = McpRegistryServerItem.oauthRequiredKey(server: server.vaultSlot)
+    let restricted = heldVaultKeys(for: server).filter { $0 != marker }
+    try await client.syncVaultWhere(keys: restricted, whereScope: whereScope, fence: fence)
+  }
 
-    await enqueueMutation { [self] fence in
-      do {
-        var fresh = try await client.readServers(fence: fence)
-        guard client.isAccountFenceValid(fence) else { return }
-        guard let freshIdx = fresh.firstIndex(where: { $0.name == name }) else {
-          servers.removeAll { $0.name == name }
-          errorMessage = "\(name) was removed on another computer."
-          return
-        }
-        var updated = fresh[freshIdx]
-        transform(&updated)
-        fresh[freshIdx] = updated
-        try await client.writeServers(fresh, pin: nil, fence: fence)
-        guard client.isAccountFenceValid(fence) else { return }
-        servers = fresh
-      } catch let err as McpRegistryClientError {
-        if client.isAccountFenceValid(fence), let restoreIdx = servers.firstIndex(where: { $0.name == name }) {
-          servers[restoreIdx] = previous
-        }
-        errorMessage = err.userMessage
-      } catch {
-        if client.isAccountFenceValid(fence), let restoreIdx = servers.firstIndex(where: { $0.name == name }) {
-          servers[restoreIdx] = previous
-        }
-        errorMessage = "Couldn't save changes to \(name). Try again."
+  func retryCredentialUpdate() async {
+    await enqueueMutation { [self] _ in
+      guard let retry = credentialRetry else { return }
+      await finishCredentialUpdate(retry.item, destinationChanged: retry.clearOAuth)
+    }
+  }
+
+  /// Finish only after the registry landed. A retry never replays the edit.
+  private func finishCredentialUpdate(_ item: McpRegistryServerItem, destinationChanged: Bool = false) async {
+    // A transport failure before cleanup must preserve the old endpoint's
+    // cleanup step. After it succeeds a retry must leave new sign-ins alone.
+    var clearOAuth = destinationChanged || (credentialRetry?.item.vaultSlot == item.vaultSlot && credentialRetry?.clearOAuth == true)
+    do {
+      let latest = try await read()
+      guard latest.servers.contains(item) else {
+        credentialRetry = nil
+        errorMessage = Self.editConflict
+        return
       }
+      let keys = try await client.listSecretVaultKeys(fence: owner)
+      guard isCurrent else { return }
+      let prefix = McpRegistryServerItem.vaultPrefix(server: item.vaultSlot)
+      var stale = keys.filter { $0.hasPrefix("\(prefix)env/") || $0.hasPrefix("\(prefix)header/") }
+        .subtracting(item.declaredSecretVaultKeys)
+      if clearOAuth {
+        // Sign-ins and the sign-in-required marker belong to the old endpoint.
+        stale.formUnion(keys.filter { $0.hasPrefix("\(prefix)oauth/") })
+      }
+      if !stale.isEmpty { try await client.deleteVaultKeys(Array(stale), fence: owner) }
+      clearOAuth = false
+      guard isCurrent else { return }
+      vaultKeys = keys.subtracting(stale)
+      let allowed = item.declaredSecretVaultKeys.union([
+        McpRegistryServerItem.oauthTokenKey(server: item.vaultSlot),
+        McpRegistryServerItem.oauthClientKey(server: item.vaultSlot),
+      ])
+      let held = allowed.intersection(vaultKeys)
+      if !held.isEmpty { try await client.syncVaultWhere(keys: held.sorted(), whereScope: item.whereScope, fence: owner) }
+      guard isCurrent else { return }
+      if retryCredentialsFor?.vaultSlot == item.vaultSlot { credentialRetry = nil }
+      errorMessage = nil
+    } catch {
+      guard isCurrent else { return }
+      credentialRetry = (item: item, clearOAuth: clearOAuth)
+      errorMessage = "The connection was saved, but credential sync is incomplete. Retry to finish."
     }
   }
 }

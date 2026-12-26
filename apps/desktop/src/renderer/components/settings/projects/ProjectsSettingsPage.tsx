@@ -11,6 +11,7 @@ import { matchesAllWords, searchWords } from "../../../lib/searchWords";
 import type { RepositoryCopySources } from "../../../state/useRepositoryCopies";
 import { MiddleTruncatedPath, welcomeDisplayPath, welcomeRelativeTime } from "../../projects/projectPathText";
 import { formatMeasuredBytes } from "../storage/storageView";
+import { originUrlForBinding } from "../../lanes/laneMachines";
 import { useCurrentProject } from "../../../lib/useCurrentProject";
 import { ImportAppsRow } from "../ImportAppsSection";
 import { isSettingAvailable, settingsEntryById } from "../settingsManifest";
@@ -247,15 +248,14 @@ function ProjectDetail({ entry, sources, webMode, settings, onBack, current }: {
 
 export function ProjectsSettingsPage() {
   const webMode = isWebClientMode();
-  const { state: listState, entries, sources } = useProjectEntries();
-  const navigate = useNavigate();
   const { binding: openBinding, rootPath: openRootPath, name: openProject } = useCurrentProject();
+  const navigate = useNavigate();
   const [query, setQuery] = useState("");
   const location = useLocation();
   const settings = useProjectMcpSettings();
   const { index } = settings;
   const selected = new URLSearchParams(location.search).get("projectDetails");
-  const detail = selected ? entries?.find((entry) => entry.project.id === selected) : null;
+  const { state: listState, entries, sources, detail } = useProjectEntries(selected);
   const summaries = useMemo(() => {
     if (!entries || !index || detail) return null;
     return new Map(entries.map((entry) => [entry.project.id, projectConnectionSummary(entry, index)]));
@@ -286,7 +286,7 @@ export function ProjectsSettingsPage() {
 
   const openProjectInList = useMemo(() => {
     if (!entries || !openProject) return null;
-    const openRepoKey = accountRepoScopeKey(openBinding?.gitOriginUrl ?? null);
+    const openRepoKey = accountRepoScopeKey(originUrlForBinding(openBinding));
     const projects = entries.map((entry) => entry.project);
     return entries.find((entry) => {
       if (openRepoKey && sameRepository(entry.project.repoKey, openRepoKey, projects)) return true;
@@ -302,6 +302,19 @@ export function ProjectsSettingsPage() {
   if (detail) {
     return <ProjectDetail key={JSON.stringify([settings.owner, detail.project.id, detail.project.repoKey])} entry={detail} sources={sources} webMode={webMode} settings={settings}
       current={canOpenLocation && openProjectInList?.project.id === detail.project.id} onBack={() => selectProject(null)} />;
+  }
+
+  if (selected && (listState === "reading" || listState === "ready")) {
+    return (
+      <div className="ade-settings-stack">
+        <div>
+          <button type="button" className="ade-modern-btn" data-variant="ghost" onClick={() => selectProject(null)}>
+            <ArrowLeft size={13} aria-hidden /> Your projects
+          </button>
+        </div>
+        <p role="status">{listState === "reading" ? "Loading project…" : "This project is no longer in your account."}</p>
+      </div>
+    );
   }
 
   let leadFact: string;

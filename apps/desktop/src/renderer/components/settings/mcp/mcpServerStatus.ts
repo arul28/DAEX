@@ -1,4 +1,4 @@
-import type { McpRegistryServer } from "../../../../shared/mcpRegistry";
+import type { McpRegistryServer, McpRegistryState } from "../../../../shared/mcpRegistry";
 import { matchMcpCatalogue } from "../../../../shared/mcpCatalogue";
 import { missingMcpSecrets, type McpRegistryApi } from "./useMcpRegistry";
 
@@ -85,6 +85,21 @@ export function mcpServerStatusView(status: McpServerStatus): { label: string; t
 }
 
 /** A status the person can fix with the Sign in button. */
+/** A web viewer can only see the account policy. Local readiness is
+ * meaningful on the computer that actually checked the connection. */
+export function mcpAccountStatus(
+  state: McpRegistryState, status: McpServerStatus | null, signingIn: boolean, web: boolean, projectName?: string,
+): { tone: "ok" | "checking" | "warn" | "neutral"; text: string } {
+  if (state === "off-account") return { tone: "warn", text: "Turned off" };
+  if (state === "off-project") return { tone: "neutral", text: projectName ? `Off in ${projectName}` : "Limited to selected projects" };
+  if (web) return { tone: "neutral", text: "On your computers" };
+  if (state === "off-machine") return { tone: "neutral", text: "Off on this computer" };
+  if (signingIn) return { tone: "checking", text: "Waiting for sign-in…" };
+  if (!status) return { tone: "neutral", text: "On" };
+  const view = mcpServerStatusView(status);
+  return { tone: status.kind === "checking" ? "checking" : view.tone, text: view.detail ? `${view.label}: ${view.detail}` : view.label };
+}
+
 export type McpSignInStatus = Extract<McpServerStatus, { kind: "needs-sign-in" | "sign-in-expired" | "sign-in-to-use" }>;
 
 export function mcpStatusWantsSignIn(status: McpServerStatus): status is McpSignInStatus {

@@ -16,7 +16,9 @@ switch to Work automatically.
 This applies to direct MCP connections. GitHub, Linear, Jira and connected
 apps have their own settings. Provider CLIs can also have independent
 configuration files. The desktop app handles local checks and browser
-sign-in. iPhone can manage account and project settings through the relay.
+sign-in. On iPhone, manage accounts and project access through the relay.
+The web client shows the saved configuration. Use the desktop app to make
+changes or check whether a connection works on a particular computer.
 
 ## Source file map
 
@@ -87,8 +89,13 @@ sign-in. iPhone can manage account and project settings through the relay.
 - `apps/ios/ADE/Services/McpRegistryModels.swift`, `McpRegistryRelayClient.swift`,
   `McpRegistryStore.swift` & `apps/ios/ADE/Views/Settings/SettingsMcp*.swift`:
   native iPhone MCP server management directly against the push-relay (works
-  with no computer awake; paginated reads, serialized mutations, and
-  intersection-ordered vault `where_scope` sync).
+  with no computer awake). `GET /attention/account/settings?mcp=1` pages
+  through MCP rows and tombstones. With `conditionalMcpWrites`, the phone
+  submits the registry and project selection together to
+  `PUT /attention/account/settings/mcp`. A change to a reviewed revision
+  returns `409` without applying either edit. Older relays allow reading
+  settings. The phone waits for relay support before writing them.
+  Vault changes remain separate and narrow computer access before widening it.
 - `renderer/components/chat/McpRefreshChip.tsx`: the chat's "Refresh chat"
   and "<server> needs sign-in · Sign in" chips.
 
@@ -221,8 +228,8 @@ Account settings hold the following rows.
   editor. Changing the destination URL or command requires confirmation to
   reuse saved headers or environment variables. **Paste JSON** accepts the
   usual `mcpServers`, OpenCode's `mcp`, a bare map or one object.
-- **Saving** checks the account and the last reviewed settings. Settings and
-  chat reserve a disabled tool name before writing credentials or changing
+- **Saving** checks the account and the last reviewed settings. Desktop Settings
+  and chat reserve a disabled tool name before writing credentials or changing
   project selection. Only that registration can complete or roll back the
   reservation. After six minutes an interrupted setup appears as disabled
   and can be removed. Project-only edits leave vault distribution alone.

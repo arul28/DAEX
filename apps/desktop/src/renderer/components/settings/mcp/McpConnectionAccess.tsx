@@ -7,6 +7,7 @@ import {
   type ProjectsScope, type WhereScope,
 } from "../../../../shared/whereScope";
 import { BRAND } from "../../../../shared/brand";
+import { Banner } from "../../ui/notice";
 import { Button } from "../../ui/Button";
 import { showToast } from "../../app/toast/toastStore";
 import { ModernRow } from "../primitives";
@@ -31,12 +32,13 @@ export function useMcpAccountChoice({
   title?: string;
 }) {
   const name = useId();
-  const [accepted, setAccepted] = useState<string | null>(null);
+  const [accepted, setAccepted] = useState<{ decision: string; mode: "replace" | "alongside" | "share" } | null>(null);
   const service = server ? mcpServiceKey(server) : null;
   useEffect(() => { if (!service) setAccepted(null); }, [service]);
   const accounts = index?.servers.filter((s) => mcpServiceKey(s) === service) ?? [];
-  const single = projects.mode === "only" && projects.projects.length === 1
-    ? findProjectOption(scopes.projects, projects.projects[0]!) : null;
+  const [first] = projects.projects;
+  const single = projects.mode === "only" && projects.projects.length === 1 && first
+    ? findProjectOption(scopes.projects, first) : null;
   const project = single && mcpAccessRow(single.key) ? single : null;
   const keys = project ? [project.key, ...(project.aliases ?? [])] : [];
   const previous = project && index?.access(keys);
@@ -47,26 +49,29 @@ export function useMcpAccountChoice({
 
   // Renaming the draft cannot turn "alongside" into a replacement. Only
   // a different set of accounts or access rules requires a new decision.
-  const decision = JSON.stringify([service, accounts, project ? null : where, projects, previous]);
-  const confirmed = accepted === decision;
+  const off = project ? index.off(keys) : [];
+  const decision = JSON.stringify([service, accounts, project?.key, where, projects, previous, off]);
+  const current = accepted?.decision === decision ? accepted.mode : null;
   const account = label || "this account";
   if (project && previous) {
-    const off = index.off(keys);
     const selected = accounts.filter((s) => mcpProjectAllowsConnection(s, keys, previous) && !off.includes(s.name));
     const labels = selected.map((s) => s.label || s.name).join(", ");
+    const alongside = current === "alongside";
+    const changed = selected.length > 0 && accepted != null && !current;
     const choice: McpAccountChoice = {
-      projectKey: project.key, previous, keep: confirmed ? selected.map(mcpConnectionId) : [],
+      projectKey: project.key, aliases: project.aliases, previous, keep: alongside ? selected.map(mcpConnectionId) : [],
     };
     return {
-      choice, needsConfirmation: false,
+      choice, needsConfirmation: changed,
       controls: (
         <fieldset className="ade-mcp-account-choice" disabled={disabled} data-ph-mask="">
           <legend>{project.name}</legend>
+          {changed ? <p role="status">Access changed. Choose which accounts to use again.</p> : null}
           {selected.length ? (
             <>
-              <label><input type="radio" name={name} checked={!confirmed} onChange={() => setAccepted(null)} />
+              <label><input type="radio" name={name} checked={!changed && !alongside} onChange={() => setAccepted({ decision, mode: "replace" })} />
                 Use {account} instead of {labels}</label>
-              <label><input type="radio" name={name} checked={confirmed} onChange={() => setAccepted(decision)} />
+              <label><input type="radio" name={name} checked={alongside} onChange={() => setAccepted({ decision, mode: "alongside" })} />
                 Use {account} alongside {labels}</label>
             </>
           ) : <p>Use only {account} for this service in this project.</p>}
@@ -76,11 +81,11 @@ export function useMcpAccountChoice({
     };
   }
   return {
-    choice: undefined, needsConfirmation: !confirmed,
+    choice: undefined, needsConfirmation: current !== "share",
     controls: (
       <label className="ade-mcp-share-confirm" data-ph-mask="">
-        <input type="checkbox" checked={confirmed} disabled={disabled}
-          onChange={(event) => setAccepted(event.target.checked ? decision : null)} />
+        <input type="checkbox" checked={current === "share"} disabled={disabled}
+          onChange={(event) => setAccepted(event.target.checked ? { decision, mode: "share" } : null)} />
         Allow agents to use multiple {title || "matching"} accounts where access overlaps. Projects with their own choices keep them.
       </label>
     ),
@@ -129,7 +134,8 @@ export function McpProjectExceptions({
 type Draft = { original: McpRegistryServer; where: WhereScope; projects: ProjectsScope; enabled: boolean };
 
 /** Keep an entire access change local until Apply, including its original snapshot. */
-export function McpAccessEditor({ server, registry, scopes, disabled, readOnly }: {
+export function McpAccessEditor({ server, registry, scopes, disabled, readOnly, onDraftChange }: {
+  onDraftChange: (dirty: boolean) => void;
   server: McpRegistryServer;
   registry: McpRegistryApi;
   scopes: IntegrationScopesState;
@@ -137,6 +143,9 @@ export function McpAccessEditor({ server, registry, scopes, disabled, readOnly }
   readOnly: boolean;
 }) {
   const [draft, setDraft] = useState<Draft | null>(null);
+  // Editing the connection and editing access both save the complete row.
+  // Keep the other editor closed until Apply or Cancel.
+  useEffect(() => () => onDraftChange(false), [onDraftChange]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { where, projects, enabled } = draft ?? {
@@ -144,6 +153,7 @@ export function McpAccessEditor({ server, registry, scopes, disabled, readOnly }
   };
   const update = (patch: Partial<Omit<Draft, "original">>) => {
     setError(null);
+    onDraftChange(true);
     setDraft((current) => ({ ...(current ?? { original: server, where, projects, enabled }), ...patch }));
   };
   const apply = async () => {
@@ -154,6 +164,7 @@ export function McpAccessEditor({ server, registry, scopes, disabled, readOnly }
       if (result) setError(result);
       else {
         setDraft(null);
+        onDraftChange(false);
         setError(null);
         notifyScopeUpdated();
       }
@@ -198,11 +209,12 @@ export function McpAccessEditor({ server, registry, scopes, disabled, readOnly }
       <McpProjectExceptions server={server} projects={projects} scopes={scopes} index={registry.index} />
       {draft ? (
         <div className="ade-mcp-access-actions">
-          <span role={error ? "alert" : "status"}>{error || (enabled
+          {error ? <Banner layout="inline" model={{ id: "mcp-access-save", tone: "error", title: error }} />
+            : <span role="status">{enabled
             ? `${formatProjectsLabel(projects, scopes.projects)} · ${formatWhereLabel(where, scopes.machines)}`
-            : `Off in every ${BRAND.NAME} project`)}</span>
+            : `Off in every ${BRAND.NAME} project`}</span>}
           <Button size="sm" variant="ghost" casing="sentence" disabled={saving}
-            onClick={() => { setDraft(null); setError(null); }}>Cancel</Button>
+            onClick={() => { onDraftChange(false); setDraft(null); setError(null); }}>Cancel</Button>
           <Button size="sm" variant="primary" casing="sentence" disabled={locked}
             onClick={() => void apply()}>{saving ? "Saving…" : "Apply changes"}</Button>
         </div>

@@ -33,10 +33,10 @@ import { McpAccountSetup } from "../mcp/McpAccountSetup";
 import { McpSecretWarnings } from "../mcp/McpSecretWarnings";
 import { McpServerDialog } from "../mcp/McpServerDialog";
 import { useMcpSignIn } from "../mcp/mcpSignIn";
-import { launchScopeFromContext, missingMcpSecrets, type McpRegistryApi } from "../mcp/useMcpRegistry";
+import { launchScopeFromContext, type McpRegistryApi } from "../mcp/useMcpRegistry";
 import {
   mcpServerStatus,
-  mcpServerStatusView,
+  mcpAccountStatus,
   mcpServerTargetLine,
   mcpStatusWantsSignIn,
   type McpSignInStatus,
@@ -44,7 +44,6 @@ import {
 import type { IntegrationScopesState } from "./useIntegrationScopes";
 import {
   IntegrationAccountHeader,
-  type IntegrationStatusTone,
 } from "./integrationAppShared";
 import "./integrationPage.css";
 import "./connectApps.css";
@@ -90,7 +89,7 @@ function SecretValueRow({
 }: {
   field: McpSecretField;
   name: string;
-  saved: boolean;
+  saved: boolean | null;
   disabled: boolean;
   onSave: (value: string) => Promise<boolean>;
 }) {
@@ -116,10 +115,10 @@ function SecretValueRow({
   return (
     <ModernRow
       title={<span className="ade-modern-code">{name}</span>}
-      hint={saved
+      hint={saved === null ? "Check this credential in Integrations on your computer." : saved
         ? `Saved encrypted in your ${BRAND.NAME} vault.`
         : `Missing on this computer. ${field === "header" ? "Header" : "Variable"} will be omitted until saved.`}
-      control={editing ? (
+      control={saved === null ? <span className="kit-tag">Not checked</span> : editing ? (
         <div className="ade-mcp-secret">
           <input
             className="kit-input"
@@ -185,6 +184,7 @@ export function CustomMcpAppPage({
 
   const [label, setLabel] = useState(server?.label || server?.name || serverName);
   const [busy, setBusy] = useState(false);
+  const [editingAccess, setEditingAccess] = useState(false);
   const [editingDialog, setEditingDialog] = useState<McpRegistryServer | null>(null);
   const [adding, setAdding] = useState(false);
   const { signingIn: signingInName, signIn: signInWithToast } = useMcpSignIn({ signIn: registry.signIn });
@@ -208,25 +208,8 @@ export function CustomMcpAppPage({
   const signIn = server ? (registry.check?.signIns.get(server.name) ?? null) : null;
   const wantsSignIn = Boolean(status && mcpStatusWantsSignIn(status));
   const commandMissing = Boolean(server && registry.check?.missingCommands.has(server.name));
-  const missingSecrets = useMemo(
-    () => (server && registry.check ? missingMcpSecrets(server, registry.check.heldSecretKeys) : []),
-    [registry.check, server],
-  );
 
-  const statusView = useMemo((): { tone: IntegrationStatusTone; text: string } => {
-    if (!server) return { tone: "neutral", text: "Not found" };
-    if (!server.enabled) return { tone: "warn", text: "Turned off" };
-    if (state === "off-machine") return { tone: "neutral", text: "Off on this computer" };
-    if (state === "off-project") return { tone: "neutral", text: scopes.currentProject ? `Off in ${scopes.currentProject.name}` : "Limited to selected projects" };
-    if (signingIn) return { tone: "checking", text: "Waiting for sign-in…" };
-    if (isWeb) return { tone: "neutral", text: "On your computers" };
-    if (!status) return { tone: "neutral", text: "On" };
-    const view = mcpServerStatusView(status);
-    return {
-      tone: status.kind === "checking" ? "checking" : view.tone,
-      text: view.detail ? `${view.label}: ${view.detail}` : view.label,
-    };
-  }, [isWeb, scopes.currentProject, server, signingIn, state, status]);
+  const statusView = mcpAccountStatus(state, status, signingIn, isWeb, scopes.currentProject?.name);
 
   if (!server) {
     return (
@@ -236,11 +219,11 @@ export function CustomMcpAppPage({
             ? "Loading…"
             : `No MCP server named "${serverName}" was found in your account.`}
         </div>
-        <div className="ade-app-footer-row">
+        {!isWeb ? <div className="ade-app-footer-row">
           <button type="button" className="ade-app-inline-link" onClick={onOpenAllMcp}>
             All MCP servers &amp; import
           </button>
-        </div>
+        </div> : null}
       </div>
     );
   }
@@ -339,7 +322,7 @@ export function CustomMcpAppPage({
         </div>
         <div className="ade-app-hero-actions">
           {!isWeb && (remote || server.envNames.length > 0) ? (
-            <Button size="md" variant="outline" casing="sentence" disabled={busy || !ready || signingIn}
+            <Button size="md" variant="outline" casing="sentence" disabled={editingAccess || busy || !ready || signingIn}
               onClick={() => setAdding(true)}>Add another account</Button>
           ) : null}
           {!isWeb ? (
@@ -347,7 +330,7 @@ export function CustomMcpAppPage({
               size="md"
               variant="outline"
               casing="sentence"
-              disabled={busy || !ready}
+              disabled={editingAccess || busy || !ready || signingIn}
               onClick={() => setEditingDialog(server)}
             >
               <PencilSimple size={13} weight="bold" />
@@ -359,7 +342,7 @@ export function CustomMcpAppPage({
               size="md"
               variant="danger"
               casing="sentence"
-              disabled={busy || !ready}
+              disabled={editingAccess || busy || signingIn || !ready}
               onClick={() => void handleRemove()}
             >
               <Trash size={13} />
@@ -393,7 +376,7 @@ export function CustomMcpAppPage({
             report: false,
             actions: [
               { label: "Retry", onClick: () => void registry.recheck(server.name) },
-              ...(!isWeb ? [{ label: "Edit", onClick: () => setEditingDialog(server), disabled: !ready }] : []),
+              ...(!isWeb ? [{ label: "Edit", onClick: () => setEditingDialog(server), disabled: editingAccess || busy || !ready || signingIn }] : []),
             ],
           }}
         />
@@ -416,7 +399,7 @@ export function CustomMcpAppPage({
         <IntegrationAccountHeader
           label={label}
           placeholder={server.name}
-          disabled={busy || !ready}
+          disabled={editingAccess || busy || signingIn || !ready}
           readOnly={isWeb}
           onChangeLabel={setLabel}
           onCommitLabel={commitLabel}
@@ -456,7 +439,7 @@ export function CustomMcpAppPage({
         />
 
         <ModernRows>
-          <McpAccessEditor server={server} registry={registry} scopes={scopes} disabled={busy || signingIn} readOnly={isWeb} />
+          <McpAccessEditor key={server.connectionId ?? server.name} server={server} onDraftChange={setEditingAccess} registry={registry} scopes={scopes} disabled={busy || signingIn} readOnly={isWeb} />
           <ModernRow
             title="Permissions"
             hint="Direct MCP connector."
@@ -521,7 +504,7 @@ export function CustomMcpAppPage({
               {secretFields.map(({ field, name }) => {
                 const held = registry.check
                   ? registry.check.heldSecretKeys.has(mcpSecretVaultKey(server, field, name))
-                  : !missingSecrets.some((m) => m.field === field && m.name === name);
+                  : null;
                 return (
                   <SecretValueRow
                     key={`${field}:${name}`}
@@ -569,13 +552,15 @@ export function CustomMcpAppPage({
         <p className="ade-app-trust-line">
           Custom MCP server in your {BRAND.NAME} account.
         </p>
-        <button type="button" className="ade-app-inline-link" onClick={onOpenAllMcp}>
-          All MCP servers &amp; import
-        </button>
+        {!isWeb ? (
+          <button type="button" className="ade-app-inline-link" onClick={onOpenAllMcp}>
+            All MCP servers &amp; import
+          </button>
+        ) : null}
       </div>
 
       {adding ? (
-        <McpAccountSetup template={server} registry={registry} scopes={scopes}
+        <McpAccountSetup key={server.connectionId ?? server.name} template={server} registry={registry} scopes={scopes}
           onClose={() => setAdding(false)} onCreated={onOpenAccount} />
       ) : null}
       {editingDialog ? (

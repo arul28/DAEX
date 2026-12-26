@@ -20,7 +20,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { mcpServiceKey, readMcpProjectAccess } from "../../../../shared/mcpProjectAccess";
+import { mcpServiceKey } from "../../../../shared/mcpProjectAccess";
 import { ACCOUNT_SCOPE_ALL } from "../../../../shared/accountSettingsScope";
 import {
   MCP_OFF_SETTING_KEY,
@@ -54,6 +54,7 @@ import {
 } from "../../../../shared/mcpRegistration";
 import { useAppStore } from "../../../state/appStore";
 import { originUrlForBinding } from "../../lanes/laneMachines";
+import { isWebClientMode } from "../../../lib/webClientMode";
 import { isAdeAvailable } from "../../../lib/adeAvailability";
 import { plainErrorText } from "../../../lib/plainError";
 import { markFoundHere } from "../../../onboarding/foundFeatures";
@@ -161,21 +162,11 @@ const EMPTY: McpRegistryView = {
   skipped: [],
 };
 
-/**
- * The project's off list while its current address holds none: the one saved
- * under an address the project had before (a rename, a publish to GitHub).
- * Chats still obey it, so the page shows it and a change starts from it.
- */
-function inheritedProjectOff(context: McpRegistryContext): string[] {
-  return context.cached?.off.project ?? [];
-}
-
 /** Build the canonical machine/project `McpLaunchScope` from a registry context. */
 export function launchScopeFromContext(context: McpRegistryContext): McpLaunchScope {
   return {
     machineKey: context.machineKey ?? null,
     isCloud: context.isCloud === true,
-    keptSeparate: context.keptSeparate,
     projectKeys: context.projectKeys ?? [],
     projectAccess: context.projectAccess,
   };
@@ -184,7 +175,6 @@ export function launchScopeFromContext(context: McpRegistryContext): McpLaunchSc
 export function useMcpRegistry(
   page: string | null = null,
   currentProjectKeys?: readonly string[],
-  keptSeparate = false,
   enabled = true,
 ): McpRegistryApi {
   const remote = useAppStore((state) => state.projectBinding?.kind === "remote");
@@ -195,7 +185,8 @@ export function useMcpRegistry(
   // Remote tabs have no local checkout. Use their directory identity only.
   // Directory refreshes issue fresh arrays even on the same project. Do
   // not reset open editors or probe every server again for an equal key set.
-  const remoteKey = remote && !remoteOrigin
+  const web = isWebClientMode();
+  const remoteKey = web ? (currentProjectKeys ?? []).join("\0") : remote && !remoteOrigin
     ? (currentProjectKeys ?? []).filter((key) => /^local:[^:]+:project_/.test(key)).join("\0")
     : null;
   const remoteProjectKeys = useMemo(() => remoteKey === null ? undefined : remoteKey ? remoteKey.split("\0") : [], [remoteKey]);
@@ -223,9 +214,21 @@ export function useMcpRegistry(
   const readAll = useCallback(async (syncFirst: boolean): Promise<McpRegistryView> => {
     const settings = window.ade?.accountSettings;
     const registry = window.ade?.mcpRegistry;
-    if (!isAdeAvailable(settings) || !isAdeAvailable(registry)) {
-      return { ...EMPTY, phase: "unavailable", message: NO_BRIDGE };
+    if (!isAdeAvailable(settings?.list)) return { ...EMPTY, phase: "unavailable", message: NO_BRIDGE };
+    // Hosted settings can read the account snapshot, but have no local
+    // checkout, credential vault or provider processes to query.
+    if (web) {
+      const rows = await settings.list();
+      if (!rows.ok) return { ...EMPTY, phase: "unavailable", message: rows.message };
+      const index = indexMcpSettings(rows.value);
+      const projectKeys = remoteProjectKeys ?? [];
+      return {
+        ...EMPTY, phase: "ready", servers: index.servers, index,
+        context: { ...EMPTY.context, projectKeys, projectAccess: index.access(projectKeys) },
+        off: { machine: [], project: index.off(projectKeys) },
+      };
     }
+    if (!isAdeAvailable(registry)) return { ...EMPTY, phase: "unavailable", message: NO_BRIDGE };
     // The scan and the context read files on this computer and need no brain,
     // so the "found here" list still shows when the registry itself cannot.
     const [context, scan] = await Promise.all([
@@ -271,10 +274,10 @@ export function useMcpRegistry(
     const projectKeys = context.projectKeys?.length ? context.projectKeys
       : context.repoScope ? [context.repoScope] : [...(remoteProjectKeys ?? [])];
     const here = {
-      ...context, projectKeys, keptSeparate,
-      projectAccess: readMcpProjectAccess(index.get, projectKeys) ?? context.projectAccess,
+      ...context, projectKeys,
+      projectAccess: index.access(projectKeys, context.unprovenProjectKeys),
     };
-    const projectOff = projectKeys
+    const projectOff = [...projectKeys, ...context.unprovenProjectKeys ?? []]
       .map((key) => index.get(key, MCP_OFF_SETTING_KEY))
       .find((row) => row != null);
     const check = await registry.check({ servers: servers.filter(inView) });
@@ -284,7 +287,7 @@ export function useMcpRegistry(
       servers, index,
       off: {
         machine: context.deviceOffKey ? normalizeMcpOffList(index.get(ACCOUNT_SCOPE_ALL, context.deviceOffKey)) : [],
-        project: normalizeMcpOffList(projectOff ?? inheritedProjectOff(context)),
+        project: normalizeMcpOffList(projectOff),
       },
       context: here,
       check: check.ok
@@ -297,7 +300,7 @@ export function useMcpRegistry(
       found: scan.servers,
       skipped: scan.skipped,
     };
-  }, [focusedName, focusedVendor, inView, keptSeparate, projectRoot, remoteOrigin, remoteProjectKeys]);
+  }, [focusedName, focusedVendor, inView, projectRoot, remoteOrigin, remoteProjectKeys, web]);
 
   /**
    * The handshake with each remote server that is on (all of `servers`, or
@@ -312,6 +315,7 @@ export function useMcpRegistry(
     context?: McpRegistryContext,
     off = EMPTY.off,
   ): Promise<void> => {
+    if (isWebClientMode()) return;
     const read = window.ade?.mcpRegistry?.connections;
     if (!isAdeAvailable(read)) return;
     const targets = servers.filter((server) => {
@@ -471,6 +475,7 @@ export function useMcpRegistry(
 
   /** Runs one change, then shows what the brain holds now, whatever the outcome. */
   const mutate = useCallback(async (run: () => Promise<string | null>): Promise<string | null> => {
+    if (isWebClientMode()) return NO_BRIDGE;
     // A returned refusal and a thrown error read the same way.
     let outcome: unknown;
     try {
@@ -637,7 +642,15 @@ export function useMcpRegistry(
     // A later server of the same name must not start out switched off here.
     for (const level of ["machine", "project"] as const) {
       const target = offTarget(level);
-      if (target) await writeOff(target, name, false);
+      if (!target) continue;
+      // This legacy bookkeeping is best effort. Failure must never skip
+      // removing the connection's credentials from the vault.
+      try {
+        const message = await writeOff(target, name, false);
+        if (message) throw new Error(message);
+      } catch (error) {
+        captureError(error, { fingerprint: ["mcp_registry", "remove-off-list"], handled: true });
+      }
     }
     const pruned = await registry.pruneSecrets({ server: name, connectionId: original?.connectionId, keep: null });
     return pruned.ok ? null : `${name} was removed, but its saved values were not: ${pruned.message}`;
