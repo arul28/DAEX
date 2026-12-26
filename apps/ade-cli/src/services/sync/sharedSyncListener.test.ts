@@ -1,4 +1,5 @@
 import http from "node:http";
+import { createConnection } from "node:net";
 import { once } from "node:events";
 import { describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
@@ -46,6 +47,27 @@ async function listenBelowEphemeralRange(server: http.Server): Promise<number> {
     if (bound) return port;
   }
   throw new Error("No free port below the ephemeral range.");
+}
+
+// A child forked by another test worker can inherit the listening socket
+// until exec, even after close() returns. On Unix a loopback probe is then
+// reset when that copy closes. Normally it is refused immediately. A second
+// bind to check for release would create the same race all over again.
+async function releasePort(server: http.Server, port: number): Promise<void> {
+  await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  // Windows does not fork and can take seconds to refuse a connection.
+  if (process.platform !== "win32") {
+    const probe = createConnection({ host: "127.0.0.1", port });
+    probe.setTimeout(1_000, () => probe.destroy(new Error(`Port ${port} stayed open after close`)));
+    try {
+      await once(probe, "close");
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ECONNREFUSED" && code !== "ECONNRESET") throw error;
+    } finally {
+      probe.destroy();
+    }
+  }
 }
 
 async function reject(
@@ -210,7 +232,7 @@ describe("shared sync listener upgrade policy", () => {
       if (target == null || targetPort == null) {
         throw new Error("Could not reserve a port in the ADE sync range for the migrate test.");
       }
-      await new Promise<void>((resolve) => target!.close(() => resolve()));
+      await releasePort(target, targetPort);
       const migrated = await listener.tryMigrateToPort(targetPort);
       expect(migrated).toBe(targetPort);
       expect(listener.getPort()).toBe(targetPort);
@@ -457,7 +479,7 @@ describe("shared sync listener upgrade policy", () => {
       await listener.healNow();
       expect(listener.getPort()).toBe(fallbackPort);
 
-      await new Promise<void>((resolve) => blocker.close(() => resolve()));
+      await releasePort(blocker, preferredPort);
       await listener.healNow();
       expect(listener.getPort()).toBe(preferredPort);
       expect(moves).toEqual([{ from: fallbackPort, to: preferredPort, reason: "canonical" }]);

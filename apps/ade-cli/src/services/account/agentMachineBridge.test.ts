@@ -147,12 +147,28 @@ vi.mock("./pairedRemoteConnector", async () => {
               agentRemoteCallers: true,
               agentCloneDestination: true,
               ...(target.externalWakeNotices ? { externalWakeNotices: true } : {}),
-              ...(olderBrain ? {} : { expectedRepositoryCheck: true, remoteTerminalWatch: true }),
+              ...(olderBrain ? {} : {
+                expectedRepositoryCheck: true,
+                remoteTerminalWatch: true,
+                remoteWorkGitBundle: true,
+                machineHealth: true,
+              }),
             },
           };
         }
         if (method === "ade/initialized") return null;
         target.received.push({ method, params });
+        if (method === "machine.health") {
+          return {
+            at: Date.now(),
+            memory: { level: "ok", reasons: [], availableBytes: 32 * 1024 ** 3, totalBytes: 64 * 1024 ** 3 },
+            cpu: { busyPercent: 14, cores: 16 },
+            disk: { freeBytes: 180 * 1024 ** 3, totalBytes: 1000 * 1024 ** 3 },
+            power: { hasBattery: false, onBattery: false, batteryPercent: null },
+            builds: [],
+            bootedSimulators: 0,
+          };
+        }
         const dropLookup = method === "projects.list" ? target.dropOnce.indexOf(method) : -1;
         if (dropLookup >= 0) {
           target.dropOnce.splice(dropLookup, 1);
@@ -801,5 +817,135 @@ describe("agent machine bridge", () => {
       terminalWatch: { version: 1, grantId: "g1", watchId: "w1", seq: 2, terminalId: "t1", finalReason: "terminal_exited", mayWakeCloud: true },
     })).toBe("delivered");
     expect(wakeForUse).toHaveBeenCalledWith(expect.objectContaining({ machineKey: "machine-cloud" }));
+  });
+
+  it("gates unpushed git bundle forwarding by peer capability and reads live machine.health cleanly", async () => {
+    const { createAgentMachineBridge } = await import("./agentMachineBridge");
+    const bridge = createAgentMachineBridge({ appVersion: "test" });
+    const bundleCall = (machine: string) => bridge.call({
+      machine,
+      scope: { kind: "repo", originUrl: "git@github.com:example/repo.git" },
+      method: "ade/actions/call",
+      params: {
+        name: "run_ade_action",
+        arguments: {
+          domain: "pty",
+          action: "create",
+          args: {
+            remoteWork: {
+              head: "a".repeat(40),
+              bundleBase64: Buffer.from("# v2 git bundle\n").toString("base64"),
+            },
+          },
+        },
+      },
+      caller: { chatSessionId: "chat-1" },
+      wake: false,
+    });
+
+    // Older peer lacking remoteWorkGitBundle fails closed with an upgrade message before forwarding.
+    target.received.length = 0;
+    await expect(bundleCall("Old brain")).rejects.toThrow(/Update DAEX on Old brain/);
+    expect(target.received.some((entry) => entry.method === "ade/actions/call")).toBe(false);
+
+    // Capable peer receives the bundle call normally.
+    await bundleCall("New brain");
+    expect(target.received.some((entry) => entry.method === "ade/actions/call")).toBe(true);
+
+    // Live machine.health succeeds on capable peer and returns discriminated `unsupported` on older peer (never `unavailable`).
+    const newHealth = await bridge.readMachineHealth("machine-new");
+    expect(newHealth).toMatchObject({
+      status: "available",
+      health: { memory: { level: "ok" }, cpu: { busyPercent: 14 }, builds: [] },
+    });
+    const oldHealth = await bridge.readMachineHealth("machine-old");
+    expect(oldHealth).toEqual({ status: "unsupported" });
+    const unknownHealth = await bridge.readMachineHealth("nonexistent-key");
+    expect(unknownHealth.status).toBe("unavailable");
+  });
+
+  it("enforces checkRemoteWorkTarget and authorizeDeviceWork fail-closed in ctoCrossMachineBridge", async () => {
+    const { createCtoCrossMachineBridge } = await import("./ctoCrossMachineBridge");
+    const projectRoot = fs.mkdtempSync(path.join(home, "cto-gate-repo-"));
+    try {
+      const { execFileSync } = await import("node:child_process");
+      execFileSync("git", ["init", "-q", projectRoot]);
+      execFileSync("git", ["-C", projectRoot, "remote", "add", "origin", "https://github.com/example/repo.git"]);
+
+      const remoteTarget = { machineId: "machine-b", name: "Mac mini", isThisMachine: false };
+      const iosCall = { domain: "ios_simulator", action: "launch", args: {}, callerChatSessionId: "scout-1" };
+
+      // 1. Missing checkRemoteWorkTarget fails closed without ever reaching the peer RPC.
+      target.received.length = 0;
+      const noCheck = createCtoCrossMachineBridge({
+        projectRoot,
+        appVersion: "test",
+        getAccess: () => ({ enabled: true }),
+      });
+      await expect(noCheck.runAction(remoteTarget, iosCall)).rejects.toThrow(/private DAEX Cloud computer/i);
+      expect(target.received.some((entry) => entry.method === "ade/actions/call")).toBe(false);
+
+      // 2. checkRemoteWorkTarget passes, but missing authorizeDeviceWork fails closed.
+      const noAuth = createCtoCrossMachineBridge({
+        projectRoot,
+        appVersion: "test",
+        getAccess: () => ({ enabled: true }),
+        checkRemoteWorkTarget: async () => ({ verifiedOwn: true }),
+      });
+      await expect(noAuth.runAction(remoteTarget, iosCall)).rejects.toThrow(/device work is allowed to run/i);
+      expect(target.received.some((entry) => entry.method === "ade/actions/call")).toBe(false);
+
+      // 3. Rejected authorizeDeviceWork blocks the remote call.
+      const denied = createCtoCrossMachineBridge({
+        projectRoot,
+        appVersion: "test",
+        getAccess: () => ({ enabled: true }),
+        checkRemoteWorkTarget: async () => ({ verifiedOwn: true }),
+        authorizeDeviceWork: async () => { throw new Error("device_pick_no"); },
+      });
+      await expect(denied.runAction(remoteTarget, iosCall)).rejects.toThrow("device_pick_no");
+      expect(target.received.some((entry) => entry.method === "ade/actions/call")).toBe(false);
+
+      // 4. Both pass: authorizeDeviceWork receives verifiedOwn:true, isThisMachine:false, and call succeeds.
+      const seenAuth: unknown[] = [];
+      const allowed = createCtoCrossMachineBridge({
+        projectRoot,
+        appVersion: "test",
+        getAccess: () => ({ enabled: true }),
+        checkRemoteWorkTarget: async () => ({ verifiedOwn: true }),
+        authorizeDeviceWork: async (info) => { seenAuth.push(info); },
+      });
+      await allowed.runAction(remoteTarget, iosCall);
+      expect(seenAuth).toEqual([
+        expect.objectContaining({
+          machineKey: "machine-b",
+          machineName: "Mac mini",
+          isThisMachine: false,
+          onMac: true,
+          isCloud: false,
+          verifiedOwn: true,
+          domain: "ios_simulator",
+          action: "launch",
+          callerChatSessionId: "scout-1",
+        }),
+      ]);
+      expect(target.received.some((entry) => entry.method === "ade/actions/call")).toBe(true);
+
+      // 5. Local isThisMachine device call also enforces authorizeDeviceWork when callerChatSessionId is present.
+      const localDenied = createCtoCrossMachineBridge({
+        projectRoot,
+        appVersion: "test",
+        getAccess: () => ({ enabled: true }),
+        authorizeDeviceWork: async (info) => {
+          expect(info.isThisMachine).toBe(true);
+          throw new Error("picked_other_machine");
+        },
+      });
+      await expect(
+        localDenied.runAction({ machineId: "self", name: "Here", isThisMachine: true }, iosCall),
+      ).rejects.toThrow("picked_other_machine");
+    } finally {
+      fs.rmSync(projectRoot, { recursive: true, force: true });
+    }
   });
 });
