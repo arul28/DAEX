@@ -480,7 +480,7 @@ restart reopens the conversation the person was last in.
   (`CLAUDE_JOB_DIR`), a Codex side chat (`thread_source` in its rollout), and a
   report older than the last one taken.
 - **Droid** (`droidSessionAfterClears`): no hook, so its session files are read
-  when the terminal ends or resumes. A `/clear` fork names its `parent` and has
+  when the terminal ends, resumes or is handed off. A `/clear` fork names its `parent` and has
   `forkedAtMessageId: null`. Any doubt keeps the stored id.
 - The other CLIs keep the id they started with.
 

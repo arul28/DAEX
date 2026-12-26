@@ -314,21 +314,23 @@ export function createClaudeCliScheduleMirror(deps: {
     const saved = deps.readMark(markKey);
     // Read on from where the last mirror stopped, so a long turn's output
     // cannot push a scheduling call out of a fixed-size tail.
-    // `/clear` moves the CLI to another file, where the old offset means nothing.
+    // `/clear` moves the CLI to another file, where the old offset means
+    // nothing: that file is read from its start (so is one whose mark is from
+    // before marks named their file), and `at` drops what was mirrored.
     const targetId = row.resumeMetadata?.targetId ?? null;
-    const savedOffset = saved?.targetId === targetId ? saved?.offset ?? null : null;
+    const fromOffset = (saved?.targetId === targetId ? saved?.offset : null) ?? (saved ? 0 : null);
     const { lines, endOffset } = await readClaudeCliSessionTail({
       targetId,
       cwd,
       configDir: deps.configHome(row),
-      fromOffset: savedOffset,
+      fromOffset,
     });
     const mark = saved?.at ?? null;
     // A call still waiting on its result keeps the position here, so the
     // next read sees the call and its result together (`mark` dedups the rest).
-    const nextOffset = hasPendingClaudeCliScheduleCall(lines) ? savedOffset : endOffset;
+    const nextOffset = hasPendingClaudeCliScheduleCall(lines) ? fromOffset : endOffset;
     const keepOffset = () => {
-      if (nextOffset != null && nextOffset !== savedOffset) deps.writeMark(markKey, { at: mark, offset: nextOffset, targetId });
+      if (nextOffset != null && nextOffset !== fromOffset) deps.writeMark(markKey, { at: mark, offset: nextOffset, targetId });
     };
     if (!lines.length) {
       keepOffset();
@@ -391,7 +393,7 @@ export function createClaudeCliScheduleMirror(deps: {
           .map((schedule) => scheduler.cancel(schedule.id)));
       }
     }
-    deps.writeMark(markKey, { at: newestAt || mark, offset: nextOffset ?? savedOffset, targetId });
+    deps.writeMark(markKey, { at: newestAt || mark, offset: nextOffset ?? fromOffset, targetId });
     deps.logger.info("agent_chat.claude_cli_scheduled_work_mirrored", { sessionId, events: events.length });
   };
 

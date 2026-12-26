@@ -6208,7 +6208,7 @@ export function createPtyService({
       if (isClaudeTrackedCliToolType(effectiveToolType) && cwd) {
         scheduleClaudeRuntimeTitleCaptureBestEffort(sessionId, existingTargetId, cwd);
       }
-      if (effectiveToolType === "droid" && reason !== "session-list") followDroidClears(session, existingTargetId, cwd);
+      if (effectiveToolType === "droid") followDroidClears(session, existingTargetId, cwd);
       return true;
     }
     const recentMissing = missingResumeTargetBackfillFailures.get(sessionId);
