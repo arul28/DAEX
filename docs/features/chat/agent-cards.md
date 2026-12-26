@@ -201,6 +201,10 @@ type AgentCardBody =
   - Control of the computer (Devin's `computer` tool): the tool, labelled
     "Allow for this chat", under the title "Devin wants to control apps on this
     computer". It asks in every mode, full access too.
+  - Muse's shell choice saves a project rule, so the button says "Always allow
+    `<command>` in this project" and carries `allowForChat.savesRule`: a
+    subagent's card then drops the line that says it covers this chat.
+  - Muse and the ACP agents get the button only when the answer is remembered.
   - The grant semantics belong to the session-grant code; the card only draws
     `allowForChat.label`.
 

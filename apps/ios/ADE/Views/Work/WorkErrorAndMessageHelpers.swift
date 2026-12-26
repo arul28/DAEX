@@ -2334,7 +2334,9 @@ func workReadAgentCard(detail: String?) -> WorkAgentCardModel? {
     let subject = body["subject"] as? [String: Any]
     model.subjectLabel = optionalString(subject?["label"])
     model.subjectVerbatim = optionalString(subject?["verbatim"])
-    model.allowForChatLabel = optionalString((body["allowForChat"] as? [String: Any])?["label"])
+    let allowForChat = body["allowForChat"] as? [String: Any]
+    model.allowForChatLabel = optionalString(allowForChat?["label"])
+    model.allowSavesRule = workBoolValue(allowForChat?["savesRule"]) == true
     if let rawChoices = body["choices"] as? [Any] {
       model.choices = rawChoices.compactMap { entry -> WorkAgentCardChoice? in
         guard let choice = entry as? [String: Any],

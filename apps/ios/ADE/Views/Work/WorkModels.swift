@@ -303,6 +303,8 @@ struct WorkAgentCardModel: Hashable {
   /// `approve`: the exact subject (a command, a file) and the chat-wide answer, when offered.
   var subjectVerbatim: String? = nil
   var allowForChatLabel: String? = nil
+  /// That answer outlives the chat (Muse saves a project rule), so no line says it covers this chat.
+  var allowSavesRule = false
   /// `approve`: the subject's short form (the masked command, the file, the tool).
   var subjectLabel: String? = nil
   /// `approve`: the provider's other choices (ACP's reject always, Copilot's

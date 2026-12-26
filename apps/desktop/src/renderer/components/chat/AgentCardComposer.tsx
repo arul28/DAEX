@@ -263,7 +263,7 @@ function AgentCardComposerBody({
             </button>
           ) : null}
         />
-        {request.subagent && approve.allowForChat ? (
+        {request.subagent && approve.allowForChat && !approve.allowForChat.savesRule ? (
           <p className="ade-pc-foot">
             {approve.allowForChat.label} covers this whole chat: the main agent and all its subagents.
           </p>

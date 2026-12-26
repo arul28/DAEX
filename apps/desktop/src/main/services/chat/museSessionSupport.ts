@@ -10,6 +10,7 @@ import type {
   AgentChatControlSubagentArgs,
   AgentChatEvent,
   AgentChatMcpServerConfig,
+  AgentChatMusePermissionMode,
   AgentChatSubagentControlAction,
   AgentChatSubagentSnapshot,
   PendingInputRequest,
@@ -43,6 +44,48 @@ export function normalizeMuseReasoningEffort(value: string | null | undefined): 
   const trimmed = value?.trim().toLowerCase();
   if (!trimmed) return undefined;
   return MUSE_REASONING_EFFORTS.find((effort) => effort === trimmed);
+}
+
+/**
+ * The `muse serve` flags one permission mode needs. Full access turns Muse's
+ * sandbox off (1.4.25), so commands run unconfined and Windows needs no
+ * sandbox accounts.
+ *
+ * Plan and Read-only (`denyUnmatched`) take away Muse's file-writing and shell
+ * tools. The approval mode alone does not stop a write: Muse holds only shell
+ * commands for approval, so `write_file`, `edit_file` and a project memory
+ * note run with no question, and a saved "always allow" rule lets a shell
+ * write through. Reading and searching files keep working.
+ *
+ * `--disable-shell` also refuses the person's own `!command`, so the host that
+ * runs one starts without it (`forUserCommand`).
+ */
+export function museAccessServeArgs(
+  mode: AgentChatMusePermissionMode,
+  options: { forUserCommand?: boolean } = {},
+): string[] {
+  if (mode === "allowAll") return ["--disable-sandbox"];
+  if (mode !== "denyUnmatched") return [];
+  return options.forUserCommand ? ["--disable-write"] : ["--disable-write", "--disable-shell"];
+}
+
+const MUSE_ACCESS_ARGS: ReadonlySet<string> = new Set(["--disable-sandbox", "--disable-write", "--disable-shell"]);
+
+/** The serve flags with those of {@link museAccessServeArgs} left out. */
+export function withoutMuseAccessArgs(serveArgs: readonly string[]): string[] {
+  return serveArgs.filter((arg) => !MUSE_ACCESS_ARGS.has(arg));
+}
+
+/** Tells the agent why its tools are gone, so it plans instead of looking for another way to write. */
+export function museReadOnlyDirective(plan: boolean): string {
+  return [
+    "[DAEX launch directive]",
+    plan ? "You are in plan mode for this turn." : "This chat is read-only for this turn.",
+    "Your file-writing and shell tools are turned off, and the user turns them on again by changing the chat's permission mode. You can still read and search files.",
+    plan
+      ? "Look into the request, then answer with a plan. Put any step that needs those tools in the plan; do not look for another way to do it now."
+      : "Answer from what you can read. If a step needs those tools, say so; do not look for another way to do it now.",
+  ].join("\n");
 }
 
 /**
@@ -242,11 +285,22 @@ function isApprove(choice: ApprovalChoice): boolean {
 }
 
 /**
+ * The command start a saved shell rule covers, from Muse's own preview
+ * ("Always allow in this workspace: git checkout ..."). Null for any other
+ * preview, and for one too long for a button.
+ */
+function museRuleCommand(rulePreview: string | undefined): string | null {
+  const command = rulePreview?.match(/^Always allow in this workspace: (\S.*?)(?: \.\.\.)?$/)?.[1];
+  return command && command.length <= 40 ? command : null;
+}
+
+/**
  * The approval as an ADE permission card. Its options are Muse's own,
  * server-minted choices (label and id verbatim), so a decision ADE sends back
  * is always one the request offered.
  */
 export function buildMuseApprovalCard(request: ApprovalRequestParams, cardId: string): PendingInputRequest {
+  const remembered = museChoiceForAnswer(request.availableChoices, { decision: "accept_for_session" });
   return {
     requestId: cardId,
     itemId: cardId,
@@ -276,6 +330,11 @@ export function buildMuseApprovalCard(request: ApprovalRequestParams, cardId: st
         kind: option.kind,
         ...(option.explicitOnly ? { explicitOnly: true } : {}),
       })),
+      // The choice the button sends outlives the chat (`sessionAllowButtonLabel`
+      // names it): Muse saves a rule, so the button must not say "this chat".
+      ...(remembered && remembered.scope !== "once" && remembered.scope !== "session"
+        ? { savesProjectRule: { command: museRuleCommand(remembered.rulePreview) } }
+        : {}),
       approvalId: request.approvalId,
       toolName: request.toolName,
       subject: request.subject,

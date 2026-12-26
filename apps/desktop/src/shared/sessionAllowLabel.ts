@@ -36,6 +36,16 @@ export function readAcpSessionGrantScope(meta: Record<string, unknown> | null | 
   return kind === "tool" && typeof tool === "string" && tool ? { kind, tool } : null;
 }
 
+/**
+ * The project rule Muse saves when its only lasting choice outlives the chat
+ * (`providerMetadata.savesProjectRule`, set by the host), or null. `command` is
+ * the command start the rule covers, when Muse named one.
+ */
+export function readSavedProjectRule(meta: Record<string, unknown> | null | undefined): { command: string | null } | null {
+  const rule = meta?.savesProjectRule;
+  return rule && typeof rule === "object" ? { command: text((rule as { command?: unknown }).command) } : null;
+}
+
 /** The shell tools of Claude and Pi, lowercased: both name them `bash` and `powershell`. */
 const SHELL_TOOLS: ReadonlySet<string> = new Set(["bash", "powershell"]);
 
@@ -46,7 +56,8 @@ function text(value: unknown): string | null {
 /**
  * The session-allow button's label for one card, for the providers whose
  * session grant DAEX keys itself (Claude, Cursor, Pi, ACP) and Codex's command
- * grant. Null for any other card, which keeps its generic label.
+ * grant, and for Muse when its answer saves a project rule. Null for any other
+ * card, which keeps its generic label.
  */
 export function sessionAllowButtonLabel(request: Pick<PendingInputRequest, "source" | "providerMetadata"> | null | undefined): string | null {
   const meta = request?.providerMetadata;
@@ -64,6 +75,10 @@ export function sessionAllowButtonLabel(request: Pick<PendingInputRequest, "sour
     }
     case "codex":
       return text(meta.command) ? toolSessionAllowLabel(null, true) : null;
+    case "muse": {
+      const rule = readSavedProjectRule(meta);
+      return rule ? `Always allow ${rule.command ?? "this"} in this project` : null;
+    }
     case "acp": {
       const grant = readAcpSessionGrantScope(meta);
       // The card's title already says what the answer is about.
