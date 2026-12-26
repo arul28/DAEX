@@ -45,7 +45,7 @@ export async function deleteIdleComputerAnyway(entry: HeldIdleEntry): Promise<bo
     destructive: true,
   });
   if (!ok) return false;
-  const subject = entry.laneName ? `${entry.laneName}'s computer` : entry.name || "the computer";
+  const subject = entry.laneName ? `${entry.laneName}'s computer` : entry.borrowed || entry.name || "the computer";
   try {
     // A computer with no lane has no lane to keep (the server refuses `keepLane` there): a plain delete that keeps its saved chats.
     const done = await deleteCloudLane(entry.instanceId, entry.laneName ? { skipCheck: true, keepLane: true } : { skipCheck: true, keepChats: true });

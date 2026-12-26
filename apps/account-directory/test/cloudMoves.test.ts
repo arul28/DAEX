@@ -942,10 +942,11 @@ describe("one thing at a time on a computer", () => {
     harness.injectFault(null);
     expect([deletes(), computer(harness).deleted_at]).toEqual([1, null]);
 
-    clock += MINUTE;
+    // Runs while that delete's claim counts and after it: the computer is gone, so neither may hold it or say it was kept.
+    for (const later of [MINUTE, 21 * MINUTE]) { clock += later; await clean(); }
     await runCloudMinuteCron(harness.env, { now: clock, provider: createCloudProvider("provider-key") });
 
-    expect(computer(harness).deleted_at).toBe(clock);
+    expect(computer(harness)).toMatchObject({ deleted_at: clock, idle_held_at: null, plan_cleanup_failed_at: null });
     expect(harness.rows("select lane_id from cloud_lanes_without_computer")).toEqual([{ lane_id: "lane-1" }]);
     const picked = JSON.parse(String(harness.rows("select plan_cleanup_result_json as done from cloud_accounts")[0]!.done ?? "null")) as { freed: unknown[]; kept: unknown[] } | null;
     expect(picked?.kept ?? []).toEqual([]);

@@ -275,6 +275,8 @@ export type CloudAgentActionDeps = {
   } | null;
   /** True when a chat has been deleted while its borrowed runner is still starting (`cloudRunnerActions.ts`). */
   chatEnded?: ((chatSessionId: string) => boolean) | null;
+  /** The title of a chat or CLI session of any open project on this machine; null for one it doesn't hold. Opens no project. */
+  chatTitle?: ((chatSessionId: string) => Promise<string | null>) | null;
   logger?: CloudLogger;
 };
 
@@ -1073,8 +1075,15 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         : Promise.resolve(null);
       const result = await listing;
       const defaultSize = readDefaultTier();
-      const status = buildCloudAccountStatus({ result, defaultSize });
       const gone = await lanesComputerDeleted;
+      // Who borrowed a computer: this machine's own chat first (its title is the newest), else the saved copy the lanes read brought.
+      const borrowers = [...new Set(result.machines.flatMap((box) => box.runnerChatId ?? []))];
+      const titles = new Map(await Promise.all(borrowers.map(async (chatId): Promise<[string, string | null]> =>
+        [chatId, await deps.chatTitle?.(chatId).catch((error: unknown) => {
+          logger.warn?.("cloud.status_chat_title_failed", { error: getErrorMessage(error) });
+          return null;
+        }) ?? gone?.chatTitles.get(chatId) ?? null])));
+      const status = buildCloudAccountStatus({ result, defaultSize, chatTitle: (chatId) => titles.get(chatId) ?? null });
       return { ...status, lanesComputerDeleted: gone?.lanes ?? null, ...(gone?.partial ? { lanesComputerDeletedPartial: true } : {}) };
     },
 

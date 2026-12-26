@@ -28,7 +28,7 @@ import { CloudIdleHeldBanner, heldIdleEntry, heldIdleSentences } from "../../clo
 
 /** The lane or computer, as a person knows it. */
 export function idleEntryName(entry: CloudIdleCleanupEntry): string {
-  return entry.laneName ?? entry.name ?? "A computer without a lane";
+  return entry.laneName ?? entry.borrowed ?? entry.name ?? "A computer without a lane";
 }
 
 /** "pricing-page's computer", or a scout's: the idle cleanup deletes the computer; the lane, or the scout, stays. */
@@ -95,7 +95,7 @@ export function CloudIdleCleanupNotices({ account, now, onChanged }: { account: 
           <CloudIdleDeletingBanner
             key={`idle-${entry.instanceId}`}
             id={`cloud-idle-${entry.instanceId}`}
-            subject={idleSubject(entry)}
+            subject={idleSubject(entry).replace(/^the /, "The ")}
             entry={entry}
             now={now}
             why={idleWhy(entry)}
