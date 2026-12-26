@@ -757,12 +757,7 @@ describe("ADE Cloud agent actions: approvals", () => {
       await expect(spoofed.actions.lane_launch!({ ...laneLaunchArgs, approval: agent } as never)).rejects.toMatchObject({ code: "cloud_declined" });
       expect(spoofed.getRules()).toEqual([]);
 
-      for (const caller of [
-        agent,
-        { by: "agent", chatSessionId: null, automation: true } as CloudApproval,
-        { by: "agent", chatSessionId: null, viaAdeMcp: true } as CloudApproval,
-        shell,
-      ]) {
+      for (const caller of [agent, { by: "agent", chatSessionId: null, automation: true }, { by: "agent", chatSessionId: null, viaAdeMcp: true }, shell] as CloudApproval[]) {
         const env = setup({ level: "full-auto" });
         await expect(env.actions.set_limits!({ alwaysAllow: [allLinux], approval: caller } as never)).rejects.toMatchObject({ code: "cloud_declined" });
         expect(env.getRules()).toEqual([]);
@@ -991,6 +986,11 @@ describe("ADE Cloud agent actions: approvals", () => {
       await startAndWait(env, "chat_3");
       env.deps.accountScope = () => "another account"; env.open[4]!.answer("always_all"); await vi.advanceTimersByTimeAsync(0);
       expect([env.getRules(), env.getRefusedAt(), env.ran, env.cards.length]).toEqual([[], null, ["lane_launch", "lane_launch"], 5]);
+      // A no after a late yes ends that yes: words about the cloud bring a new card, not a computer.
+      await startAndWait(env, "chat_4");
+      env.open[5]!.answer("yes"); await vi.advanceTimersByTimeAsync(1);
+      await env.actions.set_limits!({ alwaysAllow: [], linuxRefusedAt: Date.now(), approval: person } as never); await vi.advanceTimersByTimeAsync(1);
+      env.cloudUseHost.onPersonMessage("chat_4", "Is the cloud any good?"); expect(await startAndWait(env, "chat_4")).toContain("Nothing started yet");
     });
   });
 

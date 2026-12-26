@@ -133,9 +133,9 @@ export function cloudUseQuestionOf(scope: string, now: () => number = Date.now) 
     remember(account.passes, chatSessionId, [...kept, { key, size, at: now(), until: now() + PASS_MS }]);
   };
 
-  /** Uses up the late answer for this very start (same task, same size), with the size the person picked for it. */
-  const takePass = (chatSessionId: string, key: string): { size: string | null } | null => {
-    const left = (account.passes.get(chatSessionId) ?? []).filter((pass) => pass.until > now());
+  /** Uses up the late answer for this very start (same task, same size), with the size the person picked for it. One from before `since` (their "no") counts no more. */
+  const takePass = (chatSessionId: string, key: string, since = 0): { size: string | null } | null => {
+    const left = (account.passes.get(chatSessionId) ?? []).filter((pass) => pass.until > now() && pass.at > since);
     const pass = left.find((entry) => entry.key === key) ?? null;
     if (pass) left.splice(left.indexOf(pass), 1);
     if (left.length) account.passes.set(chatSessionId, left);

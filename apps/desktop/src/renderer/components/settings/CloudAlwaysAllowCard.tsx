@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { ChatCircle, GitBranch, Globe, Robot } from "@phosphor-icons/react";
 import {
   CLOUD_ALWAYS_ALLOW_CHANGED_SENTENCE,
@@ -30,6 +30,17 @@ const ANSWERS: ReadonlyArray<{ value: CloudAgentUseAnswer; label: string }> = [
   { value: "ask", label: "Ask me each time" },
   { value: "no", label: CLOUD_USE_NO },
 ];
+
+/** Arrow keys go through the answers. They only move the focus: an answer is saved with Space, Enter or a click. */
+function moveAnswerFocus(event: KeyboardEvent<HTMLElement>): void {
+  const step = event.key === "ArrowDown" || event.key === "ArrowRight" ? 1 : event.key === "ArrowUp" || event.key === "ArrowLeft" ? -1 : 0;
+  if (!step) return;
+  const radios = [...event.currentTarget.querySelectorAll<HTMLElement>('[role="radio"]')];
+  const at = radios.findIndex((radio) => radio === document.activeElement);
+  if (at < 0) return;
+  event.preventDefault();
+  radios[(at + step + radios.length) % radios.length]!.focus();
+}
 
 class ListRouteMissing extends Error {}
 /** The account answered with its own sentence (a refusal, a conflict): news for the person, not an ADE bug. */
@@ -203,13 +214,14 @@ export function CloudAlwaysAllowCard() {
       </header>
       <div className="kit-card-body adecd-always-block" data-testid="cloud-always-allow-section">
         <p className="adecd-always-lead">For Linux computers. Macs and iPhones cost more, so agents ask for those separately.</p>
-        <div className="adecd-always-answer" role="radiogroup" aria-label={CLOUD_USE_QUESTION}>
-          {ANSWERS.map(({ value, label }) => (
+        <div className="adecd-always-answer" role="radiogroup" aria-label={CLOUD_USE_QUESTION} onKeyDown={moveAnswerFocus}>
+          {ANSWERS.map(({ value, label }, index) => (
             <button
               key={value}
               type="button"
               role="radio"
               aria-checked={answer === value}
+              tabIndex={(answer ? answer === value : index === 0) ? 0 : -1}
               disabled={busy || !limits}
               data-testid={`cloud-agent-use-${value}`}
               onClick={() => { if (limits && answer !== value) void save(withCloudAgentUseAnswer(limits, value, Date.now())); }}

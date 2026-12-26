@@ -2232,8 +2232,9 @@ const CHAT_CLOUD_HELP = `    $ daex chat create --machine cloud --size medium --
                                                     names the lane and its computer (default: from the prompt).
                                                     --os mac starts a ${BRAND.CLOUD_NAME} Mac instead (one size, no
                                                     --size; only where daex cloud status offers a Mac). With no
-                                                    --os it is Linux. An agent's first start asks you once if
-                                                    agents can use ${BRAND.CLOUD_NAME}, with its --why "<reason>";
+                                                    --os it is Linux. An agent's start asks you if agents can
+                                                    use ${BRAND.CLOUD_NAME}, with its --why "<reason>", until you
+                                                    save a yes or a no ("Only this time" is not saved);
                                                     a Mac asks each time, unless you always allow it.
                                                     Started from a chat, it
                                                     reports back to that chat. --no-wait answers once it

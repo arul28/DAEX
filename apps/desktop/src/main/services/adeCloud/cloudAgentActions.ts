@@ -608,7 +608,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     const question = cloudUseQuestionOf(scope);
     const task = laneStart.task?.trim() || null;
     const key = cloudUseKeyOf(card);
-    const pass = question.takePass(chatSessionId, key);
+    const pass = question.takePass(chatSessionId, key, normalizeCloudLinuxRefusedAt(saved?.linuxRefusedAt) ?? 0);
     if (pass) return cloudSizeIdOf(pass.size);
     const account = await readAccount();
     const words = cloudUnitWords(account);
