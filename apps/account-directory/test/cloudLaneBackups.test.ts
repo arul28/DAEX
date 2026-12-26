@@ -16,8 +16,6 @@ import type { CloudEnv } from "../src/cloud/store";
 import { createCloudApiClient } from "../../desktop/src/shared/cloudApiClient";
 import { stagedVersionId, unownedBranchId } from "../../desktop/src/main/services/git/unownedBranches";
 import { ignoredCopyId } from "../../ade-cli/src/services/cloudChats/cloudIgnoredCopy";
-import { runLaneBackups } from "../../ade-cli/src/services/cloudChats/cloudLaneBackup";
-import { restoreKeptLaneBranch } from "../../ade-cli/src/services/cloudChats/keptLaneRestore";
 import { buildCloudHarness, INSTANCE, NOW as HARNESS_NOW, OWNER, provide, providerCalls, seedAccount, seedComputer } from "./cloudAccountHarness";
 import { memoryBucket } from "./memoryBucket";
 import { sqliteD1 } from "./sqliteD1";
@@ -138,6 +136,9 @@ describe("a backup delete that an upload overtakes", () => {
 
   it("brings a lane back whose only saved work is a file git ignores, by its own name, branch and project", async () => {
     uploading = false;
+    // The computer's own code, by a path that this package's typecheck doesn't follow: it needs the CLI's types.
+    const computerCode = (file: string) => import(/* @vite-ignore */ path.join(__dirname, "../../ade-cli/src/services/cloudChats", file));
+    const [{ runLaneBackups }, { restoreKeptLaneBranch }] = await Promise.all([computerCode("cloudLaneBackup.ts"), computerCode("keptLaneRestore.ts")]);
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "daex-ignored-lane-"));
     try {
       const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.email=a@b.test", "-c", "user.name=A", ...args], { cwd, encoding: "utf8" }).trim();
@@ -179,7 +180,7 @@ describe("a backup delete that an upload overtakes", () => {
       const worktreePath = path.join(root, "lane");
       const back = await restoreKeptLaneBranch({
         api, machineKey: "key-mac", kept, branchRef: kept.branchRef!, projectRoot: mac, logger,
-        lanes: { list: async () => [], importBranch: async ({ branchRef }, { laneId }) => {
+        lanes: { list: async () => [], importBranch: async ({ branchRef }: { branchRef: string }, { laneId }: { laneId?: string }) => {
           git(mac, "worktree", "add", "-q", worktreePath, branchRef);
           return { id: laneId!, worktreePath };
         } },
@@ -188,7 +189,8 @@ describe("a backup delete that an upload overtakes", () => {
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
-  });
+    // Loading that code takes seconds of it.
+  }, 60_000);
 
   it("a lane that moved to the person's own machine leaves the copies that machine couldn't take, and every other lane's", async () => {
     uploading = false;
