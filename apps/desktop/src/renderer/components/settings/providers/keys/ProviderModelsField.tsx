@@ -37,8 +37,8 @@ export function ProviderModelsField({
   const [outcome, setOutcome] = useState<{ source: string; result: AiProviderModelListResult } | null>(null);
   const [loadingSource, setLoadingSource] = useState<string | null>(null);
   const [query, setQuery] = useState("");
-  const latestSource = useRef(source);
-  latestSource.current = source;
+  /** The newest load. An older one that answers late changes nothing. */
+  const newestLoad = useRef(0);
 
   const chosen = useMemo(() => parseModelNames(value), [value]);
   const chosenSet = useMemo(() => new Set(chosen), [chosen]);
@@ -62,9 +62,11 @@ export function ProviderModelsField({
   const load = async () => {
     if (loading) return;
     const asked = source;
+    const request = ++newestLoad.current;
     const settle = (next: AiProviderModelListResult) => {
-      // The endpoint or key changed while the server answered: not this form's list.
-      if (latestSource.current === asked) setOutcome({ source: asked, result: next });
+      if (newestLoad.current !== request) return;
+      setOutcome({ source: asked, result: next });
+      setLoadingSource(null);
     };
     const blocked = problem();
     if (blocked) return settle({ ok: false, message: blocked });
@@ -74,8 +76,6 @@ export function ProviderModelsField({
       settle(await onLoad());
     } catch (err) {
       settle({ ok: false, message: providerActionMessage(err, `${BRAND.NAME} could not load the models. Try again.`) });
-    } finally {
-      setLoadingSource((current) => (current === asked ? null : current));
     }
   };
 
