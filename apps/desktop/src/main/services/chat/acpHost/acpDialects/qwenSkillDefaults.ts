@@ -13,21 +13,21 @@ import { isRecord } from "../../../../../shared/guards";
  * discovery instead of a path mentioned in prose.
  *
  * Verified against the pinned `@qwen-code/qwen-code` bundle, re-checked on
- * 0.28.7 (the chunk hashes below are from the 0.28.7 win-x64 bundle; re-check
+ * 0.32.0 (the chunk names below are from the 0.32.0 linux-x64 bundle; re-check
  * them on a Qwen bump):
  *
  * - `skills.directories` is a real settings key. Its schema entry
- *   (`chunk-X6RJ4OWB.js`) reads "Additional directories to scan for skills
+ *   (`chunk-XLBVLV3U.js`) reads "Additional directories to scan for skills
  *   (SKILL.md files). Entries should be absolute paths or ~-prefixed ... Each
  *   directory is scanned one level deep for subdirectories containing a
  *   SKILL.md file", with `mergeStrategy: "union"` and `requiresRestart: true`.
  *   ADE's bundled layout is already `<root>/<skill-name>/SKILL.md`.
  * - The value reaches the agent as `config.customSkillDirs`
- *   (`chunk-YDLKYQPT.js`) and is appended to the **user**-level skill base dirs
- *   in `SkillManager.getSkillsBaseDirs` (`chunk-V7WUEMC3.js`). Because the
+ *   (`chunk-WEPCNNHW.js`) and is appended to the **user**-level skill base dirs
+ *   in `SkillManager.getSkillsBaseDirs` (`chunk-4ZDUZ3QT.js`). Because the
  *   append happens after the defaults, a bundled skill can never displace a
  *   same-named skill the user already has.
- * - `getSystemDefaultsPath()` (`chunk-ERGT5BD3.js`) returns
+ * - `getSystemDefaultsPath()` (`chunk-JGW5OQYP.js`) returns
  *   `process.env["QWEN_CODE_SYSTEM_DEFAULTS_PATH"]` when set, so ADE can supply
  *   settings WITHOUT writing the user's `~/.qwen`. The union merge means ADE's
  *   entries add to the user's `skills.directories` rather than replacing them,

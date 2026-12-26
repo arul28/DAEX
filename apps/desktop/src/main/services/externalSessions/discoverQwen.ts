@@ -139,8 +139,10 @@ const readQwenSession = createSessionReader({
       createdAt: compact(head.map((record) => asEpochMs(record.timestamp)))[0],
       updatedAt: compact(tail.map((record) => asEpochMs(record.timestamp))).at(-1),
       launch: model ? { model } : null,
-      ownChat: startsWithAdeGuidance(openingPrompt)
-        && !head.some((record) => systemSubtype(record) === "attribution_snapshot"),
+      // Attribution (an `attribution_snapshot` row in 0.29.10, a sidecar file in
+      // 0.32.0) says nothing here: chats write it too. A DAEX terminal's first
+      // prompt is the person's own; its guidance goes in `--append-system-prompt`.
+      ownChat: startsWithAdeGuidance(openingPrompt),
     };
   },
 });

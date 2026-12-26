@@ -1330,7 +1330,7 @@ export const PROVIDER_PROFILES: Readonly<Record<ProviderId, ProviderSurfaceProfi
       turnState: {
         level: "partial",
         via: "agy's OSC 7501 state, turned on with `AGY_CLI_OSC7501=on` (`antigravityOscTurnSignal`)",
-        gap: "agy's state words are taken from the OSC 7501 proposal, not yet seen live; any other word leaves the screen guess in place.",
+        gap: "`blocked` and `idle` were seen live on 1.6.4; the other state words are taken from the OSC 7501 proposal. Any other word leaves the screen guess in place.",
       },
       mcpAtLaunch: {
         level: "partial",

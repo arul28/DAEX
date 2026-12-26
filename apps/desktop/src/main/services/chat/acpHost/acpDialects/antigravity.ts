@@ -25,10 +25,11 @@
  *   are put back (`antigravityCredentialEnv`).
  *
  * ## Verified (2026-11-11, agy 1.5.6; re-checked 1.5.19/1.5.20; 1.5.27 on 2026-12-09;
- * 1.5.32 on 2026-12-16)
+ * 1.5.32 on 2026-12-16; 1.6.4 on 2026-12-26)
  *
  * `fixtures/antigravity.initialize.json` holds the captured `initialize`
- * (1.5.32, 2026-12-16, Windows x64; the same as 1.5.30 but for the version).
+ * (1.6.4, 2026-12-26, Linux x64, signed in; the same as 1.5.32 but for the
+ * version).
  * Since 1.5.20 it has gained `promptCapabilities.audio: true` (1.5.27), `sessionCapabilities.fork` (1.5.23), `mcpCapabilities.http: true`
  * in default single-process mode (1.5.26), and `_meta.antigravity.autoReview`
  * (1.5.25).

@@ -31,6 +31,7 @@ import type {
   AcpPromptCapabilities,
   AcpPromptResponse,
   AcpPromptUsage,
+  AcpRpcErrorPayload,
   AcpSessionConfigOption,
   AcpSessionId,
   AcpSessionUpdate,
@@ -953,6 +954,15 @@ export type AcpDialectBase = {
     /** The spawn env, for an agent whose log lives under a configurable home (`KIMI_CODE_HOME`). */
     env?: NodeJS.ProcessEnv;
   }) => Promise<AcpTurnOutcomeCheck | null>;
+
+  /**
+   * For an agent that rejects `session/prompt` when the turn it ran failed
+   * (Kimi 2.10): the failure that error describes, or `null` when the error is
+   * something else (a refused prompt, a sign-in), which then fails the turn as
+   * before. `message` is the agent's own text. Never asked about a turn the
+   * person stopped. Absent: every rejected prompt fails the turn as an error.
+   */
+  readonly promptErrorFailure?: (error: AcpRpcErrorPayload) => AcpTurnFailure | null;
 
   /**
    * Correct an agent's known protocol quirks in one `session/update` before

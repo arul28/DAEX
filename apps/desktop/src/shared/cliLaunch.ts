@@ -1873,6 +1873,7 @@ export function buildTrackedCliLaunchCommand(args: {
 
   if (args.provider === "antigravity") {
     const commandArgs: string[] = [
+      ANTIGRAVITY_NO_SERVER_ARG,
       ...antigravityModelFlags(modelForLaunch, passthroughModelId),
       ...antigravityEffortFlags(args.reasoningEffort, modelForLaunch, passthroughModelId),
       ...permissionModeToAntigravityFlags(permissionMode),
@@ -2525,6 +2526,14 @@ export const DEVIN_IN_PROCESS_ARGS: readonly string[] = ["--process-model", "in-
 /** The command word of an Antigravity terminal; the PTY host swaps in ADE's pinned `antigravity` binary. */
 export const ANTIGRAVITY_CLI_COMMAND = "agy";
 
+/**
+ * From 1.6.0 agy's own `Shared Server` setting can attach a terminal to a
+ * local server that keeps running after the terminal closes. As for Devin, an
+ * agent ADE starts runs inside its own process. The previous pin (1.5.32)
+ * takes the flag too, though its `--help` does not list it.
+ */
+const ANTIGRAVITY_NO_SERVER_ARG = "--no-server";
+
 /** ADE's Antigravity rows are `antigravity/<id>`; `agy --model` takes the bare id. */
 export function resolveAntigravityCliModelForLaunch(model: string | null | undefined): string | null {
   return stripRegistryPrefix(model, "antigravity");
@@ -2777,8 +2786,9 @@ function devinFirstMessageForMode(
  * `--mode` value, and since 1.5.7 a session with no saved mode starts in Auto,
  * so Default is the session-only settings overlay `agentMode: ""` (what
  * `/config` saves for Default; merged over the user's settings.json, and it
- * also holds on a resumed conversation; verified 1.5.19). Full access is its
- * own switch, not a mode. `config-toml` is already rejected upstream:
+ * also holds on a resumed conversation; verified 1.5.19, and a fresh start on
+ * 1.6.4). 1.6.2 only relabels it `request review`; the value is unchanged.
+ * Full access is its own switch, not a mode. `config-toml` is already rejected upstream:
  * Antigravity has no raw-config passthrough.
  */
 export function permissionModeToAntigravityFlags(
@@ -3643,6 +3653,7 @@ function buildProviderResumeLaunchCommand(
   if (metadata.provider === "antigravity") {
     const parts = [
       ANTIGRAVITY_CLI_COMMAND,
+      ANTIGRAVITY_NO_SERVER_ARG,
       ...antigravityModelFlags(modelForLaunch, passthroughModelId),
       ...antigravityEffortFlags(reasoningEffort, modelForLaunch, passthroughModelId),
       ...permissionModeToAntigravityFlags(permissionMode),

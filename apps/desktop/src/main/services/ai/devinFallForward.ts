@@ -1,10 +1,11 @@
 /**
  * Devin fall-forward, when Devin deleted the pinned build.
  *
- * Devin's CDN (`static.devin.ai`) keeps only its current release: an older
- * build's archive and its `manifest.json` start answering HTTP 403, so a
- * machine that never downloaded the pin can never run Devin, while a machine
- * that did keeps its copy. When the pinned archive answers 403 or 404 (never a
+ * Devin's CDN (`static.devin.ai`) can stop serving a build: on 2026-12-26 it
+ * still served several older stable builds (back to 3000.13.4), while the
+ * archives and `manifest.json` of older ones answered HTTP 403. A machine that
+ * never downloaded such a pin can never run Devin, while a machine that did
+ * keeps its copy. When the pinned archive answers 403 or 404 (never a
  * network error, a 5xx or anything else; `isDeletedPinFailure`), ADE:
  *
  *   - reads `static.devin.ai/cli/current/manifest.json`, the same host and the
@@ -55,8 +56,9 @@ const DEVIN_VERSION_OUTPUT = /^devin (\S+)/m;
  * ADE launches every Devin chat (`devin acp ...`) and CLI (`devin ...`) with
  * {@link DEVIN_IN_PROCESS_ARGS}; a build whose help does not list that flag and
  * value would fail each of them, so it is never taken. Both help pages list it
- * on 3000.15.14 (`--process-model <PROCESS_MODEL>`, possible value
- * `in-process`); 3000.11.3 lists neither. Help runs no session and needs no login.
+ * on 3000.15.14, 3000.17.16 (`--help`: `[possible values: daemon, in-process]`)
+ * and 3000.18.13 (`--help`: `Where local agents run: daemon, in-process`);
+ * 3000.11.3 lists neither. Help runs no session and needs no login.
  */
 const IN_PROCESS_HELP_ARGS: readonly (readonly string[])[] = [["--help"], ["acp", "--help"]];
 
@@ -64,7 +66,7 @@ function listsInProcessModel(help: ProbeRun): boolean {
   if (help.exitCode !== 0) return false;
   const [flag, value] = DEVIN_IN_PROCESS_ARGS;
   const text = `${help.stdout}\n${help.stderr}`;
-  return new RegExp(`(^|\\s)${flag}(\\s|=|$)`, "m").test(text) && new RegExp(`(^|[\\s\`'"])${value}([\\s:,\`'"]|$)`, "m").test(text);
+  return new RegExp(`(^|\\s)${flag}(\\s|=|$)`, "m").test(text) && new RegExp(`(^|[\\s\`'"])${value}([\\s:,\`'"\\]]|$)`, "m").test(text);
 }
 
 /**

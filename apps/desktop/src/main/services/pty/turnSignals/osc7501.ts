@@ -16,9 +16,10 @@ export type OscTurnReport = { state: string; kind: string | null };
  * failed" over OSC 7501 once its support probe (`ESC ] 7501 ; ?`) is
  * answered, or with `AGY_CLI_OSC7501=on`, which DAEX sets because its PTY
  * does not answer the probe. The words are the OSC 7501 proposal's (idle,
- * working, blocked, done, error), the ones Codex sends; agy's own spelling is
- * not yet checked live, so any other word is ignored and the heuristic stays.
- * A `blocked` report may be a question or an approval, so it names neither.
+ * working, blocked, done, error), the ones Codex sends; `blocked` and `idle`
+ * were seen live on 1.6.4. Any other word is ignored and the heuristic stays.
+ * A `blocked` report's `kind` says question, approval or sign-in; without one
+ * the message names none of them.
  */
 export function antigravityOscTurnSignal(stateOrReport: string | OscTurnReport): CliTurnSignal | null {
   const state = typeof stateOrReport === "string" ? stateOrReport : stateOrReport.state;

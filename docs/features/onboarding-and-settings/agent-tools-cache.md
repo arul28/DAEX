@@ -281,7 +281,9 @@ otherwise the status line asks the user to update DAEX.
 
 ### Devin fall-forward (deleted pin)
 
-Devin's CDN keeps only its current release; an older archive answers HTTP 403.
+Devin's CDN can stop serving a build: its archive then answers HTTP 403. On
+2026-12-26 stable builds back to 3000.13.4 were still served and 3000.12.57 was
+not; whether that is a rolling window is not known.
 When a tracked download of the pin (`trackPinnedToolFetch` in `onDemand.ts`:
 a chat, a CLI, a Retry, and the launch and `daex serve` prefetches) fails
 with HTTP 403 or 404, and only then (never a
@@ -489,10 +491,10 @@ A bump is a product change: run the new version in DAEX before it merges.
   `@muse-code/sdk` in both apps, then `npm run tools:muse-pin`.
 - **Vendor pins**: `npm run tools:pin -- <tool> [version]` (newest stable by
   default; `--latest-version` prints it). Set `GITHUB_TOKEN` for `qwen` and
-  `kimi`. `tools:pin -- devin <v>` works only for Devin's current `<v>`
-  (`static.devin.ai` answers 403 for every older build; checked 2026-11-28 for
-  3000.11.3 and 3000.12.0 to 3000.15.13), so a Devin pin on `main` relies on
-  the [fall-forward](#devin-fall-forward-deleted-pin) once Devin ships again.
+  `kimi`. `tools:pin -- devin <v>` works only for a `<v>` that
+  `static.devin.ai` still serves (see
+  [the fall-forward](#devin-fall-forward-deleted-pin), which a Devin pin on
+  `main` relies on once its build answers 403).
   A Pi bump also re-checks its CLI path and the SDK surface `piSdkWorker.ts`
   uses. DAEX is built against Pi 1.10; two changes since 1.4 needed worker code:
   Pi 1.5.1 made `cacheWarming` default to `"idle"` (billed cache refreshes

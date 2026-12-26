@@ -711,7 +711,9 @@ describe("runProviderTask", () => {
     // One argv on POSIX, one folded `cmd.exe /c` line on Windows (`launchArgvContains`).
     const containsAll = (argv: unknown, values: string[]) => values.every((value) => launchArgvContains(argv, value));
     expect(containsAll(launched[0], ["--safe-mode", "--output-format", "text", "--model", "qwen3-coder-plus"])).toBe(true);
-    expect(containsAll(launched[1], ["--model", "kimi-code/kimi-for-coding", "--agent-file", "--output-format", "text", "--prompt"])).toBe(true);
+    expect(containsAll(launched[1], ["--model", "kimi-code/kimi-for-coding", "--agent-file", "--output-format", "text"])).toBe(true);
+    // Kimi 2.11 reads a separate prompt that starts with a dash as a flag.
+    expect(String(launched[1])).toContain("--prompt=");
     expect(launchArgvValueAfter(launched[1], "--agent-file")).toMatch(/ade-kimi-task-/);
     expect(launchArgvContains(launched[1], "--plan")).toBe(false);
     expect(containsAll(launched[2], ["--permission-mode", "plan", "--model", "grok-4.6", "--json-schema"])).toBe(true);

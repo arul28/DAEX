@@ -4061,7 +4061,7 @@ describe("ptyService", () => {
         name: "sends it after the person answers Kimi's trust dialog and its prompt shows",
         toolType: "kimi" as const,
         steps: [
-          { data: "Trust this folder?\n❯ Trust and continue\n  Exit\n", advanceMs: 2_000 },
+          { data: "Trust this project?\n❯ Trust and continue\n  Exit\n", advanceMs: 2_000 },
           { write: "\r", data: "\x1b[2J\x1b[HPreparing Kimi Code…\n> \n", advanceMs: 10_000, sentYet: false },
           { data: "\x1b[2J\x1b[H╭────╮\n│ >  │\n╰────╯\ncontext: 0%\n", advanceMs: 2_000 },
         ],

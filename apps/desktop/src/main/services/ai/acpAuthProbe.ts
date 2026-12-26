@@ -384,7 +384,10 @@ export async function probeAcpProviderAuth(
       // command in a TTY. Calling it headlessly would hang, so treat the fact
       // that the agent is still offering it as "not signed in".
       const chosen = advertised.find((method) => method.id === methodId) ?? null;
-      if (chosen?.type === "terminal") {
+      // An agent that lists its methods without this one refuses it: Qwen
+      // 0.30.1+ under a `security.auth.enforcedType` policy sends an empty list
+      // and answers -32602 "Authentication is restricted by policy."
+      if (chosen?.type === "terminal" || (response.authMethods && !chosen)) {
         return { state: "auth-failed", message: loginBlocker(provider) };
       }
 

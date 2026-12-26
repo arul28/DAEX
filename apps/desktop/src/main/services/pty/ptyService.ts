@@ -7020,8 +7020,8 @@ export function createPtyService({
     const initialInputExitNotice = entry.initialInputExitNotice;
     entry.initialInputExitNotice = null;
     initialInputExitNotice?.();
-    // Qwen's one-line refusal of `tools.executionSandbox` names ACP and LSP,
-    // not the settings fix, so the fix follows it in the terminal.
+    // Qwen's one-line refusal of `tools.executionSandbox` names the setting,
+    // not the fix, so the fix follows it in the terminal.
     if (entry.toolTypeHint === "qwen") {
       const sandboxRefusal = qwenExecutionSandboxRefusal(readRecentOutputTailSuffix(entry, 4_096), "terminal");
       if (sandboxRefusal) entry.processOutputData?.(`\r\n${BRAND.NAME}: ${sandboxRefusal}\r\n`);
@@ -8752,11 +8752,11 @@ export function createPtyService({
       return lastReadyIndex >= 0 && lastReadyIndex > lastBlockerIndex;
     }
     if (provider === "kimi") {
-      // Kimi 2.8.1: "Trust this folder?" in a new folder, then "Preparing Kimi
+      // Kimi 2.10.0: "Trust this project?" in a new folder, then "Preparing Kimi
       // Code…" under an empty `>` box, then the box with a "context: 0%"
       // footer. Signed out, its welcome box says "Model: not set, run /login".
       if (normalized.includes("model: not set")) return false;
-      const lastBlockerIndex = lastIndexOfAny(normalized, ["trust this folder?", "preparing kimi code"]);
+      const lastBlockerIndex = lastIndexOfAny(normalized, ["trust this project?", "preparing kimi code"]);
       const lastReadyIndex = normalized.lastIndexOf("context:");
       return lastReadyIndex >= 0 && lastReadyIndex > lastBlockerIndex;
     }
@@ -8863,7 +8863,7 @@ export function createPtyService({
     muse: ["do you trust this workspace?"],
     grok: ["do you trust the contents of this directory?"],
     copilot: ["confirm folder trust", "do you trust the files in this folder"],
-    kimi: ["trust this folder?"],
+    kimi: ["trust this project?"],
     qwen: ["do you trust this folder", "connect a provider"],
     pi: ["trust project folder?"],
     droid: ["trust this folder?", "exit without trusting"],
@@ -10813,6 +10813,10 @@ export function createPtyService({
         // `AGY_CLI_OSC7501=on` is agy's switch for that case
         // (`antigravityOscTurnSignal`). The person's own value wins.
         if (!launchEnv.AGY_CLI_OSC7501?.trim()) launchEnv.AGY_CLI_OSC7501 = "on";
+        // Since 1.6.1 every report also carries the conversation title, and one
+        // longer than `agentCliStateFromChunk` carries over is lost when two
+        // reads split it. `brief` drops the title and details and keeps `kind`.
+        if (!launchEnv.AGY_CLI_OSC7501_MESSAGES?.trim()) launchEnv.AGY_CLI_OSC7501_MESSAGES = "brief";
       }
       // Kimi 2.8 and Pi 1.7 (both pi-tui) report their turn over OSC 7501 once
       // the probe is answered, or always with `PI_PROGRAM_STATUS=1`; the switch
