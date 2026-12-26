@@ -21,6 +21,6 @@
     "ws": "8.23.2"
   },
   "dependencies": {
-    "@sentry/cloudflare": "^11.25.0"
+    "@sentry/cloudflare": "^11.29.0"
   }
 }
