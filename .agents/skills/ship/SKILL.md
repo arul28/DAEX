@@ -105,8 +105,10 @@ publication. `/finalize` is an optional full local gate.
 ## Precondition: `/quality` must be empty and bound to the final tree
 
 Before Phase 0, require a clean `/quality` result with an empty gate and
-a completed `/test` handoff. Before
-Phase 3c, run the playbook's single canonical **Validate the current quality
+a completed local `/test` handoff, including applicable injectable Windows
+contracts. After publication, verify the Windows-sensitive tests passed on
+`windows-latest` for the exact head before merging or declaring `ready-stacked`.
+Before Phase 3c, run the playbook's single canonical **Validate the current quality
 binding** procedure. It binds the reviewed head, content tree, and base so
 GitHub's squash/merge/rebase result has the reviewed tree. Green CI on a later
 head or base does not preserve this binding.

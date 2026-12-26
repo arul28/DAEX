@@ -785,10 +785,13 @@ them, do not fix code for them.
 current head and a matching suite for each identified CI run. A status
 with the same name or a skipped check leaves the gate unproven.
 
-A Greptile start comment alone keeps the poll waiting. A lagging optional
-Greptile check can clear only with a newer submitted review on this exact
-head, a matching clean score, and a successful read of passing required
-checks. Always handle open threads and other findings independently.
+A Greptile start notice alone keeps the poll waiting. To clear a lagging
+check, require Greptile's own 5/5 review on this head, submitted after the
+check started and at least one minute before the poll began. Ignore scores
+in the editable PR description. Even for a corrective push, wait until the
+check finishes or the required-check list confirms it is optional and the
+review meets those conditions. All required checks must pass before merge
+or `ready-stacked`. Handle open threads and other findings independently.
 
 `reviewBotsRunning` is `true` whenever `pendingReviewBots` is non-empty. CI is
 running while `ciRunning` lists any check. It also lists each Actions run on

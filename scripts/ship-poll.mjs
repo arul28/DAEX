@@ -270,24 +270,20 @@ const isGreptileBot = (login) => /^greptile(?:-apps)?\[bot\]$/i.test(String(logi
 const greptileStarting = (body) => /^[\s#*>]*Greptile is reviewing\b/i.test(body ?? "");
 const isBotCheck = (check) => check.app !== "github-actions" && REVIEW_BOT_CHECK.test(check.name);
 
-// A check can lag the submitted review. Never infer completion from the PR
-// description alone (the author can edit it), a score on another commit, or
-// a review from before the latest check started.
+// A check can lag the submitted review. Only the bot's own verdict counts.
+// The PR description is editable even when a real empty review exists.
 function greptileDelivered(pr, check, reviews, nowMs = Date.now()) {
   if (check.app !== "greptile-apps" || check.name !== "Greptile Review" || check.state !== "IN_PROGRESS"
     || !pr.headRefOid || !check.startedAt) return false;
   const submitted = reviews.filter((review) => isGreptileBot(review.user?.login)
     && review.commit_id === pr.headRefOid && Date.parse(review.submitted_at) > Date.parse(check.startedAt))
     .sort((a, b) => Date.parse(b.submitted_at) - Date.parse(a.submitted_at))[0];
-  if (!submitted || !["COMMENTED", "APPROVED"].includes(submitted.state) || BOT_NOTICE.test(submitted.body)) return false;
+  if (!submitted || !["COMMENTED", "APPROVED"].includes(submitted.state)
+    || greptileStarting(submitted.body) || BOT_NOTICE.test(submitted.body)) return false;
   // The review can be visible before its inline comments. Allow time for
   // those to arrive before treating a still-running optional check as stuck.
   if (nowMs - Date.parse(submitted.submitted_at) < 60_000) return false;
-  if (/\bConfidence Score:\s*5\/5\b/i.test(submitted.body)) return true;
-  // Greptile also submits empty reviews with the result in its summary.
-  const summary = pr.body?.match(/<!-- greptile_comment -->([\s\S]*?)<!-- \/greptile_comment -->/)?.[1];
-  return Boolean(!submitted.body?.trim() && summary?.includes("<!-- greptile_confidence_score:5 -->")
-    && summary.match(/Last reviewed commit:[^\n]*?\/commit\/([a-f0-9]{40})\)/i)?.[1] === pr.headRefOid);
+  return /^[#* \t]*Confidence Score:[* \t]*5\/5[* \t]*$/im.test(submitted.body);
 }
 
 /** Canonical identity so check names ("Cursor Bugbot") and bot logins ("cursor[bot]") dedupe cleanly without substring collisions. */
@@ -373,7 +369,8 @@ export function summarizePoll({
     : null;
   const gates = ciChecks.filter((check) => check.name === CI_GATE_CHECK);
   const ciRuns = latestRuns.filter((run) => run.name === CI_WORKFLOW);
-  const ciPassed = gates.length > 0 && gates.every((check) => check.state === "SUCCESS" && check.app === "github-actions")
+  const ciPassed = gates.length > 0 && gates.every((check) => check.state === "SUCCESS"
+    && check.app === "github-actions" && check.suiteId != null)
     && ciRuns.every((run) => run.conclusion === "success" && (run.suiteId == null
       || gates.some((gate) => gate.suiteId === run.suiteId)));
   // A terminal required review failure needs repair or escalation even if
@@ -385,12 +382,15 @@ export function summarizePoll({
   }
   const pendingReviewBots = botChecks.filter(pending).filter((check) => {
     if (!greptileDelivered(pr, check, reviews, nowMs)) return true;
-    if (ciFailed.length || ciInterrupted.length) return false; // repair CI first
-    // A missing policy read is not evidence that a check is optional.
-    return !requiredChecks?.some((item) => item.name === CI_GATE_CHECK)
-      || requiredChecks.some((item) => item.name === check.name || item.bucket !== "pass");
+    // Even a corrective push must wait for a required review. A failed
+    // ci-pass can still establish the policy for repairing or rerunning CI.
+    if (!requiredChecks?.some((item) => item.name === CI_GATE_CHECK)
+      || requiredChecks.some((item) => item.name === check.name)) return true;
+    const repairing = ciFailed.length > 0 || ciInterrupted.length > 0;
+    return requiredChecks.some((item) => item.bucket === "pending" || (!repairing && item.bucket !== "pass"));
   }).map((check) => check.name);
   const failedBot = botChecks.some((check) => failed(check) || interrupted(check));
+  const unverifiedSkip = requiredChecks == null && botChecks.some((check) => check.bucket === "skipping");
 
   const openThreads = threads
     .filter((thread) => !thread.isResolved)
@@ -608,7 +608,7 @@ export function summarizePoll({
   else if (fixWork) next = "fix";
   else if (ciInterrupted.length > 0) next = "rerun";
   else if (openThreads.length > 0) next = "resolve-threads";
-  else if (!ciPassed || mergeableUnknown || (failedBot && !requiredChecks?.length)
+  else if (!ciPassed || mergeableUnknown || unverifiedSkip || (failedBot && !requiredChecks?.length)
     || requiredChecks?.some((item) => item.bucket !== "pass")) next = "wait";
   else if (pr.isDraft) next = "mark-ready";
   else next = "merge";
@@ -649,6 +649,22 @@ function run(command, args, options = {}) {
 }
 
 const THREADS_QUERY = `query($o:String!,$r:String!,$n:Int!,$after:String){repository(owner:$o,name:$r){pullRequest(number:$n){reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor}nodes{id isResolved isOutdated comments(first:1){nodes{databaseId author{login} path}}}}}}}`;
+
+const CHECKS_QUERY = `query($o:String!,$r:String!,$oid:GitObjectID!,$after:String){
+  repository(owner:$o,name:$r){object(oid:$oid){... on Commit{
+    oid statusCheckRollup{contexts(first:100,after:$after){
+      pageInfo{hasNextPage endCursor}
+      nodes{
+        __typename
+        ... on CheckRun{
+          id:databaseId name status conclusion started_at:startedAt completed_at:completedAt
+          details_url:detailsUrl title summary check_suite:checkSuite{id:databaseId app{id:databaseId slug}}
+        }
+        ... on StatusContext{context state description target_url:targetUrl created_at:createdAt}
+      }
+    }}
+  }}}
+}`;
 
 /** GitHub refused the call because a rate-limit bucket is spent. */
 function isRateLimited(error) {
@@ -774,7 +790,6 @@ function restPr(owner, repo, parsedRef, branch) {
     mergeable: data.mergeable ?? null,
     mergeStateStatus: String(data.mergeable_state ?? "unknown").toUpperCase(),
     headRefOid: data.head.sha,
-    body: data.body,
     headRefName: data.head.ref,
     baseRefName: data.base.ref,
     url: data.html_url,
@@ -888,6 +903,46 @@ function restChecks(owner, repo, sha, workflowRuns = []) {
     .flatMap((page) => page.check_runs ?? []);
   const statuses = JSON.parse(run("gh", ["api", "--paginate", "--slurp", `repos/${owner}/${repo}/commits/${sha}/status?per_page=100`]))
     .flatMap((page) => page.statuses ?? []);
+  return normalizeRestChecks(runs, statuses, workflowRuns);
+}
+
+// gh pr checks omits the app and suite IDs needed to establish CI identity.
+// Pin every page to the same commit as the Actions runs, even across a push.
+export function fetchGraphqlChecks(owner, repo, sha, workflowRuns, execute = run) {
+  const runs = [];
+  const statuses = [];
+  let after = null;
+  for (;;) {
+    const args = ["api", "graphql", "-f", `query=${CHECKS_QUERY}`, "-f", `o=${owner}`, "-f", `r=${repo}`, "-f", `oid=${sha}`];
+    if (after) args.push("-f", `after=${after}`);
+    const result = JSON.parse(execute("gh", args, { maxBuffer: 16 * 1024 * 1024 }));
+    const commit = result.data?.repository?.object;
+    if (result.errors?.length || commit?.oid !== sha) throw new Error("Could not verify the commit for the GraphQL checks");
+    if (commit.statusCheckRollup === null && !after) return [];
+    const page = commit.statusCheckRollup?.contexts;
+    if (!Array.isArray(page?.nodes) || typeof page.pageInfo?.hasNextPage !== "boolean") {
+      throw new Error("Incomplete GraphQL checks page");
+    }
+    for (const node of page.nodes) {
+      if (node?.__typename === "CheckRun") {
+        runs.push({
+          ...node,
+          app: node.check_suite?.app,
+          status: node.status.toLowerCase(),
+          conclusion: node.conclusion?.toLowerCase(),
+          output: { title: node.title, summary: node.summary },
+        });
+      } else if (node?.__typename === "StatusContext") {
+        statuses.push({ ...node, state: node.state === "EXPECTED" ? "pending" : node.state.toLowerCase() });
+      } else {
+        throw new Error("Unrecognized GraphQL check context");
+      }
+    }
+    if (!page.pageInfo.hasNextPage) break;
+    const cursor = page.pageInfo.endCursor;
+    if (!cursor || cursor === after) throw new Error("Incomplete GraphQL checks pagination");
+    after = cursor;
+  }
   return normalizeRestChecks(runs, statuses, workflowRuns);
 }
 
@@ -1029,7 +1084,7 @@ function main() {
     try {
       pr = JSON.parse(run("gh", [
         "pr", "view", ...(options.pr ? [options.pr] : []),
-        "--json", "number,state,isDraft,mergeable,mergeStateStatus,headRefOid,headRefName,baseRefName,url,body",
+        "--json", "number,state,isDraft,mergeable,mergeStateStatus,headRefOid,headRefName,baseRefName,url",
       ]));
       [owner, repo] = new URL(pr.url).pathname.split("/").filter(Boolean);
     } catch (ghError) {
@@ -1053,7 +1108,7 @@ function main() {
     workflowRuns = JSON.parse(run("gh", [
       "api", `repos/${owner}/${repo}/actions/runs?head_sha=${pr.headRefOid}&per_page=100`,
       "-q", "[.workflow_runs[] | {id, workflowId: .workflow_id, name, suiteId: .check_suite_id, status, conclusion, attempt: .run_attempt, createdAt: .created_at, url: .html_url}]",
-    ]) || "[]");
+    ]));
     const slurp = (endpoint) => JSON.parse(run("gh", ["api", "--paginate", "--slurp", endpoint])).flat();
     issueComments = slurp(`repos/${owner}/${repo}/issues/${pr.number}/comments`);
     reviews = slurp(`repos/${owner}/${repo}/pulls/${pr.number}/reviews`);
@@ -1074,18 +1129,7 @@ function main() {
     if (!isRateLimited(restChecksError)) throw restChecksError;
     const resetAt = rateLimitResetAt("core");
     rateLimitNotes.push(`GitHub REST rate limit spent${resetAt ? `; resets ${resetAt}` : ""}`);
-    let checksJson;
-    try {
-      checksJson = run("gh", [
-        "pr", "checks", String(pr.number), "--repo", `${owner}/${repo}`,
-        "--json", "name,state,bucket,link,description",
-      ]);
-    } catch (error) {
-      checksJson = String(error.stdout ?? "").trim();
-      if (!checksJson && /no checks reported/i.test(String(error.stderr ?? ""))) checksJson = "[]";
-      if (!checksJson) throw error;
-    }
-    checks = JSON.parse(checksJson || "[]");
+    checks = fetchGraphqlChecks(owner, repo, pr.headRefOid, workflowRuns);
   }
   // Thread resolution exists only in GraphQL: with that bucket spent the
   // threads are unread, and the poll says so instead of reporting none.
@@ -1114,7 +1158,7 @@ function main() {
   }
   let requiredChecks = null;
   if (checks.some((check) => greptileDelivered(pr, check, reviews, pollStartedAt)
-    || (isBotCheck(check) && ["fail", "cancel"].includes(check.bucket)))) {
+    || (isBotCheck(check) && ["fail", "cancel", "skipping"].includes(check.bucket)))) {
     let output;
     try {
       output = run("gh", ["pr", "checks", String(pr.number), "--repo", `${owner}/${repo}`,
@@ -1122,6 +1166,13 @@ function main() {
     } catch (error) {
       // gh exits nonzero for failed and pending checks but still prints JSON.
       output = String(error.stdout ?? "").trim();
+      if (!output) {
+        const reason = String(error.stderr ?? "").trim().split(/\r?\n/, 1)[0].slice(0, 300);
+        process.stderr.write(`ship-poll: gh pr checks --required: ${reason || `gh exited ${error.status}`}\n`);
+        // gh distinguishes a branch with no reported requirements from
+        // a failed lookup. Only a skipped bot can use this empty result.
+        if (/^no required checks reported\b/i.test(reason)) output = "[]";
+      }
     }
     if (output) requiredChecks = JSON.parse(output);
   }

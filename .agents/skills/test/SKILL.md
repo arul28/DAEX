@@ -194,9 +194,9 @@ agree when both exist.
 # TEST_BASE_REF is the validated, normalized plain branch name selected above.
 # TEST_EXACT_BASE is true for --base, stack metadata/trusted state, a
 # non-default PR base, or a PR confirmed in gh-stack.
-git check-ref-format --branch "$TEST_BASE_REF"
-git fetch origin "refs/heads/$TEST_BASE_REF:refs/remotes/origin/$TEST_BASE_REF"
-TEST_BASE_SHA=$(git rev-parse "origin/$TEST_BASE_REF")
+git check-ref-format --branch "$TEST_BASE_REF" || exit 1
+git fetch origin "+refs/heads/${TEST_BASE_REF}:refs/remotes/origin/${TEST_BASE_REF}" || exit 1
+TEST_BASE_SHA=$(git rev-parse --verify "refs/remotes/origin/$TEST_BASE_REF^{commit}") || exit 1
 if [ "$TEST_EXACT_BASE" = true ]; then
   git merge-base --is-ancestor "$TEST_BASE_SHA" HEAD || {
     echo "stack-coordinator-sync-required: direct parent is not an ancestor of HEAD"
@@ -204,7 +204,7 @@ if [ "$TEST_EXACT_BASE" = true ]; then
   }
   TEST_REVIEW_BASE="$TEST_BASE_SHA"
 else
-  TEST_REVIEW_BASE=$(git merge-base HEAD "$TEST_BASE_SHA")
+  TEST_REVIEW_BASE=$(git merge-base HEAD "$TEST_BASE_SHA") || exit 1
 fi
 ```
 
@@ -856,9 +856,10 @@ target — case-insensitive path comparison, process-tree termination, pipe
 scoping, file-lock retries, `PATHEXT` resolution, and shell quoting each have a
 named helper whose contract a test can pin.
 
-- Run the narrow contract tests locally with injectable `win32`, `darwin`, and
-  `linux` cases. Native Windows CI must repeat the Windows-sensitive files on a
-  `windows-latest` runner; a Linux simulation alone is insufficient.
+- Before handoff, run the narrow contract tests locally with injectable
+  `win32`, `darwin`, and `linux` cases. After publication, `/ship` must verify
+  that the Windows-sensitive tests passed on `windows-latest` for the exact
+  head before merging or declaring a stack entry ready.
 - Prove Stable/Beta service identity, per-user/channel pipe naming and listen
   restrictions, `.exe` and argument-array launch resolution, supervisor
   restart/backoff, runtime readiness and stale-PID diagnostics, and packaged
@@ -1024,7 +1025,10 @@ Mark **completed** only if all of:
 9. The Windows parity line is `PASS` — the branch works on Windows, or a human
    decision (hidden / disabled-with-reason / removed) is recorded for each named
    capability and covered by a test. A branch whose Windows behavior is unknown
-   or knowingly broken is **blocked**, never completed.
-10. The affected checks passed. In the dev loop, the reviewed and tested
-    tree matches the final local result. Missing required proof or a stale
-    binding blocks publication.
+   or knowingly broken is **blocked**, never completed. Pending native CI
+   alone does not make behavior unknown when the local contracts passed
+   and all other required local proof is present.
+10. The affected local checks passed, including applicable injectable Windows
+    contracts. The reviewed and tested tree matches the final local result.
+    Missing required local proof or a stale binding blocks publication.
+    Hand off pending native CI to `/ship` with the files it must verify.

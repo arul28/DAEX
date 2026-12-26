@@ -90,9 +90,10 @@ command. Fetch the normalized name into its exact remote-tracking ref:
 # above. QUALITY_EXACT_BASE is true for --base, stack metadata, or trusted
 # stack ship state, a non-default PR base, or a PR confirmed in gh-stack;
 # ordinary unstacked /quality against the default branch keeps it false.
-git check-ref-format --branch "$QUALITY_BASE_REF"
-git fetch origin "refs/heads/$QUALITY_BASE_REF:refs/remotes/origin/$QUALITY_BASE_REF"
-QUALITY_BASE_SHA=$(git rev-parse "origin/$QUALITY_BASE_REF")
+git check-ref-format --branch "$QUALITY_BASE_REF" || exit 1
+# A parent may have been rebased. Refresh only its remote-tracking ref.
+git fetch origin "+refs/heads/${QUALITY_BASE_REF}:refs/remotes/origin/${QUALITY_BASE_REF}" || exit 1
+QUALITY_BASE_SHA=$(git rev-parse --verify "refs/remotes/origin/$QUALITY_BASE_REF^{commit}") || exit 1
 if [ "$QUALITY_EXACT_BASE" = true ]; then
   git merge-base --is-ancestor "$QUALITY_BASE_SHA" HEAD || {
     echo "stack-coordinator-sync-required: direct parent is not an ancestor of HEAD"
@@ -100,7 +101,7 @@ if [ "$QUALITY_EXACT_BASE" = true ]; then
   }
   QUALITY_REVIEW_BASE="$QUALITY_BASE_SHA"
 else
-  QUALITY_REVIEW_BASE=$(git merge-base HEAD "$QUALITY_BASE_SHA")
+  QUALITY_REVIEW_BASE=$(git merge-base HEAD "$QUALITY_BASE_SHA") || exit 1
 fi
 git diff "$QUALITY_REVIEW_BASE" --name-only
 git status --short                 # NEW (untracked) files — git diff omits these
@@ -118,10 +119,24 @@ stacked review is not valid evidence. A parent-head or branch change invalidates
 this result and every result above it in the stack.
 
 Run quality once per layer against its direct parent. For the top layer,
-also review cumulatively against `origin/main`. Both the incremental
-and cumulative gates must be empty. Record both bindings. A lower-parent
-change cascades invalidation through all higher-layer
-bindings, so the coordinator must sync/rebase the stack and rerun them in order.
+also fetch `main` immediately before the cumulative review. Stop if the
+fetch or SHA lookup fails.
+
+```bash
+git fetch origin +refs/heads/main:refs/remotes/origin/main || exit 1
+QUALITY_MAIN_SHA=$(git rev-parse --verify 'refs/remotes/origin/main^{commit}') || exit 1
+git merge-base --is-ancestor "$QUALITY_MAIN_SHA" HEAD || {
+  echo "stack-coordinator-sync-required: main is not an ancestor of HEAD"
+  exit 1
+}
+git diff "$QUALITY_MAIN_SHA" --name-only || exit 1
+```
+
+Review the full stack against `QUALITY_MAIN_SHA`. Record that fetched SHA,
+the reviewed head and the content tree separately from the direct-parent
+binding. Both gates must be empty on the same head and tree. If `main` moves,
+the coordinator must sync the stack and repeat the affected reviews in order.
+A lower-parent change invalidates every higher layer.
 
 A new service or module added but not yet committed will not appear in
 the tracked diff. Fold the untracked files from `git status` into the review set
