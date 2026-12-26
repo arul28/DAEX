@@ -335,10 +335,19 @@ export function ChatAccountNote({
     [instances, multi, current?.id],
   );
   const [open, setOpen] = useState(false);
+  const [openAfterWake, setOpenAfterWake] = useState(false);
   const [pendingId, setPendingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [usage, setUsage] = useState<UsageSnapshot | null>(null);
   const wakingAccount = availability.wakingRow === "account";
+
+  // After waking a sleeping computer to switch accounts, open the switcher
+  // automatically once the live account registry answers (if alternatives exist).
+  useEffect(() => {
+    if (!openAfterWake || computerAway || instances === null) return;
+    setOpenAfterWake(false);
+    if (current && targets.length > 0) setOpen(true);
+  }, [computerAway, current, instances, openAfterWake, targets.length]);
 
   if (!model) return null;
   const row = (
@@ -356,13 +365,18 @@ export function ChatAccountNote({
   );
   const rowClass = "flex h-[30px] w-full min-w-0 items-center gap-2 px-4 font-sans text-[11px] leading-4";
   // A saved key or custom provider pays for the turns, so there is no account to switch.
-  // When the computer is away and can't be woken, stay visible and read-only.
+  // While a sleeping multi-account chat hasn't cached its account registry yet,
+  // keep the row clickable to wake and load the switcher on demand (never on read).
   const keyed = Boolean(preset) || Boolean(clean(credentialId));
-  const cannotSwitch = keyed
-    || !current
-    || targets.length === 0
-    || typeof agentChatApi?.switchAccount !== "function"
-    || Boolean(availability.blockedReason);
+  const canSwitchApi = !keyed && Boolean(multi) && typeof agentChatApi?.switchAccount === "function";
+  const canWakeToLoadAccounts = computerAway
+    && canSwitchApi
+    && instances === null
+    && availability.canWake
+    && !availability.blockedReason;
+  const cannotSwitch = !canSwitchApi
+    || Boolean(availability.blockedReason)
+    || (!canWakeToLoadAccounts && (!current || targets.length === 0));
   if (cannotSwitch) {
     return (
       <div data-testid="chat-account-note" className={rowClass} title={model.detail}>
@@ -370,6 +384,35 @@ export function ChatAccountNote({
       </div>
     );
   }
+  if (canWakeToLoadAccounts) {
+    return (
+      <button
+        type="button"
+        data-testid="chat-account-note"
+        disabled={wakingAccount}
+        onClick={() => {
+          void availability.runOnAwakeComputer("account", () => {
+            setOpenAfterWake(true);
+          }, { errorTitle: availability.isMac ? "Couldn't start" : "Couldn't wake" });
+        }}
+        className={cn(
+          rowClass,
+          "group cursor-pointer text-left outline-none transition-colors hover:bg-fg/[0.03] focus-visible:bg-fg/[0.05] disabled:cursor-default disabled:opacity-60",
+        )}
+        title={model.detail}
+      >
+        {row}
+        {!wakingAccount ? (
+          <CaretUpDown
+            size={11}
+            className="ml-auto shrink-0 text-fg/30 transition-colors group-hover:text-fg/60"
+            aria-hidden
+          />
+        ) : null}
+      </button>
+    );
+  }
+  if (!current) return null;
 
   const onOpenChange = (next: boolean) => {
     if (pendingId || wakingAccount) return;

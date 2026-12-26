@@ -378,7 +378,7 @@ function DrawerProofTile({
               <ArrowSquareOut size={10} weight="bold" />
             </button>
           ) : null}
-          {copySource && !hasPreviewProblem && !awayWithoutSaved ? (
+          {copySource && !hasPreviewProblem && !computerAway ? (
             <button
               type="button"
               title="Copy file"

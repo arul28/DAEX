@@ -391,6 +391,7 @@ import {
   useForeignSessionLaneId,
   useLanesForPin,
   useMachineEntryForBinding,
+  useSessionsForPin,
 } from "../../state/crossMachineLanes";
 import { invalidateLaneReadCache } from "../../lib/laneReadCache";
 import { remoteConnectionMarkNow, useReadRetryOnReconnect, useRemoteConnectionMark, useRemoteTargetReconnecting } from "../../state/projectMachines";
@@ -7552,6 +7553,7 @@ function AgentChatPaneContent({
   // transcript ended on. The pane shows the saved state, as the row does: no
   // "Thinking", no Stop, no steer.
   const chatMachineEntry = useMachineEntryForBinding(chatRuntimePin);
+  const chatMachineSessions = useSessionsForPin(chatEffectiveBinding);
   const cloudLaneIndex = useAdeCloudLaneComputers();
   const chatCloudLaneComputers = cloudLaneIndex.computers;
   const chatRemoteTargetId = chatRuntimePin?.kind === "remote" ? chatRuntimePin.targetId : null;
@@ -27010,8 +27012,8 @@ function AgentChatPaneContent({
   const { retryKey: shellsRetryKey, begin: beginShellsRead } = useReadRetryOnReconnect(chatRuntimePin);
   const shellIdsRef = useRef<ReadonlySet<string>>(new Set());
   const savedAttachedShells = useMemo(
-    () => savedAttachedShellsForChat(chatMachineEntry?.sessions, selectedSessionId),
-    [chatMachineEntry?.sessions, selectedSessionId],
+    () => savedAttachedShellsForChat(chatMachineEntry?.sessions ?? chatMachineSessions, selectedSessionId),
+    [chatMachineEntry?.sessions, chatMachineSessions, selectedSessionId],
   );
   useEffect(() => {
     const sessionId = selectedSessionId?.trim();

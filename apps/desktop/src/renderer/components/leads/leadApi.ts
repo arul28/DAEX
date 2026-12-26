@@ -31,7 +31,7 @@ import {
   useAppStore,
 } from "../../state/appStore";
 import { isSavedChatsMachineId } from "../../state/cloudSavedChats";
-import { cloudComputerGone, machineOnline } from "../../state/cloudSavedChatsSync";
+import { cloudComputerGone, machineOnline, subscribeCloudConnectionOnline } from "../../state/cloudSavedChatsSync";
 import { savedTerminalAddress } from "../../state/cloudSavedTerminals";
 import { showToast } from "../app/toast/toastStore";
 
@@ -467,12 +467,23 @@ export function useActiveTabBoundMachineSlice(enabled: boolean): LeadCrossMachin
     };
   }));
   const machineName = useMachineLabelForBinding(binding);
+  const remoteTargetId = enabled && binding?.kind === "remote" ? binding.targetId : null;
+  const syncedOnline = useSyncExternalStore(
+    subscribeCloudConnectionOnline,
+    () => (remoteTargetId ? machineOnline(remoteTargetId) : true),
+    () => (remoteTargetId ? machineOnline(remoteTargetId) : true),
+  );
+  const syncedGone = useSyncExternalStore(
+    subscribeCloudConnectionOnline,
+    () => (enabled && binding?.kind === "remote" ? cloudComputerGone(binding) : false),
+    () => (enabled && binding?.kind === "remote" ? cloudComputerGone(binding) : false),
+  );
   return useMemo<LeadCrossMachineSlice | null>(() => {
     if (!enabled || !sessions?.length) return null;
     const isRemote = binding?.kind === "remote";
-    const gone = isRemote ? cloudComputerGone(binding) : false;
+    const gone = isRemote ? (syncedGone || cloudComputerGone(binding)) : false;
     const online = isRemote
-      ? (!gone && !isSavedChatsMachineId(binding.targetId) && machineOnline(binding.targetId))
+      ? (!gone && !isSavedChatsMachineId(binding.targetId) && syncedOnline)
       : true;
     return {
       machineId: machineIdForBinding(binding),
@@ -483,7 +494,7 @@ export function useActiveTabBoundMachineSlice(enabled: boolean): LeadCrossMachin
       lanes,
       sessions,
     };
-  }, [binding, enabled, lanes, machineName, sessions]);
+  }, [binding, enabled, lanes, machineName, sessions, syncedGone, syncedOnline]);
 }
 
 const NO_INDEX: ChildIndex = new Map();
