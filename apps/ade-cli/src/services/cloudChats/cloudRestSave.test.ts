@@ -6,6 +6,8 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import { describe, expect, it, vi } from "vitest";
 import { CLOUD_CAPSULE_MAX_BYTES, CLOUD_CAPSULE_MAX_PART_BYTES, CLOUD_PR_WAKE_MAX_PER_COMPUTER } from "../../../../account-directory/src/cloud/contract";
 import { createCloudApiClient, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { createComputerUseArtifactBrokerService } from "../../../../desktop/src/main/services/computerUse/computerUseArtifactBrokerService";
+import { openFreshKvDb } from "../../../../desktop/src/test/freshKvDb";
 import type { AdeRuntime } from "../../bootstrap";
 import type { CloudChatUploadPendingResult } from "./cloudChatUploader";
 import { createCloudRestSave, eventWakeSubscriptions, splitCapsule } from "./cloudRestSave";
@@ -1128,6 +1130,87 @@ describe("createCloudRestSave PR wakes", () => {
       await run();
       expect(uploads.map((upload) => upload.row.workGroup)).toEqual([{ id: "wg-1", name: "Group" }]);
     } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("saves what a chat posted to a pull request under that chat, never what it only filed, and leaves room for cited proof", async () => {
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ade-rest-posted-proof-")));
+    const quiet = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} } as never;
+    const db = await openFreshKvDb(path.join(dir, "test.db"), quiet);
+    try {
+      db.run("insert into projects(id, root_path, display_name, default_base_ref, created_at, last_opened_at) values ('project-1', ?, 'P', 'main', '2026-01-01', '2026-01-01')", [dir]);
+      const broker = createComputerUseArtifactBrokerService({ db, projectId: "project-1", projectRoot: dir, logger: quiet });
+      const prUrl = "https://github.com/acme/widgets/pull/7";
+      const file = (name: string, withPrOwner = false) => {
+        const source = path.join(dir, `${name}.png`);
+        fs.writeFileSync(source, Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.from(name)]));
+        return broker.ingest({
+          backend: { name: "ade-cli", style: "manual" },
+          inputs: [{ kind: "screenshot", title: name, path: source }],
+          owners: [
+            { kind: "chat_session", id: "helper" },
+            ...(withPrOwner ? [{ kind: "github_pr" as const, id: prUrl, relation: "published_to" as const }] : []),
+          ],
+        }).artifacts[0]!.id;
+      };
+      const cited = file("cited");
+      const posted = Array.from({ length: 25 }, (_, index) => file(`posted-${index}`));
+      // Filed under the lane's PR, as App Control does: one stays unposted, one is posted later.
+      file("only-filed", true);
+      const filedThenPosted = file("filed-then-posted", true);
+      const transcripts = path.join(dir, "transcripts");
+      fs.mkdirSync(transcripts);
+      const says = (messageId: string, text: string) => `${JSON.stringify({ event: { type: "text", messageId, text } })}\n`;
+      const transcript = path.join(transcripts, "helper.jsonl");
+      fs.writeFileSync(transcript, says("m1", "Done."));
+      fs.writeFileSync(path.join(transcripts, "other.jsonl"), says("m1", "Hi."));
+
+      const saved: string[] = [];
+      const saver = createCloudRestSave({
+        adeHome: dir,
+        instanceId: "inst-1",
+        logger: { info: () => {}, warn: () => {} },
+        api: async () => ({
+          putSavedChatProof: async (_machine: string, chatId: string, artifactId: string) => {
+            expect(chatId).toBe("helper");
+            saved.push(artifactId);
+          },
+        }) as unknown as CloudApiClient,
+        machineKey: () => "mk-1",
+        openRuntimes: async () => [{
+          projectId: "project-1",
+          runtime: {
+            paths: { chatTranscriptsDir: transcripts },
+            sessionService: { list: () => [{ id: "helper", toolType: "claude-chat" }, { id: "other", toolType: "claude-chat" }] },
+            computerUseArtifactBrokerService: broker,
+          } as unknown as AdeRuntime,
+        }],
+        flushChats: async () => ({}) as CloudChatUploadPendingResult,
+        accountUserId: () => null,
+        savedChats: () => new Map([["helper", 1], ["other", 1]]),
+        proofFfmpeg: async () => null,
+      });
+      const save = async () => {
+        saved.length = 0;
+        await saver.saveProof({ chatIds: ["helper", "other"], budgetMs: 60_000 });
+        return [...saved];
+      };
+
+      expect(await save()).toEqual([]);
+
+      // Posted with no new line in the chat: the picture goes, and only that one.
+      broker.linkArtifactsToPullRequest({ artifactIds: [filedThenPosted], prUrl });
+      expect(await save()).toEqual([filedThenPosted]);
+      expect(await save()).toEqual([]);
+
+      // Posts stop at their share of the chat's room; a picture cited after them still goes.
+      broker.linkArtifactsToPullRequest({ artifactIds: posted, prUrl });
+      expect(await save()).toHaveLength(19);
+      fs.appendFileSync(transcript, says("m2", `![It](ade-proof://${cited})`));
+      expect(await save()).toEqual([cited]);
+    } finally {
+      db.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });

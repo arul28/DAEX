@@ -407,9 +407,9 @@ vi.mock("./cliSignInGate", async (importOriginal) => ({
   readCliLaunchSignIn: vi.fn(async () => "unknown"),
 }));
 
-// This machine's provider settings file: Claude's retention and worktree
-// settings add nothing to the launch line, so launch tests see only the
-// flags they are about.
+// This machine's provider settings file adds nothing to the launch line, so
+// launch tests see only the flags they are about. Devin's needs a real disk.
+vi.mock("../ai/devinAskFirstConfig", () => ({ DEVIN_CONFIG_FLAG: "--config", devinAskFirstArgs: () => ["--config", "/ade/devin.json"] }));
 vi.mock("../ai/providerMachineSettings", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../ai/providerMachineSettings")>()),
   readProviderMachineSettings: vi.fn(() => ({

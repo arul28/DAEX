@@ -13,25 +13,10 @@ a real Linux host is needed for the native scenarios listed there. Record any
 missing proof rather than calling a simulated run Linux validation.
 
 
-This skill is the final local gate before pushing and opening a PR.
-
-> In the dev loop, deep bug-finding and code cleanup are `/quality`'s job (the
-> loop default) and test-suite work is `/test`'s. `/finalize` is **optional**:
-> run it when you want a full **local** CI gate before `/ship` pushes — a final
-> simplification sweep plus typecheck/lint/sharded-tests/build/doc-validation.
-
-It guarantees three outcomes:
-1. A final code-simplification sweep is complete (`/quality` already did the heavy lifting)
-2. Docs changed by `/test` are still valid
-3. Local CI checks pass
-
-It does **not** guarantee that remote PR review is complete after a push. GitHub's
-first visible check list can look quiet before delayed checks, bot reviews, and
-inline comments arrive. After pushing a finalized branch, hand off to
-`/ship` or an equivalent PR poll loop. Use the ship-lane cadence: poll
-immediately after a push, wait 270s if CI has not registered, wait 720s while CI
-is running, and wait 1800s only when CI is done and the PR is just waiting on
-review.
+Use `/finalize` only when a full local CI pass is requested. The normal
+dev loop runs `/quality` and `/test` before `/ship`. This optional step
+checks simplifications, docs, sharded tests and builds locally. It never
+publishes, starts bot reviews or grants permission to merge.
 
 **Usage:** `/finalize`
 
@@ -50,7 +35,7 @@ Outputs are exactly two things: the Phase 4 summary, and fatal-error messages (t
 
 - Do NOT touch the public Mintlify site: `docs.json` and any root-level `*.mdx`, plus the root-level folders that `docs.json` lists (`chat/`, `tools/`, `changelog/`, `configuration/`, `computer-use/`, `getting-started/`, `guides/`, `lanes/`, `cto/`, `cloud/`, `integrations/`, `ai-tools/`, `concepts/`, `reference/`). Exception: the SDK tab (`sdk/*.mdx` and the SDK entries in `docs.json`) is in scope when the branch changed `packages/sdk`, `packages/chat-ui`, MCP honesty, or the `apps/ade-cli` embedded profile / `parentDeathWatchdog` — keep those pages aligned, do not rewrite other Mintlify product pages. Internal docs under `docs/` are in scope.
 - Do NOT skip the sharded test run or substitute project-subset runs for it. `/finalize` is the gate that runs the full suite.
-- Do NOT use bare `pkill -f vitest` / `pkill -f node`. Always scope to `apps/desktop`, `apps/ade-cli`, or `apps/web`.
+- Stop only processes you started and can still identify by PID.
 - Do NOT declare remote PR review clean from `/finalize` alone — see Phase 3j handoff.
 - Do NOT let a simplification break Windows. Parity is a default requirement for all new code, so every Phase 2 rewrite is subject to `../quality/references/windows-quirks.md` — a "cleaner" `===` path comparison, a `child.kill()` replacing `terminateProcessTree`, a hand-built shell string replacing structured argv, or a lock check narrowed to `EEXIST` are all regressions, not simplifications. Platform branches that look redundant usually are not.
 - Do NOT treat a Windows-host local run as authoritative. `WINDOWS_PORT.md` records that POSIX-only fixtures, Unix-socket browser tests, `chmod` assertions, and some SQLite teardown races fail on a Windows host by design; compare against that baseline before calling the gate red.
@@ -68,64 +53,23 @@ Phase 4: Summary                                       (lead)
 
 ## Phase 1: Analyze & Prepare Code Simplification
 
-### 1a. Get changed source files
-
-```bash
-git diff main --name-only | grep -E '\.(ts|tsx)$'
-```
-
-### 1b. Pre-filter for simplification
-
-```bash
-git diff main --numstat | awk '$1+$2 > 10 {print $3}' | grep -E '\.(ts|tsx)$'
-```
-
-Exclude from simplification:
-- Tiny changes (<10 lines added+removed)
-- Test files (`*.test.ts`, `*.test.tsx`)
-- Config files (`*.config.*`, `*.cjs`)
-- Generated files, lock files
-
-### 1c. Split into simplifier batches
-
-- `< 5` files -> 1 batch
-- `5-15` files -> 2 batches
-- `16+` files -> 3 batches
-
-Keep related files together (service + its types + its callers).
-
-### 1d. Capture branch context for agents
-
-```bash
-git diff main --stat | tail -20
-git log main..HEAD --oneline
-```
-
-### 1e. Snapshot pre-Phase-2 file list (used by 3i drift check)
-
-```bash
-git diff main --name-only | sort > /tmp/finalize-branch-files.txt
-```
-
----
+Use the same review base and stack checks as `/quality`. Include untracked
+files and inspect `git diff "$QUALITY_REVIEW_BASE"`. Limit simplification
+to changed source. Skip generated code, configs, lockfiles and tests.
+Keep the pre-pass diff for comparison with any later failure.
 
 ## Phase 2: Code Simplification
 
-Spawn 1–3 simplifier agents based on batch size from Phase 1c. Use TeamCreate when available; parallel Agent calls otherwise. Per the global git-worktrees policy, do **not** pass worktree isolation — all agents work in the main directory.
+Simplify only when it makes behavior easier to verify. Keep a service,
+its callers and its types together. Parallelize independent areas when
+worthwhile, respecting `AGENTS.md`, the user's limits and lane boundaries.
+Give each reviewer the scoped diff and brief, including "Do not start
+subagents. Do all the work yourself." The lead owns the combined changes.
 
-Use `subagent_type: "code-simplifier:code-simplifier"` for each batch (note the full namespaced form — plain `"code-simplifier"` is not a valid agent type).
-
-Prompt each with:
-- The list of files in their batch
-- Branch context (what feature/area was changed)
-- Instructions: focus on recently modified code, don't refactor untouched code
-- **Explicit safety rule**: before removing code that looks dead (unused helpers, "unused" local components, stale state), grep for references **including the file's colocated `*.test.ts(x)` neighbor**. Test expectations often lag behind feature refactors — removing "unused" code can silently break a test suite that will only light up in Phase 3e. When in doubt, leave it and note in the report.
-- **Diff-only scope**: `git diff main -- <file>` first; if zero diff, do not edit (a previous run tried to simplify files it thought were modified, and wasted time on unchanged code).
-- **Typecheck after every file**: `cd apps/desktop && npx tsc --noEmit -p . 2>&1 | head -20`.
-
-Wait for all simplifier agents to complete before moving to Phase 3.
-
-Docs, mobile, and CLI parity reviewers have moved to `/test` — they should run before `/finalize`. Do not re-spawn them here.
+Check references including neighboring tests before removing anything.
+Preserve platform-specific behavior. Recheck the delta with `/quality` and
+affected `/test` parity passes. Run package checks once on the combined
+result in Phase 3. A changed commit invalidates prior evidence.
 
 ---
 
@@ -176,41 +120,20 @@ warning count that grows past `lint-baseline.json` (see `docs/design/notices.md`
 cd apps/desktop && npm run test:lint-tooling && npm run lint:ci
 ```
 
-### 3e. Tests — desktop sharded 8-way + ade-cli, ALL 9 commands in one parallel round
+### 3e. Full local test run
 
-`/finalize` is the gate that runs the whole test suite. Issue these **9 commands as concurrent Bash tool calls in a single message**. Do not chain with `&&`/`;`, do not run them sequentially — that takes 9× longer and masks real CI wall-clock behavior. Mirrors `.github/workflows/ci.yml` jobs `test-desktop` (matrix 1–8) and `test-ade-cli` (CI splits it into 2 shards; one local run covers both):
-
-```bash
-cd apps/desktop && npx vitest run --shard=1/8
-cd apps/desktop && npx vitest run --shard=2/8
-cd apps/desktop && npx vitest run --shard=3/8
-cd apps/desktop && npx vitest run --shard=4/8
-cd apps/desktop && npx vitest run --shard=5/8
-cd apps/desktop && npx vitest run --shard=6/8
-cd apps/desktop && npx vitest run --shard=7/8
-cd apps/desktop && npx vitest run --shard=8/8
-cd apps/ade-cli  && npm run test:ci
-```
+Run the desktop shards and CLI suite once. Parallelize within host CPU
+and memory limits. Get the full desktop shard count from
+`SUITES["test-desktop"].shards` in `scripts/ci/ci-scope.mjs`. Run
+`npm --prefix apps/desktop run test -- --shard=<index>/<count>`
+for every index from 1 through that count, plus
+`npm --prefix apps/ade-cli run test:ci` once.
 
 The desktop workspace has 4 projects (`unit-main`, `unit-renderer`, `unit-shared`, `integration-main`); sharding distributes across all of them automatically.
 
-If a shard fails, **re-run ONLY the failing test file(s)** — not the whole shard, and never the full sharded run. Sharding is a wall-clock optimization for the *initial* gate; once you've isolated which file failed, the cheapest signal is `npx vitest run <path/to/file.test.tsx>`. A 90-second shard rerun to verify a 5-second one-file fix is wasted time and burns the prompt cache.
-
-Anti-pattern (do NOT do this):
-- "Shard 1 had failures, let me rerun shard 1" → wrong; rerun just the failing file.
-- "I fixed the failing file, let me rerun the whole shard to be sure" → wrong; rerun just that file. The other tests in the shard already passed and didn't change.
-- "Let me rerun all 8 shards after a one-file fix" → wrong; this is the worst option.
-
-Only run the full sharded suite once at the start of Phase 3e. After that, narrow scope to failing files until they pass, then move on.
-
-Workspace-project subsets exist for debugging only; they are NOT a substitute for the sharded run:
-
-```bash
-cd apps/desktop && npx vitest run --project unit-main
-cd apps/desktop && npx vitest run --project unit-renderer
-cd apps/desktop && npx vitest run --project unit-shared
-cd apps/desktop && npx vitest run --project integration-main
-```
+When a shard fails, rerun only failing or affected files following
+`AGENTS.md`. Do not rerun unrelated shards. A project subset is useful
+for diagnosis and cannot stand in for the initial full run.
 
 ### 3f. Build all apps
 
@@ -248,70 +171,24 @@ All checks must pass. If any fail, fix and re-run only the failed step.
 
 ### 3h. Test-simplifier drift check (catch Phase 2 over-reach)
 
-If Phase 3e fails only in files the simplifier touched (or their `*.test.ts(x)` siblings), treat it as drift, not a real failure. The pre-Phase-2 snapshot lives at `/tmp/finalize-branch-files.txt` (written in 1e); compare against current diff to see what the simplifier added on top:
-
-```bash
-git diff --name-only | sort > /tmp/finalize-session-files.txt
-comm -13 /tmp/finalize-branch-files.txt /tmp/finalize-session-files.txt
-```
-
-Revert the simplifier's edits to the offending files and re-run **only the failing test file** (not the full shard). If a test fails only because it pinned UI/copy/implementation details that violate `.agents/skills/test/SKILL.md` (**Test value rules**), delete the brittle test rather than keeping dead code alive.
+Compare failures with the pre-pass diff. Undo only simplifier changes
+that caused a regression. Rerun the affected tests after any correction.
+A required check must pass before handoff. Preserve tests that guard real
+contracts.
 
 ### 3i. Cleanup lingering processes
 
-The parallel shards, typecheck, lint, and build commands in Phase 3 sometimes leave worker processes hanging after the phase exits — most commonly vitest worker pools from the 8-shard run, and tsup/esbuild workers from `npm run build`. They don't fail the CI check, but they sit in memory, can hold file locks, and pile up across repeated `/finalize` runs.
+Track the PIDs started by this run. If a worker remains, verify its identity
+and ownership before terminating that specific process. Report any cleanup.
+Never target processes by name or a shared app path.
 
-After Phase 3 passes, kill orphaned workers. Always scope to DAEX app paths (see Guardrails):
+### 3j. Local handoff
 
-```bash
-PATTERN='(vitest|tsup|tsc --noEmit|eslint).*apps/(desktop|ade-cli|web)'
-
-# 1. List what's lingering before killing anything
-pgrep -fa "$PATTERN" || echo "  (no orphans)"
-
-# 2. SIGTERM, wait 2s, then SIGKILL stragglers
-pgrep -f  "$PATTERN" | xargs -r kill    2>/dev/null
-sleep 2
-pgrep -f  "$PATTERN" | xargs -r kill -9 2>/dev/null || true
-```
-
-Also watch for orphaned node-pty or Electron helper processes if the tests spawned subprocesses (rare, but happens):
-
-```bash
-pgrep -fa "node-pty|Electron Helper" | grep -E "apps/desktop" | head
-```
-
-Kill selectively only if the parent is clearly gone (PPID == 1 on macOS/Linux).
-
-Report killed PIDs in the Phase 4 summary under "Cleanup" so the user can see what happened.
-
-### 3j. Remote PR poll handoff
-
-If this finalize run is followed by a push or PR update, do not treat the first
-`gh pr checks` result as authoritative proof that remote review is done. Some
-checks and bot review systems appear late or post comments after the initial CI
-surface looks complete. In particular:
-
-- `gh pr checks` can omit delayed or still-registering provider checks.
-- Bot reviewers can post inline comments after CI jobs have already gone green.
-- The absence of new comments immediately after a push is not evidence that no
-  more comments are coming.
-
-Handoff rule:
-
-```bash
-# After the branch is pushed, continue with /ship or equivalent:
-# - poll PR checks, status rollup, review comments, issue comments, and reviews
-# - poll immediately after a push so early CI registration/failures are visible
-# - if CI has not started yet, wait 270s
-# - if any check is QUEUED/IN_PROGRESS/PENDING, wait 720s
-# - if CI is done and the PR is only waiting on review, wait 1800s
-# - poll again before declaring the PR clean or ready for human merge
-```
-
-If `/finalize` is running as a sub-step inside `/ship`, return a summary that
-explicitly says remote checks/comments still require the ship-lane poll loop.
-Do not report "PR clean" from `/finalize` alone.
+Return any new delta through the `/quality` review and `/test` evidence
+rules before publication. Record the current branch, base, reviewed SHA,
+tested SHA, tree, passing commands and any missing proof. Reuse checks on
+unchanged inputs. Leave publication and remote review to `/ship` when
+authorized. Follow `docs/playbooks/ship-lane.md` for remote gates.
 
 ---
 
@@ -330,7 +207,7 @@ Do not report "PR clean" from `/finalize` alone.
 - Typecheck (ade-cli): PASS
 - Typecheck (web): PASS
 - Lint (desktop): PASS
-- Tests (desktop): PASS (X tests across 8 shards)
+- Tests (desktop): PASS (X tests across N shards)
 - Tests (ade-cli): PASS (X tests)
 - Build (all apps): PASS
 - Doc validation: PASS
@@ -338,16 +215,16 @@ Do not report "PR clean" from `/finalize` alone.
 ### Cleanup:
 - Orphan processes killed: N (PIDs: [list] or "none")
 
-### Remote PR Handoff:
-- Post-push polling required: YES
-- Poll loop: `/ship` branch-specific cadence
-- Reason: delayed checks and bot comments may arrive after first visible green state
+### Local handoff
+- Branch, base, reviewed SHA, tested SHA, tree and required proof: [...]
+- Remote checks and review: pending publication or fresh poll
 
-### Status: Ready to push / Issues found
+### Status: Local checks passed / Issues found
 ```
 
 ---
 
 ## Completion Checklist
 
-Before marking complete: every Phase 3 step (3a–3j) must report PASS in the Phase 4 summary, and Phase 2 simplifier agents must have reported back. Remote PR review is **not** declared clean by `/finalize` — handoff to `/ship` (Phase 3j) is mandatory after push.
+Report the actual result of each Phase 3 step and account for all Phase 2
+changes. A local pass alone cannot establish that a PR is ready to merge.

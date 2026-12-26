@@ -15,6 +15,7 @@ import type { AcpSessionGrantScope } from "../../../../shared/sessionAllowLabel"
 import { shellInvocationIsReadOnly } from "../readOnlyShellCommand";
 import { WINDOWS_URL_PATH } from "./acpDialects/antigravitySessionUpdates";
 import type { AcpPendingPermission } from "./acpPermissionBridge";
+import { asksForDevinComputer } from "./devinComputerUse";
 
 type ToolCall = AcpPendingPermission["toolCall"];
 
@@ -326,6 +327,12 @@ function mcpToolOf(toolCall: ToolCall): { server: string; tool: string } | null 
   return { server, tool };
 }
 
+const COMPUTER_CONTROL = "computer-control";
+
+/** Whether a kept grant lets an agent control the person's computer. */
+export const isComputerControlGrant = (key: string): boolean =>
+  key.startsWith("acp:") && key.endsWith(`,${JSON.stringify(COMPUTER_CONTROL)}]`);
+
 export type AcpSessionGrant = {
   /** Exact: another command, folder, file set, tool or mode is another key. */
   key: string;
@@ -356,6 +363,7 @@ export function acpSessionGrantFor(args: {
   // The mode is in the key: what the person allowed in one mode never runs without a card in a stricter one.
   const keyFor = (...parts: unknown[]): string => `acp:${JSON.stringify([args.provider, ...args.mode, ...parts])}`;
 
+  if (asksForDevinComputer(toolCall)) return { key: keyFor(COMPUTER_CONTROL), scope: { kind: "computer" } };
   const shell = shellCallOf(toolCall, args.sessionCwd);
   if (shell) {
     // A field that DAEX does not know (Antigravity's `BypassSandbox`) can give the command more access.

@@ -990,7 +990,7 @@ function mapCopilotSdkEventRows(event: unknown, args: { turnId: string; state: C
       const progress = text(data.progressMessage);
       // A command row shows its output, not progress lines.
       if (start?.command !== undefined) return [];
-      return id && progress ? [{ type: "tool_result", tool: start?.name ?? "tool", result: progress, itemId: id, turnId, status: "running", ...(start?.mcp ? { mcp: start.mcp } : {}) }] : [];
+      return id && progress ? [{ type: "tool_result", tool: start?.name ?? "tool", result: progress, progress: true, itemId: id, turnId, status: "running", ...(start?.mcp ? { mcp: start.mcp } : {}) }] : [];
     }
     case "tool.shell_output": {
       const callId = text(data.toolCallId);

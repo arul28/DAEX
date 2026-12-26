@@ -9220,18 +9220,20 @@ describe("ADE Cloud iPhone", () => {
     });
   }
   const ASC_KEY = { keyId: "ABC123DEF4", issuerId: "6a1b2c3d-1111-4222-8333-444455556666", privateKeyPem: "-----BEGIN PRIVATE KEY-----\nMIGTAgEAMBMGByqGSM49AgEGCCqGSM49\n-----END PRIVATE KEY-----" };
-  const release = (body: Record<string, unknown> = {}) => buildCall("build.release", { source_key: `org/x/build-sources/${BUILD_APP}/a.tar.gz`, cache_key: "proj-1", ...body });
+  // Revyl's upload keys name the storage region before the app (seen 2026-12-26); the older shape is in the builds below.
+  const release = (body: Record<string, unknown> = {}) => buildCall("build.release", { source_key: `org/x/build-sources/us-east-1/${BUILD_APP}/a.tar.gz`, cache_key: "proj-1", ...body });
   const errorCode = async (answer: Response) => ((await answer.json()) as { error: { code: string } }).error.code;
 
   it.each([
     { name: "Free is told it needs a paid plan", free: true, key: ASC_KEY, status: 402, code: "phone_needs_paid" },
     { name: "an account with no App Store Connect key is told to connect one", free: false, key: null, status: 409, code: "appstore_not_connected" },
-  ])("a signed release that can't run claims nothing and reaches no runner: $name", async ({ free, key, status, code }) => {
+    { name: "another app's source is refused", free: false, key: ASC_KEY, status: 400, code: "bad_request", source: "org/x/build-sources/us-east-1/00000000-0000-4000-8000-000000000000/a.tar.gz" },
+  ])("a signed release that can't run claims nothing and reaches no runner: $name", async ({ free, key, status, code, source }) => {
     seedPhoneTester("auto", "on", { free });
     appStoreVault(key);
     const secrets = new Map<string, { key: string; value: string }>();
     const calls = revylBuildNetwork({ start: 200, job: "running", secrets });
-    const answer = await release();
+    const answer = await release(source ? { source_key: source } : {});
     expect(answer.status).toBe(status);
     expect(await errorCode(answer)).toBe(code);
     expect(calls.filter((call) => call === "POST /apps/remote" || call.startsWith("POST /variables"))).toEqual([]);
