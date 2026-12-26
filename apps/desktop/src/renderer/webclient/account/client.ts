@@ -1857,7 +1857,7 @@ export class BrowserAccountClient {
     } catch {
       return { state: "signed_out", projects: [] };
     }
-    const { ACCOUNT_PROJECT_PATHS, coerceAccountProjectListResult } = await import("../../../shared/accountProject");
+    const { ACCOUNT_PROJECT_LIST_MAX_BYTES, ACCOUNT_PROJECT_PATHS, coerceAccountProjectListResult } = await import("../../../shared/accountProject");
     const cached = () => this.cachedAccountProjects(userId, coerceAccountProjectListResult);
     const failed = () => {
       if (options?.requireFresh) throw new Error("Could not read your projects.");
@@ -1897,7 +1897,7 @@ export class BrowserAccountClient {
         await response.body?.cancel().catch(() => undefined);
         return response.status === 401 ? { state: "signed_out", projects: [] } : failed();
       }
-      body = await readBoundedAccountDirectoryJson(response, 24 * 1024 * 1024);
+      body = await readBoundedAccountDirectoryJson(response, ACCOUNT_PROJECT_LIST_MAX_BYTES);
     } catch {
       return failed();
     }

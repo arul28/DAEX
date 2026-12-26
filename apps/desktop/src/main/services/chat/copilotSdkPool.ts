@@ -32,7 +32,7 @@ import type {
   CopilotSdkWorkerRequest,
   CopilotSdkWorkerResponse,
 } from "./copilotSdkProtocol";
-import { COPILOT_PERSON_ATTRIBUTED_WAITERS, COPILOT_SDK_WAITERS, isCopilotPersonAnswer, type CopilotSdkWaiterType } from "./copilotSdkProtocol";
+import { COPILOT_PERSON_ATTRIBUTED_WAITERS, COPILOT_SDK_WAITERS, isCopilotAssistedAnswer, isCopilotPersonAnswer, type CopilotSdkWaiterType } from "./copilotSdkProtocol";
 import { withCopilotCarriedEnv } from "../providerLogins/providerLoginCopilotEnv";
 
 type Waiter = {
@@ -305,8 +305,9 @@ async function create(init: CopilotSdkWorkerInit, logger?: Logger, initLimitMs?:
     const respond = (raw: unknown) => {
       // Only the four prompts Copilot attributes carry a person's label.
       const byPerson = isCopilotPersonAnswer(raw) && COPILOT_PERSON_ATTRIBUTED_WAITERS.has(message.type);
-      const answer = isCopilotPersonAnswer(raw) ? raw.answer : raw;
-      pooled.request(waiter.respondType, { waiterId: message.waiterId, [waiter.payloadKey]: answer, ...(byPerson ? { byPerson: true } : {}) }).catch((error) => logger?.warn("agent_chat.copilot_sdk_callback_failed", { error: error instanceof Error ? error.message : String(error) }));
+      const assisted = isCopilotAssistedAnswer(raw);
+      const answer = isCopilotPersonAnswer(raw) || assisted ? raw.answer : raw;
+      pooled.request(waiter.respondType, { waiterId: message.waiterId, [waiter.payloadKey]: answer, ...(byPerson ? { byPerson: true } : {}), ...(assisted ? { assisted: true } : {}) }).catch((error) => logger?.warn("agent_chat.copilot_sdk_callback_failed", { error: error instanceof Error ? error.message : String(error) }));
     };
     void Promise.resolve(callback ? callback(message.chatId, message.waiterId, message.request) : waiter.fallback)
       .then(respond, (error) => {

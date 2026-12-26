@@ -3,7 +3,7 @@ import crypto, { generateKeyPairSync } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   APP_STORE_CONNECT_DEVICE_KEY,
   APP_STORE_CONNECT_PENDING_DEVICE_KEY,
@@ -19,6 +19,7 @@ import {
   type AppStoreConnectVaultCredential,
 } from "../../../shared/appStoreConnect";
 import { thisDesktopOnlyRefusal } from "../../../shared/adeActionAccess";
+import { connectAccountMark } from "../../../shared/integrationConnect";
 import { isUserOnlyAdeAction } from "../adeActions/actionPolicy";
 import { buildIntegrationConnectAdapters } from "../integrations/integrationConnectAdapters";
 import { ACCOUNT_VAULT_NO_REVISION, type AccountVaultWhereChange } from "../../../shared/types/accountVault";
@@ -1256,5 +1257,45 @@ describe("Apple ID 1-click onboarding & asc project skills", () => {
     expect(combined.ASC_KEY_ID).toBe("ABCDE12345");
     expect(ascArgsUseWebSession(["--verbose", "web", "review", "list"])).toBe(true);
     expect(ascArgsUseWebSession(["apps", "list"])).toBe(false);
+  });
+
+  it("finds an Apple ID key that another computer of the same account saves while the connect card checks", async () => {
+    const { vault } = fakeVault();
+    let account: string | null = "user_a";
+    let pulls = 0;
+    const service = createAppStoreConnectService({ vault: () => vault, accountUserId: () => account, device: () => fakeDevice().store });
+    const adapter = buildIntegrationConnectAdapters({
+      appStoreConnect: service,
+      account: () => (account ? {
+        userId: account,
+        // The other computer's upload reaches the account between two reads.
+        sync: async () => {
+          pulls += 1;
+          if (pulls === 2) {
+            vault.set("all", "integration", APP_STORE_CONNECT_VAULT_KEY, encodeAppStoreConnectCredential({
+              keyId: "ABCDE12345", issuerId: ISSUER, privateKeyPem: PEM, keyName: null,
+            }));
+          }
+        },
+      } : null),
+    }).appstore!;
+
+    const { signInAccount } = await adapter.status();
+    expect(signInAccount).toBe(connectAccountMark("user_a"));
+    expect(signInAccount).not.toBe(connectAccountMark("user_b"));
+
+    vi.useFakeTimers();
+    try {
+      const check = adapter.checkSignIn!("apple_id");
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect((await check).connected).toBe(true);
+      expect(pulls).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // Signed out, a sign-in on another computer can't reach this one: the card is told nothing.
+    account = null;
+    expect((await adapter.status()).signInAccount).toBeNull();
   });
 });

@@ -1,7 +1,7 @@
 name: Runtime binaries
 
 # Standalone ADE runtime binary build and smoke-test matrix. ci.yml calls it
-# with the matrix picked by runtime-binaries-gate (all five targets on push to
+# with the matrix picked by scope (all five targets on push to
 # main, packaging changes, or PRs carrying `runtime-binaries`; linux-x64 only
 # on ordinary PRs). runtime-binaries-label.yml calls it with all five targets
 # when the `runtime-binaries` label is added to an open PR, so `daex prs create

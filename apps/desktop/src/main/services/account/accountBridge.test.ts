@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EncryptedFileCredentialStore } from "../../../../../ade-cli/src/services/credentials/credentialStore";
 import {
   createAccountBridge,
@@ -21,6 +21,7 @@ const startLogin = vi.fn();
 const session = vi.hoisted(() => ({
   readState: "available" as "available" | "missing" | "unreadable",
   signedIn: true,
+  userId: "user_1",
 }));
 vi.mock(
   "../../../../../ade-cli/src/services/account/sharedAccountAuthService",
@@ -28,12 +29,13 @@ vi.mock(
     getSharedAccountAuthService: () => ({
       getStatus: () => ({
         signedIn: session.signedIn,
-        userId: "user_1",
+        userId: session.userId,
         email: "ada@example.com",
         name: "Ada",
         expiresAt: null,
       }),
       getSessionReadState: () => session.readState,
+      getAccessToken: async () => `token-of-${session.userId}`,
       startLogin,
       pollLogin: vi.fn(),
       cancelLogin: vi.fn(),
@@ -654,5 +656,56 @@ describe("accountBridge.status auto-repair", () => {
     const bridge = createAccountBridge({});
 
     expect(bridge.status()).toMatchObject({ sessionState: "unreadable" });
+  });
+});
+
+describe("accountBridge.publishAccountProject", () => {
+  const id = `ap_${"a".repeat(32)}`;
+  const row = (over: Record<string, unknown>) => ({
+    id, stableId: null, host: "daex", repoId: null, repoKey: "repo:git.ade-app.dev/p/recipe", owner: "p", name: "recipe-box",
+    defaultBranch: "main", addedAt: 1, removedAt: null, mergedInto: null, aliases: [], copies: [], storageKind: "daex", ...over,
+  });
+  const onGithub = row({ host: "github.com", storageKind: "github", owner: "octo", repoKey: "repo:github.com/octo/recipe-box" });
+  const form = { name: "recipe-box", isPrivate: true };
+  const answer = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
+  const fetchMock = vi.fn<[string, RequestInit?], Promise<Response>>();
+  const sent = (part: string) => fetchMock.mock.calls.filter(([url]) => url.includes(part));
+
+  beforeEach(() => {
+    vi.stubGlobal("fetch", fetchMock);
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    fetchMock.mockReset();
+    session.userId = "user_1";
+  });
+
+  // GitHub may have the repository although the answer was lost. A second
+  // request would make a second one, or fail on the name it just took.
+  it("looks before it publishes again when the answer to a publish was lost", async () => {
+    let listed: unknown = row({});
+    fetchMock.mockImplementation(async (url) => {
+      if (url.endsWith("/publish-direct")) throw new TypeError("fetch failed");
+      return answer(200, { cursor: 1, projects: [listed] });
+    });
+    const bridge = createAccountBridge({});
+
+    expect(await bridge.publishAccountProject(id, form)).toMatchObject({ ok: false, code: "publish_unconfirmed" });
+    listed = onGithub;
+    expect(await bridge.publishAccountProject(id, form)).toMatchObject({
+      ok: true, result: { state: "pushed", fullName: "octo/recipe-box" }, project: { id, storageKind: "github" },
+    });
+    expect(sent("/publish-direct")).toHaveLength(1);
+  });
+
+  it("stops when another account signs in while a publish runs", async () => {
+    fetchMock.mockImplementation(async (url, init) => {
+      if (!url.endsWith("/publish-direct")) return answer(200, { cursor: 1, projects: [onGithub] });
+      session.userId = "user_2";
+      return answer(init?.headers && JSON.stringify(init.headers).includes("user_1") ? 401 : 200, {});
+    });
+
+    expect(await createAccountBridge({}).publishAccountProject(id, form)).toMatchObject({ ok: false, code: "account_changed", project: null });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

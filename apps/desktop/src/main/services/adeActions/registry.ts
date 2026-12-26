@@ -4890,6 +4890,10 @@ function buildLinearOAuthDomainService(runtime: AdeRuntime): OpaqueService | nul
         connection: await buildRuntimeLinearConnectionStatus(runtime),
       };
     },
+    /** Stops a sign-in that waits for the browser, the person's own or an agent install. */
+    async cancelSession(args?: unknown) {
+      return service.cancelSession(readStringActionArg(args, "sessionId"));
+    },
   };
 }
 
@@ -5360,6 +5364,12 @@ function integrationConnectAdapters(runtime: AdeRuntime) {
     linearStatus: runtime.linearCredentialService ? () => buildRuntimeLinearConnectionStatus(runtime) : null,
     jiraService: runtime.jiraService ?? null,
     appStoreConnect: appStoreConnectServiceFor(runtime),
+    account: () => {
+      const vault = runtime.accountVaultStore;
+      const status = runtime.accountAuthService?.getStatus();
+      const userId = status?.signedIn ? status.userId?.trim() : null;
+      return vault && userId ? { userId, sync: () => vault.sync() } : null;
+    },
   });
 }
 

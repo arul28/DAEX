@@ -283,7 +283,7 @@ export function createCustomWebhookService(deps: CustomWebhookServiceDeps) {
     if (!row) {
       return {
         ...base,
-        setupError: "This URL was created on another machine. Make a new one here to receive on this machine.",
+        setupError: "This URL was made on another computer. Make a new one to receive requests.",
       };
     }
     const path = `/hooks/${encodeURIComponent(hookId)}/${encodeURIComponent(row.token)}`;
@@ -296,7 +296,7 @@ export function createCustomWebhookService(deps: CustomWebhookServiceDeps) {
       return { ...base, url: `${gateway.replace(/\/+$/, "")}${path}`, route: "gateway", localUrl };
     }
     const setupError = row.relay_error === "signed_out" || !row.relay_error
-      ? `Sign in to your ${BRAND.NAME} account to get a public URL. Until then, only apps on this computer can reach it.`
+      ? `Sign in to your ${BRAND.NAME} account on the computer that receives this webhook to get a public URL. Until then, only apps on that computer can reach it.`
       : `${BRAND.NAME}'s relay could not set up this URL: ${row.relay_error}`;
     return { ...base, url: localUrl, route: localUrl ? "local" : null, localUrl, setupError };
   };

@@ -40,6 +40,7 @@ const CODEX_ERROR_KINDS: Readonly<Record<string, TurnFailureKind>> = {
   apikeyspendlimitexceeded: "budget",
   projectspendlimitexceeded: "budget",
   organizationspendlimitexceeded: "budget",
+  gatewayspendlimitexceeded: "budget",
   unauthorized: "permission",
 };
 

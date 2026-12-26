@@ -32,6 +32,9 @@ export const SECRET_TOKEN_PATTERNS: readonly RegExp[] = [
   // npm and Hugging Face tokens have no underscore after the prefix, unlike
   // the many `npm_config_*` variable names.
   /\b(?:npm|hf)_[A-Za-z0-9]{30,}\b/g,
+  // Cursor keys: `crsr_<64 hex>`, and the `grok_…` keys its newer sign-ins
+  // make. No underscore after the prefix, so `grok_build_api_key` stays.
+  /\b(?:crsr|grok)_[A-Za-z0-9]{24,}/g,
   /\bya29\.[A-Za-z0-9._-]{20,}/g,
   // Google Live Interactions ephemeral session auth tokens (`auth_tokens/<hex>`).
   /\bauth_tokens\/[A-Za-z0-9._-]{16,}/g,

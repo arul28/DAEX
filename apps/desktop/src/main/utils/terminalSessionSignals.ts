@@ -46,7 +46,7 @@ const MUSE_RESUMED_SESSION_REGEX = /\bresumed session ([0-9a-f]{8}-[0-9a-f]{4}-[
 
 /**
  * The Cursor CLI's exit hint, "To resume this session: agent --resume=<id>"
- * (2026.10.16 and 2026.11.22 print the same line). The command word is the
+ * (2026.10.16 to 2026.12.23 print the same line). The command word is the
  * name the CLI was started as (`CURSOR_INVOKED_AS`): `agent` when DAEX runs
  * the pinned `node index.js`, `cursor-agent` or `agent` from the launchers.
  * The status bar is drawn onto the same line after it, so it is not anchored.

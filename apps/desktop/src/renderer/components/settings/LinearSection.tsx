@@ -4,7 +4,6 @@ import {
   ArrowSquareOut,
   CheckCircle,
   CircleNotch,
-  Key,
   LinkSimple,
 } from "@phosphor-icons/react";
 import type { CtoLinearProject, GitHubAutolink, LinearConnectionStatus } from "../../../shared/types";
@@ -12,27 +11,34 @@ import { GITHUB_AUTOLINKS_SIGN_IN_LACKS_ADMIN, isGithubAutolinksRefusal } from "
 import { captureError } from "../../../shared/sentry/capture";
 import { selectActiveProjectRoot, useAppStore } from "../../state/appStore";
 import {
-  credentialStorageFact,
   IntegrationCard,
+  IntegrationChoices,
   IntegrationColumns,
   IntegrationDangerZone,
   IntegrationHero,
-  IntegrationOr,
   IntegrationPage,
   type IntegrationFact,
+  type IntegrationTone,
 } from "./integrations/IntegrationChrome";
+import { ConnectionReachLine, useConnectionReach } from "./integrations/connectionReach";
+import { useRereadOnReturn } from "./integrations/useRereadOnReturn";
 import { setIssueTopBarVisible, useIssueTopBarPreferences } from "../issues/issueTopBarPreferences";
 import { showToast } from "../app/toast/toastStore";
 import { Banner, type NoticeAction } from "../ui/notice";
 import { LinearMark } from "../lanes/linearBrand";
 import "./IntegrationsSettings.css";
 import { LinearAgentSection } from "./LinearAgentSection";
-import { announceLinearConnectionChanged } from "../../lib/linearConnectionEvents";
+import { announceLinearConnectionChanged, LINEAR_CONNECTION_CHANGED_EVENT } from "../../lib/linearConnectionEvents";
+import { isAdeAvailable } from "../../lib/adeAvailability";
 import { useSettingsMachineScope } from "./SettingsMachineScope";
+import { useOpenProjectKey } from "./ProjectCopyScope";
+import { NEEDS_ONLINE_COMPUTER, NoProjectCopyNotice } from "./ProjectComputersNotice";
 import { isImeComposing } from "../../lib/imeComposition";
 import { requirePin } from "../../state/repositoryScope";
 import { plainError, plainErrorText, type PlainError } from "../../lib/plainError";
-import { useSignInPoll } from "./providers/signInTransport";
+import { linearBrowserSignInAvailable, useLinearSignIn } from "./integrations/linearSignIn";
+import { isWebClientMode } from "../../lib/webClientMode";
+import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
 import { BRAND } from "../../../shared/brand";
 
 const LINEAR_API_SETTINGS_URL = "https://linear.app/settings/api";
@@ -110,24 +116,20 @@ export function LinearSection() {
   // active project changes so the autolink commands target the right repo and
   // Linear workspace instead of a stale previously-loaded project.
   const projectRoot = useAppStore(selectActiveProjectRoot);
-  // Every call below goes to this page's machine: its Linear credential, its
-  // checkout's GitHub repo, its ADE agent membership.
+  // The connection is the project's. The pin is only the way to ask: a computer
+  // that has the project, or the account while none is online.
   const { pin } = useSettingsMachineScope();
+  const projectKey = useOpenProjectKey();
   // Callbacks read the latest pin through the ref and key on `pin?.key`: a
   // pin rebuilt with the same key must not restart loads.
   const pinRef = useRef(pin);
   pinRef.current = pin;
   const pinKey = pin?.key;
-  // Linear OAuth uses a 127.0.0.1 loopback callback server. When the runtime is
-  // on another computer that server runs there, but the browser opens locally
-  // and redirects to localhost on THIS machine — so the callback never arrives.
-  // Steer remote runtimes to the API-key path, which routes cleanly to the
-  // remote machine's credential store. Pinned pages judge by their own pin;
-  // unpinned ones follow the tab's binding.
-  const tabBindingRemote = useAppStore((s) => s.projectBinding?.kind === "remote");
-  const isRemoteRuntime = pin ? pin.kind === "remote" : tabBindingRemote;
+  // DAEX Web has no account vault, so with no computer online it only reads the connection.
+  const readOnly = isWebClientMode() && isAdeCloudBinding(pin);
   const [connection, setConnection] = useState<LinearConnectionStatus | null>(null);
-  const [projects, setProjects] = useState<CtoLinearProject[]>([]);
+  // Null until Linear answered with the workspace's projects.
+  const [projects, setProjects] = useState<CtoLinearProject[] | null>(null);
   const [githubRepo, setGithubRepo] = useState<{ owner: string; name: string } | null>(null);
   const [githubAutolinks, setGithubAutolinks] = useState<GitHubAutolink[]>([]);
   const [autolinksLoading, setAutolinksLoading] = useState(false);
@@ -140,13 +142,10 @@ export function LinearSection() {
   const [autoAddFailure, setAutoAddFailure] = useState<string | null>(null);
   const [tokenInput, setTokenInput] = useState("");
   const [validating, setValidating] = useState(false);
-  const [oauthStarting, setOauthStarting] = useState(false);
-  const [oauthSessionId, setOauthSessionId] = useState<string | null>(null);
+  const [disconnecting, setDisconnecting] = useState(false);
   // The status read itself failed, so the page cannot say connected or not.
   const [statusReadFailed, setStatusReadFailed] = useState(false);
   const validatingRef = useRef(false);
-  const oauthStartingRef = useRef(false);
-  const oauthSessionIdRef = useRef<string | null>(null);
   const requestEpochRef = useRef(0);
   const autolinksRequestIdRef = useRef(0);
   const autoAddTriedRef = useRef(new Set<string>());
@@ -163,24 +162,11 @@ export function LinearSection() {
     setValidating(value);
   }, []);
 
-  const setOauthStartingState = useCallback((value: boolean) => {
-    oauthStartingRef.current = value;
-    setOauthStarting(value);
-  }, []);
-
-  const setOauthSessionIdState = useCallback((value: string | null) => {
-    if (oauthSessionIdRef.current !== value) {
-      invalidateLoadRequests();
-    }
-    oauthSessionIdRef.current = value;
-    setOauthSessionId(value);
-  }, [invalidateLoadRequests]);
-
   const isConnected = Boolean(connection?.connected);
-  const authModeLabel = useMemo(() => {
-    if (!connection?.authMode) return null;
-    return connection.authMode === "oauth" ? "OAuth" : "API key";
-  }, [connection?.authMode]);
+  // A sign-in or key is saved, but Linear does not take it now.
+  const broken = connection != null && !isConnected && connection.tokenStored;
+  const authModeLabel = !connection?.authMode ? null : connection.authMode === "oauth" ? "Linear sign-in" : "API key";
+  const reach = useConnectionReach(connection?.credentialStorage);
   const workspaceLabel = connection?.organizationName?.trim() || connection?.organizationUrlKey?.trim() || null;
   const orgUrlKey = connection?.organizationUrlKey?.trim() || null;
   // Without it a link would point at a placeholder workspace, so nothing is added.
@@ -189,7 +175,7 @@ export function LinearSection() {
   const githubRepoSlug = githubRepo ? `${githubRepo.owner}/${githubRepo.name}` : null;
   const teamKeys = useMemo(() => {
     const keys = new Set<string>();
-    for (const project of projects) {
+    for (const project of projects ?? []) {
       const key = project.teamKey?.trim();
       if (key) keys.add(key.toUpperCase());
     }
@@ -200,7 +186,7 @@ export function LinearSection() {
       const keyPrefix = `${teamKey}-`;
       return {
         id: `linear-${teamKey}`,
-        desc: `Opens the ${teamKey} issue in Linear`,
+        desc: "Opens in Linear",
         keyPrefix,
         urlTemplate: `https://linear.app/${encodeURIComponent(workspaceUrlKey)}/issue/${teamKey}-<num>`,
         isAlphanumeric: false,
@@ -226,7 +212,7 @@ export function LinearSection() {
       setProjects(nextProjects);
     } catch {
       if (!isCurrentLoadRequest(requestId)) return;
-      setProjects([]);
+      setProjects(null);
     }
   }, [invalidateLoadRequests, isCurrentLoadRequest, pinKey]);
 
@@ -282,7 +268,7 @@ export function LinearSection() {
           void loadProjects(requestId);
         }
       } else {
-        setProjects([]);
+        setProjects(null);
       }
     } catch (err) {
       captureError(err, {
@@ -291,9 +277,8 @@ export function LinearSection() {
         handled: true,
       });
       if (!isCurrentLoadRequest(requestId)) return;
+      // A connection that was read before stays shown: a failed second read says nothing about it.
       setStatusReadFailed(true);
-      setConnection(null);
-      setProjects([]);
     }
   }, [invalidateLoadRequests, isCurrentLoadRequest, loadProjects, pinKey]);
 
@@ -303,165 +288,86 @@ export function LinearSection() {
   }, [loadStatus, projectRoot]);
 
   useEffect(() => {
-    void loadGithubAutolinks();
-  }, [loadGithubAutolinks, projectRoot]);
+    if (!readOnly) void loadGithubAutolinks();
+  }, [loadGithubAutolinks, readOnly, projectRoot]);
 
-  /* ── OAuth polling ── */
-  const aliveRef = useRef(true);
-  useEffect(() => {
-    aliveRef.current = true;
-    return () => {
-      aliveRef.current = false;
-    };
+  // Another window, another computer or a chat can change the connection.
+  useRereadOnReturn(() => void loadStatus());
+  const announcingRef = useRef(false);
+  const announce = useCallback(() => {
+    announcingRef.current = true;
+    announceLinearConnectionChanged();
+    announcingRef.current = false;
   }, []);
   useEffect(() => {
-    if (!oauthSessionId || window.ade?.cto) return;
-    setOauthSessionIdState(null);
-    setOauthStartingState(false);
-    showToast({ tone: "error", title: "Linear is unavailable", message: "Linear integration is unavailable in this environment." });
-  }, [oauthSessionId, setOauthSessionIdState, setOauthStartingState]);
+    const onChanged = () => {
+      if (!announcingRef.current) void loadStatus();
+    };
+    window.addEventListener(LINEAR_CONNECTION_CHANGED_EVENT, onChanged);
+    return () => window.removeEventListener(LINEAR_CONNECTION_CHANGED_EVENT, onChanged);
+  }, [loadStatus]);
 
-  useSignInPoll({
-    active: Boolean(oauthSessionId && window.ade?.cto),
-    intervalMs: 1_500,
-    immediate: true,
-    timeoutMs: 5 * 60 * 1000,
-    onTimeout: () => {
-      if (!aliveRef.current || oauthSessionIdRef.current !== oauthSessionId) return;
-      setOauthSessionIdState(null);
-      setOauthStartingState(false);
-      showToast({ tone: "error", title: "Linear sign-in timed out", message: "Linear sign-in timed out. Try again." });
+  /* ── Browser sign-in ── */
+  const signIn = useLinearSignIn({
+    purpose: "user",
+    pin,
+    project: projectKey,
+    onDone: (session) => {
+      setConnection(session.connection ?? null);
+      announce();
+      if (session.connection?.connected) void loadProjects();
+      else void loadStatus();
     },
-    onError: (err) => {
-      if (!aliveRef.current || oauthSessionIdRef.current !== oauthSessionId) return;
-      setOauthSessionIdState(null);
-      setOauthStartingState(false);
-      showToast({ tone: "error", title: "Linear sign-in failed", message: plainErrorText(err, "OAuth failed.") });
-    },
-    poll: async () => {
-      const activeSessionId = oauthSessionId;
-      const cto = window.ade?.cto;
-      if (!activeSessionId || !cto) return;
-      const session = await cto.getLinearOAuthSession({ sessionId: activeSessionId }, requirePin(pinRef.current));
-      if (!aliveRef.current || oauthSessionIdRef.current !== activeSessionId) return;
-      if (session.status === "completed") {
-        setOauthSessionIdState(null);
-        setOauthStartingState(false);
-        setConnection(session.connection ?? null);
-        announceLinearConnectionChanged();
-        if (session.connection?.connected) void loadProjects();
-        else void loadStatus();
-        return "stop";
-      }
-      if (session.status === "failed" || session.status === "expired") {
-        setOauthSessionIdState(null);
-        setOauthStartingState(false);
-        showToast({ tone: "error", title: "Linear sign-in failed", message: session.error ?? "OAuth failed." });
-        return "stop";
-      }
-    },
+    onFailed: (message, failure) => showToast({
+      tone: "error",
+      title: failure === "start" ? "Couldn't start Linear sign-in" : failure === "timeout" ? "Linear sign-in timed out" : "Linear sign-in failed",
+      message,
+    }),
   });
+  const signingIn = signIn.phase === "starting" || signIn.phase === "waiting";
+  const canSignIn = !readOnly && linearBrowserSignInAvailable() && connection?.oauthAvailable !== false;
+  // DAEX Web signs in and disconnects, but may not hand a computer a key.
+  const canSetToken = isAdeAvailable(window.ade?.cto?.setLinearToken);
 
   /* ── Handlers ── */
   const handleValidate = useCallback(async () => {
     const submittedToken = tokenInput.trim();
-    if (
-      !window.ade?.cto
-      || !submittedToken
-      || validatingRef.current
-      || oauthStartingRef.current
-      || oauthSessionIdRef.current
-    ) {
-      return;
-    }
-    const requestId = invalidateLoadRequests();
+    if (!window.ade?.cto || !submittedToken || validatingRef.current || signingIn) return;
+    // A read that still runs would put the old answer back.
+    invalidateLoadRequests();
     setValidatingState(true);
     try {
       const status = await window.ade.cto.setLinearToken({ token: submittedToken }, requirePin(pinRef.current));
-      if (
-        !validatingRef.current
-        || oauthStartingRef.current
-        || oauthSessionIdRef.current
-        || !isCurrentLoadRequest(requestId)
-      ) {
-        return;
-      }
       setConnection(status);
-      announceLinearConnectionChanged();
-      if (status.connected) {
-        void loadProjects(requestId);
-        setTokenInput("");
-      } else {
-        showToast({ tone: "error", title: "Linear didn't accept the token", message: status.message ?? "Token validation failed.", report: false });
-      }
+      announce();
+      if (status.connected) setTokenInput("");
+      else showToast({ tone: "error", title: "Linear didn't accept the key", message: status.message ?? "Check the key, then try again.", report: false });
     } catch (err) {
-      if (
-        !validatingRef.current
-        || oauthStartingRef.current
-        || oauthSessionIdRef.current
-        || !isCurrentLoadRequest(requestId)
-      ) {
-        return;
-      }
-      showToast({ tone: "error", title: "Couldn't validate the token", message: plainErrorText(err, "Validation failed.") });
+      showToast({ tone: "error", title: "Couldn't check the key", message: plainErrorText(err, "Try again in a moment.") });
     } finally {
-      if (validatingRef.current) {
-        setValidatingState(false);
-      }
+      setValidatingState(false);
+      void loadStatus();
     }
-  }, [invalidateLoadRequests, isCurrentLoadRequest, loadProjects, pinKey, setValidatingState, tokenInput]);
-
-  const handleStartOAuth = useCallback(async () => {
-    if (oauthSessionIdRef.current) {
-      setOauthSessionIdState(null);
-      setOauthStartingState(false);
-      return;
-    }
-    const cto = window.ade?.cto;
-    const openExternal = window.ade?.app?.openExternal;
-    if (!cto || validatingRef.current || oauthStartingRef.current) return;
-    if (isRemoteRuntime) {
-      showToast({ tone: "error", title: "Browser sign-in unavailable", message: "Browser sign-in can't reach a project on another computer. Use an API key instead." });
-      return;
-    }
-    if (!openExternal) {
-      setOauthSessionIdState(null);
-      setOauthStartingState(false);
-      showToast({ tone: "error", title: "Browser sign-in unavailable", message: `Browser sign-in is not available in this ${BRAND.NAME} build.` });
-      return;
-    }
-    invalidateLoadRequests();
-    setOauthStartingState(true);
-    try {
-      const session = await cto.startLinearOAuth(requirePin(pinRef.current));
-      if (!oauthStartingRef.current || validatingRef.current) return;
-      await openExternal(session.authUrl);
-      if (!oauthStartingRef.current || validatingRef.current) return;
-      setOauthSessionIdState(session.sessionId);
-    } catch (err) {
-      if (!oauthStartingRef.current) return;
-      setOauthStartingState(false);
-      showToast({ tone: "error", title: "Couldn't start Linear sign-in", message: plainErrorText(err, "Unable to start OAuth.") });
-    }
-  }, [invalidateLoadRequests, setOauthSessionIdState, setOauthStartingState, isRemoteRuntime, pinKey]);
+  }, [announce, invalidateLoadRequests, loadStatus, setValidatingState, signingIn, tokenInput]);
 
   const handleDisconnect = useCallback(async () => {
     if (!window.ade?.cto) return;
     invalidateLoadRequests();
+    setDisconnecting(true);
     try {
       const status = await window.ade.cto.clearLinearToken(requirePin(pinRef.current));
       setConnection(status);
-      announceLinearConnectionChanged();
-      setProjects([]);
+      announce();
+      setProjects(null);
       setTokenInput("");
-      setOauthSessionIdState(null);
     } catch (err) {
       showToast({ tone: "error", title: "Couldn't disconnect Linear", message: plainErrorText(err, "Failed to disconnect Linear.") });
     } finally {
-      setValidatingState(false);
-      setOauthStartingState(false);
+      setDisconnecting(false);
+      // Also after an error: a computer that answered too late can have done it.
+      void loadStatus();
     }
-  }, [invalidateLoadRequests, pinKey, setOauthSessionIdState, setOauthStartingState, setValidatingState]);
+  }, [announce, invalidateLoadRequests, loadStatus]);
 
   /**
    * Adds each link, carrying on past a failure so one refused key does not
@@ -525,81 +431,96 @@ export function LinearSection() {
 
   const facts: IntegrationFact[] = isConnected
     ? [
-        ...(authModeLabel ? [{ label: "Method", value: authModeLabel }] : []),
-        { label: "Projects", value: String(connection?.projectCount ?? projects.length) },
-        { label: "Repository", value: githubRepoSlug ?? "None found", mono: Boolean(githubRepoSlug) },
-        ...[credentialStorageFact(connection?.credentialStorage)].filter((fact): fact is IntegrationFact => fact != null),
+        ...(authModeLabel ? [{ label: "Signed in with", value: authModeLabel }] : []),
+        { label: "Linear projects", value: String(connection?.projectCount ?? projects?.length ?? "—") },
       ]
     : [];
-  const oauthDisabled = oauthStarting || validating || connection?.oauthAvailable === false || isRemoteRuntime;
+  const cancelSignInButton = signingIn ? (
+    <button type="button" className="ade-modern-btn" data-variant="ghost" onClick={signIn.cancel}>
+      Cancel
+    </button>
+  ) : null;
 
   const connectCard = (
     <IntegrationCard
+      span="full"
       anchor={isConnected ? undefined : "linear-connection"}
       icon={<LinearMark size={15} />}
-      title="Connect Linear"
-      hint="Sign in once on this computer. Lanes, chats and PRs can then use your Linear issues."
+      title={broken ? "Connect Linear again" : "Connect Linear"}
+      hint="Lanes, chats and pull requests in this project can then use your team's Linear issues."
     >
-      <div className="ade-ig-choice" data-primary="true">
-        <div className="ade-ig-choice-head">
-          <b>Sign in with Linear</b>
-          <span className="kit-tag">Recommended</span>
+      <IntegrationChoices>
+        <div className="ade-ig-choice" data-primary={canSignIn ? "true" : undefined}>
+          <div className="ade-ig-choice-head">
+            <b>Sign in with Linear</b>
+            {canSignIn ? <span className="kit-tag">Recommended</span> : null}
+          </div>
+          <p>
+            {signingIn
+              ? isWebClientMode()
+                ? `Approve it in the Linear tab that opened. Keep this ${BRAND.NAME} Web tab open until then.`
+                : "Approve it in the browser window that opened. You can leave this page; the sign-in goes on."
+              : canSignIn
+                ? "Opens Linear in your browser and connects the workspace you have selected there."
+                : readOnly
+                  ? NEEDS_ONLINE_COMPUTER
+                  : canSetToken
+                    ? "Linear can't send a sign-in back to this build. Use an API key."
+                    : "Linear can't send a sign-in back to this address. Connect Linear in the desktop app."}
+          </p>
+          <div className="ade-ig-form-row ade-ig-choice-foot">
+            <button type="button" className="ade-modern-btn" data-tone="primary" onClick={signIn.start} disabled={!canSignIn || signingIn || validating}>
+              {signingIn ? <CircleNotch size={13} className="animate-spin" /> : <ArrowSquareOut size={13} />}
+              {signingIn ? "Waiting for Linear…" : "Sign in with Linear"}
+            </button>
+            {cancelSignInButton}
+          </div>
         </div>
-        <p>
-          {isRemoteRuntime
-            ? "Browser sign-in can't reach a project on another computer. Use an API key; it's saved on that computer."
-            : connection?.oauthAvailable === false
-              ? `Browser sign-in isn't available in this build of ${BRAND.NAME}. Use an API key.`
-              : "Opens Linear in your browser and connects the workspace you have selected there."}
-        </p>
-        <div className="ade-ig-form-row">
-          <button type="button" className="ade-modern-btn" data-tone="primary" onClick={() => void handleStartOAuth()} disabled={oauthDisabled}>
-            {oauthStarting ? <CircleNotch size={13} className="animate-spin" /> : <ArrowSquareOut size={13} />}
-            {oauthStarting ? "Waiting for Linear…" : "Sign in with Linear"}
-          </button>
+        <div className="ade-ig-choice" data-off={canSetToken ? undefined : "true"}>
+          <div className="ade-ig-choice-head">
+            <b>Use an API key</b>
+          </div>
+          <p>
+            {canSetToken ? (
+              <>
+                Create a personal key in{" "}
+                <a href={LINEAR_API_SETTINGS_URL} target="_blank" rel="noopener noreferrer" onClick={openApiSettings} className="ade-ig-link">
+                  Linear › Settings › API
+                </a>{" "}
+                and paste it here.
+              </>
+            ) : `${BRAND.NAME} Web can't save a key. ${canSignIn ? "Sign in with Linear, or add" : "Add"} the key in the desktop app.`}
+          </p>
+          <div className="ade-ig-form-row ade-ig-choice-foot">
+            <input
+              type="password"
+              aria-label="Linear API key"
+              placeholder="lin_api_…"
+              className="ade-modern-field"
+              data-mono="true"
+              value={tokenInput}
+              disabled={!canSetToken}
+              onChange={(e) => setTokenInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (isImeComposing(e)) return;
+                if (e.key === "Enter" && !validating && !signingIn && tokenInput.trim()) {
+                  e.preventDefault();
+                  void handleValidate();
+                }
+              }}
+            />
+            <button
+              type="button"
+              className="ade-modern-btn"
+              onClick={() => void handleValidate()}
+              disabled={!canSetToken || validating || signingIn || !tokenInput.trim()}
+            >
+              {validating ? <CircleNotch size={12} className="animate-spin" /> : null}
+              Connect
+            </button>
+          </div>
         </div>
-      </div>
-      <IntegrationOr>or</IntegrationOr>
-      <div className="ade-ig-choice">
-        <div className="ade-ig-choice-head">
-          <Key size={15} weight="duotone" />
-          <b>Use an API key</b>
-        </div>
-        <p>
-          Create a personal key in{" "}
-          <a href={LINEAR_API_SETTINGS_URL} target="_blank" rel="noopener noreferrer" onClick={openApiSettings} className="ade-ig-link">
-            Linear › Settings › API
-          </a>{" "}
-          and paste it here.
-        </p>
-        <div className="ade-ig-form-row">
-          <input
-            type="password"
-            aria-label="Linear API key"
-            placeholder="lin_api_…"
-            className="ade-modern-field"
-            data-mono="true"
-            value={tokenInput}
-            onChange={(e) => setTokenInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (isImeComposing(e)) return;
-              if (e.key === "Enter" && !validating && !oauthStarting && !oauthSessionId && tokenInput.trim()) {
-                e.preventDefault();
-                void handleValidate();
-              }
-            }}
-          />
-          <button
-            type="button"
-            className="ade-modern-btn"
-            onClick={() => void handleValidate()}
-            disabled={validating || oauthStarting || oauthSessionId !== null || !tokenInput.trim()}
-          >
-            {validating ? <CircleNotch size={12} className="animate-spin" /> : null}
-            Connect
-          </button>
-        </div>
-      </div>
+      </IntegrationChoices>
     </IntegrationCard>
   );
 
@@ -609,17 +530,22 @@ export function LinearSection() {
     : undefined;
   const autolinksRefusedNote = autolinksRefused ? refusedLinksNote(autolinkError.text, githubRepoSlug, exampleIssueKey) : null;
 
+  // Detection is done and the project has no GitHub repository: there is nothing to list.
+  const notOnGithub = !githubRepoSlug && !autolinksLoading && !autolinkError;
   const linksCard = (
     <IntegrationCard
+      span="full"
       icon={<LinkSimple size={16} weight="bold" />}
       title="Links on GitHub"
-      hint={<>Issue keys like {exampleIssueKey} become links to Linear in {githubRepoSlug ? <span className="ade-ig-mono">{githubRepoSlug}</span> : "this repository"}&rsquo;s PRs, commits and comments on GitHub.</>}
-      badge={autolinkCandidates.length > 0 && !autolinksRefused ? (
+      hint={notOnGithub
+        ? `${reach.projectName} is not on GitHub, so it has no pull requests or commits there to link.`
+        : <>Issue keys like {exampleIssueKey} become links to Linear in the pull requests, commits and comments of {githubRepoSlug ? <b>{githubRepoSlug}</b> : "this repository"}.</>}
+      badge={autolinkCandidates.length > 0 && !autolinksRefused && !notOnGithub && autolinksRead ? (
         <span className="kit-tag" data-tone={configuredAutolinkCount === autolinkCandidates.length ? "ok" : undefined}>
           {configuredAutolinkCount === autolinkCandidates.length ? "All added" : `${configuredAutolinkCount} of ${autolinkCandidates.length} added`}
         </span>
       ) : null}
-      actions={(
+      actions={notOnGithub ? null : (
         <button
           type="button"
           className="ade-modern-btn"
@@ -634,69 +560,75 @@ export function LinearSection() {
         </button>
       )}
     >
-      {!githubRepoSlug && !autolinksLoading ? (
-        <p className="ade-ig-note">This project has no GitHub origin remote, so there is nowhere to add links.</p>
-      ) : autolinksRefusedNote ? (
-        <p className="ade-ig-note">{autolinksRefusedNote}</p>
-      ) : autolinkCandidates.length > 0 ? (
-        <div className="ade-ig-mini-rows" style={{ marginTop: 0 }}>
-          {autolinkCandidates.map((candidate) => {
-            const busy = creatingAutolinkId === candidate.id;
-            return (
-              <div key={candidate.id} className="ade-ig-mini-row" style={{ padding: "9px 12px" }}>
-                <code className="kit-tag" style={{ flex: "none" }}>{candidate.keyPrefix}123</code>
-                <span className="ade-ig-mini-detail">{candidate.desc}</span>
-                {candidate.configured ? (
-                  <span className="kit-tag" data-tone="ok"><CheckCircle size={11} weight="fill" /> Added</span>
-                ) : busy ? (
-                  <span className="kit-tag"><CircleNotch size={11} className="animate-spin" /> Adding</span>
-                ) : autolinksRead && !autolinksLoading && githubRepo && hasWorkspaceKey ? (
-                  <button
-                    type="button"
-                    className="ade-modern-btn"
-                    data-size="sm"
-                    onClick={() => void addAutolinkByHand(candidate)}
-                    disabled={creatingAutolinkId !== null}
-                  >
-                    Add
-                  </button>
-                ) : null}
-              </div>
-            );
-          })}
-        </div>
-      ) : null}
-      {autoAddFailure ? <p className="ade-ig-note">{autoAddFailure}</p> : null}
-      {!teamKeys.length && githubRepoSlug ? (
-        <p className="ade-ig-note">Links for your team keys appear once {BRAND.NAME} has loaded the workspace&rsquo;s projects.</p>
-      ) : null}
-      {autolinkError && !autolinksRefused ? (
-        <Banner
-          layout="inline"
-          model={{
-            id: "linear-autolink-error",
-            tone: "error",
-            title: autolinkError.text,
-            actions: autolinkActions,
-          }}
-        />
-      ) : null}
+      {notOnGithub ? null : (
+        <>
+          {autolinksRefusedNote ? (
+            <p className="ade-ig-note">{autolinksRefusedNote}</p>
+          ) : autolinkCandidates.length > 0 ? (
+            <div className="ade-ig-tiles">
+              {autolinkCandidates.map((candidate) => {
+                const busy = creatingAutolinkId === candidate.id;
+                return (
+                  <div key={candidate.id} className="ade-ig-mini-row">
+                    <code className="kit-tag" style={{ flex: "none" }}>{candidate.keyPrefix}123</code>
+                    <span className="ade-ig-mini-detail">{candidate.desc}</span>
+                    {candidate.configured ? (
+                      <span className="kit-tag" data-tone="ok"><CheckCircle size={11} weight="fill" /> Added</span>
+                    ) : busy ? (
+                      <span className="kit-tag"><CircleNotch size={11} className="animate-spin" /> Adding</span>
+                    ) : autolinksRead && !autolinksLoading && githubRepo && hasWorkspaceKey ? (
+                      <button
+                        type="button"
+                        className="ade-modern-btn"
+                        data-size="sm"
+                        onClick={() => void addAutolinkByHand(candidate)}
+                        disabled={creatingAutolinkId !== null}
+                      >
+                        Add
+                      </button>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          ) : projects === null ? (
+            <p className="ade-ig-note"><CircleNotch size={12} className="animate-spin" /> Reading your teams from Linear…</p>
+          ) : (
+            <p className="ade-ig-note">No team in this workspace has a project yet, so there are no issue keys to link.</p>
+          )}
+          {autoAddFailure ? <p className="ade-ig-note">{autoAddFailure}</p> : null}
+          {autolinkError && !autolinksRefused ? (
+            <Banner
+              layout="inline"
+              model={{
+                id: "linear-autolink-error",
+                tone: "error",
+                title: autolinkError.text,
+                actions: autolinkActions,
+              }}
+            />
+          ) : null}
+        </>
+      )}
     </IntegrationCard>
   );
 
+  const status: { tone: IntegrationTone; label: string } = signingIn
+    ? { tone: "checking", label: "Waiting for Linear…" }
+    : connection == null
+      ? statusReadFailed ? { tone: "warn", label: "Couldn't check" } : { tone: "checking", label: "Checking…" }
+      : isConnected
+        ? { tone: "ok", label: "Connected" }
+        : broken ? { tone: "warn", label: "Needs attention" } : { tone: "neutral", label: "Not connected" };
+
   return (
     <IntegrationPage id="linear">
+      <ConnectionReachLine reach={reach} label="Linear" />
       <IntegrationHero
         id="linear"
         anchor={isConnected ? "linear-connection" : undefined}
-        status={statusReadFailed && !connection
-          ? { tone: "warn", label: "Couldn't check" }
-          : connection == null
-          ? { tone: "checking", label: "Checking…" }
-          : isConnected
-            ? { tone: "ok", label: "Connected" }
-            : { tone: "neutral", label: "Not connected" }}
-        accountNote={statusReadFailed && !connection ? `${BRAND.NAME} couldn't read this computer's Linear connection.` : undefined}
+        status={status}
+        accountNote={signingIn ? null : statusReadFailed && !connection ? `${BRAND.NAME} couldn't read this project's Linear connection.` : undefined}
         account={isConnected ? {
           avatar: <LinearWorkspaceAvatar organizationName={connection?.organizationName} logoUrl={connection?.organizationLogoUrl} />,
           title: workspaceLabel ?? "Linear",
@@ -704,18 +636,17 @@ export function LinearSection() {
         } : null}
         actions={isConnected ? (
           <>
-            {!isRemoteRuntime ? (
-              <button
-                type="button"
-                className="ade-modern-btn"
-                onClick={() => void handleStartOAuth()}
-                disabled={oauthStarting || validating || connection?.oauthAvailable === false}
-                title="Sign in again, for the workspace selected in Linear"
-              >
-                {oauthStarting ? <CircleNotch size={12} className="animate-spin" /> : null}
-                {oauthStarting ? "Waiting for Linear…" : "Switch workspace"}
-              </button>
-            ) : null}
+            <button
+              type="button"
+              className="ade-modern-btn"
+              onClick={signIn.start}
+              disabled={!canSignIn || signingIn || validating || disconnecting}
+              title={readOnly ? NEEDS_ONLINE_COMPUTER : "Sign in again, for the workspace selected in Linear"}
+            >
+              {signingIn ? <CircleNotch size={12} className="animate-spin" /> : null}
+              {signingIn ? "Waiting for Linear…" : "Switch workspace"}
+            </button>
+            {cancelSignInButton}
           </>
         ) : statusReadFailed && !connection ? (
           <button type="button" className="ade-modern-btn" data-size="sm" onClick={() => void loadStatus()}>
@@ -731,19 +662,38 @@ export function LinearSection() {
         }}
       />
 
-      <IntegrationColumns>
-        {isConnected ? null : connectCard}
-        <LinearAgentSection connected={isConnected} viewerIsAdmin={connection?.viewerIsAdmin ?? null} pin={pin} />
-        {isConnected ? linksCard : null}
-      </IntegrationColumns>
+      {broken ? (
+        <Banner
+          layout="inline"
+          model={{
+            id: "linear-connection-broken",
+            tone: "warning",
+            icon: <LinearMark size={14} />,
+            title: "Linear does not accept this project's connection now",
+            detail: connection.message ?? "Sign in again, or paste a new API key.",
+            actions: [{ label: "Check again", onClick: () => void loadStatus() }],
+          }}
+        />
+      ) : null}
+      {readOnly ? <NoProjectCopyNotice what={isConnected ? "The agent, the links on GitHub and changes to this connection" : "Changes to this connection"} /> : null}
+      {connection == null || (readOnly && isConnected) ? null : (
+        <IntegrationColumns>
+          {isConnected ? null : connectCard}
+          {/* The agent is the workspace's: after Switch workspace nothing of the one before stays. */}
+          {readOnly ? null : <LinearAgentSection key={orgUrlKey ?? ""} connected={isConnected} viewerIsAdmin={connection.viewerIsAdmin ?? null} pin={pin} project={projectKey} />}
+          {isConnected ? linksCard : null}
+        </IntegrationColumns>
+      )}
 
-      {isConnected ? (
+      {isConnected || broken ? (
         <IntegrationDangerZone
           title="Disconnect Linear"
-          detail={`Chats and lanes stop reading and updating ${workspaceLabel ?? "this workspace"}'s issues on this computer.`}
+          detail={`Chats and lanes of ${reach.projectName} stop reading and updating ${workspaceLabel ? `${workspaceLabel}'s issues` : "Linear issues"}${reach.where ? `, ${reach.where}` : ""}.`}
           actionLabel="Disconnect"
-          disabled={oauthStarting}
-          confirm={{ title: "Disconnect Linear?", message: `${BRAND.NAME} forgets the Linear sign-in for this project. You can connect again anytime.` }}
+          busy={disconnecting}
+          disabled={signingIn || validating}
+          disabledReason={readOnly ? NEEDS_ONLINE_COMPUTER : null}
+          confirm={{ title: "Disconnect Linear?", message: `This disconnects Linear for ${reach.projectName}${reach.where ? ` ${reach.where}` : ""}. You can connect again anytime.` }}
           onConfirm={() => handleDisconnect()}
         />
       ) : null}

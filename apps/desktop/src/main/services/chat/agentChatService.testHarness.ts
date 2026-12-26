@@ -411,7 +411,7 @@ vi.mock("node:child_process", () => ({
       proc.stdin = null;
       proc.stdout = stdout;
       proc.stderr = stderr;
-      proc.pid = 99998;
+      proc.pid = undefined;
       proc.exitCode = null;
       proc.signalCode = null;
       proc.kill = vi.fn();
@@ -553,7 +553,12 @@ vi.mock("node:child_process", () => ({
         return proc;
       }),
       kill: vi.fn(),
-      pid: 99999,
+      // Only the tree-signal tests stub process.kill. A bare spy still calls
+      // the OS, and the exit hook can run after the stub has been restored.
+      get pid() {
+        const kill = process.kill;
+        return vi.isMockFunction(kill) && kill.getMockImplementation() ? 99999 : undefined;
+      },
     };
     return proc;
   }),

@@ -72,7 +72,7 @@ export function feedFromAttention(items: Iterable<AttentionItem>): HomeFeedEvent
       if (item.phase !== "merged") continue;
       const destination = item.destination.kind === "pull_request" ? item.destination : null;
       events.push({
-        id: prKey(destination?.repoName ?? item.project.name, destination?.number ?? null, item.id),
+        id: homePrKey(destination?.repoOwner, destination?.repoName, destination?.number, destination?.prId ?? item.id),
         kind: "pr_merged",
         at,
         // The Activity title is "PR #12 merged"; the preview carries the PR's own title.
@@ -104,8 +104,10 @@ export function feedFromAttention(items: Iterable<AttentionItem>): HomeFeedEvent
   return events;
 }
 
-function prKey(repo: string, number: number | null, fallback: string): string {
-  return number != null ? `pr:${repo.toLowerCase()}#${number}` : `pr:${fallback}`;
+/** A PR number belongs to one owner/repository, even when the UI shows only its short name. */
+export function homePrKey(owner: string | null | undefined, repo: string | null | undefined, number: number | undefined, fallback: string): string {
+  const fullName = repo?.includes("/") ? repo : owner && repo ? `${owner}/${repo}` : null;
+  return fullName && number != null ? `pr:${fullName.toLowerCase()}#${number}` : `pr:id:${fallback}`;
 }
 
 /** The open project's merges, from the PR snapshot the home page already holds. */
@@ -115,9 +117,8 @@ export function feedFromProjectPrs(prs: readonly HomePr[], projectName: string |
     if (pr.state !== "merged") continue;
     const at = epoch(pr.mergedAt) ?? epoch(pr.updatedAt);
     if (at == null) continue;
-    const repo = pr.repo.split("/").at(-1) ?? pr.repo;
     events.push({
-      id: prKey(repo, pr.number, pr.id),
+      id: homePrKey(pr.repoOwner, pr.repo, pr.number, pr.tracked?.id ?? pr.id),
       kind: "pr_merged",
       at,
       title: pr.title,

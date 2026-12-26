@@ -1,3 +1,4 @@
+import { retractedMessageIds } from "../../../shared/chatTranscript";
 import type { AgentChatEvent, AgentChatEventEnvelope } from "../../../shared/types";
 
 /**
@@ -82,8 +83,10 @@ function conversationEntries(envelopes: readonly AgentChatEventEnvelope[]): Entr
     reply = null;
   };
 
+  const retracted = retractedMessageIds(envelopes);
   for (const { event } of envelopes) {
     if (event.type === "text") {
+      if (retracted.has(event.messageId?.trim() ?? "")) continue;
       // Text arrives as streamed pieces of one message.
       const key = `${event.turnId ?? ""}\0${event.messageId ?? event.itemId ?? ""}`;
       if (!reply || reply.key !== key) {

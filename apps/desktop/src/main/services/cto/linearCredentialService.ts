@@ -691,6 +691,7 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
   const clearConnection = (): void => replaceConnection(null, () => persistTokenLocally(null));
 
   const clearEverywhere = (): void => accountSync.disconnect(clearConnection);
+  let disconnects = 0;
 
   /** Removes what came from the account, and keeps what is this device's own. `purgeOwed` stays true until all of it is gone. */
   const purge = (): void => {
@@ -874,7 +875,12 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
       afterDeviceSignIn();
     },
 
-    clearToken: clearEverywhere,
+    clearToken(): void {
+      disconnects += 1;
+      clearEverywhere();
+    },
+    /** How often the person disconnected here. A sign-in that started before the last time must not connect again (`linearOAuthService.ts`). */
+    getDisconnects: (): number => disconnects,
 
     setOAuthClientCredentials(args: {
       clientId: string;

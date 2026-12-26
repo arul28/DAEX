@@ -91,6 +91,8 @@ export type AdeCloudAccountReaderDeps = {
   github: () => AdeCloudGithubRequest | null;
   /** Account calls (Linear and Jira reads). Optional: an older bridge has none. */
   accountCall?: () => AdeCloudAccountCallFn | null;
+  /** This app can take the callback of Linear's browser sign-in (the desktop app; never the web). */
+  takesLinearSignIn?: boolean;
   now?: () => number;
 };
 
@@ -254,7 +256,7 @@ export function createAdeCloudAccountReader(deps: AdeCloudAccountReaderDeps) {
   /** Deduplicate Sentry captures across FilesWorkbench's bounded retry loop per origin. */
   const reportedHostedLaneOrigins = new Set<string>();
   // Linear and Jira reads of the account (`integrationReads.ts`); writes stay unhandled.
-  const integrations = createAdeCloudIntegrationReads(() => deps.accountCall?.() ?? null);
+  const integrations = createAdeCloudIntegrationReads(() => deps.accountCall?.() ?? null, deps.takesLinearSignIn === true);
 
   /** One read in flight per key, kept a short while: every surface of a tab asks at once. */
   const cachedRead = <T>(cache: Map<string, Cached<T>>, key: string, ttlMs: number, run: () => Promise<T>): Promise<T> => {

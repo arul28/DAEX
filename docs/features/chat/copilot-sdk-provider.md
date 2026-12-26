@@ -40,9 +40,12 @@ renderer or iOS.
 ## Gotchas
 
 - **Old chats resume by id.** `copilotSdkSessionId`, or an older chat's
-  `acpSessionId`, is the SDK session id. If Copilot lost the session, DAEX opens
-  a new one and says so; earlier messages stay visible but Copilot cannot see
-  them.
+  `acpSessionId`, is the SDK session id. If Copilot has lost a conversation
+  with earlier messages, DAEX holds the next message while you choose.
+  Read the recap and continue with it, start fresh with only the new message,
+  or cancel to keep the old session and send nothing. The recap fits the most
+  recent visible messages into 12 KB and leaves out tool output and thinking.
+  Unattended runs stop when there is no one to choose.
 - **Background tasks never start user MCP servers** (below); they fail closed.
 - **The CTO's MCP header must be a plain record** (`leaseHeaderRecord`); an
   array made Copilot drop the whole config and the turn silently.
@@ -62,8 +65,8 @@ renderer or iOS.
   standalone runtime's build installs only that package, and the CLI bundle
   inlines the SDK from there. Bump both together; `verify-built-cli.mjs`
   fails a build whose bundles name a package `apps/ade-cli` does not install.
-- `@microsoft/copilot-sdk` 2.0.12 (`apps/desktop/package.json`) ships runtime
-  1.0.125 (SDK protocol 4) in `@microsoft/copilot-sdk-<platform>`. DAEX pins
+- `@microsoft/copilot-sdk` 2.0.16 (`apps/desktop/package.json`) ships runtime
+  1.0.129 (SDK protocol 4) in `@microsoft/copilot-sdk-<platform>`. DAEX pins
   it as tool `copilot` (from `package-lock.json`) and downloads it to
   `~/.ade/tools`; the installer does not carry it.
 - The worker starts it as a child process with
@@ -72,7 +75,7 @@ renderer or iOS.
   default is to load the runtime into the worker process; DAEX never does,
   since it runs its own pinned runtime with its own env and home.
 - The terminal pin `copilot-cli` (`apps/ade-cli/scripts/pins/copilot-cli.json`)
-  is 1.0.125 too, so a chat and a terminal run the same Copilot. The runtime
+  is 1.0.129 too, so a chat and a terminal run the same Copilot. The runtime
   must stay the version its SDK names (the SDK's `package.json`
   `copilotCliVersion`); move `copilot-cli` to that version with a chat bump.
   Both share `~/.copilot`, so a session one wrote can be continued in the
@@ -325,8 +328,12 @@ takes paths (`Get-Content paths.txt | Get-Item`).
   it with the SDK's `createAttributedResult` (`source: "human_response"`), and
   Copilot records `permission.completed` `decisionSource: "human_response"`;
   Assisted treats that as the person's own authority. DAEX's automatic
-  approvals (Auto-edit, Full-auto, an Assisted `approve`), cancels, timeouts and
-  fallbacks go back unlabeled, and so does any answer an agent gives: a stamped
+  approvals are labeled too (`copilotDecisionLabel`): `assisted_approval` for an
+  Assisted `approve`, `host_policy` for every other one (Auto-edit, Full-auto,
+  read-only commands, a host policy). The label does not change the decision:
+  runtime 1.0.129 also runs a sandbox bypass approved as `host_policy`. Cancels,
+  timeouts and fallbacks go back unlabeled (`decisionSource` is then absent),
+  and so does any answer an agent gives: a stamped
   agent or CTO caller of `chat.respondToInput`, and every answer through
   `approveToolUse`, which agents reach unstamped. The phone's approve buttons
   use `chat.approve`, which is that path, so they are unlabeled too.
@@ -428,6 +435,10 @@ commands."
   (`limitPrediction.predict`).
 - Mapping lives in `copilotSdkEventMapper.ts`. Notable rules:
   - A full `assistant.message` is skipped when its deltas streamed.
+  - After a dropped model stream (`assistant.turn_retry`), Copilot writes the
+    reply again from its start under a new message id. When the new text
+    starts, a `transcript_retraction` takes the old one back; if no new text
+    comes, the old text stays.
   - `tool.execution_complete` `fileEdits` → file-change rows with diffs from
     `result.detailedContent`; write approvals also carry a `diff`.
   - A running shell call's `tool.shell_output` chunks (append-only; runtime
@@ -462,6 +473,15 @@ are fitted by `fitImageForProviderInline` (Claude behind Copilot rejects > 5 MB
 base64) and sent only to `vision` models; a skipped image becomes a note in the
 prompt.
 
+Audio (WAV, MP3, M4A, OGG, WebM, up to 10 MB) also goes as a `blob`, for every
+model (`copilotAudioDecision`). `listModels` has no audio flag. The runtime (SDK
+2.0.15+) sends the sound to GPT-6.3 Astra on the Responses API; for any other
+model or API it writes "Audio omitted: audio input is unavailable for this
+model or protocol." into the request instead, and it retries without audio when
+the model refuses it (both strings are in 2.0.16's runtime). DAEX's note always
+names the path. Other formats and bigger files go as the path with the reason.
+Video goes as a path.
+
 ## MCP servers
 
 - DAEX's servers and the MCP registry's go as `mcpServers` (stdio, HTTP, SSE;
@@ -478,6 +498,9 @@ prompt.
   return that token; otherwise cancel and post one notice per chat and server
   telling the user to add or sign in to the server in Settings → Integrations → MCP servers.
   DAEX never starts a browser OAuth flow for these.
+- `mcp.oauthTokenStorage` is `"in-memory"` for every session: unset, SDK 2.0.13
+  and newer share MCP sign-ins with Copilot terminals through
+  `~/.copilot/mcp-oauth-config`.
 
 ## Background tasks never start user MCP servers
 

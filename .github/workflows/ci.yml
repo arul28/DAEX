@@ -41,6 +41,8 @@ jobs:
       contents: read
     outputs:
       skip: ${{ steps.scope.outputs.skip }}
+      runtime_matrix: ${{ steps.runtime.outputs.matrix }}
+      helper_matrix: ${{ steps.helpers.outputs.matrix }}
       desktop_shards: ${{ steps.scope.outputs.desktop_shards }}
       desktop_shard_count: ${{ steps.scope.outputs.desktop_shard_count }}
       desktop_tests: ${{ steps.scope.outputs.desktop_tests }}
@@ -61,6 +63,49 @@ jobs:
           LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: node scripts/ci/ci-scope.mjs
 
+      # Reuse the merge commit and its first parent. Picking the matrices
+      # here lets the native builds start without two more checkouts.
+      - name: Pick the runtime targets
+        id: runtime
+        if: ${{ !contains(fromJSON(steps.scope.outputs.skip), 'build-runtime-binaries') }}
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          HAS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'runtime-binaries') }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/ci/runtime-binaries-matrix.sh
+
+      - name: Pick the platforms whose helpers changed
+        id: helpers
+        if: ${{ !contains(fromJSON(steps.scope.outputs.skip), 'native-helpers') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mac='{"platform":"mac","os":"macos-15"}'
+          win='{"platform":"win","os":"windows-latest"}'
+          entries=()
+          # The manifest's `build:` scripts say what the builds below run. Only
+          # those lines count: dependency pins change the file every night.
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]] \
+            || ! changed="$(scripts/ci/changed-files.sh)" \
+            || ! manifest="$(git diff HEAD^1 HEAD -- apps/desktop/package.json)" \
+            || grep -qE '^[+-] +"build:' <<< "$manifest"; then
+            entries=("$mac" "$win")
+          else
+            # Here-strings, not pipes: see linux-desktop-driver.
+            if grep -qE '^(apps/desktop/native/ADE(CaptureHelper|DesktopDriver|Media|MusicHostMac|NotchHelper|SimHelper)/|apps/desktop/native/ADEMusicHostWin/page|apps/desktop/scripts/(build-(ade-media|capture-helper|mac-desktop-driver|music-host-mac|notch-helper|sim-helper)|native-helper-cache)\.mjs$|\.github/workflows/ci\.yml$)' <<< "$changed"; then
+              entries+=("$mac")
+            fi
+            if grep -qE '^(apps/desktop/native/ADE[A-Za-z]*Win/|apps/desktop/scripts/(build-([a-z-]+-win|windows-desktop-driver)|msvcEnv)\.mjs$|\.github/workflows/ci\.yml$)' <<< "$changed"; then
+              entries+=("$win")
+            fi
+          fi
+          if [[ "${#entries[@]}" == "0" ]]; then
+            entries=('{"platform":"none","os":"ubuntu-latest"}')
+          fi
+          echo "matrix={\"include\":[$(IFS=,; echo "${entries[*]}")]}" | tee -a "$GITHUB_OUTPUT"
+
   install:
     needs: scope
     if: ${{ !contains(fromJSON(needs.scope.outputs.skip), 'install') }}
@@ -77,9 +122,8 @@ jobs:
         with:
           node-version: 24
 
-      # One cache per dependency group, so each job restores only the
-      # node_modules it uses, and a PR that changes one lockfile saves only
-      # that group instead of a fresh copy of everything. desktop and ade-cli
+      # Only pushes to main warm caches, even on the full scope plan. Each
+      # job restores only the node_modules it uses. desktop and ade-cli
       # import each other's source, so they share one group. lookup-only
       # checks for the entry without downloading it; a miss installs below
       # and the post steps save the other groups' entries.
@@ -189,6 +233,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          # Keep the full ancestry, including stale bases and merge commits.
+          # Git fetches historical blobs on demand when computing PR patches.
+          # Leave main's three-day scan and manual reconciliation unchanged.
+          filter: ${{ github.event_name == 'pull_request' && 'blob:none' || '' }}
           fetch-depth: 0
       # On pull_request the action scans only the PR range. On workflow_dispatch
       # it scans the entire history instead, which re-reports every already
@@ -673,9 +721,11 @@ jobs:
       - name: "chat-ui: build"
         if: ${{ !cancelled() }}
         run: cd packages/chat-ui && npm run build
-      - name: "web: typecheck"
+      # The site build includes its own typecheck. Use this job's web
+      # dependencies and run alongside the independent desktop build.
+      - name: "web: typecheck, build and prerender"
         if: ${{ !cancelled() }}
-        run: cd apps/web && npm run typecheck
+        run: cd apps/web && npm run build
       - name: "web: analytics tests"
         if: ${{ !cancelled() }}
         run: cd apps/web && npm run test:analytics
@@ -708,18 +758,6 @@ jobs:
       - uses: ./.github/actions/restore-core-node-modules
         with:
           install-on-miss: "true"
-      # This job does not wait for the install job, so a miss installs the
-      # web group here. Only the install job saves the entry.
-      - name: Restore web node_modules cache
-        id: cache_web
-        uses: actions/cache/restore@v6
-        with:
-          path: |
-            apps/web/node_modules
-          key: nm-web-v1-${{ runner.os }}-${{ hashFiles('apps/web/package-lock.json') }}
-      - name: Install web node_modules (no cache entry)
-        if: steps.cache_web.outputs.cache-hit != 'true'
-        run: cd apps/web && npm ci --no-audit --no-fund --maxsockets=50
       # `apps/desktop` prebuild runs `npm run ade:build` (which builds and
       # verifies `apps/ade-cli/dist/cli.cjs`), so we don't rebuild ade-cli a
       # second time here.
@@ -737,16 +775,17 @@ jobs:
       # that build made. The release checks its packages again.
       - name: Check the build has no dev harness code
         run: cd apps/desktop && node scripts/validate-packaged-tree.mjs
-      # The desktop app ships the CLI help digest to agents. This job already
-      # has the built CLI, so the check costs one script run rather than a
-      # separate build.
-      - name: Check the ADE CLI help digest is current
-        run: cd apps/desktop && npm run regen-cli-help -- --check
-      # Also uses the built CLI. It is the one check here that lets the brain
-      # run for some seconds, where a stop of the whole process shows.
-      - name: Check the brain still answers after its start
-        run: node scripts/check-brain-start.mjs
-      - run: cd apps/web && npm run build
+      # Both read the built CLI. The smoke test has a private home and
+      # spends most of its time waiting for startup work to finish.
+      - name: Check the CLI help digest and brain startup in parallel
+        run: |
+          set -euo pipefail
+          node scripts/check-brain-start.mjs &
+          brain=$!
+          failed=0
+          npm --prefix apps/desktop run regen-cli-help -- --check || { echo "::error::CLI help check failed"; failed=1; }
+          wait "$brain" || { echo "::error::Brain startup check failed"; failed=1; }
+          exit "$failed"
 
   # The hosted web client's own build, with its startup size limit, run in
   # parallel with the desktop build instead of sequentially behind it.
@@ -804,38 +843,15 @@ jobs:
   # desktop's packaged-ade-cli-resources.cjs); the vendored per-target
   # cr-sqlite and native helpers; the bundle-source helper tsup imports; this
   # workflow, `runtime-binaries.yml`, and `scripts/ci/runtime-binaries-matrix.sh`.
-  runtime-binaries-gate:
-    needs: scope
-    if: ${{ !contains(fromJSON(needs.scope.outputs.skip), 'runtime-binaries-gate') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    outputs:
-      matrix: ${{ steps.gate.outputs.matrix }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          # The PR merge commit and its base parent, as in ios-gate.
-          fetch-depth: 2
-          persist-credentials: false
-
-      - name: Pick the runtime targets
-        id: gate
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF: ${{ github.ref }}
-          HAS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'runtime-binaries') }}
-          GH_TOKEN: ${{ github.token }}
-        run: bash scripts/ci/runtime-binaries-matrix.sh
-
   build-runtime-binaries:
-    needs: [scope, runtime-binaries-gate]
+    needs: scope
     if: ${{ !contains(fromJSON(needs.scope.outputs.skip), 'build-runtime-binaries') }}
     permissions:
       contents: read
       actions: write
     uses: ./.github/workflows/runtime-binaries.yml
     with:
-      matrix: ${{ needs.runtime-binaries-gate.outputs.matrix }}
+      matrix: ${{ needs.scope.outputs.runtime_matrix }}
 
   # The Linux lane-screen helper (Rust). Nothing else builds or tests it at PR
   # time, so a PR that touches it gets one build and a ping smoke test; every
@@ -920,59 +936,16 @@ jobs:
   # build scripts or this workflow compiles that platform's helpers here, on the
   # images release-core.yml uses, for both Mac architectures. Every push to main
   # compiles them all, because a new compiler on those images can break a helper
-  # that nobody changed. Any other run pays one Ubuntu no-op (ci-pass treats
-  # "skipped" as failure).
-  native-helpers-gate:
-    needs: scope
-    if: ${{ !contains(fromJSON(needs.scope.outputs.skip), 'native-helpers-gate') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    outputs:
-      matrix: ${{ steps.gate.outputs.matrix }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-
-      - name: Pick the platforms whose helpers changed
-        id: gate
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          mac='{"platform":"mac","os":"macos-15"}'
-          win='{"platform":"win","os":"windows-latest"}'
-          entries=()
-          # The manifest's `build:` scripts say what the builds below run. Only
-          # those lines count: dependency pins change the file every night.
-          if [[ "$GITHUB_EVENT_NAME" == "push" ]] \
-            || ! changed="$(scripts/ci/changed-files.sh)" \
-            || ! manifest="$(git diff HEAD^1 HEAD -- apps/desktop/package.json)" \
-            || grep -qE '^[+-] +"build:' <<< "$manifest"; then
-            entries=("$mac" "$win")
-          else
-            # Here-strings, not pipes: see linux-desktop-driver.
-            if grep -qE '^(apps/desktop/native/ADE(CaptureHelper|DesktopDriver|Media|MusicHostMac|NotchHelper|SimHelper)/|apps/desktop/native/ADEMusicHostWin/page|apps/desktop/scripts/(build-(ade-media|capture-helper|mac-desktop-driver|music-host-mac|notch-helper|sim-helper)|native-helper-cache)\.mjs$|\.github/workflows/ci\.yml$)' <<< "$changed"; then
-              entries+=("$mac")
-            fi
-            if grep -qE '^(apps/desktop/native/ADE[A-Za-z]*Win/|apps/desktop/scripts/(build-([a-z-]+-win|windows-desktop-driver)|msvcEnv)\.mjs$|\.github/workflows/ci\.yml$)' <<< "$changed"; then
-              entries+=("$win")
-            fi
-          fi
-          if [[ "${#entries[@]}" == "0" ]]; then
-            entries=('{"platform":"none","os":"ubuntu-latest"}')
-          fi
-          echo "matrix={\"include\":[$(IFS=,; echo "${entries[*]}")]}" | tee -a "$GITHUB_OUTPUT"
-
+  # that nobody changed. When selected but no helper matches, a single
+  # Ubuntu job reports the no-op so ci-pass can distinguish it from failure.
   native-helpers:
-    needs: [scope, native-helpers-gate]
+    needs: scope
     if: ${{ !contains(fromJSON(needs.scope.outputs.skip), 'native-helpers') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.native-helpers-gate.outputs.matrix) }}
+      matrix: ${{ fromJSON(needs.scope.outputs.helper_matrix) }}
     steps:
       - name: No helper changed
         if: matrix.platform == 'none'
@@ -1043,10 +1016,8 @@ jobs:
       - packages
       - build
       - build-webclient
-      - runtime-binaries-gate
       - build-runtime-binaries
       - linux-desktop-driver
-      - native-helpers-gate
       - native-helpers
       - windows-foundation
     runs-on: ubuntu-latest

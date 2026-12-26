@@ -236,7 +236,7 @@ import {
 } from "./services/analytics/agentTurnProductAnalytics";
 import { createFirstAgentRunReporter } from "./services/account/firstAgentRunReport";
 import { reportCtoMessageReaction, reportScoutAsk } from "./services/analytics/ctoHomeProductAnalytics";
-import { captureChatAccountSwitchedAnalytics, captureFallbackChainAnalytics, captureLeadModeAnalytics, captureFeatureUsedAnalytics, capturePendingInputDismissedAnalytics, captureModelFallbackAnalytics, captureSessionImportAnalytics, captureTurnResumedAnalytics, captureTurnRecoveryAnalytics } from "./services/analytics/featureProductAnalytics";
+import { captureChatAccountSwitchedAnalytics, captureFallbackChainAnalytics, captureLeadModeAnalytics, captureFeatureUsedAnalytics, capturePendingInputDismissedAnalytics, captureModelFallbackAnalytics, captureSessionImportAnalytics, captureTurnResumedAnalytics, captureTurnRecoveryAnalytics, captureCopilotSessionRecoveryAnalytics } from "./services/analytics/featureProductAnalytics";
 import { initPerfRunFromEnv } from "./services/perf/perfLog";
 import { startMetricsSampler } from "./services/perf/metricsSampler";
 import { registerPerfIpcHandlers } from "./services/perf/perfIpc";
@@ -718,6 +718,7 @@ function loadRenamedFolderModule() {
   return renamedFolderModPromise;
 }
 import { createQuitPrompt } from "./services/runtime/quitPrompt";
+import { createDesktopRecordings, type DesktopRecordings } from "./services/runtime/desktopRecordings";
 import { createUpdateImpactProbe, settledWithin } from "./services/runtime/updateImpactProbe";
 import { registerBackgroundServiceControls } from "./services/runtime/backgroundServiceControls";
 import { clearBrainStopIntent, noteBrainStopIntent } from "./services/runtime/liveTurnProjects";
@@ -2989,6 +2990,11 @@ app.whenReady().then(async () => {
   const builtInBrowserBridgeLogger = createFileLogger(
     path.join(app.getPath("userData"), "desktop-bridge.jsonl"),
   );
+  // Recordings that end with this process; every close, quit and update reads it.
+  const desktopRecordings: DesktopRecordings = createDesktopRecordings({
+    browserRecording: (windowId) => builtInBrowserService.recordingState(windowId),
+    hasInProcessRecording: () => hasActiveAppControlRecording(),
+  });
   // The Chromium demo engine (renders `.aderaw` captures on any OS). One per
   // desktop, shared by the built-in browser's recorder, App Control and the
   // runtime daemon (over the bridge below), so jobs queue on one hidden renderer.
@@ -2999,7 +3005,7 @@ app.whenReady().then(async () => {
     if (demoDisposed) throw new Error("The Chromium demo engine was shut down.");
     return demoEngine ??= createChromiumDemoEngine({ logger: builtInBrowserBridgeLogger });
   };
-  const chromiumDemoEngine: ChromiumDemoEngine = {
+  const chromiumDemoEngine: ChromiumDemoEngine = desktopRecordings.trackDemoEngine({
     id: "chromium",
     canRead: isDemoEngineInputPath,
     analyze: async (...args) => (await getDemoEngine()).analyze(...args),
@@ -3008,7 +3014,7 @@ app.whenReady().then(async () => {
       demoDisposed = true;
       demoEngine?.dispose();
     },
-  };
+  });
   // Passwords live in this computer's brain, account-wide (`passwords.call`,
   // no project needed). Values come back only for a fill, into main.
   const localPasswords = createLocalPasswordsAccess(async (action, args) =>
@@ -3212,9 +3218,9 @@ app.whenReady().then(async () => {
   // per desktop: recordings are keyed per lane, and lane ids are unique across
   // projects. In-process project contexts use it directly; the runtime daemon
   // reaches it over the bridge below. It opens no window until a recording starts.
-  const appControlScreencastRecorder = createAppControlScreencastRecorderHost({
+  const appControlScreencastRecorder = desktopRecordings.trackRecorder(createAppControlScreencastRecorderHost({
     logger: builtInBrowserBridgeLogger,
-  });
+  }));
   // Live video of browser tabs and App Control apps for viewers on other
   // devices. It opens no window until someone watches.
   const liveVideo = createLiveVideoEncoderHost({ logger: builtInBrowserBridgeLogger });
@@ -5017,6 +5023,39 @@ app.whenReady().then(async () => {
       });
     }
   };
+  /** The quit under way was agreed to with its recordings, so its update need not wait for them. */
+  let quitAgreedOverRecordings = false;
+  /** Why an update someone asked for on this computer did not start. */
+  const explainUpdateHeldForRecording = (): void => {
+    const saving = desktopRecordings.state() === "saving";
+    const options: Electron.MessageBoxOptions = {
+      type: "warning",
+      buttons: ["OK"],
+      noLink: true,
+      title: "Update not started",
+      message: saving ? "A recording is still being saved." : "A recording is still running.",
+      detail: saving
+        ? `Updating now can lose it. Wait until it is saved, then update ${BRAND.NAME}.`
+        : `Updating now would lose it. Stop the recording to save it, then update ${BRAND.NAME}.`,
+    };
+    const parent = focusedWindowExceptPopup() ?? liveProjectWindows()[0] ?? null;
+    void (parent ? dialog.showMessageBox(parent, options) : dialog.showMessageBox(options)).catch(() => undefined);
+  };
+  /**
+   * The last look before an update stops anything: a recording can start while
+   * the feed is re-checked. The update stays downloaded.
+   */
+  const holdUpdateForRecording = (args: { explain: boolean }): void => {
+    const recording = desktopRecordings.state();
+    if (!recording) return;
+    updateLogger.info("autoUpdate.prepare_deferred_for_recording", { recording });
+    if (args.explain) explainUpdateHeldForRecording();
+    throw new InstallOnQuitDeferredError({
+      action: "defer",
+      version: autoUpdateService.getSnapshot().version ?? "",
+      reason: "work_unknown",
+    });
+  };
   const prepareAutoUpdateInstall = async (
     resumeRequested: boolean,
     { closeAfterInstall, automaticInstall, requestedRemotely }: { closeAfterInstall: boolean; automaticInstall?: boolean; requestedRemotely?: boolean },
@@ -5069,6 +5108,9 @@ app.whenReady().then(async () => {
     if (closeAfterInstall) {
       const version = autoUpdateService.getSnapshot().version;
       if (version) await installOnQuit.confirmBeforeServiceStop(version);
+    } else {
+      // A quit already asked about its recordings.
+      holdUpdateForRecording({ explain: !automaticInstall && !requestedRemotely });
     }
     if ((automaticInstall || requestedRemotely) && (getTotalDirtyBufferCount() > 0 || hasActiveVoiceDictation() || hasActiveVoiceCall())) {
       updateLogger.info("autoUpdate.prepare_auto_apply_deferred_for_unsaved_work", {
@@ -5254,7 +5296,9 @@ app.whenReady().then(async () => {
     // Without the stamped contract no layer can be trusted: full updates only.
     updateLogger.warn("autoUpdate.fast_layer_shell_compat_missing", { shellVersion: runningShellVersion });
   }
-  const prepareFastLayerRelaunch = async ({ resumeChats }: { resumeChats: boolean }) => {
+  const prepareFastLayerRelaunch = async ({ resumeChats, automatic, requestedRemotely }: {
+    resumeChats: boolean; automatic?: boolean; requestedRemotely?: boolean;
+  }) => {
     await saveWindowDraftsBeforeQuit(
       [...adeWindows(), ...BrowserWindow.getAllWindows().filter((win) => isQuickPromptWindow(win) || isPopoutWindow(win))],
       (event, meta) => logMachineEvent("warn", event, meta),
@@ -5267,6 +5311,7 @@ app.whenReady().then(async () => {
         error: error instanceof Error ? error.message : String(error),
       });
     }
+    holdUpdateForRecording({ explain: !automatic && !requestedRemotely });
     // Multi-window + SSH tabs come back after the relaunch (Wave 1).
     persistUpdateWorkspace();
     return resumeChats
@@ -5464,6 +5509,12 @@ app.whenReady().then(async () => {
         id: "voice_call",
         check: () => (hasActiveVoiceCall() ? { blocked: true, reason: "voice_call_active" } : { blocked: false }),
       },
+      {
+        id: "active_recordings",
+        check: () => (desktopRecordings.state() && !quitAgreedOverRecordings
+          ? { blocked: true, reason: "recording_active" }
+          : { blocked: false }),
+      },
     ],
     idleBlockers: [
       createRecentInteractionBlocker({
@@ -5471,13 +5522,6 @@ app.whenReady().then(async () => {
         windowMs: 2 * 60_000,
         getLastInteractionAtMs: () => lastAppInputAtMs,
       }),
-      {
-        id: "active_recordings",
-        check: () => {
-          const active = builtInBrowserService.hasActiveRecording() || hasActiveAppControlRecording();
-          return active ? { blocked: true, reason: "recording_active" } : { blocked: false };
-        },
-      },
       {
         // Someone who listens and does not type is there: a restart would cut the song.
         id: "music_playing",
@@ -5510,6 +5554,17 @@ app.whenReady().then(async () => {
       app.exit(0);
     },
   });
+  // An update someone presses here says why it waits; the blockers above hold
+  // the automatic and remote ones, and a quit asks in its own prompt.
+  const startUpdateInstall = autoUpdateService.quitAndInstall;
+  autoUpdateService.quitAndInstall = async (resumeChats, options) => {
+    if (!options?.closeAfterInstall && !options?.automaticInstall && !options?.requestedRemotely && desktopRecordings.state()) {
+      updateLogger.info("autoUpdate.prepare_deferred_for_recording", { recording: desktopRecordings.state() });
+      explainUpdateHeldForRecording();
+      return false;
+    }
+    return await startUpdateInstall(resumeChats, options);
+  };
   markMainBoot("updateServiceMs");
   startupRecovery = createDesktopStartupRecovery({
     logger: getMachineMainLogger(),
@@ -5611,6 +5666,7 @@ app.whenReady().then(async () => {
       }
       if (hasActiveVoiceDictation()) return { ok: false, message: "Voice dictation is running on that computer. Retry when it finishes." };
       if (hasActiveVoiceCall()) return { ok: false, message: "A voice call is running on that computer. Retry when it ends." };
+      if (desktopRecordings.state()) return { ok: false, message: "A recording is running or being saved on that computer. Retry when it finishes." };
       return shouldRepairRuntimeServiceOnFallback ? checkRuntimeServiceRemovable() : { ok: true };
     },
     // "Stable / Beta" pressed on another machine runs the same guard as Settings › About.
@@ -7573,6 +7629,11 @@ app.whenReady().then(async () => {
         surface: "api",
         outcome,
         provider,
+      }),
+      onCopilotSessionRecovery: ({ outcome }) => captureCopilotSessionRecoveryAnalytics({
+        analytics: productAnalyticsService,
+        surface: "api",
+        outcome,
       }),
       onTurnRecovered: ({ provider, action, outcome }) => captureTurnRecoveryAnalytics({
         analytics: productAnalyticsService,
@@ -12244,6 +12305,7 @@ app.whenReady().then(async () => {
     restartService: () => restartBrainForRepair(machineRecoveryService, productAnalyticsService),
     armResume: (chats) => armResumeForChats(chats),
     getUnsavedEditorCount: getTotalDirtyBufferCount,
+    getActiveRecording: desktopRecordings.state,
   });
   appHeldSettings.quit = quitPrompt;
   appHeldSettings.updates = {
@@ -12251,6 +12313,7 @@ app.whenReady().then(async () => {
     setPreferences: (patch) => setDesktopInstallTiming({ patch, account: resolveSharedTrafficCopContext, autoUpdateService, logger: updateLogger }),
   };
   registerBackgroundServiceControls({
+    hasDesktopRecording: () => desktopRecordings.state() !== null,
     logger: localRuntimeLogger,
     analytics: productAnalyticsService,
     manageService: shouldRepairRuntimeServiceOnFallback,
@@ -12270,11 +12333,13 @@ app.whenReady().then(async () => {
     relaunch: boolean,
     plannedInstall: InstallOnQuitDecision | null = null,
   ): Promise<boolean> => {
-    if (shutdownRequested || quitWarningAcknowledged) return true;
+    // An agreed quit that did not go through says nothing about a recording running now.
+    if (shutdownRequested || (quitWarningAcknowledged && !desktopRecordings.state())) return true;
     if (typeof __ADE_DEV_HARNESS__ === "boolean" && __ADE_DEV_HARNESS__ && devHarnessActive) {
       const unsavedEditors = getTotalDirtyBufferCount();
-      logDevHarness(unsavedEditors > 0 ? "quit_kept_open" : "quit_not_asked", { unsavedEditors });
-      if (unsavedEditors > 0) return false;
+      const keepOpen = unsavedEditors > 0 || desktopRecordings.state() !== null;
+      logDevHarness(keepOpen ? "quit_kept_open" : "quit_not_asked", { unsavedEditors });
+      if (keepOpen) return false;
       quitWarningAcknowledged = true;
       return true;
     }
@@ -12331,6 +12396,8 @@ app.whenReady().then(async () => {
         if (!(await confirmNoRunningLaneDeleteForQuit(ownerWindow))) return false;
         const plannedInstall = reason === "relaunch" ? null : await installOnQuit.plan();
         if (!(await confirmQuitWarning(ownerWindow, reason === "relaunch", plannedInstall))) return false;
+        quitAgreedOverRecordings = desktopRecordings.state() !== null;
+        if (quitAgreedOverRecordings) logMachineEvent("info", "quit.recording_discard_confirmed", { reason });
         // Registered only once the user has agreed, so a cancelled restart
         // cannot turn a later plain quit into a relaunch. app.exit honors it.
         if (reason === "relaunch") app.relaunch();
@@ -12339,6 +12406,7 @@ app.whenReady().then(async () => {
         requestAppShutdown({ reason, exitCode: 0 });
         return true;
       } finally {
+        quitAgreedOverRecordings = false;
         quitConfirmationInFlight = false;
       }
     })();
@@ -12356,6 +12424,54 @@ app.whenReady().then(async () => {
     if (!win.isDestroyed()) closeWindowWithoutQuitPrompt.delete(windowId);
   };
 
+  const isLastAdeWindow = (): boolean =>
+    adeWindows().filter((openWindow) => !openWindow.isDestroyed()).length <= 1;
+
+  const windowsAskedAboutRecording = new Set<number>();
+  /**
+   * Closes a window whose browser is recording, once the person agrees to lose
+   * it. Resolves whether the window goes. Asked without blocking the main
+   * process, which the recording runs on.
+   */
+  const closeRecordingWindow = async (win: BrowserWindow): Promise<boolean> => {
+    // Closing the last window is a quit, and the quit prompt asks about recordings.
+    if (isLastAdeWindow()) return await requestQuitAfterWarnings(win, "window_close");
+    if (typeof __ADE_DEV_HARNESS__ === "boolean" && __ADE_DEV_HARNESS__ && devHarnessActive) {
+      logDevHarness("window_kept_open_for_recording");
+      return false;
+    }
+    const windowId = win.id;
+    if (windowsAskedAboutRecording.has(windowId)) return false;
+    windowsAskedAboutRecording.add(windowId);
+    try {
+      const { response } = await dialog.showMessageBox(win, {
+        type: "warning",
+        buttons: ["Keep window open", "Discard recording and close"],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true,
+        title: `Close ${BRAND.NAME} window?`,
+        message: "Close this window and lose the recording?",
+        detail: "A browser tab in this window is still recording, and closing the window loses it. To save it, keep the window open and stop the recording first.",
+      });
+      if (response !== 1 || win.isDestroyed() || shutdownRequested) return false;
+    } finally {
+      windowsAskedAboutRecording.delete(windowId);
+    }
+    // The other windows can have closed while the question was up.
+    if (isLastAdeWindow()) return await requestQuitAfterWarnings(win, "window_close");
+    closeWindowWithoutPrompt(win);
+    return true;
+  };
+
+  /** A close ADE makes itself (a merged tab, `appCloseWindow`): asks only about a recording. */
+  const closeWindowKeepingRecording = async (win: BrowserWindow): Promise<boolean> => {
+    if (win.isDestroyed()) return false;
+    if (desktopRecordings.windowHasRecording(win.id)) return await closeRecordingWindow(win);
+    closeWindowWithoutPrompt(win);
+    return true;
+  };
+
   const handleMainWindowCloseRequested = (
     win: BrowserWindow,
     event: Electron.Event,
@@ -12363,8 +12479,17 @@ app.whenReady().then(async () => {
     if (shutdownRequested || autoUpdateService.isInstallQuitArmed()) return;
     if (closeWindowWithoutQuitPrompt.delete(win.id)) return;
     event.preventDefault();
-    if (adeWindows().filter((openWindow) => !openWindow.isDestroyed()).length > 1) {
+    if (!isLastAdeWindow()) {
+      if (desktopRecordings.windowHasRecording(win.id)) {
+        void closeRecordingWindow(win);
+        return;
+      }
       if (!confirmCloseWindowWarning(win)) return;
+      // A recording can have started while the question was up.
+      if (desktopRecordings.windowHasRecording(win.id)) {
+        void closeRecordingWindow(win);
+        return;
+      }
       closeWindowWithoutPrompt(win);
       return;
     }
@@ -13224,7 +13349,7 @@ app.whenReady().then(async () => {
       binding.kind === "remote"
         ? openAdeWindow({ remoteBinding: binding, bounds, onWindow })
         : openAdeWindow({ projectRoot: binding.rootPath, bounds, onWindow }),
-    closeWindow: (win) => closeWindowWithoutPrompt(win),
+    closeWindow: (win) => void closeWindowKeepingRecording(win),
     sendAdopt: (target, request) => {
       if (!target.webContents.isDestroyed()) {
         target.webContents.send(IPC.appAdoptProjectTab, request);
@@ -13236,8 +13361,7 @@ app.whenReady().then(async () => {
     if (windowId == null) return { closed: false };
     const win = BrowserWindow.fromId(windowId);
     if (!win || win.isDestroyed()) return { closed: false };
-    closeWindowWithoutPrompt(win);
-    return { closed: true };
+    return { closed: await closeWindowKeepingRecording(win) };
   };
 
   let nativeUpdateRunning = false;

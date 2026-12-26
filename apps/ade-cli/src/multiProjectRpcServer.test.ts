@@ -854,7 +854,7 @@ describe("multi-project RPC server", () => {
     await expect(laptop(action("mac_desktop", "startStream", { laneId: hostedScout }))).resolves.toMatchObject({ result: { laneId: hostedScout } });
     // A shell with no chat may be an agent's: the trusted role alone does not make it the person. Never a remote brain.
     const chatless = await connect({ callerId: "ade-cli:2", role: "cto" });
-    for (const call of [action("mac_desktop", "start", { laneId: hostedScout }), action("linear_oauth", "startSession")]) await denied(chatless, call);
+    for (const call of [action("mac_desktop", "start", { laneId: hostedScout }), action("linear_oauth", "startSession"), action("linear_oauth", "cancelSession", { sessionId: "oauth-1" })]) await denied(chatless, call);
     expect([startStream, start, startSession].map((call) => call.mock.calls.length)).toEqual([2, 1, 1]);
     const brain = await connect({ callerId: "desktop", role: "cto" }, CTO_REMOTE_CLIENT_NAME);
     await expect(brain(action("mac_desktop", "startStream", { laneId: hostedScout }))).rejects.toMatchObject({ code: JsonRpcErrorCode.invalidRequest });

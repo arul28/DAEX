@@ -51,6 +51,8 @@
  *      bundler configs define `__ADE_DEV_HARNESS__`, each use in the desktop
  *      writes the guard out in a form the bundler can drop, and only an app
  *      that is not packaged can turn it on.
+ *  18. Copilot chats keep MCP sign-ins in memory. Left out, the SDK saves them
+ *      in `~/.copilot` for every Copilot on the computer, with no visible sign.
  */
 import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -924,6 +926,17 @@ export function checkAccountAddressSource(root = DEFAULT_ROOT, { cache = null } 
   return errors;
 }
 
+const COPILOT_WORKER_REL = "apps/desktop/src/main/services/chat/copilotSdkWorker.ts";
+
+/** The Copilot worker names where MCP sign-ins go; the SDK's own default is a folder on disk. */
+export function checkCopilotMcpSignInsInMemory(root = DEFAULT_ROOT, { cache = null } = {}) {
+  const file = path.join(root, COPILOT_WORKER_REL);
+  if (!fileExistsCached(file, cache)) return [];
+  return /\boauthTokenStorage:\s*"in-memory"/.test(withoutComments(readFileFromCacheOrDisk(file, cache)))
+    ? []
+    : [`${COPILOT_WORKER_REL}: the session's \`mcp\` options must set oauthTokenStorage: "in-memory".`];
+}
+
 /** Each bundler config's `__ADE_DEV_HARNESS__`: on for the dev launcher's build and the dev server, off everywhere else. */
 const DEV_HARNESS_DEFINES = [
   ["apps/desktop/tsup.config.ts", "JSON.stringify(Boolean(devMainReadyMarker) && !releaseBuild)"],
@@ -1639,9 +1652,9 @@ export function checkDaexSecretTokenRedaction(root = DEFAULT_ROOT) {
 }
 
 const DEPLOY_WEB_REL = ".github/workflows/deploy-web.yml";
-/** Where the bundles start, besides the `main` that a Worker's `wrangler.jsonc` names. */
+/** Build and page entry points, besides the `main` that a Worker's `wrangler.jsonc` names. */
 const DEPLOY_WEB_PAGES = {
-  website: ["apps/web/src/main.tsx", "apps/web/src/entry-server.tsx"],
+  website: ["apps/web/src/main.tsx", "apps/web/src/entry-server.tsx", "apps/web/vite.config.ts"],
   webclient: ["apps/desktop/src/renderer/webclient/main.tsx", "apps/desktop/src/renderer/webclient/linkStatus/main.ts"],
 };
 
@@ -1965,6 +1978,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkLightPlaceholderList(root, { cache }),
     ...checkAppVersionReads(root, { cache }),
     ...checkAccountAddressSource(root, { cache }),
+    ...checkCopilotMcpSignInsInMemory(root, { cache }),
     ...checkBrainServicesWithoutElectron(root, { cache }),
     ...checkDevHarnessGuards(root, { cache }),
     ...checkProjectFlowNoRawHex(root),

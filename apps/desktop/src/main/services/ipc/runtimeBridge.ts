@@ -180,6 +180,7 @@ import {
   shouldSendAppControlFrameToWebContents,
 } from "../appControl/appControlFrameSubscriptions";
 import { createRemoteAppControlFramePump } from "../remoteRuntime/remoteAppControlFrames";
+import { createRemoteSignIns, LINEAR_SIGN_IN_FAMILY } from "../remoteRuntime/remoteSignIns";
 import type { AppControlScreencastFrame } from "../../../shared/types/appControl";
 import { actionWakesCloudComputer, adeActionAccess } from "../../../shared/adeActionAccess";
 import { goneTargetMachineKey, noteGoneTarget, reachGoneTarget } from "../machines/goneTargets";
@@ -234,6 +235,8 @@ type RuntimeBridgeArgs = {
   localRuntimeConnectionPool?: LocalRuntimeConnectionPool | null;
   getGitHubTokenForRemoteClone?: (() => string | null | Promise<string | null>) | null;
   getLocalMachineIdentity?: (() => AdeAccountLocalMachineIdentity) | null;
+  /** Ends a Linear sign-in that this app runs itself, before another one needs the callback port. */
+  endOwnLinearSignIn?: () => Promise<void>;
 };
 
 const RUNTIME_ACTION_CLIENT_ID_FIELD = "__adeRuntimeClientId";
@@ -706,6 +709,10 @@ export type RuntimeBridgeRegistration = {
   }): string[];
   /** This app asked the account to wake the machine with this key: its connections redial as it comes up. */
   noteCloudWakeRequested(machineKey: string): void;
+  /** Cancels an open Linear sign-in of a project on another machine, so the callback port is free. */
+  cancelLinearSignIn(): Promise<void>;
+  /** The same before this runtime action starts a sign-in on this computer. */
+  makeRoomForSignIn(request: Pick<RemoteRuntimeActionRequest, "domain" | "action" | "args">): Promise<void>;
   /** One chunk of a proof file on a paired computer, for the media server. */
   readRemoteArtifactRange: RemoteArtifactRangeReader;
   /**
@@ -817,6 +824,7 @@ export function registerRuntimeBridge({
   getLocalMachineIdentity,
   getWindowSession,
   localRuntimeConnectionPool,
+  endOwnLinearSignIn,
 }: RuntimeBridgeArgs): RuntimeBridgeRegistration {
   // Registered from inside registerIpc, so these channels sit behind the same
   // deny-by-default sender check as the rest of the app's IPC surface.
@@ -1071,7 +1079,26 @@ export function registerRuntimeBridge({
     }
   });
 
+  // `localhost` also reaches a listener on `::1` only, and keeps this forward
+  // apart from a browser tab's own one to the same port (`127.0.0.1`).
+  const remoteSignIns = createRemoteSignIns({
+    ensureForward: (targetId, remotePort) =>
+      remoteConnectionService.ensurePortForward(targetId, { remoteHost: "localhost", remotePort, label: "sign-in" }),
+    releaseForward: (targetId, remotePort) =>
+      remoteConnectionService.closePortForward(targetId, { remoteHost: "localhost", remotePort }),
+    endOwn: async (family) => {
+      if (family === LINEAR_SIGN_IN_FAMILY) await endOwnLinearSignIn?.();
+    },
+    logger: getMachineMainLogger(),
+  });
+
   remoteConnectionService.onSnapshotChanged((snapshot) => {
+    // A machine the person disconnected or removed takes no callback any more.
+    // A link that only dropped comes back, and its forward with it.
+    void remoteSignIns.cancelWhere(({ targetId }) => {
+      const connection = snapshot.connections.find((candidate) => candidate.target.id === targetId);
+      return !connection || connection.reconnectBlocked === "disconnected";
+    });
     for (const window of BrowserWindow.getAllWindows()) {
       if (window.webContents.isDestroyed()) continue;
       window.webContents.send(
@@ -1135,6 +1162,8 @@ export function registerRuntimeBridge({
       const target = targetForMachineKey(machineKey);
       return target?.name?.trim() || target?.hostname?.trim() || null;
     },
+    cancelLinearSignIn: () => remoteSignIns.cancelWhere(({ family }) => family === LINEAR_SIGN_IN_FAMILY),
+    makeRoomForSignIn: (request) => remoteSignIns.makeRoomFor(request),
     noteCloudWakeRequested: (machineKey) => {
       const key = machineKey.trim();
       if (!key) return;
@@ -2406,13 +2435,14 @@ export function registerRuntimeBridge({
         { ...request!, domain, action },
         event.sender.id,
       );
-      // Only stamp `wakeCause: "user"` when this action is allowed to wake a sleeping cloud computer.
-      const mayWake = actionWakesCloudComputer(domain, action) !== null;
-      const result = await remoteConnectionService.callAction(
-        target.id,
-        projectId,
+      const result = await remoteSignIns.callAction(
+        { targetId: target.id, name: target.name?.trim() || target.hostname },
         actionRequest,
-        { projectRootPath, ...(mayWake ? { wakeCause: "user" as const } : {}) },
+        (sent) => remoteConnectionService.callAction(target.id, projectId, sent, {
+          projectRootPath,
+          // Only stamp `wakeCause: "user"` when this action is allowed to wake a sleeping cloud computer.
+          ...(actionWakesCloudComputer(sent.domain, sent.action) !== null ? { wakeCause: "user" as const } : {}),
+        }),
       );
       // A click or a key on that machine's app: read its picture now.
       if (domain === "app_control" && adeActionAccess(domain, action) === "write") {
@@ -2812,6 +2842,7 @@ export function registerRuntimeBridge({
         { ...request!, domain, action },
         event.sender.id,
       );
+      await remoteSignIns.makeRoomFor(actionRequest);
       const result = await localRuntimeConnectionPool.callActionForRoot(
         rootPath,
         actionRequest,

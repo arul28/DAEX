@@ -360,11 +360,11 @@ export function useHomeComposerSend(args: {
               const opened = await workspace.adapter.openProject(connectedTargetId, projectId);
               return finishRemoteOpen(connectedTargetId, opened);
             }
-            setRowError("This computer is offline. Choose another destination or try again.");
+            setRowError("That computer is offline. Choose another destination or try again.");
             return false;
           }
           if (targetId.startsWith(ACCOUNT_MACHINE_TARGET_PREFIX)) {
-            setRowError("This computer is offline. Choose another destination or try again.");
+            setRowError("That computer is offline. Choose another destination or try again.");
             return false;
           }
           await switchRemoteProject(targetId, projectId);

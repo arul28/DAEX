@@ -6,7 +6,8 @@ import { sameRepositoryNow } from "../../state/useRepositoryCopies";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
 import { fetchAccountStatus, subscribeAccountStatus } from "../../lib/account";
 import { ipcErrorMessage } from "../../lib/format";
-import { useAppStore } from "../../state/appStore";
+import { useThisComputerCopyPin } from "../../state/repositoryScope";
+import { originUrlForBinding } from "../lanes/laneMachines";
 import { showToast } from "../app/toast/toastStore";
 import { MachineActionsMenu } from "../remoteTargets/MachineActionsMenu";
 import { cn } from "../ui/cn";
@@ -118,12 +119,13 @@ type SavedWorkBusy = "patch" | "lane" | "delete" | null;
 /** The actions on one saved work, shared by the lane row and the account card. */
 function useSavedWorkActions(backup: CloudLaneBackup, name: string) {
   const [busy, setBusy] = useState<SavedWorkBusy>(null);
-  const binding = useAppStore((state) => state.projectBinding);
   const cloud = window.ade?.cloud;
-  // Only a clone of the same repository on this computer can take the work as a lane.
-  const here = binding?.kind === "local" ? normalizeGitRemoteIdentity(binding.gitOriginUrl ?? null) : null;
+  // Only a clone of the same repository on this computer can take the work as a
+  // lane: this computer's copy of the open project, whichever copy the tab shows.
+  const copyHere = useThisComputerCopyPin(Boolean(cloud?.laneBackupToBranch));
+  const here = normalizeGitRemoteIdentity(originUrlForBinding(copyHere));
   // An earlier address of the same repository (a rename) counts as the same one.
-  const canOpenHere = Boolean(cloud?.laneBackupToBranch && binding?.kind === "local" && (!backup.projectKey || sameRepositoryNow(here, backup.projectKey)));
+  const canOpenHere = Boolean(cloud?.laneBackupToBranch && copyHere && (!backup.projectKey || sameRepositoryNow(here, backup.projectKey)));
   const canDownload = Boolean(cloud?.saveLaneBackupPatch && backup.patchParts > 0);
 
   const run = async (what: Exclude<SavedWorkBusy, null>, work: () => Promise<void>, failTitle: string) => {
@@ -143,9 +145,9 @@ function useSavedWorkActions(backup: CloudLaneBackup, name: string) {
   }, `Couldn't download ${name}'s work`);
 
   const openHere = () => run("lane", async () => {
-    if (binding?.kind !== "local") return;
-    const { branch } = await cloud!.laneBackupToBranch!(backup.machineKey, backup.laneId, binding.rootPath);
-    await window.ade.lanes.importBranch({ branchRef: branch, name: `${name} (saved work)`, publishUpstream: false }, binding);
+    if (!copyHere) return;
+    const { branch } = await cloud!.laneBackupToBranch!(backup.machineKey, backup.laneId, copyHere.rootPath);
+    await window.ade.lanes.importBranch({ branchRef: branch, name: `${name} (saved work)`, publishUpstream: false }, copyHere);
     showToast({ tone: "success", title: `Opened ${name}'s work in a new lane`, message: `It is on the branch ${branch}, on this computer only. Its uncommitted changes are its last commit.` });
   }, `Couldn't open ${name}'s work here`);
 

@@ -49,6 +49,7 @@ import { showToast } from "../../app/toast/toastStore";
 import { requirePin } from "../../../state/repositoryScope";
 import { MachineIntegrationWarning } from "./MachineIntegrationWarning";
 import { isWebClientMode } from "../../../lib/webClientMode";
+import { githubStatusPin } from "../ProjectCopyScope";
 import { Banner } from "../../ui/notice";
 import { AnchoredMenu } from "../../ui/AnchoredMenu";
 import { useAnchoredActionMenu } from "../../remoteTargets/MachineActionsMenu";
@@ -95,7 +96,9 @@ async function readSummary(id: IntegrationId, pin: OpenProjectBinding | null): P
     return asc ? appStoreConnectSummary(await asc.getStatus()) : UNKNOWN;
   }
   if (id === "github") {
-    const status = await window.ade.github.getStatus(undefined, pin);
+    const answers = githubStatusPin(pin);
+    if (answers === undefined) return OFFLINE;
+    const status = await window.ade.github.getStatus(undefined, answers);
     if (status.authFailure || status.credentialStoreUnreadable) return { tone: "warn", label: "Needs attention" };
     if (status.connected) {
       return {

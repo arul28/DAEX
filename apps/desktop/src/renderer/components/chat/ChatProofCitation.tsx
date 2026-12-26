@@ -1,4 +1,4 @@
-import { SpinnerGap, WarningCircle } from "@phosphor-icons/react";
+import { Clipboard, SpinnerGap, WarningCircle } from "@phosphor-icons/react";
 import { SlowLinkHeldPicture } from "./SlowLinkHeldPicture";
 import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { ComputerUseArtifactView } from "../../../shared/types";
@@ -28,6 +28,8 @@ import { useChatPaneScope } from "./agentChatApi";
 import { withChatPin } from "./chatMachinePin";
 import { BRAND } from "../../../shared/brand";
 import { SavedProofPicture, useSavedChatProof } from "./SavedChatProof";
+import { useProofFileSource } from "./proofFileSource";
+import { runFileCopy } from "../files/v2/fileTransfer";
 
 /**
  * What the transcript already knows about proof, so a citation in an answer
@@ -210,6 +212,7 @@ function CitedProofMedia({
   const text = caption?.trim() || artifact.description?.trim() || artifact.title;
   const olderLine = proofRecordedBeforeRequestLine(readProofProvenance(artifact.metadata));
   const mediaHeight = compact ? "max-h-[300px]" : "max-h-[440px]";
+  const copySource = useProofFileSource(artifact);
   // The computer rests or is gone: the copy it saved before it rested, read from the account.
   const saved = useSavedChatProof(artifact.id, failed && fallback == null);
 
@@ -224,11 +227,30 @@ function CitedProofMedia({
       attachPath: preview && !failed ? proofAttachPath(artifact, scope.rootPath, image) : null,
     })
     : null;
+  // By the caption: the media's top corner holds the thread's own actions.
+  const captionLine = (
+    <span className="flex min-w-0 items-start gap-1.5">
+      <span className="block min-w-0 font-sans text-[length:calc(var(--chat-font-size)*11.5/14)] not-italic leading-5 text-fg/70">
+        {text}
+      </span>
+      {copySource && preview && !failed ? (
+        <button
+          type="button"
+          title="Copy file"
+          aria-label={`Copy file ${text}`}
+          onClick={() => void runFileCopy(copySource)}
+          className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted-fg/70 opacity-0 transition-opacity hover:text-fg focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-violet-300/45 group-hover/proof:opacity-100"
+        >
+          <Clipboard size={12} aria-hidden />
+        </button>
+      ) : null}
+    </span>
+  );
   return (
     <span
       ref={containerRef}
       data-proof-citation={artifact.id}
-      className="block min-w-0"
+      className="group/proof block min-w-0"
       {...mediaAttributes}
     >
       {held ? (
@@ -276,15 +298,9 @@ function CitedProofMedia({
         <CitationPlaceholder>{`${text} (${artifact.kind.replace(/_/g, " ")}) cannot show inline. It is in the proof drawer.`}</CitationPlaceholder>
       ) : null}
       {preview && video ? (
-        <DemoChapters metadata={artifact.metadata} videoRef={videoRef}>
-          <span className="block min-w-0 font-sans text-[length:calc(var(--chat-font-size)*11.5/14)] not-italic leading-5 text-fg/70">
-            {text}
-          </span>
-        </DemoChapters>
+        <DemoChapters metadata={artifact.metadata} videoRef={videoRef}>{captionLine}</DemoChapters>
       ) : (
-        <span className="mt-1.5 block min-w-0 font-sans text-[length:calc(var(--chat-font-size)*11.5/14)] not-italic leading-5 text-fg/70">
-          {text}
-        </span>
+        <span className="mt-1.5 block min-w-0">{captionLine}</span>
       )}
       {/* The one provenance fact worth a line in an answer: a video older than the request. */}
       {olderLine ? (

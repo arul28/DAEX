@@ -3805,10 +3805,11 @@ function workCopyOwner(session: SessionState): string {
   return owner;
 }
 
-function workCopyPreparingError(machineName: string | null): JsonRpcError {
+/** `machineName`: this computer, where the copy is made; never the one the chat runs on. */
+function workCopyPreparingError(machineName: string): JsonRpcError {
   return new JsonRpcError(
     JsonRpcErrorCode.invalidRequest,
-    `The copy of this chat's code on ${machineName?.trim() || "this machine"} is still being made (the first command `
+    `The copy of this chat's code on ${machineName} is still being made (the first command `
     + "fetches the commit and checks it out, which can take a few minutes). It goes on there; run the command again in a minute.",
     { code: "work_copy_preparing", retryable: true },
   );
@@ -3849,7 +3850,10 @@ async function prepareCallerWorkCopy(
     if (error instanceof RemoteWorkError) throw new JsonRpcError(JsonRpcErrorCode.invalidParams, error.message, { code: error.code });
     throw error;
   }
-  if ("preparing" in answer) throw workCopyPreparingError(machineName);
+  if ("preparing" in answer) {
+    const { thisMachineDisplayName } = await import("./services/sync/deviceRegistryService");
+    throw workCopyPreparingError((await thisMachineDisplayName().catch(() => null))?.trim() || "that computer");
+  }
   return { owner, laneId, prepared: answer.prepared };
 }
 
@@ -9493,6 +9497,10 @@ async function runTool(args: {
     // The person's own switch in the app is their pick for this chat too.
     if (domain === "chat" && action === "setDeviceSource" && mayUseUserOnlyActions(session) && !dispatchArgsList && !hasScalarArg) {
       runtime.agentChatService?.notePersonDeviceChoice(scopedObjectArgs as unknown as ChatSetDeviceSourceArgs);
+    } else if (domain === "chat" && action === "setDeviceSource" && !dispatchArgsList && !hasScalarArg) {
+      // An agent's choice never wins over the person's pick, so it hears that
+      // here, not from the next command it runs.
+      await runtime.agentChatService?.refuseDeviceChoiceAgainstPick(scopedObjectArgs as unknown as ChatSetDeviceSourceArgs);
     }
     // The person picked another computer for this kind of work: it doesn't run
     // here. A call from another computer's chat was checked by its own brain.

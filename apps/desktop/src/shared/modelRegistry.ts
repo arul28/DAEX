@@ -148,10 +148,15 @@ export type ModelDescriptor = {
   openCodeVariantKeys?: Record<string, string>;
   /**
    * The audio, video and PDF input this OpenCode model takes, from OpenCode's
-   * `capabilities.input`. Absent when OpenCode was never asked; then a file
+   * `capabilities.input`. Absent when OpenCode was never asked; then a PDF
    * goes as a file part and OpenCode decides.
    */
   openCodeMediaInput?: AttachmentMediaKind[];
+  /**
+   * The audio MIME types OpenCode sends this model as sound. Absent when it
+   * sends none, also for a model that lists audio (`openCodeAudioTypes`).
+   */
+  openCodeAudioTypes?: string[];
   /**
    * Non-image media input this Codex model takes natively (e.g. `["audio"]`
    * for GPT-6.3 Astra's `localAudio` input). Live `model/list` `inputModalities`
@@ -1573,9 +1578,11 @@ export const MODEL_REGISTRY: ModelDescriptor[] = [
   // given an effort it does not accept. Verified on 1.5.27 from the entry
   // call's own catalog (`models.availableModels`): Neon and Hydrogen take
   // low/medium/high/xhigh, Carbon and Claude Opus/Sonnet 5.5 stop at high,
-  // and the Orchestrators take none.
+  // and the Orchestrators take none. Helium's levels: a signed-in
+  // `session/new` on 1.6.4.
   antigravityRow("gemini-4-neon", "antigravity-gemini-4-neon", "Gemini 4 Neon", ["low", "medium", "high", "xhigh"]),
   antigravityRow("gemini-4-carbon", "antigravity-gemini-4-carbon", "Gemini 4 Carbon", ["low", "medium", "high"]),
+  antigravityRow("gemini-helium", "antigravity-gemini-helium", "Gemini Helium", ["low", "medium", "high", "xhigh"]),
   antigravityRow("gemini-4-hydrogen", "antigravity-gemini-4-hydrogen", "Gemini 4 Hydrogen", ["low", "medium", "high", "xhigh"]),
   antigravityRow("gemini-pro-orchestrator-neon", "antigravity-orchestrator-neon", "Orchestrator (Neon)"),
   antigravityRow("gemini-pro-orchestrator", "antigravity-orchestrator-carbon", "Orchestrator (Carbon)"),

@@ -63,6 +63,7 @@ import { claimAppZoomCommands } from "../../lib/appZoomCommands";
 import {
   ADE_OPEN_BUILT_IN_BROWSER_EVENT,
   getLinkOpenMode,
+  getLinkOpenModePin,
   openExternalUrl,
   refreshLinkOpenMode,
   remoteMachineForLoopbackLink,
@@ -2388,8 +2389,9 @@ export function ChatBuiltInBrowserPanel({
     void (async () => {
       const config = window.ade?.projectConfig;
       if (!config) throw new Error(`This ${BRAND.NAME} build cannot save the link preference.`);
-      // The preference is the browser machine's local config.
-      const configPin = requireChatPin(runtimePinRef.current);
+      // Saved where the router reads it: this computer's copy, also while the
+      // browser is on another one. With no copy here, the browser's machine.
+      const configPin = getLinkOpenModePin() ?? requireChatPin(runtimePinRef.current);
       const snapshot = await config.get(configPin);
       await config.save({
         shared: snapshot.shared,

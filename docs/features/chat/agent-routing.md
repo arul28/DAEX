@@ -357,7 +357,21 @@ bypassPermissions`; `auto` uses the SDK's automatic gate. Changes mid-session vi
   DAEX's word for Auto: it goes out as `on-request` plus
   `approvalsReviewer: "auto_review"`. Leaving Auto sets the thread's reviewer
   back to `user`, unless the person's Codex config chose `auto_review`
-  (`codexTurnReviewerArgs`).
+  (`codexTurnReviewerArgs`). Codex 0.180 makes that reviewer its default for
+  `on-request` + `workspace-write`, so outside Auto (in `config-toml` too) DAEX
+  also names `user` on `thread/start`, and passes `-c approvals_reviewer=user`
+  to terminals and background `codex exec` runs (`codexPersonReviewerArgs`),
+  again unless the config names another reviewer. Those two read only the
+  person's own `config.toml`: DAEX trusts every lane for a terminal, so a
+  repository's `.codex/config.toml` must not hand approvals away there.
+- Codex starts a goal's turns and its queued messages itself, so DAEX puts the
+  mode on the thread (`thread/settings/update`, `syncCodexThreadPolicy`) after
+  each resume and each mode change, and before it sets or resumes a goal. When
+  Codex refuses it, a running goal pauses. A turn in `config-toml` names no
+  mode, so the same update carries what Codex picks from the config: a
+  throwaway thread says it (`readCodexConfigModePolicy`), because `config/read`
+  answers null for a key nobody set. A `[permissions]` profile goes back by its
+  name (`permissions`), never as the `sandbox` next to it: that is a wider copy.
 - **Network** is on in every chat mode (`sandboxPolicy.networkAccess: true`,
   `codexTurnSandboxPolicy`) and in terminal Default/Edit; terminal Plan stays
   offline.

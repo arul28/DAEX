@@ -2031,9 +2031,10 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
                                                     Every device this chat can use, on every machine
     $ daex devices use <kind>@<machine|here> | current
                                                     Pick the machine this chat's iPhone, Android, screen or app runs on
-    $ daex devices ask ios|android|mac [--change] [--why "<reason>"]
+    $ daex devices ask ios|android|mac [--change] [--why "<reason>"] [--recommend <machine|here|cloud>]
                                                     Ask the user where that work runs. Answers at once with their saved pick;
-                                                    --change asks for another place when that one can't do it
+                                                    --change asks for another place when that one can't do it;
+                                                    --recommend highlights the place you suggest
     $ daex new chat --mode chat|cli --provider <p> --model <id> --prompt "fix"
                                                     Start a ${BRAND.NAME} Work chat or tracked CLI session (from an agent: a subagent)
     $ daex desktop                                  Launch the installed ${BRAND.NAME} desktop app
@@ -3048,7 +3049,7 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
     $ daex projects add /path/to/project --display-name Clicker
                                                     Rename a project in place: its folder, id and lanes stay.
                                                     With a git origin, every computer on your account shows the name
-    $ daex projects add <path|project-id> --account Put this computer's project on your ${BRAND.NAME} account (GitHub origin needed).
+    $ daex projects add <path|project-id> --account Put this computer's project on your ${BRAND.NAME} account (GitHub or ${BRAND.NAME}-hosted origin needed).
                                                     Safe to repeat; a removed project comes back. Needs \`daex login\` on this computer
     $ daex projects clone owner/repo [--path <folder>] [--name <dir>] [--display-name <name>] [--no-account]
                                                     Clone a GitHub repository or DAEX private URL with the target computer's sign-in

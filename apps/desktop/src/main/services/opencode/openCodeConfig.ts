@@ -57,7 +57,10 @@ type OpenCodePermissionAction =
   | "skill"
   | "opencode_worktree_create"
   | "opencode_worktree_list"
-  | "opencode_session_move";
+  | "opencode_session_move"
+  | "opencode_session_create"
+  | "opencode_session_prompt"
+  | "opencode_session_interrupt";
 
 export type OpenCodePermissionRule = {
   action: OpenCodePermissionAction;
@@ -128,11 +131,19 @@ const rule = (action: OpenCodePermissionAction, effect: PermissionEffect, resour
  * worktree's path, relative to the session directory, so denying `edit` on
  * `.` keeps a chat from removing its own lane without touching file edits,
  * whose resources are file paths.
+ *
+ * The `create` and `prompt` session tools (2.6.0) and `interrupt` reach any
+ * session on the server and ask no permission. Lane chats share one server, so
+ * a Plan or Edit chat could have a Full access chat act for it, start a session
+ * in a folder DAEX cannot show or stop, or stop another chat (2.6.7 binary).
  */
 export const OPENCODE_LANE_GUARD_RULES: readonly OpenCodePermissionRule[] = [
   { action: "opencode_worktree_create", resource: "*", effect: "deny" },
   { action: "opencode_worktree_list", resource: "*", effect: "deny" },
   { action: "opencode_session_move", resource: "*", effect: "deny" },
+  { action: "opencode_session_create", resource: "*", effect: "deny" },
+  { action: "opencode_session_prompt", resource: "*", effect: "deny" },
+  { action: "opencode_session_interrupt", resource: "*", effect: "deny" },
   { action: "edit", resource: ".", effect: "deny" },
 ];
 
@@ -141,7 +152,7 @@ export const OPENCODE_LANE_GUARD_RULES: readonly OpenCodePermissionRule[] = [
  * `* allow` cannot re-open it). OpenCode evaluates the last match, after its own
  * base policy (`* allow`, then asks for external directories and `.env` reads)
  * and its managed-directory allows, so these rules only state what ADE changes.
- * Full access is `* allow` alone: no lane guard, so worktree and session-move
+ * Full access is `* allow` alone: no lane guard, so worktree and session
  * tools work there as they do in the user's own OpenCode.
  */
 export function buildOpenCodePermissions(mode: PermissionMode | "helper"): OpenCodePermissionRule[] {

@@ -71,6 +71,8 @@ export function openCodeZenFallbackReason(
   options?: { isRateLimitCapped?: boolean },
 ): OpenCodeZenFallbackReason | null {
   if (options?.isRateLimitCapped) return "rate_limit";
+  // OpenCode Go is active, so OpenCode refuses every free model, not only this one.
+  if ((error as { type?: unknown } | null)?.type === "provider.go-active") return null;
   const usageLimit = openCodeUsageLimit(error);
   if (usageLimit?.kind === "free-allowance") return "rate_limit";
   const status = statusCodeOf(error);

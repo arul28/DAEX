@@ -143,7 +143,9 @@ export async function runKimiTask(args: ProviderTaskRunnerArgs): Promise<Provide
     const cliArgs: string[] = [];
     const model = resolveKimiCliModelForLaunch(args.descriptor.providerModelId);
     if (model) cliArgs.push("--model", model);
-    cliArgs.push("--agent-file", agentPath, "--output-format", "text", "--prompt", combinedPrompt);
+    // One argument: Kimi 2.11 made the value optional, so a separate prompt that
+    // starts with a dash is read as a flag. 2.10.0 takes this form too.
+    cliArgs.push("--agent-file", agentPath, "--output-format", "text", `--prompt=${combinedPrompt}`);
     const resolved = await requirePinnedProviderExecutable("kimi", () => resolveKimiExecutable());
     return await runAcpOneShotTask(args, { provider: "kimi", resolved, argv: cliArgs, providerLabel: "Kimi" });
   } finally {

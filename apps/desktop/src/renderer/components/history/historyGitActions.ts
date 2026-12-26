@@ -3,6 +3,8 @@ import { githubRepoRefFromRemoteUrl } from "../../../shared/githubRemote";
 import { confirmDialog, promptDialog } from "../ui/dialog/confirm";
 import { trackPendingLaneCreate } from "../../lib/pendingLaneCreates";
 import { selectActiveProjectStateKey, useAppStore } from "../../state/appStore";
+import { requestCrossMachineLanesForMachine } from "../../state/crossMachineLanes";
+import { laneTabPath } from "../../lib/laneNavigation";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
 
@@ -95,12 +97,13 @@ function validateBranchName(name: string): string | null {
   return null;
 }
 
-function laneCommitDeepLink(laneId: string, commitSha: string): string {
+function laneCommitDeepLink(laneId: string, machineId: string | null, commitSha: string): string {
   const params = new URLSearchParams({
     laneId,
     focus: "single",
     commitSha,
   });
+  if (machineId) params.set("machineId", machineId);
   return `/lanes?${params.toString()}`;
 }
 
@@ -196,23 +199,12 @@ export function buildCommitContextActions(args: {
   hasWorktree: boolean;
   /** When false, commit is visible via shared object db but not on this lane's branch history. */
   commitOnLaneHistory?: boolean;
-  /**
-   * Set when the lane lives on another machine. Its commits are read from
-   * there, but every action here runs on this machine's runtime, so only the
-   * copy-from-the-row actions stay enabled.
-   */
-  remoteMachineName?: string | null;
   /** False when the project has no GitHub remote (hides dead-end GitHub links). */
   hasGithubOrigin?: boolean;
+  /** The lane has its own DAEX Cloud computer, which holds that one lane. */
+  onCloudLaneComputer?: boolean;
 }): HistoryGitAction[] {
-  const { commit, isHead, hasWorktree, commitOnLaneHistory = true, remoteMachineName = null, hasGithubOrigin = true } = args;
-  if (remoteMachineName) {
-    const reason = `This lane is on ${remoteMachineName}; open it in Lanes to act on it`;
-    return buildCommitContextActions({ commit, isHead, hasWorktree: false }).map((action) =>
-      action.id === "copy_sha" || action.id === "copy_subject"
-        ? action
-        : { ...action, disabled: true, disabledReason: reason });
-  }
+  const { commit, isHead, hasWorktree, commitOnLaneHistory = true, hasGithubOrigin = true, onCloudLaneComputer = false } = args;
   const baseDisabled = !hasWorktree;
   const baseReason = baseDisabled ? "Lane worktree is missing" : undefined;
   const laneHistoryDisabled = hasWorktree && !commitOnLaneHistory;
@@ -238,8 +230,8 @@ export function buildCommitContextActions(args: {
     {
       id: "create_lane",
       label: "Create lane here",
-      disabled: gitMutationDisabled,
-      disabledReason: gitMutationReason,
+      disabled: gitMutationDisabled || onCloudLaneComputer,
+      disabledReason: gitMutationReason ?? (onCloudLaneComputer ? `A ${BRAND.CLOUD_NAME} computer holds one lane` : undefined),
     },
     {
       id: "create_tag",
@@ -311,12 +303,14 @@ export async function runHistoryGitAction(args: {
   laneId: string;
   /** The lane's machine: every git call of the action goes there. */
   pin: OpenProjectBinding;
+  /** That machine in a lane link, when it is not the tab's own. */
+  machineId?: string | null;
   commit: GitCommitSummary;
   onNotice?: (message: string) => void;
   onError?: (message: string) => void;
   navigate?: (path: string) => void;
 }): Promise<void> {
-  const { actionId, laneId, pin, commit, onNotice, onError, navigate } = args;
+  const { actionId, laneId, pin, machineId = null, commit, onNotice, onError, navigate } = args;
 
   try {
     switch (actionId) {
@@ -349,7 +343,7 @@ export async function runHistoryGitAction(args: {
         await copyCommitPatch({ laneId, pin, commit, onNotice });
         return;
       case "checkout":
-        navigate?.(laneCommitDeepLink(laneId, commit.sha));
+        navigate?.(laneCommitDeepLink(laneId, machineId, commit.sha));
         return;
       case "create_branch": {
         const branchName = await promptDialog({ title: `Create branch at ${commit.shortSha}`, confirmLabel: "Create" });
@@ -398,7 +392,9 @@ export async function runHistoryGitAction(args: {
           }, pin),
         );
         onNotice?.(`Created lane ${lane.name}`);
-        navigate?.(`/lanes?laneId=${encodeURIComponent(lane.id)}`);
+        // The tab learns of a lane on another machine from that machine's list.
+        if (machineId) requestCrossMachineLanesForMachine(machineId);
+        navigate?.(laneTabPath(lane.id, machineId));
         return;
       }
       case "create_tag": {
@@ -450,7 +446,7 @@ export async function runHistoryGitAction(args: {
       case "open_lane_git":
       case "compare_parent":
       case "view_files":
-        navigate?.(laneCommitDeepLink(laneId, commit.sha));
+        navigate?.(laneCommitDeepLink(laneId, machineId, commit.sha));
         return;
       default:
         return;

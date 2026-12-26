@@ -38,7 +38,8 @@ import { settingsRouteFor } from "../settingsManifest";
 import { accountBalanceIssueRoute } from "../../app/AccountBalanceIndicator";
 import { isAdeAvailable } from "../../../lib/adeAvailability";
 import { isDegradedSyncSnapshot } from "../../../lib/localSyncStatusReader";
-import { onlineCopyPin, settingsCopyScope, useProjectCopyPage, useThisComputerCopyPin } from "../ProjectCopyScope";
+import { githubStatusPin, onlineCopyPin, settingsCopyScope, useAccountProjectPage, useProjectCopyPage } from "../ProjectCopyScope";
+import { useThisComputerCopyPin } from "../../../state/repositoryScope";
 import { BRAND } from "../../../../shared/brand";
 import { isStoppedByCanary } from "../../remoteTargets/canaryFleetUpdate";
 
@@ -728,7 +729,8 @@ function linearItems(linear: LinearConnectionStatus | null): AttentionItem[] {
     id: "linear-auth",
     severity: "warning",
     title: "Linear isn't connected",
-    detail: `${BRAND.NAME} has a Linear sign-in for this project, but Linear refused it.`,
+    // The reason as it was read: Linear refused it, or it could not be reached.
+    detail: linear.message?.trim() || `${BRAND.NAME} has a Linear sign-in for this project, but Linear refused it.`,
     where: "Integrations",
     route: settingsRouteFor("integrations.linear"),
   }];
@@ -808,7 +810,10 @@ export function attentionAgentPrompt(items: readonly AttentionItem[], projectRoo
 export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
   // Only a copy whose computer is online: an offline one is not called.
   const locationPin = onlineCopyPin(useProjectCopyPage(settingsCopyScope("location"), hasProject));
-  const integrationsPin = onlineCopyPin(useProjectCopyPage(settingsCopyScope("integrations"), hasProject));
+  const integrationsCopyPin = onlineCopyPin(useProjectCopyPage(settingsCopyScope("integrations"), hasProject));
+  // With no copy online the account still answers for Linear and Jira, as on their pages.
+  const accountPin = useAccountProjectPage(hasProject)?.pin ?? null;
+  const integrationsPin = integrationsCopyPin ?? accountPin;
   const thisComputerPin = useThisComputerCopyPin(hasProject);
   const projectPin = hasProject ? locationPin : null;
   const connectionsPin = hasProject ? integrationsPin : null;
@@ -843,6 +848,7 @@ export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
     if (opts.force) setChecking(true);
     const ade = window.ade;
     const { projectPin: reportPin, connectionsPin: githubPin, providersPin: aiPin } = pinsRef.current;
+    const gitHubStatusPin = githubStatusPin(githubPin);
     // A different computer's copy: its answers never show under the new one,
     // and a failure there never keeps the old copy's answer.
     const pinKeys = { project: reportPin?.key ?? null, connections: githubPin?.key ?? null, providers: aiPin?.key ?? null };
@@ -918,7 +924,7 @@ export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
         if (isDegradedSyncSnapshot(snapshot)) throw new Error(snapshot.degradedReason);
         return snapshot;
       } : null),
-      track("github", "GitHub", githubPin && ade.github?.getStatus ? () => ade.github.getStatus({}, githubPin) : null),
+      track("github", "GitHub", gitHubStatusPin && ade.github?.getStatus ? () => ade.github.getStatus({}, gitHubStatusPin) : null),
       // Only for the providers you switched off on the computer `ai.getStatus`
       // reads; without it they show, and the list says it couldn't check.
       track("projectConfig", "provider settings", aiPin && ade.projectConfig?.get ? () => ade.projectConfig.get(aiPin) : null),

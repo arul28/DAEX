@@ -1,9 +1,10 @@
 /**
  * Qwen Code dialect. `qwen --acp`, npm package `@qwen-code/qwen-code`.
  *
- * Live handshakes on 0.29.1 and 0.29.10 are identical apart from the
- * version string: `loadSession`, session list/resume, image + audio prompts,
- * MCP http/sse, `session/set_config_option` for mode/model/reasoning_effort.
+ * Live handshakes on 0.29.1, 0.29.10 and 0.32.0 agree on `loadSession`,
+ * session list/resume, image + audio prompts, MCP http/sse and
+ * `session/set_config_option` for mode/model/reasoning_effort. 0.32.0 adds
+ * session close, delete and fork and `_meta.automaticMemory`; ADE uses none.
  * Slash via `available_commands_update`. The 0.24.0 handshake captured earlier
  * had the same shape. 0.28.7 resumes and loads a 0.25.0 session in the same
  * home, and its `session/new` adds a `workflow_mode` option and a
@@ -12,11 +13,10 @@
  * app host is not sent on purpose: ACP has no `ui://` resource read and app
  * tool calls need Qwen's private parent secret (`PROVIDER_MEDIA.qwen.mcpApps`).
  *
- * None of 0.22.3, 0.25.0 and 0.28.7 advertises `session/close`, and a dummy
- * `session/close` is -32601 on all. Ending a chat therefore ends the process
- * (one process per session), using the private-process posture required by
- * this dialect. Qwen follows the handshake so leaked agent sessions cannot pile
- * up in a pooled process. Before the kill DAEX sends Qwen's own extension
+ * `session/close` exists since 0.30.8; up to 0.29.10 a dummy one is -32601.
+ * Ending a chat ends the process on every build (one process per session),
+ * using the private-process posture required by this dialect. Qwen follows the
+ * handshake so leaked agent sessions cannot pile up in a pooled process. Before the kill DAEX sends Qwen's own extension
  * close, `qwen/control/session/close` (0.29.1), so the session is saved
  * (`closeBeforeKill`); a build without it answers -32601 and is killed anyway.
  *
@@ -59,8 +59,8 @@
  * advertises the `model` option with the suffixed ids of the models in Qwen's
  * settings. `session/set_config_option` takes the suffixed id and the bare id
  * (`gpt-5.5`) alike. A model that is not configured for the auth type is
- * -32603 `Model '<id>' not found for authType 'openai'`, and the session stays
- * on its model. The coordinator matches ADE's id against the advertised ids
+ * -32602 `Model '<id>' not found for authType 'openai'` (0.29.10 and 0.32.0),
+ * and the session stays on its model. The coordinator matches ADE's id against the advertised ids
  * with `qwenModelIdFromAgent`, sends the advertised id, and sends nothing for
  * a model Qwen does not offer. An unknown `reasoning_effort` value is -32602.
  */
@@ -226,8 +226,8 @@ export const QWEN_MID_TURN_SEND_NOW_METHOD = "craft/midTurnSendNow";
 /**
  * Qwen 0.29.1's own session close (`acpAgent.ts` `sessionClose`,
  * `closeStoredSession`): `{ sessionId }` flushes the session's recording and
- * disposes it, answering `{ sessionId, closed }`. It is an extension method;
- * Qwen still advertises no ACP `session/close`.
+ * disposes it, answering `{ sessionId, closed }`. It is an extension method,
+ * the same on 0.32.0, which also has ACP's own `session/close`.
  */
 export const QWEN_SESSION_CLOSE_METHOD = "qwen/control/session/close";
 
@@ -416,7 +416,8 @@ export const qwenDialect = defineAcpDialect({
   // `craft/drainMidTurnQueue { sessionId, promptId?, userInputOnly?,
   // todoStopGuardWatchQueuedPrompt? }` after each tool batch, answered with
   // `{ items: [{ content: ContentBlock[], displayText }] }` (or `{ messages:
-  // string[] }`) within 2 s, and it prefixes each one "[User message received
+  // string[] }`; 0.29.10 also reads `hasQueuedPrompt`, 0.32.0 does not)
+  // within 2 s, and it prefixes each one "[User message received
   // during tool execution]" (`parseMidTurnDrainResponse`, acpAgent chunk). A
   // -32601, which DAEX used to answer, turns the drain off for the session. A
   // message typed after the turn's last tool call is not asked for, so it goes
@@ -462,7 +463,7 @@ export const qwenDialect = defineAcpDialect({
     "OPENAI_API_KEY",
     "DASHSCOPE_API_KEY",
   ],
-  // 0.22.3/0.24.0/0.25.0/0.28.7 have no `session/close`. A process may never be shared.
+  // Builds before 0.30.8 have no `session/close`. A process may never be shared.
   oneProcessPerSession: true,
   // 0.29.1's own close saves the session before the process is killed.
   closeBeforeKill: ({ sessionId }) => ({ method: QWEN_SESSION_CLOSE_METHOD, params: { sessionId } }),

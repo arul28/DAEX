@@ -2,7 +2,7 @@
 // these pin the rules that make a skip safe, not today's file lists.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { JOBS, SUITES, everythingReason, plan } from "./ci-scope.mjs";
+import { JOBS, SUITES, everythingReason, fullPlan, plan } from "./ci-scope.mjs";
 
 const REPO = {
   "apps/desktop/vitest.config.ts": "",
@@ -21,6 +21,7 @@ const REPO = {
   "apps/account-directory/src/index.ts": 'import type { Wire } from "../../desktop/src/shared/wire";',
   "apps/account-directory/package.json": '{"scripts":{"typecheck":"node ../../scripts/run-sized.mjs tsc"}}',
   "apps/ios/ADE/App.swift": "",
+  "apps/web/src/site.ts": 'import { NAME } from "../../desktop/src/shared/names";',
   "scripts/run-sized.mjs": "",
   "docs/guide.md": "",
 };
@@ -59,12 +60,27 @@ test("an iPhone or docs change skips every skippable job", () => {
   assert.deepEqual(planFor("apps/ios/ADE/App.swift", "docs/guide.md").skip.sort(), all);
 });
 
+test("the site builds in packages for direct and shared changes, independent of the desktop build", () => {
+  const { skip } = planFor("apps/web/src/site.ts");
+  assert.ok(skip.includes("build") && !skip.includes("packages"));
+  const shared = planFor("apps/desktop/src/shared/names.ts").skip;
+  assert.ok(!shared.includes("build") && !shared.includes("packages"));
+});
+
+test("even an unscoped PR runs every check but leaves cache writes to main", () => {
+  assert.deepEqual(fullPlan().skip, []);
+  assert.deepEqual(fullPlan({ warmCaches: false }), { ...fullPlan(), skip: ["install"] });
+});
+
 test("whatever all checks stand on, and whatever is unknown, runs everything", () => {
   for (const file of [".github/workflows/ci.yml", ".github/actions/x/action.yml", "scripts/ci/x.sh", "package-lock.json", "apps/desktop/package.json", "apps/desktop/tsconfig.json", "new-place/file.ts"]) {
     assert.ok(everythingReason(["docs/guide.md", file]), file);
   }
   assert.ok(everythingReason([]));
   assert.equal(everythingReason(["docs/guide.md", "apps/desktop/src/a.ts"]), null);
+  assert.equal(everythingReason(["guides/example.mdx", "media/diagram.svg", "docs.json"]), null);
+  assert.ok(everythingReason(["guides/example.ts"]));
+  assert.ok(everythingReason(["new-place/example.mdx"]));
 });
 
 test("a helper that a package.json script runs reaches the jobs of that package", () => {
@@ -74,6 +90,13 @@ test("a helper that a package.json script runs reaches the jobs of that package"
 test("the runtime-binaries label keeps the runtime build, whatever changed", () => {
   const repo = { files: Object.keys(REPO), read: (file) => REPO[file], durationsOf: () => new Map() };
   const { skip } = plan(["docs/guide.md"], repo, ["runtime-binaries"]);
-  assert.ok(!skip.includes("runtime-binaries-gate") && !skip.includes("build-runtime-binaries"));
+  assert.ok(!skip.includes("build-runtime-binaries"));
+  assert.ok(skip.includes("native-helpers"));
   assert.ok(skip.includes("build"));
+});
+
+test("a native helper change selects helpers independently of runtime packaging", () => {
+  const { skip } = planFor("apps/desktop/native/ADEDesktopDriverWin/src/capture.cpp");
+  assert.ok(!skip.includes("native-helpers"));
+  assert.ok(skip.includes("build-runtime-binaries"));
 });

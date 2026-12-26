@@ -184,7 +184,10 @@ first variable (`feature/<8 hex>`), else `daex/`.
 
 Stored per account and repository. Signed out, or with no Git remote, they are
 saved on this computer and move to the account later
-(`projectNewLaneSettings.ts`): start, branch pattern, template. `daex lanes defaults --text` shows
+(`projectNewLaneSettings.ts`): start, branch pattern, template. A repository with
+several proved addresses (a rename, or Publish to GitHub) has them under each one:
+a save writes all, and after a sync the newest choice moves to the current address
+(`settleNewLaneRows`; templates are joined). `daex lanes defaults --text` shows
 them; `daex lanes defaults set --from <branch>` / `--branch-pattern` /
 `--branch-var <name>=<source>[:<detail>]` / `--branch-vars-json` /
 `--branch-fallback` change them. `daex lanes rename-branch <lane> <branch>`

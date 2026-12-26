@@ -199,6 +199,15 @@ export class SyncPortForwardClient {
     }
   }
 
+  /** Stops one forward's listener. A connection still open on it ends on its own. */
+  async closeForward(remoteHostValue: string, remotePortValue: number): Promise<void> {
+    const key = forwardKey(normalizeRemoteHost(remoteHostValue), normalizeRemotePort(remotePortValue));
+    const pending = this.forwards.get(key);
+    if (!pending) return;
+    this.forwards.delete(key);
+    (await pending.catch(() => null))?.server.close();
+  }
+
   dispose(notifyRemote = true): void {
     if (this.disposed) return;
     this.disposed = true;

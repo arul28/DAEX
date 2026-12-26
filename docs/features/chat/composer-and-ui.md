@@ -1170,6 +1170,12 @@ behind it declines it like any card.
 
 ### Private secret card
 
+In the composer, **Add secret** checks the name again on the computer saving
+the secret. **Save** can only create a new entry. For a name already in use,
+**Use existing** inserts just the name into the draft. **Replace value** needs
+an explicit click. If the computer cannot check the name, retry the check or
+choose **Save or replace** to allow an overwrite.
+
 Agents never ask for a secret in chat. `daex secrets request NAME --reason "…"
 [--generate] [--timeout 30m]` (`project_secret.request`) shows a card with a
 password field; the value saves to the project's secrets and the agent sees only
@@ -1189,11 +1195,25 @@ the name.
 `daex integrations connect <provider> --reason "…"`
 (`integration_connect.request`) for GitHub, Linear, Jira or App Store Connect
 ([app-store-connect.md](../onboarding-and-settings/app-store-connect.md)). Methods in
-`shared/integrationConnect.ts`; browser sign-in only when the chat's machine is
-the computer in front of the person. Keys are verified with the provider first
-(`integrationConnectAdapters.ts`) and saved in `beforeAccept`
-(`requestIntegrationConnect`). User-only. `daex integrations status` lists
-connections, never credentials.
+`shared/integrationConnect.ts`; browser sign-in in the desktop app, also for a
+chat on another computer, and in DAEX Web (`linearBrowserSignInAvailable`).
+
+The card wears the integration's color (`.ade-icc-connect`, `promptCard.css`).
+While a sign-in runs it shows only that: what to do on the page, GitHub's code,
+**Open again**, **Copy link** (not for Linear in DAEX Web, whose answer comes
+back to the same browser) and **Cancel**; Escape cancels first, then says not now.
+A sign-in that ends never takes the focus from another part of the app. The last
+line says where the credential goes: the host's `savedNote` when it stays on one
+computer, else `savedWhere`.
+
+Apple ID sign-in runs on the
+computer in front of the person and saves to the account, so a chat on another
+computer offers it when both have the same account (`signInAccount`); that
+computer then reads the account again for up to 10 s before it answers. Local
+asc login only when the chat runs on the computer in front of the person. Keys are verified
+with the provider first (`integrationConnectAdapters.ts`) and saved in
+`beforeAccept` (`requestIntegrationConnect`). User-only. `daex integrations
+status` lists connections, never credentials.
 
 ### Approval vs question
 

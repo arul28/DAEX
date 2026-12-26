@@ -287,10 +287,13 @@ export function CommandPalette({
   open,
   onOpenChange,
   intent = "default",
+  repoUrl,
 }: {
   open: boolean;
   onOpenChange: (v: boolean) => void;
   intent?: CommandPaletteIntent;
+  /** The repository that the "project-clone" intent starts with. */
+  repoUrl?: string;
 }) {
   // The palette lists settings, so it has to agree with the settings page about
   // which ones exist. On web that depends on whether a project tab is bound —
@@ -321,6 +324,7 @@ export function CommandPalette({
       open={open}
       onOpenChange={onOpenChange}
       intent={intent}
+      repoUrl={repoUrl}
       onExitComplete={handleExitComplete}
     />
   );
@@ -330,11 +334,13 @@ function CommandPaletteBody({
   open,
   onOpenChange,
   intent = "default",
+  repoUrl,
   onExitComplete,
 }: {
   open: boolean;
   onOpenChange: (v: boolean) => void;
   intent?: CommandPaletteIntent;
+  repoUrl?: string;
   onExitComplete: () => void;
 }) {
   const location = useLocation();
@@ -2660,6 +2666,7 @@ function CommandPaletteBody({
                       createProjectForm(() => (addFlowEnteredDirectly ? onOpenChange(false) : setMode("project-add")))
                     ) : mode === "project-clone" ? (
                       <AddProjectForm
+                        initialUrl={repoUrl}
                         initialMachineIds={
                           selectedProjectLocation
                             ? [

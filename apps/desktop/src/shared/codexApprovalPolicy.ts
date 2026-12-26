@@ -4,7 +4,7 @@ import type { AgentChatCodexApprovalPolicy } from "./types/chat";
  * What each Codex interface accepts as an approval policy. The three disagree,
  * and each refuses the whole request (or exits) on a value it does not know,
  * so every value ADE sends to Codex goes through the function for its
- * interface. Checked against the pinned Codex 0.167.0:
+ * interface. Checked against the pinned Codex 0.180.0:
  *
  * | Interface                        | Accepts                                  | Refuses      |
  * | -------------------------------- | ---------------------------------------- | ------------ |
@@ -38,3 +38,6 @@ export function codexConfigApprovalPolicy(
 
 /** The `-c` override that hands a Codex CLI's approvals to its reviewer. */
 export const CODEX_CLI_AUTO_REVIEW_ARGS: readonly string[] = ["-c", "approvals_reviewer=auto_review"];
+
+/** The `-c` override that keeps them with the person; who gets it: `codexPersonReviewerArgs`. */
+export const CODEX_CLI_USER_REVIEW_ARGS: readonly string[] = ["-c", "approvals_reviewer=user"];

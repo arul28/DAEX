@@ -157,7 +157,7 @@ function providerSignals(tool: string, env: NodeJS.ProcessEnv, home: string, pla
       // login is auth.json in Cursor's per-platform config dir.
       const configDir = env.CURSOR_CONFIG_DIR?.trim() ? path.resolve(env.CURSOR_CONFIG_DIR.trim()) : path.join(home, ".cursor");
       return onPath("cursor-agent", env)
-        || hasEnv(env, ["CURSOR_API_KEY"])
+        || hasEnv(env, ["CURSOR_API_KEY", "CURSOR_API_KEY_FILE"])
         || exists(path.join(configDir, "cli-config.json"))
         || exists(cursorAuthFile(env, home, platform));
     }

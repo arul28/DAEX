@@ -1873,6 +1873,7 @@ export function buildTrackedCliLaunchCommand(args: {
 
   if (args.provider === "antigravity") {
     const commandArgs: string[] = [
+      ANTIGRAVITY_NO_SERVER_ARG,
       ...antigravityModelFlags(modelForLaunch, passthroughModelId),
       ...antigravityEffortFlags(args.reasoningEffort, modelForLaunch, passthroughModelId),
       ...permissionModeToAntigravityFlags(permissionMode),
@@ -2525,6 +2526,14 @@ export const DEVIN_IN_PROCESS_ARGS: readonly string[] = ["--process-model", "in-
 /** The command word of an Antigravity terminal; the PTY host swaps in ADE's pinned `antigravity` binary. */
 export const ANTIGRAVITY_CLI_COMMAND = "agy";
 
+/**
+ * From 1.6.0 agy's own `Shared Server` setting can attach a terminal to a
+ * local server that keeps running after the terminal closes. As for Devin, an
+ * agent ADE starts runs inside its own process. The previous pin (1.5.32)
+ * takes the flag too, though its `--help` does not list it.
+ */
+const ANTIGRAVITY_NO_SERVER_ARG = "--no-server";
+
 /** ADE's Antigravity rows are `antigravity/<id>`; `agy --model` takes the bare id. */
 export function resolveAntigravityCliModelForLaunch(model: string | null | undefined): string | null {
   return stripRegistryPrefix(model, "antigravity");
@@ -2636,7 +2645,7 @@ export function grokConfigOverlay(
   return { [GROK_CONFIG_OVERLAY_ENV]: JSON.stringify({ ...base, [table]: { ...kept, ...values } }) };
 }
 
-/** `copilot --help` (1.0.105 through 1.0.117); which ones apply depends on the model. */
+/** `copilot --help` (1.0.105 through 1.0.129); which ones apply depends on the model. */
 const COPILOT_REASONING_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 export function copilotReasoningEffortFlags(reasoningEffort: string | null | undefined): string[] {
@@ -2777,8 +2786,9 @@ function devinFirstMessageForMode(
  * `--mode` value, and since 1.5.7 a session with no saved mode starts in Auto,
  * so Default is the session-only settings overlay `agentMode: ""` (what
  * `/config` saves for Default; merged over the user's settings.json, and it
- * also holds on a resumed conversation; verified 1.5.19). Full access is its
- * own switch, not a mode. `config-toml` is already rejected upstream:
+ * also holds on a resumed conversation; verified 1.5.19, and a fresh start on
+ * 1.6.4). 1.6.2 only relabels it `request review`; the value is unchanged.
+ * Full access is its own switch, not a mode. `config-toml` is already rejected upstream:
  * Antigravity has no raw-config passthrough.
  */
 export function permissionModeToAntigravityFlags(
@@ -2794,7 +2804,7 @@ export function permissionModeToAntigravityFlags(
 /**
  * Full access is `--force` (run every command), `--sandbox disabled` (overrides
  * Cursor's config) and `--approve-mcps` (start the workspace's MCP servers
- * without asking); all three from `cursor-agent --help` 2026.11.22 and 2026.12.04.
+ * without asking); all three from `cursor-agent --help` 2026.11.22 to 2026.12.23.
  */
 function permissionModeToCursorFlags(permissionMode: AgentChatPermissionMode | null | undefined): string[] {
   if (permissionMode === "full-auto") return ["--force", "--sandbox", "disabled", "--approve-mcps"];
@@ -3643,6 +3653,7 @@ function buildProviderResumeLaunchCommand(
   if (metadata.provider === "antigravity") {
     const parts = [
       ANTIGRAVITY_CLI_COMMAND,
+      ANTIGRAVITY_NO_SERVER_ARG,
       ...antigravityModelFlags(modelForLaunch, passthroughModelId),
       ...antigravityEffortFlags(reasoningEffort, modelForLaunch, passthroughModelId),
       ...permissionModeToAntigravityFlags(permissionMode),

@@ -135,7 +135,7 @@ export function createCloudBrainAccess(credentials: CloudAccessDeps) {
         "user",
       );
       const privateLaneError = (instanceName?: string | null) => new AdeExpectedError(
-        `${machine.name?.trim() || instanceName?.trim() || machine.machineKey} is a ${BRAND.CLOUD_NAME} lane's own computer. Remote shells, screens, App Control, simulators, emulators and file sync run on your own machines or via --machine cloud (this chat's own runner), not inside another cloud lane's computer.`,
+        `${machine.name?.trim() || instanceName?.trim() || machine.machineKey} is a private ${BRAND.CLOUD_NAME} computer: it belongs to one lane, or to the chat that borrowed it. Remote shells, screens, App Control, simulators, emulators and file sync run on your own machines or via --machine cloud (the computer this chat borrows).`,
         "user",
       );
       const access = await readCloudAccess(credentials).catch((error: unknown) => {

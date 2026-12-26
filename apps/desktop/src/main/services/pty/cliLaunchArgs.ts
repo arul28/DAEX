@@ -17,6 +17,7 @@ import {
   withArgsAfterProviderCommandWord,
   withClaudeSettingsInCommandLine,
 } from "../../../shared/cliLaunch";
+import { codexPersonReviewerArgs } from "../ai/codexPersonReviewer";
 import { readProviderMachineSettings } from "../ai/providerMachineSettings";
 import { CLAUDE_LANES_NOT_WORKTREES_PROMPT, claudeCliMachineSettings, mergeClaudeLaunchSettings } from "../chat/claudeMachineLaunch";
 import { codexConfigHome } from "../shared/providerConfigHomes";
@@ -87,6 +88,26 @@ export function withCliFolderTrustArgs(
       ? withArgsAfterProviderCommandWord(parts.startupCommand, binaries, trustArgs, missingArgs)
       : parts.startupCommand,
   };
+}
+
+/**
+ * Keep the person as the approver of a Codex terminal (`codexPersonReviewerArgs`)
+ * in every mode that asks: Default, Edit, Plan and Config. Applied at the spawn,
+ * so a fresh start, a resume and a typed fallback line all carry it, and the
+ * machine that runs Codex reads its own config. Auto names its own reviewer.
+ */
+export function withCodexPersonReviewer(
+  parts: ProviderLaunchParts,
+  binaries: readonly string[],
+  env: NodeJS.ProcessEnv,
+): ProviderLaunchParts {
+  return withCliFolderTrustArgs(parts, binaries, codexPersonReviewerArgs(env), (args, reviewerArgs) => (
+    args.includes("--dangerously-bypass-approvals-and-sandbox")
+    || args.some((arg, index) => (args[index - 1] === "--ask-for-approval" && arg === "never")
+      || (args[index - 1] === "-c" && arg.startsWith("approvals_reviewer=")))
+      ? []
+      : [...reviewerArgs]
+  ));
 }
 
 const CLAUDE_FULL_ACCESS_PATTERN = /(?:^|\s)(?:--dangerously-skip-permissions|--permission-mode[\s=]+["']?bypassPermissions)(?=["'\s]|$)/;

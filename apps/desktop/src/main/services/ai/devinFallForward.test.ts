@@ -20,8 +20,11 @@ vi.mock("./providerFallForward", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./providerFallForward")>()),
   runProbeProcess: vi.fn(async (_executable: string, args: string[]) => ({
     exitCode: 0,
+    // The two layouts of 3000.17.16: `devin acp --help`, then `devin --help`.
     stdout: args.includes("--help")
-      ? "      --process-model <PROCESS_MODEL>\n          Possible values:\n          - daemon:     In the background daemon\n          - in-process: Inside this command\n"
+      ? args[0] === "acp"
+        ? "      --process-model <PROCESS_MODEL>\n          Possible values:\n          - daemon:     In the background daemon\n          - in-process: Inside this command\n"
+        : "      --process-model <PROCESS_MODEL>     Where local agents run [possible values: daemon, in-process]\n"
       : "devin 3000.20.0 (abc123)\n",
     stderr: "",
     timedOut: false,

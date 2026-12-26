@@ -77,6 +77,14 @@ describe("isAllowedAdeAction", () => {
     expect(isAutomationAllowedAdeAction("project_config", "save")).toBe(false);
   });
 
+  it("keeps starting and cancelling a Linear sign-in from agents and automations", () => {
+    for (const action of ["startSession", "cancelSession"]) {
+      expect(isAllowedAdeAction("linear_oauth", action)).toBe(true);
+      expect(isCtoOnlyAdeAction("linear_oauth", action)).toBe(true);
+      expect(isAutomationAllowedAdeAction("linear_oauth", action)).toBe(false);
+    }
+  });
+
   it("refuses every user-setting write to agents and links each to a Settings card that exists", () => {
     const writes = Object.entries(ADE_ACTION_ALLOWLIST).flatMap(([domain, actions]) =>
       (actions ?? []).map((action) => ({ domain: domain as AdeActionDomain, action, write: userSettingWrite(domain as AdeActionDomain, action) })))

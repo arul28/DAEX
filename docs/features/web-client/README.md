@@ -109,6 +109,10 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
 - `account/devTestSession.ts`: dev-only test sign-in.
 - `linkStatus/main.ts`, `link-status.html`: the hidden `/link-status` page that
   `apps/web` frames.
+- `linearReturn/main.ts`, `linear-return.html`: `/linear-return`, where Linear's
+  sign-in ends. It loads nothing else of the app, reaches no server and hands the
+  answer to the tab that started it
+  ([Linear](../linear-integration/README.md#connecting-from-daex-web)).
 
 **Sync client**
 
@@ -148,7 +152,8 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
   `account.ts`, `accountSettings.ts` (session-fenced 15 s read cache, in-flight
   `GET` deduplication, and microtask-batched `PUT` writes via `itemResults`),
   `attention.ts`, `analytics.ts`, `providerAccounts.ts`,
-  `macDesktop.ts`, `appControl.ts` (watch only), `githubStub.ts`, `search.ts`,
+  `macDesktop.ts`, `appControl.ts` (watch only), `githubStub.ts`,
+  `linearSignIn.ts` (Linear's browser sign-in), `search.ts`,
   `remoteRuntime.ts`, `reconnectHold.ts`, `sessionLifecycleSupport.ts`
   (the lifecycle overlay is `renderer/lib/sessionLifecycleOverlay.ts`, shared
   with the desktop).
@@ -240,6 +245,10 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
 - **Remote-command descriptors are the host's authority.** A method runs only
   when the host lists the action in `hello_ok.features.commandRouting.actions`;
   a write with no descriptor throws `UnsupportedRemoteCommandError`.
+- **An account-wide call goes to any connected computer.** With no computer in
+  front (Home), or on a tab the account answers, `federated.ts` sends
+  `ACCOUNT_WIDE_MEMBERS` and `appStoreConnect.*` to one that is connected. With
+  none, App Store Connect says that it needs a computer online.
 - **The browser has no DAEX database.** It sends `dbVersion: 0` with
   `invalidationOnlyV1` and `compactInvalidationV1`; the host replays no CRR rows
   and sends only table hints (capped at 16 KB). A host that does not confirm
@@ -481,7 +490,8 @@ npm --prefix apps/desktop run dev:webclient    # Vite on port 5174
 - After deploy: the SPA serves with `_headers`' CSP, immutable `/assets/*` and
   `no-cache` on `/`; a signed-out visit shows only the sign-in card; sign-in
   returns to `/account/callback` and leaves no token in the address bar;
-  `/open?type=lane&id=<uuid>` parses; `/pair` and `/hub` land on Home.
+  `/open?type=lane&id=<uuid>` parses; `/pair` and `/hub` land on Home;
+  `/linear-return` says "Nothing to finish here".
 
 ## Known limitations
 
@@ -491,6 +501,24 @@ npm --prefix apps/desktop run dev:webclient    # Vite on port 5174
   needs a Mac host.
 - No file watcher; file changes come from invalidation.
 - Passwords show only a notice; open DAEX desktop or the iPhone.
+- Sign-ins to services, in Settings on this page:
+
+  | Service | A computer online | No computer online |
+  |---|---|---|
+  | GitHub | the account's GitHub App; a token only in the desktop app | the same |
+  | Linear | browser sign-in and Disconnect; a pasted key only in the desktop app | status and reads |
+  | Jira | connect and disconnect | status and reads |
+  | App Store Connect | connect, check and disconnect, through any connected computer | says that it needs one |
+  | OpenCode, MCP servers | only in the desktop app | the same |
+
+  A Linear or Jira change goes to the computer that Settings shows, or to another
+  online computer with the project (`adapter/connectionWrites.ts`). A computer
+  whose own command policy does not let a browser do it is an older DAEX: the page
+  says to update it, and the key is not sent. After a lost answer the page reads
+  the connection again.
+
+  An agent's connect card in a chat takes a Linear, Jira or GitHub key here too:
+  the chat's computer checks and saves it.
 - Lane delete, size and freeing a cloud computer stay in the desktop app.
   Moving a lane or chat onto DAEX Cloud is not built; owner lane sharing is
   desktop-only (`laneShare.*` answers `lane_share_desktop_only`), the guest side

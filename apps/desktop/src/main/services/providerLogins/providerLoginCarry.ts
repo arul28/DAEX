@@ -41,7 +41,7 @@ import { parseQwenUserSettings } from "../ai/qwenUserSettings";
 import { ANTIGRAVITY_TOKEN_FILE, peekAntigravityKeyringPresent } from "../ai/antigravityAuth";
 import { isRecord } from "../shared/utils";
 import { resolveAdeOpenCodeStoreDir } from "../../../shared/opencodeDataHome";
-import { readOpenCodeCarryCredential, readOpenCodeCarryMark } from "../opencode/openCodeCredentials";
+import { isDetachedOpenCodeCredential, readOpenCodeCarryCredential, readOpenCodeCarryMark } from "../opencode/openCodeCredentials";
 import { BRAND } from "../../../shared/brand";
 import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
 
@@ -326,6 +326,8 @@ function parseOpenCode(contents: ReadonlyMap<string, Buffer>): CarryParseResult 
   const value = data && isRecord(data.value) ? data.value : null;
   const id = str(data, "id");
   if (!value || !id) return { unreadable: true };
+  // A removal that stopped halfway: no login any more, so the account never takes it.
+  if (isDetachedOpenCodeCredential(value)) return { logins: [], skipped: [] };
   const parts = { openCodeCredential: { id, label: str(data, "label") ?? "default", value } };
   if (value.type === "oauth") {
     const access = str(value, "access");

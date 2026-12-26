@@ -34,10 +34,11 @@ const OPENCODE_CLOUD_LOGIN_METHOD_IDS: ReadonlySet<string> = new Set(["google-ad
 
 /**
  * Integrations ADE does not offer at all: not as a provider, not as a
- * sign-in. Empty since Claude Agent is offered (its models keep OpenCode's
- * own names, `openCodeInventory.ts`).
+ * sign-in. OpenCode 2.6 always lists Kong and LiteLLM, and their key form
+ * needs the gateway's address, which DAEX cannot ask for yet: a key alone
+ * loads no models. One set up in OpenCode's own config is still listed.
  */
-export const OPENCODE_UNOFFERED_INTEGRATION_IDS: ReadonlySet<string> = new Set<string>();
+export const OPENCODE_UNOFFERED_INTEGRATION_IDS: ReadonlySet<string> = new Set<string>(["kong", "litellm"]);
 
 /**
  * Integrations a Google-account OAuth from an OpenCode add-on lands under.

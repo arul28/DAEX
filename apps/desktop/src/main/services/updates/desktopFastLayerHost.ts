@@ -42,7 +42,7 @@ export function createDesktopFastLayerHost(deps: {
   /** True when a managed background service (launchd on macOS, supervisor on Windows) currently runs the Brain. */
   brainIsManagedService: boolean | (() => boolean);
   /** Saves drafts, flushes storage, persists the update workspace and lists live chats. */
-  prepareRelaunch: (args: { resumeChats: boolean; automatic: boolean }) => Promise<UpdateInterruptedChat[]>;
+  prepareRelaunch: (args: { resumeChats: boolean; automatic: boolean; requestedRemotely?: boolean }) => Promise<UpdateInterruptedChat[]>;
   /**
    * Marks the coming Brain stop as an accepted update (chats continue on the
    * next start) and opens the pool's update window so it does not "repair"
