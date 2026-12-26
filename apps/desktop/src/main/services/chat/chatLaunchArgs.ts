@@ -24,7 +24,7 @@ import { normalizeCopilotAutoTier } from "../../../shared/copilotAutoTier";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { normalizeHarnessPreset } from "../../../shared/harnessPresets";
 import { normalizeLaneCreator } from "../../../shared/laneCreator";
-import { normalizeSessionLeadConfig } from "../../../shared/lead";
+import { leadMadeByAgent, normalizeSessionLeadConfig } from "../../../shared/lead";
 import { parseLaneGitHubIssueValue } from "../../../shared/laneGitHubIssue";
 import { parseLaneJiraIssueValue } from "../../../shared/laneJiraIssue";
 import { parseLaneLinearIssueValue } from "../../../shared/laneLinearIssue";
@@ -200,8 +200,8 @@ export function parseAgentChatCreateFields(value: Record<string, unknown>): Omit
   if (presetSnapshot && presetSnapshot.id === parsed.presetId) parsed.presetSnapshot = presetSnapshot;
   const workGroup = readRequestedWorkGroup(value.workGroup);
   if (workGroup !== undefined) parsed.workGroup = workGroup;
-  if (value.lead != null && !parsed.runtimeActor) {
-    const lead = normalizeSessionLeadConfig(value.lead);
+  if (value.lead != null) {
+    const lead = parsed.runtimeActor ? leadMadeByAgent(value.lead) : normalizeSessionLeadConfig(value.lead);
     if (!lead) throw new AdeExpectedError("lead must be a valid Lead configuration.", "user");
     parsed.lead = lead;
   }

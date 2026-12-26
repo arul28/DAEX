@@ -700,6 +700,7 @@ describe("a size an agent asks for", () => {
         requestChatInput: async () => ({ decision: "decline", answers: {} }),
         permissionLevel: () => null,
         isAutomationRun: async () => false,
+        runsInAutomation: async () => false,
         notice: () => undefined,
         readCards: async () => [...transcript.values()],
         postCard: async (_chatId, card) => { transcript.set(card.cardId, { card, personWroteSince: false }); },
