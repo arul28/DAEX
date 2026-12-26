@@ -133,7 +133,7 @@ struct SettingsMcpProjectsPickerPage: View {
 
   private let modes: [(mode: IntegrationProjectsMode, title: String, hint: String)] = [
     (.all, "All projects", "Every current and future project gets it."),
-    (.except, "All except selected", "Current and future projects except those unchecked below."),
+    (.except, "All with exceptions", "Uncheck projects to exclude them. New projects get access."),
     (.only, "Only selected projects", "Only checked projects get it. Future projects won't."),
   ]
 

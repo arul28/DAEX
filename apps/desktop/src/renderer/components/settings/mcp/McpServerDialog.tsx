@@ -584,7 +584,7 @@ export function McpServerDialog({
       width={560}
       maxHeight="min(880px, calc(100vh - 32px))"
       panelClassName="ade-mcp-dlg"
-      bodyStyle={{ paddingBottom: 14 }}
+      bodyStyle={{ marginTop: 8, paddingTop: 6, paddingBottom: 14 }}
       dismissible={!saving}
       initialFocusRef={initialFocusRef}
       onEscapeKeyDown={(event) => {

@@ -27261,8 +27261,8 @@ function buildMcpServersPlan(args: string[]): CliPlan {
       // must outlive it.
       minTimeoutMs: timeoutMs + 30_000,
       progressNotice: another
-        ? `Asked the user to add another ${name} MCP server (${another}) in the chat. Waiting for them to add it or decline…`
-        : `Asked the user to add the MCP server ${name} in the chat. Waiting for them to add it or decline…`,
+        ? `Requesting approval in chat to add ${name} (${another}) as a separate MCP account…`
+        : `Requesting approval in chat to add the MCP server ${name}…`,
     };
   }
   if (sub === "remove" || sub === "rm" || sub === "delete") {
@@ -27286,7 +27286,7 @@ function buildMcpServersPlan(args: string[]): CliPlan {
         ...(sessionId ? { chatSessionId: sessionId } : {}),
       })],
       minTimeoutMs: timeoutMs + 30_000,
-      progressNotice: `Asked the user to remove the MCP server ${name} in the chat. Waiting for them to answer…`,
+      progressNotice: `Requesting approval in chat to remove the MCP server ${name}…`,
     };
   }
   throw new CliUsageError(`Unknown 'daex mcp servers' command "${sub}". Use list, add or remove.`);
