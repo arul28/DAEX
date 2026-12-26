@@ -269,7 +269,12 @@ only failed calls count; not for a server whose credential is the person's
 own key), the composer shows **<server> needs sign-in · Sign in**
 (`mcp_registry.chatStatus` `needsSignIn`). It runs this sign-in on this
 computer; a launch records whether each remote server carried a sign-in, so
-the next message restarts the agent with the token. Agents are told not to
+the next message restarts the agent with the token. The chip's X hides it for
+that server in every chat on this device; other servers still show. It returns
+once that server was signed in and needs a sign-in again: the brain sends an
+opaque key per server (`signInKeys`, from its URL and the stored token's
+`signedInAt`, which a renewal keeps), and the hide holds for that key only.
+Settings › Integrations keeps its Sign in. Agents are told not to
 send the person to `/mcp` (`adeCliGuidance.ts`). Tokens with a refresh token renew under 15 minutes left,
 every five minutes while the desktop runs, one renewal per server at a time
 (rotating refresh tokens break on reuse). Discovery refuses metadata for another
@@ -319,7 +324,7 @@ own CLI in a terminal, and a cloud run of Cursor or Devin, keep the list they
 started with. Until that message, the chat shows **New integration added ·
 Refresh chat** (`McpRefreshChip.tsx`, from `mcp_registry.chatStatus` on the
 chat's machine); pressing it restarts the agent session now and keeps the
-conversation.
+conversation. Its X hides it for this chat until the list changes again.
 
 **Same-named servers.** Claude, Codex and Copilot replace a same-named config
 server with the launch's; Cursor's inline server wins; OpenCode merges by name.

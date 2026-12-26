@@ -35,6 +35,7 @@ import type {
   AcpSessionConfigOption,
   AcpSessionId,
   AcpSessionUpdate,
+  AcpToolCall,
   AcpToolCallUpdate,
   AcpUsageUpdate,
 } from "./acpProtocolTypes";
@@ -526,6 +527,20 @@ export type AcpAsyncQuestion = {
 /** Reads one turn's real outcome after `session/prompt` answers. Never throws. */
 export type AcpTurnOutcomeCheck = (response: AcpPromptResponse | null) => Promise<AcpTurnFailure | null>;
 
+/** See `AcpDialect.ownPlanMode`. */
+export type AcpOwnPlanMode = {
+  /** The `mode` value of the agent's Plan mode. */
+  modeId: string;
+  /** The plan (Markdown) in a request to leave Plan mode, or a line that says it has none; null for any other request. */
+  readPlanExit(toolCall: AcpToolCallUpdate): string | null;
+  /**
+   * The options that approve the plan, the best one first. `pickedByPerson`: the
+   * chat itself is in Plan, so there is no other mode of the person's to go back
+   * to. It continues in Edit, the lowest mode above Plan that a chat offers.
+   */
+  approveOptionIds(args: { pickedByPerson: boolean }): readonly string[];
+};
+
 /** See `AcpDialect.autoEditAllowOption`. `cwd` is the folder the agent session opened in. */
 export type AcpAutoEditAllowOption = (
   pending: {
@@ -921,6 +936,13 @@ export type AcpDialectBase = {
   }) => { reason: string; metadata?: Record<string, unknown> } | null;
 
   /**
+   * The agent's own Plan mode, for an agent that enters it by itself and asks
+   * to leave it with a plan. DAEX then shows the shared plan card, and the
+   * chat's mode reads Plan while the agent plans (`syncAcpOwnPlanMode`).
+   */
+  readonly ownPlanMode?: AcpOwnPlanMode;
+
+  /**
    * Accept edits done by DAEX, for an agent whose own accept-edits spawn flag
    * cannot be used: the option id DAEX selects on this request in an `auto-edit`
    * chat, or null to show the card. Only an allow that is limited to edits
@@ -1154,6 +1176,16 @@ export type AcpDialectBase = {
    * which is how Grok's spinner hint on the same method stays silent.
    */
   readonly extensionNotifications: Readonly<Record<string, AcpExtensionNotificationReader>>;
+
+  /**
+   * Fills in a permission request from the `tool_call` that opened its call,
+   * for an agent whose request carries only the call's id. `reads` picks the
+   * calls the host keeps for it. Absent: every request is used as sent.
+   */
+  readonly permissionCall?: {
+    readonly reads: (opened: AcpToolCall) => boolean;
+    readonly complete: (asked: AcpToolCallUpdate, opened: AcpToolCall | null) => AcpToolCallUpdate;
+  };
 
   /**
    * The agent's own ask-the-user request (Grok's `_x.ai/ask_user_question`),

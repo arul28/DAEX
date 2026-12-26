@@ -25,7 +25,7 @@ import {
 } from "./discoverAcpShared";
 
 /**
- * Meta Muse Code (verified against muse 1.4.7-R6101.1).
+ * Meta Muse Code (verified against muse 1.5.5-R11585.1).
  *
  * Layout (`$XDG_DATA_HOME/muse`, default `~/.local/share/muse`):
  *
@@ -44,7 +44,8 @@ import {
  * - `runtime.session.metadata` — `record.workspace_root` (a realpath, e.g.
  *   `/private/tmp/…` on macOS).
  * - `session.opened.observed` — `record.client_info_name` is `"ade"` for a
- *   session ADE's chat runtime opened over MSP, and absent for the TUI.
+ *   session ADE's chat runtime opened over MSP. The TUI wrote none up to
+ *   1.5.5; it runs on MSP itself since 1.5, so any other name is a TUI's too.
  * - `runtime.user_intent.accepted` — a user turn: `refill_blocks[].text`.
  * - `runtime.session` with `{ kind: "run", event: { kind:
  *   "assistant_message_committed", text } }` — an assistant reply.
@@ -53,6 +54,8 @@ import {
  */
 
 const MUSE_SESSION_LOG = "session.jsonl";
+/** The MSP client name ADE's own chats record (`startMuseHost`'s `clientInfo`). */
+const MUSE_ADE_CLIENT_NAME = "ade";
 const UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 /** Header records (metadata, session opened) sit in the first few KB. */
 const HEADER_MAX_BYTES = 256 * 1024;
@@ -171,7 +174,7 @@ export function museMessagesFromLogLines(
 export type MuseSessionHeader = {
   /** Realpath of the folder the session runs in. */
   workspaceRoot: string | null;
-  /** `"ade"` for a session ADE's chat runtime opened over MSP; null for the TUI. */
+  /** `"ade"` for a session ADE's chat runtime opened over MSP; null or another name for the TUI. */
   clientInfoName: string | null;
   /** A user-chosen session name; Muse's automatic names are left out. */
   name: string | null;
@@ -287,7 +290,7 @@ export function findMuseSessionForCwd(args: {
   let best: { candidate: MuseSessionCandidate; delta: number } | null = null;
   for (const candidate of eligible) {
     const header = readMuseSessionHeader(candidate.filePath);
-    if (header.clientInfoName) continue;
+    if (header.clientInfoName === MUSE_ADE_CLIENT_NAME) continue;
     if (!workspaceMatches(header.workspaceRoot, args.cwd)) continue;
     const delta = Math.abs(candidate.createdAtMs - startedAtMs);
     if (!best || delta < best.delta) best = { candidate, delta };
@@ -306,7 +309,7 @@ const readMuseSession = createSessionReader<MuseSessionCandidate>({
       title: cleanSessionTitle(header.name),
       createdAt: file.createdAtMs,
       updatedAt: compact(tail.map(museRecordTimeMs)).at(-1),
-      ownChat: header.clientInfoName === "ade",
+      ownChat: header.clientInfoName === MUSE_ADE_CLIENT_NAME,
     };
   },
 });

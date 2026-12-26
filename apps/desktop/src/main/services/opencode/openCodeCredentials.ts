@@ -304,7 +304,8 @@ export function isDetachedOpenCodeCredential(value: Record<string, unknown>): bo
 }
 
 /**
- * Remove one login from this computer's store and end it nowhere else.
+ * Remove one login from this computer's store and end it nowhere else. Only
+ * "Sign out everywhere" ends an opencode.ai login (`endOpenCodeLogin`).
  *
  * Since 2.6.0 OpenCode revokes an opencode.ai login at the server when its row
  * is removed, which would sign out every other computer that shares it. It
@@ -330,6 +331,48 @@ export async function removeOpenCodeCredentialHere(
     if (!detached) throw error;
     deleteOpenCodeCredentialRow(dbPath, id);
   }
+}
+
+/** Where an opencode.ai login with no server of its own signs in, and the client id OpenCode uses there (2.6.7). */
+const OPENCODE_CONSOLE_URL = "https://opencode.ai/console";
+const OPENCODE_CLIENT_ID = "opencode-cli";
+/** One try to end a login gives up after this long, as OpenCode's own does. */
+const REVOKE_TIMEOUT_MS = 5_000;
+
+/**
+ * End one opencode.ai login at its server ("Sign out everywhere"), from its
+ * full saved value. True once the server confirmed.
+ *
+ * The request OpenCode 2.6.7 sends when it removes a row it can revoke
+ * (compared on the real binary). DAEX sends it itself because OpenCode's
+ * removal answers the same whether the server heard it or not. Nothing else in
+ * DAEX ends this login: see `removeOpenCodeCredentialHere`.
+ */
+export async function endOpenCodeLogin(value: Record<string, unknown>): Promise<boolean> {
+  const token = value.type === "oauth" ? textOrNull(value.refresh) : null;
+  if (!token) return false;
+  const metadata = value.metadata as Record<string, unknown> | null | undefined;
+  const server = (textOrNull(metadata?.server) ?? OPENCODE_CONSOLE_URL)
+    .replace(/^https:\/\/console\.opencode\.ai(?=\/|$)/, OPENCODE_CONSOLE_URL);
+  if (!/^https?:\/\//i.test(server)) return false;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const response = await fetch(`${server}/auth/oauth/revoke`, {
+        method: "POST",
+        body: new URLSearchParams({ token, token_type_hint: "refresh_token", client_id: OPENCODE_CLIENT_ID }),
+        // The token goes to the server that made it, never on to another one.
+        redirect: "manual",
+        signal: AbortSignal.timeout(REVOKE_TIMEOUT_MS),
+      });
+      await response.body?.cancel().catch(() => undefined);
+      // RFC 7009: 200 also for a token that had already ended.
+      if (response.ok) return true;
+      if (response.status < 500) return false;
+    } catch {
+      // No answer: one more try.
+    }
+  }
+  return false;
 }
 
 /** OpenCode provider ids to offer for a set of signed-in integrations. */

@@ -1006,6 +1006,56 @@ private struct WorkAgentApprovalText: View, Equatable {
   let prose: String?
 
   var body: some View {
+    if let summary = card.summary, let command = card.subjectVerbatim, !command.isEmpty {
+      explainedCommand(summary, command: workRedactCommandLine(command))
+    } else {
+      subjectAndProse
+    }
+  }
+
+  /// What the command does, under whose words those are, then always the full
+  /// command. The desktop twin is `ApproveSubject` in `AgentCardComposer.tsx`.
+  @ViewBuilder
+  private func explainedCommand(_ summary: WorkAgentCardCommandSummary, command: String) -> some View {
+    VStack(alignment: .leading, spacing: 2) {
+      caption(summary.label)
+      scrolling(maxHeight: 120) {
+        WorkApprovalTextView(text: workRedactCommandLine(summary.text), font: .subheadline)
+      }
+    }
+    if let note = summary.note, !note.isEmpty {
+      scrolling(maxHeight: 72) {
+        WorkApprovalTextView(text: workRedactCommandLine(note), font: .footnote, foreground: ADEColor.textSecondary)
+      }
+    }
+    VStack(alignment: .leading, spacing: 4) {
+      caption("Full command")
+      commandBox(command, maxHeight: 112)
+    }
+  }
+
+  private func caption(_ text: String) -> some View {
+    Text(text)
+      .font(.caption.weight(.medium))
+      .foregroundStyle(ADEColor.textSecondary)
+  }
+
+  private func scrolling<Content: View>(maxHeight: CGFloat, @ViewBuilder content: () -> Content) -> some View {
+    ScrollView { content() }
+      .frame(maxHeight: maxHeight)
+      .fixedSize(horizontal: false, vertical: true)
+  }
+
+  private func commandBox(_ text: String, maxHeight: CGFloat) -> some View {
+    scrolling(maxHeight: maxHeight) {
+      WorkApprovalTextView(text: text, font: .caption.monospaced())
+    }
+    .padding(8)
+    .background(ADEColor.recessedBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+  }
+
+  @ViewBuilder
+  private var subjectAndProse: some View {
     // The provider's words, then the exact subject: masked first, then every
     // character a screen would not draw named in place (`WorkApprovalTextView`).
     // Both scroll when long; nothing is cut silently.
@@ -1013,11 +1063,9 @@ private struct WorkAgentApprovalText: View, Equatable {
     let proseLines = approveProseLines
     let shownProse = proseLines.joined(separator: "\n")
     if !proseLines.isEmpty {
-      ScrollView {
+      scrolling(maxHeight: 96) {
         WorkApprovalTextView(text: shownProse, font: .footnote, foreground: ADEColor.textSecondary)
       }
-      .frame(maxHeight: 96)
-      .fixedSize(horizontal: false, vertical: true)
     }
     // The exact subject; a tool-only ask shows the tool's name unless the
     // headline or the prose already says it.
@@ -1028,13 +1076,7 @@ private struct WorkAgentApprovalText: View, Equatable {
     let maskedSubject = subject.map(workRedactCommandLine)
     if let subject, !subject.isEmpty, let maskedSubject,
        !shownProse.contains(maskedSubject) || workHasHiddenApprovalChars(subject) {
-      ScrollView {
-        WorkApprovalTextView(text: maskedSubject, font: .caption.monospaced())
-      }
-      .frame(maxHeight: 84)
-      .fixedSize(horizontal: false, vertical: true)
-      .padding(8)
-      .background(ADEColor.recessedBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+      commandBox(maskedSubject, maxHeight: 84)
     }
   }
 

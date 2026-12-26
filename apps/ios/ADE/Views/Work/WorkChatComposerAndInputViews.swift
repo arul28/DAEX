@@ -655,29 +655,70 @@ func workPendingSettingsAfterBackgroundShortLabel(_ settings: [String]?) -> Stri
 /// A setting change the host holds until the chat's background work ends
 /// (desktop's "Effort pending" composer chip). Read-only status in the pill row
 /// above the prompt box, in the Compact first pill's style, so the narrow
-/// control strip never scrolls it out of view.
+/// control strip never scrolls it out of view. Its × hides it, as the desktop's.
 struct WorkPendingSettingsChip: View {
   let model: WorkPendingSettingsChipModel
+  let onHide: () -> Void
 
   var body: some View {
-    HStack(spacing: 6) {
-      Image(systemName: "clock")
-        .font(.system(size: 10, weight: .bold))
-      Text(model.label)
-        .font(.caption2.weight(.semibold))
-        .lineLimit(1)
+    HStack(spacing: 2) {
+      HStack(spacing: 6) {
+        Image(systemName: "clock")
+          .font(.system(size: 10, weight: .bold))
+        Text(model.label)
+          .font(.caption2.weight(.semibold))
+          .lineLimit(1)
+      }
+      .accessibilityElement(children: .combine)
+      .accessibilityLabel(model.spoken)
+      Button(action: onHide) {
+        Image(systemName: "xmark")
+          .font(.system(size: 9, weight: .bold))
+          .foregroundStyle(ADEColor.textMuted)
+          .frame(width: 24, height: 24)
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel("Hide")
     }
     .foregroundStyle(ADEColor.textSecondary)
-    .padding(.horizontal, 10)
+    .padding(.leading, 10)
+    .padding(.trailing, 4)
     .frame(minHeight: workChatComposerChipRowHeight)
     .workChatGlass(in: Capsule(style: .continuous))
     .overlay(
       Capsule(style: .continuous)
         .stroke(ADEColor.textSecondary.opacity(0.22), lineWidth: 0.75)
     )
-    .accessibilityElement(children: .combine)
-    .accessibilityLabel(model.spoken)
+    .accessibilityElement(children: .contain)
     .accessibilityIdentifier("Work.Chat.Composer.PendingSettingsChip")
+  }
+}
+
+/// The held-settings chips hidden on this device, one label per chat (the
+/// desktop's `chipHideKey`): another change shows, and so does the same one
+/// after this one applied (`forget`).
+enum WorkHiddenPendingSettings {
+  private static let key = "ade.chat.hiddenPendingSettings.v1"
+
+  private static var hidden: [String: String] {
+    UserDefaults.standard.dictionary(forKey: key) as? [String: String] ?? [:]
+  }
+
+  static func isHidden(_ model: WorkPendingSettingsChipModel, sessionId: String) -> Bool {
+    hidden[sessionId] == model.label
+  }
+
+  static func hide(_ model: WorkPendingSettingsChipModel, sessionId: String) {
+    var next = hidden
+    next[sessionId] = model.label
+    UserDefaults.standard.set(next, forKey: key)
+  }
+
+  static func forget(sessionId: String) {
+    var next = hidden
+    guard next.removeValue(forKey: sessionId) != nil else { return }
+    UserDefaults.standard.set(next, forKey: key)
   }
 }
 

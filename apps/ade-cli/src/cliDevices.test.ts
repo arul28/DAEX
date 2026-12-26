@@ -106,7 +106,7 @@ describe("daex devices use on a DAEX Cloud computer", () => {
     ["a cloud Mac refuses another cloud computer", CLOUD_MAC_ID, ["ios@Other lane"], /another DAEX Cloud computer/],
     ["a cloud Linux computer refuses another cloud computer", CLOUD_LINUX_ID, ["ios@Other lane"], /another DAEX Cloud computer/],
     ["a cloud Mac keeps the person's own Mac", CLOUD_MAC_ID, ["ios@Studio"], { kind: "machine", machineKey: "k-studio" }],
-    ["a local computer refuses targeting a cloud lane's computer", null, ["ios@Other lane"], /DAEX Cloud lane's own computer/],
+    ["a local computer refuses targeting a cloud lane's computer", null, ["ios@Other lane"], /private DAEX Cloud computer/],
     ["a local computer keeps the person's own Mac", null, ["ios@Studio"], { kind: "machine", machineKey: "k-studio" }],
     ["a local computer keeps app@cloud for borrowed DAEX Cloud compute", null, ["app@cloud"], { kind: "cloud" }],
     ["a cloud Linux computer refuses borrowing Linux via app@cloud", CLOUD_LINUX_ID, ["app@cloud"], /already runs on DAEX Cloud/],

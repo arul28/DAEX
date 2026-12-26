@@ -71,7 +71,8 @@ type AgentCardBody =
       choices?: Array<{ label: string; value: string; decision: "accept" | "accept_for_session" | "decline" }>;
       choiceQuestionId?: string | null; // where a choice's value goes back
       denyNote?: boolean;               // Deny can carry a typed reason
-      allow?: false }                   // no option fits a plain Allow: none is drawn
+      allow?: false;                    // no option fits a plain Allow: none is drawn
+      summary?: { label: string; text: string; note?: string | null } | null } // what the command does
   | { kind: "answer" }     // fields = request.questions (unchanged)
   | { kind: "link"; url: string; host: string; openable: boolean; retriesOnAccept: boolean }
   | { kind: "plan"; handoffSupported: boolean }
@@ -92,8 +93,8 @@ type AgentCardBody =
     `link` for a URL elicitation, `answer` for a form, `approve` for an
     approval riding the elicitation method (Codex's MCP tool approval).
   - `buildPlanApprovalRequest`: the one plan card for Claude (ExitPlanMode),
-    Codex (plan item and plan text) and Copilot (exit plan mode). Every
-    provider reads `plan_decision: approve | reject` (`planAnswerApproves`).
+    Codex (plan item and plan text), Copilot (exit plan mode) and Qwen
+    (`AcpDialect.ownPlanMode`). Every provider reads `plan_decision: approve | reject` (`planAnswerApproves`).
   - `buildToolApprovalAgentCard`: `approve` with the subject (the exact
     command, the file, or the tool), `allowForChat` only when the provider
     can honour a chat-wide answer for this ask, and `approveChoicesFor`: the
@@ -106,6 +107,17 @@ type AgentCardBody =
     `allowForChat`: desktop and the iPhone strip draw only the choices and
     Deny, so no Allow goes out as a cancel. A host that knows the choices
     always sends `choices`, even empty; its absence marks an older host.
+    `providerMetadata.subjectText` replaces a file or tool subject's text: Cursor's
+    own question puts the path with its diff there, or the tool's arguments.
+    `approvalPlainWords` puts the same subject after Cursor's reason where no card
+    is drawn: a text message, `daex chat pending` and inbox, a parent agent.
+    `summary` says what a command does in the provider's own words: Copilot's
+    `commandSummary` of a long command, or the `description` an agent sent
+    with its command (Claude, Copilot's `intention`, and ACP agents that send
+    one, such as Qwen). Its `label` says whose words they are, and its `note`
+    keeps the request's other words, such as why it asks. It is shown only and
+    never decides anything. Codex sends no description; its `reason` stays the
+    card's prose.
   - `deriveAgentCard`: applied once in `emitPendingInputRequest`, so every
     provider-raised card carries a descriptor even when no specific builder
     ran.
@@ -121,7 +133,10 @@ type AgentCardBody =
     elicitation URL included), so every card still gets the frame.
   - The approve body shows the provider's words, then the exact subject,
     masked, with every character a screen would not draw named
-    (`ApprovalText`); both scroll. The provider's own `choices` are extra
+    (`ApprovalText`); both scroll. With a `summary` it shows, in this order:
+    the label, the summary in normal text, the `note`, then "Full command" and
+    the command box, always. The iPhone strip draws the same. Both name any
+    part of a command they leave out (over about 100,000 characters). The provider's own `choices` are extra
     buttons (ACP's "Reject always", Copilot's whole-site "Allow
     `*.example.com` for this chat", Droid's and Muse's own), and
     "Add a reason to Deny" opens a field when `denyNote` is set. An old
@@ -180,9 +195,12 @@ type AgentCardBody =
 - accept = the primary button. decline = **Not now** or **Deny**. cancel = the
   card closed without an answer (timeout, turn end, crash, Stop).
 - **"Allow for this chat" is only offered in modes that ask** (full access
-  shows no approve card).
+  shows no approve card, except for control of the computer).
   - Shell and command tools: the scope is **the exact command**.
   - Other tools: the tool, labelled honestly, "Allow `<tool>` for this chat".
+  - Control of the computer (Devin's `computer` tool): the tool, labelled
+    "Allow for this chat", under the title "Devin wants to control apps on this
+    computer". It asks in every mode, full access too.
   - The grant semantics belong to the session-grant code; the card only draws
     `allowForChat.label`.
 
@@ -422,6 +440,8 @@ Rules:
 | `allowToolForChat` | Allow `<tool>` for this chat |
 | `allowServerForChat` | Allow for this chat |
 | `allowServerAlways` | Always allow |
+| `commandSummary` | `<Agent>`'s summary |
+| `commandDescription` | `<Agent>`'s description |
 | `submit` | Send |
 | `planImplement` | Implement |
 | `planKeepPlanning` | Keep planning |

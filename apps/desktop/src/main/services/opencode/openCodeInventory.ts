@@ -26,6 +26,7 @@ import {
   openCodeAuthMethodsFromIntegrations,
   type OpenCodeIntegrationInfo,
 } from "./openCodeAuthMethods";
+import { openCodeAudioTypes } from "../chat/attachmentMediaRouting";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { resolveOpenCodeBinaryPath } from "./openCodeBinaryManager";
 import { buildOpenCodeConfig, type DiscoveredLocalModelEntry, sharedOpenCodeProfileFor } from "./openCodeConfig";
@@ -787,6 +788,8 @@ function buildInventory(args: {
       if (Array.isArray(model.capabilities?.input)) {
         const input = model.capabilities.input;
         descriptor.openCodeMediaInput = (["audio", "video", "pdf"] as const).filter((kind) => input.includes(kind));
+        const audioTypes = input.includes("audio") ? openCodeAudioTypes(model.package, model.modelID) : [];
+        if (audioTypes.length) descriptor.openCodeAudioTypes = [...audioTypes];
       }
       if (fastRoutes) descriptor.openCodeFast = fastRoutes;
       // The price lets a background helper pick the cheapest model on the same

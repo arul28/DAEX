@@ -225,6 +225,38 @@ lane. Contract: `shared/types/chatLaunch.ts`; words: `shared/chatLaunch.ts`.
 
 ## Composer
 
+### The status row
+
+One `StatusStrip` of `StatusChip`s sits on the prompt box's top edge
+(`composerStatusStrip` in `AgentChatPane.tsx`). A chip that only informs has an
+X (`hide`): it hides the chip for this chat, on this device, across reloads,
+until it says something else, or until what it said ended and happens again
+(`useChipHideReset`). The hides live in `renderer/lib/bannerDismiss.ts` under
+`chip:` keys, which do not expire (newest 500 kept).
+
+| Chip | X |
+|---|---|
+| Settled, Snoozed; Reconnects on send; New integration added / Integration changed; an effort or fast-mode change that waits (`PendingSettingsChips.tsx`); Setup failed | Hidden for this chat |
+| Lines changed (`+12 -3`) | Hidden for this chat for good: the count moves with every edit |
+| `<server> needs sign-in` | Hidden for that server in every chat, until it is signed in and needs a sign-in again |
+| Plugin didn't load | Hidden in every chat on that computer, per plugin and reason |
+| Compact first, Slow connection, Now on `<branch>` | Their own X, with their own rule |
+| Usage limit, On another branch, Send is off, Setup running | None: something runs, or the person must decide |
+
+**Plugin X didn't load · Details** (`ClaudePluginErrorsChip.tsx`): Claude Code
+names the plugins it left out in `plugin_errors` of the `init` that opens each
+turn. `readClaudePluginErrors` (`shared/claudeAgentSdkFields.ts`) keeps up to 20
+as plain text, without a plugin that loaded but lost one part, and the brain
+carries them as `claudePluginErrors` on the session summary and
+`session_meta_updated` (live only). Claude Code 2.1.354 names a missing or
+disabled dependency and a plugin folder that would not load. It says nothing in
+`init` about an installed marketplace plugin whose manifest is broken or whose
+folder is gone (`claude plugin list` does). A running chat keeps its answer
+until its agent restarts.
+
+The iPhone draws the waiting effort / fast-mode change with the same X
+(`WorkPendingSettingsChip`); it has no plugin or integration pill.
+
 ### Turns, failures and limits
 
 - A failed turn is one `TurnFailureCard`. With nothing to fix it is a quiet row:

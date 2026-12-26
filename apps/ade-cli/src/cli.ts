@@ -2031,9 +2031,10 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
                                                     Every device this chat can use, on every machine
     $ daex devices use <kind>@<machine|here> | current
                                                     Pick the machine this chat's iPhone, Android, screen or app runs on
-    $ daex devices ask ios|android|mac [--change] [--why "<reason>"]
+    $ daex devices ask ios|android|mac [--change] [--why "<reason>"] [--recommend <machine|here|cloud>]
                                                     Ask the user where that work runs. Answers at once with their saved pick;
-                                                    --change asks for another place when that one can't do it
+                                                    --change asks for another place when that one can't do it;
+                                                    --recommend highlights the place you suggest
     $ daex new chat --mode chat|cli --provider <p> --model <id> --prompt "fix"
                                                     Start a ${BRAND.NAME} Work chat or tracked CLI session (from an agent: a subagent)
     $ daex desktop                                  Launch the installed ${BRAND.NAME} desktop app
