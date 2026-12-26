@@ -308,7 +308,10 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
       });
     // Always named, so the whole log (warnings, the lines around an error) stays one command away.
     const more = ["", `The whole log: ${BRAND.CLI} apple build-log ${job} --out <file>.`];
-    return ["The build failed.", ...why, ...(shown.length ? ["", ...shown] : []), ...more].join("\n");
+    const said = String(status.status ?? "").toLowerCase() === "timeout"
+      ? "The build was stopped: it ran past 30 minutes, or past what was left of this month's build limit."
+      : "The build failed.";
+    return [said, ...why, ...(shown.length ? ["", ...shown] : []), ...more].join("\n");
   }
 
   /** Builds for the account on Revyl's runner, with no phone: the build's version, its errors, or `phone_builds`. */

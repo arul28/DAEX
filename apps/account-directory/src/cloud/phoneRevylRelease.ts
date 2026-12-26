@@ -12,6 +12,7 @@ import { readVaultItem, type RelayEnv } from "./accountVault";
 import { ACCOUNT_SCOPE_ALL } from "../../../desktop/src/shared/accountSettingsScope";
 import { fail, json } from "./http";
 import {
+  RELEASE_EXIT,
   SCRIPT_START,
   buildCaches,
   buildRunning,
@@ -29,7 +30,7 @@ import {
   type RevylBuildInput,
 } from "./phoneRevylBuild";
 import { UUID, callParts, stringArg, workspaceJson, type WorkspaceRow } from "./phoneRevylWorkspace";
-import { logCloud, type CloudEnv } from "./store";
+import { logCloud, reportCloudFailure, type CloudEnv } from "./store";
 
 /** What one release is, on top of a build's choices: chosen by the brain's arguments only, never a command it sends. */
 export type RevylReleaseInput = Pick<RevylBuildInput, "sub" | "scheme" | "configuration" | "clean" | "expo" | "image" | "cacheKey" | "lockfiles"> & {
@@ -91,7 +92,9 @@ const REVYL_STEP_COMMAND_MAX = 8192;
  *   first writes the same signed app to `build/App.ipa`: Revyl refuses a
  *   build that names no artifact.
  * Every failure Apple's tools name (a build number used before, a key
- * without the rights to sign) ends with one line that says what to do.
+ * without the rights to sign, a team with no iPhone) ends with one line that
+ * says what to do, and with its own exit code (`RELEASE_EXIT`), which is how
+ * the server knows it from the project's own errors.
  */
 function releaseCommand(input: RevylReleaseInput): string {
   return [
@@ -133,15 +136,17 @@ function releaseCommand(input: RevylReleaseInput): string {
     "CODE_FILE=\"$OUT/code\"",
     `CLEAN=${input.clean ? "clean" : ""}`,
     `ade_xcodebuild() { if ade_auth "$@" -scheme "$SCHEME" -configuration ${input.configuration} -destination generic/platform=iOS -archivePath "$OUT/App.xcarchive" -derivedDataPath "$ROOT/build" CODE_SIGN_STYLE=Automatic CODE_SIGN_IDENTITY='Apple Development' PROVISIONING_PROFILE_SPECIFIER= DEVELOPMENT_TEAM="$TEAM" CURRENT_PROJECT_VERSION="$BN" $CLEAN archive; then echo 0 > "$CODE_FILE"; else echo $? > "$CODE_FILE"; fi; }`,
-    ...xcodebuildWithMetalSteps("archiving"),
+    // Automatic signing makes a development profile for the archive, and Apple makes none for a team with no device.
+    `ade_unsigned() { if grep -q 'has no devices' "$LOG"; then echo 'error: This Apple team has no registered iPhone, and Apple needs one to sign. Add its UDID at developer.apple.com/account/resources/devices, then run the release again.' >&2; exit ${RELEASE_EXIT.no_device}; elif grep -Eq 'No profiles for|requires a provisioning profile|No signing certificate|No Account|Program License Agreement' "$LOG"; then exit ${RELEASE_EXIT.signing}; fi; }`,
+    ...xcodebuildWithMetalSteps("archiving", "ade_unsigned; "),
     "ade_export() {",
     `  printf '${RELEASE_EXPORT_OPTIONS}\\n' "$1" "$TEAM" > "$OUT/$1.plist"`,
     "  if ade_auth -exportArchive -archivePath \"$OUT/App.xcarchive\" -exportOptionsPlist \"$OUT/$1.plist\" -exportPath \"$OUT/$1\" > \"$OUT/export.log\" 2>&1; then CODE=0; else CODE=$?; fi",
     "  cat \"$OUT/export.log\"",
     "  if [ \"$CODE\" = 0 ]; then return 0; fi",
-    "  if grep -Eqi 'bundle version must be higher|already been uploaded|DUPLICATE|Redundant Binary' \"$OUT/export.log\"; then echo \"error: App Store Connect already has build $BN of this version. Run the release again with a higher --build-number.\" >&2;",
-    "  elif grep -Eqi 'cloud signing|cloud-managed|not been given access|permission|FORBIDDEN' \"$OUT/export.log\"; then echo 'error: The App Store Connect key cannot sign for the App Store: connect an Admin key (daex integrations connect appstore).' >&2; fi",
-    "  exit \"$CODE\"",
+    `  if grep -Eqi 'bundle version must be higher|already been uploaded|DUPLICATE|Redundant Binary' "$OUT/export.log"; then echo "error: App Store Connect already has build $BN of this version. Run the release again with a higher --build-number." >&2; exit ${RELEASE_EXIT.duplicate};`,
+    `  elif grep -Eqi 'cloud signing|cloud-managed|not been given access|permission|FORBIDDEN' "$OUT/export.log"; then echo 'error: The App Store Connect key cannot sign for the App Store: connect an Admin key (daex integrations connect appstore).' >&2; exit ${RELEASE_EXIT.key_rights}; fi`,
+    `  exit ${RELEASE_EXIT.upload}`,
     "}",
     "echo \"DAEX: signing build $BN.\"",
     "ade_export export",
@@ -307,7 +312,7 @@ export async function routeRevylRelease(
   const secretId = made.status < 300 ? resultIdOf(made.body) : null;
   if (!secretId) {
     // A secret Revyl made but whose answer was lost: swept now, while this claim still holds the account's build.
-    logCloud("cloud.phone_release_secret_failed", { userId, status: made.status });
+    reportCloudFailure("cloud.phone_release_secret_failed", { userId, code: `http_${made.status}` }, "cloud-builds");
     await sweepReleaseSecrets(env, workspace);
     await unclaimBuild(env, claim);
     return fail("phone_unavailable", "The release couldn't start right now. Try again in a moment.", 502);

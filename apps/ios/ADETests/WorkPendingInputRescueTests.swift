@@ -532,8 +532,8 @@ final class WorkEmptyThreadBackfillAndModelPickerTests: XCTestCase {
       "Cloud builds aren’t available here right now. Try again later or build on a Mac."
     )
     XCTAssertEqual(
-      cloudPhoneWords("You've reached this month's free build limit. Wait for it to reset or build on a Mac. You can also switch to Pro or Max."),
-      "You've reached this month's free build limit. Wait for it to reset or build on a Mac."
+      cloudPhoneWords("You've reached this month's free build limit. It resets on January 1. You can build on a Mac until then. You can also switch to Pro or Max."),
+      "You've reached this month's free build limit. It resets on January 1. You can build on a Mac until then."
     )
     XCTAssertEqual(
       cloudPhoneWords("You've used the smaller daily limit for this model. It resets at midnight UTC. To raise it, connect a GitHub account at least 30 days old in Settings. You can also add a card in Settings (no charge). Or switch to DeepSeek/GLM or your own provider."),

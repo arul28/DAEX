@@ -52,6 +52,7 @@ import { freeCapRefuses } from "./costReport";
 import { readComputerSignal, settleFreePlanComputer } from "./freePlan";
 import { payPromoQuietly } from "./promoCodes";
 import {
+  formatCloudFreeGithubDay,
   CLOUD_NO_FREE_PLAN_WAY_OUT,
   CLOUD_PATHS,
   CLOUD_PHONE_BUILD_NEEDS,
@@ -2612,7 +2613,7 @@ async function deviceBuildAllowance(
     const limit = plan === "free" ? "free" : CLOUD_PLANS[plan].label;
     // The iOS app removes purchase suggestions one sentence at a time.
     const upgrade = plan === "free" || plan === "plus" ? " You can also switch to Pro or Max." : "";
-    return { refusal: fail("phone_busy", `You've reached this month's ${limit} build limit. Wait for it to reset or build on a Mac.${upgrade}`, 503) };
+    return { refusal: fail("phone_busy", `You've reached this month's ${limit} build limit. It resets on ${formatCloudFreeGithubDay(account.period_end)}. You can build on a Mac until then.${upgrade}`, 503) };
   }
   return { refusal: null, maxSeconds: Math.min(REVYL_BUILD_MAX_SECONDS, budget.perConsumerSeconds) };
 }

@@ -606,14 +606,21 @@ daex apple launch --machine cloud   # one command on the phone
     `free_refused_at` (403 `free_plan_refused`), `free_github_hold` (403
     `free_github_hold`) and `freeGateClosed` (403 `github_required`); unverified
     build time ($0.06/min) counts toward the unverified daily backstop. Past
-    the monthly limit, 503 `phone_busy` tells the person to wait for it to
-    reset or build on a Mac (and on Free or Plus, that they can also switch
+    the monthly limit, 503 `phone_busy` names the day it resets and says a Mac
+    can still build (and on Free or Plus, that they can also switch
     to Pro or Max). Always a fresh build: the recipe names its own secret, so
     its hash is new each time. Dependency caches (packages, pods) are restored,
-    but build results are never reused. No artifact comes back: the export
-    uploads the app itself.
+    but build results are never reused. The export uploads the app itself; the
+    signed `.ipa` is also the build's artifact, as Revyl starts none without one.
+  - **Failures:** the release step exits with a code of its own per cause
+    (`RELEASE_EXIT` in `phoneRevylBuild.ts`). Sentry (area `cloud-builds`)
+    hears `cloud.phone_build_start_failed` with Revyl's sentence, and
+    `cloud.phone_release_failed.<reason>` or `cloud.phone_build_failed.<reason>`:
+    `no_device` (the Apple team has no registered iPhone), `signing`,
+    `key_rights`, `upload`, `timeout`, `gone`, `runner`. Compile errors, a
+    build number used before and cancels stay out.
   - **Step size:** Revyl takes a step command of 8,192 bytes at most. The
-    Expo release step is about 7.8 KB, and a longer one (a very long `--path`)
+    Expo release step is about 7.4 KB, and a longer one (a very long `--path`)
     is refused (400) before anything is claimed.
 - `appearance dark|light` and `content-size <size>` are the Mac's verbs for
   `control appearance` and `control text_size`. Revyl takes short size codes

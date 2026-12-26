@@ -9,7 +9,7 @@ import { CLOUD_PHONE_NATIVE_LOCKFILES, CLOUD_PHONE_NODE_LOCKFILES, CLOUD_PHONE_R
 import { fail, json } from "./http";
 import { SLOW_REQUEST_TIMEOUT_MS, UUID, callParts, knownWorkspace, revylErrorOf, stringArg, workspaceApp, workspaceJson, workspaceOf, type RevylAnswer, type WorkspaceRow } from "./phoneRevylWorkspace";
 import { sha256Hex } from "../../../worker-common/src/crypto";
-import { logCloud, type CloudEnv } from "./store";
+import { logCloud, reportCloudFailure, type CloudEnv } from "./store";
 
 /**
  * A build runs at most this long on Revyl's runners (they bill by the
@@ -286,9 +286,10 @@ export const SCRIPT_START = ["set -eu", "if [ -z \"${LANG:-}\" ]; then export LA
  * `$CODE_FILE`) with its output passed on a line at a time and kept in
  * `$LOG`; Xcode 26 and later ship the Metal compiler as a separate download,
  * so a run that failed for want of it fetches it, time-bound, and runs once
- * more. Leaves `CODE` set (0 when it worked) and exits on a failure.
+ * more. Leaves `CODE` set (0 when it worked) and exits on a failure, after
+ * `onFailure`.
  */
-export function xcodebuildWithMetalSteps(again: string): string[] {
+export function xcodebuildWithMetalSteps(again: string, onFailure = ""): string[] {
   return [
     // The first run's toolchain line stays out of the output: a fetch follows it, and a failure there says so
     // itself, so a later error is never blamed on a toolchain that was fetched. Each line goes on as it comes (`fflush`).
@@ -305,7 +306,7 @@ export function xcodebuildWithMetalSteps(again: string): string[] {
     "  { ade_xcodebuild \"$@\"; } 2>&1 | tee \"$LOG\" | awk '{ print; fflush() }'",
     "  CODE=$(cat \"$CODE_FILE\")",
     "fi",
-    "if [ \"$CODE\" != 0 ]; then exit \"$CODE\"; fi",
+    `if [ "$CODE" != 0 ]; then ${onFailure}exit "$CODE"; fi`,
   ];
 }
 
@@ -523,6 +524,27 @@ const buildEnded = (answer: { status: number; body: Record<string, unknown> | nu
 /** How a build ended (Revyl's word, `gone`), what it ran, and what it was (a release, or a build with a phone up or not): for the build's analytics. */
 export type RevylBuildEnd = { outcome: string; seconds: number; route: "release" | "with_phone" | "before_phone" };
 
+/** The release step's own exit codes (`releaseCommand`), by what stopped it. Any other code is the project's: a compile error, a wrong scheme. */
+export const RELEASE_EXIT = { no_device: 81, signing: 82, key_rights: 83, duplicate: 84, upload: 85 } as const;
+
+/**
+ * Tells Sentry of a build that failed for a reason DAEX should look at: a
+ * release that couldn't be signed or sent, a build that ran out of time, or
+ * one that ended with no step's exit code (the runner's own failure). The
+ * project's errors, a build number used before and a cancel stay out. Each
+ * reason is an issue of its own; never the project's words, only codes.
+ */
+function reportBuildFailure(userId: string, end: RevylBuildEnd, body: Record<string, unknown> | null): void {
+  const release = end.route === "release";
+  const exit = typeof body?.error === "string" ? /exit code (\d+)\s*$/.exec(body.error.trim())?.[1] : undefined;
+  const named = release && exit ? Object.entries(RELEASE_EXIT).find(([, code]) => code === Number(exit))?.[0] : undefined;
+  const reason = end.outcome === "timeout" || end.outcome === "gone" ? end.outcome
+    : end.outcome !== "failed" && end.outcome !== "error" ? null
+      : named ?? (exit ? null : "runner");
+  if (!reason || reason === "duplicate") return;
+  reportCloudFailure(`cloud.phone_${release ? "release" : "build"}_failed.${reason}`, { userId, reason, step: end.route }, "cloud-builds", { seconds: end.seconds });
+}
+
 /**
  * A build Revyl answers ended: its claim ends with what it ran (only that
  * job's, never a newer build's). Answers how it ended, or null when it didn't
@@ -545,7 +567,9 @@ async function endBuild(env: CloudEnv, workspace: WorkspaceRow, job: string, ans
     await env.DB.prepare("update cloud_phone_builds set secret_ref = null where id = ?").bind(row.id).run();
   }
   const route = row.secret_ref ? "release" : row.phone_id != null ? "with_phone" : "before_phone";
-  return { outcome, seconds, route };
+  const end: RevylBuildEnd = { outcome, seconds, route };
+  reportBuildFailure(userId, end, answer.body);
+  return end;
 }
 
 /* ---- A release's build secret (`cloud_phone_builds.secret_ref`, `phoneRevylRelease.ts`) ---- */
@@ -730,7 +754,8 @@ export async function parseSourceBuild(env: CloudEnv, app: string, args: Record<
  * names its job on the claim. `refused`: Revyl refused it, so nothing runs
  * and the caller lets its claim go (`unclaimBuild`). A 5xx or a timeout may
  * hide a build Revyl took: the claim stays `unknown` a while, so a retry
- * can't bill a second one.
+ * can't bill a second one. A build that didn't start goes to Sentry with
+ * Revyl's own sentence: it is DAEX's request that was wrong, or Revyl is down.
  */
 export async function startOnRunner(
   env: CloudEnv,
@@ -757,6 +782,9 @@ export async function startOnRunner(
   const buildJob = typeof answer.body?.build_job_id === "string" ? answer.body.build_job_id : null;
   if (answer.status < 300 && buildJob) {
     await env.DB.prepare("update cloud_phone_builds set job = ? where id = ? and ended_at is null").bind(buildJob, claim).run();
+  } else {
+    const { code, message } = revylErrorOf(answer);
+    reportCloudFailure("cloud.phone_build_start_failed", { userId: workspace.user_id, code, step: String(recipe.profile) }, "cloud-builds", { status: answer.status, detail: message.slice(0, 300) });
   }
   return { answer, refused: answer.status >= 300 && answer.status < 500 };
 }

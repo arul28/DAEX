@@ -9163,7 +9163,7 @@ describe("ADE Cloud iPhone", () => {
    * Revyl's build calls for a build with no phone: the workspace, its app, the upload link, the start (`start`:
    * Revyl's status for it), and the job's status (`job`). Answers the calls made, as `METHOD path`.
    */
-  function revylBuildNetwork(state: { start: number; job: string; durationMs?: number; recipe?: unknown; statusCode?: number; requests?: Array<{ method: string; path: string; query: string; body: unknown }>; secrets?: Map<string, { key: string; value: string }> }): string[] {
+  function revylBuildNetwork(state: { start: number; job: string; error?: string; durationMs?: number; recipe?: unknown; statusCode?: number; requests?: Array<{ method: string; path: string; query: string; body: unknown }>; secrets?: Map<string, { key: string; value: string }> }): string[] {
     const calls: string[] = [];
     const network = harness.net.fetchStub;
     const reply = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -9203,7 +9203,7 @@ describe("ADE Cloud iPhone", () => {
         if (!(state.recipe as { artifacts?: unknown[] } | undefined)?.artifacts?.length) return reply(400, { detail: "Sandbox builds require at least one artifact in the request or configuration" });
         return reply(state.start, state.start < 300 ? { build_job_id: BUILD_JOB } : { detail: "no" });
       }
-      if (path === `/apps/remote/${BUILD_JOB}/status`) return reply(state.statusCode ?? 200, { status: state.job, duration_ms: state.durationMs ?? null });
+      if (path === `/apps/remote/${BUILD_JOB}/status`) return reply(state.statusCode ?? 200, { status: state.job, duration_ms: state.durationMs ?? null, error: state.error ?? null });
       if (path === `/apps/${BUILD_APP}/builds/upload-session`) return reply(200, { upload_id: BUILD_JOB, upload_url: "https://uploads.example/put", content_type: "application/gzip" });
       if (path === `/apps/${BUILD_APP}/builds` && method === "GET") return reply(200, { items: [] });
       if (path === `/apps/${BUILD_APP}/builds` && method === "POST") return reply(201, { id: BUILD_JOB, version: "v", package_name: "com.example.app" });
@@ -9398,6 +9398,46 @@ describe("ADE Cloud iPhone", () => {
     expect((await release()).status).toBe(200);
     expect([...secrets.values()].map(({ key }) => key)).toEqual([expect.stringMatching(/^ADE_REL_[0-9A-F]{32}$/)]);
     expect(harness.rows("select secret_ref from cloud_phone_builds where user_id = ? and ended_at is not null and secret_ref is not null", OWNER)).toEqual([]);
+  });
+
+  it.each([
+    { job: "failed", code: 81, reason: "no_device" },
+    { job: "failed", code: 82, reason: "signing" },
+    { job: "failed", code: 83, reason: "key_rights" },
+    { job: "failed", code: 85, reason: "upload" },
+    { job: "failed", code: null, reason: "runner" },
+    { job: "timeout", code: null, reason: "timeout" },
+    { job: "failed", code: 65, reason: null },
+    { job: "failed", code: 84, reason: null },
+    { job: "cancelled", code: null, reason: null },
+  ])("a cloud release that ends $job with exit code $code tells Sentry: $reason, and never the project's words", async ({ job, code, reason }) => {
+    seedPhoneTester("auto", "on");
+    appStoreVault(ASC_KEY);
+    const state: Parameters<typeof revylBuildNetwork>[0] = { start: 200, job: "running", secrets: new Map() };
+    revylBuildNetwork(state);
+    expect((await release()).status).toBe(200);
+    // The step's own exit codes are the ones the server reads.
+    const { command } = (state.recipe as { build_steps: Array<{ command: string }> }).build_steps[0]!;
+    if (code != null && code > 80) expect(command).toContain(`exit ${code}`);
+    clock += MINUTE;
+    Object.assign(state, { job, durationMs: MINUTE, error: code == null ? "SecretApp stopped" : `Step 'SecretApp' failed with exit code ${code}` });
+    sentryCaptureMessageMock.mockClear();
+    expect((await buildCall("build.status", { job: BUILD_JOB })).status).toBe(200);
+    expect((await buildCall("build.status", { job: BUILD_JOB })).status).toBe(200);
+    expect(sentryCaptureMessageMock.mock.calls.map(([event]) => event)).toEqual(reason ? [`cloud.phone_release_failed.${reason}`] : []);
+    expect(JSON.stringify(sentryCaptureMessageMock.mock.calls)).not.toContain("SecretApp");
+  });
+
+  it("a build Revyl refuses to start reaches Sentry with Revyl's sentence", async () => {
+    seedPhoneTester("auto", "on");
+    revylBuildNetwork({ start: 400, job: "running" });
+    // Past the hour in which an earlier test's refusal already told Sentry.
+    clock += 3 * HOUR;
+    sentryCaptureMessageMock.mockClear();
+    expect((await installLink()).status).toBe(400);
+    expect(sentryCaptureMessageMock.mock.calls).toEqual([["cloud.phone_build_start_failed", expect.objectContaining({
+      tags: expect.objectContaining({ area: "cloud-builds", failure_code: "http_400" }), extra: { status: 400, detail: "no" },
+    })]]);
   });
 
   const installLink = () => buildCall("build.unsigned_ipa", { source_key: `org/x/build-sources/${BUILD_APP}/a.tar.gz`, cache_key: "proj-1" });
