@@ -17,6 +17,7 @@
  * `nativeInputCards.ts`; agentCard covers provider-raised cards only.
  */
 import { BRAND } from "./brand";
+import { cutTextAtCodePoint } from "./codePointText";
 import { claudeApprovalOptionsOfferSession } from "./claudePermissionDialog";
 import { readNativeInputCard } from "./nativeInputCards";
 import { readAcpSessionGrantScope, sessionAllowButtonLabel } from "./sessionAllowLabel";
@@ -38,6 +39,14 @@ export type AgentCardApproveChoice = {
   label: string;
   value: string;
   decision: "accept" | "accept_for_session" | "decline";
+};
+
+export type AgentCardCommandSummary = {
+  /** Whose words these are: "Copilot's summary", "Claude's description". */
+  label: string;
+  text: string;
+  /** The request's other words, such as why it asks. Never the command. */
+  note?: string | null;
 };
 
 export type AgentCardBody =
@@ -62,6 +71,13 @@ export type AgentCardBody =
        * be sent as a cancel.
        */
       allow?: false;
+      /**
+       * What the command does, in the provider's own words. Shown first, as
+       * normal text under its label, with the exact command always below it.
+       * A card with one draws `summary`, `summary.note` and the subject, and
+       * not the request's description, which repeats the command.
+       */
+      summary?: AgentCardCommandSummary | null;
     }
   /** The fields are `request.questions`, unchanged. */
   | { kind: "answer" }
@@ -113,6 +129,10 @@ export const AGENT_CARD_LABELS = {
   allowCommandForChat: "Allow this command for this chat",
   allowToolForChat: (tool: string) => `Allow ${tool} for this chat`,
   allowServerForChat: "Allow for this chat",
+  /** The provider's own reading of the command (Copilot's `commandSummary`). */
+  commandSummary: (asker: string) => `${asker}'s summary`,
+  /** What the agent wrote about its own command. */
+  commandDescription: (asker: string) => `${asker}'s description`,
   allowServerAlways: "Always allow",
   submit: "Send",
   planImplement: "Implement",
@@ -183,6 +203,9 @@ function readBody(value: unknown): AgentCardBody | null {
       const allow = readRecord(record.allowForChat);
       const allowLabel = readText(allow?.label);
       const allowScope = typeof allow?.scope === "string" && ALLOW_SCOPES.has(allow.scope) ? allow.scope as AgentCardAllowScope : null;
+      const summary = readRecord(record.summary);
+      const summaryLabel = readText(summary?.label);
+      const summaryText = readText(summary?.text);
       const choices = Array.isArray(record.choices)
         ? record.choices.flatMap((entry): AgentCardApproveChoice[] => {
             const choice = readRecord(entry);
@@ -201,6 +224,7 @@ function readBody(value: unknown): AgentCardBody | null {
         ...(choices ? { choices, choiceQuestionId: readText(record.choiceQuestionId) } : {}),
         ...(record.denyNote === true ? { denyNote: true } : {}),
         ...(record.allow === false ? { allow: false as const } : {}),
+        ...(summaryLabel && summaryText ? { summary: { label: summaryLabel, text: summaryText, note: readText(summary?.note) } } : {}),
       };
     }
     case "answer":
@@ -442,6 +466,52 @@ function toolOf(meta: Record<string, unknown> | undefined): string | null {
   return readText(meta?.tool) ?? readText(meta?.toolName);
 }
 
+/** A summary is a few lines; a longer one is cut, never the command. */
+const COMMAND_SUMMARY_MAX_CHARS = 1_000;
+
+/** The words DAEX or an agent puts straight before a command it repeats ("Run command: npm test", "Allow Copilot to run:"). */
+const COMMAND_LEAD_IN = /^(?:(?:run command|run|command|execute|bash|shell|allow copilot to run):?\s*)?[`"']?$/i;
+
+/**
+ * True when the request's words are only the command, whole or cut with an
+ * ellipsis, after a plain lead-in. The command has its own box. Any other word
+ * is a reason or a warning the card must show.
+ */
+function onlyRepeatsCommand(words: string, command: string, summary: string): boolean {
+  // The words may be masked, and the command is not.
+  return [command, redactCommandLine(command)].some((form) => {
+    const at = words.indexOf(form.slice(0, 100));
+    if (at < 0 || !COMMAND_LEAD_IN.test(words.slice(0, at))) return false;
+    const rest = words.slice(at);
+    if (rest.startsWith(form)) return !/[\p{L}\p{N}]/u.test(rest.slice(form.length).replace(summary, ""));
+    const cut = rest.match(/^(.*?)(?:…|\.\.\.)$/s)?.[1];
+    return cut != null && form.startsWith(cut);
+  });
+}
+
+/**
+ * What a command does in the provider's own words: Copilot's `commandSummary`,
+ * or the `description` an agent sent with its command (Claude, Qwen and
+ * others). Null for a request with neither, or with no command.
+ */
+function commandSummaryOf(request: ToolApprovalAgentCardInput["request"], command: string | null, asker: string): AgentCardCommandSummary | null {
+  const meta = request.providerMetadata;
+  const own = readText(meta?.commandSummary);
+  const text = own ?? readText(readRecord(meta?.input)?.description);
+  if (!command || !text || text === command) return null;
+  const words = readText(request.description);
+  const reason = readText(meta?.decisionReason);
+  const blockedPath = readText(meta?.blockedPath);
+  const note = reason
+    ? [reason, blockedPath ? `Path: ${blockedPath}` : null].filter(Boolean).join("\n")
+    : words && words !== text && !onlyRepeatsCommand(words, command, text) ? words : null;
+  return {
+    label: own ? AGENT_CARD_LABELS.commandSummary(asker) : AGENT_CARD_LABELS.commandDescription(asker),
+    text: text.length > COMMAND_SUMMARY_MAX_CHARS ? `${cutTextAtCodePoint(text, COMMAND_SUMMARY_MAX_CHARS)}…` : text,
+    note: note === text ? null : note,
+  };
+}
+
 export type ToolApprovalAgentCardInput = {
   request: Pick<PendingInputRequest, "source" | "title" | "description" | "providerMetadata" | "questions" | "options" | "allowsFreeform">;
   /**
@@ -458,6 +528,8 @@ export type ToolApprovalAgentCardInput = {
   detail?: string | null;
   /** The provider's own words for its chat-wide option, when it names one. */
   allowForChatLabel?: string | null;
+  /** Who asks, as the summary's label names them ("Copilot", as its other card words say). The request's source by default. */
+  askerName?: string | null;
 };
 
 /** The verbatim subject is for Copy and a scrolling body; cap what rides every event. */
@@ -501,11 +573,12 @@ export function buildToolApprovalAgentCard(input: ToolApprovalAgentCardInput): A
   // A provider's own title can quote what it runs (a Pi extension's confirm
   // sets any title): masked like every approval line on screen.
   const title = readText(input.request.title);
+  const summary = commandSummaryOf(input.request, command, input.request.source === "copilot" ? "Copilot" : input.askerName ?? providerDisplayName(input.request.source));
   const headline = (title ? redactCommandLine(title) : null)
     ?? (subject ? AGENT_CARD_LABELS.approveHeadline(tool ?? (command ? "this command" : subject.label)) : "Approval needed");
   return {
     v: 1,
-    body: withApproveChoices({ kind: "approve", subject, allowForChat }, input.request),
+    body: withApproveChoices({ kind: "approve", subject, allowForChat, ...(summary ? { summary } : {}) }, input.request),
     ...(tool ? { asker: { toolName: tool } } : {}),
     headline,
     detail: readText(input.detail),
@@ -615,7 +688,7 @@ export function deriveAgentCard(request: PendingInputRequest, chatProvider?: str
             ? readAcpSessionGrantScope(meta) !== null
               || requestProviderOptions(request).options.some((option) => option.kind === "allow_always")
             : request.source !== "claude" || claudeApprovalOptionsOfferSession(request.questions[0]?.options);
-      return buildToolApprovalAgentCard({ request, offersAllowForChat, allowForChatLabel: copilotSessionOption?.label ?? null });
+      return buildToolApprovalAgentCard({ request, offersAllowForChat, allowForChatLabel: copilotSessionOption?.label ?? null, askerName: asker });
     }
     default:
       return {

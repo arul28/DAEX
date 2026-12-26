@@ -454,11 +454,16 @@ function sessionConfig(config: CopilotSdkSessionConfig, resume = false, autoMode
     permissions: {
       onRequest: interactive
         // The safety judge's recommendation (`assistedApproval`), managed policy
-        // and the session-approval data live on the invocation's `promptRequest`.
+        // and the session-approval data live on the invocation's `promptRequest`;
+        // `commandSummary` is Copilot's own plain words for a long shell command.
         ? (request, invocation) => waitFor<CopilotSdk.PermissionRequestResult>(
           "permission_request",
           config.chatId,
-          invocation.promptRequest ? { ...request, promptRequest: invocation.promptRequest } : request,
+          {
+            ...request,
+            ...(invocation.promptRequest ? { promptRequest: invocation.promptRequest } : {}),
+            ...(invocation.commandSummary ? { commandSummary: invocation.commandSummary } : {}),
+          },
         )
         : () => ({ kind: "reject" as const }),
       // The level's permission mode is in place before the first turn, so a

@@ -71,7 +71,8 @@ type AgentCardBody =
       choices?: Array<{ label: string; value: string; decision: "accept" | "accept_for_session" | "decline" }>;
       choiceQuestionId?: string | null; // where a choice's value goes back
       denyNote?: boolean;               // Deny can carry a typed reason
-      allow?: false }                   // no option fits a plain Allow: none is drawn
+      allow?: false;                    // no option fits a plain Allow: none is drawn
+      summary?: { label: string; text: string; note?: string | null } | null } // what the command does
   | { kind: "answer" }     // fields = request.questions (unchanged)
   | { kind: "link"; url: string; host: string; openable: boolean; retriesOnAccept: boolean }
   | { kind: "plan"; handoffSupported: boolean }
@@ -108,6 +109,13 @@ type AgentCardBody =
     always sends `choices`, even empty; its absence marks an older host.
     `providerMetadata.subjectText` replaces a file or tool subject's text: Cursor's
     own question puts the path with its diff there, or the tool's arguments.
+    `summary` says what a command does in the provider's own words: Copilot's
+    `commandSummary` of a long command, or the `description` an agent sent
+    with its command (Claude, Copilot's `intention`, and ACP agents that send
+    one, such as Qwen). Its `label` says whose words they are, and its `note`
+    keeps the request's other words, such as why it asks. It is shown only and
+    never decides anything. Codex sends no description; its `reason` stays the
+    card's prose.
   - `deriveAgentCard`: applied once in `emitPendingInputRequest`, so every
     provider-raised card carries a descriptor even when no specific builder
     ran.
@@ -123,7 +131,10 @@ type AgentCardBody =
     elicitation URL included), so every card still gets the frame.
   - The approve body shows the provider's words, then the exact subject,
     masked, with every character a screen would not draw named
-    (`ApprovalText`); both scroll. The provider's own `choices` are extra
+    (`ApprovalText`); both scroll. With a `summary` it shows, in this order:
+    the label, the summary in normal text, the `note`, then "Full command" and
+    the command box, always. The iPhone strip draws the same. Both name any
+    part of a command they leave out (over about 100,000 characters). The provider's own `choices` are extra
     buttons (ACP's "Reject always", Copilot's whole-site "Allow
     `*.example.com` for this chat", Droid's and Muse's own), and
     "Add a reason to Deny" opens a field when `denyNote` is set. An old
@@ -424,6 +435,8 @@ Rules:
 | `allowToolForChat` | Allow `<tool>` for this chat |
 | `allowServerForChat` | Allow for this chat |
 | `allowServerAlways` | Always allow |
+| `commandSummary` | `<Agent>`'s summary |
+| `commandDescription` | `<Agent>`'s description |
 | `submit` | Send |
 | `planImplement` | Implement |
 | `planKeepPlanning` | Keep planning |

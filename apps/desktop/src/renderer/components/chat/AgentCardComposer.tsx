@@ -7,7 +7,7 @@ import { PublishProjectCard } from "./PublishProjectCard";
 import { redactCommandLine } from "../../../shared/secretRedaction";
 import { openUrlInAdeBrowser } from "../../lib/openExternal";
 import { ApprovalText } from "./ApprovalText";
-import { approvalDescriptionText, approvalDetailIsRedundant, approvalRequestDetail } from "./approvalRequestDetail";
+import { approvalDescriptionText, approvalDetailIsRedundant, approvalRequestDetail, type ApprovalRequestDetail } from "./approvalRequestDetail";
 import { PromptCard, PromptCardChip, usePromptCardAsker } from "./PromptCard";
 import { McpTile, PlugArt } from "./promptCardArt";
 import {
@@ -321,9 +321,13 @@ const SUBJECT_LABELS = { command: "Command", path: "Path", details: "Details" } 
  * draw named (`ApprovalText`). Long text scrolls in place; nothing is cut
  * silently. The prose is skipped when it only repeats the headline, and the
  * subject when the prose already spells it out.
+ *
+ * A command its provider explained (`summary`) reads in that order: what it
+ * does, under whose words those are, then always the full command.
  */
 function ApproveSubject({ request, card }: { request: PendingInputRequest; card: AgentCardV1 }) {
   const subject = card.body.kind === "approve" ? card.body.subject : null;
+  const summary = card.body.kind === "approve" ? card.body.summary : null;
   const rawProse = card.detail ?? request.description ?? request.questions[0]?.question ?? null;
   const prose = approvalDescriptionText(rawProse);
   const showProse = Boolean(prose && prose.trim() !== card.headline.trim());
@@ -334,21 +338,40 @@ function ApproveSubject({ request, card }: { request: PendingInputRequest; card:
     ?? (subject?.verbatim ? { text: redactCommandLine(subject.verbatim), kind: "command" as const } : null);
   // Skipped only when the prose on this card spells it out in full; the
   // headline is one cut-off line, so it never counts.
+  if (summary && detail) {
+    return (
+      <>
+        <div className="ade-acf-summary" data-testid="agent-card-summary">
+          <span className="ade-acf-caption">{summary.label}</span>
+          <ApprovalText as="div" text={redactCommandLine(summary.text)} className="ade-acf-summary-text" />
+        </div>
+        {summary.note ? (
+          <ApprovalText as="div" text={redactCommandLine(summary.note)} className="ade-acf-detail" />
+        ) : null}
+        <SubjectBox detail={detail} caption="Full command" />
+      </>
+    );
+  }
   const showDetail = detail != null && !(showProse && approvalDetailIsRedundant(detail, rawProse));
   return (
     <>
       {showProse && prose ? (
         <ApprovalText as="div" text={prose} className="ade-acf-detail" />
       ) : null}
-      {showDetail && detail ? (
-        <div data-testid="agent-card-subject">
-          <ApprovalText
-            text={detail.text}
-            label={SUBJECT_LABELS[detail.kind]}
-            className="ade-acf-subject"
-          />
-        </div>
-      ) : null}
+      {showDetail && detail ? <SubjectBox detail={detail} /> : null}
     </>
+  );
+}
+
+function SubjectBox({ detail, caption }: { detail: ApprovalRequestDetail; caption?: string }) {
+  return (
+    <div data-testid="agent-card-subject">
+      {caption ? <span className="ade-acf-caption">{caption}</span> : null}
+      <ApprovalText
+        text={detail.text}
+        label={SUBJECT_LABELS[detail.kind]}
+        className="ade-acf-subject"
+      />
+    </div>
   );
 }

@@ -83,6 +83,16 @@ const PLAN = `## Ship the new checkout
 
 It touches **6 files** and changes no saved data.`;
 
+const LONG_COMMAND_TEXT = "rm -rf dist coverage .turbo && npm ci --prefer-offline --no-audit && NODE_ENV=production npm run build -- --mode staging && find dist -name '*.map' -delete && aws s3 sync dist s3://acme-staging-web --delete --cache-control 'public,max-age=31536000' && aws cloudfront create-invalidation --distribution-id E2EXAMPLE --paths '/index.html' '/sw.js'";
+const LONG_COMMAND_ASK = `Allow Copilot to run:\n${LONG_COMMAND_TEXT}`;
+const LONG_COMMAND = {
+  request: { kind: "approval", source: "copilot", title: "Copilot shell permission", description: LONG_COMMAND_ASK },
+  metadata: { copilotSdk: true, input: { command: LONG_COMMAND_TEXT } },
+  questions: [{ id: "copilot-permission", question: LONG_COMMAND_ASK, options: [
+    option("Allow once", "approve-once"), option("Allow these commands for this chat", "approve-for-session"), option("Deny", "reject"),
+  ] }],
+};
+
 const CARDS: Record<string, { metadata?: Record<string, unknown>; questions?: MockQuestion[]; request?: Record<string, unknown> }> = {
   "connect-github": connect("github", { current: "Connected as release-bot" }),
   "connect-linear": connect("linear", { savedNote: "Saved on this computer only." }),
@@ -247,6 +257,14 @@ const CARDS: Record<string, { metadata?: Record<string, unknown>; questions?: Mo
     toolName: "Write", input: { file_path: "/repo/acme/.vscode/settings.json" },
     subjectText: '/repo/acme/.vscode/settings.json\n\n  {\n-   "editor.tabSize": 4\n+   "editor.tabSize": 2\n  }',
   }),
+  // Copilot explains a long command itself (`commandSummary`).
+  "command-summary": { ...LONG_COMMAND, metadata: { ...LONG_COMMAND.metadata, commandSummary: "Deletes the build and coverage folders, installs the packages again, then builds the app and uploads it to the staging bucket." } },
+  // The same command from a host too old to send its summary.
+  "command-long": { ...LONG_COMMAND, metadata: { copilotSdk: true } },
+  "command-described": {
+    request: { kind: "approval", source: "claude", title: "Allow Bash?", description: "Run command: npm run db:migrate -- --env staging && npm run test:payments", questions: [] },
+    metadata: { tool: "Bash", input: { command: "npm run db:migrate -- --env staging && npm run test:payments", description: "Run the staging migration, then the payment tests" } },
+  },
   link: agentCard("approval", {
     headline: "Linear wants you to sign in",
     detail: "Sign in so I can read the launch issues.",

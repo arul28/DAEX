@@ -221,6 +221,10 @@ function pickApprovalInput(rawInput: unknown): Record<string, string> | null {
     picked ??= {};
     picked[key] = value;
   }
+  // What the agent says its command does, which the card shows above it.
+  if (picked && (picked.command || picked.cmd || picked.CommandLine) && typeof input.description === "string" && input.description.trim()) {
+    picked.description = input.description;
+  }
   return picked;
 }
 
