@@ -87,6 +87,7 @@ export function ChatLifecyclePill({
       // Snoozed keeps its deadline in view; Settled's explanation is the tooltip.
       detail={snoozed ? detail : undefined}
       tooltip={detail}
+      hide={{ id: "lifecycle", content: `${variant}:${(snoozed ? session.snoozedUntil : session.settledAt) ?? ""}` }}
       actions={[{
         label: snoozed ? "Wake now" : "Un-settle",
         testId: snoozed ? "chat-lifecycle-wake" : "chat-lifecycle-unsettle",

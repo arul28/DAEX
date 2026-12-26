@@ -655,7 +655,7 @@ describe("a push on a Mac it just started", () => {
           { machineKey: "mk-new-cloud", name: "Fresh Cloud Lane", cloud: { provider: "daex", instanceId: "inst-new", region: "us-east", size: "2x4" } as never },
           "chat-1",
         ),
-      ).rejects.toThrow(/lane's own computer/);
+      ).rejects.toThrow(/private DAEX Cloud computer/);
       expect(instanceCalls).toBe(3);
 
       // Fail closed when both attempts fail.

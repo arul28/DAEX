@@ -18,7 +18,10 @@ import { isCloudBlocked, notBlockedSql } from "./blocks";
 import { claimComputerDelete, cleanupBusy, deleteClaimCutoff, notDeletingSql, unclaimComputerDelete } from "./jobs";
 import { laneFactsOf, laneFactsOfRow, markKeepLaneStatement, mergeLaneFacts, namesLane, unmarkKeepLaneStatement, type CloudLaneFacts } from "./lanesWithoutComputer";
 import { CLOUD_PLANS, cloudSizeFor, isMeteredStatus, tierOf } from "./plans";
-import { CloudProviderError, type CloudProvider } from "./provider";
+import { borrowedComputerNoun } from "../../../desktop/src/shared/cloudRunnerDeleteWords";
+import { isMacRow } from "./macProvider";
+import { CloudProviderError, isGoneError, type CloudProvider } from "./provider";
+import { borrowerPhrase, borrowingChatTitle } from "./runnerComputers";
 import {
   boughtPlanIdOf,
   hasAccountTest,
@@ -34,6 +37,7 @@ import {
   powerLogStatement,
   reportCloudFailure,
   statusChangeStatements,
+  withBotLinks,
   type AccountRow,
   type CloudEnv,
   type ComputerRow,
@@ -415,7 +419,11 @@ export async function warnPlanCleanupAhead(env: CloudEnv, account: AccountRow, c
  * too, which already names each freed computer and its branch), then why each
  * kept computer was kept, which the sentence doesn't say.
  */
-async function tellPlanCleanupDone(env: CloudEnv, userId: string, done: CloudPlanCleanupDone): Promise<void> {
+async function tellPlanCleanupDone(env: CloudEnv, userId: string, stored: CloudPlanCleanupDone): Promise<void> {
+  // The chat's title is read for the email alone, never kept in the stored notice: saved chats are sealed.
+  const withChat = async <T extends Named>(entry: T): Promise<T> =>
+    entry.runnerChatId ? { ...entry, name: `${entry.name} used by ${borrowerPhrase(await borrowingChatTitle(env, userId, entry.runnerChatId), entry.runnerProjectOrigin)}` } : entry;
+  const done: CloudPlanCleanupDone = { ...stored, freed: await Promise.all(stored.freed.map(withChat)), kept: await Promise.all(stored.kept.map(withChat)) };
   const lines = [planCleanupDoneSentence(done)];
   for (const entry of done.kept) lines.push(`${entry.name}: ${entry.reason}`);
   await sendCloudEmail(env, {
@@ -539,14 +547,16 @@ export async function runPlanCleanupPicks(env: CloudEnv, provider: CloudProvider
   await Promise.all(runs);
 }
 
-/** The picked computers still to free: on the account, not kept by this pick, and not claimed by a run still going. */
+/** The picked computers still to free: on the account, not kept by this pick, not claimed by a run still going, and with no delete on its way. */
 async function waitingPicks(env: CloudEnv, userId: string, choice: PlanCleanupChoice, now: number): Promise<CleanupComputerRow[]> {
   const rows = (await env.DB.prepare(`
     select * from cloud_computers
     where user_id = ? and deleted_at is null and instance_id in (select value from json_each(?))
       and (plan_cleanup_failed_at is null or plan_cleanup_failed_at < ?)
       and (plan_cleanup_claimed_at is null or plan_cleanup_claimed_at < ?)
-  `).bind(userId, JSON.stringify(choice.instanceIds), choice.at, now - CLAIM_STALE_MS).all<CleanupComputerRow>()).results ?? [];
+      and ${notDeletingSql("cloud_computers")}
+  `).bind(userId, JSON.stringify(choice.instanceIds), choice.at, now - CLAIM_STALE_MS, deleteClaimCutoff(now)).all<CleanupComputerRow>()).results ?? [];
+  await withBotLinks(env, rows);
   const order = new Map(choice.instanceIds.map((id, index) => [id, index]));
   return rows.sort((a, b) => (order.get(a.instance_id) ?? 0) - (order.get(b.instance_id) ?? 0));
 }
@@ -554,15 +564,17 @@ async function waitingPicks(env: CloudEnv, userId: string, choice: PlanCleanupCh
 /**
  * Whether a run still holds one of the pick's computers: its claim stays,
  * deleted or kept, until its outcome is on the notice (`freePicked`), so the
- * pick never finishes with an outcome still missing. A claim a lost run left
- * stops counting once stale.
+ * pick never finishes with an outcome still missing. So does a delete on its
+ * way: a person's may still be refused, and one deleted already closes its row
+ * in a later tick. A claim a lost run left stops counting once stale.
  */
 async function pickClaimed(env: CloudEnv, userId: string, choice: PlanCleanupChoice, now: number): Promise<boolean> {
   const row = await env.DB.prepare(`
     select 1 as busy from cloud_computers
-    where user_id = ? and instance_id in (select value from json_each(?)) and plan_cleanup_claimed_at >= ?
+    where user_id = ? and instance_id in (select value from json_each(?))
+      and (plan_cleanup_claimed_at >= ? or (deleted_at is null and idle_deleting_at >= ?))
     limit 1
-  `).bind(userId, JSON.stringify(choice.instanceIds), now - CLAIM_STALE_MS).first<{ busy: number }>();
+  `).bind(userId, JSON.stringify(choice.instanceIds), now - CLAIM_STALE_MS, deleteClaimCutoff(now)).first<{ busy: number }>();
   return row != null;
 }
 
@@ -586,7 +598,9 @@ async function finishChoice(env: CloudEnv, account: AccountRow, choice: PlanClea
   }
 }
 
-type Outcome = { kind: "freed"; name: string; branch: string | null; laneKept: boolean } | { kind: "kept"; name: string; reason: string } | { kind: "skipped" };
+/** A computer as the notice names it. */
+type Named = { name: string; runnerChatId?: string; runnerProjectOrigin?: string };
+type Outcome = Named & { kind: "freed"; branch: string | null; laneKept: boolean } | Named & { kind: "kept"; reason: string } | { kind: "skipped" };
 
 /**
  * Adds one computer's outcome to the pick's notice. Read, then written only
@@ -601,8 +615,13 @@ async function recordOutcome(env: CloudEnv, userId: string, choice: PlanCleanupC
     const done: StoredDone = current && current.choiceAt === choice.at
       ? current
       : { at: now, planId: choice.planId, freed: [], kept: [], choiceAt: choice.at };
-    if (outcome.kind === "freed") done.freed.push({ name: outcome.name, branch: outcome.branch, laneKept: outcome.laneKept, pushed: choice.push });
-    else done.kept.push({ name: outcome.name, reason: outcome.reason });
+    const named: Named = {
+      name: outcome.name,
+      ...(outcome.runnerChatId ? { runnerChatId: outcome.runnerChatId } : {}),
+      ...(outcome.runnerProjectOrigin ? { runnerProjectOrigin: outcome.runnerProjectOrigin } : {}),
+    };
+    if (outcome.kind === "freed") done.freed.push({ ...named, branch: outcome.branch, laneKept: outcome.laneKept, pushed: choice.push });
+    else done.kept.push({ ...named, reason: outcome.reason });
     done.at = now;
     const written = await env.DB.prepare("update cloud_accounts set plan_cleanup_result_json = ?, plan_cleanup_result_at = ? where user_id = ? and plan_cleanup_result_json is ?")
       .bind(JSON.stringify(done), now, userId, before).run();
@@ -611,7 +630,13 @@ async function recordOutcome(env: CloudEnv, userId: string, choice: PlanCleanupC
   reportCloudFailure("cloud.plan_cleanup_outcome_unsaved", { userId });
 }
 
-const nameOf = (computer: ComputerRow): string => computer.lane_name ?? computer.name ?? computer.instance_id;
+const namedOf = (computer: ComputerRow): Named => computer.runner_chat_id
+  ? {
+    name: borrowedComputerNoun(isMacRow(computer) ? "mac" : "linux"),
+    runnerChatId: computer.runner_chat_id,
+    ...(computer.runner_project_origin ? { runnerProjectOrigin: computer.runner_project_origin } : {}),
+  }
+  : { name: computer.lane_name ?? computer.name ?? computer.instance_id };
 
 /**
  * Whether `instanceId` is still to be freed, read fresh: the account isn't
@@ -678,7 +703,7 @@ async function freeComputer(env: CloudEnv, provider: CloudProvider, choice: Plan
     // The claim stays until the outcome is recorded (`freePicked`).
     await env.DB.prepare("update cloud_computers set plan_cleanup_failed_at = ? where instance_id = ?")
       .bind(now, computer.instance_id).run();
-    return { kind: "kept", name: nameOf(computer), reason };
+    return { kind: "kept", ...namedOf(computer), reason };
   };
   try {
     if (!(await stillPicked(env, computer.user_id, computer.instance_id, choice))) return await release();
@@ -711,8 +736,10 @@ async function freeComputer(env: CloudEnv, provider: CloudProvider, choice: Plan
     await deleteClaimedComputer(env, provider, computer, { who: "system", reason: "plan_limit" },
       { claimedAt: now, keepLane: laneKept ? { lane, reason: "plan_limit" } : null, frozen: !resting });
     logCloud("cloud.plan_cleanup_freed", { instanceId: computer.instance_id, keptLane: laneKept, saved: choice.push, resting });
-    return { kind: "freed", name: nameOf(computer), branch: lane.branch, laneKept };
+    return { kind: "freed", ...namedOf(computer), branch: lane.branch, laneKept };
   } catch (error) {
+    // Deleted already: nothing was kept, and the tick that finds it gone closes its row.
+    if (isGoneError(error)) return await release();
     const code = error instanceof CloudProviderError ? error.code : "unknown";
     return keep(choice.push ? "DAEX Cloud couldn't reach the computer to save its work." : "DAEX Cloud couldn't reach the computer to delete it.", code);
   }

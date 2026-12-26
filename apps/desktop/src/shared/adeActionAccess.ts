@@ -265,7 +265,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "antigravitySignInCancel", "cliLoginStart", "cliLoginSubmitCode", "cliLoginCancel",
       "museSettings", "museSettingsClose",
       "acpProviderDiagnostics", "runAcpProviderDoctor", "storeApiCredential", "removeApiCredential",
-      "verifyApiKeyConnection", "verifyProviderSignIn", "storeApiKey", "deleteApiKey", "updateConfig", "setContinueAfterRestart", "setProviderMachineSettings",
+      "verifyApiKeyConnection", "loadProviderModels", "verifyProviderSignIn", "storeApiKey", "deleteApiKey", "updateConfig", "setContinueAfterRestart", "setProviderMachineSettings",
       "opencodeOAuthStart", "opencodeOAuthCancel", "setOpencodeProviderKey",
       "clearOpencodeProviderKey", "opencodeAccountActivate", "opencodeAccountRename",
       "opencodeAccountRemove", "opencodeCloudConnect", "refreshModelsDev", "testHarnessRoute", "harnessLaunchEnv",

@@ -853,7 +853,7 @@ export const PROVIDER_PROFILES: Readonly<Record<ProviderId, ProviderSurfaceProfi
       rewind: {
         level: "partial",
         via: "Muse's conversation rewind: MSP `session/rewindPoints`, `session/rewind` (`backgroundTasks: \"keep\"`), then `session/rewindAttach` to the child session it publishes, on the chat's own host, which opts into `experimentalApi` for it; DAEX restores the files from the turn's starting commit, leaving any it cannot restore safely (`rewindMuseChat`)",
-        gap: "DAEX enables experimental rewind only on verified Muse builds (`museRewindBuildChecked`). Rewind points carry no turn id or time, so DAEX matches messages by text and position from the newest. Method shapes and refusals were checked signed out on 1.4.25 and 1.4.28. Signed-in rewind remains unverified.",
+        gap: "DAEX enables experimental rewind only on verified Muse builds (`museRewindBuildChecked`). Rewind points carry no turn id or time, so DAEX matches messages by text and position from the newest. Method shapes and refusals were checked signed out on 1.4.25, 1.4.28 and 1.5.5, and a full rewind ran on 1.5.5 with a stand-in model. Signed-in rewind remains unverified.",
       },
       mcp: {
         level: "best-effort",

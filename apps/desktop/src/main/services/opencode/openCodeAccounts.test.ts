@@ -1,10 +1,13 @@
 import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveAdeOpenCodeStoreDir } from "../../../shared/opencodeDataHome";
+import type { ProviderLoginVault, VaultRow } from "../providerLogins/providerLoginSyncShared";
 
 /**
  * The accounts service against a real OpenCode credential store (SQLite in a
@@ -263,6 +266,93 @@ describe("OpenCode accounts", () => {
     expect(readOpenCodeCredentials()).toEqual([]);
     expect(server.revoked).toEqual([]);
     expect(halfway).toEqual([{ logins: [], skipped: [] }, [], null]);
+  });
+
+  // The account's own actions. Only "Sign out everywhere" may end the login at
+  // the server, and it must not claim to when the server never heard it.
+  it.each([
+    { action: "turning one computer off", online: true, ended: undefined, asked: [] },
+    { action: "Sign out everywhere", online: true, ended: true, asked: ["refresh"] },
+    { action: "Sign out everywhere with opencode.ai out of reach", online: false, ended: false, asked: [] },
+  ])("$action: opencode.ai is asked to end $asked", async ({ online, ended, asked }) => {
+    const { endOpenCodeLogin, readOpenCodeCredentials } = await import("./openCodeCredentials");
+    const { createProviderLoginSync } = await import("../providerLogins/providerLoginSync");
+    const { setOpenCodeCredentialWriter } = await import("../providerLogins/providerLoginApply");
+    const heard: Array<string | null> = [];
+    const openCodeAi = http.createServer((request, response) => {
+      let body = "";
+      request.on("data", (chunk) => { body += String(chunk); }).on("end", () => {
+        if (request.url === "/console/auth/oauth/revoke") heard.push(new URLSearchParams(body).get("token"));
+        response.end("{}");
+      });
+    });
+    await new Promise<void>((resolve) => openCodeAi.listen(0, "127.0.0.1", resolve));
+    const { port } = openCodeAi.address() as AddressInfo;
+    if (!online) await new Promise((resolve) => openCodeAi.close(resolve));
+    insertCredential({
+      id: "zen",
+      integration: "opencode",
+      label: "Zen",
+      active: true,
+      value: {
+        type: "oauth", methodID: "device", access: "access", refresh: "refresh", expires: Date.now() + 3_600_000,
+        metadata: { server: `http://127.0.0.1:${port}/console`, accountID: "acc", email: "a@example.test" },
+      },
+    });
+    setOpenCodeCredentialWriter({ put: async () => "ok", remove: async (_dbPath, id) => await carryRemove(id) });
+
+    const items = new Map<string, { row: VaultRow; value: string | null }>();
+    const put = (scope: string, key: string, value: string | null, extra: object = {}) => items.set(key, {
+      row: { scope, kind: "provider_login", key, updatedAt: new Date().toISOString(), readable: true, refreshOwner: "device", ...extra } as unknown as VaultRow,
+      value,
+    });
+    const vault: ProviderLoginVault = {
+      list: () => [...items.values()].map((item) => item.row),
+      get: (_scope, _kind, key) => items.get(key)?.value ?? null,
+      set: (scope, _kind, key, value) => Boolean(put(scope, key, value)),
+      remove: (_scope, _kind, key) => items.delete(key),
+      health: () => ({ state: "ok", syncReady: true }),
+      setWhere: async (changed, change) => {
+        for (const { scope, key } of changed) {
+          put(scope, key, null, "end" in change
+            ? { deleted: true, where: { mode: "only", machines: [] } }
+            : { withheld: true, where: { mode: "except", machines: [change.machine] } });
+        }
+        return "ok";
+      },
+      startPeriodicSync: () => () => {},
+      sync: async () => "ready",
+    };
+    const sync = createProviderLoginSync({
+      adeDir: path.join(root, "home"),
+      staticOff: null,
+      vault: () => vault,
+      settings: () => ({ get: () => undefined }),
+      accountUserId: () => "user",
+      machine: () => ({ machineKey: "machine", deviceId: "device", label: "Mac", platform: "linux" }),
+      cloudAccess: async () => "ready",
+      cloudComputer: false,
+      logger: { info: () => {}, warn: () => {} },
+      env: { ...process.env, HOME: root },
+      homeDir: root,
+      platform: "linux",
+      endOpenCodeLogin,
+    });
+    try {
+      await sync.pass();
+      const key = [...items.keys()][0]!;
+      const { change } = ended === undefined
+        ? await sync.setOnComputer({ provider: "opencode", key, on: false })
+        : await sync.signOutEverywhere({ provider: "opencode", key });
+
+      expect([change?.result, change?.ended]).toEqual(["done", ended]);
+      expect(readOpenCodeCredentials()).toEqual([]);
+      expect([heard, server.revoked]).toEqual([asked, []]);
+    } finally {
+      sync.stop();
+      setOpenCodeCredentialWriter(null);
+      openCodeAi.close();
+    }
   });
 
   it("keeps a synced cloud login signed in when the ADE account cannot be updated", async () => {

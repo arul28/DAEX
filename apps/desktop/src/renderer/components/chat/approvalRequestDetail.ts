@@ -44,7 +44,10 @@ export function approvalRequestDetail(
   if (!metadata) return null;
   const input = asRecord(metadata.input) ?? asRecord(metadata.toolInput);
   if (!input) return null;
-  const command = nonEmptyString(input.command) ?? nonEmptyString(input.cmd);
+  // A call that sets two of these to different text shows both, as the card's
+  // descriptor does (`commandOf`): the person must see all that may run.
+  const commands = [input.command, input.cmd, input.CommandLine].map(nonEmptyString).filter((text) => text !== null);
+  const command = [...new Set(commands)].join("\n");
   // Shown on the approval card: masked, like every other command on screen.
   if (command) return { text: redactCommandLine(command), kind: "command" };
   const path = nonEmptyString(input.file_path)

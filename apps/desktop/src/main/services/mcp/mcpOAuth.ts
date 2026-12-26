@@ -487,6 +487,7 @@ export function createMcpOAuthSignIns(options: {
           clientSecret: claimed.clientSecret,
           tokenEndpoint: metadata.tokenEndpoint,
           resource,
+          signedInAt: new Date().toISOString(),
         }, null, fetchImpl, signal).then((token) => {
           // Cancelled while the exchange ran: the token is dropped, not saved.
           const ok = typeof token !== "string" && !signal.aborted;

@@ -436,7 +436,12 @@ button.ade-pc-option:focus-visible { outline: 2px solid var(--pc-accent); outlin
 
 /* The words a card is about, whole: a command, a server's note, a plan. They scroll in place. */
 .ade-acf-detail { max-height: 7.5em; margin: 5px 0 0; overflow: auto; color: var(--pc-dim); white-space: pre-wrap; overflow-wrap: anywhere; }
+.ade-acf-caption { display: block; margin-top: 10px; color: var(--pc-dim); font-size: 12px; font-weight: 500; }
+.ade-acf-summary { margin-top: 8px; }
+.ade-acf-summary > .ade-acf-caption { margin-top: 0; }
+.ade-acf-summary-text { max-height: 9em; margin-top: 2px; overflow: auto; }
 .ade-pc :is(.ade-acf-subject, .ade-acf-note-input, .ade-mcpc-runs) { margin: 10px 0 0; border-radius: 10px; background: var(--pc-field); box-shadow: inset 0 0 0 1px var(--pc-line); }
+.ade-pc .ade-acf-caption + .ade-acf-subject { margin-top: 4px; }
 .ade-acf-subject { max-height: 8em; padding: 9px 11px; overflow: auto; font-family: var(--font-mono, ui-monospace, monospace); font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
 .ade-pc .ade-acf-note-input { width: 100%; min-height: 2.6em; max-height: 8em; padding: 8px 11px; border: 0; color: inherit; font: inherit; line-height: 1.45; resize: vertical; }
 .ade-pc-note-field { order: -1; flex: 1 1 100%; min-width: 0; height: 36px; padding: 0 11px; border: 0; border-radius: 10px; background: var(--pc-field); box-shadow: inset 0 0 0 1px var(--pc-line); color: inherit; font: inherit; }
