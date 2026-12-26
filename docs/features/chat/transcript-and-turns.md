@@ -599,6 +599,14 @@ the run.
 - **Loading** (`chatTranscriptFileRead.ts`): a transcript is read in chunks,
   never as one string (Node stops at 536,870,888 characters), and superseded
   rows are not parsed.
+- **Old files** (`chatTranscriptCompaction.ts`): 2 seconds after the brain
+  starts, and then once an hour, superseded rows go out of each transcript of
+  8 MB or more when that frees at least half of it. A 590 MB chat became 1.8 MB
+  and loads in 2 ms, not 5 seconds. Only a chat at rest is rewritten, under the
+  file's write lock; every other row stays byte for byte, and so do the sequence
+  numbers. Byte positions change, so the chat gets a new `historyGeneration`,
+  clients load it again, and its copy in the account starts over
+  (`noteHistoryRewritten`).
 - **Paging** (`readParentTranscriptPage`): a page reads past superseded
   progress, up to 64 MiB, until it holds half a page of other rows.
 - **Sequence numbers:** progress that was only sent live used numbers too, at

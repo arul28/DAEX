@@ -57,7 +57,7 @@ const SENSITIVE_KEY = /^(?:api[_-]?key|secret|token|password|authorization)$/i;
  * `laneColor`: the lane color the saved row last carried, so a lane recolored (or a copy saved before rows carried it) gets its row again before a rest.
  * `generation`: counts the server copies this chat started over (`deleteAndRestart`): what went with an earlier copy (its proof) went with its delete.
  */
-type Entry = { offset: number; seq: number; dirty: boolean; laneId: string | null; rowStale?: boolean; settings?: string; marks?: string; group?: string; lead?: string; laneColor?: string | null; generation?: number; /** Where the transcript ended when the computer got a new machine key: the copy is still under the old key, and its next change makes one here. */ movedOffset?: number; /** The settle the copy last carried; undefined on a copy saved before it did. */ settledAt?: string | null };
+type Entry = { offset: number; seq: number; dirty: boolean; laneId: string | null; rowStale?: boolean; settings?: string; marks?: string; group?: string; lead?: string; laneColor?: string | null; generation?: number; /** The transcript was rewritten in place: `offset` is no place in it any more, and the copy starts over. */ rewritten?: boolean; /** Where the transcript ended when the computer got a new machine key: the copy is still under the old key, and its next change makes one here. */ movedOffset?: number; /** The settle the copy last carried; undefined on a copy saved before it did. */ settledAt?: string | null };
 
 /** The settings of a row as one comparable string; "" when it has none. */
 function settingsKey(row: CloudSavedChatRowInput): string {
@@ -171,6 +171,8 @@ export type CloudChatUploader = {
   noteTurnEnded(sessionId: string, turnStatus?: string): void;
   /** The chat's name changed (a title set after its turn ended): its saved copy gets the new row. */
   noteRowChanged(sessionId: string): void;
+  /** The chat's transcript was rewritten in place (`historyInvalidated`): its saved copy starts over from the new file. */
+  noteHistoryRewritten(sessionId: string): void;
   /** The chat's row was written while the computer is on: its saved copy gets the new row when its Workstream Group or its Lead role is another one than the copy has. */
   noteFiling(sessionId: string, session: Pick<TerminalSessionSummary, "workGroup" | "lead">): void;
   /** When a client made the newest edit done here to a CLI or shell; undefined when none was. */
@@ -749,12 +751,14 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
       if (!reader) return sent;
       const entry = state.chats[sessionId] ?? { offset: 0, seq: 0, dirty: true, laneId: null };
       state.chats[sessionId] = entry;
-      if (reader.size === entry.offset) return await sendStaleRow(sessionId, entry, base, machineKey, headers) || sent;
-      const delta = readDelta(reader, entry.offset, deps.redactSecrets);
+      if (entry.rewritten && entry.offset === 0) delete entry.rewritten;
+      if (!entry.rewritten && reader.size === entry.offset) return await sendStaleRow(sessionId, entry, base, machineKey, headers) || sent;
+      const delta: DeltaResult = entry.rewritten ? { kind: "rewritten" } : readDelta(reader, entry.offset, deps.redactSecrets);
       if (delta.kind === "none") return await sendStaleRow(sessionId, entry, base, machineKey, headers) || sent;
       if (delta.kind === "rewritten") {
-        // The file got shorter than what was sent (a rewrite): the copy starts over.
+        // The file got shorter than what was sent, or was rewritten: the copy starts over.
         await deleteAndRestart(sessionId, base, machineKey, headers, entry);
+        if (entry.offset > 0) return sent;
         continue;
       }
       if (!delta.text) {
@@ -1184,6 +1188,15 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
       entry.dirty = true;
       persist();
       void schedule(sessionId);
+    },
+    noteHistoryRewritten(sessionId) {
+      const entry = state.chats[sessionId];
+      // An upload that runs may still read the old file, also a first one.
+      if (disposed || !entry || !(entry.offset > 0 || running.has(sessionId))) return;
+      entry.rewritten = true;
+      entry.dirty = true;
+      persist();
+      void schedule(sessionId, "flush");
     },
     noteFiling(sessionId, session) {
       const entry = state.chats[sessionId];

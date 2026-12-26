@@ -25,20 +25,51 @@ const MAX_PARSED_BYTES = 512 * 1024 * 1024;
 /** A row's start as the chat service writes it: `{ sessionId, timestamp, event: { type, … } }`. */
 const SUBAGENT_ROW_START = /^\{"sessionId":"([^"\\]*)","timestamp":"[^"\\]*","event":\{"type":"(subagent[_.](?:started|progress|result|completed))"/;
 const SUBAGENT_ROW_START_BYTES = 240;
-const AGENT_ID_FIELD = /,"agentId":"((?:[^"\\]|\\.)+)"/;
-const TASK_ID_FIELD = /,"taskId":"((?:[^"\\]|\\.)+)"/;
 const ROW_END_SEQUENCE = /"sequence":(\d+)\}\s*$/;
-const PROVENANCE_FIELD = Buffer.from('"provenance":');
-const ROW_OPEN = Buffer.from('{"sessionId":"');
-const WORKFLOW_TREE_FIELD = Buffer.from('"workflowProgress":');
-/** The fields a reader keeps from an older progress row when a newer one lacks them. */
-const PROGRESS_SHAPE_FIELDS = [
-  '"agentId":', '"parentAgentId":', '"provider":', '"agentType":', '"model":', '"reasoningEffort":', '"label":',
-  '"parentToolUseId":"', '"description":', '"summary":""', '"usage":', '"totalTokens":', '"toolUses":',
-  '"durationMs":', '"costUsd":', '"lastToolName":', '"taskType":', '"workflowName":', '"spawnDepth":',
-  '"resourceLinks":', '"turnId":',
-] as const;
-const PROGRESS_STATE_FIELDS = /"(?:standby|blockedReason)":(?:true|false|null|"(?:[^"\\]|\\.)*")/g;
+/** What may follow the event in a row of this chat. A row with an owner of its own is a child thread's. */
+const ROW_AFTER_EVENT = /^\}(?:,"sequence":\d+)?\}\s*$/;
+
+const QUOTE = 0x22;
+const BACKSLASH = 0x5c;
+
+/** The place after a JSON string that opens at `start`, or -1. */
+function afterString(line: Buffer, start: number): number {
+  for (let quote = line.indexOf(QUOTE, start + 1); quote >= 0; quote = line.indexOf(QUOTE, quote + 1)) {
+    let slashes = 0;
+    while (line[quote - 1 - slashes] === BACKSLASH) slashes += 1;
+    if (slashes % 2 === 0) return quote + 1;
+  }
+  return -1;
+}
+
+/** The place after the JSON value that starts at `start`, or -1. */
+function afterValue(line: Buffer, start: number): number {
+  let depth = 0;
+  for (let at = start; at < line.length; at += 1) {
+    const byte = line[at]!;
+    if (byte === QUOTE) {
+      at = afterString(line, at) - 1;
+      if (at < 0) return -1;
+    } else if (byte === 0x7b || byte === 0x5b) {
+      depth += 1;
+    } else if (byte === 0x7d || byte === 0x5d) {
+      if (depth === 0) return at;
+      depth -= 1;
+    } else if (byte === 0x2c && depth === 0) {
+      return at;
+    } else {
+      continue;
+    }
+    if (depth === 0) return at + 1;
+  }
+  return -1;
+}
+
+/** Field names a reader treats apart: an id, or a value that is a state of its own. */
+const FIELD_ROLES = new Map<string, "agentId" | "taskId" | "state" | "summary" | "usage">([
+  ["agentId", "agentId"], ["taskId", "taskId"], ["standby", "state"], ["blockedReason", "state"],
+  ["summary", "summary"], ["usage", "usage"],
+]);
 
 /**
  * What a stored row means to the progress fold, read from its bytes. Parsing
@@ -47,22 +78,51 @@ const PROGRESS_STATE_FIELDS = /"(?:standby|blockedReason)":(?:true|false|null|"(
  */
 export function subagentProgressRowOfLine(line: Buffer, sessionId: string): SubagentProgressRow | null {
   const start = SUBAGENT_ROW_START.exec(line.toString("latin1", 0, Math.min(line.length, SUBAGENT_ROW_START_BYTES)));
-  // A row with an owner of its own is a child thread's, hidden from this chat.
-  if (!start || start[1] !== sessionId || line.includes(PROVENANCE_FIELD)) return null;
-  // A torn write with the next row on the same line.
-  if (line.indexOf(ROW_OPEN, 1) >= 0) return null;
+  if (!start || start[1] !== sessionId) return null;
   const type = start[2]!;
-  // The workflow tree repeats the same field names for each of its agents.
-  const tree = line.indexOf(WORKFLOW_TREE_FIELD);
-  const head = line.toString("latin1", 0, tree >= 0 ? tree : line.length);
   const mirror = type.startsWith("subagent.");
-  const agentKey = (AGENT_ID_FIELD.exec(head) ?? (mirror ? null : TASK_ID_FIELD.exec(head)))?.[1];
+  let agentId: string | null = null;
+  let taskId: string | null = null;
+  // The fields the row has, as one number: 52 bits of a hash over their names.
+  let fieldsHigh = 0;
+  let fieldsLow = 0x811c9dc5;
+  let states = "";
+  let at = start[0].length;
+  // After the event's `type`: `,"name":value` until the event closes.
+  while (line[at] === 0x2c) {
+    if (line[at + 1] !== QUOTE) return null;
+    const nameEnd = line.indexOf(QUOTE, at + 2);
+    if (nameEnd < 0 || line[nameEnd + 1] !== 0x3a) return null;
+    const value = nameEnd + 2;
+    const end = line[value] === QUOTE ? afterString(line, value) : afterValue(line, value);
+    if (end < 0) return null;
+    // A null field says nothing: a reader keeps the older value.
+    if (line[value] !== 0x6e) {
+      for (let index = at + 1; index <= nameEnd; index += 1) {
+        fieldsLow = Math.imul(fieldsLow ^ line[index]!, 0x01000193) >>> 0;
+        fieldsHigh = (Math.imul(fieldsHigh, 31) + line[index]!) & 0xfffff;
+      }
+      const role = nameEnd - at <= 15 ? FIELD_ROLES.get(line.toString("latin1", at + 2, nameEnd)) : undefined;
+      if (role === "agentId" || role === "taskId") {
+        const id = line[value] === QUOTE ? line.toString("latin1", value + 1, end - 1).trim() || null : null;
+        if (role === "agentId") agentId = id;
+        else taskId = id;
+      } else if (role === "state") {
+        states += `|${line.toString("latin1", value, end)}`;
+      } else if (role === "summary") {
+        states += end - value > 2 ? "|s" : "|";
+      } else if (role === "usage") {
+        states += `|${line.toString("latin1", value, end).replace(/:[^,}]*/g, "")}`;
+      }
+    }
+    at = end;
+  }
+  // Anything else after the event is a child thread's row, or a torn write with the next row on its line.
+  if (line.length - at > 60 || !ROW_AFTER_EVENT.test(line.toString("latin1", at, line.length))) return null;
+  const agentKey = agentId ?? (mirror ? null : taskId);
   if (!agentKey) return null;
   if (!type.endsWith("progress")) return { kind: "boundary", agentKey };
-  if (mirror) return { kind: "progress", agentKey, shape: "mirror" };
-  let fields = tree >= 0 ? 1 : 0;
-  for (const field of PROGRESS_SHAPE_FIELDS) fields = fields * 2 + (head.includes(field) ? 1 : 0);
-  return { kind: "progress", agentKey, shape: `${fields}|${head.match(PROGRESS_STATE_FIELDS)?.join() ?? ""}` };
+  return { kind: "progress", agentKey, shape: mirror ? "mirror" : `${fieldsHigh * 0x100000000 + fieldsLow}${states}` };
 }
 
 export type TranscriptFileRead = {
@@ -209,20 +269,42 @@ export function readTranscriptFileSync(transcriptPath: string, sessionId: string
   return collector.finish();
 }
 
+type TranscriptFileReadOptions = {
+  lineMayMatch?: (line: Buffer) => boolean;
+  /** Read only the newest bytes, from the first whole row in them. */
+  newestBytes?: number;
+  signal?: AbortSignal;
+};
+
+/** Which file is at this path now, so that a reader sees when a rewrite put another one there. */
+async function fileIdentity(transcriptPath: string): Promise<string> {
+  const stat = await fs.promises.stat(transcriptPath);
+  return `${stat.dev}:${stat.ino}`;
+}
+
 /**
  * `readTranscriptFileSync` for a caller that can wait: other work runs between
  * chunks. Rows written while it reads are read too, up to the moment it
- * returns.
+ * returns. A file that is rewritten meanwhile (`compactTranscriptFile`) is
+ * read again from its start.
  */
 export async function readTranscriptFile(
   transcriptPath: string,
   sessionId: string,
-  options: {
-    lineMayMatch?: (line: Buffer) => boolean;
-    /** Read only the newest bytes, from the first whole row in them. */
-    newestBytes?: number;
-    signal?: AbortSignal;
-  } = {},
+  options: TranscriptFileReadOptions = {},
+): Promise<TranscriptFileRead> {
+  for (let attempt = 1; ; attempt += 1) {
+    const identity = await fileIdentity(transcriptPath);
+    const read = await readTranscriptFileOnce(transcriptPath, sessionId, options);
+    if (await fileIdentity(transcriptPath) === identity) return read;
+    if (attempt >= 3) throw new Error("chat_history_changed_during_read");
+  }
+}
+
+async function readTranscriptFileOnce(
+  transcriptPath: string,
+  sessionId: string,
+  options: TranscriptFileReadOptions,
 ): Promise<TranscriptFileRead> {
   const collector = new TranscriptRowCollector(sessionId, options.lineMayMatch);
   let size = await readHistoryFileSize(transcriptPath);

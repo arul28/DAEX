@@ -4358,7 +4358,10 @@ export async function createAdeRuntime(args: {
           else if (event.event.type === "status" && event.event.turnStatus === "started") copilotForTurns?.noteTurnStarted(event.sessionId);
           if (event.event.type === "done") cloudChatUploader?.noteTurnEnded(event.sessionId, event.event.status);
           else if (event.event.type === "status" && event.event.turnStatus === "started") cloudChatUploader?.noteTurnStarted(event.sessionId);
-          else if (event.event.type === "session_meta_updated") cloudChatUploader?.noteRowChanged(event.sessionId);
+          else if (event.event.type === "session_meta_updated") {
+            if (event.event.historyInvalidated) cloudChatUploader?.noteHistoryRewritten(event.sessionId);
+            cloudChatUploader?.noteRowChanged(event.sessionId);
+          }
           // A routine added, changed or removed between turns is part of the copy too.
           if (botsScopeArgs) {
             // Each scout's own copy (the scope knows which scout a chat is).

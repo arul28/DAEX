@@ -465,6 +465,7 @@ import { resolveSmartLinkPreview } from "./smartLinkPreviewService";
 import { buildCanonicalAgentChatRuntimeEvent } from "./runtimeEvents";
 import { createSubagentProgressSaveLimiter, MAX_UNSAVED_PROGRESS_EVENTS } from "./subagentProgressSaveLimiter";
 import { readTranscriptFile, readTranscriptFileSync, type TranscriptFileRead } from "./chatTranscriptFileRead";
+import { COMPACT_MIN_FILE_BYTES, compactTranscriptFile } from "./chatTranscriptCompaction";
 import { dropSupersededSubagentProgress } from "../../../shared/chatSubagentProgressFold";
 import { classifyAgentCliError, isAgentBinaryMissingError, isPinnedToolNotReadyMessage } from "../../../../../ade-cli/src/services/agentRegistry";
 import type {
@@ -8496,6 +8497,8 @@ const CLIENT_SEND_DEDUPE_MS = 10 * 60_000;
 /** Ends the reason of an automatic save that runs again after the drive answered: it runs again once. */
 const AUTO_SAVE_AFTER_WAIT = "_after_wait";
 const SESSION_CLEANUP_INTERVAL_MS = 15 * 1000; // check every 15 seconds
+/** How often large transcripts are looked at for superseded subagent progress. */
+const TRANSCRIPT_COMPACTION_INTERVAL_MS = 60 * 60 * 1000;
 /** Longest a fresh Codex runtime's first turn waits for its skill list. */
 const CODEX_SKILL_CATALOG_SETTLE_MS = 1_500;
 const CODEX_SKILL_CATALOG_POLL_MS = 100;
@@ -64592,6 +64595,89 @@ export function createAgentChatService(args: {
     return historyGeneration;
   };
 
+  /**
+   * Saves a chat's next history generation, right before its rewritten file
+   * takes the old one's place. A closed chat stays closed: only its saved
+   * state changes. A throw means nothing was saved and the file must stay.
+   */
+  const reserveHistoryGeneration = (id: string, live: ManagedChatSession | undefined): number => {
+    if (live) {
+      const previous = live.historyGeneration;
+      const generation = normalizeHistoryGeneration(previous) + 1;
+      live.historyGeneration = generation;
+      try {
+        if (!persistChatState(live, { fsync: true })) {
+          throw new AdeExpectedError("Could not save the new history generation. Repair stopped.", "user");
+        }
+      } catch (error) {
+        live.historyGeneration = previous;
+        throw error;
+      }
+      return generation;
+    }
+    const metadata = metadataPathFor(id);
+    const current = readJsonWithRecovery(metadata, isPersistedChatStateShape);
+    if (current.source !== "primary" || current.value?.sessionId !== id) {
+      throw new AdeExpectedError("Repair needs the original chat metadata.", "user");
+    }
+    const generation = normalizeHistoryGeneration(current.value.historyGeneration) + 1;
+    writePersistedStateFile(metadata, { ...current.value, historyGeneration: generation }, {
+      validate: isPersistedChatStateShape, fsync: true,
+    });
+    forgetPersistedStateCaches(metadata);
+    return generation;
+  };
+
+  /** Each large transcript's size when it was last looked at (`compactLargeTranscripts`). */
+  const lookedAtTranscriptBytes = new Map<string, number>();
+  let compactingTranscripts = false;
+  /**
+   * Takes superseded subagent progress out of the large transcripts of chats
+   * at rest (`compactTranscriptFile`), the newest first. A chat with a running
+   * turn waits for a later pass. Sequence numbers stay; byte positions do not,
+   * so the history gets a new generation.
+   */
+  const compactLargeTranscripts = async (): Promise<void> => {
+    if (compactingTranscripts) return;
+    compactingTranscripts = true;
+    try {
+      const names = await fs.promises.readdir(chatTranscriptsDir).catch(() => []);
+      const large: Array<{ id: string; file: string; bytes: number; mtimeMs: number }> = [];
+      for (const name of names) {
+        if (!name.endsWith(".jsonl")) continue;
+        const file = path.join(chatTranscriptsDir, name);
+        const stat = await fs.promises.lstat(file).catch(() => null);
+        if (!stat?.isFile() || stat.size < (lookedAtTranscriptBytes.get(file) ?? 0) + COMPACT_MIN_FILE_BYTES) continue;
+        large.push({ id: name.slice(0, -".jsonl".length), file, bytes: stat.size, mtimeMs: stat.mtimeMs });
+      }
+      for (const { id, file, bytes } of large.sort((left, right) => right.mtimeMs - left.mtimeMs)) {
+        const rests = (): boolean => {
+          const live = managedSessions.get(id);
+          return !serviceDisposed && !live?.deleted && !live?.rerunToken && live?.session.status !== "active" && !(live && runtimeMidTurn(live));
+        };
+        try {
+          if (!rests() || !sessionService.get(id) || liveForeignChatRuntimeOwner(id)) continue;
+          const startedAt = Date.now();
+          let generation = 0;
+          const result = await runWithTranscriptFileLock(file, () => compactTranscriptFile(file, id, () => {
+            if (!rests()) throw new AdeExpectedError("The chat started to work again.", "user");
+            generation = reserveHistoryGeneration(id, managedSessions.get(id));
+          }));
+          lookedAtTranscriptBytes.set(file, result?.afterBytes ?? bytes);
+          if (!result) continue;
+          const live = managedSessions.get(id);
+          if (live) live.transcriptBytesWritten = result.afterBytes;
+          announceHistoryRewrite(id, generation);
+          logger.info("agent_chat.transcript_compacted", { sessionId: id, ...result, durationMs: Date.now() - startedAt });
+        } catch (error) {
+          logger.warn("agent_chat.transcript_compaction_failed", { sessionId: id, error: getErrorMessage(error) });
+        }
+      }
+    } finally {
+      compactingTranscripts = false;
+    }
+  };
+
   const announceHistoryRewrite = (sessionId: string, historyGeneration: number): void => {
     eventHistoryBySession.delete(sessionId);
     childHistoryBySession.delete(sessionId);
@@ -78467,30 +78553,7 @@ export function createAgentChatService(args: {
         // a closed chat or replacing its persisted state with a partial snapshot.
         let generation = 0;
         const beforeReplace = () => {
-          if (live) {
-            const previous = live.historyGeneration;
-            generation = normalizeHistoryGeneration(previous) + 1;
-            live.historyGeneration = generation;
-            try {
-              if (!persistChatState(live, { fsync: true })) {
-                throw new AdeExpectedError("Could not save the new history generation. Repair stopped.", "user");
-              }
-            } catch (error) {
-              live.historyGeneration = previous;
-              throw error;
-            }
-            return;
-          }
-          const metadata = metadataPathFor(id);
-          const current = readJsonWithRecovery(metadata, isPersistedChatStateShape);
-          if (current.source !== "primary" || current.value?.sessionId !== id) {
-            throw new AdeExpectedError("Repair needs the original chat metadata.", "user");
-          }
-          generation = normalizeHistoryGeneration(current.value.historyGeneration) + 1;
-          writePersistedStateFile(metadata, { ...current.value, historyGeneration: generation }, {
-            validate: isPersistedChatStateShape, fsync: true,
-          });
-          forgetPersistedStateCaches(metadata);
+          generation = reserveHistoryGeneration(id, live);
         };
         const result = await repairImportedMessages(file, request, assertIdle, beforeReplace);
         if (result.applied) {
@@ -106544,6 +106607,7 @@ export function createAgentChatService(args: {
     activeAutoSaveSessions.clear();
     lastAutoSaveNotes.clear();
     clearInterval(sessionCleanupTimer);
+    clearTimeout(firstTranscriptCompactionTimer);
     releaseAllDraftWarmups("shutdown");
     quietTurnHandler.dispose();
     warmIdleCompaction.dispose();
@@ -106959,10 +107023,18 @@ export function createAgentChatService(args: {
       if (managed.runtime) managed.lastActivityTimestamp = Math.min(now, managed.lastActivityTimestamp + sleptMs);
     }
   };
+  // The first pass is soon after the start, before the person opens many chats.
+  let nextTranscriptCompactionAt = Date.now() + TRANSCRIPT_COMPACTION_INTERVAL_MS;
+  const firstTranscriptCompactionTimer = setTimeout(() => void compactLargeTranscripts(), 2_000);
+  firstTranscriptCompactionTimer.unref?.();
   const sessionCleanupTimer = setInterval(() => {
     const now = Date.now();
     discountComputerSleep(now);
     releaseIdleChatHistory(now);
+    if (now >= nextTranscriptCompactionAt) {
+      nextTranscriptCompactionAt = now + TRANSCRIPT_COMPACTION_INTERVAL_MS;
+      void compactLargeTranscripts();
+    }
     const idleCandidates: Array<{
       managed: ManagedChatSession;
       silentForMs: number;
