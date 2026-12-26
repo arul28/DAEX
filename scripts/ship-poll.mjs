@@ -373,6 +373,13 @@ export function summarizePoll({
   const ciPassed = gates.length > 0 && gates.every((check) => check.state === "SUCCESS" && check.app === "github-actions")
     && ciRuns.every((run) => run.conclusion === "success" && (run.suiteId == null
       || gates.some((gate) => gate.suiteId === run.suiteId)));
+  // A terminal required review failure needs repair or escalation even if
+  // the other statuses are green. It is not an Actions job we can rerun.
+  for (const check of requiredChecks ?? []) {
+    if (REVIEW_BOT_CHECK.test(check.name) && ["fail", "cancel", "skipping"].includes(check.bucket)) {
+      ciFailed.push({ name: `${check.name} (required review: ${check.bucket})`, link: check.link ?? null });
+    }
+  }
   const pendingReviewBots = botChecks.filter(pending).filter((check) => {
     if (!greptileDelivered(pr, check, reviews)) return true;
     if (ciFailed.length || ciInterrupted.length) return false; // repair CI first
@@ -433,8 +440,12 @@ export function summarizePoll({
   // A start notice can precede registration of the check. It must not
   // become a permanent wait after a newer review or terminal check.
   const second = (date) => Math.floor(Date.parse(date) / 1000);
-  for (const comment of issueComments) {
-    const start = comment.updated_at ?? comment.created_at;
+  const starts = [
+    ...issueComments.map((item) => [item, item.updated_at ?? item.created_at]),
+    ...reviews.filter((item) => item.commit_id === pr.headRefOid && item.state !== "DISMISSED")
+      .map((item) => [item, item.submitted_at]),
+  ];
+  for (const [comment, start] of starts) {
     if (!isGreptileBot(comment.user?.login) || !start || (lastPushAt && second(start) < second(lastPushAt))
       || !greptileStarting(comment.body)) continue;
     const finished = reviews.some((review) => isGreptileBot(review.user?.login)
@@ -1100,12 +1111,15 @@ function main() {
   let requiredChecks = null;
   if (checks.some((check) => greptileDelivered(pr, check, reviews)
     || (isBotCheck(check) && ["fail", "cancel"].includes(check.bucket)))) {
+    let output;
     try {
-      requiredChecks = JSON.parse(run("gh", ["pr", "checks", String(pr.number), "--repo", `${owner}/${repo}`,
-        "--required", "--json", "name,bucket"]));
-    } catch {
-      // Missing, unreadable or non-green required checks keep the wait.
+      output = run("gh", ["pr", "checks", String(pr.number), "--repo", `${owner}/${repo}`,
+        "--required", "--json", "name,bucket,link"]);
+    } catch (error) {
+      // gh exits nonzero for failed and pending checks but still prints JSON.
+      output = String(error.stdout ?? "").trim();
     }
+    if (output) requiredChecks = JSON.parse(output);
   }
   const summary = summarizePoll({
     pr, checks, workflowRuns, issueComments, reviews, threads, behindBy, localAhead, state: readState(statePath),

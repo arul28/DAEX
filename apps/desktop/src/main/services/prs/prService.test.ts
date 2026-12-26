@@ -5907,21 +5907,21 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
         })).toBe(false);
         expect(watchLogger.warn).not.toHaveBeenCalled();
         expect(service.chatWatchStore.getForPair("pr-77", "chat-1")).toMatchObject({
-          stoppedAt: null, state: { headSha: "head-77", remarkIds: ["issue:bot", "review:bot"] },
+          stoppedAt: null, state: { headSha: "head-77", remarkIds: ["review:bot"] },
         });
         expect(messageSession).toHaveBeenCalledTimes(1);
         const limit = "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\n> ## Review limit reached\n<!-- end of auto-generated comment: rate limited by coderabbit.ai -->";
         let edited = Date.parse(posted);
-        async function edit(item: typeof comment | typeof inline, body: string, expected: number) {
+        async function edit(item: typeof comment | typeof inline, body: string, expected: number, advance = 1000) {
           item.body = body;
-          item.updatedAt = new Date(edited += 1000).toISOString();
+          item.updatedAt = new Date(edited += advance).toISOString();
           await watcher.evaluate({ force: true });
           expect(messageSession).toHaveBeenCalledTimes(expected);
         }
         await edit(comment, comment.body, 1);
         await edit(comment, "CodeRabbit is reviewing your changes", 1);
         await edit(comment, limit, 1);
-        await edit(comment, limit + "\nNew issue with the cache", 2);
+        await edit(comment, limit + "\nNew issue with the cache", 2, 0);
         pr.headSha = "next-head";
         await edit(inline, inline.body, 2);
         await edit(inline, "Updated finding", 3);

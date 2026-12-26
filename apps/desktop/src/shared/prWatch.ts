@@ -461,6 +461,9 @@ function readFreshRemarks(
   const fresh = remarks.filter((remark) => {
     if (ignored.has(remark.id)) return false;
     if (!isPrWatchRemarkAuthorRelevant(remark.author, remark.authorIsBot)) return false;
+    // A sticky notice may gain findings in the same GitHub second. Only
+    // delivered content can consume its id at the timestamp boundary.
+    if (isReviewStatusOnly(remark)) return false;
     const at = timeMs(remarkAt(remark));
     // GitHub times are per second; remarks on the boundary are told apart by id.
     return at > through || (at === through && !previous.remarkIds.includes(remark.id));
@@ -469,9 +472,7 @@ function readFreshRemarks(
   const latest = Math.max(through, ...fresh.map((remark) => timeMs(remarkAt(remark))));
   const atLatest = fresh.filter((remark) => timeMs(remarkAt(remark)) === latest);
   return {
-    // Advance the cursor even for a notice. A later edit with findings
-    // will still be fresh, and a start notice cannot satisfy ship's grace.
-    fresh: fresh.filter((remark) => !isReviewStatusOnly(remark)),
+    fresh,
     remarksThrough: (latest !== through && atLatest[0] ? remarkAt(atLatest[0]) : null) ?? previous.remarksThrough,
     remarkIds: latest === through
       ? [...previous.remarkIds, ...atLatest.map((remark) => remark.id)]

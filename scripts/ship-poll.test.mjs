@@ -257,7 +257,15 @@ test("Greptile start notices wait, and only a verified optional review can super
   const review = { user, commit_id: "abc1234567", submitted_at: "2026-10-05T17:35:00Z", body: "Confidence Score: 5/5", state: "COMMENTED" };
   assert.equal(poll({ issueComments: [start] }).next, "wait");
   assert.equal(poll({ issueComments: [start], state: { lastPushAt: "2026-10-05T17:31:00.001Z" } }).next, "wait");
-  assert.equal(poll({ requiredChecks: [CI_PASS, { name: "Greptile Review", bucket: "fail" }] }).next, "wait");
+  for (const bucket of ["fail", "cancel"]) {
+    const blocked = poll({ requiredChecks: [CI_PASS, { name: "Greptile Review", bucket }] });
+    assert.equal(blocked.next, "fix");
+    assert.match(blocked.ciFailed[0].name, /Greptile Review/);
+  }
+  const preliminary = { ...review, body: start.body, submitted_at: start.created_at };
+  assert.equal(poll({ reviews: [preliminary] }).next, "wait");
+  assert.equal(poll({ reviews: [preliminary, review] }).next, "merge");
+  assert.equal(poll({ reviews: [{ ...preliminary, commit_id: "prior" }] }).next, "merge");
   assert.equal(poll({ issueComments: [start], reviews: [review] }).next, "merge");
   assert.equal(poll({ issueComments: [start], reviews: [{ ...review, body: start.body }] }).next, "wait");
   assert.equal(poll({ issueComments: [start, { ...start, body: "Review limit reached", created_at: review.submitted_at }] }).next, "merge");
