@@ -9111,6 +9111,8 @@ describe("ADE Cloud iPhone", () => {
       if (path === "/apps/remote/upload-url") return reply(200, { upload_url: "https://uploads.example/put", upload_fields: { key: `org/x/build-sources/${BUILD_APP}/a.tar.gz` } });
       if (path === "/apps/remote" && method === "POST") {
         state.recipe = (JSON.parse(String(init?.body ?? "{}")) as { recipe?: unknown }).recipe;
+        // Revyl refuses a build that names no artifact (seen 2026-12-26).
+        if (!(state.recipe as { artifacts?: unknown[] } | undefined)?.artifacts?.length) return reply(400, { detail: "Sandbox builds require at least one artifact in the request or configuration" });
         return reply(state.start, state.start < 300 ? { build_job_id: BUILD_JOB } : { detail: "no" });
       }
       if (path === `/apps/remote/${BUILD_JOB}/status`) return reply(state.statusCode ?? 200, { status: state.job, duration_ms: state.durationMs ?? null });
@@ -9260,7 +9262,7 @@ describe("ADE Cloud iPhone", () => {
     const recipe = state.recipe as { secret_refs: string[]; env?: unknown; build_steps: Array<{ command: string }>; artifacts?: unknown };
     expect(recipe.secret_refs).toEqual([secret!.key]);
     expect(recipe.env).toBeUndefined();
-    expect(recipe.artifacts).toBeUndefined();
+    expect(recipe.artifacts).toEqual([{ name: "ipa", path: "build/App.ipa", type: "ipa" }]);
     expect(JSON.stringify(recipe)).not.toMatch(/PRIVATE KEY|ABC123DEF4|6a1b2c3d/);
     expect(recipe.build_steps[0]!.command.length).toBeLessThanOrEqual(8192);
     expect(harness.row("select phone_id, secret_ref from cloud_phone_builds where job = ?", BUILD_JOB)).toEqual({ phone_id: null, secret_ref: secretId });
@@ -9277,6 +9279,18 @@ describe("ADE Cloud iPhone", () => {
     expect(calls).toContain(`DELETE /variables/org_launch_env/${secretId}`);
     expect(harness.row("select secret_ref from cloud_phone_builds where job = ?", BUILD_JOB)).toEqual({ secret_ref: null });
     expect(await revylSpentMicros(harness.env, OWNER, PERIOD, clock)).toBe(600 * 1_000);
+
+    // An Expo app's packages install in a step of their own, which drops the key first: every step fits Revyl's limit.
+    expect((await release({ expo: true, path: "apps/mobile" })).status).toBe(200);
+    const [expoSecret] = [...secrets.values()];
+    const steps = (state.recipe as { build_steps: Array<{ command: string }> }).build_steps.map(({ command }) => command);
+    expect(steps).toHaveLength(2);
+    expect(Math.max(...steps.map((command) => command.length))).toBeLessThanOrEqual(8192);
+    expect(steps[0]!.indexOf(`unset ${expoSecret!.key}`)).toBeGreaterThan(-1);
+    expect(steps[0]!.indexOf(`unset ${expoSecret!.key}`)).toBeLessThan(steps[0]!.indexOf("ade_install"));
+    expect(steps[1]).not.toContain("ade_install");
+    expect((await buildCall("build.status", { job: BUILD_JOB })).status).toBe(200);
+    expect(secrets.size).toBe(0);
 
     // A start Revyl refuses runs nothing: its secret goes at once, with its claim.
     state.start = 400;
