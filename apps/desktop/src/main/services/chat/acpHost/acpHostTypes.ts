@@ -35,6 +35,7 @@ import type {
   AcpSessionConfigOption,
   AcpSessionId,
   AcpSessionUpdate,
+  AcpToolCall,
   AcpToolCallUpdate,
   AcpUsageUpdate,
 } from "./acpProtocolTypes";
@@ -1175,6 +1176,16 @@ export type AcpDialectBase = {
    * which is how Grok's spinner hint on the same method stays silent.
    */
   readonly extensionNotifications: Readonly<Record<string, AcpExtensionNotificationReader>>;
+
+  /**
+   * Fills in a permission request from the `tool_call` that opened its call,
+   * for an agent whose request carries only the call's id. `reads` picks the
+   * calls the host keeps for it. Absent: every request is used as sent.
+   */
+  readonly permissionCall?: {
+    readonly reads: (opened: AcpToolCall) => boolean;
+    readonly complete: (asked: AcpToolCallUpdate, opened: AcpToolCall | null) => AcpToolCallUpdate;
+  };
 
   /**
    * The agent's own ask-the-user request (Grok's `_x.ai/ask_user_question`),
