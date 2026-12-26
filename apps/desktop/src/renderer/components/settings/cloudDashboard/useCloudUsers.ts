@@ -9,9 +9,10 @@ import { useAccountProjectList, useThisMachineKey } from "../../../state/account
 import { useRootAppStore } from "../../../state/appStore";
 import { useChatLaunchRowSources } from "../../../state/chatLaunchStore";
 import { useAccountSavedChats } from "../../../state/savedChatsOfOrigin";
-import { chatKeyOf, cloudUseGroups, type CloudChatFact, type CloudLanePr, type CloudUseGroup } from "./cloudUse";
+import { chatKeyOf, cloudUseGroups, currentPr, type CloudChatFact, type CloudLanePr, type CloudUseGroup } from "./cloudUse";
 import type { DashLane } from "./cloudDashboardModel";
 
+const OWN_CHATS_READ_GAP_MS = 3_000;
 const NO_SESSIONS: readonly TerminalSessionSummary[] = [];
 
 const timeOf = (value: string | null | undefined): number => {
@@ -22,8 +23,8 @@ const timeOf = (value: string | null | undefined): number => {
 /**
  * What uses the account's computers, from what the window already has: the
  * account's saved chats (one read a minute at most, on open and focus), the
- * lists of the connected computers, this project's own chats, and the lanes
- * being set up. No poll, and nothing here wakes a computer.
+ * lists of the connected computers, this project's own chats (read again when
+ * one changes), and the lanes being set up. No poll, and nothing here wakes a computer.
  */
 export function useCloudUseGroups(lanes: readonly DashLane[]): CloudUseGroup[] {
   const saved = useAccountSavedChats();
@@ -39,20 +40,31 @@ export function useCloudUseGroups(lanes: readonly DashLane[]): CloudUseGroup[] {
   useEffect(() => {
     if (!local) return undefined;
     let cancelled = false;
-    listSessionsCached(WORK_SESSION_LIST_QUERY, undefined, local).then(
-      (sessions) => { if (!cancelled) setOwn({ key: localKey, sessions }); },
-      // Its rows then name their chat by its project.
-      (error: unknown) => captureError(error, { fingerprint: ["cloud-dashboard", "own-chats-read"], level: "warning", handled: true }),
-    );
-    return () => { cancelled = true; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- one read for each project in front.
+    let timer: number | undefined;
+    const read = () => {
+      timer = undefined;
+      listSessionsCached(WORK_SESSION_LIST_QUERY, undefined, local).then(
+        (sessions) => { if (!cancelled) setOwn({ key: localKey, sessions }); },
+        // Its rows then name their chat by its project.
+        (error: unknown) => captureError(error, { fingerprint: ["cloud-dashboard", "own-chats-read"], level: "warning", handled: true }),
+      );
+    };
+    read();
+    // A rename, a new Lead or a new chat shows here too; a busy project's changes share one read.
+    const unsubscribe = window.ade?.sessions?.onChanged?.(() => { timer ??= window.setTimeout(read, OWN_CHATS_READ_GAP_MS); }, local);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      unsubscribe?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `localKey` is the project in front.
   }, [localKey]);
   const ownSessions = own.key === localKey ? own.sessions : NO_SESSIONS;
   const localOrigin = local?.gitOriginUrl ?? null;
 
   const users = useMemo(() => {
     const chats = new Map<string, CloudChatFact>();
-    const prs = new Map<string, CloudLanePr & { at: number }>();
+    const prs = new Map<string, CloudLanePr>();
     const add = (chat: CloudChatFact) => {
       const key = chatKeyOf(chat.chatId);
       const known = chats.get(key);
@@ -85,10 +97,7 @@ export function useCloudUseGroups(lanes: readonly DashLane[]): CloudUseGroup[] {
     for (const slice of Object.values(slices)) {
       const origin = normalizeGitRemoteIdentity(slice.binding?.gitOriginUrl ?? null);
       for (const session of slice.sessions) addSession(session, slice.accountMachineKey ?? null, origin);
-      for (const pr of slice.prs) {
-        const at = timeOf(pr.updatedAt);
-        if (at >= (prs.get(pr.laneId)?.at ?? 0)) prs.set(pr.laneId, { number: pr.githubPrNumber, state: pr.state, at });
-      }
+      for (const pr of slice.prs) prs.set(pr.laneId, currentPr(prs.get(pr.laneId), { number: pr.githubPrNumber, state: pr.state }));
     }
     for (const row of saved) {
       add({

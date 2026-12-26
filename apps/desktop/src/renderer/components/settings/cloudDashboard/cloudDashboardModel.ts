@@ -24,7 +24,6 @@ import {
   cloudPriceNowText,
   cloudPricingOf,
   cloudRateText,
-  cloudTierRateNowMilli,
   cloudTierRatePair,
 } from "../../../../shared/cloudAdPriceWords";
 import { formatAgo } from "../../../lib/format";
@@ -175,15 +174,12 @@ export function dashLanes(input: {
     if (mac) return macOffer ? { text: cloudMacRateText(macOffer, words, view), reason: null, full: false } : null;
     return tier ? { text: cloudRateText(cloudTierRatePair(tier), view, words), reason: null, full: false } : null;
   };
+  // One the server doesn't list yet counts at its full price: ads being on doesn't mean an ad covers this computer.
   const rateOf = (machine: CloudLaneMachine, tier: CloudTier | null, mac: boolean): number | null => {
     const listed = priced ? cloudComputerPriceOf(input.account, machine.instanceId) : null;
     if (listed) return listed.rateMilli;
-    if (mac) {
-      if (!macOffer) return null;
-      const ad = view?.available && view.on ? macOffer.adCreditMilliPerMinute ?? null : null;
-      return (ad ?? macOffer.creditMilliPerMinute) * 60;
-    }
-    if (tier) return cloudTierRateNowMilli(tier, priced ? view : null);
+    if (mac) return macOffer ? macOffer.creditMilliPerMinute * 60 : null;
+    if (tier) return cloudTierRatePair(tier).fullMilli;
     return machine.hoursRate != null ? machine.hoursRate * 1000 : null;
   };
   // Every computer the account pays for: a lane's own, and one that holds no lane.

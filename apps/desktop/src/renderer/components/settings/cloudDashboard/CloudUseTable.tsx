@@ -75,11 +75,14 @@ export function CloudUseTable({
   const words = cloudUnitWords(account);
   const counted = cloudAccountComputers(account);
   const total = Math.max(0, counted.total - hidden);
-  const places = useMemo(() => cloudPlaces(groups, total, counted.limit), [counted.limit, groups, total]);
+  const places = useMemo(() => cloudPlaces(groups, total, counted.limit, account.computers.awake), [account.computers.awake, counted.limit, groups, total]);
   const lanes = groups.flatMap((group) => group.rows).flatMap((row) => (row.lane ? [row.lane] : []));
   const costs = lanes.flatMap((lane) => costNow(lane, rowStatus(lane)) ?? []);
   const running = places.filter((place) => place.state === "running").length;
   const costMilli = costs.reduce((sum, milli) => sum + milli, 0);
+  // A sum that misses a running computer would read as the whole cost.
+  const costKnown = !places.some((place) => place.key == null && place.state === "running")
+    && !lanes.some((lane) => lane.state === "awake" && !lane.unavailable && lane.rateMilli == null);
   const due = lanes.filter((lane) => lane.idle);
 
   // Up and Down move along one column (names, buttons or menus); Tab goes through a row.
@@ -110,7 +113,7 @@ export function CloudUseTable({
         {total > 0 ? (
           <p className="adecu-now">
             {running ? `${running} running` : "None running"}
-            {running ? <span>{costMilli > 0 ? `${words.count(costMilli / 1000)} an hour` : "no credits used"}</span> : null}
+            {running && costKnown ? <span>{costMilli > 0 ? `${words.count(costMilli / 1000)} an hour` : "no credits used"}</span> : null}
           </p>
         ) : null}
       </div>

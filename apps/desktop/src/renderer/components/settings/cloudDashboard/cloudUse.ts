@@ -33,6 +33,14 @@ export type CloudChatFact = {
 
 export type CloudLanePr = { number: number; state: NonNullable<CloudLaneWork["prState"]> };
 
+/** A lane's current pull request: an open one before a finished one, then the newest. Never the last touched: a comment on an old merged one changes that. */
+export function currentPr(a: CloudLanePr | null | undefined, b: CloudLanePr): CloudLanePr {
+  const open = (pr: CloudLanePr) => pr.state === "open" || pr.state === "draft";
+  if (!a) return b;
+  if (open(a) !== open(b)) return open(a) ? a : b;
+  return a.number > b.number ? a : b;
+}
+
 export type CloudUsers = {
   chats: ReadonlyMap<string, CloudChatFact>;
   /** A lane's newest pull request, where a computer's list in this window has it. */
@@ -193,7 +201,7 @@ export function cloudUseGroups(lanes: readonly DashLane[], users: CloudUsers): C
           work: lane.without ? null : workOf(lane, users.prs.get(laneId) ?? null),
           safe: lane.instanceId != null && safeToDelete(lane, users.prs.get(laneId) ?? null),
           target: newest
-            ? { ...chatTarget(newest), projectOrigin: newest.projectOrigin ?? origin, saved: true } as CloudUseTarget
+            ? { ...chatTarget(newest), projectOrigin: newest.projectOrigin ?? origin } as CloudUseTarget
             : { kind: "lane", laneId, machineKey: machine?.machineKey ?? null, projectOrigin: origin },
           lane,
           setup: null,
@@ -290,12 +298,17 @@ const rank = (row: CloudUseRow): number => (row.lane?.idle ? 0 : rowRuns(row) ? 
 /** One place of the plan, as the strip draws it. */
 export type CloudPlace = { key: string | null; state: "running" | "asleep" | "busy" | "failed" | "free"; warn: boolean };
 
-/** The plan's places in the rows' own order, then the free ones. A computer the list can't name still takes its place. */
-export function cloudPlaces(groups: readonly CloudUseGroup[], total: number, limit: number): CloudPlace[] {
+/**
+ * The plan's places in the rows' own order, then the free ones. A computer the
+ * list can't name still takes its place: `awake` is the account's own count of
+ * the ones that run.
+ */
+export function cloudPlaces(groups: readonly CloudUseGroup[], total: number, limit: number, awake: number): CloudPlace[] {
   const taken = groups.flatMap((group) => group.rows).flatMap(({ key, lane }): CloudPlace[] => (lane?.instanceId
     ? [{ key, state: lane.state === "awake" ? "running" : lane.state === "asleep" ? "asleep" : lane.state === "failed" ? "failed" : "busy", warn: lane.idle != null }]
     : []));
-  while (taken.length < total) taken.push({ key: null, state: "asleep", warn: false });
+  let unnamedAwake = awake - taken.filter((place) => place.state === "running" || place.state === "busy").length;
+  while (taken.length < total) taken.push({ key: null, state: unnamedAwake-- > 0 ? "running" : "asleep", warn: false });
   while (taken.length < limit) taken.push({ key: null, state: "free", warn: false });
   return taken;
 }
