@@ -598,6 +598,8 @@ test("CLI entrypoint writes GITHUB_OUTPUT via symlink and exits non-zero on supe
       env: {
         ...process.env,
         GITHUB_EVENT_NAME: "workflow_dispatch",
+        // Not the attempt of the CI run this test is in: a rerun would read as a stale deploy.
+        GITHUB_RUN_ATTEMPT: "1",
         GITHUB_OUTPUT: outputPath,
       },
       stdio: "pipe",

@@ -172,6 +172,8 @@
 .ade-cx-menu-item:disabled { opacity: 0.45; cursor: default; }
 .ade-cx-menu-item[data-tone="danger"] { color: var(--color-danger, #f87171); }
 .ade-cx-menu-icon { display: inline-flex; opacity: 0.8; }
+.ade-cx-menu-facts { display: flex; flex-direction: column; gap: 1px; max-width: 260px; margin-bottom: 4px; padding: 5px 9px 7px; border-bottom: 1px solid color-mix(in srgb, var(--color-fg) 9%, transparent); font-size: 11.5px; line-height: 1.45; color: color-mix(in srgb, var(--color-fg) 68%, transparent); }
+.ade-cx-menu-facts b { font-weight: 500; color: var(--color-fg); }
 .ade-cx-menu-rule { height: 1px; margin: 4px 6px; background: color-mix(in srgb, var(--color-fg) 9%, transparent); }
 
 /* ── add a computer ──────────────────────────────────────────────────── */

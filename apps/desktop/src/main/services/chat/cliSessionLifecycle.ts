@@ -608,14 +608,15 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
     resumeTargetId: string | null;
     brief: string;
     goal: string | null;
-    parent: { sessionId: string; spawnKind: NonNullable<TerminalResumeMetadata["spawnKind"]> } | null;
+    /** No `spawnKind`: a child of an older DAEX, which reports nothing. */
+    parent: { sessionId: string; spawnKind: TerminalResumeMetadata["spawnKind"] | null } | null;
   }): Promise<{ mode: "resume" | "fresh"; notice: string | null }> => {
     if (!deps.ptyService) throw new Error("Terminals aren't available on this machine, so the CLI can't start here.");
     const metadata: TerminalResumeMetadata = {
       ...args.resumeMetadata,
       targetId: args.resumeTargetId,
       ...(args.parent
-        ? { orchestrationParentSessionId: args.parent.sessionId, spawnKind: args.parent.spawnKind }
+        ? { orchestrationParentSessionId: args.parent.sessionId, ...(args.parent.spawnKind ? { spawnKind: args.parent.spawnKind } : {}) }
         : {}),
     };
     const snapshot: DeletedCliSnapshot = {
@@ -633,7 +634,7 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
         title: args.title,
         snapshot,
         initialPrompt: args.brief,
-        ...(args.parent ? { spawnLineage: { parentChatSessionId: args.parent.sessionId, spawnKind: args.parent.spawnKind } } : {}),
+        ...(args.parent ? { spawnLineage: { parentChatSessionId: args.parent.sessionId, spawnKind: args.parent.spawnKind ?? null } } : {}),
       });
     };
     if (args.resumeTargetId && deps.ptyService.resumeSession) {

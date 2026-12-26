@@ -641,9 +641,10 @@ export type CloudInstance = {
   /**
    * `restedAt`: when it began the rest its backups are from (any start
    * ends it); a delete that sends it back as `onlyIfRestedAt` goes only while
-   * that rest holds. Absent from an older server.
+   * that rest holds. Absent from an older server. `savedAt`: when it last
+   * reported its save, so what it read from then on is from this rest.
    */
-  backups?: { saved: boolean; problems: CloudBackupProblem[]; restedAt?: number | null } | null;
+  backups?: { saved: boolean; problems: CloudBackupProblem[]; restedAt?: number | null; savedAt?: number | null } | null;
   /** The files git ignores on it, as it last read them: no saved copy holds them. Null before its first read. */
   ignoredFiles?: CloudIgnoredFiles | null;
   /**
@@ -879,7 +880,20 @@ export type CloudLaneWork = {
   checkedAt: number;
   unpushed: boolean;
   prState: "draft" | "open" | "merged" | "closed" | null;
+  /**
+   * The pull request of each lane's current branch, never of a branch the lane
+   * had before (at most `CLOUD_LANE_WORK_MAX_PRS`). Older computers and
+   * servers leave it out: `prState` then names no lane.
+   */
+  prs?: CloudLaneWorkPr[];
+  /**
+   * Docker on the computer holds containers or volumes, which no saved copy
+   * has. Left out when the computer couldn't say.
+   */
+  dockerData?: boolean;
 };
+export type CloudLaneWorkPr = { laneId: string; state: "draft" | "open" | "merged" | "closed"; number: number };
+export const CLOUD_LANE_WORK_MAX_PRS = 50;
 
 /** What a part of a computer's disk holds. `caches` and `docker` can be cleared from ADE. */
 export const CLOUD_DISK_USAGE_KINDS = ["repository", "dependencies", "docker", "android", "caches", "other"] as const;
@@ -2277,6 +2291,11 @@ export type CloudChatRowInput = {
   /** True: the computer knows whom the chat reports to. Without it a null `parentChatId` or `spawnKind` says nothing. */
   parentKnown?: boolean;
   /**
+   * For a `peer`: whether a person took the chat over or moved it out by hand,
+   * so it leaves its Lead's crew. Left out by older computers.
+   */
+  reportingTakenOver?: boolean;
+  /**
    * The chat's settings as its composer shows them (thinking level, Fast,
    * preset, access mode), so a client shows the same ones while the computer
    * rests. Older computers leave it out; older servers drop it.
@@ -2308,6 +2327,13 @@ export type CloudChatRowInput = {
    * Left out: an older computer that says nothing about it (`cloudSessionLeadOf`).
    */
   lead?: SessionLeadConfig | null;
+  /**
+   * ISO time the chat started. Lists sort by it, so a resting chat keeps its
+   * place. Left out by older computers: a client then has only `lastActivityAt`.
+   */
+  startedAt?: string | null;
+  /** The chat's one-line status note; null: none. Left out: an older computer that says nothing about it. */
+  statusNote?: string | null;
 };
 
 /** A lane color as a saved row or a launch carries it: `#rrggbb`. */
@@ -3313,6 +3339,9 @@ export type CloudSessionRowInput = {
   snoozedUntil?: string | null;
   settledAt?: string | null;
   workGroup?: SessionWorkGroup | null;
+  /** When it started, and its status note, as on a chat's row. Older computers leave them out. */
+  startedAt?: string | null;
+  statusNote?: string | null;
 };
 
 export type CloudSessionRow = CloudSessionRowInput & {
@@ -3492,7 +3521,9 @@ export type CloudProjectOverview = {
   /** The first page of the project's saved chats (`GET /cloud/chats` reads the rest with `nextChatCursor`). */
   chats: CloudChatRow[];
   nextChatCursor: string | null;
+  /** The newest saved CLIs and shells. `nextSessionCursor`: there are more (`GET /cloud/sessions`); older servers leave it out. */
   sessions: CloudSessionRow[];
+  nextSessionCursor?: string | null;
   git: CloudGitSummaryCounts[];
   deletingSoon: Array<{ instanceId: string; laneId: string | null; deletesAt: number }>;
   checkedAt: number;
