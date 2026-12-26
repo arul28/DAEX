@@ -1,5 +1,5 @@
 import { ADE_CLOUD_APPROVAL_METADATA_KEY } from "../shared/adeCloud";
-import { AGENT_CARD_METADATA_KEY, type AgentCardV1 } from "../shared/agentCard";
+import { AGENT_CARD_METADATA_KEY, attachAgentCard, buildToolApprovalAgentCard, type AgentCardV1 } from "../shared/agentCard";
 import { CLOUD_LANE_APPROVAL_METADATA_KEY } from "../shared/cloudLaneApprovalCard";
 import { COMPOSIO_CONNECT_METADATA_KEY, CONNECTION_APPROVAL_METADATA_KEY } from "../shared/composioConnections";
 import { INTEGRATION_CONNECT_METADATA_KEY } from "../shared/integrationConnect";
@@ -8,6 +8,7 @@ import { MCP_SERVER_REQUEST_METADATA_KEY } from "../shared/mcpServerRequest";
 import { PASSWORD_LOGIN_REQUEST_METADATA_KEY } from "../shared/passwordLoginRequest";
 import { PROJECT_SECRET_REQUEST_METADATA_KEY } from "../shared/projectSecretRequest";
 import { PROJECT_PUBLISH_METADATA_KEY } from "../shared/publishToGithubRequest";
+import type { PendingInputRequest } from "../shared/types";
 
 type MockQuestion = Record<string, unknown> & { id: string; question: string };
 
@@ -62,6 +63,17 @@ const agentCard = (kind: string, card: Omit<AgentCardV1, "v">, description: stri
   request: { kind, source: "claude", description, questions: [] },
   metadata: { [AGENT_CARD_METADATA_KEY]: { v: 1, ...card } },
 });
+/** Cursor's own question, shaped as `cursorSdkToolApproval.ts` raises it. */
+const cursorAsks = (title: string, reason: string, metadata: Record<string, unknown>) => {
+  const request: PendingInputRequest = {
+    requestId: "mock", source: "cursor", kind: "permissions", title, description: reason, questions: [],
+    allowsFreeform: false, blocking: true, canProceedWithoutAnswer: false,
+    options: [option("Allow", "allow_once"), option("Deny", "reject_once")], providerMetadata: metadata,
+  };
+  attachAgentCard(request, buildToolApprovalAgentCard({ request, offersAllowForChat: false }));
+  const { requestId: _requestId, providerMetadata, questions: _questions, ...rest } = request;
+  return { request: { ...rest, questions: [] }, metadata: providerMetadata };
+};
 
 const PLAN = `## Ship the new checkout
 
@@ -240,6 +252,11 @@ const CARDS: Record<string, { metadata?: Record<string, unknown>; questions?: Mo
     headline: "Allow this command?",
     body: { kind: "approve", subject: { label: "command", verbatim: "npm run db:migrate -- --env staging && npm run test:payments" }, allowForChat: { label: "Allow this command for this chat", scope: "command" }, choices: [], denyNote: true },
   }, "Run the staging migration, then the payment tests."),
+  "cursor-command": cursorAsks("Cursor asks before running this command", "Not in allowlist: docker compose", { toolName: "Shell", input: { command: "docker compose down --volumes" } }),
+  "cursor-file": cursorAsks("Cursor asks before changing this file", "Protected config file: settings.json", {
+    toolName: "Write", input: { file_path: "/repo/acme/.vscode/settings.json" },
+    subjectText: '/repo/acme/.vscode/settings.json\n\n  {\n-   "editor.tabSize": 4\n+   "editor.tabSize": 2\n  }',
+  }),
   // Copilot explains a long command itself (`commandSummary`).
   "command-summary": { ...LONG_COMMAND, metadata: { ...LONG_COMMAND.metadata, commandSummary: "Deletes the build and coverage folders, installs the packages again, then builds the app and uploads it to the staging bucket." } },
   // The same command from a host too old to send its summary.

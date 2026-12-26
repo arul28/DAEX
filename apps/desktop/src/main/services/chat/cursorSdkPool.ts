@@ -29,6 +29,8 @@ import type {
   CursorSdkRuntime,
   CursorSdkSendPrompt,
   CursorSdkSteerOutcome,
+  CursorSdkToolApprovalDecision,
+  CursorSdkToolApprovalRequest,
   CursorSdkWorkerInit,
   CursorSdkWorkerRequest,
   CursorSdkWorkerResponse,
@@ -95,6 +97,10 @@ export type CursorSdkBridge = {
   onMcpElicitation?: ((request: CursorSdkMcpElicitationRequest) => Promise<CursorSdkMcpElicitationAction>) | null;
   /** The run behind an `onMcpElicitation` ended first; the SDK already has its answer. */
   onMcpElicitationAbandoned?: ((requestId: string) => void) | null;
+  /** Cursor's own question about a call, in Agent mode. Unset rejects it (nobody to ask). */
+  onToolApproval?: ((request: CursorSdkToolApprovalRequest) => Promise<CursorSdkToolApprovalDecision>) | null;
+  /** As `onMcpElicitationAbandoned`, for an `onToolApproval`. */
+  onToolApprovalAbandoned?: ((requestId: string) => void) | null;
   /** The worker process is gone, with a request open or not. */
   onExit?: (() => void) | null;
 };
@@ -713,6 +719,8 @@ async function createCursorSdkConnection(args: Parameters<typeof acquireCursorSd
   const pending = new Map<string, PendingRpc>();
   /** MCP link requests the worker asked about and has not seen answered or abandoned. */
   const openMcpElicitations = new Set<string>();
+  /** As `openMcpElicitations`, for Cursor's own tool approvals. */
+  const openToolApprovals = new Set<string>();
   let disposeTimer: NodeJS.Timeout | null = null;
   let killTimer: NodeJS.Timeout | null = null;
   const bridge: CursorSdkBridge = {
@@ -995,6 +1003,38 @@ async function createCursorSdkConnection(args: Parameters<typeof acquireCursorSd
       })();
       return;
     }
+    if (message.type === "tool_approval_abandoned") {
+      openToolApprovals.delete(message.requestId);
+      bridge.onToolApprovalAbandoned?.(message.requestId);
+      return;
+    }
+    if (message.type === "tool_approval_request") {
+      openToolApprovals.add(message.requestId);
+      void (async () => {
+        let decision: CursorSdkToolApprovalDecision;
+        try {
+          decision = bridge.onToolApproval
+            ? await bridge.onToolApproval(message.request)
+            : { kind: "rejected", reason: `${BRAND.NAME} has nobody to ask about this Cursor tool call.` };
+        } catch (err) {
+          args.logger?.error?.("agent_chat.cursor_sdk_tool_approval_error", {
+            error: err instanceof Error ? err.message : String(err),
+          });
+          decision = { kind: "rejected", reason: `${BRAND.NAME} could not ask about this Cursor tool call.` };
+        }
+        openToolApprovals.delete(message.requestId);
+        sendWorkerMessage({
+          type: "tool_approval_response",
+          requestId: message.requestId,
+          payload: decision,
+        }, (error) => {
+          args.logger?.warn?.("agent_chat.cursor_sdk_tool_approval_response_failed", {
+            error: error.message,
+          });
+        });
+      })();
+      return;
+    }
     if (message.type === "connection_state") {
       bridge.onConnectionState?.(
         { state: message.state, ...(message.attempt != null ? { attempt: message.attempt } : {}) },
@@ -1070,10 +1110,13 @@ async function createCursorSdkConnection(args: Parameters<typeof acquireCursorSd
     disposeTimer = null;
     killTimer = null;
     rejectPending(workerExitedError(code, signal));
-    // A worker that died can no longer post `mcp_elicitation_abandoned`: close
-    // its open link cards here, or each would block the chat's sends forever.
+    // A worker that died can no longer post `mcp_elicitation_abandoned` or
+    // `tool_approval_abandoned`: close its open cards here, or each would
+    // block the chat's sends forever.
     for (const requestId of openMcpElicitations) bridge.onMcpElicitationAbandoned?.(requestId);
     openMcpElicitations.clear();
+    for (const requestId of openToolApprovals) bridge.onToolApprovalAbandoned?.(requestId);
+    openToolApprovals.clear();
     settleExit();
     cleanupPoolEntry(pooled);
     bridge.onExit?.();

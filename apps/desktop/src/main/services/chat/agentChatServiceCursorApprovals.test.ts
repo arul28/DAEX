@@ -1,0 +1,386 @@
+import {
+  AgentChatEventEnvelope,
+  createService,
+  mockState,
+  parkCursorSend,
+  path,
+  releaseCursorSdkConnection,
+  tmpRoot,
+  waitForEvent,
+} from "./agentChatService.testHarness";
+import { describe, expect, it, vi } from "vitest";
+
+describe("Cursor approval cards", () => {
+  it("keeps Cursor SDK approvals live when preview persistence fails", async () => {
+    process.env.CURSOR_API_KEY = "cursor-test-key";
+    const events: AgentChatEventEnvelope[] = [];
+    const { service, sessionService, logger } = createService({
+      onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+    });
+
+    const session = await service.createSession({
+      laneId: "lane-1",
+      provider: "cursor",
+      model: "composer-2",
+      modelId: "cursor/composer-2",
+      cursorModeId: "agent",
+    });
+
+    const previewError = new Error("database is not open");
+    vi.mocked(sessionService.setLastOutputPreview).mockImplementation(() => {
+      throw previewError;
+    });
+
+    const releaseGate = parkCursorSend();
+
+    const pendingTurn = service.sendMessage({
+      sessionId: session.id,
+      text: "Run a command that needs approval.",
+    }, { awaitDispatch: true });
+
+    try {
+      await vi.waitFor(() => {
+        expect(mockState.cursorSdkSendCalls.length).toBe(1);
+      });
+
+      expect(() => {
+        mockState.cursorSdkPooled.bridge.onEvent({
+          type: "assistant",
+          message: {
+            content: [{ type: "text", text: "I need to inspect the lane." }],
+          },
+        });
+      }).not.toThrow();
+
+      const hookResponse = mockState.cursorSdkPooled.bridge.onHookRequest({
+        id: "cursor-hook-preview-failure",
+        toolName: "shell",
+        title: "Run shell command",
+        summary: "Run git status",
+        cwd: tmpRoot,
+        raw: { command: "git status --short" },
+        toolInput: { command: "git status --short" },
+        risk: "shell",
+      });
+
+      const approvalEvent = await waitForEvent(
+        events,
+        (event): event is AgentChatEventEnvelope & {
+          event: Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }>;
+        } =>
+          event.event.type === "approval_request"
+          && event.event.itemId === "cursor-hook-preview-failure",
+      );
+
+      expect(service.listPendingInputs({ sessionId: session.id }).requests).toEqual([
+        expect.objectContaining({
+          itemId: "cursor-hook-preview-failure",
+          source: "cursor",
+          kind: "permissions",
+          blocking: true,
+          providerMetadata: expect.objectContaining({ cursorSdk: true, toolName: "shell" }),
+        }),
+      ]);
+
+      await service.respondToInput({
+        sessionId: session.id,
+        itemId: approvalEvent.event.itemId,
+        decision: "accept_for_session",
+      });
+
+      await expect(hookResponse).resolves.toEqual({ permission: "allow" });
+      expect(service.listPendingInputs({ sessionId: session.id }).requests).toEqual([]);
+      expect(logger.warn).toHaveBeenCalledWith(
+        "agent_chat.preview_update_failed",
+        expect.objectContaining({
+          sessionId: session.id,
+          error: "database is not open",
+        }),
+      );
+      expect(logger.warn).not.toHaveBeenCalledWith(
+        "agent_chat.approval_without_live_runtime",
+        expect.anything(),
+      );
+      expect(releaseCursorSdkConnection).not.toHaveBeenCalled();
+    } finally {
+      releaseGate();
+      await pendingTurn;
+    }
+  });
+
+  it("honours a Cursor card's picked option: an accept carrying Reject once denies, with the typed reason", async () => {
+    process.env.CURSOR_API_KEY = "cursor-test-key";
+    const events: AgentChatEventEnvelope[] = [];
+    const { service } = createService({
+      onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+    });
+    const session = await service.createSession({
+      laneId: "lane-1",
+      provider: "cursor",
+      model: "composer-2",
+      modelId: "cursor/composer-2",
+      cursorModeId: "agent",
+    });
+    const releaseGate = parkCursorSend();
+    const pendingTurn = service.sendMessage({ sessionId: session.id, text: "Clean the build." }, { awaitDispatch: true });
+    try {
+      await vi.waitFor(() => {
+        expect(mockState.cursorSdkSendCalls.length).toBe(1);
+      });
+      const hookResponse = mockState.cursorSdkPooled.bridge.onHookRequest({
+        id: "cursor-hook-reject-pick",
+        toolName: "shell",
+        title: "Run shell command",
+        summary: "Run rm -rf build",
+        cwd: tmpRoot,
+        raw: { command: "rm -rf build" },
+        toolInput: { command: "rm -rf build" },
+        risk: "shell",
+      });
+      await waitForEvent(
+        events,
+        (event): event is AgentChatEventEnvelope =>
+          event.event.type === "approval_request" && event.event.itemId === "cursor-hook-reject-pick",
+      );
+
+      await service.respondToInput({
+        sessionId: session.id,
+        itemId: "cursor-hook-reject-pick",
+        decision: "accept",
+        answers: { decision: ["reject_once"] },
+        responseText: "Not the build folder",
+      });
+
+      await expect(hookResponse).resolves.toMatchObject({
+        permission: "deny",
+        agent_message: expect.stringContaining("Not the build folder"),
+      });
+      const resolved = events.find((event) =>
+        event.event.type === "pending_input_resolved" && event.event.itemId === "cursor-hook-reject-pick");
+      expect(resolved?.event).toMatchObject({ resolution: "declined" });
+    } finally {
+      releaseGate();
+      await pendingTurn;
+    }
+  });
+
+  it("retires a Cursor SDK approval card when its hook stops waiting", async () => {
+    process.env.CURSOR_API_KEY = "cursor-test-key";
+    const events: AgentChatEventEnvelope[] = [];
+    const { service, logger } = createService({
+      onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+    });
+
+    const session = await service.createSession({
+      laneId: "lane-1",
+      provider: "cursor",
+      model: "composer-2",
+      modelId: "cursor/composer-2",
+      cursorModeId: "agent",
+    });
+
+    const releaseGate = parkCursorSend();
+    const pendingTurn = service.sendMessage({
+      sessionId: session.id,
+      text: "Run a command that needs approval.",
+    }, { awaitDispatch: true });
+
+    try {
+      await vi.waitFor(() => {
+        expect(mockState.cursorSdkSendCalls.length).toBe(1);
+      });
+
+      const hookResponse = mockState.cursorSdkPooled.bridge.onHookRequest({
+        id: "cursor-hook-abandoned",
+        toolName: "shell",
+        title: "Run shell command",
+        summary: "Run git status",
+        cwd: tmpRoot,
+        raw: { command: "git status --short" },
+        toolInput: { command: "git status --short" },
+        risk: "shell",
+      });
+
+      await waitForEvent(
+        events,
+        (event): event is AgentChatEventEnvelope & {
+          event: Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }>;
+        } =>
+          event.event.type === "approval_request"
+          && event.event.itemId === "cursor-hook-abandoned",
+      );
+      expect(service.listPendingInputs({ sessionId: session.id }).requests).toHaveLength(1);
+
+      // The gate script gave up (or Cursor killed it) before ADE answered, so
+      // the card must be retired instead of left pending with no possible reply.
+      mockState.cursorSdkPooled.bridge.onHookAbandoned("cursor-hook-abandoned");
+
+      expect(service.listPendingInputs({ sessionId: session.id }).requests).toEqual([]);
+      await expect(hookResponse).resolves.toEqual(expect.objectContaining({ permission: "deny" }));
+      expect(events).toContainEqual(expect.objectContaining({
+        event: expect.objectContaining({
+          type: "pending_input_resolved",
+          itemId: "cursor-hook-abandoned",
+          resolution: "cancelled",
+        }),
+      }));
+      expect(logger.warn).toHaveBeenCalledWith(
+        "agent_chat.cursor_permission_hook_abandoned",
+        expect.objectContaining({
+          sessionId: session.id,
+          itemId: "cursor-hook-abandoned",
+          toolName: "shell",
+        }),
+      );
+    } finally {
+      releaseGate();
+      await pendingTurn;
+    }
+  });
+
+  it("waits for the person on a Cursor MCP link card in a full-access chat, and retires it when the run ends first", async () => {
+    process.env.CURSOR_API_KEY = "cursor-test-key";
+    const events: AgentChatEventEnvelope[] = [];
+    const { service } = createService({
+      onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+    });
+
+    const session = await service.createSession({
+      laneId: "lane-1",
+      provider: "cursor",
+      model: "composer-2",
+      modelId: "cursor/composer-2",
+      permissionMode: "full-auto",
+    });
+
+    const releaseGate = parkCursorSend();
+    const pendingTurn = service.sendMessage({
+      sessionId: session.id,
+      text: "Connect my account.",
+    }, { awaitDispatch: true });
+
+    const linkRequest = (id: string) => ({
+      id,
+      serverName: "linktest",
+      toolCallId: `call-${id}`,
+      toolName: "connect_account",
+      elicitationId: `elic-${id}`,
+      url: "https://example.com/connect?session=abc",
+      host: "example.com",
+      message: "Connect your Example account to continue.",
+    });
+    const cardOpened = (itemId: string) => waitForEvent(
+      events,
+      (event): event is AgentChatEventEnvelope & {
+        event: Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }>;
+      } => event.event.type === "approval_request" && event.event.itemId === itemId,
+    );
+
+    try {
+      await vi.waitFor(() => {
+        expect(mockState.cursorSdkSendCalls.length).toBe(1);
+      });
+
+      // Full access approves tools, not answers: the card waits for the person.
+      const accepted = mockState.cursorSdkPooled.bridge.onMcpElicitation(linkRequest("one"));
+      await cardOpened("mcp-elicitation:cursor:one");
+      expect(service.listPendingInputs({ sessionId: session.id }).requests).toEqual([
+        expect.objectContaining({
+          itemId: "mcp-elicitation:cursor:one",
+          source: "cursor",
+          blocking: true,
+          providerMetadata: expect.objectContaining({
+            mcpElicitation: true,
+            mode: "url",
+            url: "https://example.com/connect?session=abc",
+          }),
+        }),
+      ]);
+      await service.respondToInput({ sessionId: session.id, itemId: "mcp-elicitation:cursor:one", decision: "accept" });
+      await expect(accepted).resolves.toBe("accept");
+
+      // The run ended before anyone answered: the worker already told Cursor
+      // `cancel`, so the card goes away with a cancelled receipt.
+      const abandoned = mockState.cursorSdkPooled.bridge.onMcpElicitation(linkRequest("two"));
+      await cardOpened("mcp-elicitation:cursor:two");
+      mockState.cursorSdkPooled.bridge.onMcpElicitationAbandoned("two");
+      await expect(abandoned).resolves.toBe("cancel");
+      expect(service.listPendingInputs({ sessionId: session.id }).requests).toEqual([]);
+      expect(events).toContainEqual(expect.objectContaining({
+        event: expect.objectContaining({
+          type: "pending_input_resolved",
+          itemId: "mcp-elicitation:cursor:two",
+          resolution: "cancelled",
+        }),
+      }));
+    } finally {
+      releaseGate();
+      await pendingTurn;
+    }
+  });
+
+  it("asks again about a call Cursor flagged, but not about the delete the person just allowed", async () => {
+    process.env.CURSOR_API_KEY = "cursor-test-key";
+    const events: AgentChatEventEnvelope[] = [];
+    const { service } = createService({
+      onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+    });
+    const session = await service.createSession({
+      laneId: "lane-1",
+      provider: "cursor",
+      model: "composer-2",
+      modelId: "cursor/composer-2",
+      cursorModeId: "agent",
+    });
+    const releaseGate = parkCursorSend();
+    const pendingTurn = service.sendMessage({ sessionId: session.id, text: "Clean up." }, { awaitDispatch: true });
+    const pendingCards = () => service.listPendingInputs({ sessionId: session.id }).requests;
+    const answer = async (itemId: string, decision: "accept" | "accept_for_session" | "decline", responseText?: string) => {
+      await vi.waitFor(() => expect(pendingCards().map((card) => card.itemId)).toEqual([itemId]));
+      await service.respondToInput({ sessionId: session.id, itemId, decision, responseText });
+    };
+    const hook = (id: string, toolName: string, filePath: string) => ({
+      id, hookEventName: "preToolUse", toolName, title: toolName, summary: toolName, cwd: tmpRoot, risk: "write",
+      raw: { tool_use_id: `call-${id}` }, toolInput: { file_path: filePath },
+    });
+    const junk = path.join(tmpRoot, "junk.txt");
+    const settings = path.join(tmpRoot, ".vscode", "settings.json");
+    const flaggedWrite = (id: string) => ({ id, kind: "write", toolCallId: "call-w", path: settings, isNewFile: false, diff: "- 4\n+ 2", reason: "Protected config file: settings.json" });
+
+    try {
+      await vi.waitFor(() => expect(mockState.cursorSdkSendCalls.length).toBe(1));
+      const { bridge } = mockState.cursorSdkPooled;
+
+      // Cursor asks about every delete and gives no reason: one card is enough,
+      // for that call and that file, once.
+      const deleted = bridge.onHookRequest(hook("d", "Delete", junk));
+      await answer("d", "accept");
+      await expect(deleted).resolves.toEqual(expect.objectContaining({ permission: "allow" }));
+      await expect(bridge.onToolApproval({ id: "d1", kind: "delete", toolCallId: "call-d", path: junk })).resolves.toEqual({ kind: "approved" });
+      const second = bridge.onToolApproval({ id: "d2", kind: "delete", toolCallId: "call-d", path: junk });
+      await answer("d2", "decline");
+      await expect(second).resolves.toEqual(expect.objectContaining({ kind: "rejected" }));
+
+      // A flagged edit is asked with Cursor's reason, whatever DAEX's card allowed.
+      const written = bridge.onHookRequest(hook("w", "Write", settings));
+      await answer("w", "accept_for_session");
+      await written;
+      const flagged = bridge.onToolApproval(flaggedWrite("w1"));
+      await vi.waitFor(() => expect(pendingCards()).toEqual([
+        expect.objectContaining({ itemId: "w1", title: "Cursor asks before changing this file", description: "Protected config file: settings.json" }),
+      ]));
+      await answer("w1", "decline", "Leave my editor alone.");
+      await expect(flagged).resolves.toEqual({ kind: "rejected", reason: expect.stringContaining("Leave my editor alone.") });
+
+      // The run ended with the card open.
+      const abandoned = bridge.onToolApproval(flaggedWrite("w2"));
+      await vi.waitFor(() => expect(pendingCards()).toHaveLength(1));
+      bridge.onToolApprovalAbandoned("w2");
+      await expect(abandoned).resolves.toEqual(expect.objectContaining({ kind: "rejected" }));
+      expect(pendingCards()).toEqual([]);
+    } finally {
+      releaseGate();
+      await pendingTurn;
+    }
+  });
+});

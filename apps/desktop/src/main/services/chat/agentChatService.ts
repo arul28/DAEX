@@ -2494,10 +2494,12 @@ import {
   type CursorSdkCloudSendStreamPayload,
   type CursorSdkHookDecision,
   type CursorSdkHookRequest,
+  type CursorSdkToolApprovalDecision,
   type CursorSdkPermissionPolicy,
   type CursorSdkSteerOutcome,
   cursorSdkRateLimitResetAtMs,
 } from "./cursorSdkProtocol";
+import { buildCursorToolApprovalCard, cursorDeleteKeyOfApproval, cursorDeleteKeyOfHook } from "./cursorSdkToolApproval";
 import { workerPathImagesFromAttachments, type WorkerIpcImage } from "./workerAttachmentImages";
 import {
   externalStopSignal,
@@ -5400,6 +5402,8 @@ type CursorPermissionWaiter =
     toolName: string;
     /** What "allow for this chat" remembers for this call (`cursorSdkSessionApprovalKey`). */
     sessionGrantKey: string | null;
+    /** The one delete this card is about (`cursorDeleteKeyOfHook`), when it is one. */
+    deleteKey?: string | null;
     pendingInputRequest: PendingInputRequest;
     resolve: (value: CursorSdkHookDecision) => void;
   };
@@ -5433,6 +5437,8 @@ type CursorRuntime = {
   sdkRunId: string | null;
   sdkPolicy: CursorSdkPermissionPolicy | null;
   sdkApprovedTools: Set<string>;
+  /** Deletes just allowed on DAEX's card, so Cursor's bare question about the same one needs no second card. */
+  sdkAllowedDeletes: Set<string>;
   sdkControlBuffer: string | null;
   activeTurnId: string | null;
   busy: boolean;
@@ -40225,6 +40231,7 @@ export function createAgentChatService(args: {
     runtime: CursorRuntime,
     reason: string,
   ): void => {
+    runtime.sdkAllowedDeletes.clear();
     settlePendingWaiters(
       managed,
       runtime.permissionWaiters,
@@ -81092,6 +81099,23 @@ export function createAgentChatService(args: {
         emitCursorSdkMappedEvent(managed, runtime, ev);
       }
     };
+    /** Show one approval card and wait for its answer. */
+    const askCursorPermission = (
+      itemId: string,
+      waiter: Omit<CursorPermissionWaiter, "resolve">,
+      event: Parameters<typeof emitPendingInputRequest>[2],
+    ): Promise<CursorSdkHookDecision> => new Promise((outerResolve) => {
+      runtime.permissionWaiters.set(itemId, {
+        ...waiter,
+        resolve: (decision) => {
+          runtime.permissionWaiters.delete(itemId);
+          outerResolve(decision);
+        },
+      });
+      // The shared emit attaches the card's descriptor (agentCard) and
+      // refuses the card when nobody can answer it.
+      emitPendingInputRequest(managed, waiter.pendingInputRequest, event);
+    });
     runtime.sdk.bridge.onHookRequest = async (req) => {
       // A tool-approval request can sit unanswered for minutes, but it is proof
       // the agent thread is alive — the watchdog must not rotate underneath it.
@@ -81129,30 +81153,50 @@ export function createAgentChatService(args: {
       }
 
       const itemId = req.id || randomUUID();
-      const request = buildCursorSdkPendingInputRequest(itemId, req, runtime.activeTurnId ?? null);
-      return new Promise<CursorSdkHookDecision>((outerResolve) => {
-        runtime.permissionWaiters.set(itemId, {
-          toolName: req.toolName,
-          sessionGrantKey: cursorSdkSessionApprovalKey(req),
-          pendingInputRequest: request,
-          resolve: (decision) => {
-            runtime.permissionWaiters.delete(itemId);
-            outerResolve(decision);
-          },
-        });
-        // The shared emit attaches the card's descriptor (agentCard) and
-        // refuses the card when nobody can answer it.
-        emitPendingInputRequest(managed, request, {
-          kind: "tool_call",
-          description: req.summary || req.title || "Cursor SDK permission required",
-          detail: { cursorSdk: true, hook: req, policy },
-        });
+      return askCursorPermission(itemId, {
+        toolName: req.toolName,
+        sessionGrantKey: cursorSdkSessionApprovalKey(req),
+        deleteKey: cursorDeleteKeyOfHook(req),
+        pendingInputRequest: buildCursorSdkPendingInputRequest(itemId, req, runtime.activeTurnId ?? null),
+      }, {
+        kind: "tool_call",
+        description: req.summary || req.title || "Cursor SDK permission required",
+        detail: { cursorSdk: true, hook: req, policy },
       });
     };
-    // The gate hook stopped waiting (its deadline passed, or Cursor killed it),
-    // and Cursor has already treated the call as denied. Retire the card, or
-    // the session keeps reporting a pending permission no answer can reach.
-    runtime.sdk.bridge.onHookAbandoned = (itemId) => {
+    // Cursor's own check stopped a call that the hook above had allowed, and
+    // asks a person (`local.onToolApproval`, Agent mode only).
+    runtime.sdk.bridge.onToolApproval = async (req): Promise<CursorSdkToolApprovalDecision> => {
+      noteCursorSdkStreamActivity(runtime, runtime.activeTurnId, null);
+      if (!managed.runtime || managed.runtime !== runtime) {
+        return { kind: "rejected", reason: "Cursor tool approval is no longer active." };
+      }
+      // A run keeps the handler it started with, and the person can change the
+      // chat's access while it works: the access they have now decides.
+      const { approvalPolicy } = runtime.sdkPolicy ?? resolveCursorSdkPolicy(managed.session);
+      if (approvalPolicy === "never") return { kind: "approved" };
+      if (approvalPolicy === "read-only") {
+        return { kind: "rejected", reason: "This chat is read-only (plan/ask). Present the plan before making changes." };
+      }
+      const deleteKey = cursorDeleteKeyOfApproval(req);
+      if (deleteKey && runtime.sdkAllowedDeletes.delete(deleteKey)) return { kind: "approved" };
+      // A host that denies by fallback shows no card, and its policy is no answer to Cursor's reason.
+      if (managed.session.permissionPolicy?.fallback === "deny") {
+        return { kind: "rejected", reason: `${BRAND.NAME} permission policy denied this Cursor tool call.` };
+      }
+      const card = buildCursorToolApprovalCard(req, runtime.activeTurnId ?? null);
+      if (!card) return { kind: "rejected", reason: `${BRAND.NAME} cannot ask about this kind of Cursor tool call yet.` };
+      const answer = await askCursorPermission(req.id, {
+        toolName: card.toolName,
+        sessionGrantKey: null,
+        pendingInputRequest: card.request,
+      }, { kind: card.eventKind, detail: { cursorSdk: true } });
+      return answer.permission === "allow"
+        ? { kind: "approved" }
+        : { kind: "rejected", reason: answer.agent_message ?? `${BRAND.NAME} denied this Cursor tool call.` };
+    };
+    /** Close a card nobody can answer any more; Cursor has already treated the call as denied. */
+    const retireCursorPermission = (itemId: string, reason: string): void => {
       const waiter = runtime.permissionWaiters.get(itemId);
       if (!waiter) return;
       logger.warn("agent_chat.cursor_permission_hook_abandoned", {
@@ -81161,13 +81205,23 @@ export function createAgentChatService(args: {
         toolName: waiter.toolName,
       });
       // The waiter's resolve removes it from `permissionWaiters`.
-      cancelCursorPermissionWaiter(waiter, "The Cursor tool hook stopped waiting for DAEX's approval.");
+      cancelCursorPermissionWaiter(waiter, reason);
       emitPendingInputResolved(managed, {
         itemId,
         decision: "cancel",
         turnId: runtime.activeTurnId ?? null,
         questions: [],
       });
+    };
+    // The run ended, was cancelled, or its worker died with the card open.
+    runtime.sdk.bridge.onToolApprovalAbandoned = (itemId) => {
+      retireCursorPermission(itemId, "The Cursor run ended before anyone answered.");
+    };
+    // The gate hook stopped waiting (its deadline passed, or Cursor killed it),
+    // and Cursor has already treated the call as denied. Retire the card, or
+    // the session keeps reporting a pending permission no answer can reach.
+    runtime.sdk.bridge.onHookAbandoned = (itemId) => {
+      retireCursorPermission(itemId, "The Cursor tool hook stopped waiting for DAEX's approval.");
     };
     // An MCP server needs the person to open a link (@cursor/sdk 1.5.5+
     // `onMcpElicitation`, link-only). The shared MCP card, which waits for the
@@ -81497,6 +81551,7 @@ export function createAgentChatService(args: {
       sdkRunId: pooled.runId,
       sdkPolicy: policy,
       sdkApprovedTools: new Set(),
+      sdkAllowedDeletes: new Set(),
       sdkControlBuffer: null,
       activeTurnId: null,
       busy: false,
@@ -103396,6 +103451,9 @@ export function createAgentChatService(args: {
       const verdict = mapChatDecisionToCursorSdkHook(resolvedDecision, pending.pendingInputRequest, { answers, responseText });
       if (verdict.decision === "accept_for_session" && pending.sessionGrantKey) {
         cursorRuntime.sdkApprovedTools.add(pending.sessionGrantKey);
+      }
+      if (verdict.hook.permission === "allow" && pending.deleteKey) {
+        cursorRuntime.sdkAllowedDeletes.add(pending.deleteKey);
       }
       pending.resolve(verdict.hook);
       emitPendingInputResolved(managed, {

@@ -107,6 +107,8 @@ type AgentCardBody =
     `allowForChat`: desktop and the iPhone strip draw only the choices and
     Deny, so no Allow goes out as a cancel. A host that knows the choices
     always sends `choices`, even empty; its absence marks an older host.
+    `providerMetadata.subjectText` replaces a file or tool subject's text: Cursor's
+    own question puts the path with its diff there, or the tool's arguments.
     `summary` says what a command does in the provider's own words: Copilot's
     `commandSummary` of a long command, or the `description` an agent sent
     with its command (Claude, Copilot's `intention`, and ACP agents that send

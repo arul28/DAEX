@@ -479,6 +479,9 @@ function normalizeCloudStatus(raw: string | null): AgentChatCloudRunStatus | nul
     case "cancelled":
     case "expired":
       return lower;
+    // @cursor/sdk 1.7.0: the run waits for a command it left in the background.
+    case "waiting_for_background_work":
+      return "running";
     default:
       return null;
   }
