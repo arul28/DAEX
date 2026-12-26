@@ -10,8 +10,11 @@ import {
   isCtoOnlyAdeAction,
   listAllowedAdeActionNames,
   isSecretBearingAdeAction,
+  personOnlyAccountSettingRefusal,
   userSettingWrite,
 } from "./actionPolicy";
+import { machineChecksSettingKey } from "../../../shared/machineChecksTrust";
+import { accountDeviceSettingKey } from "../../../shared/accountSettingsScope";
 import { settingsEntryById } from "../../../shared/settingsManifest";
 import type { AdeActionDomain } from "./domains";
 import { ADE_ACTION_ACCESS, actionWakesCloudComputer, isReplaySafeAdeAction, thisDesktopOnlyRefusal } from "../../../shared/adeActionAccess";
@@ -760,5 +763,23 @@ describe("CTO domain coverage over the ADE action bus", () => {
     // The whole point of `allExcept`: no edit to this file is needed for a new
     // method to be closed, and no edit to another one can silently open it.
     expect(isCtoOnlyAdeAction("cto_memory", "someMethodAddedLater")).toBe(true);
+  });
+
+  it("blocks agents and scouts from mutating machine.checks-allowed.* account settings", () => {
+    const key = machineChecksSettingKey("57d1000000000000")!;
+    expect(key).toBe("machine.checks-allowed.57d1000000000000");
+    for (const action of ["set", "remove"] as const) {
+      expect(personOnlyAccountSettingRefusal("account_settings", action, ["all", key, true]))
+        .toMatchObject({ kind: "policy" });
+      // Per-device prefixed copies of the setting are guarded identically.
+      const deviceScopedKey = accountDeviceSettingKey("dev-1", key)!;
+      expect(deviceScopedKey).toBeTruthy();
+      expect(personOnlyAccountSettingRefusal("account_settings", action, ["all", deviceScopedKey, true]))
+        .toMatchObject({ kind: "policy" });
+      expect(personOnlyAccountSettingRefusal("account_settings", action, ["all", 123]))
+        .toMatchObject({ kind: "args" });
+    }
+    expect(personOnlyAccountSettingRefusal("account_settings", "get", ["all", key])).toBeNull();
+    expect(personOnlyAccountSettingRefusal("account_settings", "set", ["all", "appearance.theme", "dark"])).toBeNull();
   });
 });

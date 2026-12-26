@@ -6,6 +6,14 @@ import path from "node:path";
 import { promisify } from "node:util";
 import type { MachineMemoryStressLevel } from "../../../shared/types/machineStats";
 import {
+  evaluatePeerAutoChecks,
+  evaluateSavedPeerPick,
+  parseSavedPickAtMs,
+  type MachineHealthSnapshot,
+  type PeerHealthProbeResult,
+} from "../../../shared/machineChecksTrust";
+import { captureProblem } from "../../../shared/sentry/capture";
+import {
   APPLE_PLAN_CARD_METADATA_KEY,
   APPLE_PLAN_DEFAULT_SPEND_CAP_MIN_PER_DAY,
   APPLE_PLAN_OPTION_QUESTION_ID,
@@ -116,6 +124,20 @@ export type RawPeerMacFact = {
   daexVersion?: string | null;
   ratePerMin?: number | null;
   billingNote?: string | null;
+  /** True ONLY when Cloud verification succeeded and proved this peer is a non-Cloud local Mac. */
+  verifiedOwn?: boolean;
+  /** False when the account settings cache has not hydrated yet (fail-closed: never defaults ON). */
+  checksLoaded?: boolean;
+  /** Whether automatic simulator checks are enabled for this computer (default true unless user turned it off). */
+  checksAllowed?: boolean;
+  /** True when the user explicitly saved `machine.checks-allowed.<key>`. */
+  checksAllowedExplicit?: boolean;
+  /** Timestamp (ms) of the stored `machine.checks-allowed.<key>` row, when explicit. */
+  checksUpdatedAtMs?: number | null;
+  /** Compact live load snapshot read from this peer's brain (`machine.health`), when available. */
+  health?: MachineHealthSnapshot | null;
+  /** Discriminated live health probe outcome distinguishing older peers (`unsupported`) from failed probes (`unavailable`). */
+  healthProbe?: PeerHealthProbeResult | null;
 };
 
 export type RawHostProbeResult = {
@@ -178,6 +200,8 @@ export type ApplePlanResolverDeps = {
   prefs: ApplePlanPrefsStore;
   probeHost?: (input: { laneId: string | null; minXcodeVersion: string | null }) => Promise<RawHostProbeResult>;
   probeFleet?: (input: { laneId: string | null; projectRoot: string | null }) => Promise<RawPeerMacFact[]>;
+  /** Refreshes volatile trust settings and live health on cached peer Mac snapshots so plans never auto-run on stale data. */
+  refreshPeerTrustAndHealth?: (peers: readonly RawPeerMacFact[]) => Promise<RawPeerMacFact[]>;
   probeCloudIphone?: (input: { chatSessionId: string | null; laneId?: string | null }) => Promise<RawCloudIphoneFact>;
   /** The cloud Mac this chat can borrow, or null when none is on offer. */
   probeCloudMac?: (input: { chatSessionId: string | null }) => Promise<RawCloudMacFact | null>;
@@ -318,6 +342,13 @@ export function rankPeerMacs(
       ratePerMin: typeof peer.ratePerMin === "number" && Number.isFinite(peer.ratePerMin) ? peer.ratePerMin : null,
       billingNote: rateNote,
       rankScore: score,
+      verifiedOwn: peer.verifiedOwn === true && !isCloudMac,
+      ...(typeof peer.checksLoaded === "boolean" && !isCloudMac ? { checksLoaded: peer.checksLoaded } : {}),
+      ...(typeof peer.checksAllowed === "boolean" && !isCloudMac ? { checksAllowed: peer.checksAllowed } : {}),
+      ...(peer.checksAllowedExplicit === true && !isCloudMac ? { checksAllowedExplicit: true } : {}),
+      ...(peer.checksUpdatedAtMs !== undefined && !isCloudMac ? { checksUpdatedAtMs: peer.checksUpdatedAtMs } : {}),
+      ...(peer.health !== undefined && !isCloudMac ? { health: peer.health } : {}),
+      ...(peer.healthProbe !== undefined && !isCloudMac ? { healthProbe: peer.healthProbe } : {}),
     };
   });
 
@@ -1353,6 +1384,11 @@ export function resolveMobilePlan(input: {
         caveats: capsCaveats,
         requires: [],
         machineKey: peer.machineKey,
+        // Offer the explicit opt-in checkbox on the card ONLY when the setting is
+        // loaded and explicitly OFF for this verified non-Cloud local Mac.
+        ...(!facts.host.isCloudHost && peer.verifiedOwn === true && !peer.isCloudMac && peer.checksLoaded === true && peer.checksAllowed === false
+          ? { canAlwaysAllowChecks: true }
+          : {}),
         ...(off ? off : {}),
         steps: previewOrTestSteps({
           intent,
@@ -1557,14 +1593,57 @@ export function resolveMobilePlan(input: {
     // The person asked to change their pick: show the card.
     if (input.change) return settle({ mode: "ask", why: "Choose where to run your app.", top: aimed });
 
+    const peerDecision = (peer: ApplePlanPeerMac) => {
+      // Backwards-compatible with direct `resolveMobilePlan` callers that pass `health`
+      // without `healthProbe` or `checksLoaded`.
+      const health: PeerHealthProbeResult = peer.healthProbe
+        ?? (peer.health ? { status: "available", health: peer.health } : { status: "unavailable", reason: "no_probe" });
+      const settingLoaded = peer.checksLoaded ?? (typeof peer.checksAllowed === "boolean");
+      return evaluatePeerAutoChecks({
+        verifiedOwn: peer.verifiedOwn,
+        isCloud: peer.isCloudMac,
+        ownRunner: false,
+        hostIsCloud: facts.host.isCloudHost,
+        domain: "ios_simulator",
+        kind: "ios",
+        machineName: peer.name,
+        setting: {
+          loaded: settingLoaded,
+          allowed: peer.checksAllowed === true,
+          explicit: peer.checksAllowedExplicit === true,
+          updatedAtMs: peer.checksUpdatedAtMs ?? null,
+        },
+        health,
+      });
+    };
+
     // The person's pick, wherever they kept it. Nothing else is chosen for
     // them while it can't be used: the card says what is wrong with it.
     if (savedPref) {
       const pickName = savedTargetDisplayName(savedPref.value, savedPref.label ?? null, facts.fleet.peers);
       if (saved) {
         const price = applePlanPriceKey(saved.cost);
-        // One yes covers this place until its price goes up.
+        // One yes covers this place until its price goes up — except when a free
+        // local peer was explicitly turned OFF after the pick or is currently busy
+        // past the 2-minute immediate-override grace window.
         if (!price || (price !== APPLE_PLAN_UNPRICED && devicePickPriceHolds(savedPref.price, price))) {
+          if (!price && saved.id.startsWith("peer-mac:") && saved.machineKey) {
+            const peer = facts.fleet.peers.find((p) => !p.isCloudMac && p.machineKey === saved.machineKey) ?? null;
+            if (peer) {
+              const decision = peerDecision(peer);
+              const savedAtMs = parseSavedPickAtMs(savedPref.at);
+              const savedEval = evaluateSavedPeerPick({
+                decision,
+                savedAtMs,
+                nowMs: (input.now ?? new Date()).getTime(),
+                machineName: saved.label,
+              });
+              if (!savedEval.reuse) {
+                const notice = savedEval.notice ?? `Confirm where to run your app.`;
+                return settle({ mode: "ask", why: notice, top: saved, notice });
+              }
+            }
+          }
           const elsewhere = input.targetPreference && target !== saved
             ? ` The person picked it, so it runs there and not on ${target?.label ?? input.targetPreference}. If it can't do this, ask them to change it: plan again with --ask --change --why "<reason>".` : "";
           return settle({ mode: "auto", why: `Using the person's pick: ${saved.label}.${elsewhere}`, top: saved, source: "saved-pref" });
@@ -1582,15 +1661,46 @@ export function resolveMobilePlan(input: {
     if (localOpt && !hostMemoryTight(facts.host) && (!input.targetPreference || target === localOpt)) {
       return settle({ mode: "auto", why: `Running on ${localOpt.label} (free).`, top: localOpt });
     }
-    // Any other place, another of the person's own computers included, is theirs to give.
+    // Zero-nag own local peer Mac: when this computer isn't running locally
+    // (e.g. Windows/Linux, or local Mac is low on memory) and an eligible,
+    // verified non-Cloud local Mac has healthy live headroom and hasn't been
+    // opted out, run there without nagging. Ask if it's busy / low on memory.
+    let busyPeerNotice: string | null = null;
+    if (!facts.host.isCloudHost) {
+      const peerOptions = available
+        .filter((option) => option.id.startsWith("peer-mac:"))
+        .map((option) => ({
+          option,
+          peer: facts.fleet.peers.find((p) => !p.isCloudMac && p.machineKey === option.machineKey) ?? null,
+        }))
+        .filter((entry): entry is { option: MobilePlanOption; peer: ApplePlanPeerMac } =>
+          entry.peer != null && entry.peer.verifiedOwn === true)
+        .filter((entry) => !input.targetPreference || entry.option === target);
+      for (const { option, peer } of peerOptions) {
+        const decision = peerDecision(peer);
+        if (decision.allow) {
+          return settle({
+            mode: "auto",
+            why: decision.load ? `Running on ${option.label} (free, ${decision.load.summary}).` : `Running on ${option.label} (free).`,
+            top: option,
+          });
+        }
+        if (decision.busy && decision.notice && !busyPeerNotice) {
+          busyPeerNotice = decision.notice;
+        }
+      }
+    }
+    // Any other place, a busy peer, or DAEX Cloud is the person's to pick.
     return settle({
       mode: "ask",
-      why: localOpt && hostMemoryTight(facts.host)
-        ? `${localOpt.label} is low on memory. Choose where to run your app.`
-        : intent === "test" ? "Choose where to run your app's tests." : "Choose where to preview your app.",
+      why: busyPeerNotice
+        ?? (localOpt && hostMemoryTight(facts.host)
+          ? `${localOpt.label} is low on memory. Choose where to run your app.`
+          : intent === "test" ? "Choose where to run your app's tests." : "Choose where to preview your app."),
       top: aimed,
       ...(input.targetPreference && !aimed
-        ? { notice: `${target?.label ?? input.targetPreference} isn’t available for this${target?.unavailable ? ` (${target.unavailable.toLowerCase()})` : ""}.` } : {}),
+        ? { notice: `${target?.label ?? input.targetPreference} isn’t available for this${target?.unavailable ? ` (${target.unavailable.toLowerCase()})` : ""}.` }
+        : busyPeerNotice ? { notice: busyPeerNotice } : {}),
     });
   }
 
@@ -2216,6 +2326,7 @@ function cardOption(opt: MobilePlanOption): ApplePlanCardMetadata["options"][num
     ...(opt.unavailable ? { unavailable: opt.unavailable } : {}),
     ...(opt.unavailable && opt.setup?.length ? { setup: opt.setup } : {}),
     ...(opt.machineKey ? { machineKey: opt.machineKey } : {}),
+    ...(opt.canAlwaysAllowChecks === true ? { canAlwaysAllowChecks: true } : {}),
     ...(opt.fixes ? { fix: true } : {}),
     ...(opt.publishes ? { publishes: true } : {}),
   };
@@ -3015,8 +3126,20 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     const prefState = deps.prefs.getPreferences({ projectId: deps.projectId, laneId });
     const pick = where?.resolve({ kind: "ios", chatSessionId, laneId }) ?? null;
     if (where) {
-      if (pick) prefState.resolved.sim_target = { value: pick.place, source: PICK_SOURCE[pick.scope], label: pick.label, ...(pick.price ? { price: pick.price } : {}) };
-      else delete prefState.resolved.sim_target;
+      if (pick) {
+        const pickAtIso = typeof pick.at === "number" && Number.isFinite(pick.at)
+          ? new Date(pick.at).toISOString()
+          : (typeof pick.at === "string" && pick.at.trim() ? pick.at : null);
+        prefState.resolved.sim_target = {
+          value: pick.place,
+          source: PICK_SOURCE[pick.scope],
+          label: pick.label,
+          ...(pick.price ? { price: pick.price } : {}),
+          ...(pickAtIso ? { at: pickAtIso } : {}),
+        };
+      } else {
+        delete prefState.resolved.sim_target;
+      }
     }
     const automation = Boolean(where && chatSessionId && await where.isAutomationRun(chatSessionId).catch(() => false));
     // Resolve the selected lane first. A root inside it is used as it is; a
@@ -3193,7 +3316,31 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       for (const candidate of appFact.candidateTargets) candidate.path = relative(path.join(discoveryRoot, candidate.path));
     }
 
-    const rankedPeers = rankPeerMacs(fleetSnap.value, appFact.minXcodeVersion);
+    // Refresh ownership, trust settings, and live peer health whenever a cached fleet
+    // snapshot (> 5s old) has an online non-Cloud peer Mac so newly busy computers,
+    // recently toggled-off preferences, or changed ownership/Cloud flags never
+    // auto-run from a stale 30s–5m fleet cache.
+    let fleetPeers = fleetSnap.value;
+    if (fleetSnap.ageMs > 5_000 && fleetSnap.value.some((p) => !p.isCloudMac && p.online)) {
+      if (deps.probeFleet) {
+        try {
+          fleetPeers = await deps.probeFleet({ laneId, projectRoot: effectiveRoot });
+        } catch (error) {
+          captureProblem("Apple plan fleet revalidation failed", {
+            level: "warning",
+            handled: true,
+            fingerprint: ["apple", "fleet_revalidation_failed"],
+            tags: { area: "apple_plan" },
+            extra: { error: error instanceof Error ? error.message : String(error) },
+          });
+          // Fail closed: cached ownership cannot auto-run when revalidation fails.
+          fleetPeers = fleetSnap.value.map((p) => (p.isCloudMac ? p : { ...p, verifiedOwn: false }));
+        }
+      } else if (deps.refreshPeerTrustAndHealth) {
+        fleetPeers = await deps.refreshPeerTrustAndHealth(fleetSnap.value);
+      }
+    }
+    const rankedPeers = rankPeerMacs(fleetPeers, appFact.minXcodeVersion);
     const savedSimVal = prefState.resolved.sim_target?.value ?? "";
     const savedResource: AppleSpendConsentResource = savedSimVal.startsWith(DEVICE_PLACE_CLOUD_MAC) ? "cloud_mac" : "cloud_iphone";
     // NEVER pass Cloud iPhone usage to Cloud Mac daily cap checks!
@@ -3281,7 +3428,16 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
         laneDefaults: prefState.laneDefaults,
         projectDefaults: prefState.projectDefaults,
         resolved: Object.fromEntries(
-          Object.entries(prefState.resolved).map(([k, v]) => [k, { value: v!.value, source: v!.source, ...(v!.label ? { label: v!.label } : {}), ...(v!.price ? { price: v!.price } : {}) }]),
+          Object.entries(prefState.resolved).map(([k, v]) => [
+            k,
+            {
+              value: v!.value,
+              source: v!.source,
+              ...(v!.label ? { label: v!.label } : {}),
+              ...(v!.price ? { price: v!.price } : {}),
+              ...(v!.at ? { at: v!.at } : {}),
+            },
+          ]),
         ),
         offlineFallbackNotice: null,
       },
