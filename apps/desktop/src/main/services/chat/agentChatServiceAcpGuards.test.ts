@@ -882,7 +882,7 @@ describe("Devin controlling the person's computer", () => {
     };
     agent.on("session/prompt", async (params) => {
       const { sessionId } = params as { sessionId: string };
-      await useComputer(sessionId, "c-1", "Type in Terminal", { action: "type", app: "Terminal", text: "rm -rf build" });
+      await useComputer(sessionId, "c-1", "Type in Terminal", { action: "type", app: "Terminal", text: "Terminal" });
       await useComputer(sessionId, "c-2", "Take screenshot", { action: "screenshot" });
       await useComputer(sessionId, "c-3", "Left click in the screen", { action: "left_click", coordinate: [4, 5] });
       return { result: { stopReason: "end_turn" } };
@@ -909,7 +909,7 @@ describe("Devin controlling the person's computer", () => {
       expect(cards()).toHaveLength(2);
       expect(cards()[0]!.detail.request).toMatchObject({
         title: "Devin wants to control apps on this computer",
-        description: "Type in Terminal\nText: rm -rf build",
+        description: "Type in Terminal\nText: Terminal",
         providerMetadata: { agentCard: { body: { kind: "approve", allowForChat: { label: "Allow for this chat" } } } },
       });
       expect(answers).toEqual(["reject_once", "allow_once", "allow_once"].map((optionId) => ({ outcome: { outcome: "selected", optionId } })));

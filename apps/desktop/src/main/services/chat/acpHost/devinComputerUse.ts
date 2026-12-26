@@ -63,7 +63,8 @@ export function devinComputerAction(call: Pick<AcpToolCallUpdate, "title" | "raw
     const said = typeof value === "string" ? value
       : Array.isArray(value) && value.every((part) => typeof part === "number") ? value.join(", ")
         : JSON.stringify(value);
-    if (title?.includes(said)) return [];
+    // Text to type is always shown: "Terminal" typed into Terminal is not in the title.
+    if (key !== "text" && title?.includes(said)) return [];
     const label = INPUT_LABELS[key] ?? `${key.charAt(0).toUpperCase()}${key.slice(1).replaceAll("_", " ")}`;
     return [`${label}: ${said}`];
   });

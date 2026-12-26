@@ -47,26 +47,34 @@ describe("Devin asks before it controls the computer", () => {
   it("keeps what Devin saved and the last rules it could read, and takes the person's newer ones", () => {
     fs.writeFileSync(ownFile, '{"model":"a","permissions":{"deny":["Exec(rm)"]}}');
     const { file, config } = start();
-    fs.writeFileSync(file, JSON.stringify({ ...config, model: "b", shell: { setup_complete: true }, permissions: { allow: ["Computer(*)"] } }));
-    expect(start()).toMatchObject({ file, config: { model: "b", shell: { setup_complete: true }, permissions: { allow: [], ask: ["Computer(*)"] } } });
+    fs.writeFileSync(file, JSON.stringify({ ...config, model: "b", shell: { setup_complete: true }, permissions: { allow: ["Computer(*)", "Exec(ls)"] } }));
+    // Devin's save left out the person's deny: it stays.
+    expect(start()).toEqual({ file, config: { model: "b", shell: { setup_complete: true }, permissions: { allow: ["Exec(ls)"], deny: ["Exec(rm)"], ask: ["Computer(*)"] } } });
     fs.writeFileSync(ownFile, '{"model":"c","permissions":{"deny":["Exec(git)"]}}');
-    const newer = { model: "c", shell: { setup_complete: true }, permissions: { deny: ["Exec(git)"], ask: ["Computer(*)"] } };
+    const newer = { model: "c", shell: { setup_complete: true }, permissions: { allow: ["Exec(ls)"], deny: ["Exec(git)"], ask: ["Computer(*)"] } };
     expect(start().config).toEqual(newer);
     fs.writeFileSync(ownFile, '{"model":');
     expect(start().config).toEqual(newer);
   });
 
   it("starts no Devin, in a chat or a terminal, when the rule cannot be there", () => {
-    const terminal = (line: string) => withDevinAskFirst({ directCommand: "", directArgs: [], startupCommand: line }, ["devin"], env).startupCommand;
+    const terminal = (line: string, directCommand = "", directArgs: string[] = []) =>
+      withDevinAskFirst({ directCommand, directArgs, startupCommand: line }, ["devin"], env).startupCommand;
     expect(terminal("devin -r abc -- --config")).toMatch(/^devin --config \S+ -r abc -- --config$/);
     // A sign-in saves into the person's own config.
-    expect(terminal("devin auth login")).toBe("devin auth login");
+    const signIn = "devin --model m auth login";
+    expect(terminal(signIn)).toBe(signIn);
+    // Words after these flags are a prompt or a session, not a command.
+    expect(terminal("devin -p version")).toContain("--config");
     expect(() => terminal("devin --config mine.json")).toThrow(/Take --config out/);
     expect(() => terminal("run-devin")).toThrow(/did not start Devin/);
+    // The spawned command is the one that runs, and DAEX cannot put the flag in it.
+    expect(() => terminal("devin", "powershell.exe", ["-Command", "devin"])).toThrow(/did not start Devin/);
     fs.rmSync(process.env.ADE_HOME!, { recursive: true, force: true });
     fs.writeFileSync(process.env.ADE_HOME!, "a file, not a folder");
     expect(() => devinAskFirstArgs(env)).toThrow(/did not start Devin/);
     expect(() => terminal("devin")).toThrow(/did not start Devin/);
+    expect(terminal(signIn)).toBe(signIn);
   });
 
   it("reads no config that Devin refuses", () => {

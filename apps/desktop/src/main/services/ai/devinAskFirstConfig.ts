@@ -99,22 +99,42 @@ export function parseDevinConfig(text: string): DevinConfig | null {
   }
 }
 
+const RULE_LISTS = ["allow", "deny", "ask"] as const;
+type DevinPermissions = Record<string, unknown> & Partial<Record<(typeof RULE_LISTS)[number], string[]>>;
+
+/** The `permissions` block, or none when Devin would drop it: one value of the wrong type is enough. */
+function readPermissions(config: DevinConfig): DevinPermissions {
+  const own = isRecord(config.permissions) ? config.permissions : {};
+  const valid = RULE_LISTS.every((list) => {
+    const rules = own[list];
+    return rules === undefined || (Array.isArray(rules) && rules.every((rule) => typeof rule === "string"));
+  });
+  return valid ? own as DevinPermissions : {};
+}
+
+/** The person's rules, and the ones Devin added to DAEX's copy. A rule of theirs, such as a deny, is never lost to a save by Devin. */
+function mergePermissions(own: DevinConfig, copy: DevinConfig, written: DevinConfig): DevinPermissions {
+  const merged = { ...readPermissions(own) };
+  const [saved, before] = [readPermissions(copy), readPermissions(written)];
+  for (const list of RULE_LISTS) {
+    const added = (saved[list] ?? []).filter((rule) => !before[list]?.includes(rule) && !merged[list]?.includes(rule));
+    if (added.length) merged[list] = [...(merged[list] ?? []), ...added];
+  }
+  return merged;
+}
+
 /**
  * `config` with the ask rule. A `permissions` block that Devin would drop whole
  * is dropped here too, or it would take the rule with it.
  */
 export function withDevinAskFirstRule(config: DevinConfig): DevinConfig {
-  const isRuleList = (value: unknown): boolean =>
-    value === undefined || (Array.isArray(value) && value.every((rule) => typeof rule === "string"));
-  const own = isRecord(config.permissions) ? config.permissions : {};
-  const permissions = [own.allow, own.deny, own.ask].every(isRuleList) ? own : {};
-  const rules = (value: unknown): string[] => (Array.isArray(value) ? value as string[] : []);
+  const permissions = readPermissions(config);
   return {
     ...config,
     permissions: {
       ...permissions,
-      ...(permissions.allow ? { allow: rules(permissions.allow).filter((rule) => !COMPUTER_RULE.test(rule)) } : {}),
-      ask: [...rules(permissions.ask).filter((rule) => rule !== ASK_RULE), ASK_RULE],
+      ...(permissions.allow ? { allow: permissions.allow.filter((rule) => !COMPUTER_RULE.test(rule)) } : {}),
+      ask: [...(permissions.ask ?? []).filter((rule) => rule !== ASK_RULE), ASK_RULE],
     },
   };
 }
@@ -128,7 +148,7 @@ export function withoutDevinComputerTool(config: DevinConfig): DevinConfig {
 /**
  * The next copy, setting by setting. The person's file decides, except for a
  * setting that Devin saved in DAEX's copy since DAEX wrote it and that the
- * person has not changed in their own file since.
+ * person has not changed in their own file since. Permission rules add up.
  */
 export function mergeDevinConfig(args: {
   /** The person's file now. */
@@ -142,7 +162,9 @@ export function mergeDevinConfig(args: {
   const merged = { ...own };
   if (copy) {
     const written = withDevinAskFirstRule(ownBefore);
+    merged.permissions = mergePermissions(own, copy, written);
     for (const key of new Set([...Object.keys(copy), ...Object.keys(written)])) {
+      if (key === "permissions") continue;
       const savedByDevin = !isDeepStrictEqual(copy[key], written[key]);
       if (!savedByDevin || !isDeepStrictEqual(own[key], ownBefore[key])) continue;
       if (key in copy) merged[key] = copy[key];
