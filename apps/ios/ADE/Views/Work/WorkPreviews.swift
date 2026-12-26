@@ -6320,7 +6320,7 @@ struct WorkFreeModelErrorPreviewHarness: View {
   private var cards: [WorkEventCardModel] {
     [
       card(WorkAdeFreeHeldRefusal.noAds.rawValue, "We're unable to serve ads on this connection right now, so this model isn't available here. Switch to an OpenCode Zen free model or sign in with a provider you already have."),
-      card(WorkAdeFreeHeldRefusal.connectGitHub.rawValue, "You've used today's free limit on this model. Connect GitHub in Settings to unlock the full daily allowance, or switch to DeepSeek/GLM or your own provider."),
+      card(WorkAdeFreeHeldRefusal.connectGitHub.rawValue, "You've used the smaller daily limit for this model. It resets at midnight UTC. To raise it, connect a GitHub account at least 30 days old in Settings. Or switch to DeepSeek/GLM or your own provider."),
       card(WorkAdeFreeHeldRefusal.modelDayOver.rawValue, "\(Brand.name) has given out all of today's free use of this model. It comes back at midnight UTC. Until then, switch to DeepSeek or GLM, or your own provider."),
       card("free_models_limit", "You've used today's \(Brand.name) Free Models."),
     ].compactMap { $0 }

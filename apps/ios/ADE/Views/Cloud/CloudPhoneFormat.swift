@@ -347,6 +347,10 @@ func cloudPhoneWords(_ message: String?) -> String? {
   // Preserve the non-billing GitHub remedy when a server refusal offers
   // "Connect GitHub or add a card …" before stripping purchase sentences.
   let rewritten = message.replacingOccurrences(
+    of: #"^Cloud iOS builds need a GitHub account[^.]*\. Connect GitHub or add a card in Settings\.$"#,
+    with: "Cloud builds aren’t available here right now. Try again later or build on a Mac.",
+    options: .regularExpression
+  ).replacingOccurrences(
     of: #"connect github or add a card"#,
     with: "Connect GitHub",
     options: [.regularExpression, .caseInsensitive]

@@ -15,13 +15,13 @@ export function AppStoreConnectPipeline() {
     {
       num: "02",
       title: "Compiled & signed automatically",
-      note: "No Mac, no Cloud Mac to manage, no Xcode setup, and no Expo/EAS account. DAEX builds underneath for $0.",
+      note: "No Mac, no Xcode setup, and no Expo/EAS account. DAEX builds and signs in the cloud for $0.",
       Icon: Sparkles,
     },
     {
       num: "03",
       title: "Publish straight to TestFlight",
-      note: "Ask from chat — agents upload builds, release notes, and screenshots straight to App Store Connect.",
+      note: "Ask from chat. Agents upload builds, release notes, and screenshots straight to App Store Connect.",
       Icon: UploadCloud,
     },
   ];
@@ -39,7 +39,7 @@ export function AppStoreConnectPipeline() {
         <div className="p-4 sm:p-5">
           <p className="text-[18px] font-semibold tracking-[-0.02em] text-white">App Store Connect</p>
           <p className="mt-1 text-[14px] leading-snug text-white/75">
-            Signing certificates, provisioning profiles, TestFlight uploads, and App Store review — handled automatically from any computer, completely free.
+            Signing certificates, provisioning profiles, TestFlight uploads, and App Store review, handled from any computer, completely free. You only pay Apple's $99 a year.
           </p>
         </div>
       </div>

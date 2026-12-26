@@ -4668,7 +4668,7 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         "needs": [
           "Needs a paid Apple account.",
           "Yours is connected.",
-          "Apple checks each build: 15–30 min."
+          "Apple checks each build in about 5–30 min."
         ],
         "eta": "15–30 min",
         "costKind": "free",
@@ -4723,7 +4723,7 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         "needs": [
           "Needs a paid Apple account.",
           "Yours is connected.",
-          "Apple checks each build: 15–30 min."
+          "Apple checks each build in about 5–30 min."
         ],
         "eta": "15–30 min",
         "costKind": "free",
@@ -4744,7 +4744,7 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
     "planId": "ap_1af12ba826542da5",
     "intent": "ship",
     "question": "Send your app to TestFlight",
-    "explainer": "TestFlight: Apple’s app for test builds.",
+    "explainer": "TestFlight is Apple’s app for test builds.",
     "checklist": [
       {
         "label": "Apple account connected",
@@ -4765,6 +4765,22 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
     ],
     "options": [
       {
+        "id": "release-cloud",
+        "label": "DAEX builds it for you",
+        "subtitle": "No Mac needed.",
+        "needs": [
+          "Uses your default App Store Connect team.",
+          "Shares the monthly build limit with install links.",
+          "Then Apple checks it."
+        ],
+        "eta": "Under 30 min",
+        "costKind": "free",
+        "costBadge": "No credits",
+        "recommended": true,
+        "requiresSpendConsent": false,
+        "publishes": true
+      },
+      {
         "id": "release-local-mac",
         "label": "On your Mac Studio",
         "subtitle": "Builds and uploads. Keep it on.",
@@ -4775,7 +4791,7 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         "eta": "15–30 min",
         "costKind": "free",
         "costBadge": "Free",
-        "recommended": true,
+        "recommended": false,
         "requiresSpendConsent": false,
         "machineKey": "mock-mac-studio",
         "publishes": true
@@ -4816,20 +4832,6 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
           "Then ask me again."
         ],
         "machineKey": "mock-mac-mini",
-        "publishes": true
-      },
-      {
-        "id": "release-cloud",
-        "label": "In DAEX Cloud",
-        "subtitle": "Builds in the cloud.",
-        "needs": [
-          "Included in your plan."
-        ],
-        "eta": "20–40 min",
-        "costKind": "free",
-        "costBadge": "Included",
-        "recommended": false,
-        "requiresSpendConsent": false,
         "publishes": true
       },
       {
@@ -4862,7 +4864,7 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
     "planId": "ap_a9f09d8e64cefec6",
     "intent": "ship",
     "question": "Send your app to TestFlight",
-    "explainer": "TestFlight: Apple’s app for test builds.",
+    "explainer": "TestFlight is Apple’s app for test builds.",
     "checklist": [
       {
         "label": "Apple account connected",
@@ -4879,6 +4881,22 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
     ],
     "options": [
       {
+        "id": "release-cloud",
+        "label": "DAEX builds it for you",
+        "subtitle": "No Mac needed.",
+        "needs": [
+          "Uses your default App Store Connect team.",
+          "Shares the monthly build limit with install links.",
+          "Then Apple checks it."
+        ],
+        "eta": "Under 30 min",
+        "costKind": "free",
+        "costBadge": "No credits",
+        "recommended": true,
+        "requiresSpendConsent": false,
+        "publishes": true
+      },
+      {
         "id": "release-local-mac",
         "label": "On your Mac Studio",
         "subtitle": "Builds and uploads. Keep it on.",
@@ -4889,7 +4907,7 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         "eta": "15–30 min",
         "costKind": "free",
         "costBadge": "Free",
-        "recommended": true,
+        "recommended": false,
         "requiresSpendConsent": false,
         "machineKey": "mock-mac-studio",
         "publishes": true
@@ -4931,20 +4949,6 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         ],
         "machineKey": "mock-mac-mini",
         "publishes": true
-      },
-      {
-        "id": "release-cloud",
-        "label": "In DAEX Cloud",
-        "subtitle": "Builds in the cloud.",
-        "needs": [
-          "Included in your plan."
-        ],
-        "eta": "20–40 min",
-        "costKind": "free",
-        "costBadge": "Included",
-        "recommended": false,
-        "requiresSpendConsent": false,
-        "publishes": true
       }
     ],
     "canRemember": true,
@@ -4956,7 +4960,7 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
     "planId": "ap_77903e5aeacb9b73",
     "intent": "ship",
     "question": "Send your app to TestFlight",
-    "explainer": "TestFlight: Apple’s app for test builds.",
+    "explainer": "TestFlight is Apple’s app for test builds.",
     "checklist": [
       {
         "label": "Apple account connected",
@@ -4973,6 +4977,26 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
     ],
     "options": [
       {
+        "id": "release-cloud:team:TEAM1",
+        "label": "DAEX builds it for you",
+        "subtitle": "No Mac needed.",
+        "needs": [
+          "Uses your default App Store Connect team.",
+          "Shares the monthly build limit with install links.",
+          "Then Apple checks it."
+        ],
+        "eta": "Under 30 min",
+        "costKind": "free",
+        "costBadge": "No credits",
+        "team": {
+          "id": "TEAM1",
+          "label": "Acme Inc"
+        },
+        "recommended": false,
+        "requiresSpendConsent": false,
+        "publishes": true
+      },
+      {
         "id": "release-local-mac:team:TEAM1",
         "label": "On your Mac Studio",
         "subtitle": "Builds and uploads. Keep it on.",
@@ -4987,7 +5011,7 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
           "id": "TEAM1",
           "label": "Acme Inc"
         },
-        "recommended": true,
+        "recommended": false,
         "requiresSpendConsent": false,
         "machineKey": "mock-mac-studio",
         "publishes": true
@@ -5039,21 +5063,30 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         "publishes": true
       },
       {
-        "id": "release-cloud:team:TEAM1",
-        "label": "In DAEX Cloud",
-        "subtitle": "Builds in the cloud.",
+        "id": "release-cloud:team:TEAM2",
+        "label": "DAEX builds it for you",
+        "subtitle": "No Mac needed.",
         "needs": [
-          "Included in your plan."
+          "Uses your default App Store Connect team.",
+          "Shares the monthly build limit with install links.",
+          "Then Apple checks it."
         ],
-        "eta": "20–40 min",
+        "eta": "Under 30 min",
         "costKind": "free",
-        "costBadge": "Included",
+        "costBadge": "No credits",
         "team": {
-          "id": "TEAM1",
-          "label": "Acme Inc"
+          "id": "TEAM2",
+          "label": "Side Projects"
         },
         "recommended": false,
         "requiresSpendConsent": false,
+        "unavailable": "Default team only",
+        "setup": [
+          "DAEX Cloud uses your default team.",
+          "Open Settings › Integrations.",
+          "Make Side Projects the default.",
+          "Then ask me again."
+        ],
         "publishes": true
       },
       {
@@ -5120,31 +5153,6 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
           "Then ask me again."
         ],
         "machineKey": "mock-mac-mini",
-        "publishes": true
-      },
-      {
-        "id": "release-cloud:team:TEAM2",
-        "label": "In DAEX Cloud",
-        "subtitle": "Builds in the cloud.",
-        "needs": [
-          "Included in your plan."
-        ],
-        "eta": "20–40 min",
-        "costKind": "free",
-        "costBadge": "Included",
-        "team": {
-          "id": "TEAM2",
-          "label": "Side Projects"
-        },
-        "recommended": false,
-        "requiresSpendConsent": false,
-        "unavailable": "Default team only",
-        "setup": [
-          "DAEX Cloud uses your default team.",
-          "Open Settings › Integrations.",
-          "Make Side Projects the default.",
-          "Then ask me again."
-        ],
         "publishes": true
       }
     ],

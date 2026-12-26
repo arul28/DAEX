@@ -47,7 +47,7 @@ export async function clientPrefixHash(env: CloudEnv, request: Request) {
 }
 
 /**
- * The limits of a network's accounts with neither GitHub nor a card, all
+ * The limits of a network's unverified accounts, all
  * together (`soft`: the least a create offers). A request that makes something
  * is also noted as the network of any Free account (`freeNetworks.ts`). A model
  * call isn't: its request is rebuilt from the viewer's address, with nothing to
@@ -97,12 +97,12 @@ export async function unverifiedLimit(
   }
   // A fresh network cannot undo a prior restriction or a recent global trip.
   const soft = week > CROWDED_NETWORK_ACCOUNTS || (kind === "cloud_create" && !hard && await tightUnverifiedCreates(env, account.user_id, now));
-  return { soft, refusal: hard ? fail("unverified_ip_rate_limited", "Connect GitHub or add a card to continue on this network.", 429) : null };
+  return { soft, refusal: hard ? fail("unverified_ip_rate_limited", "This network has reached its limit for unverified accounts. To continue, connect a GitHub account at least 30 days old in Settings.", 429) : null };
 }
 
 /**
  * What holds a Free account's day on DAEX Free Models below the usual bar, in one read.
- * - `unverified`: neither GitHub nor a card, and not exempt.
+ * - `unverified`: no eligible GitHub claim, card, subscription or exemption.
  * - `tight`: its network had more than `CROWDED_NETWORK_ACCOUNTS` Free accounts in the last week, with GitHub or
  *   a card or without (`freeNetworks.ts`); or it is unverified, and the spending backstop tripped in the last day or
  *   that many unverified accounts used its network (`unverifiedLimit`, which also reads networks no device reported).

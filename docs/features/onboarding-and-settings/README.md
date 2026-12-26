@@ -1318,7 +1318,9 @@ to the next chat or terminal started there.
   GitHub** opens Add project even when disconnected. A public URL can work
   without a login. **Connect GitHub** opens the account server's
   [Install & Authorize flow](../../../apps/account-directory/README.md#github-app-sign-in).
-  Free access can still require [verification](../ade-cloud/README.md#free-access-without-github).
+  DAEX Cloud Free starts without GitHub while the gate is open (optional
+  verification raises limits, and the safety switch can close unverified
+  admission; see [Free access without GitHub](../ade-cloud/README.md#free-access-without-github)).
 - **The DAEX GitHub App** (`github/GitHubAppInstallPanel.tsx`,
   `app/IntegrationBanners.tsx`, `renderer/lib/githubIntegrationStatus.ts`) has
   two axes: the account token (`valid` / `blocked` / `needs_reauth` /
