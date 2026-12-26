@@ -51322,7 +51322,7 @@ export function createAgentChatService(args: {
         resetMuseTurnState(runtime.mapperState);
         setSessionActive(managed);
         emitChatEvent(managed, { type: "status", turnStatus: "started", turnId });
-        endMuseOwnTurnWithTools(managed);
+        endMuseOwnWorkWithTools(managed);
         return;
       }
       case "turn/completed": {
@@ -51825,29 +51825,44 @@ export function createAgentChatService(args: {
     // Messages waiting on a host this start replaces. They move to the new one.
     const carriedSteers: QueuedSteer[] = [];
     try {
-      const runtime = await ensureMuseRuntimeOnce(managed, forUserCommand, carriedSteers);
-      // The chat became Read-only during the start (the person, or Muse's own
-      // settings refused the mode): no turn starts on a host that can write.
-      const outdated = !runtime.busy && !runtime.toolsOff && resolveSessionMusePermissionMode(managed.session) === "denyUnmatched";
-      return outdated ? await ensureMuseRuntimeOnce(managed, forUserCommand, carriedSteers) : runtime;
+      for (;;) {
+        const access = museChatServeArgsFor(managed, forUserCommand).join(" ");
+        const runtime = await ensureMuseRuntimeOnce(managed, forUserCommand, carriedSteers);
+        // The mode changed during the start (the person, or Muse's own settings
+        // refused it): no turn starts on a host with the old mode's tools.
+        if (runtime.busy || access === museChatServeArgsFor(managed, forUserCommand).join(" ")) return runtime;
+      }
     } catch (error) {
       settleCancelledQueuedSteers(managed, carriedSteers.splice(0), "failed", null);
       throw error;
     }
   };
 
+  /** The chat is in Plan or Read-only, but its host still has the tools of the mode before. */
+  const museHostKeepsTools = (managed: ManagedChatSession, runtime: MuseRuntime): boolean =>
+    !runtime.toolsOff && resolveSessionMusePermissionMode(managed.session) === "denyUnmatched";
+
+  /** Work Muse does without a message from the person: a turn it started, a background subagent or task. */
+  const museWorksOnItsOwn = (runtime: MuseRuntime): boolean =>
+    runtime.hostStartedTurnIds.size > 0 || runtime.runningBackgroundItems.size > 0;
+
   /**
-   * A turn Muse starts by itself (a goal, a finished subagent) waits for no
-   * message, so in Plan and Read-only it must not go on with the tools its host
-   * started with: the host is replaced at once. A turn the person sent keeps
-   * its host until it ends, and the chat says so.
+   * What Muse does by itself (a goal's turn, a background subagent) waits for
+   * no message, so in Plan and Read-only it must not go on with the tools its
+   * host started with: it stops, and the host is replaced at once. A turn the
+   * person sent keeps its host until it ends, and the chat says so.
    */
-  const endMuseOwnTurnWithTools = (managed: ManagedChatSession): void => {
+  const endMuseOwnWorkWithTools = (managed: ManagedChatSession): void => {
     const runtime = managed.runtime;
-    if (runtime?.kind !== "muse" || managed.closed || runtime.busy || runtime.toolsOff || !runtime.hostStartedTurnIds.size) return;
-    if (resolveSessionMusePermissionMode(managed.session) !== "denyUnmatched") return;
+    if (runtime?.kind !== "muse" || managed.closed || runtime.busy) return;
+    if (!museHostKeepsTools(managed, runtime) || !museWorksOnItsOwn(runtime)) return;
+    const { host, museSessionId: sessionId } = runtime;
+    for (const turnId of runtime.hostStartedTurnIds) {
+      void host.command("turn/interrupt", { sessionId, turnId }).catch(() => undefined);
+    }
     void ensureMuseRuntime(managed).catch((error) => {
       logger.warn("agent_chat.muse_read_only_host_failed", { sessionId: managed.session.id, error: describeMuseError(error) });
+      if (managed.runtime === runtime) teardownRuntime(managed, "restart");
     });
   };
 
@@ -51881,6 +51896,8 @@ export function createAgentChatService(args: {
         return existing;
       }
       if (existing.host.alive && !existing.hostDied && existing.hostBaseKey === hostBaseKey) {
+        // A host that winds down lets its own work finish, writes included.
+        if (museHostKeepsTools(managed, existing) && museWorksOnItsOwn(existing)) existing.host.killNow();
         // Same chat, other access: the session goes on, and so do the messages
         // that waited for the last turn. No event ends a turn Muse started.
         for (const turnId of [...existing.hostStartedTurnIds]) {
@@ -52061,7 +52078,9 @@ export function createAgentChatService(args: {
       };
       managed.runtime = runtime;
       managed.session.museSessionId = museSessionId;
-      syncMuseSessionModel(managed, sessionModelId);
+      // A resumed session says the model it last ran. The one picked for the
+      // chat since then wins: `applyMuseSessionSettings` sends it.
+      if (!resumedSession) syncMuseSessionModel(managed, sessionModelId);
       await applyMuseSessionSettings(managed, runtime, resumedApproval);
       void refreshMuseSlashCatalog(managed, runtime);
       void readMuseSubscriptionUsage(managed, runtime);
@@ -52407,7 +52426,7 @@ export function createAgentChatService(args: {
       }
     }
 
-    if (!managed.closed && managed.runtime === runtime && !runtime.pendingSteers.length) endMuseOwnTurnWithTools(managed);
+    if (!managed.closed && managed.runtime === runtime && !runtime.pendingSteers.length) endMuseOwnWorkWithTools(managed);
     if (!managed.closed && managed.runtime === runtime && runtime.pendingSteers.length) {
       await deliverNextQueuedSteer(managed, runtime).catch((error) => {
         logger.warn("agent_chat.muse_deliver_queued_steer_failed", {
@@ -72918,6 +72937,11 @@ export function createAgentChatService(args: {
       copilotAutoTier: args.copilotAutoTier !== undefined ? args.copilotAutoTier : managed.session.copilotAutoTier,
       devinPermissionMode: args.devinPermissionMode ?? (args.permissionMode ? undefined : managed.session.devinPermissionMode),
       musePermissionMode: args.musePermissionMode ?? inheritedAccess?.musePermissionMode,
+      // Muse's Read-only also says `plan` in the generic word below. Only this keeps it out of Plan.
+      ...(targetProvider === "muse" && managed.session.provider === "muse" && managed.session.interactionMode === "default"
+        && (args.musePermissionMode || !args.permissionMode)
+        ? { interactionMode: "default" as const }
+        : {}),
       acpPermissionMode: args.acpPermissionMode ?? inheritedAccess?.acpPermissionMode,
       permissionMode: args.permissionMode ?? managed.session.permissionMode,
       cursorModeId: args.cursorModeId !== undefined ? args.cursorModeId : managed.session.cursorModeId,
@@ -90880,8 +90904,11 @@ export function createAgentChatService(args: {
           return { steerId, queued: false };
         }
         // Folded in by `turn/steer` only while Muse has a turn id; otherwise
-        // the message is queued and stays plain.
-        const midTask = midTaskSend(dispatchMode === "inline" && Boolean(rt.activeTurnId));
+        // the message is queued and stays plain. A message sent in Plan or
+        // Read-only never joins a turn that can still change files.
+        const foldsIn = dispatchMode === "inline" && Boolean(rt.activeTurnId)
+          && !museHostKeepsTools(managed, rt) && (interactionMode !== "plan" || rt.toolsOff);
+        const midTask = midTaskSend(foldsIn);
         const preparedSteer = prepareSendMessage({
           sessionId,
           text: midTask.text,
@@ -90893,7 +90920,7 @@ export function createAgentChatService(args: {
           allowActiveSession: true,
         });
         if (!preparedSteer) return { steerId, queued: false };
-        if (dispatchMode === "inline" && rt.activeTurnId) {
+        if (foldsIn && rt.activeTurnId) {
           // Folded into the running turn by Muse at its next model call.
           const steerRow = {
             steerId,
@@ -109515,7 +109542,7 @@ export function createAgentChatService(args: {
       // mode governs the next approval it would raise.
       if (managed.runtime?.kind === "muse" && managed.runtime.host.alive) {
         await applyMuseSessionSettings(managed, managed.runtime);
-        endMuseOwnTurnWithTools(managed);
+        endMuseOwnWorkWithTools(managed);
       }
       if (
         managed.runtime?.kind === "cursor"
