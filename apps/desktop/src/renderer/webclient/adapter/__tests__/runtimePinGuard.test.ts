@@ -484,9 +484,10 @@ describe("Linear sign-in", () => {
 
   it("changes a connection or a Jira issue only where the computer's own policy lets a browser, and never shows an old status after it", async () => {
     let policy: object = { viewerAllowed: false };
+    let machine = OWN_ENV;
     const sendCommand = vi.fn(async (_action: string, _args: unknown): Promise<unknown> => ({ connected: true }));
     const client = {
-      getStatus: () => ({ selectedEnvId: OWN_ENV }),
+      getStatus: () => ({ selectedEnvId: machine }),
       getCommandDescriptors: () => [
         "cto.setLinearToken", "cto.clearLinearToken", "jira.connect", "jira.disconnect",
         "jira.addComment", "jira.updateIssue", "jira.transitionIssue", "jira.createIssue",
@@ -500,26 +501,27 @@ describe("Linear sign-in", () => {
     const pin = { ...remotePin(OWN_ENV, OWN_PROJECT), runtimeName: "Mac Studio" } as OpenProjectBinding;
     const key = { siteUrl: "https://a.atlassian.net", email: "a@example.test", apiToken: "secret-key" };
     const changes = [
-      () => saveLinearKey(commands, { token: "secret-key" }, pin),
-      () => disconnectLinear(commands, pin),
-      () => jira.connect!(key, pin),
-      () => jira.disconnect!(pin),
-      () => jira.addComment!({ key: "A-1", body: "Hello" }, pin),
-      () => jira.updateIssue!({ key: "A-1", title: "New" }, pin),
-      () => jira.transitionIssue!({ key: "A-1", transitionId: "1" }, pin),
-      () => jira.createIssue!({ projectKey: "A", issueTypeId: "1", title: "New" }, pin),
+      (to: OpenProjectBinding) => saveLinearKey(commands, { token: "secret-key" }, to),
+      (to: OpenProjectBinding) => disconnectLinear(commands, to),
+      (to: OpenProjectBinding) => jira.connect!(key, to),
+      (to: OpenProjectBinding) => jira.disconnect!(to),
+      (to: OpenProjectBinding) => jira.addComment!({ key: "A-1", body: "Hello" }, to),
+      (to: OpenProjectBinding) => jira.updateIssue!({ key: "A-1", title: "New" }, to),
+      (to: OpenProjectBinding) => jira.transitionIssue!({ key: "A-1", transitionId: "1" }, to),
+      (to: OpenProjectBinding) => jira.createIssue!({ projectKey: "A", issueTypeId: "1", title: "New" }, to),
     ];
 
     // An older computer lists the command for itself only. Nothing goes there, the key least of all.
-    for (const change of changes) await expect(change()).rejects.toThrow("Update DAEX on Mac Studio");
+    for (const change of changes) await expect(change(pin)).rejects.toThrow("Update DAEX on Mac Studio");
     expect(sendCommand).not.toHaveBeenCalled();
     policy = { viewerAllowed: false, controllerAllowed: true, queueable: false };
-    for (const change of changes) await expect(change()).resolves.toEqual({ connected: true });
+    for (const change of changes) await expect(change(pin)).resolves.toEqual({ connected: true });
     // With no computer online the account answers for the project, and it only reads.
     sendCommand.mockClear();
-    await expect(saveLinearKey(commands, { token: "secret-key" }, remotePin(ADE_CLOUD_MACHINE_ID, OWN_PROJECT))).rejects.toThrow("needs a computer with this project online");
-    await expect(disconnectLinear(commands, remotePin(ADE_CLOUD_MACHINE_ID, OWN_PROJECT))).rejects.toThrow("needs a computer with this project online");
+    machine = ADE_CLOUD_MACHINE_ID;
+    for (const change of changes) await expect(change(remotePin(machine, OWN_PROJECT))).rejects.toThrow("needs a computer with this project online");
     expect(sendCommand).not.toHaveBeenCalled();
+    machine = OWN_ENV;
 
     const read = () => commands.call("jira.getConnectionStatus", {}, { fallback: { connected: false } });
     await expect(read()).resolves.toEqual({ connected: true });
