@@ -109,6 +109,8 @@ type AgentCardBody =
     always sends `choices`, even empty; its absence marks an older host.
     `providerMetadata.subjectText` replaces a file or tool subject's text: Cursor's
     own question puts the path with its diff there, or the tool's arguments.
+    `approvalPlainWords` puts the same subject after Cursor's reason where no card
+    is drawn: a text message, `daex chat pending` and inbox, a parent agent.
     `summary` says what a command does in the provider's own words: Copilot's
     `commandSummary` of a long command, or the `description` an agent sent
     with its command (Claude, Copilot's `intention`, and ACP agents that send
