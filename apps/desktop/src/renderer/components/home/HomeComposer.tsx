@@ -302,9 +302,11 @@ function resolveHomeDefaultModel(args: {
     if (!preferFreeDefault) return "";
   }
 
-  // The account's last launch: the model a new Work chat opens on.
+  // The account's last launch: the model a new Work chat opens on, when the
+  // destination has it (DAEX Cloud can't run a model only a computer has).
+  const runnableSet = isCloudTarget && cloudModelIds.length > 0 ? new Set(cloudModelIds) : availableSet;
   for (const candidate of [seedModelId, ...recents]) {
-    if (candidate && (!availableSet || availableSet.has(candidate))) return candidate;
+    if (candidate && (!runnableSet || runnableSet.has(candidate))) return candidate;
   }
   // No DAEX Free Model reaches this account (its country, its day's limit, or
   // the account is not read yet): OpenCode Zen's free model, as Work picks.
