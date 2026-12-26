@@ -370,7 +370,8 @@ bypassPermissions`; `auto` uses the SDK's automatic gate. Changes mid-session vi
   Codex refuses it, a running goal pauses. A turn in `config-toml` names no
   mode, so the same update carries what Codex picks from the config: a
   throwaway thread says it (`readCodexConfigModePolicy`), because `config/read`
-  answers null for a key nobody set.
+  answers null for a key nobody set. A `[permissions]` profile goes back by its
+  name (`permissions`), never as the `sandbox` next to it: that is a wider copy.
 - **Network** is on in every chat mode (`sandboxPolicy.networkAccess: true`,
   `codexTurnSandboxPolicy`) and in terminal Default/Edit; terminal Plan stays
   offline.

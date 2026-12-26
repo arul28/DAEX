@@ -7841,6 +7841,8 @@ type ManagedChatSession = {
    * take it back (`codexTurnReviewerArgs`).
    */
   codexThreadReviewer?: string;
+  /** Counts `applyCodexThreadPolicy` calls, so the failure of an older one leaves a newer one's result alone. */
+  codexThreadPolicyCalls?: number;
   unprocessedMessageResolutionReceipts: Map<string, PersistedUnprocessedMessageResolutionReceipt>;
   todoItems: Extract<AgentChatEvent, { type: "todo_update" }>["items"];
   /**
@@ -12865,6 +12867,8 @@ type CodexThreadLifecycleResponse = {
   /** Who answers the thread's approval requests: `user` or `auto_review`. */
   approvalsReviewer?: unknown;
   sandbox?: unknown;
+  /** The `[permissions]` profile in force. `sandbox` is then only a wider copy of it. */
+  activePermissionProfile?: { id?: unknown } | null;
   reasoningEffort?: unknown;
   serviceTier?: unknown;
   /** 0.156+ `thread/resume`: the mode the thread is actually in. */
@@ -12905,6 +12909,16 @@ function shouldPreserveRequestedCodexPolicy(
   if (runtime.sandbox && runtime.sandbox !== requested.sandbox) return true;
   if (!runtime.approvalPolicy || runtime.approvalPolicy === requested.approvalPolicy) return false;
   return requested.approvalPolicy === "never" || requested.approvalPolicy === "untrusted";
+}
+
+/** Whether the person picked another mode while a request with `requested` was out: theirs is newer. */
+function codexModePickedSince(
+  session: AgentChatSession,
+  requested: { approvalPolicy: AgentChatCodexApprovalPolicy; sandbox: AgentChatCodexSandbox } | null,
+): boolean {
+  const inConfigMode = resolveSessionCodexConfigSource(session) === "config-toml";
+  if (!requested || inConfigMode) return Boolean(requested) === inConfigMode;
+  return session.codexApprovalPolicy !== requested.approvalPolicy || session.codexSandbox !== requested.sandbox;
 }
 
 function applyCodexEffectiveThreadState(
@@ -12969,11 +12983,8 @@ function applyCodexEffectiveThreadState(
   };
   const preserveRequestedPolicy = shouldPreserveRequestedCodexPolicy(requestedCodexPolicy, runtime);
 
-  if (options.requestedCodexPolicy !== undefined && (
-    managed.session.codexApprovalPolicy !== requestedCodexPolicy?.approvalPolicy
-    || managed.session.codexSandbox !== requestedCodexPolicy?.sandbox
-  )) {
-    // The person picked another mode while this request was out: that one is newer.
+  if (options.requestedCodexPolicy !== undefined && codexModePickedSince(managed.session, requestedCodexPolicy)) {
+    // The report is of the mode before.
   } else if (preserveRequestedPolicy && requestedCodexPolicy) {
     managed.session.codexApprovalPolicy = requestedCodexPolicy.approvalPolicy;
     managed.session.codexSandbox = requestedCodexPolicy.sandbox;
@@ -62061,19 +62072,27 @@ export function createAgentChatService(args: {
    * What Codex picks from the person's config for this chat's folder. Nothing
    * else says it: `config/read` answers null for a key nobody set. A throwaway
    * thread does, in about 20 ms on 0.180; no turn runs and nothing is saved.
+   * It takes the chat's own thread config, so no MCP server that is off in this
+   * chat starts for it.
    */
   const readCodexConfigModePolicy = async (
     managed: ManagedChatSession,
     runtime: CodexRuntime,
-  ): Promise<{ approvalPolicy: unknown; sandboxPolicy: unknown }> => {
-    const { thread, approvalPolicy, sandbox } = await runtime.request<CodexThreadLifecycleResponse>(
+  ): Promise<{ approvalPolicy: unknown } & ({ permissions: string } | { sandboxPolicy: unknown })> => {
+    const { thread, approvalPolicy, sandbox, activePermissionProfile } = await runtime.request<CodexThreadLifecycleResponse>(
       "thread/start",
-      { cwd: managed.laneWorktreePath, ephemeral: true },
+      {
+        cwd: managed.laneWorktreePath,
+        ephemeral: true,
+        ...(await codexThreadConfigArgsFor(managed, managed.session.reasoningEffort)),
+      },
       { timeoutMs: CODEX_INLINE_COMMAND_TIMEOUT_MS },
     );
     if (thread?.id) void runtime.request("thread/unsubscribe", { threadId: thread.id }).catch(() => {});
     if (!approvalPolicy || !sandbox) throw new Error("Codex did not say which mode its config gives.");
-    return { approvalPolicy, sandboxPolicy: sandbox };
+    const profile = stringOrNull(activePermissionProfile?.id);
+    // A profile goes back by name: its `sandbox` copy drops the paths it denies, and lets the whole folder be written.
+    return { approvalPolicy, ...(profile ? { permissions: profile } : { sandboxPolicy: sandbox }) };
   };
 
   /**
@@ -62083,6 +62102,7 @@ export function createAgentChatService(args: {
    * turn in Config mode names no mode, so the thread would keep the one before.
    */
   const applyCodexThreadPolicy = async (managed: ManagedChatSession, runtime: CodexRuntime): Promise<void> => {
+    managed.codexThreadPolicyCalls = (managed.codexThreadPolicyCalls ?? 0) + 1;
     if (!codexServerSupportsThreadSettings(runtime.serverVersion)) return;
     const person = await codexReviewerUnlessConfigured(managed, runtime);
     await runtime.collaborationModesReady?.catch(() => {});
@@ -62121,13 +62141,16 @@ export function createAgentChatService(args: {
     const threadId = managed.session.threadId;
     if (!threadId) return;
     const textOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
+    const applying = applyCodexThreadPolicy(managed, runtime);
+    const call = managed.codexThreadPolicyCalls;
+    const isCurrent = () => managed.runtime === runtime && managed.codexThreadPolicyCalls === call;
     try {
-      await applyCodexThreadPolicy(managed, runtime);
+      await applying;
     } catch (error) {
       logger.warn("agent_chat.codex_thread_settings_update_failed", { sessionId: managed.session.id, error: textOf(error) });
-      // The chat has moved on, or this server has not loaded the thread: nothing
-      // runs there, and the next resume brings the mode.
-      if (managed.runtime !== runtime || textOf(error).includes("thread not found")) return;
+      // The chat has moved on (a newer change has the say), or this server has not
+      // loaded the thread: nothing runs there, and the next resume brings the mode.
+      if (!isCurrent() || textOf(error).includes("thread not found")) return;
       const goal = managed.session.codexGoal;
       // Otherwise DAEX's own next turn names the mode. In Config it names none.
       let message = runtime.queuedSteerRowsBySteerId.size || resolveSessionCodexConfigSource(managed.session) === "config-toml"
@@ -62143,7 +62166,7 @@ export function createAgentChatService(args: {
           applyCodexGoalRpcResponse(managed, runtime, paused, { ...goal, status: "paused", tokenBudget: null }, "status");
           message = "Codex did not take this chat's permission mode, so the goal is paused. Resume it to go on in this mode.";
         } catch (pauseError) {
-          if (managed.runtime !== runtime) return;
+          if (!isCurrent()) return;
           if (textOf(pauseError).includes("no goal exists")) {
             clearKnownCodexGoal(managed, runtime);
           } else {
@@ -62227,7 +62250,10 @@ export function createAgentChatService(args: {
         ? { historyMode: "paginated" as const }
         : {}),
     });
+    // A plain start takes the mode Codex reports, for example when it refuses Auto.
+    const modePicked = codexModePickedSince(managed.session, codexPolicy);
     applyCodexEffectiveThreadState(managed, startResponse, {
+      ...(modePicked ? { requestedCodexPolicy: codexPolicy } : {}),
       requestedReasoningEffort: reasoningEffort,
       onReasoningMismatch: (mismatch) => logger.warn("agent_chat.codex_reasoning_runtime_mismatch", {
         sessionId: managed.session.id,
@@ -62246,6 +62272,7 @@ export function createAgentChatService(args: {
     runtime.threadResumed = true;
     runtime.canAttachResumedTurnStart = false;
     persistChatState(managed);
+    if (modePicked) await syncCodexThreadPolicy(managed, runtime);
     await seedCodexThreadGoalFromSessionGoal(managed, runtime);
 
     // Fetch available skills and populate slash commands.
