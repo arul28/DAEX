@@ -3489,6 +3489,11 @@ export type AgentChatEventHistorySnapshot = {
    */
   unavailable?: boolean;
   /**
+   * The host's clock when it read this. A client whose clock differs counts a
+   * card's time limit against it (`hostClock.ts`). Older hosts omit it.
+   */
+  capturedAt?: string;
+  /**
    * Byte offset in the transcript file where the hydrated tail window began.
    * Pass it as `beforeOffset` to `getChatEventHistoryPage` to page older
    * history. Null/undefined when the session had no transcript file or the
@@ -3692,6 +3697,8 @@ export type SpawnLineageSessionFields = {
   subagentTakeoverPromptShownAt?: string | null;
   /** True only for an explicit takeover. Older peers lack this distinction. */
   reportingTakenOver?: boolean;
+  /** Restored from a copy that didn't say whether the person took it over; `reportingTakenOver` ends it. */
+  takeoverUnknown?: boolean;
   /**
    * False when the parent is gone, or is neither a chat nor a tracked agent
    * CLI (a CLI parent is woken at its prompt). Renderers hide
@@ -7215,6 +7222,13 @@ export const CTO_CONTEXT_REFRESHED_STATUS = "cto_context_refreshed";
  * chat's machine).
  */
 export const CLAUDE_ROOT_FULL_ACCESS_NOTICE_STATUS = "claude_root_full_access";
+
+/**
+ * `system_notice.status` of the line that says a Muse chat's switch to Plan or
+ * Read-only waits for the next message. It stays out of the turn's work log,
+ * because the person can still stop the running turn.
+ */
+export const MUSE_ACCESS_NEXT_TURN_NOTICE_STATUS = "muse_access_next_turn";
 
 /** Whether Claude can run with Full access as root on a machine (`chat.getRootFullAccess`). */
 export type AgentChatRootFullAccessState = {

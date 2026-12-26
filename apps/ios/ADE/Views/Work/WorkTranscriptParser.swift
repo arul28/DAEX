@@ -768,7 +768,7 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
       case "pending_input_resolved":
         let rawResolution = stringValue(eventDict["resolution"])
         let answers = eventDict["answers"] as? [String: Any]
-        let resolution = (answers?["__closed"] as? String) == "replaced" ? "replaced" : rawResolution
+        let resolution = agentChatCardResolution(rawResolution, closed: answers?["__closed"] as? String)
         event = .pendingInputResolved(
           itemId: itemId ?? workFallbackItemID(
             sessionId: sessionId,

@@ -4,10 +4,13 @@ import { BRAND } from "../../../shared/brand";
 import { readMcpServerRequestCard } from "../../../shared/mcpServerRequest";
 import { messageMovesPastOpenQuestions } from "../../../shared/chatMessageAuthorship";
 import { turnStartOpenPendingInputItemIds } from "../../../shared/chatPendingInputRetention";
+import { closedAsTimedOut } from "../../../shared/pendingInputTimeLimit";
 
 export type PendingInputRecord = {
   request: PendingInputRequest | null;
   resolvedAs: "accepted" | "declined" | "cancelled" | null;
+  /** Its agent stopped waiting before anyone answered. */
+  timedOut: boolean;
 };
 
 function readRecord(value: unknown): Record<string, unknown> | null {
@@ -40,6 +43,7 @@ export function readPendingInputRecord(
 ): PendingInputRecord {
   let request: PendingInputRequest | null = null;
   let resolvedAs: PendingInputRecord["resolvedAs"] = null;
+  let timedOut = false;
   for (const envelope of events) {
     const event = envelope.event;
     if (event.type === "approval_request") {
@@ -51,13 +55,15 @@ export function readPendingInputRecord(
       // A re-raised card supersedes its own earlier receipt.
       request = readPendingInputRequest(recorded) ?? request;
       resolvedAs = null;
+      timedOut = false;
       continue;
     }
     if (event.type === "pending_input_resolved" && event.itemId === itemId) {
       resolvedAs = event.resolution;
+      timedOut = closedAsTimedOut(event.answers);
     }
   }
-  return { request, resolvedAs };
+  return { request, resolvedAs, timedOut };
 }
 
 /**

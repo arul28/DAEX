@@ -56,6 +56,7 @@ import { isRestartInterruptedNotice } from "./chatAutoResume";
 import { isLegacyProviderRetryNotice, type LegacyProviderRetryNotice } from "./providerRetryPresentation";
 import { pluralCount } from "./formatting";
 import { isQuietCompactionEnd } from "./contextCompaction";
+import { MUSE_ACCESS_NEXT_TURN_NOTICE_STATUS } from "./types/chat";
 
 export { pluralCount } from "./formatting";
 
@@ -375,6 +376,8 @@ function classifySystemNotice(event: SystemNoticeProjection): TurnFoldRowRole {
   // Needs the user: a continuity recovery card and a spendable reset credit.
   if (detail?.kind === "continuity_recovery") return "keep";
   if (status === "reset_credit_available" || status === "claude_root_full_access") return "keep";
+  // The person switched to Plan and the running turn can still change files.
+  if (status === MUSE_ACCESS_NEXT_TURN_NOTICE_STATUS) return "keep";
   // Spawn chips: the spawn/result cards carry the same facts and stay visible.
   if (status === "subagent_spawned" || status === "spawn_completed") return "history";
   if (event.hostSleep) return "history";

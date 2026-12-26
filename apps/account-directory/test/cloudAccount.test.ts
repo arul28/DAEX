@@ -9206,15 +9206,19 @@ describe("ADE Cloud iPhone", () => {
     expect(sent("/builds/multipart-upload/start")).toHaveLength(1);
   });
 
-  /** The account's App Store Connect key in its vault (`{ scope: all, kind: integration, key: appstore }`), or none. */
-  function appStoreVault(key: Record<string, string> | null): void {
+  /** The account's App Store Connect key in its vault (`{ scope: all, kind: integration, key: appstore }`), or none. Like the relay, a key limited to some computers opens only for one of them. */
+  function appStoreVault(key: Record<string, string> | null, where: "everywhere" | "cloud" | "one_mac" = "everywhere"): void {
     Object.assign(harness.env, {
       PUSH_RELAY_URL: "https://relay.test",
       ACTIVITY_RELAY: {
-        fetch: async (input: RequestInfo | URL) => {
+        fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
           const url = new URL(String(input instanceof Request ? input.url : input));
+          const headers = new Headers(init?.headers);
+          const allowed = where === "everywhere" || (where === "cloud" && headers.get("x-ade-machine-kind") === "cloud");
+          const row = { scope: "all", kind: "integration", key: "appstore", updatedAt: "2026-12-10T00:00:00.000Z" };
           if (url.pathname !== "/attention/account/vault/item" || url.searchParams.get("scope") !== "all" || url.searchParams.get("kind") !== "integration" || url.searchParams.get("key") !== "appstore") return new Response("{}", { status: 404 });
-          return new Response(JSON.stringify({ item: key ? { scope: "all", kind: "integration", key: "appstore", value: JSON.stringify(key), updatedAt: "2026-12-10T00:00:00.000Z" } : null }), { status: 200 });
+          if (key && !allowed) return new Response(JSON.stringify({ item: { ...row, value: null, ...(headers.get("x-ade-vault-where") === "1" ? { withheld: true } : { deleted: true }) } }), { status: 200 });
+          return new Response(JSON.stringify({ item: key ? { ...row, value: JSON.stringify(key) } : null }), { status: 200 });
         },
       },
     });
@@ -9227,10 +9231,11 @@ describe("ADE Cloud iPhone", () => {
   it.each([
     { name: "Free is told it needs a paid plan", free: true, key: ASC_KEY, status: 402, code: "phone_needs_paid" },
     { name: "an account with no App Store Connect key is told to connect one", free: false, key: null, status: 409, code: "appstore_not_connected" },
+    { name: "a key that is off for DAEX Cloud says so", free: false, key: ASC_KEY, where: "one_mac" as const, status: 409, code: "appstore_off_in_cloud" },
     { name: "another app's source is refused", free: false, key: ASC_KEY, status: 400, code: "bad_request", source: "org/x/build-sources/us-east-1/00000000-0000-4000-8000-000000000000/a.tar.gz" },
-  ])("a signed release that can't run claims nothing and reaches no runner: $name", async ({ free, key, status, code, source }) => {
+  ])("a signed release that can't run claims nothing and reaches no runner: $name", async ({ free, key, where, status, code, source }) => {
     seedPhoneTester("auto", "on", { free });
-    appStoreVault(key);
+    appStoreVault(key, where);
     const secrets = new Map<string, { key: string; value: string }>();
     const calls = revylBuildNetwork({ start: 200, job: "running", secrets });
     const answer = await release(source ? { source_key: source } : {});
@@ -9243,7 +9248,8 @@ describe("ADE Cloud iPhone", () => {
   it("a signed release: the key reaches Revyl only as a build secret, deleted when the build ends or is refused, and its time counts in the plan's Revyl limit", async () => {
     // A paid plan whose phones start on NoMac: a release still runs on Revyl's runners, with no phone.
     seedPhoneTester("auto", "on");
-    appStoreVault(ASC_KEY);
+    // Limited to chosen computers, DAEX Cloud among them: the call names no computer, and still gets the key.
+    appStoreVault(ASC_KEY, "cloud");
     const secrets = new Map<string, { key: string; value: string }>();
     const state: Parameters<typeof revylBuildNetwork>[0] = { start: 200, job: "running", secrets };
     const calls = revylBuildNetwork(state);

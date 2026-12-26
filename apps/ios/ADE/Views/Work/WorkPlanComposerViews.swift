@@ -610,8 +610,16 @@ enum WorkAgentCardNoteDrafts {
 }
 
 struct WorkAgentCardStrip: View {
+  /// What a card whose agent stopped waiting still offers.
+  struct TimedOutActions {
+    let retry: @MainActor () -> Void
+    let dismiss: @MainActor () -> Void
+  }
+
   /// The card's item id: a new card starts fresh.
   let itemId: String
+  /// The chat, for its computer's clock (`WorkHostClock`).
+  var sessionId = ""
   let card: WorkAgentCardModel
   /// The provider's own words about the ask (the request's description).
   var prose: String? = nil
@@ -623,6 +631,8 @@ struct WorkAgentCardStrip: View {
   var requestDetail: String? = nil
   let busy: Bool
   var fallbackProvider: String? = nil
+  /// Set once the agent stopped waiting: the card says so, and answers nothing any more.
+  var timedOut: TimedOutActions? = nil
   /// Sends a picked choice (`answers`) or a Deny's typed reason. Without it the
   /// strip offers only the plain decisions.
   var onAnswer: (@MainActor (AgentChatApprovalDecision, [String: AgentChatInputAnswerValue]?, String?) async -> Void)? = nil
@@ -638,6 +648,7 @@ struct WorkAgentCardStrip: View {
   @State private var status: String? = nil
   @State private var noteOpen = false
   @State private var note = ""
+  @State private var ending = false
   @FocusState private var noteFocused: Bool
 
   /// The asking agent's own color, as on its questions; a scout keeps DAEX's.
@@ -686,10 +697,14 @@ struct WorkAgentCardStrip: View {
         .frame(maxHeight: 96)
         .fixedSize(horizontal: false, vertical: true)
       }
-      switch card.kind {
-      case .link: linkBody
-      case .approve: approveBody
-      case .answer, .plan: EmptyView()
+      if let timedOut {
+        timedOutBody(timedOut)
+      } else {
+        switch card.kind {
+        case .link: linkBody
+        case .approve: approveBody
+        case .answer, .plan: EmptyView()
+        }
       }
       if let status {
         Text(status)
@@ -699,6 +714,23 @@ struct WorkAgentCardStrip: View {
       }
     }
     .workPromptCard(padding: 12, raised: false)
+    .overlay(alignment: .top) {
+      if let limit = card.timeLimit, timedOut == nil {
+        WorkAgentCardTimeLine(limit: limit, sessionId: sessionId, ending: ending, accent: ink.fill)
+          .frame(maxHeight: .infinity, alignment: .top)
+          .clipShape(RoundedRectangle(cornerRadius: WorkPromptCard.cornerRadius, style: .continuous))
+          .allowsHitTesting(false)
+          .id(itemId)
+      }
+    }
+    .task(id: WorkCardClockKey(itemId: itemId, hostOffset: WorkHostClock.shared.offset(sessionId: sessionId))) {
+      guard let limit = card.timeLimit, timedOut == nil else { return }
+      let untilEnding = limit.remaining(sessionId: sessionId) - WorkAgentCardTimeLimit.ending
+      ending = untilEnding <= 0
+      guard !ending else { return }
+      try? await Task.sleep(for: .seconds(untilEnding))
+      if !Task.isCancelled { ending = true }
+    }
     .accessibilityElement(children: .contain)
     .accessibilityLabel(card.headline)
     .onChange(of: itemId) { _, newId in
@@ -751,16 +783,17 @@ struct WorkAgentCardStrip: View {
           .overlay { LinearGradient(colors: [settingsProviderHexColor(0x130E36).opacity(0.72), settingsProviderHexColor(0x130E36).opacity(0)], startPoint: .leading, endPoint: UnitPoint(x: 0.82, y: 0.5)) }
       }
       .overlay(alignment: .topTrailing) {
-        TextingCloseButton(label: WorkAgentCardLabels.notNow) { answer("decline", .decline) }.disabled(locked)
+        TextingCloseButton(label: closeLabel) { close() }.disabled(timedOut == nil && locked)
       }
       .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+      .saturation(timedOut == nil ? 1 : 0.35)
       .padding(.horizontal, -5)
       .padding(.top, -5)
     } else {
       HStack(alignment: .top, spacing: 9) {
         headerWords(onSky: false)
         Button {
-          answer("decline", .decline)
+          close()
         } label: {
           Image(systemName: "xmark")
             .font(.system(size: 11, weight: .bold))
@@ -771,9 +804,34 @@ struct WorkAgentCardStrip: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(locked)
-        .accessibilityLabel(WorkAgentCardLabels.notNow)
+        .disabled(timedOut == nil && locked)
+        .accessibilityLabel(closeLabel)
       }
+    }
+  }
+
+  private var closeLabel: String { timedOut == nil ? WorkAgentCardLabels.notNow : WorkAgentCardLabels.dismiss }
+  /// "Not now" while the agent waits; after that there is only the card to close.
+  private func close() {
+    if let timedOut { timedOut.dismiss() } else { answer("decline", .decline) }
+  }
+
+  @ViewBuilder
+  private func timedOutBody(_ actions: TimedOutActions) -> some View {
+    if card.kind == .approve {
+      WorkAgentApprovalText(card: card, prose: prose)
+        .equatable()
+        .opacity(0.6)
+    }
+    if let limit = card.timeLimit {
+      Text(workStoppedWaitingText(limit: limit, subagentName: subagentName))
+        .font(.footnote)
+        .foregroundStyle(ADEColor.textSecondary)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+    WorkPillWrapLayout(spacing: 8, lineSpacing: 6, wrapsBeforeCutting: true) {
+      quietButton(WorkAgentCardLabels.dismiss) { actions.dismiss() }
+      secondaryButton(WorkAgentCardLabels.askToRetry, id: "retry") { actions.retry() }
     }
   }
 
@@ -781,25 +839,34 @@ struct WorkAgentCardStrip: View {
     VStack(alignment: .leading, spacing: 3) {
       HStack(spacing: 5) {
         WorkPromptAsker(line: workCardAskerName(scout, provider: fallbackProvider), provider: fallbackProvider, onSky: onSky)
-        ForEach(viaNames, id: \.self) { name in
-          Text(name)
-            .font(.caption2.monospaced())
-            .foregroundStyle(onSky ? .white.opacity(0.86) : ADEColor.textSecondary)
-            .padding(.horizontal, 5)
-            .padding(.vertical, 1)
-            .background(onSky ? Color.white.opacity(0.18) : ADEColor.textSecondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-            .lineLimit(1)
+        // The line under a timed-out card names who asked, so the chip takes the room.
+        if timedOut != nil {
+          headerChip(WorkAgentCardLabels.timedOut, font: .caption2.weight(.medium), onSky: onSky).fixedSize()
+        } else {
+          ForEach(viaNames, id: \.self) { name in
+            headerChip(name, font: .caption2.monospaced(), onSky: onSky)
+          }
         }
       }
       Text(card.headline)
         .font(.subheadline.weight(.semibold))
-        .foregroundStyle(onSky ? .white : ADEColor.textPrimary)
+        .foregroundStyle(onSky ? .white.opacity(timedOut == nil ? 1 : 0.75) : timedOut == nil ? ADEColor.textPrimary : ADEColor.textSecondary)
         .shadow(color: .black.opacity(onSky ? 0.45 : 0), radius: 3, y: 1)
         .lineLimit(3)
         .minimumScaleFactor(0.9)
         .fixedSize(horizontal: false, vertical: true)
     }
     .frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  private func headerChip(_ text: String, font: Font, onSky: Bool) -> some View {
+    Text(text)
+      .font(font)
+      .foregroundStyle(onSky ? .white.opacity(0.86) : ADEColor.textSecondary)
+      .padding(.horizontal, 5)
+      .padding(.vertical, 1)
+      .background(onSky ? Color.white.opacity(0.18) : ADEColor.textSecondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+      .lineLimit(1)
   }
 
   @ViewBuilder
@@ -930,8 +997,11 @@ struct WorkAgentCardStrip: View {
       if !(card.allow == false && onAnswer != nil) {
         primaryButton(WorkAgentCardLabels.allow, icon: "checkmark", id: "accept") { answer("accept", .accept) }
       }
+      if let limit = card.timeLimit {
+        WorkAgentCardTimeNote(limit: limit, ending: ending)
+      }
     }
-    if subagentName != nil, let label = card.allowForChatLabel {
+    if subagentName != nil, !card.allowSavesRule, let label = card.allowForChatLabel {
       Text("\(label) covers this whole chat: the main agent and all its subagents.")
         .font(.caption2)
         .foregroundStyle(ADEColor.textSecondary)

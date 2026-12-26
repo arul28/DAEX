@@ -68,14 +68,16 @@ function eventAffectsRuntimeState(event: AgentChatEvent, before: DerivedRuntimeS
     case "pending_input_resolved":
       return true;
     case "user_message":
+      // The person's next message also takes a timed-out card away.
+      return Boolean(event.steerId) || before.pendingInputs.some((entry) => entry.timedOut);
     case "system_notice":
     case "command_lifecycle":
       return Boolean(event.steerId);
-    // A tool settling only moots an approval that is still listed.
+    // A tool settling only moots an approval that is still open.
     case "tool_result":
     case "command":
     case "file_change":
-      return before.pendingInputs.length > 0;
+      return before.pendingInputs.some((entry) => !entry.timedOut);
     default:
       return false;
   }

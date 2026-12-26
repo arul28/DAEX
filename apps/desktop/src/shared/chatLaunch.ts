@@ -17,6 +17,7 @@ import type {
   ChatLaunchStageStatus,
 } from "./types/chatLaunch";
 import { BRAND } from "./brand";
+import { normalizeSessionLeadConfig } from "./lead";
 import { normalizeSessionWorkGroup } from "./workGroups";
 
 /**
@@ -207,6 +208,23 @@ function copyChatSetting<K extends keyof ChatLaunchChatSettings>(
 }
 
 /**
+ * Who started the launch's chat, as the finished chat will carry it: from its
+ * create args, or from the grant a DAEX Cloud launch carries instead
+ * (`withCloudParentGrant` moves it there). `madeBy` is not it: a chat can
+ * start another that does not report to it.
+ */
+function chatLaunchLineage(launch: ChatLaunchArgs): Pick<ChatLaunchSnapshot, "orchestrationParentSessionId" | "spawnKind"> {
+  const grant = (launch as { parentGrant?: { parentSessionId?: unknown; spawnKind?: unknown } | null }).parentGrant;
+  const create = launch.chat?.create;
+  const own = create?.orchestrationParentSessionId?.trim();
+  const parent = own || (typeof grant?.parentSessionId === "string" ? grant.parentSessionId.trim() : "");
+  if (!parent) return {};
+  // No kind makes a subagent, as the chat service and the computer (`readCloudParentGrant`) read it.
+  const kind = own ? create?.spawnKind : grant?.spawnKind;
+  return { orchestrationParentSessionId: parent, spawnKind: kind === "peer" ? "peer" : "subagent" };
+}
+
+/**
  * The one constructor for a launch's first snapshot. The host builds it in
  * `start`; a client builds the identical optimistic copy before the host
  * answers, so the two never disagree about title, prompt, or stages.
@@ -229,6 +247,7 @@ export function createChatLaunchSnapshot(args: {
   const prompt = String(launch.prompt ?? "");
   const chat = kind === "chat" ? launch.chat : undefined;
   const workGroup = chat ? normalizeSessionWorkGroup(chat.create.workGroup) : null;
+  const lead = chat ? normalizeSessionLeadConfig(chat.create.lead) : null;
   return {
     launchId: launch.launchId,
     kind,
@@ -250,6 +269,8 @@ export function createChatLaunchSnapshot(args: {
     },
     modelId: launch.modelId ?? chat?.create.modelId ?? null,
     ...(workGroup ? { workGroup } : {}),
+    ...(lead ? { lead } : {}),
+    ...(kind === "chat" ? chatLaunchLineage(launch) : {}),
     chatSettings: chat ? chatLaunchChatSettings(chat.create) : null,
     phase: "running",
     stages: [
