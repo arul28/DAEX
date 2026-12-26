@@ -51712,8 +51712,16 @@ export function createAgentChatService(args: {
   /** `forUserCommand`: the host must be able to run the person's own `!command`, also in Plan. */
   const ensureMuseRuntime = (managed: ManagedChatSession, forUserCommand = false): Promise<MuseRuntime> => {
     const inFlight = museRuntimeStarts.get(managed);
-    if (inFlight) return forUserCommand ? inFlight.then(() => ensureMuseRuntime(managed, true)) : inFlight;
-    const start = ensureMuseRuntimeOnce(managed, forUserCommand).finally(() => {
+    // The start under way can be for other access flags (a `!command`, or a mode
+    // the chat has left since), so ask again: a host that fits is kept.
+    if (inFlight) return inFlight.then(() => ensureMuseRuntime(managed, forUserCommand));
+    const start = ensureMuseRuntimeOnce(managed, forUserCommand).then((runtime) => (
+      // The chat became Read-only during the start (the person, or Muse's own
+      // settings refused the mode): no turn starts on a host that can write.
+      resolveSessionMusePermissionMode(managed.session) === "denyUnmatched" && !runtime.writesOff && !runtime.busy
+        ? ensureMuseRuntimeOnce(managed, forUserCommand)
+        : runtime
+    )).finally(() => {
       if (museRuntimeStarts.get(managed) === start) museRuntimeStarts.delete(managed);
     });
     museRuntimeStarts.set(managed, start);

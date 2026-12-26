@@ -27,6 +27,7 @@ import type {
 } from "@muse-code/sdk/dist/src/msp.js";
 import { buildAcpPromptBlocks, type AcpResolvedAttachment } from "./acpHost/acpPromptBlocks";
 import { chooseProviderOption, museProviderOptions, pickedOptionCandidates } from "../../../shared/providerOptionChooser";
+import { redactCommandLine } from "../../../shared/secretRedaction";
 import { isRecord } from "../shared/utils";
 
 const MUSE_REASONING_EFFORTS: readonly ReasoningEffort[] = [
@@ -287,11 +288,11 @@ function isApprove(choice: ApprovalChoice): boolean {
 /**
  * The command start a saved shell rule covers, from Muse's own preview
  * ("Always allow in this workspace: git checkout ..."). Null for any other
- * preview, and for one too long for a button.
+ * preview, for one too long for a button, and for one that holds a secret.
  */
 function museRuleCommand(rulePreview: string | undefined): string | null {
   const command = rulePreview?.match(/^Always allow in this workspace: (\S.*?)(?: \.\.\.)?$/)?.[1];
-  return command && command.length <= 40 ? command : null;
+  return command && command.length <= 40 && redactCommandLine(command) === command ? command : null;
 }
 
 /**
