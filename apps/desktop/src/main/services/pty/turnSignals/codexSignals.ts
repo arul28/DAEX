@@ -4,6 +4,7 @@
  */
 import { commandArrayToLine, commandArrayToWindowsShellLine } from "../../../../shared/shell";
 import { CLI_TURN_HOOK_COMMAND } from "./claudeHooks";
+import { uuidV7Ms } from "./cliConversation";
 import { stringField } from "./text";
 import type { CliTurnSignal, CliTurnState } from "./turnState";
 
@@ -59,7 +60,8 @@ export function codexOscTurnSignal(state: string): CliTurnSignal | null {
  *
  * Turn state stays on OSC 7501. The hooks would add little to it (the same
  * approval wait, no question event) and each event costs a process; the
- * Stop hook gives the Work row its line, once per turn, after the turn.
+ * Stop hook gives the Work row its line, once per turn, after the turn, and
+ * says which conversation the turn was in (`cliConversation.ts`).
  */
 export const CODEX_REPLY_HOOK_TIMEOUT_SEC = 10;
 
@@ -131,9 +133,7 @@ const CODEX_REPLY_TURN_SLACK_MS = 1_000;
  * other id is never called stale.
  */
 export function codexHookReplyIsStale(payload: Record<string, unknown>, state: CliTurnState): boolean {
-  const turnId = stringField(payload, "turn_id") ?? "";
-  const match = /^([0-9a-f]{8})-([0-9a-f]{4})-7[0-9a-f]{3}-/iu.exec(turnId);
-  if (!match || state.phase === "idle" || state.turnStartedAt == null) return false;
-  const startedAt = Number.parseInt(`${match[1]}${match[2]}`, 16);
+  const startedAt = uuidV7Ms(stringField(payload, "turn_id"));
+  if (startedAt == null || state.phase === "idle" || state.turnStartedAt == null) return false;
   return startedAt < state.turnStartedAt - CODEX_REPLY_TURN_SLACK_MS;
 }

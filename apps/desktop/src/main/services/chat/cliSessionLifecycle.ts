@@ -489,10 +489,11 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
    * The row with its conversation id, when the CLI has not named it yet:
    * ADE reads it from the agent's own files (`ensureResumeTargets`, bounded
    * by `RESUME_TARGET_WAIT_MS`), then reads the row again. The CLI keeps
-   * running.
+   * running. Droid is asked each time: its `/clear` shows only in its files.
    */
   const withResumeTarget = async (row: TerminalSessionSummary): Promise<TerminalSessionSummary> => {
-    if (row.resumeMetadata?.targetId || !deps.ptyService?.ensureResumeTargets) return row;
+    if (!deps.ptyService?.ensureResumeTargets) return row;
+    if (row.resumeMetadata?.targetId && row.resumeMetadata.provider !== "droid") return row;
     await withTimeout(deps.ptyService.ensureResumeTargets([row.id]), RESUME_TARGET_WAIT_MS);
     return sessionService.get(row.id) ?? row;
   };

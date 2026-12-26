@@ -19,6 +19,8 @@
  *   point for every OSC 7501 report, Codex's included.
  * - `openCodeEvents.ts`: an OpenCode terminal's turn, goal and reply, from the
  *   events of the DAEX OpenCode server its TUI is attached to.
+ * - `cliConversation.ts`: which conversation a Claude or Codex terminal is in,
+ *   from those same hooks.
  * - `firstRunPrompts.ts`: vendor first-run questions that no signal reports.
  *
  * A CLI with no signal of its own keeps the screen guesses (`heuristic`).
@@ -31,6 +33,7 @@ export { AGENT_CLI_SUBTITLE_MAX_CHARS, agentCliSubtitleLine } from "./turnSignal
 export * from "./turnSignals/claudeHooks";
 export * from "./turnSignals/copilotHooks";
 export * from "./turnSignals/codexSignals";
+export * from "./turnSignals/cliConversation";
 export * from "./turnSignals/osc7501";
 export * from "./turnSignals/openCodeEvents";
 export * from "./turnSignals/firstRunPrompts";

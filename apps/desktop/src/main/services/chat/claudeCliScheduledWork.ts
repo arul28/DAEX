@@ -270,9 +270,9 @@ export function createClaudeCliScheduleMirror(deps: {
   laneWorktreePath: (laneId: string) => string | null;
   /** The account config home the CLI runs under, where its JSONL lives. */
   configHome: (row: TerminalSessionSummary) => string | null;
-  /** Where the last mirror stopped: the newest record time it took, and the file offset it read to. */
-  readMark: (key: string) => { at: string | null; offset: number | null } | null;
-  writeMark: (key: string, mark: { at: string | null; offset: number | null }) => void;
+  /** Where the last mirror stopped: the newest record time it took, and the offset it read to in which conversation's file. */
+  readMark: (key: string) => { at: string | null; offset: number | null; targetId: string | null } | null;
+  writeMark: (key: string, mark: { at: string | null; offset: number | null; targetId: string | null }) => void;
   buildUpsert: (input: {
     id: string;
     sessionId: string;
@@ -286,6 +286,8 @@ export function createClaudeCliScheduleMirror(deps: {
     expiresAtBase?: number;
     /** A recurring job's lifetime from `expiresAtBase`; null: it never ends; absent: the default. */
     maxAgeMs?: number | null;
+    /** The conversation that made it: the wake is for that one only. */
+    providerSessionId?: string;
     providerScheduleId?: string;
   }) => ChatScheduledWorkUpsert;
   isLoopPrompt: (prompt: string | undefined) => boolean;
@@ -314,18 +316,23 @@ export function createClaudeCliScheduleMirror(deps: {
     const saved = deps.readMark(markKey);
     // Read on from where the last mirror stopped, so a long turn's output
     // cannot push a scheduling call out of a fixed-size tail.
+    // `/clear` moves the CLI to another file, where the old offset means
+    // nothing: that file is read from its start (so is one whose mark is from
+    // before marks named their file), and `at` drops what was mirrored.
+    const targetId = row.resumeMetadata?.targetId ?? null;
+    const fromOffset = (saved?.targetId === targetId ? saved?.offset : null) ?? (saved ? 0 : null);
     const { lines, endOffset } = await readClaudeCliSessionTail({
-      targetId: row.resumeMetadata?.targetId ?? null,
+      targetId,
       cwd,
       configDir: deps.configHome(row),
-      fromOffset: saved?.offset ?? null,
+      fromOffset,
     });
     const mark = saved?.at ?? null;
     // A call still waiting on its result keeps the position here, so the
     // next read sees the call and its result together (`mark` dedups the rest).
-    const nextOffset = hasPendingClaudeCliScheduleCall(lines) ? saved?.offset ?? null : endOffset;
+    const nextOffset = hasPendingClaudeCliScheduleCall(lines) ? fromOffset : endOffset;
     const keepOffset = () => {
-      if (nextOffset != null && nextOffset !== saved?.offset) deps.writeMark(markKey, { at: mark, offset: nextOffset });
+      if (nextOffset != null && nextOffset !== fromOffset) deps.writeMark(markKey, { at: mark, offset: nextOffset, targetId });
     };
     if (!lines.length) {
       keepOffset();
@@ -359,13 +366,23 @@ export function createClaudeCliScheduleMirror(deps: {
           ...(event.reason ? { reason: event.reason } : {}),
           fireAt: event.fireAt,
           recurring: false,
+          ...(targetId ? { providerSessionId: targetId } : {}),
         }));
       } else if (event.kind === "wakeup_stop") {
         await Promise.all(scheduler.list(sessionId)
           .filter((schedule) => ours(schedule) && active(schedule) && (schedule.kind === "wakeup" || schedule.kind === "loop"))
           .map((schedule) => scheduler.cancel(schedule.id)));
       } else if (event.kind === "cron") {
-        const createdAt = Date.now();
+        // Dated by the call, not by this read: a conversation the person went
+        // back to holds old jobs, and Claude counts their lifetime from then.
+        const now = Date.now();
+        const createdAt = Date.parse(event.at) || now;
+        if (event.recurring && event.maxAgeMs != null && createdAt + event.maxAgeMs <= now) continue;
+        let fireAt = event.nextFireAt ?? nextChatScheduledCronFireAt(event.cron, createdAt) ?? undefined;
+        if (event.recurring && fireAt != null && fireAt <= now) {
+          fireAt = nextChatScheduledCronFireAt(event.cron, now) ?? undefined;
+        }
+        if (!event.recurring && fireAt != null && lastRecordMs != null && lastRecordMs >= fireAt) continue;
         const kind: "cron" | "wakeup" | "loop" = event.recurring
           ? "cron"
           : deps.isLoopPrompt(event.prompt) ? "loop" : "wakeup";
@@ -375,11 +392,12 @@ export function createClaudeCliScheduleMirror(deps: {
           kind,
           prompt: event.prompt,
           cron: event.cron,
-          fireAt: event.nextFireAt ?? nextChatScheduledCronFireAt(event.cron, createdAt) ?? undefined,
+          fireAt,
           createdAt,
           recurring: event.recurring,
           expiresAtBase: createdAt,
           maxAgeMs: event.maxAgeMs,
+          ...(targetId ? { providerSessionId: targetId } : {}),
           providerScheduleId: event.cronId,
         }));
       } else {
@@ -388,7 +406,7 @@ export function createClaudeCliScheduleMirror(deps: {
           .map((schedule) => scheduler.cancel(schedule.id)));
       }
     }
-    deps.writeMark(markKey, { at: newestAt || mark, offset: nextOffset ?? saved?.offset ?? null });
+    deps.writeMark(markKey, { at: newestAt || mark, offset: nextOffset ?? fromOffset, targetId });
     deps.logger.info("agent_chat.claude_cli_scheduled_work_mirrored", { sessionId, events: events.length });
   };
 

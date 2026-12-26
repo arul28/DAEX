@@ -44,7 +44,7 @@ changing it.
 | `pty/terminalWatchService.ts`, `pty/terminalWatchOutput.ts` | `daex terminal watch`. |
 | `pty/terminalShells.ts` | Default shell discovery and setting. |
 | `pty/resourceUsageSampling.ts` | CPU and memory sampling for Service status and animation decisions ([attribution](./pty-and-sessions.md#resource-pressure-attribution)). |
-| `pty/cliTurnSignals.ts`, `pty/turnSignals/*` | Exact turn status for agent CLIs: a barrel over one module per source (`claudeHooks`, `copilotHooks`, `codexSignals`, `osc7501`, `openCodeEvents`, `firstRunPrompts`, `text`), all feeding the one tracker in `turnState.ts` ([doc](./pty-and-sessions.md#exact-turn-status-for-agent-clis)). |
+| `pty/cliTurnSignals.ts`, `pty/turnSignals/*` | Exact turn status for agent CLIs: a barrel over one module per source (`claudeHooks`, `copilotHooks`, `codexSignals`, `osc7501`, `openCodeEvents`, `cliConversation`, `firstRunPrompts`, `text`), all feeding the one tracker in `turnState.ts` ([doc](./pty-and-sessions.md#exact-turn-status-for-agent-clis)). |
 | `pty/cliHookHttpServer.ts`, `apps/ade-cli/src/cliTurnHook.ts` | The loopback listener for Copilot's HTTP hooks; the `__ade-cli-turn-hook` command Claude's and Codex's hooks run. |
 | `pty/cliGoalTracker.ts` | A Claude terminal's `/goal`, from its hooks and the typed line. |
 | `pty/agentCliKeys.ts` | Each agent CLI's stop keys (Esc, Esc twice, Ctrl-C). |

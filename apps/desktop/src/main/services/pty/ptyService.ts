@@ -214,7 +214,7 @@ import {
 import { claudeProjectSlugForCwd } from "../externalSessions/discoveryUtils";
 import { discoverPiSessions } from "../externalSessions/discoverPi";
 import { cursorCliChatIdsCreatedBetween } from "../externalSessions/discoverCursor";
-import { droidProjectSlugForCwd } from "../externalSessions/discoverDroid";
+import { droidProjectSlugForCwd, droidSessionAfterClears } from "../externalSessions/discoverDroid";
 import { readKimiWorkspaceRoots } from "../externalSessions/discoverKimi";
 import { adeHarnessConfigHomes, providerConfigHomeDirs, routeHomeLaunchEnv } from "../externalSessions/adeConfigHomes";
 import { resolveClaudeSdkTranscriptPath } from "../chat/claudeThinkingTranscriptRepair";
@@ -272,6 +272,7 @@ import {
   claudeHookSubtitle,
   buildCodexReplyHookConfigArgs,
   codexHookReplyIsStale,
+  cliHookConversation,
   hasVendorFirstRunPrompts,
   vendorFirstRunPromptOnScreen,
   codexHookTrustPreimage,
@@ -1272,6 +1273,8 @@ type PtyEntry = {
   cliTurnEnd: { at: number; inputGeneration: number; draftAtEnd: boolean } | null;
   /** The secret this launch's Claude, Copilot or Codex hooks send back (`CLI_TURN_HOOK_TOKEN_ENV`); null without hooks. */
   cliTurnHookToken: string | null;
+  /** The time (ms) of the newest hook report that named this CLI's conversation (`cliHookConversation`); an older one never moves it back. */
+  cliConversationAt: number | null;
   /**
    * Agents the CLI reported starting and not yet stopping (Claude's
    * SubagentStart / SubagentStop hooks), by agent id, with the time each
@@ -6205,6 +6208,7 @@ export function createPtyService({
       if (isClaudeTrackedCliToolType(effectiveToolType) && cwd) {
         scheduleClaudeRuntimeTitleCaptureBestEffort(sessionId, existingTargetId, cwd);
       }
+      if (effectiveToolType === "droid") followDroidClears(sessionId);
       return true;
     }
     const recentMissing = missingResumeTargetBackfillFailures.get(sessionId);
@@ -6235,6 +6239,7 @@ export function createPtyService({
       missingResumeTargetBackfillFailures.delete(sessionId);
       sessionService.setResumeCommand(sessionId, detected);
       logger.info("pty.resume_target_backfilled", { sessionId, toolType: effectiveToolType, reason, source: "transcript" });
+      if (effectiveToolType === "droid") followDroidClears(sessionId);
       return true;
     }
 
@@ -6295,6 +6300,7 @@ export function createPtyService({
         missingResumeTargetBackfillFailures.delete(sessionId);
         sessionService.setResumeCommand(sessionId, resumeCmd);
         logger.info("pty.resume_target_backfilled", { sessionId, toolType: effectiveToolType, reason, source: "droid-storage", droidSessionId });
+        followDroidClears(sessionId);
         return true;
       }
     }
@@ -6538,14 +6544,72 @@ export function createPtyService({
     void sessionId;
   };
 
-  const listOtherAdoptedCodexTargetIds = (sessionId: string): Set<string> => {
+  /** The conversations every other terminal row of this provider reopens. */
+  const listOtherAdoptedTargetIds = (sessionId: string, provider: TerminalResumeProvider): Set<string> => {
     const adoptedIds = new Set<string>();
     for (const candidate of sessionService.list({ limit: null })) {
       if (candidate.id === sessionId) continue;
-      const targetId = resumeTargetIdForProvider(candidate, "codex");
+      const targetId = resumeTargetIdForProvider(candidate, provider);
       if (targetId) adoptedIds.add(targetId);
     }
     return adoptedIds;
+  };
+
+  /**
+   * Claude and Codex: keep the stored conversation the one the terminal is in
+   * (`turnSignals/cliConversation.ts`), so a resume, a handoff, a move and the
+   * import list all name the conversation the person sees.
+   */
+  const followCliConversation = (entry: PtyEntry, provider: "claude" | "codex", payload: Record<string, unknown>): void => {
+    const conversation = cliHookConversation(payload);
+    if (!conversation || (entry.cliConversationAt != null && conversation.at < entry.cliConversationAt)) return;
+    try {
+      const session = sessionService.get(entry.sessionId);
+      if (!session) return;
+      const previousId = resumeTargetIdForProvider(session, provider);
+      entry.cliConversationAt = conversation.at;
+      // The hook is exact: a screen scan still waiting must not put an older id back.
+      clearResumeScanTimer(entry);
+      entry.resumeScanBuffer = "";
+      if (previousId === conversation.id) return;
+      entry.resumeCommand = provider === "codex" ? `codex resume ${conversation.id}` : `claude --resume ${conversation.id}`;
+      entry.resumeCommandIsFallback = false;
+      sessionService.setResumeCommand(entry.sessionId, entry.resumeCommand);
+      logger.info("pty.resume_target_followed", { sessionId: entry.sessionId, provider, previousId, conversationId: conversation.id });
+    } catch (error) {
+      logger.warn("pty.resume_target_follow_failed", {
+        sessionId: entry.sessionId,
+        provider,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+
+  /**
+   * Droid has no hook here, so its `/clear` is read from its session files
+   * (`droidSessionAfterClears`) when the stored session is looked up: it moves
+   * to the one the person went on in.
+   */
+  const followDroidClears = (sessionId: string): void => {
+    try {
+      const session = sessionService.get(sessionId);
+      const storedId = session ? resumeTargetIdForProvider(session, "droid") : null;
+      if (!session || !storedId) return;
+      const nextId = droidSessionAfterClears({
+        sessionId: storedId,
+        endedAtMs: session.endedAt ? Date.parse(session.endedAt) : null,
+        excludedIds: listOtherAdoptedTargetIds(sessionId, "droid"),
+      });
+      if (nextId === storedId) return;
+      sessionService.setResumeCommand(sessionId, `droid --resume ${nextId}`);
+      logger.info("pty.resume_target_followed", { sessionId, provider: "droid", previousId: storedId, conversationId: nextId });
+    } catch (error) {
+      logger.warn("pty.resume_target_follow_failed", {
+        sessionId,
+        provider: "droid",
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   };
 
   // Codex CLI has no pre-assigned session ID flag (unlike Claude's --session-id), so the
@@ -6601,7 +6665,7 @@ export function createPtyService({
       }
       let excludedIds: Set<string>;
       try {
-        excludedIds = listOtherAdoptedCodexTargetIds(sessionId);
+        excludedIds = listOtherAdoptedTargetIds(sessionId, "codex");
       } catch (err) {
         // Capturing no target is safer than assigning a thread when the
         // cross-session ownership check could not run.
@@ -6783,16 +6847,6 @@ export function createPtyService({
     });
   };
 
-  const listOtherAdoptedKimiTargetIds = (sessionId: string): Set<string> => {
-    const adoptedIds = new Set<string>();
-    for (const candidate of sessionService.list({ limit: null })) {
-      if (candidate.id === sessionId) continue;
-      const targetId = resumeTargetIdForProvider(candidate, "kimi");
-      if (targetId) adoptedIds.add(targetId);
-    }
-    return adoptedIds;
-  };
-
   /**
    * Adopt the session id Kimi minted for a tracked terminal launch.
    *
@@ -6839,7 +6893,7 @@ export function createPtyService({
       }
       let excludedIds: Set<string>;
       try {
-        excludedIds = listOtherAdoptedKimiTargetIds(sessionId);
+        excludedIds = listOtherAdoptedTargetIds(sessionId, "kimi");
       } catch (err) {
         // Capturing nothing is safer than adopting an id when the cross-session
         // ownership check could not run.
@@ -9359,7 +9413,8 @@ export function createPtyService({
     };
     let resolvedSession = session;
     let storedResumeTargetId = resumeTargetIdForProvider(resolvedSession, provider);
-    if (!storedResumeTargetId && isTrackedAgentCliToolType(resolvedSession.toolType)) {
+    // Droid with a stored id too: a crash skips the check at its exit.
+    if ((!storedResumeTargetId || provider === "droid") && isTrackedAgentCliToolType(resolvedSession.toolType)) {
       const cwd = resolveSessionRunCwd(resolvedSession);
       let sessionEnv: NodeJS.ProcessEnv | undefined;
       if (provider === "pi") {
@@ -11817,6 +11872,7 @@ export function createPtyService({
         cliGoalCheckTimer: null,
         cliSubagentRecheckTimer: null,
         cliTurnHookToken: launchEnv[CLI_TURN_HOOK_TOKEN_ENV] ?? copilotHookToken,
+        cliConversationAt: null,
         cliCopilotHome: toolTypeHint === "copilot" ? copilotConfigHome({ env: launchEnv }) : null,
         cliTurnEnd: null,
         cliSubagents: null,
@@ -15094,6 +15150,7 @@ export function createPtyService({
       // Codex's Stop hook: the reply's line only. Its turn is OSC 7501's.
       if (args.provider === "codex") {
         if (providerFromTool(entry.toolTypeHint) !== "codex") return true;
+        followCliConversation(entry, "codex", args.payload);
         const subtitle = claudeHookSubtitle(args.payload);
         // OSC 7501 announced Done before this hook ran.
         if (subtitle?.kind === "reply" && !codexHookReplyIsStale(args.payload, entry.cliTurn)) {
@@ -15102,6 +15159,8 @@ export function createPtyService({
         return true;
       }
       if (args.provider !== "claude" || !isClaudeTrackedCliToolType(entry.toolTypeHint)) return true;
+      // Before the turn moves: who listens for the turn reads the conversation.
+      followCliConversation(entry, "claude", args.payload);
       // The row's line, before the turn moves, so the change the turn
       // announces carries it. A UserPromptSubmit that lands after its own Stop
       // (each hook is its own process) never covers that turn's reply.

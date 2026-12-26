@@ -69988,9 +69988,13 @@ export function createAgentChatService(args: {
     },
     configHome: trackedCliConfigHome,
     readMark: (key) => {
-      const stored = db?.getJson<{ at?: string; offset?: number }>(key);
+      const stored = db?.getJson<{ at?: string; offset?: number; targetId?: string }>(key);
       return stored
-        ? { at: stored.at ?? null, offset: typeof stored.offset === "number" ? stored.offset : null }
+        ? {
+          at: stored.at ?? null,
+          offset: typeof stored.offset === "number" ? stored.offset : null,
+          targetId: stored.targetId ?? null,
+        }
         : null;
     },
     writeMark: (key, mark) => db?.setJson(key, mark),
@@ -114089,6 +114093,12 @@ export function createAgentChatService(args: {
         const nativeOwnerPtyId = claudeCliScheduleOwnerPtyId(schedule.id);
         if (nativeOwnerPtyId && row.ptyId === nativeOwnerPtyId && ptyService.hasLivePty?.(schedule.sessionId)) {
           return { complete: true, outcomeSummary: "Run by the Claude CLI's own scheduler." };
+        }
+        // After `/clear` the terminal reopens another conversation, which never asked for this wake.
+        const openConversationId = row.resumeMetadata?.targetId;
+        if (nativeOwnerPtyId && schedule.providerSessionId && openConversationId
+          && schedule.providerSessionId !== openConversationId) {
+          return { complete: true, outcomeSummary: "Not run: this terminal is now in another conversation." };
         }
         try {
           const sent = await ptyService.sendToSession({
