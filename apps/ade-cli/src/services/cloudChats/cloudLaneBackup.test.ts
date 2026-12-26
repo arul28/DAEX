@@ -693,8 +693,10 @@ describe("lane backups", () => {
   it("files git ignores are saved apart, come back as they were and stay out of git, and one that is too large keeps the computer", async () => {
     const { origin, source } = seedOrigin();
     // Ignored by this clone alone: nothing the new computer gets from GitHub says so.
-    fs.appendFileSync(path.join(source, ".git", "info", "exclude"), "\n.env\n/config/\nnode_modules/\n");
+    fs.appendFileSync(path.join(source, ".git", "info", "exclude"), "\n.env\n/config/\nnode_modules/\n/.GIT/\n");
     write(source, ".env", "TOKEN=mine\n");
+    // Only Linux tells it from .git: on a Mac or Windows it would come back as a hook that runs.
+    if (process.platform === "linux") write(source, ".GIT/hooks/post-checkout", "#!/bin/sh\n");
     fs.chmodSync(path.join(source, ".env"), 0o600);
     write(source, "config/local.json", "{}\n");
     write(source, "node_modules/big/index.js", Buffer.alloc(3 * 1024 * 1024));
@@ -712,6 +714,7 @@ describe("lane backups", () => {
     putBackRestoredFiles(target);
     expect(fs.readFileSync(path.join(target, ".env"), "utf8")).toBe("TOKEN=mine\n");
     if (process.platform !== "win32") expect(fs.statSync(path.join(target, ".env")).mode & 0o777).toBe(0o600);
+    if (process.platform === "linux") expect(fs.existsSync(path.join(target, ".GIT"))).toBe(false);
     expect(git(target, "status", "--porcelain", "-uall")).toBe("?? config/other.json");
 
     write(source, "config/data.sqlite", Buffer.alloc(3 * 1024 * 1024));
