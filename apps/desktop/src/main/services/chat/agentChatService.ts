@@ -7142,6 +7142,8 @@ type ManagedChatSession = {
    * leaves the brain, so no empty chat shows anywhere.
    */
   draftWarm?: boolean;
+  /** What a draft's provider started without, told when the draft becomes a chat. */
+  draftMcpGaps?: readonly string[];
   session: AgentChatSession;
   transcriptPath: string;
   /** Bytes in this chat's dedicated transcript (on disk at load, plus lines queued since). */
@@ -15976,7 +15978,8 @@ export function createAgentChatService(args: {
       }));
     }
     // A draft shows nothing yet: it is told when it becomes a chat.
-    if (!managed.draftWarm) tellMcpGaps(managed, registry.gaps);
+    if (managed.draftWarm) managed.draftMcpGaps = registry.gaps;
+    else tellMcpGaps(managed, registry.gaps);
     return passed;
   };
 
@@ -71935,8 +71938,8 @@ export function createAgentChatService(args: {
       // The warmup finished while it was a draft, so its notice was held.
       emitChatEvent(managed, { type: "system_notice", noticeKind: "info", message: "Session ready" });
     }
-    // The same for a provider that started while it was a draft; any other chat is told at its launch.
-    if (managed.runtime) tellMcpGaps(managed, registryMcpServersForChat(managed)?.gaps ?? []);
+    // The same for what the draft's provider started without. One that has not read its servers yet tells it then.
+    if (managed.draftMcpGaps) tellMcpGaps(managed, managed.draftMcpGaps);
 
     if (presetSnapshotAdoptionNotice) {
       emitChatEvent(managed, {
