@@ -432,7 +432,7 @@ export function buildChatProofTasks(input: {
           const transcript = transcriptMark(transcriptPath);
           // A new saved copy is read again even with no new line: its proof went with the old copy.
           const published = publishedByChat.get(row.id) ?? [];
-          const scanMark = transcript ? `g${generation}|${transcript}${published.length ? `|p${published.length}` : ""}` : null;
+          const scanMark = transcript ? `g${generation}|${transcript}${published.length ? `|p${published.length}:${published.at(-1)}` : ""}` : null;
           if (!scanMark || proofScans[row.id] === scanMark) return;
           const sent = (proofs[row.id] ??= {});
           const cited = await chatCitedProofIds(transcriptPath);

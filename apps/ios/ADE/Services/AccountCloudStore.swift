@@ -850,8 +850,8 @@ final class AccountCloudStore: ObservableObject {
 
   /// A proof the chat's own places don't have, from the copy one of its
   /// helpers saved: a chat it started, or one of theirs, on any DAEX Cloud
-  /// computer. Account reads only, so no computer wakes.
-  func helperSavedProof(chatId: String, artifactId: String, using sync: SyncService) async -> CloudSavedChatProof? {
+  /// computer. Account reads only, so no computer wakes. `fresh` as in `savedProof`.
+  func helperSavedProof(chatId: String, artifactId: String, fresh: Bool = false, using sync: SyncService) async -> CloudSavedChatProof? {
     let generation = accountGeneration
     let read: Task<[CloudSavedChatRow]?, Never>
     if let kept = helperChatsRead, Date().timeIntervalSince(kept.at) < Self.helperChatsKept {
@@ -859,7 +859,7 @@ final class AccountCloudStore: ObservableObject {
     } else {
       read = Task { @MainActor [weak sync] in
         guard let client = await sync?.cloudServerClient() else { return nil }
-        return try? await client.savedChats()
+        return try? await client.savedChats(maxPages: 10)
       }
       helperChatsRead = (Date(), read)
     }
@@ -871,7 +871,7 @@ final class AccountCloudStore: ObservableObject {
       return nil
     }
     for row in cloudSavedHelperCopies(chatId, chats: chats).prefix(Self.helpersAsked) {
-      if let proof = await savedProof(accountMachineKey: row.machineKey, chatId: row.chatId, artifactId: artifactId, using: sync) {
+      if let proof = await savedProof(accountMachineKey: row.machineKey, chatId: row.chatId, artifactId: artifactId, fresh: fresh, using: sync) {
         return proof
       }
       guard generation == accountGeneration, !Task.isCancelled else { return nil }

@@ -4501,8 +4501,8 @@ struct WorkChatSessionView: View, Equatable {
       savedProof: { [syncServiceReference, sessionId = session.id] id, fresh in
         await syncServiceReference.service?.savedCloudChatProof(sessionId: sessionId, artifactId: id, fresh: fresh)
       },
-      helperProof: { [syncServiceReference, sessionId = session.id] id in
-        await syncServiceReference.service?.helperCloudChatProof(sessionId: sessionId, artifactId: id)
+      helperProof: { [syncServiceReference, sessionId = session.id] id, fresh in
+        await syncServiceReference.service?.helperCloudChatProof(sessionId: sessionId, artifactId: id, fresh: fresh)
       },
       wakeComputer: { [syncServiceReference, sessionId = session.id] in
         await syncServiceReference.service?.wakeSavedCloudChatComputer(sessionId: sessionId, reason: .userButton)

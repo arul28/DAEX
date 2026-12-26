@@ -255,12 +255,14 @@ function partCitesProof(text: string): boolean {
 const publishedProofChats = new Set<string>();
 
 /**
- * This chat's proof was posted to a pull request: it goes up with the chat's
- * next saved part, like cited proof. The part comes first because a chat in
- * its first turn has no saved copy to keep proof with.
+ * This chat's proof was posted to a pull request: it goes up soon, like cited
+ * proof. And again after the chat's next saved part, since a chat in its first
+ * turn has no saved copy to keep proof with yet.
  */
 export function noteCloudChatPublishedProof(sessionId: string): void {
-  if (sessionId) publishedProofChats.add(sessionId);
+  if (!sessionId) return;
+  publishedProofChats.add(sessionId);
+  noteCitedProof(sessionId);
 }
 
 function noteCitedProof(sessionId: string): void {

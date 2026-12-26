@@ -21,8 +21,9 @@ struct WorkProofCitationContext {
   /// again past a kept "none". Answers nil for a chat on any other machine.
   var savedProof: (@MainActor (String, Bool) async -> CloudSavedChatProof?)? = nil
   /// The copy one of the chat's helpers saved, once the chat's own places have
-  /// none: a Lead cites its helper's picture. Account reads, no wake.
-  var helperProof: (@MainActor (String) async -> CloudSavedChatProof?)? = nil
+  /// none: a Lead cites its helper's picture. Account reads, no wake. `fresh`
+  /// as in `savedProof`.
+  var helperProof: (@MainActor (String, Bool) async -> CloudSavedChatProof?)? = nil
   /// Wakes the chat's own computer: a saved video's "Wake to play".
   var wakeComputer: (@MainActor () async -> Void)? = nil
   /// The chat's link reads connected. A citation asks the account again when
@@ -277,6 +278,11 @@ struct WorkProofCitationView: View {
         // Found by the host, this view is gone and its task cancelled.
         if saved == nil, !Task.isCancelled { await askHelpers() }
         resolvedMissingAttempt = true
+        // A Lead can cite a picture moments before its helper's computer saved it.
+        for wait in [15, 60] where saved == nil {
+          guard (try? await Task.sleep(for: .seconds(wait))) != nil else { return }
+          await askHelpers(fresh: true)
+        }
       }
     }
   }
@@ -344,8 +350,8 @@ struct WorkProofCitationView: View {
   }
 
   /// The same, of the copies the chat's helpers saved.
-  private func askHelpers() async {
-    guard let found = await citations?.helperProof?(artifactId) else { return }
+  private func askHelpers(fresh: Bool = false) async {
+    guard let found = await citations?.helperProof?(artifactId, fresh) else { return }
     await show(found, byHelper: true)
   }
 
