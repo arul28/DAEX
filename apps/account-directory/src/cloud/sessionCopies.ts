@@ -1,3 +1,4 @@
+import { normalizeSessionStatusNote } from "../../../desktop/src/shared/sessionStatusNote";
 import type { CloudWaitUntil } from "./analytics";
 import {
   CLOUD_INSTANCE_HEADER,
@@ -176,6 +177,8 @@ function readSessionRowInput(value: unknown): CloudSessionRowInput | null {
     snoozedUntil: time("snoozedUntil"),
     settledAt: time("settledAt"),
     workGroup: cloudWorkGroupOf(record.workGroup),
+    startedAt: time("startedAt"),
+    statusNote: normalizeSessionStatusNote(record.statusNote),
   };
 }
 
@@ -246,6 +249,8 @@ async function rowOf(keys: UserKeys, row: SessionRow): Promise<CloudSessionRow> 
   const spawnKind = record.spawnKind === "subagent" || record.spawnKind === "peer" ? record.spawnKind : null;
   const chatSessionId = text("chatSessionId");
   const workGroup = cloudWorkGroupOf(record.workGroup);
+  const startedAt = text("startedAt");
+  const statusNote = text("statusNote");
   return {
     machineKey: row.machine_key,
     sessionId: row.session_id,
@@ -267,6 +272,8 @@ async function rowOf(keys: UserKeys, row: SessionRow): Promise<CloudSessionRow> 
     snoozedUntil: text("snoozedUntil"),
     settledAt: text("settledAt"),
     ...(workGroup !== undefined ? { workGroup } : {}),
+    ...(startedAt ? { startedAt } : {}),
+    ...(statusNote ? { statusNote } : {}),
     lineCount: row.line_count,
     bytes: row.bytes,
     updatedAt: row.updated_at,
@@ -313,6 +320,8 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
     ...(input.snoozedUntil ? { snoozedUntil: input.snoozedUntil } : {}),
     ...(input.settledAt ? { settledAt: input.settledAt } : {}),
     ...(workGroup !== undefined ? { workGroup } : {}),
+    ...(input.startedAt ? { startedAt: input.startedAt } : {}),
+    ...(input.statusNote ? { statusNote: input.statusNote } : {}),
     ...pending.values,
   });
   const sealed = await sealBytes(keys.aes, copyAad(userId, machineKey, sessionId), encoder.encode(JSON.stringify({ format, text: copy.text })));

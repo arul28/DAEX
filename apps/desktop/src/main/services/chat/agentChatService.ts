@@ -74779,6 +74779,9 @@ export function createAgentChatService(args: {
     workGroup?: SessionWorkGroup | null;
     /** The Lead role its saved copy has. */
     lead?: SessionLeadConfig | null;
+    /** When the chat first started, and its status note. Undefined: the copy doesn't say. */
+    startedAt?: string | null;
+    statusNote?: string | null;
     /** The chat its saved copy names as its parent, and the kind of that link. */
     parentChatId?: string | null;
     spawnKind?: string | null;
@@ -74829,6 +74832,8 @@ export function createAgentChatService(args: {
         : {}),
       surface: "work",
       idempotencyKey: handoffId,
+      // The same chat, not a new one: it keeps its place in the lists.
+      ...(restoreArgs.startedAt && !Number.isNaN(Date.parse(restoreArgs.startedAt)) ? { importedStartedAt: restoreArgs.startedAt } : {}),
       ...(restoreArgs.identity && isBotId(restoreArgs.identity.botId)
         ? { identityKey: restoreArgs.identity.identityKey, botId: restoreArgs.identity.botId }
         : {}),
@@ -74841,6 +74846,7 @@ export function createAgentChatService(args: {
       const lead = reused || restoreArgs.identity ? null : normalizeSessionLeadConfig(restoreArgs.lead);
       if (lead) sessionService.setLead(sessionId, lead);
       if (lead?.avatar.definition) leadAvatars.keepStarter(sessionId);
+      if (!reused && restoreArgs.statusNote) sessionService.setStatusNote(sessionId, restoreArgs.statusNote);
       const parentId = reused || restoreArgs.identity ? "" : restoreArgs.parentChatId?.trim() ?? "";
       if (parentId && parentId !== sessionId) {
         // Still under the chat that started it. It reports there only when that chat is within reach: a

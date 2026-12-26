@@ -27,7 +27,9 @@ export function savedTerminalSession(row: CloudSessionRow): TerminalSessionSumma
     // A CLI or shell that was still running when its cloud computer slept did
     // not finish: mark it disposed so nesting and status pills read Stopped.
     status: row.status === "running" ? "disposed" : "completed",
-    startedAt: activity,
+    // Its own start, so it keeps its place in the list; an older computer didn't save it.
+    startedAt: row.startedAt ?? activity,
+    ...(row.statusNote ? { statusNote: row.statusNote } : {}),
     endedAt: activity,
     exitCode: null,
     transcriptPath: "",
@@ -44,6 +46,8 @@ export function savedTerminalSession(row: CloudSessionRow): TerminalSessionSumma
     workGroup: normalizeSessionWorkGroup(row.workGroup),
     ...(row.parentChatId && row.parentChatId !== row.sessionId ? { orchestrationParentSessionId: row.parentChatId } : {}),
     ...(row.spawnKind === "subagent" || row.spawnKind === "peer" ? { spawnKind: row.spawnKind } : {}),
+    // A CLI has no takeover: a peer was started as one.
+    ...(row.spawnKind === "peer" ? { reportingTakenOver: false } : {}),
     ...(row.chatSessionId ? { chatSessionId: row.chatSessionId } : {}),
   };
 }

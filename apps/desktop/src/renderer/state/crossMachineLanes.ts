@@ -149,7 +149,7 @@ import { isAdeCloudBinding } from "../../shared/adeCloud/binding";
 import { cloudMachineResting } from "../../shared/adeCloud";
 import { cloudBoxForMachine } from "../components/remoteTargets/cloudMachineModel";
 import { readWebAccountMachineKeys } from "./webAccountMachineKeys";
-import { cloudMachineKeyAtRest, dropWaitingCloudSavedChatsRead, isDeletedCloudTarget, noteCloudConnectionStates, scheduleCloudSavedChatsRefresh, type SavedChatsContext } from "./cloudSavedChatsSync";
+import { cloudMachineKeyAtRest, dropWaitingCloudSavedChatsRead, holdSliceUntilSavedRead, isDeletedCloudTarget, noteCloudConnectionStates, noteLiveMachineRead, scheduleCloudSavedChatsRefresh, type SavedChatsContext } from "./cloudSavedChatsSync";
 import { withoutDeletesWaiting } from "./cloudSavedSessionEdits";
 import { adeCloudLaneComputersNow, isAdeCloudLaneComputerMachine, isForgottenAdeCloudComputer, machineLabelForMachine, subscribeAdeCloudLaneComputers, useAdeCloudLaneComputers, type AdeCloudLaneComputer } from "./adeCloudLaneIndex";
 
@@ -3133,6 +3133,7 @@ async function readMachine(
       }),
       error: null,
     });
+    if (isMachineEligibleNow(machineId)) noteLiveMachineRead(machineId, accountMachineKey);
     // Only a full page can say a launched chat is absent from it, and paging
     // availability must publish AFTER the online slice commits to the store.
     if (sessionsAnswer.full) {
@@ -3901,6 +3902,8 @@ function applyReachability(): void {
       }
     }
   }
+  /** Forgotten like the others, but listed until the saved chats read. */
+  const heldForSavedRead = new Set<string>();
   const scopedMachineIds = new Set([
     ...Object.keys(store.crossMachineLanesByMachineId),
     ...(store.crossMachineLaneIntendedMachineIds ?? []),
@@ -3938,7 +3941,11 @@ function applyReachability(): void {
 
     if (!machine) {
       // Its saved chats list with no connection from here on, once they are read again.
-      if (entry && (isCloudConnectionTarget(slotMachineId) || isDeletedCloudTarget(slotMachineId))) readSavedChats = true;
+      if (entry && (isCloudConnectionTarget(slotMachineId) || isDeletedCloudTarget(slotMachineId))) {
+        readSavedChats = true;
+        // Until then its rows stay, as at rest: dropped now, they would leave the list and come back.
+        if (entry.sessions.length > 0 && holdSliceUntilSavedRead(machineId)) heldForSavedRead.add(machineId);
+      }
       forgotten.push(machineId);
       continue;
     }
@@ -4026,7 +4033,7 @@ function applyReachability(): void {
         foreignSettledPagingByMachineId.delete(machineId);
       }
     }
-    store.dropCrossMachineLanes(forgotten);
+    store.dropCrossMachineLanes(forgotten.filter((machineId) => !heldForSavedRead.has(machineId)));
   }
   const reachableIds = new Set(reachable);
   const dimmed = Object.entries(store.crossMachineLanesByMachineId).some(([machineId, entry]) =>
@@ -4735,6 +4742,9 @@ function savedChatsContext(): SavedChatsContext {
     projectKey,
     machineKey,
     projectId,
+    get boundTargetId() {
+      return runtime.scope.boundTargetId;
+    },
     // Before the first snapshot of an attach the connections are old ones.
     isActive: () => runtime.refCount > 0
       && connectionSnapshotSeen

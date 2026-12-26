@@ -384,6 +384,32 @@ describe("indexNestedSubagents — DAEX Lead nesting rules", () => {
     expect(index.nestedChildIds.has("peer-a")).toBe(false);
   });
 
+  it("keeps everything a Lead's crew starts under the Lead, except what a person took out", () => {
+    const lead = makeSession({ id: "lead", laneId: "main", lead: createDefaultLeadConfig({ seed: "lead" }) });
+    const plain = makeSession({ id: "plain", laneId: "main" });
+    const started = (id: string, parent: string, over: Partial<SpawnNestingSession> = {}) => makeSession({
+      id, laneId: `lane-${id}`, spawnKind: "peer", reportingTakenOver: false, orchestrationParentSessionId: parent, ...over,
+    });
+    const sessions = [
+      lead,
+      plain,
+      started("member", "lead", { spawnKind: "subagent" }),
+      started("peer", "remote:device:member"),
+      started("deep", "peer", { runtimeState: "waiting-input" }),
+      started("taken", "member", { reportingTakenOver: true }),
+      started("under-taken", "taken"),
+      started("older-host", "member", { reportingTakenOver: undefined }),
+      started("plain-peer", "plain", { laneId: "main" }),
+      started("lost-parent", "gone"),
+    ];
+    const filed = (list: SpawnNestingSession[]) => Object.fromEntries(indexNestedSubagents(list, { nowMs }).nestedChildToRootParentId);
+
+    expect(filed(sessions)).toEqual({ member: "lead", peer: "lead", deep: "lead" });
+    // Never hidden: with the Lead away, each stands on its own.
+    expect(filed(sessions.filter((session) => session !== lead))).toEqual({});
+    expect(filed(sessions.map((session) => (session === lead ? { ...lead, archivedAt: "2026-12-24T09:30:00.000Z" } : session)))).toEqual({});
+  });
+
   it("pulls up active or needs-you children when their Lead parent is settled or snoozed, while keeping done children filed", () => {
     const leadConfig = createDefaultLeadConfig({ seed: "lead-quiet", promotedAt: "2026-12-24T09:00:00.000Z" });
     const settledLead = makeSession({

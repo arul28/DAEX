@@ -2273,6 +2273,11 @@ export type CloudChatRowInput = {
   /** True: the computer knows whom the chat reports to. Without it a null `parentChatId` or `spawnKind` says nothing. */
   parentKnown?: boolean;
   /**
+   * For a `peer`: whether a person took the chat over or moved it out by hand,
+   * so it leaves its Lead's crew. Left out by older computers.
+   */
+  reportingTakenOver?: boolean;
+  /**
    * The chat's settings as its composer shows them (thinking level, Fast,
    * preset, access mode), so a client shows the same ones while the computer
    * rests. Older computers leave it out; older servers drop it.
@@ -2304,6 +2309,13 @@ export type CloudChatRowInput = {
    * Left out: an older computer that says nothing about it (`cloudSessionLeadOf`).
    */
   lead?: SessionLeadConfig | null;
+  /**
+   * ISO time the chat started. Lists sort by it, so a resting chat keeps its
+   * place. Left out by older computers: a client then has only `lastActivityAt`.
+   */
+  startedAt?: string | null;
+  /** The chat's one-line status note; null: none. Left out: an older computer that says nothing about it. */
+  statusNote?: string | null;
 };
 
 /** A lane color as a saved row or a launch carries it: `#rrggbb`. */
@@ -3309,6 +3321,9 @@ export type CloudSessionRowInput = {
   snoozedUntil?: string | null;
   settledAt?: string | null;
   workGroup?: SessionWorkGroup | null;
+  /** When it started, and its status note, as on a chat's row. Older computers leave them out. */
+  startedAt?: string | null;
+  statusNote?: string | null;
 };
 
 export type CloudSessionRow = CloudSessionRowInput & {

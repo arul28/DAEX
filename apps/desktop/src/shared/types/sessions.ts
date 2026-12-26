@@ -592,6 +592,11 @@ export type TerminalSessionSummary = {
   launchedBySessionId?: string;
   spawnKind?: AgentChatSpawnKind;
   /**
+   * For a `peer` only: true when a person took it over or moved it out, false
+   * when it was started that way. Absent from an older host (`spawnTakeoverMark`).
+   */
+  reportingTakenOver?: boolean;
+  /**
    * Host-computed count of settled same-lane nested subagents (including
    * grandchildren flattened to this root parent, stopping below any non-root
    * DAEX Lead) when a compact session list omits settled nested subagents

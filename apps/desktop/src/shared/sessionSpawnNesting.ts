@@ -20,7 +20,8 @@ import { parseForeignCallerSessionId } from "./runtimeClientNames";
  * sessions) of a parent CHAT are filed under that parent in the by-lane Work
  * list: they leave the top-level rows, the parent row carries one mark for
  * them (`nestedSubagentMark`), and the parent's actions pane lists them
- * (`filedSubagentsOf`). Peers stay top-level. This module is the one filing
+ * (`filedSubagentsOf`). Peers stay top-level, except in a DAEX Lead's crew:
+ * everything the crew starts stays under the Lead (`crewLeadIdOf`). This module is the one filing
  * rule desktop and the iOS mirror consult so a demote, a
  * quiet-parent pull-up, or a grandchild flatten cannot disagree across
  * surfaces.
@@ -39,6 +40,7 @@ export type SpawnNestingSession = Pick<
   | "laneId"
   | "spawnKind"
   | "orchestrationParentSessionId"
+  | "reportingTakenOver"
   | "chatSessionId"
   | "status"
   | "runtimeState"
@@ -110,6 +112,27 @@ export function spawnReportingTakenOver(
 ): boolean {
   return session.spawnKind === "peer"
     && (session.reportingTakenOver ?? (parentLive && Boolean(session.subagentTakeoverPromptShownAt)));
+}
+
+/**
+ * What a list row says about that takeover. Only a peer carries it, and always
+ * with a value: a row without one comes from an older host, which can't say
+ * whether a person took the chat out.
+ */
+export function spawnTakeoverMark(
+  session: Parameters<typeof spawnReportingTakenOver>[0],
+): Pick<TerminalSessionSummary, "reportingTakenOver"> {
+  return session.spawnKind === "peer" ? { reportingTakenOver: spawnReportingTakenOver(session) } : {};
+}
+
+/**
+ * Whether a session still belongs with the chat that started it, for display
+ * only: a subagent, or a peer nobody took out by hand. A peer reports to
+ * nobody either way.
+ */
+export function staysWithSpawner(session: Pick<TerminalSessionSummary, "spawnKind" | "reportingTakenOver">): boolean {
+  return session.spawnKind === "subagent"
+    || (session.spawnKind === "peer" && session.reportingTakenOver === false);
 }
 
 export { isChatToolType } from "./types/sessions";
@@ -223,6 +246,30 @@ function immediateSubagentParentId<T extends SpawnNestingSession>(
 }
 
 /**
+ * The Lead whose crew `session` belongs to: the first Lead up its chain of
+ * parents, across lanes and machines, at any depth. Null when a person took a
+ * chat on the way out, or when the chain leaves the listed sessions: the row
+ * then stands on its own, never hidden.
+ */
+export function crewLeadIdOf<T extends SpawnNestingSession>(
+  session: T,
+  lookup: (id: string) => T | undefined,
+  isLead: (session: T) => boolean = isLeadSession,
+): string | null {
+  const seen = new Set<string>([session.id]);
+  let current = session;
+  while (staysWithSpawner(current)) {
+    const rawId = current.orchestrationParentSessionId?.trim() ?? "";
+    const parent = lookup(rawId) ?? lookup(unwrapParentSessionId(rawId) ?? "");
+    if (!parent || seen.has(parent.id) || parent.archivedAt) return null;
+    if (isLead(parent) && isChatToolType(parent.toolType)) return parent.id;
+    seen.add(parent.id);
+    current = parent;
+  }
+  return null;
+}
+
+/**
  * Walk through parents that themselves nest until a session that stays
  * top-level or an ancestor matched by `shouldStopAt` (e.g. a DAEX Lead that
  * owns its own subtree even when quiet/nested). Cycles refuse to nest rather
@@ -304,16 +351,25 @@ export function indexNestedSubagents<T extends SpawnNestingSession>(
 
   const nestUnderImmediate = new Map<string, string>();
   for (const session of sessions) {
-    if (session.spawnKind !== "subagent") continue;
+    if (!staysWithSpawner(session)) continue;
     // Active Leads render on the top Leads shelf and own their own subtree, so
     // they must not tuck under their spawner.
     if (isActiveEffectiveLead(session)) continue;
-    const parentId = immediateSubagentParentId(session, localById, parentSessions, isLead);
-    if (!parentId) continue;
-    const parent = lookupParent(parentId);
-    if (!parent) continue;
-    if (isQuietParent(parent, nowMs) && isNotDone(session, nowMs)) continue;
-    nestUnderImmediate.set(session.id, parentId);
+    const holds = (parentId: string | null): parentId is string => {
+      const parent = parentId ? lookupParent(parentId) : undefined;
+      return parent != null
+        // An archived row leaves the list: what it started must not leave with it.
+        && !(parent.archivedAt && !session.archivedAt)
+        && !(isQuietParent(parent, nowMs) && isNotDone(session, nowMs));
+    };
+    const spawnerId = immediateSubagentParentId(session, localById, parentSessions, isLead);
+    if (holds(spawnerId)) {
+      nestUnderImmediate.set(session.id, spawnerId);
+      continue;
+    }
+    // Its own spawner doesn't file it (a peer, another lane, or a quiet spawner): the Lead above does.
+    const leadId = crewLeadIdOf(session, lookupParent, isLead);
+    if (holds(leadId)) nestUnderImmediate.set(session.id, leadId);
   }
 
   // Multi-level quiet-parent pull-up: prune top-down (shallowest ancestor depth

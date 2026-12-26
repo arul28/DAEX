@@ -108,6 +108,12 @@ export function buildChatLaunchSessionRow(
   const title = snapshot.title?.trim() || snapshot.prompt.displayText?.trim() || snapshot.prompt.text.trim() || "New chat";
   const effectiveWorkGroup = pendingWorkGroup ? pendingWorkGroup.workGroup : snapshot.workGroup;
   const failed = snapshot.phase === "failed";
+  const parentId = snapshot.orchestrationParentSessionId?.trim() || null;
+  const asks = !parentId ? null
+    : failed ? "Setup failed. Open the chat to try again."
+    : snapshot.cloud?.signIn ? "Setup waits for a sign-in. Open the chat to finish it."
+    : snapshot.cloud?.approvalUrl ? "Setup waits for your approval. Open the chat to approve it."
+    : null;
   return {
     id: snapshot.sessionId ?? snapshot.launchId,
     laneId: snapshot.laneId,
@@ -136,6 +142,11 @@ export function buildChatLaunchSessionRow(
     chatSessionId: null,
     ...(snapshot.modelId ? { modelId: snapshot.modelId as TerminalSessionSummary["modelId"] } : {}),
     ...(effectiveWorkGroup ? { workGroup: effectiveWorkGroup } : {}),
+    ...(parentId ? { orchestrationParentSessionId: parentId, ...(snapshot.spawnKind ? { spawnKind: snapshot.spawnKind } : {}) } : {}),
+    // Nobody can have taken over a chat that isn't there yet.
+    ...(parentId && snapshot.spawnKind === "peer" ? { reportingTakenOver: false } : {}),
+    // Folded under its Lead, a setup that stopped shows only through the Lead: it asks for the person there.
+    ...(asks ? { attentionRequestedAt: snapshot.endedAt ?? snapshot.updatedAt, attentionMessage: asks } : {}),
   };
 }
 

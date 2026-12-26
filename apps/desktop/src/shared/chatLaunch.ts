@@ -207,6 +207,23 @@ function copyChatSetting<K extends keyof ChatLaunchChatSettings>(
 }
 
 /**
+ * Who started the launch's chat, as the finished chat will carry it: from its
+ * create args, or from the grant a DAEX Cloud launch carries instead
+ * (`withCloudParentGrant` moves it there). `madeBy` is not it: a chat can
+ * start another that does not report to it.
+ */
+function chatLaunchLineage(launch: ChatLaunchArgs): Pick<ChatLaunchSnapshot, "orchestrationParentSessionId" | "spawnKind"> {
+  const grant = (launch as { parentGrant?: { parentSessionId?: unknown; spawnKind?: unknown } | null }).parentGrant;
+  const create = launch.chat?.create;
+  const own = create?.orchestrationParentSessionId?.trim();
+  const parent = own || (typeof grant?.parentSessionId === "string" ? grant.parentSessionId.trim() : "");
+  if (!parent) return {};
+  // A grant that names no kind makes a subagent, as the computer reads it (`readCloudParentGrant`).
+  const kind = own ? create?.spawnKind ?? null : grant?.spawnKind === "peer" ? "peer" : "subagent";
+  return { orchestrationParentSessionId: parent, spawnKind: kind };
+}
+
+/**
  * The one constructor for a launch's first snapshot. The host builds it in
  * `start`; a client builds the identical optimistic copy before the host
  * answers, so the two never disagree about title, prompt, or stages.
@@ -250,6 +267,7 @@ export function createChatLaunchSnapshot(args: {
     },
     modelId: launch.modelId ?? chat?.create.modelId ?? null,
     ...(workGroup ? { workGroup } : {}),
+    ...(kind === "chat" ? chatLaunchLineage(launch) : {}),
     chatSettings: chat ? chatLaunchChatSettings(chat.create) : null,
     phase: "running",
     stages: [

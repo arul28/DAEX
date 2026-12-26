@@ -1,4 +1,4 @@
-import type { AgentChatContextAttachment, AgentChatCreateArgs, AgentChatSendArgs, AgentChatFileRef } from "./chat";
+import type { AgentChatContextAttachment, AgentChatCreateArgs, AgentChatSendArgs, AgentChatFileRef, AgentChatSpawnKind } from "./chat";
 import type { LaneEnvInitStep } from "./config";
 import type { LaneJiraIssue } from "./jira";
 import type { LaneCreator, LaneGitHubIssue, LaneLinearIssue } from "./lanes";
@@ -311,6 +311,13 @@ export type ChatLaunchSnapshot = {
   modelId: string | null;
   /** Workstream Group assigned to this launch's chat, so its booting row renders in the right group immediately. */
   workGroup?: SessionWorkGroup | null;
+  /**
+   * The chat that started this launch and the kind of that link, as the new
+   * chat will carry them, so its row sits under its Lead from the first frame.
+   * Absent when nobody did, or on a launch from an older brain.
+   */
+  orchestrationParentSessionId?: string | null;
+  spawnKind?: AgentChatSpawnKind | null;
   /**
    * What the person picked at Send besides the model (effort, Fast,
    * permissions), so every client shows it while the chat is set up, after a

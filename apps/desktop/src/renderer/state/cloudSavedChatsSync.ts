@@ -17,7 +17,7 @@ import { isRuntimeTransportTimeoutError } from "../../shared/runtimeErrors";
 import { sessionTurnLive } from "../../shared/sessionStatusPresentation";
 import { wokenMachineConnectWaitMs } from "../../shared/wokenMachine";
 import { isCloudMacInstanceId } from "../../shared/cloudMac";
-import { projectStateKeyForBinding, rootAppStoreApi, surfaceStoresForProjectKey } from "./appStore";
+import { projectStateKeyForBinding, rootAppStoreApi, surfaceStoresForProjectKey, type CrossMachineMachineLanes } from "./appStore";
 import {
   adeCloudCloudComputersNow,
   adeCloudInstanceIdForMachine,
@@ -64,6 +64,73 @@ import { prRowKey, savedLanePrs } from "./savedPullRequests";
 import { BRAND } from "../../shared/brand";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
 import { scoutsByChatId } from "./botsStore";
+
+/**
+ * Slices holding a computer's saved chats that no live read has replaced yet.
+ * A computer that wakes reads connected before its first list arrives: until
+ * then its saved rows stay, or they would leave the list and come back. By
+ * slice: when a read first found its computer awake, null while it rests.
+ */
+const slicesAwaitingLiveRead = new Map<string, number | null>();
+/** A list that hasn't come by then won't: the computer no longer has this project, say. */
+const LIVE_READ_WAIT_MS = 60_000;
+/** Slices of cloud connections this window lost, kept until the saved chats read lists their rows again. */
+const slicesAwaitingSavedRead = new Set<string>();
+
+/** Keeps a lost cloud connection's rows listed until the next saved chats read. False: no such read can come. */
+export function holdSliceUntilSavedRead(machineId: string): boolean {
+  if (!window.ade?.cloud?.savedChats || !adeCloudEnabled()) return false;
+  slicesAwaitingSavedRead.add(machineId);
+  return true;
+}
+
+const isSliceOfMachineKey = (sliceId: string, machineKey: string | null | undefined): boolean =>
+  sameMachineKey(savedChatsMachineKey(sliceId), machineKey);
+
+/** The slice that shows this connected computer's rows from before it woke, until its own list is read. */
+function sliceAwaitingLiveRead(targetId: string, machineKey: string): CrossMachineMachineLanes | null {
+  const slices = rootAppStoreApi.getState().crossMachineLanesByMachineId;
+  for (const [id, awakeSinceMs] of slicesAwaitingLiveRead) {
+    if (id !== targetId && !isSliceOfMachineKey(id, machineKey)) continue;
+    const slice = slices[id];
+    if (!slice) continue;
+    if (awakeSinceMs == null) slicesAwaitingLiveRead.set(id, Date.now());
+    else if (Date.now() - awakeSinceMs > LIVE_READ_WAIT_MS) continue;
+    return slice;
+  }
+  return null;
+}
+
+/** A machine's own session list landed on its slice: its rows from before it woke go, in the same turn. */
+export function noteLiveMachineRead(machineId: string, machineKey: string | null): void {
+  slicesAwaitingLiveRead.delete(machineId);
+  for (const id of [...slicesAwaitingLiveRead.keys()]) {
+    if (!isSliceOfMachineKey(id, machineKey)) continue;
+    slicesAwaitingLiveRead.delete(id);
+    const store = rootAppStoreApi.getState();
+    const slice = store.crossMachineLanesByMachineId[id];
+    if (!slice) continue;
+    // A saved chat opened from a link stays: the live list may not reach back to it.
+    const hydrated = new Set([...hydratedSavedChatRows.values()].map((entry) => entry.sourceRow.chatId));
+    const sessions = slice.sessions.filter((session) => hydrated.has(session.id));
+    if (sessions.length === 0) store.dropCrossMachineLanes([id]);
+    else store.mergeCrossMachineLanes({ machineId: id, machineName: slice.machineName, sessions });
+  }
+}
+
+/**
+ * A saved row with the start and the note the list showed for it until now. A
+ * computer from before rows carried them says neither, and its last activity
+ * in place of the start would move the row.
+ */
+function withListedFacts(session: TerminalSessionSummary, row: { startedAt?: string | null }, liveId = session.id): TerminalSessionSummary {
+  if (row.startedAt) return session;
+  for (const slice of Object.values(rootAppStoreApi.getState().crossMachineLanesByMachineId)) {
+    const listed = slice.sessions.find((candidate) => candidate.id === session.id || candidate.id === liveId);
+    if (listed) return { ...session, startedAt: listed.startedAt, ...(listed.statusNote ? { statusNote: listed.statusNote } : {}) };
+  }
+  return session;
+}
 
 /** Computers a reach found off the account (contract C2 `not_in_account`): gone, whatever the lists say. */
 const goneMachineKeys = new Set<string>();
@@ -138,6 +205,8 @@ registerAccountOwnedCache("cloud: saved chats sync state", () => {
   hydratedAccountGeneration += 1;
   hydratedSavedChatRows.clear();
   wakeHolds.clear();
+  slicesAwaitingLiveRead.clear();
+  slicesAwaitingSavedRead.clear();
   lastReadAtMs = 0;
   lastReadProjectKey = null;
   forgetFailedReads();
@@ -157,6 +226,8 @@ export type SavedChatsContext = {
   machineKey?: string | null;
   /** The tab's bound project id (used to scope repo-less folders and fallback-match rows without a `projectKey`). */
   projectId?: string | null;
+  /** The connection the tab itself is open on, when it is one. */
+  boundTargetId?: string | null;
   /** False once the window hid, or moved to another project or account: an answer for this read is then dropped. */
   isActive: () => boolean;
 };
@@ -977,6 +1048,23 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
     // Chats written by the fresh server list (`byMachine`), keyed by `lowerMachineKey\0chatId`,
     // so hydrated replay refreshes its cached sourceRow instead of overwriting newer data.
     const listedByMachineAndChat = new Map<string, { machineId: string; row: RoutedSavedChatRow }>();
+    /** This read lists `row` on that slice: a hydrated copy never replaces it, and a click finds its saved copy. */
+    const noteListed = (machineId: string, pinKey: string | null, machineKey: string, row: RoutedSavedChatRow, computerGone: boolean): void => {
+      listedByMachineAndChat.set(`${machineKey.toLowerCase()}\u0000${row.chatId}`, { machineId, row });
+      if (!pinKey) return;
+      nextLocations.push({
+        pinKey,
+        location: {
+          machineKey,
+          readMachineKey: row.savedOnMachineKey ?? row.machineKey,
+          chatId: row.chatId,
+          machineId,
+          computerGone,
+          row,
+          sourceRow: row.sourceRow ?? row,
+        },
+      });
+    };
     for (const [machineKey, machineRows] of byMachine) {
       const { connection, gone, resting, name, laneComputer } = machineFacts.get(machineKey.toLowerCase())!;
       const rows = machineRows.filter((row) => {
@@ -1006,8 +1094,25 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
       }
       showsSavedChats.add(machineKey);
       const first = rows[0]!;
-      // Live: the live list owns this machine. Nothing saved shows.
-      if (liveHere(connection)) continue;
+      // Live: the live list owns this machine, and nothing saved shows once it is read.
+      if (connection && liveHere(connection)) {
+        // The tab's own computer is read into the tab's own list, never into a slice.
+        const held = connection.target.id === context.boundTargetId ? null : sliceAwaitingLiveRead(connection.target.id, machineKey);
+        if (!held) continue;
+        if (isSavedChatsMachineId(held.machineId)) keptSyntheticIds.add(held.machineId);
+        savedSliceIds.add(held.machineId);
+        // Only what this read still lists: a tab switch must not carry another project's rows.
+        const listed = new Set([
+          ...rows.map((row) => row.chatId),
+          ...(overview?.sessions ?? []).filter((row) => sameMachineKey(row.machineKey, machineKey)).map((row) => savedTerminalSession(row).id),
+        ]);
+        const kept = held.sessions.filter((session) => !session.cloudSavedCopy || listed.has(session.id));
+        if (kept.length !== held.sessions.length) {
+          store.mergeCrossMachineLanes({ machineId: held.machineId, machineName: held.machineName, sessions: kept });
+        }
+        for (const row of rows) noteListed(held.machineId, held.binding?.key ?? null, machineKey, row, gone);
+        continue;
+      }
       const machineId = connection?.target.id ?? `${SAVED_CHATS_MACHINE_PREFIX}${machineKey}`;
       const previous = store.crossMachineLanesByMachineId[machineId] ?? null;
       if (!connection) keptSyntheticIds.add(machineId);
@@ -1023,7 +1128,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
         const name = row.laneId ? laneNow.get(row.laneId)?.trim() : null;
         return name && name !== row.laneName ? { ...row, laneName: name } : row;
       };
-      const sessions = rows.map((row) => savedChatSession(current(row), gone, resting));
+      const sessions = rows.map((row) => withListedFacts(savedChatSession(current(row), gone, resting), row));
       const retained = (previous?.sessions ?? []).filter((session) => !session.cloudSavedCopy && !rows.some((row) => row.chatId === session.id));
       // A deleted computer's lanes are only its chats: a lane none of them is on
       // any more (its chats were deleted) leaves, instead of staying for good.
@@ -1052,6 +1157,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
       }
       savedSliceIds.add(machineId);
       chatSliceIds.add(machineId);
+      slicesAwaitingLiveRead.set(machineId, null);
       store.mergeCrossMachineLanes({
         machineId,
         machineName,
@@ -1065,21 +1171,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
         sessions: [...retained, ...sessions],
         error: null,
       });
-      for (const row of rows) {
-        listedByMachineAndChat.set(`${machineKey.toLowerCase()}\u0000${row.chatId}`, { machineId, row });
-        nextLocations.push({
-          pinKey: binding.key,
-          location: {
-            machineKey,
-            readMachineKey: row.savedOnMachineKey ?? row.machineKey,
-            chatId: row.chatId,
-            machineId,
-            computerGone: gone,
-            row,
-            sourceRow: row.sourceRow ?? row,
-          },
-        });
-      }
+      for (const row of rows) noteListed(machineId, binding.key, machineKey, row, gone);
     }
     // A lane computer of this project that is asleep or not connected here,
     // with no saved chat: its lane still belongs in the list, as a normal row.
@@ -1271,7 +1363,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
         online: false,
         ...(terminalComputerGone ? { computerGone: true } : {}),
         lanes,
-        sessions: [...priorSessions, ...rows.map(savedTerminalSession)],
+        sessions: [...priorSessions, ...rows.map((row) => withListedFacts(savedTerminalSession(row), row, row.sessionId))],
         error: null,
       });
     }
@@ -1476,7 +1568,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
           nextLanes.push(lane);
           needsMerge = true;
         }
-        const session = savedChatSession(item.routed, computerGone, resting);
+        const session = withListedFacts(savedChatSession(item.routed, computerGone, resting), item.routed);
         replayedSessions.push(session);
         const priorSession = existingSlice?.sessions.find((s) => s.id === session.id);
         if (!priorSession || priorSession.status !== session.status) {
@@ -1582,6 +1674,11 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
         error: slice.error ?? null,
       });
     }
+    // Rows of a connection this window lost, held until now: this read listed them again, or they are gone.
+    for (const machineId of slicesAwaitingSavedRead) {
+      if (current[machineId] && !context.connections.some((connection) => connection.target.id === machineId)) emptied.push(machineId);
+    }
+    slicesAwaitingSavedRead.clear();
     if (emptied.length) store.dropCrossMachineLanes(emptied);
     forgetChangesBefore(startTick);
     // The list shows what could be read. The rest (older chats, or the project's lanes) comes with the next try.

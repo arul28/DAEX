@@ -13,6 +13,7 @@ import {
   markCloudWakeForSend,
   noteCloudConnectionStates,
   noteCloudSavedChatsDeleted,
+  noteLiveMachineRead,
   patchCloudSavedChatRows,
   refreshCloudSavedChats,
   routedSavedChatMachineKey,
@@ -333,6 +334,38 @@ describe("the pull requests the account knows of a resting lane", () => {
     const relinked = await read([lane("key-deleted", [pull])]);
     expect(relinked[DELETED_MACHINE_ID]!.prs).toMatchObject([{ id: "row-7", chatSessionIds: ["chat-deleted"] }]);
     expect(relinked[DELETED_MACHINE_ID]!.prs[0]!.dismissedChatSessionIds).toBeUndefined();
+  });
+});
+
+describe("a computer that wakes", () => {
+  it("keeps its saved rows until its own list is read, never past that, and never for the tab's own computer", async () => {
+    const read = (boundTargetId?: string) => refreshCloudSavedChats({
+      projectKey: "repo-key",
+      isActive: () => true,
+      boundTargetId,
+      connections: [["target-asleep", "key-asleep"], ["target-back", "key-deleted"]].map(([id, machineKey]) => ({
+        target: { id, name: id, hostname: null, pairedMachine: { machineKey } },
+        state: "connected",
+        projects: [{ projectId: "proj", rootPath: "/repo", displayName: "repo" }],
+      })) as never,
+    });
+    const listed = (machineId: string) => useAppStore.getState().crossMachineLanesByMachineId[machineId]?.sessions.map((session) => session.id) ?? [];
+
+    // Connected, its list still on the way: a read in that window leaves the rows.
+    useAppStore.getState().setCrossMachineMachinesOnline(["target-asleep"]);
+    await read();
+    await read();
+    expect([listed("target-asleep"), listed(DELETED_MACHINE_ID)]).toEqual([["chat-asleep"], ["chat-deleted"]]);
+
+    // Its list landed under its connection: the copy from before leaves with it, and stays away.
+    noteLiveMachineRead("target-back", "key-deleted");
+    expect(listed(DELETED_MACHINE_ID)).toEqual([]);
+    await read();
+    expect([listed("target-asleep"), listed(DELETED_MACHINE_ID)]).toEqual([["chat-asleep"], []]);
+
+    // The tab's own computer lists in the tab itself: nothing would ever replace its rows here.
+    await read("target-asleep");
+    expect(listed("target-asleep")).toEqual([]);
   });
 });
 

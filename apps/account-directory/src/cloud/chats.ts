@@ -29,6 +29,7 @@ import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, pageCursorOf, pageCurso
 import { inList, projectKeysOf } from "./repositoryAddresses";
 import { lastLaneSizes, type PreloadedKeptLanes } from "./lanesWithoutComputer";
 import { macReaches } from "./macSwitch";
+import { normalizeSessionStatusNote } from "../../../desktop/src/shared/sessionStatusNote";
 import { payPromoQuietly } from "./promoCodes";
 import type { CloudProvider } from "./provider";
 import { rewardAfterCloudChat } from "./referrals";
@@ -157,7 +158,7 @@ async function accountBytes(env: CloudEnv, userId: string): Promise<number> {
 }
 
 /** The row's text fields and their lengths; the others are checked on their own. */
-type RowTextKey = Exclude<keyof CloudChatRowInput, "settings" | "laneColor" | "settledAt" | "pinned" | "snoozedUntil" | "workGroup" | "lead" | "parentKnown">;
+type RowTextKey = Exclude<keyof CloudChatRowInput, "settings" | "laneColor" | "settledAt" | "pinned" | "snoozedUntil" | "workGroup" | "lead" | "startedAt" | "statusNote" | "reportingTakenOver" | "parentKnown">;
 const SUMMARY_LIMITS: Record<RowTextKey, number> = {
   title: 300,
   laneId: 160,
@@ -178,6 +179,11 @@ const SUMMARY_LIMITS: Record<RowTextKey, number> = {
 export function isoTimeOf(value: unknown): string | null {
   const text = typeof value === "string" ? value.trim().slice(0, 40) : "";
   return text && !Number.isNaN(Date.parse(text)) ? text : null;
+}
+
+/** The status note in a saved row, checked and capped (`normalizeSessionStatusNote`); null when it says there is none, undefined when it says nothing. */
+function statusNoteOf(value: unknown): string | null | undefined {
+  return value === null ? null : typeof value === "string" ? normalizeSessionStatusNote(value) : undefined;
 }
 
 function readRowInput(value: unknown): CloudChatRowInput | null {
@@ -228,6 +234,9 @@ function readRowInput(value: unknown): CloudChatRowInput | null {
       : {}),
     workGroup: cloudWorkGroupOf(record.workGroup),
     lead: cloudSessionLeadOf(record.lead),
+    startedAt: isoTimeOf(record.startedAt),
+    statusNote: statusNoteOf(record.statusNote),
+    ...(typeof record.reportingTakenOver === "boolean" ? { reportingTakenOver: record.reportingTakenOver } : {}),
   };
 }
 
@@ -344,11 +353,15 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
   const lastActivityMs = rowInput.lastActivityAt ? Date.parse(rowInput.lastActivityAt) : null;
   const pending = await pendingValuesAtSave(env, keys, computer, { userId, machineKey, sessionId: chatId, lastActivityMs, saysGroup: rowInput.workGroup !== undefined }, now);
   const { settledAt: editedSettle, ...edited } = pending.values;
-  // An older computer says nothing about the group or the Lead role: the copy keeps what it has.
+  // An older computer says nothing about the group, the Lead role, the start or the note: the copy keeps what it has.
   const keepsGroup = rowInput.workGroup === undefined && !pending.groupEnded;
-  const held = existing && (keepsGroup || rowInput.lead === undefined) ? await openSummary(keys, existing) : null;
+  const held = existing && (keepsGroup || rowInput.lead === undefined || !rowInput.startedAt || rowInput.statusNote === undefined)
+    ? await openSummary(keys, existing)
+    : null;
   const workGroup = keepsGroup ? cloudWorkGroupOf(held?.workGroup) : rowInput.workGroup;
   const lead = rowInput.lead === undefined ? cloudSessionLeadOf(held?.lead) : rowInput.lead;
+  const startedAt = rowInput.startedAt ?? isoTimeOf(held?.startedAt);
+  const statusNote = rowInput.statusNote === undefined ? statusNoteOf(held?.statusNote) : rowInput.statusNote;
   const summary = await sealText(keys.aes, summaryAad(userId, sealKey, chatId), encoder.encode(JSON.stringify({
     title: row.title,
     laneName: row.laneName,
@@ -365,6 +378,9 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
     ...(rowInput.snoozedUntil ? { snoozedUntil: rowInput.snoozedUntil } : {}),
     ...(workGroup !== undefined ? { workGroup } : {}),
     ...(lead !== undefined ? { lead } : {}),
+    ...(startedAt ? { startedAt } : {}),
+    ...(statusNote ? { statusNote } : {}),
+    ...(rowInput.reportingTakenOver !== undefined ? { reportingTakenOver: rowInput.reportingTakenOver } : {}),
     ...edited,
   })));
   const settledAt = editedSettle !== undefined ? editedSettle : rowInput.settledAt;
@@ -617,6 +633,8 @@ async function noteFirstCloudChat(env: CloudEnv, userId: string, now: number, wa
 export function rowToJson(row: CopyRow, summary: Record<string, unknown> | null): CloudChatRow {
   const workGroup = cloudWorkGroupOf(summary?.workGroup);
   const lead = cloudSessionLeadOf(summary?.lead);
+  const startedAt = isoTimeOf(summary?.startedAt);
+  const statusNote = statusNoteOf(summary?.statusNote);
   const text = (value: unknown): string | null => (typeof value === "string" && value ? value : null);
   return {
     machineKey: row.machine_key,
@@ -640,6 +658,9 @@ export function rowToJson(row: CopyRow, summary: Record<string, unknown> | null)
     snoozedUntil: isoTimeOf(summary?.snoozedUntil),
     ...(workGroup !== undefined ? { workGroup } : {}),
     ...(lead !== undefined ? { lead } : {}),
+    ...(startedAt ? { startedAt } : {}),
+    ...(statusNote ? { statusNote } : {}),
+    ...(typeof summary?.reportingTakenOver === "boolean" ? { reportingTakenOver: summary.reportingTakenOver } : {}),
     lastSeq: row.last_seq,
     updatedAt: row.updated_at,
     parentChatId: row.parent_chat_id ?? null,
