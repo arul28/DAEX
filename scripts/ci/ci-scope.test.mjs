@@ -67,6 +67,37 @@ test("the site builds in packages for direct and shared changes, independent of 
   assert.ok(!shared.includes("build") && !shared.includes("packages"));
 });
 
+test("a server-only change skips the web build unless the client can reach it", () => {
+  const main = "apps/desktop/src/main/";
+  const isolated = main + "server.ts";
+  const dependency = "apps/ade-cli/src/bridge/index.ts";
+  const repo = {
+    [isolated]: "",
+    [dependency]: "",
+    [main + "adapter.ts"]: 'export * from "../../../ade-cli/src/bridge";',
+    [main + "worker.ts"]: "",
+    [main + "raw.ts"]: "",
+    [main + "url.ts"]: "",
+    "apps/desktop/src/renderer/client.ts": [
+      'import "../main/adapter";', 'import(`../main/worker?worker`);',
+      'import raw from "../main/raw.ts?raw";', 'import url from "../main/url.ts?url";',
+    ].join("\n"),
+    "apps/desktop/vite.webclient.config.ts": "",
+    "docs/note.md": "",
+  };
+  const skips = (...files) => plan(files, {
+    files: Object.keys(repo), read: (file) => repo[file], durationsOf: () => new Map(),
+  }).skip;
+  const skip = skips(isolated, "docs/note.md");
+  assert.ok(skip.includes("build-webclient"));
+  assert.ok(!skip.includes("build") && !skip.includes("typecheck"));
+  for (const change of [
+    [dependency], [main + "adapter.ts"], [main + "worker.ts"], [main + "raw.ts"], [main + "url.ts"],
+    [isolated, "apps/desktop/vite.webclient.config.ts"],
+    [main + "deleted.ts"], [main + "old.ts", isolated],
+  ]) assert.ok(!skips(...change).includes("build-webclient"), change.join(", "));
+});
+
 test("even an unscoped PR runs every check but leaves cache writes to main", () => {
   assert.deepEqual(fullPlan().skip, []);
   assert.deepEqual(fullPlan({ warmCaches: false }), { ...fullPlan(), skip: ["install"] });
