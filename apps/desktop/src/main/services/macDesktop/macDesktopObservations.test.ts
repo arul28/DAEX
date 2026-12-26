@@ -397,12 +397,14 @@ it("waits on the selected window and blocking dialogs across the desktop action 
   };
   let snapshot: Record<string, unknown> = orders;
   const published: MacDesktopObservation[] = [];
-  const service = createMacDesktopInput({
+  const deps = {
+    platform: "darwin",
     now: Date.now,
     requireDisplay: () => observation("screen").display,
     ensureProvider: async () => ({
       // A native display-wide wait would find the other window.
       input: async () => ({ ok: true, stalledApps: ["Orders"] }),
+      listWindows: async () => snapshot.windows,
       observe: async ({ windowId }: { windowId?: number }) => {
         if (windowId === 404) throw new Error("WINDOW_NOT_FOUND");
         return snapshot;
@@ -411,7 +413,8 @@ it("waits on the selected window and blocking dialogs across the desktop action 
     observations: { remember: (value: MacDesktopObservation) => published.push(value) },
     ownership: { touchDisplay() {}, reconcileWindows() {} },
     emit() {},
-  } as unknown as MacDesktopInputDeps);
+  } as unknown as MacDesktopInputDeps;
+  const service = createMacDesktopInput(deps);
   const domain = buildMacDesktopDomainService({
     macDesktopService: { wait: service.wait, getStatus: async () => ({ supported: true }) },
   } as unknown as MacDesktopActionRuntime)!;
@@ -432,10 +435,29 @@ it("waits on the selected window and blocking dialogs across the desktop action 
     await expect(wait({ gone: "Saving" })).resolves.toMatchObject({ ok: false });
     await expect(wait({ text: "Other" })).resolves.toMatchObject({ ok: false });
   }
-  for (const incomplete of [{ truncated: true }, { stalledApps: ["Orders"] }, { elements: [] }, { windows: [] }]) {
+  for (const incomplete of [{ truncated: true }, { stalledApps: ["Orders"] }, { elements: [] }, { windows: [] },
+    { warnings: ["An unreadable sheet"] }, { windows: [...orders.windows, { id: 44, sheetOf: 42 }] },
+    { windows: [...orders.windows, { id: 46, bundleId: "com.apple.appkit.xpc.openAndSavePanelService" }] }]) {
     snapshot = { ...orders, ...incomplete };
     await expect(wait({ gone: "Ready" })).resolves.toMatchObject({ ok: false });
   }
   snapshot = orders;
   await expect(domain.wait({ laneId: target.laneId, gone: "Ready", timeoutMs: 0 })).resolves.toMatchObject({ ok: false });
+  // The Linux helper can assign a label to the first overlapping X window
+  // in one process. A non-overlapping label is still safe to use.
+  deps.platform = "linux";
+  const frame = { x: 0, y: 20, width: 500, height: 300 };
+  snapshot = {
+    display: { width: frame.width, height: frame.height, bounds: { x: 0, y: 0, width: 1920, height: 1080 } },
+    windows: [{ id: 42, pid: 7, frame }, { id: 43, pid: 7, frame: { ...frame, x: 350 } }],
+    elements: [{ windowId: 42, pid: 7, title: "Pending", center: { x: 420, y: 50 } },
+      { windowId: 42, pid: 7, title: "Packed", center: { x: 40, y: 50 } }],
+  };
+  await expect(wait({ text: "Pending" })).resolves.toMatchObject({ ok: false });
+  await expect(wait({ gone: "Ready" })).resolves.toMatchObject({ ok: false });
+  await expect(wait({ text: "Packed" })).resolves.toMatchObject({ ok: true });
+  snapshot.windows = [{ id: 42, pid: 7, frame }];
+  await expect(wait({ gone: "Ready" })).resolves.toMatchObject({ ok: true });
+  snapshot.windows = [{ id: 42, pid: 7, frame: { ...frame, x: -40 } }];
+  await expect(wait({ gone: "Ready" })).resolves.toMatchObject({ ok: false });
 });

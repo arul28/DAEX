@@ -423,6 +423,51 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
     deps.emit({ type: "observation", laneId, observation });
   }
 
+  /** Only consult the full window list before a would-be success. The scoped
+   * observation intentionally omits peer windows and their contents. */
+  async function windowWaitUncertainty(
+    observation: MacDesktopObservation,
+    target: MacDesktopWindow,
+    scope: Set<number>,
+    hit: MacDesktopElement | null,
+  ): Promise<string | null> {
+    const linux = deps.platform === "linux";
+    if (!linux && (deps.platform !== "darwin" || hit)) return null;
+    const windows = await (await deps.ensureProvider()).listWindows({ laneId: observation.laneId });
+    const current = windows.find((win) => win.id === target.id && win.pid === target.pid);
+    if (!current || current.minimized) return "The selected window is no longer visible.";
+    if (!linux) {
+      // An Open/Save service can run in a different process. Its presence
+      // is not proof that its controls belong to the requested window.
+      const missing = windows.some((w) => !w.minimized && !scope.has(w.id) && (
+        (w.sheetOf != null && scope.has(w.sheetOf)) || (w.pid === target.pid && w.layer === 8)
+        || w.bundleId?.startsWith("com.apple.appkit.xpc.openAndSavePanelService")));
+      return missing ? "A dialog is outside this read. Wait on its window ID directly." : null;
+    }
+    // Linux maps AT-SPI elements by centre point and process. Two windows
+    // of the same process can therefore claim the same label.
+    const f = target.frame;
+    if (current.frame.x !== f.x || current.frame.y !== f.y
+      || current.frame.width !== f.width || current.frame.height !== f.height) {
+      return "The selected window moved during the read.";
+    }
+    // display.width/height can describe just the window crop.
+    const bounds = observation.display.bounds;
+    if (!hit && (!bounds || f.x < bounds.x || f.y < bounds.y || f.x + f.width > bounds.x + bounds.width
+      || f.y + f.height > bounds.y + bounds.height)) {
+      return "Move the selected window fully onto the display before checking absence.";
+    }
+    if (hit && hit.pid && target.pid && hit.pid !== target.pid) return "The label belongs to another process.";
+    const ambiguous = windows.some((w) => {
+      if (w.id === target.id || w.minimized || (w.pid && target.pid && w.pid !== target.pid && (!hit || hit.pid))) return false;
+      const b = w.frame;
+      if (hit) return hit.center.x >= b.x && hit.center.x < b.x + b.width
+        && hit.center.y >= b.y && hit.center.y < b.y + b.height;
+      return f.x < b.x + b.width && b.x < f.x + f.width && f.y < b.y + b.height && b.y < f.y + f.height;
+    });
+    return ambiguous ? "Overlapping windows make the label ambiguous. Separate them before waiting." : null;
+  }
+
   const globalPoint = (laneId: string, x: number, y: number, local = false) => {
     const display = deps.requireDisplay(laneId);
     const { x: left, y: top } = display.origin ?? { x: 0, y: 0 };
@@ -1518,14 +1563,18 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
           const hit = needle ? elements.find((el) =>
             [el.title, el.label, el.value, el.identifier].some((name) => name?.toLowerCase().includes(needle))) : null;
           // Missing or incomplete accessibility data cannot establish absence.
-          const complete = elements.length > 0 && !observation.truncated && !observation.truncatedReason
-            && !observation.stalledApps?.length;
-          const ok = !!target && (title ? !!target.title?.toLowerCase().includes(title)
-            : text ? !!hit : complete && !hit);
+          const complete = !observation.truncated && !observation.truncatedReason
+            && !observation.stalledApps?.length && !observation.warnings?.length
+            && new Set(elements.map((el) => el.windowId)).size === scope.size;
+          const met = title ? target?.title?.toLowerCase().includes(title) : text ? !!hit : complete && !hit;
+          const uncertain = target && met && !title
+            ? await windowWaitUncertainty(observation, target, scope, hit ?? null) : null;
+          const ok = !!target && !!met && !uncertain;
           const remainingMs = deadlineMs - now();
           if (ok || remainingMs <= 0) {
             publishObservation(observation, windowId);
             const reason = !target ? "The selected window was not observed."
+              : uncertain ? uncertain
               : gone && !complete ? "An incomplete or empty accessibility read cannot confirm absence."
               : "The condition was not met in the selected window before timeout.";
             return { ok, waitedMs: Math.max(0, now() - startedMs), matched: ok ? hit ?? null : null, observation,
@@ -1580,14 +1629,14 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
       const matchedIndex = typeof reply.resolvedIndex === "number" ? reply.resolvedIndex : null;
       // Older native helpers may return success after a partial display walk.
       const incomplete = !args.text?.trim() && !args.windowTitle?.trim() && !!args.gone?.trim()
-        && (reply.truncatedReason === "timeout" || reply.truncatedReason === "stalled"
+        && (reply.truncated === true || !!reply.truncatedReason
           || (Array.isArray(reply.stalledApps) && reply.stalledApps.length > 0));
       return {
         // The driver answers `ok` itself: a `gone` or `windowTitle` wait
         // succeeds with no element, so an index is evidence of a match rather
         // than the definition of success.
         ok: reply.ok === true && !incomplete,
-        ...(incomplete ? { reason: "An incomplete accessibility read cannot confirm absence." } : {}),
+        ...(incomplete ? { reason: "A partial display read cannot confirm absence. Narrow the wait with --window." } : {}),
         waitedMs: Math.max(0, now() - startedMs),
         matched: matchedIndex != null
           ? observation.elements.find((element) => element.index === matchedIndex) ?? null

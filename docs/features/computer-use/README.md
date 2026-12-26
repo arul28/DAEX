@@ -95,9 +95,13 @@ and stores a validated risk score per step.
   `{ ok, outcome, completedCount, failedStep, observation }`. Compact `--diff`
   strips unchanged trees (98–99% smaller); `--full` opts out.
   With `daex screen batch --window <id>` and `daex screen wait --window <id>`,
-  a text wait checks the selected window and its blocking Mac dialogs. A title
-  wait checks the selected window itself. A missing window,
-  an empty accessibility tree or an incomplete read cannot confirm `--gone`.
+  a text wait checks the selected window's accessibility observation. A title
+  wait checks the selected window itself. Mac text checks include attached
+  sheets and app-modal panels from the same process. Target a separate system
+  panel by its own window ID. On Linux, move the window fully on screen and
+  separate overlapping windows of the same app if a match is ambiguous.
+  A missing window, empty tree or reported partial read cannot confirm `--gone`.
+  This checks text exposed to accessibility. Verify saved data separately.
 - **Event-driven `settle` & fast mobile capture:** `built_in_browser.settle` and
   `app_control.settle` (also usable as `{"action":"settle"}` in `batch`) wait on
   DOM mutations, paint frames, and pending network; `apple snapshot --no-screenshot`,
