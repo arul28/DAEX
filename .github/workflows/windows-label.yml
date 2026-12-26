@@ -9,21 +9,23 @@ name: Windows label
 
 on:
   pull_request:
-    types: [labeled]
+    types: [labeled, synchronize]
     branches: [main]
 
 permissions:
   contents: read
 
 # One group per pull request and label: another label added during a run
-# does not cancel it, and adding `windows` again restarts it.
+# does not cancel it. A new push cancels the old label run because CI
+# runs the matrix itself when the push saw the label. An unlabeled push
+# must not cancel a label added to the same head just after that push.
 concurrency:
-  group: windows-label-${{ github.event.pull_request.number }}-${{ github.event.label.name }}
+  group: windows-label-${{ github.event.pull_request.number }}-${{ github.event.label.name || (contains(github.event.pull_request.labels.*.name, 'windows') && 'windows') || github.run_id }}
   cancel-in-progress: true
 
 jobs:
   windows-label:
-    if: github.event.label.name == 'windows' && github.event.pull_request.state == 'open'
+    if: github.event.action == 'labeled' && github.event.label.name == 'windows' && github.event.pull_request.state == 'open'
     # The called job asks for actions: write (its cache prune, which runs only
     # on main); a caller must grant at least that or the call fails.
     permissions:
