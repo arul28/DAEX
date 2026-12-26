@@ -318,7 +318,7 @@ describe("Antigravity chats", () => {
       await vi.waitFor(() => expect(ofType("done").length).toBe(before + 1), { timeout: 10_000 });
       return ofType("done").at(-1)!;
     };
-    return { service, ofType, prompts, turn };
+    return { agent, service, ofType, prompts, turn };
   }
 
   it("runs a call allowed for the chat without a card, and asks for every other call", async () => {
@@ -406,6 +406,49 @@ describe("Antigravity chats", () => {
     expect(ofType("pending_input_resolved").filter((event) => event.itemId === childCall))
       .toEqual([expect.objectContaining({ resolution: "cancelled", answers: { __closed: "timed_out" } })]);
     expect(answered).toEqual(["main-call"]);
+  });
+
+  // The start that heard the question is replaced, so nothing hears agy stop waiting on it.
+  it("refuses a late answer on a question that a replaced start passed on, and saves no grant", async () => {
+    const childCall = "0f3c2a1b-1111-4222-8333-444455556666:call-1";
+    const ask = {
+      sessionId: "agy-1",
+      toolCall: { toolCallId: childCall, title: "run_command", kind: "execute", rawInput: { CommandLine: "npm test" } },
+      options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }],
+    };
+    const { agent, service, ofType, turn } = open();
+    const { id: sessionId } = await service.createSession({
+      laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon", modelId: "antigravity/gemini-4-neon", acpPermissionMode: "default",
+    });
+    await turn(sessionId, "one");
+    const reopened: Array<() => void> = [];
+    const answer = { result: { sessionId: "agy-1", configOptions: [modelOption] } };
+    for (const method of ["session/load", "session/resume"]) {
+      agent.on(method, () => new Promise((resolve) => { reopened.push(() => resolve(answer)); }));
+    }
+    await service.updateSession({ sessionId, acpPermissionMode: "auto-edit" });
+    const first = service.sendMessage({ sessionId, text: "two" }).catch(() => undefined);
+    await vi.waitFor(() => expect(reopened).toHaveLength(1));
+    let answered: unknown = null;
+    void agent.callClient("session/request_permission", ask).then((value) => { answered = value; });
+    await service.restartSession({ sessionId, stopFirst: true });
+    reopened[0]!();
+    await first;
+    // The next start gets the question. The message itself waits behind the card.
+    void service.sendMessage({ sessionId, text: "three" }).catch(() => undefined);
+    await vi.waitFor(() => expect(reopened).toHaveLength(2));
+    reopened[1]!();
+    await vi.waitFor(() => expect(ofType("approval_request")).toHaveLength(1));
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 61_000);
+    try {
+      await expect(service.respondToInput({ sessionId, itemId: childCall, decision: "accept_for_session" })).rejects.toThrow("timed out");
+    } finally { now.mockRestore(); }
+    expect(ofType("pending_input_resolved").map((event) => event.answers)).toEqual([{ __closed: "timed_out" }]);
+    await vi.waitFor(() => expect(answered).toEqual({ outcome: { outcome: "cancelled" } }));
+    // The same command asks again: no grant was saved.
+    void agent.callClient("session/request_permission", { ...ask, toolCall: { ...ask.toolCall, toolCallId: "main-call" } });
+    await vi.waitFor(() => expect(ofType("approval_request")).toHaveLength(2));
+    await service.respondToInput({ sessionId, itemId: "main-call", decision: "decline" });
   });
 
   it("runs a read in plan mode without a card, except when the host's policy asks", async () => {

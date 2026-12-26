@@ -10,11 +10,14 @@ import type { PendingInputRequest } from "./types";
  * a client reads it against the host's time (`hostClock.ts`), never its own.
  *
  * It only draws the time. The agent's own word closes the card
- * (`AcpDialect.childQuestions`), never a timer in DAEX.
+ * (`AcpDialect.childQuestions`), never a timer in DAEX. Only a card whose
+ * runtime was replaced cannot hear it: there, an answer after the limit is refused.
  */
 export const PENDING_INPUT_TIME_LIMIT_KEY = "timeLimit" as const;
 /** `answers.__closed` of a receipt whose agent stopped waiting. An older client reads "Cancelled". */
 export const PENDING_INPUT_TIMED_OUT = "timed_out" as const;
+/** What a late answer is told, on every device. */
+export const PENDING_INPUT_TIMED_OUT_REFUSAL = "This request timed out before it was answered. Ask the agent to request permission again.";
 /** The last part of the wait, which the card shows in the warning color. */
 export const TIME_LIMIT_ENDING_MS = 15_000;
 

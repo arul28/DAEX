@@ -1,5 +1,5 @@
 import { APPLE_PLAN_CLOSED_ANSWER_KEY, APPLE_PLAN_REPLACED, readApplePlanCard } from "../../../shared/applePlan";
-import { closedAsTimedOut, PENDING_INPUT_TIMED_OUT, PENDING_INPUT_TIME_LIMIT_KEY, type PendingInputTimeLimit } from "../../../shared/pendingInputTimeLimit";
+import { closedAsTimedOut, PENDING_INPUT_TIMED_OUT, PENDING_INPUT_TIMED_OUT_REFUSAL, PENDING_INPUT_TIME_LIMIT_KEY, readPendingInputTimeLimit, type PendingInputTimeLimit } from "../../../shared/pendingInputTimeLimit";
 import { DAEX_ENV_MIRROR_KEY, applyDaexEnvAliases, daexEnvCopies, withDaexEnvAliases } from "../../../shared/envAliases";
 import {
   buildMirroredChildPendingRequest,
@@ -7875,6 +7875,8 @@ type ManagedChatSession = {
   sessionApprovalGrants?: Set<string>;
   localPendingInputs: Map<string, {
     request: PendingInputRequest;
+    /** The ACP runtime that waits for the answer. Only it can say that the agent stopped waiting. */
+    acpRuntime?: AcpRuntime;
     resolve: (response: {
       decision?: AgentChatApprovalDecision;
       answers?: Record<string, string | string[]>;
@@ -48799,21 +48801,21 @@ export function createAgentChatService(args: {
   /**
    * The agent itself stopped waiting on this request (`AcpDialect.childQuestions`).
    * Its card closes now, with its waiter, so a later click can send nothing and
-   * save no grant for the chat. Matched by tool call too: a replaced runtime
-   * counts its request ids from the same start as the live one.
+   * save no grant for the chat. Only the runtime that asked closes its card:
+   * each one counts its request ids from the same start.
    */
   const closeAcpCardNobodyWaitsOn = (
     managed: ManagedChatSession,
-    asked: { requestId: string; toolCallId: string | undefined },
+    runtime: AcpRuntime,
+    requestId: string,
     outcome: "timed_out" | "dropped",
   ): void => {
     const parked = parkedAcpPermissions.get(managed);
     if (parked) {
-      parkedAcpPermissions.set(managed, parked.filter(({ pending }) =>
-        pending.requestId !== asked.requestId || pending.toolCall.toolCallId !== asked.toolCallId));
+      parkedAcpPermissions.set(managed, parked.filter(({ from, pending }) => from !== runtime || pending.requestId !== requestId));
     }
-    for (const [itemId, { request }] of [...managed.localPendingInputs]) {
-      if (request.source !== "acp" || request.requestId !== asked.requestId || request.itemId !== asked.toolCallId) continue;
+    for (const [itemId, { request, acpRuntime }] of [...managed.localPendingInputs]) {
+      if (acpRuntime !== runtime || request.requestId !== requestId) continue;
       logger.info("agent_chat.acp_card_agent_stopped_waiting", {
         sessionId: managed.session.id,
         provider: managed.session.provider,
@@ -49153,8 +49155,18 @@ export function createAgentChatService(args: {
     let answered = false;
     managed.localPendingInputs.set(cardItemId, {
       request,
-      // Neither DAEX nor the agent would remember it: the receipt says it was allowed once.
-      decide: (decision) => (decision === "accept_for_session" && !canRememberForChat ? "accept" : decision),
+      acpRuntime: from,
+      decide: (decision) => {
+        // A replaced runtime no longer hears the agent stop waiting, so here
+        // the time decides: a late answer must not save a grant.
+        const limit = managed.runtime !== from ? readPendingInputTimeLimit(request) : null;
+        if (limit && Date.now() - limit.askedAtMs > limit.waitsMs) {
+          cancelLocalPendingInput(managed, cardItemId, { timedOut: true });
+          throw new AdeExpectedError(PENDING_INPUT_TIMED_OUT_REFUSAL, "user");
+        }
+        // Neither DAEX nor the agent would remember it: the receipt says it was allowed once.
+        return decision === "accept_for_session" && !canRememberForChat ? "accept" : decision;
+      },
       resolve: (response) => {
         // The agent holds one JSON-RPC request open against this card, so it
         // must be answered exactly once whichever drain site got here first.
@@ -49589,9 +49601,9 @@ export function createAgentChatService(args: {
           if (!runtime) return { action: "cancel" };
           return answerAcpElicitation(managed, runtime, request, signal);
         },
-        onPermissionSettled: (runtime, requestId, outcome, toolCallId) => {
+        onPermissionSettled: (runtime, requestId, outcome) => {
           runtime?.openPermissionIds.delete(requestId);
-          if (outcome === "timed_out" || outcome === "dropped") closeAcpCardNobodyWaitsOn(managed, { requestId, toolCallId }, outcome);
+          if (runtime && (outcome === "timed_out" || outcome === "dropped")) closeAcpCardNobodyWaitsOn(managed, runtime, requestId, outcome);
         },
         onSlashCommands: (runtime, commands) => {
           if (!runtime || managed.runtime !== runtime) return;
@@ -103239,7 +103251,7 @@ export function createAgentChatService(args: {
       // The agent went on without this answer, and the card already says so. A
       // late click must not add a second outcome, or read as taken.
       endLoadedWait(managed, itemId);
-      throw new AdeExpectedError("This request timed out before it was answered. Ask the agent to request permission again.", "user");
+      throw new AdeExpectedError(PENDING_INPUT_TIMED_OUT_REFUSAL, "user");
     }
     if (isCopilotRecoveryCard(request)) {
       // The message this card held did not outlive the restart, so its answer

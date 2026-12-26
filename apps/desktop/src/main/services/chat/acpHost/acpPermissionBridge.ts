@@ -161,8 +161,8 @@ export type AcpPendingPermission = {
 export type AcpPermissionBridgeCallbacks = {
   /** Raise a card. The bridge is waiting for `select` or `cancel`. */
   onPermissionRequested: (pending: AcpPendingPermission) => void;
-  /** The request settled. Drop the card. Request ids start again with each bridge; the tool call says which card. */
-  onPermissionSettled: (requestId: string, outcome: AcpPermissionOutcome, toolCallId?: string) => void;
+  /** The request settled. Drop the card. Request ids start again with each bridge. */
+  onPermissionSettled: (requestId: string, outcome: AcpPermissionOutcome) => void;
 };
 
 /**
@@ -179,11 +179,11 @@ export type AcpPermissionBridge = {
   /** Reject every open request. Call this when the connection goes away. */
   rejectAll(reason: string): void;
   /**
-   * The agent said that it no longer waits on the open request about this tool
-   * call. Nothing is sent: the agent has moved on, and Antigravity reads a
+   * The agent said something about this tool call. When it is about an open
+   * request, `readOutcome` says whether the agent no longer waits on it. Nothing is sent: the agent has moved on, and Antigravity reads a
    * `cancelled` answer as a refusal, which stops the whole subagent.
    */
-  stoppedWaiting(toolCallId: string, outcome: "timed_out" | "dropped"): void;
+  stoppedWaiting(toolCallId: string, readOutcome: () => "timed_out" | "dropped" | null): void;
   /** Open request ids, oldest first. Diagnostics and tests. */
   openRequestIds(): string[];
   /** Current turn id stamped onto new requests. */
@@ -322,12 +322,14 @@ export function createAcpPermissionBridge(args: CreateAcpPermissionBridgeArgs): 
         args.callbacks.onPermissionSettled(requestId, "closed");
       }
     },
-    stoppedWaiting: (toolCallId, outcome) => {
+    stoppedWaiting: (toolCallId, readOutcome) => {
       for (const [requestId, entry] of [...open.entries()]) {
         if (entry.toolCallId !== toolCallId || entry.settled) continue;
+        const outcome = readOutcome();
+        if (!outcome) return;
         entry.settled = true;
         open.delete(requestId);
-        args.callbacks.onPermissionSettled(requestId, outcome, toolCallId);
+        args.callbacks.onPermissionSettled(requestId, outcome);
       }
     },
     openRequestIds: () => [...open.keys()],

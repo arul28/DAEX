@@ -386,7 +386,7 @@ always did.
   (`shared/pendingInputTimeLimit.ts`), set from the dialect
   (`AcpDialect.childQuestions`). `askedAtMs` is the host's clock. A client reads
   it against the host's time, never its own: `hostClock.ts` (iPhone
-  `WorkHostClock`) learns it from the live events and from `capturedAt` on a
+  `WorkHostClock`) learns it when a card comes live and from `capturedAt` on a
   history read or a `chat_subscribe` snapshot. So a reload, a second device or
   a computer with a wrong clock still shows the right rest.
   Either clock can be set meanwhile, so an estimate that nothing confirmed for
@@ -401,7 +401,9 @@ always did.
   `pending_input_resolved` `cancelled` with `answers.__closed: "timed_out"`, and
   reads `timedOut`. An older client reads "Cancelled". An answer that comes
   later, from any device or `daex chat respond`, is refused: it sends nothing,
-  saves no "for this chat" grant, and adds no second receipt.
+  saves no "for this chat" grant, and adds no second receipt. A card whose
+  runtime was replaced cannot hear the agent, so an answer after the limit
+  closes it as timed out and is refused the same way.
 - **After that** the card softens in place, with the chip `timedOut`, the line
   `stoppedWaiting`, and the buttons `askToRetry` and `dismiss`. Ask to retry
   sends a short message as the person (`askToRetryMessage`), into the running

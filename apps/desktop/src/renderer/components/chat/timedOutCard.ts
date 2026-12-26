@@ -24,6 +24,8 @@ const subscribe = (listener: () => void): (() => void) => {
   return () => { listeners.delete(listener); };
 };
 const peek = (): ReadonlyMap<string, true | string> => closedHere;
+const NONE: ReadonlyMap<string, true | string> = new Map();
+const peekNone = (): ReadonlyMap<string, true | string> => NONE;
 
 export type TimedOutCard = { itemId: string; request: PendingInputRequest; error: string | null };
 
@@ -34,7 +36,9 @@ export function useTimedOutCard(sessionId: string | null, entries: readonly Deri
   /** Closes the card at once and sends; a message that did not go out brings it back with the reason. */
   retry: (send: (request: PendingInputRequest) => Promise<string | null>) => void;
 } {
-  const closed = useSyncExternalStore(subscribe, peek, peek);
+  // A chat without such a card is not drawn again when another chat's card closes.
+  const read = entries?.some((entry) => entry.timedOut) ? peek : peekNone;
+  const closed = useSyncExternalStore(subscribe, read, read);
   const card = useMemo((): TimedOutCard | null => {
     if (!sessionId) return null;
     const entry = entries?.findLast((candidate) => candidate.timedOut && closed.get(cardKey(sessionId, candidate.itemId)) !== true);

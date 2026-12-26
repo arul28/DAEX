@@ -1,9 +1,11 @@
+import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
+
 /**
  * What time it is on the computer a chat runs on, as well as this window can
  * tell. Another device's clock can be minutes off, so a card's time limit is
  * read against the host's clock, not ours.
  *
- * Every stamp the host sends (a live event, a history read) is already in the
+ * Every stamp the host sends (with a live card, or a history read) is already in the
  * past when it arrives, so the smallest difference ever seen is the nearest to
  * the truth: a stamp from long ago, or a slow line, only makes it larger. But
  * either clock can be set while the window is open, so an estimate that nothing
@@ -40,3 +42,5 @@ export function subscribeHostClock(listener: () => void): () => void {
   listeners.add(listener);
   return () => { listeners.delete(listener); };
 }
+
+registerAccountOwnedCache("hostClock", () => offsetBySession.clear());

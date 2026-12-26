@@ -151,7 +151,7 @@ function AgentCardComposerBody({
   const close = timedOut?.onDismiss ?? decline;
   const onKeyDown = cardEscapeHandler({ responding: !timedOut && busyId != null, onDecline: close });
   const limit = readPendingInputTimeLimit(request);
-  const time = useCardTimeLimit(limit, sessionId);
+  const time = useCardTimeLimit(timedOut ? null : limit, sessionId);
 
   let body: ReactNode = null;
   if (timedOut) {

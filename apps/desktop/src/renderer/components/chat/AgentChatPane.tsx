@@ -14502,7 +14502,8 @@ function AgentChatPaneContent({
     }
 
     for (const [sessionId, sessionQueue] of queuedBySession) {
-      noteHostTime(sessionId, sessionQueue.at(-1)?.timestamp);
+      // Only a card reads the host's clock, and it needs it when it comes.
+      if (sessionQueue.some(({ event }) => event.type === "approval_request")) noteHostTime(sessionId, sessionQueue.at(-1)?.timestamp);
       const sessionEvents = eventsBySessionRef.current[sessionId] ?? [];
       if (quiet) {
         const kind = classifyLiveEventBatch(sessionEvents, sessionQueue);

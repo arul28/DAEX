@@ -145,7 +145,7 @@ export type AcpRuntimeCoordinatorCallbacks<TSteer> = {
   onEvents: (runtime: AcpRuntimeState<TSteer> | null, events: AgentChatEvent[]) => void;
   /** Never before the runtime exists: an early request waits for it. */
   onPermissionRequested: (runtime: AcpRuntimeState<TSteer>, pending: AcpPendingPermission) => void;
-  onPermissionSettled: (runtime: AcpRuntimeState<TSteer> | null, requestId: string, outcome: AcpPermissionOutcome, toolCallId?: string) => void;
+  onPermissionSettled: (runtime: AcpRuntimeState<TSteer> | null, requestId: string, outcome: AcpPermissionOutcome) => void;
   /** Absent: every `elicitation/create` is cancelled. */
   onElicitationRequested?: (
     runtime: AcpRuntimeState<TSteer> | null,
@@ -677,10 +677,10 @@ export async function createAcpRuntime<TSteer>(
           if (runtime) args.callbacks.onPermissionRequested(runtime, pending);
           else earlyPermissions.push(pending);
         },
-        onPermissionSettled: (requestId, outcome, toolCallId) => {
+        onPermissionSettled: (requestId, outcome) => {
           const early = earlyPermissions.findIndex((pending) => pending.requestId === requestId);
           if (early >= 0) earlyPermissions.splice(early, 1);
-          args.callbacks.onPermissionSettled(runtime, requestId, outcome, toolCallId);
+          args.callbacks.onPermissionSettled(runtime, requestId, outcome);
         },
         ...(args.callbacks.onElicitationRequested
           ? {

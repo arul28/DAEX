@@ -17,7 +17,7 @@ import { hostClockOffsetMs, subscribeHostClock } from "./hostClock";
  */
 export function useCardTimeLimit(limit: PendingInputTimeLimit | null, sessionId: string | null | undefined): { goneMs: number; ending: boolean } {
   const [mountedAtMs] = useState(Date.now);
-  const offsetMs = useSyncExternalStore(subscribeHostClock, () => hostClockOffsetMs(sessionId));
+  const offsetMs = useSyncExternalStore(subscribeHostClock, () => (limit ? hostClockOffsetMs(sessionId) : 0));
   const goneMs = limit ? Math.min(limit.waitsMs, Math.max(0, mountedAtMs - offsetMs - limit.askedAtMs)) : 0;
   /** On this window's clock. */
   const endingAtMs = limit ? mountedAtMs + limit.waitsMs - goneMs - TIME_LIMIT_ENDING_MS : null;
