@@ -7,7 +7,7 @@ import { removeCursorMcpPlugin } from "../mcp/cursorMcpPluginDir";
 import { DEFAULT_PROCESS_REGISTRY_LIVENESS_WINDOW_MS, type ProcessRegistryService } from "../runtime/processRegistryService";
 import { RESTART_RESUME_MAX_AGE_MS } from "../../../shared/chatAutoResume";
 import { chatToolProvider, isChatToolType, isLiveChatToolType } from "../../../shared/sessionSpawnNesting";
-import { createSettleLifecycleWriter } from "./settleLifecycleWriter";
+import { createSettleLifecycleWriter, isLeadSql, settledAtSql } from "./settleLifecycleWriter";
 import { createAgentShellCleanup } from "./agentShellCleanup";
 import {
   normalizeSettledCursor,
@@ -51,10 +51,13 @@ import {
   type SessionWorkGroup,
   type WorkGroupSummary,
 } from "../../../shared/workGroups";
+import { AdeExpectedError } from "../../../shared/expectedError";
 import {
   normalizeSessionLeadConfig,
   parseSessionLeadConfigJson,
   serializeSessionLeadConfig,
+  withoutLeadSettleAndSnooze,
+  LEAD_STAYS_OPEN_MESSAGE,
   type SessionLeadConfig,
 } from "../../../shared/lead";
 import {
@@ -183,7 +186,7 @@ const SESSION_COLUMNS = `
   s.started_at as startedAt,
   s.ended_at as endedAt,
   s.archived_at as archivedAt,
-  s.settled_at as settledAt,
+  ${settledAtSql("s")} as settledAt,
   s.status_note as statusNote,
   s.work_group_json as workGroupJson,
   s.lead_json as leadJson,
@@ -668,6 +671,37 @@ export function createSessionService({
     });
   };
 
+  /** The Leads among `ids`: these never settle or snooze. */
+  const leadIdsAmong = (ids: readonly string[]): Set<string> => {
+    if (!ids.length) return new Set();
+    const rows = db.all<{ id: string; leadJson: string | null }>(
+      `select id, lead_json as leadJson from terminal_sessions where lead_json is not null and id in (${ids.map(() => "?").join(", ")})`,
+      [...ids],
+    );
+    return new Set(rows.filter((row) => parseSessionLeadConfigJson(row.leadJson)).map((row) => row.id));
+  };
+
+  const refuseForLead = (sessionId: string): void => {
+    if (leadIdsAmong([sessionId.trim()]).size > 0) throw new AdeExpectedError(LEAD_STAYS_OPEN_MESSAGE, "user");
+  };
+
+  /** Takes a settle and a snooze off a Lead's own row. Its crew keeps theirs. */
+  const reopenLead = (sessionId: string): boolean => {
+    const row = db.get<{ marked: number }>(
+      `select 1 as marked from terminal_sessions
+        where id = ? and (settled_at is not null or settle_override = 'settled' or snoozed_until is not null or woke_at is not null)`,
+      [sessionId],
+    );
+    if (!row) return false;
+    writeSettleLifecycle({ intent: { kind: "unsettleDeclared" }, sessionIds: [sessionId] });
+    db.run(
+      "update terminal_sessions set snoozed_until = null, snoozed_at = null, woke_at = null, woke_reason = null where id = ?",
+      [sessionId],
+    );
+    emitChanged({ sessionId, reason: "meta-updated" });
+    return true;
+  };
+
   type ParsedWorkGroupRow = {
     id: string;
     group: SessionWorkGroup;
@@ -1104,7 +1138,7 @@ export function createSessionService({
         resumeMetadata = null;
       }
     }
-    return {
+    return withoutLeadSettleAndSnooze({
       ...summaryRow,
       tracked: row.tracked === 1,
       pinned: row.pinned === 1,
@@ -1150,7 +1184,7 @@ export function createSessionService({
       ...(isTrackedAgentCliToolType(toolType) ? lineage : {}),
       // A CLI has no takeover: a peer was started as one.
       ...(isTrackedAgentCliToolType(toolType) && lineage.spawnKind === "peer" ? { reportingTakenOver: false } : {}),
-    };
+    });
   };
 
   const mapClaudeSessionRow = (row: ClaudeSessionRow): ClaudeSessionPointer => ({
@@ -1328,8 +1362,9 @@ export function createSessionService({
             s.id,
             s.lane_id,
             1,
-            case when trim(coalesce(s.lead_json, '')) != '' then 1 else 0 end,
+            case when ${isLeadSql("s")} then 1 else 0 end,
             case
+              when ${isLeadSql("s")} then 0
               when (
                 s.settled_at is not null
                 and coalesce(s.settle_override, '') != 'active'
@@ -1341,6 +1376,7 @@ export function createSessionService({
               else 0
             end,
             case
+              when ${isLeadSql("s")} then 0
               when (
                 s.settled_at is not null
                 and coalesce(s.settle_override, '') != 'active'
@@ -1370,9 +1406,10 @@ export function createSessionService({
               then 1
               else 0
             end,
-            case when trim(coalesce(c.lead_json, '')) != '' then 1 else 0 end,
+            case when ${isLeadSql("c")} then 1 else 0 end,
             d.root_quiet,
             case
+              when ${isLeadSql("c")} then 0
               when (
                 c.settled_at is not null
                 and coalesce(c.settle_override, '') != 'active'
@@ -1388,7 +1425,7 @@ export function createSessionService({
                 and coalesce(c.settle_override, '') != 'active'
                 and c.attention_requested_at is null
                 and coalesce(c.attention_source, '') != 'provider_structured'
-                and not (coalesce(c.pinned, 0) = 1 and trim(coalesce(c.lead_json, '')) != '')
+                and not (${isLeadSql("c")})
               then 1
               else 0
             end,
@@ -1411,6 +1448,7 @@ export function createSessionService({
               (d.parent_quiet = 1 or d.root_quiet = 1)
               and (
                 c.settled_at is null
+                or ${isLeadSql("c")}
                 or coalesce(c.settle_override, '') = 'active'
                 or c.attention_requested_at is not null
                 or coalesce(c.attention_source, '') = 'provider_structured'
@@ -1448,7 +1486,7 @@ export function createSessionService({
     coalesce(s.settle_override, '') != 'active'
     and s.attention_requested_at is null
     and coalesce(s.attention_source, '') != 'provider_structured'
-    and not (coalesce(s.pinned, 0) = 1 and trim(coalesce(s.lead_json, '')) != '')
+    and not (${isLeadSql("s")})
     and exists (
       select 1
       from session_spawn_lineage sl
@@ -1578,7 +1616,7 @@ export function createSessionService({
     };
     const settledExtraWhere = (extraWhere: string[]): string[] => [
       ...extraWhere,
-      "s.settled_at is not null",
+      `s.settled_at is not null and not (${isLeadSql("s")})`,
       ...(rollUpSettledSubagents ? [SETTLED_NESTED_SUBAGENT_EXCLUSION_SQL] : []),
       ...settledCursorFilter.clauses,
     ];
@@ -1619,7 +1657,7 @@ export function createSessionService({
       // entire Work page. Select by activity before LIMIT, then present the
       // chosen rows in the usual newest-created order.
       const unsettled = queryRows(
-        [...extraWhere, "s.settled_at is null"], extraParams, effectiveLimit,
+        [...extraWhere, `(s.settled_at is null or ${isLeadSql("s")})`], extraParams, effectiveLimit,
         effectiveSettledLimit === null ? undefined : ACTIVITY_ORDER_BY_SQL,
       );
       const settledRoom = effectiveSettledLimit === null
@@ -1896,6 +1934,10 @@ export function createSessionService({
     // reads at once.
     const settleOne = async (id: string): Promise<SettleSessionsOutcome> => {
       const outcome: SettleSessionsOutcome = { settled: [], aborted: [] };
+      if (leadIdsAmong([id]).size > 0) {
+        outcome.aborted.push({ sessionId: id, reason: "lead" });
+        return outcome;
+      }
 
       const revisionBefore = settleLifecycle.readRevision(id);
       const begin = settleLifecycle.settling.begin(id);
@@ -3231,6 +3273,7 @@ export function createSessionService({
     ): boolean {
       const normalized = override == null ? null : normalizeSettleOverride(override);
       const normalizedSource = normalizeSettleSource(source) ?? "user";
+      if (normalized === "settled") refuseForLead(sessionId);
       return mutateSessionMeta(sessionId, (id) => {
         writeSettleLifecycle({
           intent: { kind: "override", value: normalized, source: normalizedSource },
@@ -3244,10 +3287,11 @@ export function createSessionService({
       if (!ids.length) return [];
       const normalized = override == null ? null : normalizeSettleOverride(override);
       const placeholders = ids.map(() => "?").join(", ");
+      const leads = normalized === "settled" ? leadIdsAmong(ids) : null;
       const present = db.all<{ id: string }>(
         `select id from terminal_sessions where id in (${placeholders})`,
         ids,
-      ).map((row) => row.id);
+      ).map((row) => row.id).filter((id) => !leads?.has(id));
       if (!present.length) return [];
       writeSettleLifecycle({
         intent: { kind: "override", value: normalized, source: "user" },
@@ -3561,6 +3605,7 @@ export function createSessionService({
     ): boolean {
       const until = normalizeIsoTimestamp(untilIso);
       if (!until) return false;
+      refuseForLead(sessionId);
       const snoozedAt = normalizeIsoTimestamp(opts.snoozedAt) ?? new Date().toISOString();
       return mutateSessionMeta(sessionId, (id) => {
         db.run(
@@ -3577,17 +3622,18 @@ export function createSessionService({
       });
     },
 
-    /** Bulk snooze; mirrors `settleSessions` and returns the ids it changed. */
+    /** Bulk snooze; mirrors `settleSessions` and returns the ids it changed. A Lead is left out. */
     snoozeSessions(sessionIds: string[], untilIso: string, opts: { snoozedAt?: string } = {}): string[] {
       const until = normalizeIsoTimestamp(untilIso);
       if (!until) return [];
       const ids = normalizeSessionIds(sessionIds);
       if (!ids.length) return [];
       const placeholders = ids.map(() => "?").join(", ");
+      const leads = leadIdsAmong(ids);
       const present = db.all<{ id: string }>(
         `select id from terminal_sessions where id in (${placeholders})`,
         ids,
-      ).map((row) => row.id);
+      ).map((row) => row.id).filter((id) => !leads.has(id));
       if (!present.length) return [];
       const snoozedAt = normalizeIsoTimestamp(opts.snoozedAt) ?? new Date().toISOString();
       db.run(
@@ -3688,6 +3734,11 @@ export function createSessionService({
       const existing = this.get(trimmed);
       if (!existing || existing.archivedAt || !isLiveChatToolType(existing.toolType)) return null;
       writeLeadJson(existing.id, normalized);
+      if (normalized) {
+        // A settle still in its window lands on the new Lead otherwise.
+        settleLifecycle.settling.abort(existing.id, "lead");
+        reopenLead(existing.id);
+      }
       if (Boolean(existing.lead) !== Boolean(normalized)) {
         emitAncestorSubagentCountChanges(existing.id, existing.laneId);
       }
@@ -3714,6 +3765,18 @@ export function createSessionService({
         cleared += 1;
       }
       return cleared;
+    },
+
+    /**
+     * At startup: a Lead settled or snoozed before this rule comes back. Only
+     * chats `runsHere` accepts, as this write syncs to the other machines.
+     */
+    reopenSettledLeads(runsHere: (sessionId: string) => boolean): number {
+      const rows = db.all<{ id: string; leadJson: string }>(
+        `select id, lead_json as leadJson from terminal_sessions
+          where lead_json is not null and (settled_at is not null or settle_override = 'settled' or snoozed_until is not null)`,
+      );
+      return rows.filter((row) => parseSessionLeadConfigJson(row.leadJson) && runsHere(row.id) && reopenLead(row.id)).length;
     },
 
     setWorkGroup(sessionId: string, group: SessionWorkGroup | null): boolean {

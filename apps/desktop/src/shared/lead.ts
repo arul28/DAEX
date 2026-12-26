@@ -8,7 +8,7 @@
  */
 
 import { AdeExpectedError } from "./expectedError";
-import { fallbackLeadAvatarPreset, stableSeedHash } from "./leadAvatarCatalog";
+import { LEAD_AVATAR_CATALOG, fallbackLeadAvatarPreset, stableSeedHash } from "./leadAvatarCatalog";
 
 export {
   DEFAULT_LEAD_DRAFT_AVATAR,
@@ -428,6 +428,62 @@ export function serializeSessionLeadConfig(lead: SessionLeadConfig | null | unde
 
 export function isLeadSession(session: { lead?: SessionLeadConfig | null } | null | undefined): boolean {
   return Boolean(session?.lead);
+}
+
+/** Why a Lead can't be settled or snoozed, in one sentence. */
+export const LEAD_STAYS_OPEN_MESSAGE = "A Lead can't be settled or snoozed. Archive or delete it when it is done.";
+
+/** The settle and snooze a row shows. A Lead has neither, also when an older computer still says so. */
+export function withoutLeadSettleAndSnooze<T extends {
+  lead?: unknown;
+  settledAt?: string | null;
+  settleOverride?: string | null;
+  snoozedUntil?: string | null;
+  snoozedAt?: string | null;
+  wokeAt?: string | null;
+  wokeReason?: string | null;
+}>(session: T): T {
+  if (!session.lead) return session;
+  if (!session.settledAt && session.settleOverride !== "settled" && !session.snoozedUntil && !session.wokeAt) return session;
+  return {
+    ...session,
+    settledAt: null,
+    settleOverride: session.settleOverride === "settled" ? null : session.settleOverride,
+    snoozedUntil: null,
+    snoozedAt: null,
+    wokeAt: null,
+    wokeReason: null,
+  };
+}
+
+/**
+ * The Lead an agent makes, of its own chat or of one it starts: a look from the
+ * catalog, and no drawing owed later, so it spends no helper turn. The role is
+ * all it says: how reports and background wakes reach a Lead stays the default.
+ * What the chat may do is held to its maker like any chat's.
+ */
+export function leadMadeByAgent(raw: unknown): SessionLeadConfig | null {
+  const lead = normalizeSessionLeadConfig(raw);
+  if (!lead) return null;
+  const { definition, color, eyeColor, material, autoUpgradedAt } = lead.avatar;
+  return {
+    ...createDefaultLeadConfig({ promotedAt: lead.promotedAt }),
+    avatar: {
+      definition: LEAD_AVATAR_CATALOG.find((item) => item.spec.id === definition?.id)?.spec
+        ?? fallbackLeadAvatarPreset(lead.promotedAt),
+      color,
+      ...(eyeColor ? { eyeColor } : {}),
+      material,
+      autoUpgradedAt: autoUpgradedAt ?? new Date().toISOString(),
+    },
+  };
+}
+
+/** Create args whose `lead` is an agent's to ask for (`leadMadeByAgent`); an unusable one is dropped. */
+export function withAgentMadeLead<T extends { lead?: unknown }>(create: T): Omit<T, "lead"> & { lead?: SessionLeadConfig } {
+  const { lead: raw, ...rest } = create;
+  const lead = raw == null ? null : leadMadeByAgent(raw);
+  return lead ? { ...rest, lead } : rest;
 }
 
 /** Returns a shallow copy of `create` with any `lead` property stripped. */

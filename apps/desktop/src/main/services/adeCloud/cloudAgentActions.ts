@@ -87,7 +87,7 @@ import {
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { permissionFieldsForLevel, SESSION_PERMISSION_FIELDS, type PermissionLevel } from "../../../shared/permissionLadder";
 import { readRequestedWorkGroup, type SessionWorkGroup } from "../../../shared/workGroups";
-import { withoutLeadConfig } from "../../../shared/lead";
+import { withAgentMadeLead, withoutLeadConfig } from "../../../shared/lead";
 import { getErrorMessage } from "../shared/utils";
 import type { CloudLogger, CloudProvider } from "./cloudProvider";
 import type { CloudApiClient } from "../../../shared/cloudApiClient";
@@ -343,12 +343,13 @@ function withCallerAccess(
 
 /**
  * Normalizes any explicit `workGroup`, strips CLI lineage control flags
- * (`noParent`), and strips `lead` for non-person callers from a cloud launch's
- * `chat.create` payload before storage.
+ * (`noParent`), and holds `lead` to what its caller may ask for (an agent's
+ * plain one, none from an automation) in a cloud launch's `chat.create`
+ * payload before storage.
  */
 function readCloudLaunchCreateWorkGroup(
   rawCreate: ChatLaunchChatArgs["create"],
-  options: { allowLead: boolean },
+  options: { leadBy: "person" | "agent" | "automation" },
 ): {
   create: ChatLaunchChatArgs["create"];
   noParent: boolean;
@@ -361,7 +362,9 @@ function readCloudLaunchCreateWorkGroup(
     ...rest
   } = rawCreate as ChatLaunchChatArgs["create"] & { noParent?: unknown };
   const requestedWorkGroup = readRequestedWorkGroup(rawWorkGroup);
-  const baseCreate: ChatLaunchChatArgs["create"] = options.allowLead ? rest : withoutLeadConfig(rest);
+  const baseCreate: ChatLaunchChatArgs["create"] = options.leadBy === "person"
+    ? rest
+    : options.leadBy === "agent" ? withAgentMadeLead(rest) : withoutLeadConfig(rest);
   return {
     create: {
       ...baseCreate,
@@ -1301,7 +1304,9 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const chatSessionId = approval.by === "agent" ? approval.chatSessionId : null;
       const callerLevel = chatSessionId ? (await deps.approvals?.permissionLevel(chatSessionId)) ?? null : null;
       const createWorkGroup = asked.chat?.create
-        ? readCloudLaunchCreateWorkGroup(asked.chat.create, { allowLead: approval.by === "person" })
+        ? readCloudLaunchCreateWorkGroup(asked.chat.create, {
+          leadBy: approval.by === "person" ? "person" : approval.automation ? "automation" : "agent",
+        })
         : null;
       const launch: ChatLaunchArgs = {
         ...asked,

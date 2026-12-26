@@ -367,7 +367,7 @@ describe("ADE Cloud agent actions: approvals", () => {
     }
   });
 
-  it("strips chat.create.lead for non-person callers, preserves it for person callers, and captures requestedAt before pre-start awaits", async () => {
+  it("keeps a person's chat.create.lead, gives an agent a plain one and an automation none, and captures requestedAt before pre-start awaits", async () => {
     const leadConfig = createDefaultLeadConfig({ seed: "cloud-lead-authz" });
     const makeLaunch = () => ({
       ...laneLaunchArgs,
@@ -387,7 +387,7 @@ describe("ADE Cloud agent actions: approvals", () => {
     await personEnv.actions.lane_launch!({ ...makeLaunch(), approval: person } as never);
     expect(personEnv.starts[0]!.args.chat?.create?.lead).toEqual(leadConfig);
 
-    // Agent, automation, and CLI callers strip `lead` even after approval.
+    // An agent's Lead owes no drawn avatar; an automation's launch is never a Lead.
     for (const nonPerson of [
       agent,
       rule,
@@ -404,7 +404,9 @@ describe("ADE Cloud agent actions: approvals", () => {
         env.externalApprovals!.respond(pending.id, { decision: "accept" });
       }
       await call;
-      expect(env.starts[0]!.args.chat?.create).not.toHaveProperty("lead");
+      const lead = env.starts[0]!.args.chat?.create?.lead as { avatar?: unknown } | undefined;
+      if (nonPerson === rule) expect(lead).toBeUndefined();
+      else expect(lead?.avatar).toMatchObject({ autoUpgradedAt: expect.any(String) });
     }
 
     // `requestedAt` is stamped BEFORE async pre-start awaits (permissionLevel / approval card / planWorkGroup).

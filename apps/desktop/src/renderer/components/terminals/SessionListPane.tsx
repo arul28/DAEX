@@ -2635,6 +2635,7 @@ export const SessionListPane = React.memo(function SessionListPane({
     const localIds = new Set(allSessions.map((session) => session.id));
     return selectedSessions.filter((session) =>
       (localIds.has(session.id) || foreignRowBySessionId.get(session.id)?.binding != null)
+      && !session.lead
       && !session.settledAt
       && sessionStatusBucket(canonicalInputFromSummary(session)) !== "running"
       && !sessionNeedsYou(canonicalInputFromSummary(session)));
@@ -2663,7 +2664,9 @@ export const SessionListPane = React.memo(function SessionListPane({
     }
     for (const machineId of machineIds) requestCrossMachineLanesForMachine(machineId);
   }, [foreignRowBySessionId]);
-  const settleSessions = useCallback(async (sessions: readonly TerminalSessionSummary[]) => {
+  const settleSessions = useCallback(async (asked: readonly TerminalSessionSummary[]) => {
+    // A group or a selection can hold a Lead, which never settles.
+    const sessions = asked.filter((session) => !session.lead);
     const { groups: byMachine, unrouted } = groupByMachine(sessions, resolveSessionRuntimePin);
     if (unrouted.length > 0) {
       console.warn("[SessionListPane] bulk settle skipped rows with no machine", { count: unrouted.length });
@@ -3179,8 +3182,7 @@ export const SessionListPane = React.memo(function SessionListPane({
     workSeenAtBySessionId,
   ]);
 
-  // Partition active (non-archived, non-settled, not snoozed) Leads into the top `WorkLeadsShelf`.
-  // Snoozed, settled and archived Leads stay out of the shelf and flow into their own sections.
+  // Every Lead that isn't archived is on the top `WorkLeadsShelf`: a Lead never settles or snoozes.
   const { activeLeadShelfItems, activeLeadIdSet } = useMemo(() => {
     void optimisticLeadVersion;
     const items: WorkLeadShelfItem[] = [];

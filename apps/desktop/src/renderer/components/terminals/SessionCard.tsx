@@ -2085,7 +2085,7 @@ function SessionCardInner({
           delta: delta
             ? { additions: delta.insertions, deletions: delta.deletions }
             : null,
-          onSettle: onQuickSettle
+          onSettle: onQuickSettle && !session.lead
             ? () => {
                 hoverCard.close();
                 onQuickSettle();

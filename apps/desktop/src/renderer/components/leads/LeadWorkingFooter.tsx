@@ -1,13 +1,15 @@
 import React, { useEffect, useRef, useState } from "react";
 import type { SessionLeadConfig } from "../../../shared/lead";
+import { leadNoteAtRest } from "../../../shared/leadRestLine";
 import { basenameCrossPlatform } from "../../../shared/pathDisplay";
 import { SESSION_TONE_TEXT_CLASS } from "../../../shared/sessionStatusPresentation";
 import { clipWords, ctoLatestStepWords } from "../chat/cto/ctoToolWords";
 import type { ChatWorkLogEntry } from "../chat/chatTranscriptRows";
 import { cn } from "../ui/cn";
 import { LeadAvatar } from "./LeadAvatar";
+import "./leadWorkingFooter.css";
 
-/** What the chat pane knows about a Lead at work; the transcript adds the live step. */
+/** What the chat pane knows about a Lead and its crew; the transcript adds the live step. */
 export type LeadWorkingInfo = {
   lead: SessionLeadConfig;
   seed: string;
@@ -21,6 +23,10 @@ export type LeadWorkingInfo = {
   onlyThreadNote: string | null;
   /** The first child chat that waits for the person, and how many others do. */
   waitingThread: { title: string; others: number; onOpen: () => void } | null;
+  /** The Lead's own turn runs. */
+  leadAtWork: boolean;
+  /** What a Lead waits for while neither it nor its crew works. */
+  waitsFor: string | null;
   onOpenManaging: () => void;
 };
 
@@ -93,18 +99,24 @@ function workingLine({
   subagentLabels,
   threadTitles,
   onlyThreadNote,
-}: Pick<LeadWorkingInfo, "statusNote" | "subagentLabels" | "threadTitles" | "onlyThreadNote"> & {
+  leadAtWork,
+  waitsFor,
+}: Pick<LeadWorkingInfo, "statusNote" | "subagentLabels" | "threadTitles" | "onlyThreadNote" | "leadAtWork" | "waitsFor"> & {
   toolEntries: readonly ChatWorkLogEntry[];
   activity: string | null;
 }): string {
+  if (!leadAtWork && subagentLabels.length + threadTitles.length === 0) {
+    return waitsFor ?? "Waiting for your next message";
+  }
   const step = liveStep(toolEntries);
   if (step && !VAGUE_STEPS.has(step)) return step;
   const said = activity?.trim();
-  return usableNote(statusNote)
+  // Its own line tells of its own turn: while only the crew works, a claim of work is stale.
+  return usableNote(leadAtWork ? statusNote : leadNoteAtRest(statusNote))
     ?? usableNote(onlyThreadNote)
     ?? crewLine(subagentLabels, threadTitles)
     ?? step
-    ?? (said && !VAGUE_ACTIVITY.test(said) ? said : "Thinking…");
+    ?? (said && !VAGUE_ACTIVITY.test(said) ? said : "Thinking").replace(/(?:…|\.{3})$/, "");
 }
 
 /** Quick tool calls would swap the line several times a second; each one stays at least this long. */
@@ -126,9 +138,18 @@ function useSteadyLine(line: string, urgent: boolean): string {
   return now ? line : shown.line;
 }
 
+/** Three dots after the line while work goes on. CSS only: nothing renders, and they keep their width. */
+function WorkingDots() {
+  return (
+    <span aria-hidden className="ade-lead-dots" data-testid="lead-working-dots">
+      <span>.</span><span>.</span><span>.</span>
+    </span>
+  );
+}
+
 /**
- * The last line of a Lead's thread while the Lead or its crew works: its avatar
- * at work and what it does. A click opens the pane that lists its threads, or
+ * The last line of a Lead's thread: its avatar and what it or its crew does,
+ * with moving dots while any of them works, else what the Lead waits for. A click opens the pane that lists its threads, or
  * the one thread that waits for the person; when several wait, the pane.
  */
 export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
@@ -144,6 +165,8 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
   activity: string | null;
 }) {
   const line = useSteadyLine(waitingThread ? crewLabel(waitingThread.title) : workingLine(work), waitingThread != null);
+  const crewAtWork = work.subagentLabels.length + work.threadTitles.length;
+  const atWork = work.leadAtWork || crewAtWork > 0;
   const others = waitingThread?.others ?? 0;
   const ask = others > 0 ? `and ${others} more need you` : "needs you";
   const title = waitingThread
@@ -159,13 +182,17 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
         // The padding is room for the ring of an avatar being drawn: the transcript clips at its edge.
         className="group inline-flex min-w-0 max-w-full items-center gap-2.5 rounded-lg p-1 pr-2 text-left outline-none focus-visible:ring-1 focus-visible:ring-[var(--color-accent)]"
       >
-        <LeadAvatar lead={lead} seed={seed} size={28} state={waitingThread ? "blocked" : "working"} />
+        <LeadAvatar lead={lead} seed={seed} size={28} state={waitingThread ? "blocked" : atWork ? "working" : "waiting"} still={!atWork && !waitingThread} />
         <span
           className="flex min-w-0 text-[length:calc(var(--chat-font-size)*13/14)] text-fg/80 transition-colors group-hover:text-fg"
         >
           <span className="min-w-0 truncate">{line}</span>
           {/* Never clipped: it is what asks the person to act. */}
           {waitingThread ? <span className={cn("shrink-0 whitespace-pre", SESSION_TONE_TEXT_CLASS.amber)}> {ask}</span> : null}
+          {waitingThread && atWork ? (
+            <span className="shrink-0 whitespace-pre">{crewAtWork > 0 ? ` · ${crewAtWork} working` : " · working"}</span>
+          ) : null}
+          {atWork ? <WorkingDots /> : null}
         </span>
       </button>
       {/* Read aloud only when the person must act, not at every step. */}

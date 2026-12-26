@@ -9,6 +9,15 @@ import type { SessionSettleOverride, SessionSettleSource } from "../../../shared
  * unit" invariant is a FILE boundary rather than a pair of offsets inside a
  * 1900-line module.
  */
+/** Whether the `terminal_sessions` row `alias` is a Lead, in SQL. */
+export const isLeadSql = (alias: string): string => `trim(coalesce(${alias}.lead_json, '')) != ''`;
+
+/**
+ * `settled_at` as a reader must take it: a Lead is never settled, also when an
+ * older computer's mark synced here (`withoutLeadSettleAndSnooze` in SQL).
+ */
+export const settledAtSql = (alias: string): string => `case when ${isLeadSql(alias)} then null else ${alias}.settled_at end`;
+
 /** What a settle-lifecycle mutation is asking for. */
 export type SettleLifecycleIntent =
   | { kind: "settle"; settledAt: string; source: SessionSettleSource }

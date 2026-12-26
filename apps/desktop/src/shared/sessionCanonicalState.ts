@@ -505,6 +505,8 @@ export type CanonicalSessionSummaryInput = Omit<
 > & {
   activeBackgroundTaskCount?: number | null;
   activePrWatch?: unknown;
+  /** Set on a Lead, which never reads settled (an older computer may still say so). */
+  lead?: unknown;
 };
 
 /**
@@ -524,8 +526,8 @@ export function canonicalStateFromSummary(
     lastOutputPreview: summary.lastOutputPreview,
     lastActivityAt: summary.lastActivityAt ?? null,
     exitCode: summary.exitCode ?? null,
-    settledAt: summary.settledAt ?? null,
-    settleOverride: summary.settleOverride ?? null,
+    settledAt: summary.lead ? null : summary.settledAt ?? null,
+    settleOverride: summary.lead ? null : summary.settleOverride ?? null,
     attentionRequestedAt: summary.attentionRequestedAt ?? null,
     lastTurnFailedAt: summary.lastTurnFailedAt ?? null,
     backgroundWork: backgroundWorkFromSummary(summary),
@@ -564,6 +566,8 @@ export type SessionSnoozeState = {
   snoozedUntil?: string | null;
   /** ISO instant the snooze was taken; the early-wake comparison baseline. */
   snoozedAt?: string | null;
+  /** Set on a Lead, which is never snoozed (an older computer may still say so). */
+  lead?: unknown;
 };
 
 export type SessionWakeSignals = {
@@ -589,6 +593,7 @@ function parseIsoMs(value: string | null | undefined): number | null {
  * why no scheduler or background watchdog exists for snooze.
  */
 export function isSessionSnoozed(session: SessionSnoozeState, nowMs: number = Date.now()): boolean {
+  if (session.lead) return false;
   const until = parseIsoMs(session.snoozedUntil);
   if (until == null) return false;
   return until > nowMs;

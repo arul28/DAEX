@@ -22,6 +22,7 @@ import {
   startCtoQuietTurn,
   stepCtoQuietTurn,
 } from "./ctoQuietTurn";
+import { leadWakeEndsQuiet, newLeadWakeTurn, stepLeadWakeTurn } from "./leadQuietTurn";
 import { assistantReactionPartId, type AgentChatEvent } from "../../../shared/types/chat";
 
 describe("the CTO's untold reactions", () => {
@@ -194,5 +195,24 @@ describe("silent reaction wakes", () => {
     expect(isDelegationToolName("my_Agent")).toBe(false);
     expect(isDelegationToolName("other_spawnChat")).toBe(false);
     expect(isDelegationToolName("spawnChat", { server: "third-party", tool: "spawnChat" })).toBe(false);
+  });
+});
+
+describe("a Lead's no-reply", () => {
+  it("shows what a Lead writes about news that came after its no-reply, and stays quiet without it", () => {
+    const step = (wake: ReturnType<typeof newLeadWakeTurn>, event: Record<string, unknown>) => stepLeadWakeTurn(wake, event as any, "claude") as any;
+    const command = (status: string, text = "npm test") => ({ type: "command", itemId: text, command: text, status, output: "", cwd: "/" });
+    const wake = newLeadWakeTurn();
+    step(wake, command("running"));
+    step(wake, command("running", "daex chat no-reply"));
+    wake.silent = true;
+    step(wake, command("completed", "daex chat no-reply"));
+    expect(step(wake, { type: "text", text: "Noted." }).metadata?.leadInternal).toBe(true);
+
+    // The tests it started end: that alone shows nothing, its words about them do.
+    step(wake, command("failed"));
+    expect(leadWakeEndsQuiet(wake)).toBe(true);
+    expect(step(wake, { type: "text", text: "The tests fail." }).metadata?.leadInternal).toBeUndefined();
+    expect(leadWakeEndsQuiet(wake)).toBe(false);
   });
 });
