@@ -92,11 +92,11 @@ describe("agentCard wire compatibility", () => {
   // A stray Enter must never delete, whichever provider asks and also from a
   // host too old to say what the ask is about.
   it("starts the keyboard on Allow for a command, and never for one that deletes", () => {
-    const start = (source: string, command: string, recommended = true) => {
+    const start = (source: string, command: string, recommended = true, toolKind?: string) => {
       const request = overTheWire({
         requestId: "r1", source, kind: "approval", description: command,
         questions: [{ id: "decision", question: command, options: [{ label: "Allow", value: "allow", recommended }] }],
-        providerMetadata: { tool: "Bash", input: { command } },
+        providerMetadata: { ...(toolKind ? { toolKind } : { tool: "Bash" }), input: { command } },
       })!;
       return approvalKeyboardStart(request, agentCardForRequest(request)!);
     };
@@ -105,6 +105,8 @@ describe("agentCard wire compatibility", () => {
       expect(start(source, "rm -rf build")).toBe("card");
     }
     expect(start("claude", "npm test", false)).toBeNull();
-    expect(start("claude", "rm -rf build", false)).toBeNull();
+    expect(start("claude", "rm -rf build", false)).toBe("card");
+    // The agent says it deletes, although the words do not.
+    expect(start("acp", "python3 cleanup.py", true, "delete")).toBe("card");
   });
 });

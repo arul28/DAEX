@@ -805,8 +805,9 @@ export function agentCardForRequest(
  */
 export function approvalKeyboardStart(request: Pick<PendingInputRequest, "source" | "questions">, card: AgentCardV1): "allow" | "card" | null {
   if (card.body.kind !== "approve") return null;
+  if (card.body.about?.kind === "delete") return "card";
   if (request.source === "claude" && !request.questions[0]?.options?.some((option) => option.value === "allow" && option.recommended === true)) return null;
-  return card.body.about?.kind === "delete" ? "card" : "allow";
+  return "allow";
 }
 
 /** Who asked on a timed-out card, short enough for a sentence. */
