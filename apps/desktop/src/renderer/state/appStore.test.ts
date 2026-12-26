@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { AttentionItem, AttentionSnapshot } from "../../shared/types";
+import type { AttentionItem, AttentionSnapshot, LaneSummary, ProjectInfo } from "../../shared/types";
 import { activityStore } from "./activityStore";
 import {
   activityBadgeCount,
@@ -384,47 +384,65 @@ describe("appStore", () => {
       expect(state.project?.rootPath).toBe(moved.rootPath);
     });
 
-    it("suppresses transient local-switch refusal in lanesLoadError, retries after switch settles, and strips Electron IPC wrapper on real errors", async () => {
-      const repoB = { rootPath: "/local/repo-b", displayName: "Repo B", baseRef: "main" };
-      useAppStore.setState({
-        openProjectTabRoots: [repoB.rootPath],
-        projectInfoByRoot: { [repoB.rootPath]: repoB as any },
-        lanes: [],
-        laneSnapshots: [],
-        lanesLoadError: null,
-      } as any);
+    it("awaits in-flight local switch across surface stores without sticking lanesLoadError and strips Electron IPC wrapper on real errors", async () => {
+      const repoB: ProjectInfo = { rootPath: "/local/repo-b", displayName: "Repo B", baseRef: "main" };
+      const bindingB = { kind: "local" as const, key: `local:${repoB.rootPath}`, rootPath: repoB.rootPath, displayName: repoB.displayName };
+      const surface = createProjectAppStore(repoB, bindingB);
+      try {
+        surface.setState({ lanes: [], laneSnapshots: [], lanesLoadError: { projectKey: repoB.rootPath, message: "stale error" } });
+        useAppStore.setState({
+          openProjectTabRoots: [repoB.rootPath],
+          projectInfoByRoot: { [repoB.rootPath]: repoB },
+          lanes: [],
+          laneSnapshots: [],
+          lanesLoadError: null,
+        });
 
-      let resolveSwitch!: (project: unknown) => void;
-      const switchDeferred = new Promise((resolve) => { resolveSwitch = resolve; });
-      (window.ade.project.switchToPath as any).mockReturnValueOnce(switchDeferred);
+        let resolveSwitch!: (project: ProjectInfo) => void;
+        const switchDeferred = new Promise<ProjectInfo>((resolve) => { resolveSwitch = resolve; });
+        vi.mocked(window.ade.project.switchToPath).mockReturnValueOnce(switchDeferred);
 
-      // 1) Start a warm local tab switch (sets project/binding synchronously while switchToPath is in flight).
-      const switching = useAppStore.getState().switchProjectToPath(repoB.rootPath, { skipWorktreeGate: true });
+        // 1) Starting a warm local tab switch on rootAppStore clears stale surface lanesLoadError immediately.
+        const switching = useAppStore.getState().switchProjectToPath(`${repoB.rootPath}/`, { skipWorktreeGate: true });
+        expect(selectLanesLoadError(surface.getState())).toBeNull();
 
-      // 2) A lane read racing during the switch gets a transient Electron-wrapped refusal:
-      // must NOT stick lanesLoadError on screen.
-      (window.ade.lanes.list as any).mockRejectedValueOnce(
-        new Error(`Error invoking remote method 'ade.localRuntime.callAction': Error: ${LOCAL_RUNTIME_ROOT_REFUSED_MESSAGE}`),
-      );
-      await useAppStore.getState().refreshLanes({ includeStatus: false });
-      expect(selectLanesLoadError(useAppStore.getState())).toBeNull();
+        // 2) Surface refreshLanes hitting a transient refusal during the switch awaits switch settlement in-loop,
+        // keeping lanesLoading: true (no false empty state) and lanesLoadError: null.
+        const laneB1 = { id: "lane-b1", name: "main" } as LaneSummary;
+        vi.mocked(window.ade.lanes.list)
+          .mockImplementationOnce(async () => {
+            throw new Error(`Error invoking remote method 'ade.localRuntime.callAction': Error: ${LOCAL_RUNTIME_ROOT_REFUSED_MESSAGE}`);
+          })
+          .mockResolvedValue([laneB1]);
 
-      // 3) Once switchToPath settles, the deferred refresh runs and populates lanes cleanly.
-      (window.ade.lanes.list as any).mockResolvedValueOnce([{ id: "lane-b1", name: "main" }]);
-      resolveSwitch(repoB);
-      await switching;
-      await vi.waitFor(() => {
-        expect(useAppStore.getState().lanes.map((lane) => lane.id)).toEqual(["lane-b1"]);
-      });
-      expect(selectLanesLoadError(useAppStore.getState())).toBeNull();
+        let surfaceSettled = false;
+        const surfaceRefresh = surface.getState().refreshLanes({ includeStatus: false }).finally(() => {
+          surfaceSettled = true;
+        });
+        await vi.waitFor(() => expect(vi.mocked(window.ade.lanes.list)).toHaveBeenCalledTimes(1));
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(surfaceSettled).toBe(false);
+        expect(surface.getState().lanesLoading).toBe(true);
+        expect(selectLanesLoadError(surface.getState())).toBeNull();
 
-      // 4) A genuine error outside a local switch strips Electron's IPC wrapper in lanesLoadError.
-      useAppStore.setState({ lanes: [], laneSnapshots: [], lanesLoadError: null });
-      (window.ade.lanes.list as any).mockRejectedValueOnce(
-        new Error("Error invoking remote method 'ade.localRuntime.callAction': Error: Disk I/O failed."),
-      );
-      await expect(useAppStore.getState().refreshLanes({ includeStatus: false })).rejects.toThrow(/Disk I\/O failed/);
-      expect(selectLanesLoadError(useAppStore.getState())).toBe("Disk I/O failed.");
+        // 3) Once switchToPath settles, the surface's in-loop retry completes and populates lanes cleanly.
+        resolveSwitch(repoB);
+        await Promise.all([switching, surfaceRefresh]);
+        expect(surface.getState().lanes.map((lane) => lane.id)).toEqual(["lane-b1"]);
+        expect(selectLanesLoadError(surface.getState())).toBeNull();
+
+        // 4) A genuine error outside a local switch strips Electron's IPC wrapper in lanesLoadError.
+        surface.setState({ lanes: [], laneSnapshots: [], lanesLoadError: null });
+        vi.mocked(window.ade.lanes.list).mockRejectedValueOnce(
+          new Error("Error invoking remote method 'ade.localRuntime.callAction': Error: Disk I/O failed."),
+        );
+        await expect(surface.getState().refreshLanes({ includeStatus: false })).rejects.toThrow(/Disk I\/O failed/);
+        expect(selectLanesLoadError(surface.getState())).toBe("Disk I/O failed.");
+      } finally {
+        releaseProjectAppStore(surface, bindingB);
+        vi.mocked(window.ade.lanes.list).mockResolvedValue([]);
+      }
     });
 
     it("keeps the stale remote surface intact when a reconnect fails", async () => {

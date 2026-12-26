@@ -1460,15 +1460,19 @@ describe("preload Apple device input routing", () => {
     const switchPromise = new Promise((resolve) => { resolveSwitch = resolve; });
     let resolveSecond!: (project: unknown) => void;
     const secondSwitch = new Promise((resolve) => { resolveSecond = resolve; });
+    let rejectBroken!: (error: Error) => void;
+    const brokenSwitch = new Promise((_resolve, reject) => { rejectBroken = reject; });
     const authorized = new Set<string>();
     const order: string[] = [];
     const localRuntimeRoots: string[] = [];
     const localRuntimeRequests: Array<{ domain?: string; action?: string }> = [];
     let unauthorizedCalls = 0;
     const invoke = vi.fn(async (channel: string, arg?: unknown) => {
+      if (channel === IPC.appGetWindowSession) return { windowId: 1, project: null, binding: null };
       if (channel === IPC.projectSwitchToPath) {
         const rootPath = (arg as { rootPath?: string })?.rootPath ?? "";
         order.push(`switch:${rootPath}`);
+        if (rootPath === "/broken") return brokenSwitch;
         authorized.add(rootPath);
         return rootPath === "/next" ? switchPromise : secondSwitch;
       }
@@ -1495,23 +1499,23 @@ describe("preload Apple device input routing", () => {
     await expect(bridge.iosSimulator.deviceList({ installed: true })).resolves.toEqual([]);
     expect(invoke).not.toHaveBeenCalledWith(IPC.lanesList, expect.anything());
     expect(localRuntimeRoots).toEqual(["/next", "/next", "/next"]);
-    expect(localRuntimeRequests).toEqual([
-      { domain: "lane", action: "list" },
-      { domain: "ios_simulator", action: "resolvePreviewMatch" },
-      { domain: "ios_simulator", action: "deviceList" },
-    ]);
-    // Queued rapid switch retries once dispatched; unauthorized roots fail immediately without retry.
+    expect(localRuntimeRequests).toEqual([{ domain: "lane", action: "list" }, { domain: "ios_simulator", action: "resolvePreviewMatch" }, { domain: "ios_simulator", action: "deviceList" }]);
+    // Queued rapid switch: /second refuses before dispatch, retries after dispatch; unauthorized root never retries.
     const secondPending = bridge.project.switchToPath("/second");
     await expect(bridge.lanes.list({}, { kind: "local", key: "local:/unauthorized", rootPath: "/unauthorized", displayName: "Other" })).rejects.toThrow(LOCAL_RUNTIME_ROOT_REFUSED_MESSAGE);
     expect(unauthorizedCalls).toBe(1);
     resolveSwitch({ rootPath: "/next", displayName: "Next", baseRef: "main" });
     await pendingSwitch;
     await expect(listenerReads[1]).resolves.toEqual([]);
+    expect(order.slice(order.indexOf("call:/second"))).toEqual(["call:/second", "call:/unauthorized", "switch:/second", "call:/second"]);
     resolveSecond({ rootPath: "/second", displayName: "Second", baseRef: "main" });
     await secondPending;
+    // Failed switch unblocks awaiting local calls and propagates refusal without hanging.
+    const brokenPending = bridge.project.switchToPath("/broken").catch((error: unknown) => error);
+    rejectBroken(new Error("Missing repo"));
+    await expect(listenerReads[2]).rejects.toThrow(LOCAL_RUNTIME_ROOT_REFUSED_MESSAGE);
+    expect(await brokenPending).toBeInstanceOf(Error);
     unsubscribe();
-    await expect(bridge.lanes.list()).resolves.toEqual([]);
-    expect(localRuntimeRoots).toEqual(["/next", "/next", "/next", "/second", "/second"]);
   });
 
   it("rejects empty project switch paths before updating local runtime binding", async () => {

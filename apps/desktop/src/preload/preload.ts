@@ -140,7 +140,6 @@ import { SENTRY_ENABLED_ARGV } from "../shared/sentry/config";
 import { setBounded } from "../shared/boundedMap";
 import { createKeyedPromiseCache } from "../shared/expiringPromiseCache";
 import { createWindowBindingChanges } from "./windowBindingChanges";
-import { isLocalRuntimeRootRefusal } from "../shared/localRuntimeRootRefusal";
 import type { GitHubIssueTemplateSet } from "../shared/githubIssueTemplates";
 import type { JevAnswers, JevDecideRequest, JevQuestions, JevStatus } from "../shared/types/jev";
 import type {
@@ -2996,61 +2995,11 @@ async function localizeRemoteLanePreviewInfo(
   };
 }
 
-type PendingLocalSwitch = {
-  key: string;
-  dispatched: boolean;
-  whenDispatched: Promise<void>;
-  settled: Promise<"succeeded" | "failed">;
-};
-
-const pendingLocalSwitches = new Map<string, PendingLocalSwitch>();
-
-function normalizeLocalSwitchKey(rootPath: string | null | undefined): string {
-  const trimmed = typeof rootPath === "string" ? rootPath.trim() : "";
-  if (!trimmed) return "";
-  const withoutTrailing = trimmed.replace(/[\\/]+$/, "") || trimmed;
-  return process.platform === "win32"
-    ? withoutTrailing.replace(/\//g, "\\").toLowerCase()
-    : withoutTrailing;
-}
-
-/**
- * Invokes a local-runtime IPC channel for `rootPath`. If main refuses with
- * `LOCAL_RUNTIME_ROOT_REFUSED_MESSAGE` while a local tab switch to that exact
- * root is in flight (e.g. queued behind a previous switch or raced ahead of
- * `IPC.projectSwitchToPath`), waits for the switch to dispatch / settle and
- * retries once instead of surfacing a transient refusal. Refusals for any
- * other root propagate immediately without retry.
- */
-async function invokeLocalRuntime<T>(
+const invokeLocalRuntime = <T>(
   channel: string,
   rootPath: string | null | undefined,
   payload: unknown,
-): Promise<T> {
-  const key = normalizeLocalSwitchKey(rootPath);
-  const switchBefore = key ? pendingLocalSwitches.get(key) ?? null : null;
-  const wasDispatchedBefore = switchBefore?.dispatched === true;
-  try {
-    return (await ipcRenderer.invoke(channel, payload)) as T;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (!key || !isLocalRuntimeRootRefusal(message)) throw error;
-    const switchEntry = pendingLocalSwitches.get(key) ?? switchBefore;
-    if (!switchEntry) throw error;
-    if (!wasDispatchedBefore && !switchEntry.dispatched) {
-      await switchEntry.whenDispatched;
-      try {
-        return (await ipcRenderer.invoke(channel, payload)) as T;
-      } catch (retryError) {
-        const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
-        if (!isLocalRuntimeRootRefusal(retryMessage)) throw retryError;
-      }
-    }
-    const outcome = await switchEntry.settled;
-    if (outcome !== "succeeded") throw error;
-    return (await ipcRenderer.invoke(channel, payload)) as T;
-  }
-}
+): Promise<T> => windowBindingChanges.invokeLocalRuntime<T>(channel, rootPath, payload);
 
 async function callLocalProjectActionIfBound<T>(
   domain: string,
@@ -4744,6 +4693,7 @@ function repollActiveRemoteRuntimeEventsNow(): void {
 // subsystem; the active-binding pump below stays here and shares its helpers.
 const pinnedRuntimeEvents = createPinnedRuntimeEvents({
   ipcRenderer,
+  invokeLocalRuntime,
   toWrappedEvent,
   syncPtyDataSubscriptions: (settleBindingKey) => syncPtyDataSubscriptions(settleBindingKey),
   isPtyDataFilteringConfigured: () => ptyDataSubscriptionsConfigured,
@@ -7371,26 +7321,11 @@ const adeBridge = {
       return runProjectRuntimeTransition(async () => {
         const previousBinding = currentProjectBinding;
         const nextBinding = localProjectBindingForRoot(normalizedRootPath);
-        const switchKey = normalizeLocalSwitchKey(normalizedRootPath);
         // This press replaces every remote open still on its way, and does
         // not wait for them (`abandonPendingRemoteChanges`).
         windowBindingChanges.supersedePendingRemoteOpen();
         windowBindingChanges.abandonPendingRemoteChanges();
-        let markDispatched = () => {};
-        const whenDispatched = new Promise<void>((resolve) => {
-          markDispatched = resolve;
-        });
-        let finishSettled: (outcome: "succeeded" | "failed") => void = () => {};
-        const settled = new Promise<"succeeded" | "failed">((resolve) => {
-          finishSettled = resolve;
-        });
-        const pendingEntry: PendingLocalSwitch = {
-          key: switchKey,
-          dispatched: false,
-          whenDispatched,
-          settled,
-        };
-        pendingLocalSwitches.set(switchKey, pendingEntry);
+        const trackedSwitch = windowBindingChanges.trackLocalSwitch(normalizedRootPath);
         // Queue (and synchronously dispatch when idle) BEFORE notifying
         // binding listeners so IPC.projectSwitchToPath is ahead of any local
         // runtime reads triggered synchronously by `rememberProjectBinding`.
@@ -7402,8 +7337,7 @@ const adeBridge = {
               // No clear around the switch: the read caches are per copy, and
               // none keeps an answer read while this change is on its way.
               const invokePromise = ipcRenderer.invoke(IPC.projectSwitchToPath, { rootPath: normalizedRootPath }) as Promise<ProjectInfo>;
-              pendingEntry.dispatched = true;
-              markDispatched();
+              trackedSwitch.markDispatched();
               const project = await invokePromise;
               // A later press owns the binding now; this answer is only its project.
               if (isLatest()) {
@@ -7413,20 +7347,15 @@ const adeBridge = {
                     : localProjectBindingForRoot(project?.rootPath ?? normalizedRootPath),
                 );
               }
-              finishSettled("succeeded");
+              trackedSwitch.finish("succeeded");
               return project;
             } catch (error) {
-              pendingEntry.dispatched = true;
-              markDispatched();
+              trackedSwitch.markDispatched();
               // Exactly what main holds, never this switch's optimistic binding
               // (or an earlier one's that nobody confirmed).
               if (isLatest()) await windowBindingChanges.adoptMainBinding(isLatest, previousBinding);
-              finishSettled("failed");
+              trackedSwitch.finish("failed");
               throw error;
-            } finally {
-              if (pendingLocalSwitches.get(switchKey) === pendingEntry) {
-                pendingLocalSwitches.delete(switchKey);
-              }
             }
           },
         );

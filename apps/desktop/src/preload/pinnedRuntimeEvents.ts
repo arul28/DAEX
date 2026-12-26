@@ -196,6 +196,8 @@ type PinnedRuntimeEventPumpState = {
 
 type PinnedRuntimeEventsDeps = {
   ipcRenderer: IpcRendererLike;
+  /** Optional local-runtime invoke wrapper that retries transient local-switch refusals. */
+  invokeLocalRuntime?: <T>(channel: string, rootPath: string | null | undefined, payload: unknown) => Promise<T>;
   /** Unwraps a `{ type, event }` runtime payload; shared with the active pump. */
   toWrappedEvent: <T>(payload: unknown, type: string) => T | null;
   /**
@@ -317,21 +319,21 @@ export function createPinnedRuntimeEvents(deps: PinnedRuntimeEventsDeps) {
     pin: OpenProjectBinding,
     request: RemoteRuntimeStreamEventsRequest,
     forceResync = false,
-  ): Promise<RemoteRuntimeStreamEventsResult> =>
-    ipcRenderer.invoke(
-      pin.kind === "remote"
-        ? IPC.remoteRuntimeStreamEvents
-        : IPC.localRuntimeStreamEvents,
-      pin.kind === "remote"
-        ? {
-            id: pin.targetId,
-            projectId: pin.projectId,
-            projectRootPath: pin.rootPath || null,
-            request,
-            ...(forceResync ? { forceResync: true } : {}),
-          }
-        : { rootPath: pin.rootPath, request },
-    ) as Promise<RemoteRuntimeStreamEventsResult>;
+  ): Promise<RemoteRuntimeStreamEventsResult> => {
+    if (pin.kind === "remote") {
+      return ipcRenderer.invoke(IPC.remoteRuntimeStreamEvents, {
+        id: pin.targetId,
+        projectId: pin.projectId,
+        projectRootPath: pin.rootPath || null,
+        request,
+        ...(forceResync ? { forceResync: true } : {}),
+      }) as Promise<RemoteRuntimeStreamEventsResult>;
+    }
+    const payload = { rootPath: pin.rootPath, request };
+    return deps.invokeLocalRuntime
+      ? deps.invokeLocalRuntime<RemoteRuntimeStreamEventsResult>(IPC.localRuntimeStreamEvents, pin.rootPath, payload)
+      : (ipcRenderer.invoke(IPC.localRuntimeStreamEvents, payload) as Promise<RemoteRuntimeStreamEventsResult>);
+  };
 
   // One generic pump per (copy, replay mode). Each used to be per
   // listener: a Work page with a chat on another machine ran about 25 pumps on
