@@ -2965,9 +2965,10 @@ export async function deleteComputerAsAsked(
     // didn't answer), stopped for sure: it is gone for the person from now. The sweep deletes it
     // and its drive once NoMac lets it go, then runs what this delete runs after (`afterComputerDeleted`),
     // once. The lane mark and the claim stay for that delete. One whose stop failed may still run:
-    // it stays as it is, and the person hears that it wasn't deleted.
-    const macWaits = isMacRow(computer) && error instanceof CloudProviderError && error.code === TRY_AGAIN_CODE;
-    if (macWaits && !await macStoppedForDelete(env, computer.instance_id)) {
+    // it stays as it is, and the person hears that it wasn't deleted. One deleted with only its row still
+    // open waits the same way: a Mac is listed from that row, so no tick would find it gone.
+    const macWaits = isMacRow(computer) && (providerDeleted || (error instanceof CloudProviderError && error.code === TRY_AGAIN_CODE));
+    if (macWaits && !providerDeleted && !await macStoppedForDelete(env, computer.instance_id)) {
       logCloud("cloud.mac_delete_stop_failed", { userId: computer.user_id, instanceId: computer.instance_id, reason });
       throw new CloudProviderError(MAC_DELETE_WAIT_SENTENCES.notStopped, TRY_AGAIN_CODE, 503);
     }

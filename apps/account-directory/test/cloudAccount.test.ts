@@ -17,7 +17,7 @@ import { CLOUD_MENTION_SNAPSHOT_MAX_BYTES } from "../../desktop/src/shared/cloud
 import { settleStoppedCalls } from "../src/cloud/freeModelsFallback";
 import { pruneSponsored } from "../src/cloud/sponsoredReport";
 import { STALE_CLAIM_MS } from "../src/cloud/sponsoredTurns";
-import { PROOFS_A_DAY, handlePublicPricing, settlePhoneAtEnd } from "../src/cloud/adPrice";
+import { PROOFS_A_DAY, handlePublicPricing, rateMoveStatements, settlePhoneAtEnd } from "../src/cloud/adPrice";
 import { phoneCreditMilliOf } from "../src/cloud/credits";
 import { smallCloudLookAlarms, syncAllSmallRates } from "../src/cloud/sponsoredSmall";
 import { expireAccountTests } from "../src/cloud/ownerAccounts";
@@ -25,6 +25,7 @@ import { sweepStaleBackupUploads } from "../src/cloud/laneBackups";
 import { sweepLeftovers } from "../src/cloud/storageSweeps";
 import { runIdleCleanup } from "../src/cloud/idleCleanup";
 import { runBotComputerReleases } from "../src/cloud/botComputerRelease";
+import { cleanupBusy } from "../src/cloud/jobs";
 import { runPlanCleanupPicks } from "../src/cloud/planCleanup";
 import { CloudProviderError, createCloudProvider } from "../src/cloud/provider";
 import { startCloudUpdate } from "../src/cloud/updates";
@@ -36,7 +37,6 @@ import { chargeSignInWait } from "../src/cloud/signInWait";
 import { blockAccount, enforceBlockOnComputer } from "../src/cloud/safety";
 import { ACCOUNT_BLOCKED_MESSAGE } from "../src/cloud/blocks";
 import { spendStatements, unverifiedSummary } from "../src/cloud/unverifiedBackstop";
-import { rateMoveStatements } from "../src/cloud/adPrice";
 import { runCloudMoves } from "../src/cloud/moves";
 import { handleOwnerPromo } from "../src/cloud/promoCodes";
 import { handleInviteLookup, rewardReferralIfDue } from "../src/cloud/referrals";
@@ -51,7 +51,7 @@ import { retryGithubChecks } from "../src/cloud/freePlanGithub";
 import { runStripeBackstop } from "../src/cloud/stripeBackstop";
 import { handleAccountSelfDeleteRequest, type AccountSelfDeleteEnv } from "../src/accountSelfDelete";
 import { handleRequest as handleDirectoryRequest, type Env as DirectoryEnv } from "../src/directory";
-import { applyCloudPlanChange, liveUsedMilli, type CloudEnv, type ComputerRow } from "../src/cloud/store";
+import { applyCloudPlanChange, liveUsedMilli, takeFromDeletes, type CloudEnv, type ComputerRow } from "../src/cloud/store";
 import { MAC_MILLI_PER_MINUTE } from "../src/cloud/plans";
 import { runDailyCostReport } from "../src/cloud/costReport";
 import { grantAad, seal, tokenKey } from "../src/githubApp/seal";
@@ -15255,10 +15255,12 @@ describe("Pricing v3's ad price", () => {
         ["its drive still uploads", { status: 409, code: "label_busy" }, { status: 200 }, true],
         ["NoMac is down", { status: 503 }, { status: 200 }, true],
         ["NoMac asks to slow down", { status: 429 }, { status: 200 }, true],
+        ["deleted now, but its row couldn't be closed", { status: 204 }, { status: 200 }, true],
         ["NoMac refuses DAEX's key", { status: 403, code: "forbidden" }, { status: 502, code: "mac_delete_failed", message: "DAEX Cloud couldn't delete the Mac. DAEX has been told. Try again later." }, false],
         ["NoMac refuses the request", { status: 400, code: "invalid_label" }, { status: 502, code: "mac_delete_failed", message: "DAEX Cloud couldn't delete the Mac. DAEX has been told. Try again later." }, false],
       ])("NoMac answers the label's delete: %s", async (_label, answer, expected, waits) => {
         label = answer;
+        if (waits && answer.status === 204) harness.injectFault((sql) => /insert into cloud_delete_log/.test(sql));
         const response = await harness.send(OWNER, "DELETE", `/cloud/instances/${MAC}`, {});
         expect(response.status).toBe(expected.status);
         if (expected.code) expect(await response.json()).toMatchObject({ error: { code: expected.code, message: expected.message } });
@@ -15276,17 +15278,12 @@ describe("Pricing v3's ad price", () => {
         harness.env.CLOUD_CHATS = memoryBucket();
         expect((await harness.send(OWNER, "PUT", "/cloud/chats/mk-mac/chat-mac-del/parts/1", {
           instanceId: MAC,
-          text: "{}\n",
-          row: { lastSeq: 1, title: "Mac chat", laneId: "lane-mac", laneName: "Mac Lane", projectKey: "github.com/acme/web", provider: "claude" },
+          text: "{}\n", row: { lastSeq: 1, title: "Mac chat", laneId: "lane-mac", laneName: "Mac Lane", projectKey: "github.com/acme/web", provider: "claude" },
         })).status).toBe(200);
-        expect((await harness.send(OWNER, "PUT", "/cloud/sessions/mk-mac/shell-mac-del", {
-          instanceId: MAC, format: "text", text: "$ done\n",
-          row: { kind: "shell", toolType: "shell", laneId: "lane-mac", projectKey: "github.com/acme/web" },
-        })).status).toBe(200);
-        expect((await harness.send(OWNER, "PUT", "/cloud/git/mk-mac/lane-mac", {
-          instanceId: MAC, projectKey: "github.com/acme/web",
-          summary: { branch: "ade/mac", headSha: "abc1234", dirty: false, ahead: 0, behind: 0, changed: [], checkedAt: clock },
-        })).status).toBe(200);
+        const shellRow = { kind: "shell", toolType: "shell", laneId: "lane-mac", projectKey: "github.com/acme/web" };
+        expect((await harness.send(OWNER, "PUT", "/cloud/sessions/mk-mac/shell-mac-del", { instanceId: MAC, format: "text", text: "$ done\n", row: shellRow })).status).toBe(200);
+        const summary = { branch: "ade/mac", headSha: "abc1234", dirty: false, ahead: 0, behind: 0, changed: [], checkedAt: clock };
+        expect((await harness.send(OWNER, "PUT", "/cloud/git/mk-mac/lane-mac", { instanceId: MAC, projectKey: "github.com/acme/web", summary })).status).toBe(200);
         label = { status: 409, code: "label_in_use" };
         expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${MAC}`, {})).status).toBe(200);
         expect(session.state).toBe("ready");
@@ -15297,6 +15294,9 @@ describe("Pricing v3's ad price", () => {
         expect(harness.rows("select chat_id from cloud_chat_copies where machine_key = 'mk-mac'")).toEqual([]);
         expect(harness.rows("select session_id from cloud_session_copies where machine_key = 'mk-mac'")).toEqual([]);
         expect(harness.rows("select lane_id from cloud_git_summaries where machine_key = 'mk-mac'")).toEqual([]);
+        // The delete's own claim ends after 20 minutes. The delete that waits still holds off every clean-up and wake.
+        expect(await cleanupBusy(harness.env, MAC, clock + 21 * MINUTE)).toMatchObject({ code: "computer_deleting" });
+        expect(await takeFromDeletes(harness.env, MAC, clock + 21 * MINUTE)).toBe(false);
         // Still refused at the sweep: kept, the saved work with it.
         await tickAt(clock + MINUTE);
         await sweep();

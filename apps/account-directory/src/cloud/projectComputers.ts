@@ -147,7 +147,8 @@ async function wait(env: CloudEnv, row: JobRow): Promise<void> {
 /** One computer: its lanes saved (no wake), then deleted. Anything short of "every lane saved" keeps it. */
 async function runOne(env: CloudEnv, provider: CloudProvider, row: JobRow): Promise<void> {
   const computer = await ownedComputer(env, row.user_id, row.instance_id);
-  if (!computer) return settle(env, row, "gone", null);
+  // One whose delete is owed is gone too: the sweep finishes it.
+  if (!computer || computer.mac_delete_after_save_at != null) return settle(env, row, "gone", null);
   try {
     // A move or a copy works on it: deleting one end while the other holds half the files could lose both. Nor does it cut a resize or an update.
     const busy = await cleanupBusy(env, computer.instance_id);

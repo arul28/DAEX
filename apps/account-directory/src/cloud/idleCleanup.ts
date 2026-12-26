@@ -20,7 +20,7 @@ import {
   type CloudIgnoredFiles,
 } from "./contract";
 import { sendCloudEmail } from "./email";
-import { computerJobBusy, computersInJobs, deleteClaimCutoff, notDeletingSql, notInJobSql, notUpdatingSql, unclaimComputerDelete } from "./jobs";
+import { computerJobBusy, computersInJobs, deleteClaimCutoff, isDeleting, notDeletingSql, notInJobSql, notUpdatingSql, unclaimComputerDelete } from "./jobs";
 import { isCloudBlocked, notBlockedSql } from "./blocks";
 import { laneFactsOf, laneFactsOfRow, mergeLaneFacts, namesLane } from "./lanesWithoutComputer";
 import { borrowerPhrase, borrowingChatTitle } from "./runnerComputers";
@@ -723,7 +723,7 @@ export async function recordIdleUse(env: CloudEnv, computer: Pick<ComputerRow, "
     const [marked, checked] = await env.DB.batch([
       env.DB.prepare(`update cloud_computers set last_awake_at = ? where instance_id = ? and deleted_at is null and idle_claimed_at is not null and ${NOT_DELETING_SQL}`)
         .bind(now, instanceId, now - CLAIM_STALE_MS),
-      env.DB.prepare("select idle_claimed_at, idle_deleting_at from cloud_computers where instance_id = ? and deleted_at is null")
+      env.DB.prepare("select idle_deleting_at, mac_delete_after_save_at from cloud_computers where instance_id = ? and deleted_at is null")
         .bind(instanceId),
       ...(person ? [usedStatement(env, instanceId)] : []),
     ]);
@@ -731,8 +731,7 @@ export async function recordIdleUse(env: CloudEnv, computer: Pick<ComputerRow, "
       logCloud("cloud.idle_cleanup_used_during_save", { instanceId });
       return "ok";
     }
-    const row = (checked?.results?.[0] as Pick<ComputerRow, "idle_claimed_at" | "idle_deleting_at"> | undefined) ?? null;
-    return row?.idle_deleting_at != null && row.idle_deleting_at >= now - CLAIM_STALE_MS ? "deleting" : "ok";
+    return isDeleting(checked?.results?.[0] as Pick<ComputerRow, "idle_deleting_at" | "mac_delete_after_save_at"> | undefined, now) ? "deleting" : "ok";
   } catch (error) {
     reportCloudFailure("cloud.idle_cleanup_use_mark_failed", { instanceId, message: error instanceof Error ? error.message : "unknown" });
     // Whether a run holds the computer: read again, or the request's own read when that fails too.
@@ -885,7 +884,7 @@ async function freshDue(env: CloudEnv, instanceId: string, now: number): Promise
     withEventWakes(env, [computer], now),
   ]);
   // A move, a copy, a free or a resize may have begun since the tick read them.
-  if ((computer.idle_deleting_at ?? 0) >= deleteClaimCutoff(now)) return null;
+  if (isDeleting(computer, now)) return null;
   if (computer.disk_reserved_at != null || inMoveOrUpdate(computer, movingSourcesOf(ownedRows)) || await computerJobBusy(env, instanceId)) return null;
   const state = idleStateOf(computer, account, liveUsedMilli(account, ownedRows, now), now, scheduled);
   if (!state?.saveDue) return null;
