@@ -68765,6 +68765,9 @@ export function createAgentChatService(args: {
     if (chatState && isPersonalSession(chatState)) {
       throw new AdeExpectedError("Personal chats cannot be DAEX Leads.", "user");
     }
+    if (chatState?.sideChatParentSessionId) {
+      throw new AdeExpectedError("Side chats cannot be DAEX Leads.", "user");
+    }
     if (chatState?.identityKey || chatState?.botId?.trim() || row.identityKey) {
       throw new AdeExpectedError("CTO and Scout threads cannot be changed to or from a DAEX Lead.", "user");
     }

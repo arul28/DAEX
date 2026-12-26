@@ -127,7 +127,7 @@ export function SessionBulkContextMenu({
     // waiting on the user — bulk settle does not dismiss pending input.
     const settleable = targets.filter(({ session }) =>
       !session.lead
-      &&       sessionCanonicalUiState(session).phase !== "settled"
+      && sessionCanonicalUiState(session).phase !== "settled"
       && !sessionIsMidFlight(session)
       && !sessionNeedsYou(canonicalInputFromSummary(session)));
     const stoppableCount = sessions.filter(canBulkStopSession).length;
