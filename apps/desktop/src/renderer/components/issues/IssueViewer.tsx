@@ -3,6 +3,7 @@ import { GitHubIssueViewer } from "./GitHubIssueViewer";
 import { JiraIssueViewer } from "./JiraIssueViewer";
 import type { IssueViewerProps } from "./issueViewerParts";
 import { LinearIssueViewer } from "./LinearIssueViewer";
+import { isAccountAnsweredPin } from "../../../shared/adeCloud/binding";
 import { useActiveRepositoryReader } from "../../state/repositoryScope";
 import "./issueViewer.css";
 
@@ -16,8 +17,8 @@ export type { IssueViewerProps } from "./issueViewerParts";
  */
 export function IssueViewer(props: IssueViewerProps) {
   // Jira answers through one machine's connection: the chat's machine when
-  // the issue came from a chat there, else the repository reader. Null means
-  // no machine is online.
+  // the issue came from a chat there and that machine answers, else the
+  // repository reader. Null means no machine is online.
   const readerPin = useActiveRepositoryReader();
   if (props.issueRef.provider === "linear") {
     return <LinearIssueViewer {...props} identifier={props.issueRef.identifier} />;
@@ -27,6 +28,6 @@ export function IssueViewer(props: IssueViewerProps) {
   }
   // Keyed by machine: a viewer opened for the same issue from another machine
   // starts clean, and a read still in flight for the old one cannot land here.
-  const jiraPin = props.pin ?? readerPin;
+  const jiraPin = props.pin && !isAccountAnsweredPin(props.pin) ? props.pin : readerPin;
   return <JiraIssueViewer key={jiraPin?.key ?? "none"} {...props} pin={jiraPin} jiraRef={props.issueRef} />;
 }

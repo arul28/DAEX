@@ -496,8 +496,8 @@ describe("createSyncRemoteCommandService", () => {
       linearOAuthService: { startExternalSession, completeExternalSession },
       getLinearIssueTracker: () => ({ getConnectionStatus }),
     });
-    // The interactive OAuth pair stays open to paired viewers. A pasted token
-    // is host-local only (C12-sec); who may disconnect is in the test below.
+    // The interactive OAuth pair stays open to paired viewers. Who may save a
+    // key or disconnect is in the test below.
     const viewerMutationActions = [
       "cto.startLinearMobileOAuth",
       "cto.startLinearWebOAuth",
@@ -573,19 +573,25 @@ describe("createSyncRemoteCommandService", () => {
     expect(linearCredentialService.clearToken).toHaveBeenCalledTimes(1);
   });
 
-  it("lets only the person's own phone or browser end a connection or send a Jira key, and keeps no copy of the key", async () => {
+  it("lets only the person's own phone or browser change a connection or a Jira issue, and keeps no copy of a key", async () => {
     const connect = vi.fn(async (_key: { apiToken: string }) => ({ connected: true }));
-    const { service, logger } = createService({ getJiraService: () => ({ connect }) });
-    for (const action of ["cto.clearLinearToken", "jira.connect", "jira.disconnect"]) {
+    const addComment = vi.fn(async () => ({ id: "comment-1" }));
+    const setToken = vi.fn();
+    const { service, logger } = createService({
+      getJiraService: () => ({ connect, addComment }),
+      linearCredentialService: { setToken, getStatus: () => ({ tokenStored: true, authMode: "manual", tokenExpiresAt: null, oauthConfigured: true }) },
+    });
+    const personOnly = [
+      "cto.setLinearToken", "cto.clearLinearToken", "jira.connect", "jira.disconnect",
+      "jira.addComment", "jira.updateIssue", "jira.transitionIssue", "jira.createIssue",
+    ];
+    for (const action of personOnly) {
       expect(service.getDescriptor(action)).toEqual({
         action,
         scope: "project",
         policy: { viewerAllowed: false, controllerAllowed: true, queueable: false },
       });
     }
-    // No paired device sends a pasted Linear token or edits a Jira issue.
-    const closed = ["cto.setLinearToken", "jira.addComment", "jira.updateIssue", "jira.transitionIssue", "jira.createIssue"];
-    for (const action of closed) expect(service.getDescriptor(action)?.policy, action).toEqual({ viewerAllowed: false });
 
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-connection-writes-"));
     const ledgerPath = path.join(dir, "ledger.json");
@@ -606,12 +612,16 @@ describe("createSyncRemoteCommandService", () => {
     const run = async (device: string, record: object | null, commandId: string, action: string) => {
       sent.length = 0;
       const peer = { ws: {} as never, metadata: { deviceId: device } as never, pairingRecord: record as never };
-      const args = action === "jira.connect" ? { siteUrl: "https://a.atlassian.net", email: "a@example.test", apiToken: "secret-key" } : {};
+      const args = {
+        "jira.connect": { siteUrl: "https://a.atlassian.net", email: "a@example.test", apiToken: "secret-key" },
+        "cto.setLinearToken": { token: "secret-key" },
+        "jira.addComment": { key: "A-1", body: "Hello" },
+      }[action] ?? {};
       await ingress.handle(peer, commandId, { commandId, projectId: "project-1", action, args }, null, () => true);
       return sent.at(-1);
     };
     try {
-      for (const action of ["cto.clearLinearToken", "jira.connect", "jira.disconnect"]) {
+      for (const action of personOnly) {
         // Another desktop, a VPS, a peer with the computer's own token, and a guest of a shared lane.
         for (const [index, record] of [{ peerDeviceType: "desktop" }, { peerDeviceType: "vps" }, null].entries()) {
           expect(await run(`other-${index}`, record, `${action}-${index}`, action)).toContain("forbidden_command");
@@ -624,7 +634,7 @@ describe("createSyncRemoteCommandService", () => {
           hostProjectId: "project-1",
         })?.code).toBe("forbidden_command");
       }
-      expect(connect).not.toHaveBeenCalled();
+      for (const write of [connect, addComment, setToken]) expect(write).not.toHaveBeenCalled();
 
       const answers = [];
       for (const [device, record] of [["phone", { peerPlatform: "iOS", peerDeviceType: "phone" }], ["browser", { peerDeviceType: "browser" }]] as const) {
@@ -633,6 +643,15 @@ describe("createSyncRemoteCommandService", () => {
       }
       expect(answers.every((answer) => answer?.includes('"connected":true'))).toBe(true);
       expect(connect).toHaveBeenCalledTimes(2);
+      for (const action of ["cto.setLinearToken", "jira.addComment"]) {
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          const answer = await run("browser", { peerDeviceType: "browser" }, `${action}-1`, action);
+          expect(answer).toContain('"ok":true');
+          answers.push(answer);
+        }
+      }
+      expect(setToken.mock.calls).toEqual([["secret-key"]]);
+      expect(addComment).toHaveBeenCalledTimes(1);
       connect.mockRejectedValueOnce(new Error("Jira refused this key."));
       const refused = await run("browser", { peerDeviceType: "browser" }, "connect-2", "jira.connect");
       expect(refused).toContain("Jira refused this key.");

@@ -67,6 +67,7 @@ import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import {
   getWebHostCapabilities,
   remotePinMachineName,
+  takenFromBrowser,
   WEB_HOST_CAPABILITIES,
   type WebHostCapabilities,
 } from "./hostCapabilities";
@@ -2016,7 +2017,7 @@ export function createFederatedWebAdapter({
         if (!client) return { supported: null, machineName };
         const descriptors = client.getCommandDescriptors();
         if (descriptors.length === 0) return { supported: null, machineName };
-        return { supported: descriptors.some((descriptor) => descriptor.action === action), machineName };
+        return { supported: takenFromBrowser(descriptors.find((descriptor) => descriptor.action === action)), machineName };
       }
       const activeCapabilities = getWebHostCapabilities(currentAdapter.ade);
       return activeCapabilities

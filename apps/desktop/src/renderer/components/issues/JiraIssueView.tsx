@@ -19,9 +19,8 @@ import "./issueViewer.css";
 
 export type JiraIssueEditing = {
   readOnlyReason: string | null;
-  canTransition: boolean;
-  canAssign: boolean;
-  canComment: boolean;
+  /** Why no comment can be added, or null. */
+  commentReadOnlyReason: string | null;
   transitions: JiraTransition[];
   assignees: JiraUser[];
   labels: string[];
@@ -235,8 +234,8 @@ function Activity({
             </div>
           ) : null}
           <IssueCommentComposer
-            readOnlyReason={editing?.canComment ? null : "This Jira account cannot add comments to this issue."}
-            onSubmit={editing?.canComment ? async (body) => {
+            readOnlyReason={editing?.commentReadOnlyReason}
+            onSubmit={editing && !editing.commentReadOnlyReason ? async (body) => {
               await editing.onComment(body);
             } : undefined}
           />
@@ -301,7 +300,7 @@ export function JiraIssueView({
             <SideRow
               label="Status"
               editable={Boolean(editable && issue.permissions.transition)}
-              title="This Jira account cannot transition the issue."
+              title={editing?.readOnlyReason ?? "This Jira account cannot transition the issue."}
               anchorRef={statusRef}
               onOpen={() => open("status")}
             >
@@ -313,7 +312,7 @@ export function JiraIssueView({
             <SideRow
               label="Assignee"
               editable={Boolean(editable && issue.permissions.assign)}
-              title="This Jira account cannot assign the issue."
+              title={editing?.readOnlyReason ?? "This Jira account cannot assign the issue."}
               anchorRef={assigneeRef}
               onOpen={() => open("assignee")}
             >
@@ -360,7 +359,7 @@ export function JiraIssueView({
               ) : <span className="text-[color:var(--kit-text-3)]">None</span>}
             </SideRow>
             <SideRow label="Due date">
-              <IssueDueDatePicker value={issue.dueDate} disabled={!editable} onPick={(dueDate) => editing?.onSetDueDate(dueDate)} />
+              <IssueDueDatePicker value={issue.dueDate} disabled={!editable} disabledReason={editing?.readOnlyReason} onPick={(dueDate) => editing?.onSetDueDate(dueDate)} />
             </SideRow>
           </dl>
           <div className="kit-rule my-2" />
@@ -387,7 +386,7 @@ export function JiraIssueView({
           />
         </div>
         <div className="ade-issue-view-body">
-          <EditableIssueBody value={issue.description} onSave={editable ? editing?.onSaveDescription : undefined} />
+          <EditableIssueBody value={issue.description} onSave={editable ? editing?.onSaveDescription : undefined} readOnlyReason={editing?.readOnlyReason} />
           <Activity issue={issue} siteUrl={siteUrl} projectRoot={projectRoot} pin={pin} editing={editing} />
         </div>
       </div>

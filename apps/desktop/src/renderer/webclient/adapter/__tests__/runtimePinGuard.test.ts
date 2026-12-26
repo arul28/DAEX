@@ -12,7 +12,7 @@ import { assertWebRuntimePinRoutable } from "../runtimePinGuard";
 import { createGitNamespaces } from "../git";
 import { createJiraNamespace } from "../jira";
 import { createLanesNamespace } from "../lanes";
-import { cancelLinearSignIn, createLinearSignInMembers, disconnectLinear, openLinearSignInPage } from "../linearSignIn";
+import { cancelLinearSignIn, createLinearSignInMembers, disconnectLinear, openLinearSignInPage, saveLinearKey } from "../linearSignIn";
 import { createMacDesktopNamespace } from "../macDesktop";
 import { createSessionsPtyNamespaces } from "../sessionsPty";
 import { createComputerUseNamespace } from "../computerUse";
@@ -482,13 +482,17 @@ describe("Linear sign-in", () => {
     returned.close();
   });
 
-  it("changes a connection only where the computer's own policy lets a browser, and never shows an old status after it", async () => {
+  it("changes a connection or a Jira issue only where the computer's own policy lets a browser, and never shows an old status after it", async () => {
     let policy: object = { viewerAllowed: false };
+    let machine = OWN_ENV;
     const sendCommand = vi.fn(async (_action: string, _args: unknown): Promise<unknown> => ({ connected: true }));
     const client = {
-      getStatus: () => ({ selectedEnvId: OWN_ENV }),
-      getCommandDescriptors: () => ["cto.clearLinearToken", "jira.connect", "jira.disconnect", "cto.getLinearConnectionStatus", "jira.getConnectionStatus"]
-        .map((action) => ({ action, scope: "project", policy: action.includes("get") ? { viewerAllowed: true } : policy })),
+      getStatus: () => ({ selectedEnvId: machine }),
+      getCommandDescriptors: () => [
+        "cto.setLinearToken", "cto.clearLinearToken", "jira.connect", "jira.disconnect",
+        "jira.addComment", "jira.updateIssue", "jira.transitionIssue", "jira.createIssue",
+        "cto.getLinearConnectionStatus", "jira.getConnectionStatus",
+      ].map((action) => ({ action, scope: "project", policy: action.includes(".get") ? { viewerAllowed: true } : policy })),
       sendCommand,
     } as unknown as AdeSyncClient;
     const state = { getProjectId: () => OWN_PROJECT } as unknown as AdapterInfra["state"];
@@ -497,18 +501,27 @@ describe("Linear sign-in", () => {
     const pin = { ...remotePin(OWN_ENV, OWN_PROJECT), runtimeName: "Mac Studio" } as OpenProjectBinding;
     const key = { siteUrl: "https://a.atlassian.net", email: "a@example.test", apiToken: "secret-key" };
     const changes = [
-      () => disconnectLinear(commands, pin),
-      () => jira.connect!(key, pin),
-      () => jira.disconnect!(pin),
+      (to: OpenProjectBinding) => saveLinearKey(commands, { token: "secret-key" }, to),
+      (to: OpenProjectBinding) => disconnectLinear(commands, to),
+      (to: OpenProjectBinding) => jira.connect!(key, to),
+      (to: OpenProjectBinding) => jira.disconnect!(to),
+      (to: OpenProjectBinding) => jira.addComment!({ key: "A-1", body: "Hello" }, to),
+      (to: OpenProjectBinding) => jira.updateIssue!({ key: "A-1", title: "New" }, to),
+      (to: OpenProjectBinding) => jira.transitionIssue!({ key: "A-1", transitionId: "1" }, to),
+      (to: OpenProjectBinding) => jira.createIssue!({ projectKey: "A", issueTypeId: "1", title: "New" }, to),
     ];
 
     // An older computer lists the command for itself only. Nothing goes there, the key least of all.
-    for (const change of changes) await expect(change()).rejects.toThrow("Update DAEX on Mac Studio");
+    for (const change of changes) await expect(change(pin)).rejects.toThrow("Update DAEX on Mac Studio");
     expect(sendCommand).not.toHaveBeenCalled();
     policy = { viewerAllowed: false, controllerAllowed: true, queueable: false };
-    for (const change of changes) await expect(change()).resolves.toEqual({ connected: true });
+    for (const change of changes) await expect(change(pin)).resolves.toEqual({ connected: true });
     // With no computer online the account answers for the project, and it only reads.
-    await expect(disconnectLinear(commands, remotePin(ADE_CLOUD_MACHINE_ID, OWN_PROJECT))).rejects.toThrow("needs a computer with this project online");
+    sendCommand.mockClear();
+    machine = ADE_CLOUD_MACHINE_ID;
+    for (const change of changes) await expect(change(remotePin(machine, OWN_PROJECT))).rejects.toThrow("needs a computer with this project online");
+    expect(sendCommand).not.toHaveBeenCalled();
+    machine = OWN_ENV;
 
     const read = () => commands.call("jira.getConnectionStatus", {}, { fallback: { connected: false } });
     await expect(read()).resolves.toEqual({ connected: true });

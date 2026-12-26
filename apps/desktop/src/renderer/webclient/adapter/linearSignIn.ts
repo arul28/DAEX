@@ -24,6 +24,7 @@ import type { AdapterInfra } from "./types";
 const CHANNEL: LinearReturnChannelName = "daex-linear-sign-in";
 const START_ACTION = "cto.startLinearWebOAuth";
 const DISCONNECT_ACTION = "cto.clearLinearToken";
+const SAVE_KEY_ACTION = "cto.setLinearToken";
 
 type SignIn = {
   state: string;
@@ -118,6 +119,12 @@ export async function disconnectLinear(commands: AdapterInfra["commands"], pin: 
     signIn.page.close();
   }
   return status;
+}
+
+/** Saves a personal API key on the computer of `pin`. The computer keeps it; nothing of it stays in this browser. */
+export async function saveLinearKey(commands: AdapterInfra["commands"], { token }: { token: string }, pin: OpenProjectBinding | null | undefined): Promise<LinearConnectionStatus> {
+  assertComputerTakesChange(commands, SAVE_KEY_ACTION, pin, "Saving a Linear key");
+  return await commands.call<LinearConnectionStatus>(SAVE_KEY_ACTION, { token }, { idempotent: false });
 }
 
 /** Empty where Linear's answer can't come back: another address than DAEX Web's own (a local build). */
