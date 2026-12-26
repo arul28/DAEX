@@ -69,6 +69,9 @@
   background-size: auto max(318px, 100%);
   border-radius: 12px;
 }
+/* The agent's own light in the clouds, as on its questions. A delete has none: a plain night, and nothing playful on it. */
+.ade-pc[data-agent] .ade-pc-window::before { content: ""; position: absolute; inset: 0; background: linear-gradient(to top, var(--agent-glow) 6%, transparent 82%); mix-blend-mode: color; opacity: 0.55; }
+.ade-pc[data-approval="delete"] .ade-pc-window::before { background: rgba(12, 9, 34, 0.4); mix-blend-mode: normal; opacity: 1; }
 .ade-pc-window::after {
   content: "";
   position: absolute;
@@ -133,6 +136,7 @@
 .ade-pc-head { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; column-gap: 12px; padding: 12px 12px 0 14px; }
 .ade-pc-head-face { display: grid; place-items: center; margin-top: 2px; }
 .ade-pc-agent { display: grid; place-items: center; overflow: hidden; width: 38px; height: 38px; border-radius: 11px; background: #fff; box-shadow: 0 5px 14px -4px rgba(8, 4, 34, 0.7); color: #1b1b1f; }
+.ade-pc-agent-large { width: 64px; height: 64px; border-radius: 17px; }
 /* A logo that brings its own disc fills the icon. */
 .ade-pc-agent > [style*="background"] { display: flex !important; align-items: center; justify-content: center; width: 100% !important; height: 100% !important; border-radius: 0 !important; }
 .ade-pc-agent:has(> img.rounded-full) { background: #020202; }
@@ -469,12 +473,21 @@ button.ade-pc-option:focus-visible { outline: 2px solid var(--pc-accent); outlin
   color: #fff;
 }
 
+/* An approval's buttons keep their row in a middling pane: its picture gives them the room. */
+@container (max-width: 700px) {
+  .ade-pc[data-approval] .ade-pc-grid { grid-template-columns: 110px minmax(0, 1fr); }
+  .ade-pc[data-approval] .ade-pc-thing { zoom: 0.76; }
+}
+
 /* A side panel or a small window: the picture becomes a strip on top. */
 @container (max-width: 480px) {
   .ade-pc[data-art] .ade-pc-grid { grid-template-columns: minmax(0, 1fr); }
   .ade-pc-window { height: 96px; min-height: 0; margin: 8px 8px 0; }
   .ade-pc-thing { zoom: 0.78; }
   .ade-pc-thing[data-tall] { zoom: 0.68; }
+  /* An approval comes up all day: here its words need the height more. */
+  .ade-pc[data-approval] .ade-pc-grid { grid-template-columns: minmax(0, 1fr); }
+  .ade-pc[data-approval] .ade-pc-window { display: none; }
   .ade-pc-chip { padding: 0 6px; }
   .ade-pc-body { padding: 10px 12px 12px; }
   .ade-pc-option-text > span { margin-left: 0; }

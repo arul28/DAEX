@@ -631,6 +631,7 @@ struct WorkAgentCardStrip: View {
   @Environment(\.openURL) private var openURL
   @Environment(\.colorScheme) private var colorScheme
   @Environment(\.ctoBotAvatar) private var scout
+  @Environment(\.dynamicTypeSize) private var typeSize
   @State private var opened = false
   @State private var detailsShown = false
   @State private var tapped: String? = nil
@@ -639,19 +640,26 @@ struct WorkAgentCardStrip: View {
   @State private var note = ""
   @FocusState private var noteFocused: Bool
 
-  private var accent: Color { ADEColor.providerChatAccent(for: fallbackProvider) }
-  /// The accent as a fill the card can show, with a label that reads on it
-  /// (Codex's warm white on a light card, Cursor's near-black on a dark one).
+  /// The asking agent's own color, as on its questions; a scout keeps DAEX's.
+  private var agentColor: WorkAgentCardColor? { scout == nil ? .of(fallbackProvider) : nil }
+  /// Its main button. One that deletes is red, as on every card that deletes.
   private var ink: (fill: Color, label: Color) {
-    ADEColor.readableAccentFill(accent, dark: colorScheme == .dark)
+    deletes ? (settingsProviderHexColor(0xD93A40), .white) : WorkPromptCard.mainInk(colorScheme, agent: agentColor)
   }
+  private var deletes: Bool { card.kind == .approve && card.about?.kind == .delete }
+  /// The sky and its drawing leave when the words need the room: at
+  /// accessibility text sizes, and while a reason is typed.
+  private var showsArt: Bool { !typeSize.isAccessibilitySize && !noteFocused }
   private var locked: Bool { busy || tapped != nil }
   /// The subagent and the MCP server, once each: a subagent named like its
   /// server would otherwise give `ForEach` two rows with one identity.
   private var viaNames: [String] {
     var names: [String] = []
     for name in [subagentName, card.serverName] {
-      guard let name, !name.isEmpty, !names.contains(name) else { continue }
+      // The title often names the server already.
+      guard let name, !name.isEmpty, !names.contains(name),
+            name == subagentName || card.headline.range(of: name, options: .caseInsensitive) == nil
+      else { continue }
       names.append(name)
     }
     return names
@@ -685,8 +693,7 @@ struct WorkAgentCardStrip: View {
           .accessibilityAddTraits(.updatesFrequently)
       }
     }
-    .padding(12)
-    .workTranscriptSurface(stripe: card.kind == .approve ? ADEColor.warningText : ADEColor.accentText)
+    .workPromptCard(padding: 12, raised: false)
     .accessibilityElement(children: .contain)
     .accessibilityLabel(card.headline)
     .onChange(of: itemId) { _, newId in
@@ -716,57 +723,78 @@ struct WorkAgentCardStrip: View {
     return trimmed.isEmpty ? nil : trimmed
   }
 
+  /// Who asks and what for, on a strip of the DAEX sky with the thing it is
+  /// about. The words stand on the strip, so the picture costs a few points.
+  @ViewBuilder
   private var header: some View {
-    let ink = self.ink
-    return HStack(alignment: .top, spacing: 9) {
-      Image(systemName: card.kind == .approve && card.serverName == nil ? "checkmark.shield.fill" : "powerplug.fill")
-        .font(.system(size: 13, weight: .semibold))
-        .foregroundStyle(ink.label)
-        .frame(width: 28, height: 28)
-        .background(ink.fill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .accessibilityHidden(true)
-      VStack(alignment: .leading, spacing: 2) {
-        HStack(spacing: 5) {
-          WorkProviderBareLogo(
-            provider: fallbackProvider,
-            fallbackSymbol: providerIcon(fallbackProvider ?? ""),
-            tint: accent,
-            size: 12
-          )
-          Text(workCardAskerName(scout, provider: fallbackProvider))
-            .font(.caption2)
+    if showsArt {
+      HStack(alignment: .center, spacing: 6) {
+        headerWords(onSky: true)
+          .padding(.leading, 12)
+          .padding(.vertical, 9)
+        WorkApprovalArt(about: card.about ?? WorkApprovalAbout(kind: card.kind == .link ? .app : .agent), serverName: card.serverName, provider: fallbackProvider)
+          .frame(width: 92, height: 74)
+          .padding(.trailing, 36)
+          .accessibilityHidden(true)
+      }
+      .frame(minHeight: 74)
+      .background {
+        // A delete has the plain night, without the agent's light.
+        TextingSky(image: "TextingSkyStrip", tint: deletes ? nil : agentColor.map { settingsProviderHexColor($0.dark) })
+          .overlay { settingsProviderHexColor(0x0C0922).opacity(deletes ? 0.62 : 0) }
+          // Dark where the words are.
+          .overlay { LinearGradient(colors: [settingsProviderHexColor(0x130E36).opacity(0.72), settingsProviderHexColor(0x130E36).opacity(0)], startPoint: .leading, endPoint: UnitPoint(x: 0.82, y: 0.5)) }
+      }
+      .overlay(alignment: .topTrailing) {
+        TextingCloseButton(label: WorkAgentCardLabels.notNow) { answer("decline", .decline) }.disabled(locked)
+      }
+      .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+      .padding(.horizontal, -5)
+      .padding(.top, -5)
+    } else {
+      HStack(alignment: .top, spacing: 9) {
+        headerWords(onSky: false)
+        Button {
+          answer("decline", .decline)
+        } label: {
+          Image(systemName: "xmark")
+            .font(.system(size: 11, weight: .bold))
             .foregroundStyle(ADEColor.textSecondary)
-          ForEach(viaNames, id: \.self) { server in
-            Text(server)
-              .font(.caption2.monospaced())
-              .foregroundStyle(ADEColor.textSecondary)
-              .padding(.horizontal, 5)
-              .padding(.vertical, 1)
-              .background(ADEColor.textSecondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-              .lineLimit(1)
-          }
+            .frame(width: 26, height: 26)
+            .background(ADEKit.track, in: Circle())
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
         }
-        Text(card.headline)
-          .font(.subheadline.weight(.semibold))
-          .foregroundStyle(ADEColor.textPrimary)
-          .lineLimit(2)
+        .buttonStyle(.plain)
+        .disabled(locked)
+        .accessibilityLabel(WorkAgentCardLabels.notNow)
       }
-      Spacer(minLength: 0)
-      Button {
-        answer("decline", .decline)
-      } label: {
-        Image(systemName: "xmark")
-          .font(.system(size: 11, weight: .bold))
-          .foregroundStyle(ADEColor.textSecondary)
-          .frame(width: 26, height: 26)
-          .background(ADEKit.track, in: Circle())
-          .frame(width: 44, height: 44)
-          .contentShape(Rectangle())
-      }
-      .buttonStyle(.plain)
-      .disabled(locked)
-      .accessibilityLabel(WorkAgentCardLabels.notNow)
     }
+  }
+
+  private func headerWords(onSky: Bool) -> some View {
+    VStack(alignment: .leading, spacing: 3) {
+      HStack(spacing: 5) {
+        WorkPromptAsker(line: workCardAskerName(scout, provider: fallbackProvider), provider: fallbackProvider, onSky: onSky)
+        ForEach(viaNames, id: \.self) { name in
+          Text(name)
+            .font(.caption2.monospaced())
+            .foregroundStyle(onSky ? .white.opacity(0.86) : ADEColor.textSecondary)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(onSky ? Color.white.opacity(0.18) : ADEColor.textSecondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            .lineLimit(1)
+        }
+      }
+      Text(card.headline)
+        .font(.subheadline.weight(.semibold))
+        .foregroundStyle(onSky ? .white : ADEColor.textPrimary)
+        .shadow(color: .black.opacity(onSky ? 0.45 : 0), radius: 3, y: 1)
+        .lineLimit(3)
+        .minimumScaleFactor(0.9)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
   }
 
   @ViewBuilder

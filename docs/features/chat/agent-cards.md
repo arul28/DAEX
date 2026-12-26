@@ -46,11 +46,50 @@ the answers white paper under them.
   is. No price in the card's words, no price tag.
 - **Real marks only.** An app, a computer's maker or a service wears its own
   logo, from the assets already in the app; with none, the object stays plain.
-- **No picture** on commands and plans, which people see all day, or on
-  settings.
+- **Every approval has its picture**, the owner's decision of 2026-12-26: a
+  command, a file or a tool looks like the other cards. See
+  [What an approval is about](#what-an-approval-is-about). Plans and settings
+  have none.
 - **Every option stays.** A new look never drops a control. Where the host
   recommends Deny (the action deletes), the filled button is never the one that
   allows it.
+
+### What an approval is about
+
+`shared/approvalAbout.ts` reads one kind from what the request already carries
+(the command, the paths, the tool's name, the provider's own kind, the MCP
+server), and with it the card's title and its drawing. It is the only place
+that does: a provider's new card gets both with no work there. It is shown
+only; nothing is allowed, denied or remembered from it.
+
+| `about.kind` | Title after the agent's name | Drawing |
+| --- | --- | --- |
+| `command` | wants to run a command | A terminal with the program's name |
+| `delete` | wants to delete a file, or wants to run a command that deletes files | A page over a bin |
+| `edit` | wants to change a file (or `3 files`, or to move one) | A page with a pencil |
+| `read` | wants to read a file | A page |
+| `folder` | wants to look in a folder, search your files, work in another folder | A folder |
+| `web` | wants to open a web page, search the web, use the internet | A browser on the site |
+| `app` | wants to use `<tool>` in `<server>` | A slip with the app's icon |
+| `screen` | wants to control your computer | The two pointers of the hand-off card |
+| `agent` | wants to use `<tool>`, wants more access, needs your OK | The agent's mark |
+
+- `about.label` is the one word on the drawing: the program, the file's name,
+  the site.
+- **The asker's own title** (a Pi extension's confirm) is never lost. It is the
+  title when the request says nothing else, and else a line over the request's
+  words. DAEX's own empty titles ("Copilot shell permission") are dropped.
+- **Color:** Allow and the light in the sky are the asking agent's, as on a
+  question. A scout keeps DAEX's.
+- **A delete is not a toy.** The sky is the plain night, the drawing hangs
+  straight, the card carries the red **Delete** chip on desktop, and Allow is
+  red, as on an app's delete card. A command counts when it runs `rm`, `del`,
+  `Remove-Item`, `find … -delete`, `git clean` and the like, also inside
+  `bash -lc "…"`. The list is not complete, so a command without the red is
+  not promised to be safe: the full command stays on the card.
+- **Room:** the words come first. In a pane of 480 px or less the picture goes
+  away. On the iPhone the title stands on the strip itself, and the strip goes
+  away at accessibility text sizes and while the person types a reason.
 
 ## Data: `providerMetadata.agentCard`
 
@@ -72,7 +111,8 @@ type AgentCardBody =
       choiceQuestionId?: string | null; // where a choice's value goes back
       denyNote?: boolean;               // Deny can carry a typed reason
       allow?: false;                    // no option fits a plain Allow: none is drawn
-      summary?: { label: string; text: string; note?: string | null } | null } // what the command does
+      summary?: { label: string; text: string; note?: string | null } | null; // what the command does
+      about?: { kind: ApprovalAboutKind; label?: string | null } } // the drawing
   | { kind: "answer" }     // fields = request.questions (unchanged)
   | { kind: "link"; url: string; host: string; openable: boolean; retriesOnAccept: boolean }
   | { kind: "plan"; handoffSupported: boolean }
@@ -113,7 +153,10 @@ type AgentCardBody =
     one, such as Qwen). Its `label` says whose words they are, and its `note`
     keeps the request's other words, such as why it asks. It is shown only and
     never decides anything. Codex sends no description; its `reason` stays the
-    card's prose.
+    card's prose. `about` and the headline come from
+    [`approvalAbout.ts`](#what-an-approval-is-about); a host too old to send
+    `about` gets both read by the client on desktop, and the agent's mark on
+    the iPhone.
   - `deriveAgentCard`: applied once in `emitPendingInputRequest`, so every
     provider-raised card carries a descriptor even when no specific builder
     ran.
@@ -440,7 +483,7 @@ Rules:
 | `planKeepPlanning` | Keep planning |
 | `planHeadline` | Plan ready for review |
 | `answerHeadline` | `<asker>` needs your input |
-| `approveHeadline` | Allow `<subject>`? |
+| `approveHeadline` | `<Agent>` wants to run a command, and the others in [the table above](#what-an-approval-is-about); `<Agent>` needs your OK when nothing says what |
 | `sending` | Sending… |
 | `restarting` | Restarting… |
 | `receiptWaiting` | Waiting on you |

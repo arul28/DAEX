@@ -5,8 +5,10 @@
  * never redrawn; with none, the object stays plain.
  */
 import { useId, type CSSProperties, type ReactNode } from "react";
+import { Plugs, Robot } from "@phosphor-icons/react";
+import type { ApprovalAbout } from "../../../shared/approvalAbout";
 import { COMPOSIO_CURATED_APPS } from "../../../shared/composioConnections";
-import { MCP_CATALOGUE, type McpCatalogueEntry } from "../../../shared/mcpCatalogue";
+import { MCP_CATALOGUE, mcpCatalogueEntry, type McpCatalogueEntry } from "../../../shared/mcpCatalogue";
 import tuxArt from "../../assets/os-marks/tux.webp";
 import { ComposioAppIcon } from "../settings/integrations/appIcons";
 import type { IntegrationHeroBrand } from "../settings/integrations/integrationBrand";
@@ -331,6 +333,104 @@ function Pointer({ fill }: { fill: string }) {
   return <svg className="ade-pc-pointer" width="18" height="25" viewBox="-1 -1 18 25"><path d={POINTER} fill={fill} stroke="#fff" strokeWidth="1.6" strokeLinejoin="round" /></svg>;
 }
 
+const cut = (words: string, most: number) => (words.length > most ? `${words.slice(0, most - 1)}…` : words);
+
+/** A small terminal with the program that is about to run. */
+function TerminalArt({ program }: { program: string | null }) {
+  return (
+    <Thing width={118} height={86}>
+      <span className="ade-pc-tilt">
+        <svg width="118" height="86" viewBox="0 0 118 86" className="ade-pc-lift">
+          <rect width="118" height="86" rx="10" fill="#17161f" />
+          <path d="M0 10A10 10 0 0 1 10 0H108a10 10 0 0 1 10 10V19H0Z" fill="#3b3848" />
+          <g fill="#8d8a9c"><circle cx="11" cy="9.5" r="2.6" /><circle cx="19.5" cy="9.5" r="2.6" /><circle cx="28" cy="9.5" r="2.6" /></g>
+          <rect x=".6" y=".6" width="116.8" height="84.8" rx="9.4" fill="none" stroke="#5d5a6e" strokeWidth="1.2" />
+          <path d="M12 32.5 18 37.5 12 42.5" fill="none" stroke="#ffb93e" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" />
+          {program
+            ? <text x="25" y="42" fontWeight="600" fontSize="13" fill="#fbf8f1" style={{ fontFamily: "var(--font-mono, ui-monospace, monospace)" }}>{cut(program, 11)}</text>
+            : <rect x="25" y="34" width="9" height="13" rx="1.5" fill="#fbf8f1" />}
+          <g fill="#4b475c"><rect x="12" y="54" width="68" height="4.5" rx="2.25" /><rect x="12" y="65" width="44" height="4.5" rx="2.25" /></g>
+        </svg>
+      </span>
+    </Thing>
+  );
+}
+
+/** One sheet, 74 by 94, with its corner turned down and its own name. */
+function Sheet({ name }: { name: string | null }) {
+  return (
+    <>
+      <path d="M7 0H54L74 20V87a7 7 0 0 1-7 7H7a7 7 0 0 1-7-7V7a7 7 0 0 1 7-7Z" fill="#fbf8f1" />
+      <path d="M54 0 74 20H60a6 6 0 0 1-6-6Z" fill="#d5cfc2" />
+      <g fill="#ddd7ca"><rect x="11" y="16" width="30" height="4.5" rx="2.25" /><rect x="11" y="30" width="52" height="4.5" rx="2.25" /><rect x="11" y="41" width="44" height="4.5" rx="2.25" /><rect x="11" y="52" width="50" height="4.5" rx="2.25" /></g>
+      {name
+        ? <text x="37" y="79" textAnchor="middle" fontWeight="600" fontSize={name.length > 9 ? 9 : 11} fill="#2a2733">{cut(name, 13)}</text>
+        : <rect x="11" y="63" width="36" height="4.5" rx="2.25" fill="#ddd7ca" />}
+    </>
+  );
+}
+
+/** A file: to read, or with the pencil that changes it. */
+function PageArt({ name, pencil }: { name: string | null; pencil: boolean }) {
+  return (
+    <Thing width={pencil ? 98 : 74} height={94}>
+      <span className="ade-pc-tilt">
+        <svg width="98" height="94" viewBox="0 0 98 94" className="ade-pc-lift"><Sheet name={name} /></svg>
+      </span>
+      {pencil ? (
+        <svg width="98" height="94" viewBox="0 0 98 94" className="ade-pc-lift-near" style={{ position: "absolute", inset: 0 }}>
+          <g transform="translate(49 62) rotate(-48)">
+            <path d="M0 0 12-6.5V6.5Z" fill="#f0d3a8" />
+            <path d="M0 0 4.6-2.5V2.5Z" fill="#2a2733" />
+            <rect x="12" y="-6.5" width="36" height="13" fill="#ffb93e" />
+            <rect x="12" y="-2.2" width="36" height="4.4" fill="#ffd66b" />
+            <rect x="48" y="-6.5" width="5" height="13" fill="#cfd3dd" />
+            <path d="M53-6.5h4.5a4 4 0 0 1 4 4v5a4 4 0 0 1-4 4H53Z" fill="#e39a77" />
+          </g>
+        </svg>
+      ) : null}
+    </Thing>
+  );
+}
+
+/** A file on its way into the bin. It hangs straight and still: this one is not a toy. */
+function BinArt({ name }: { name: string | null }) {
+  const id = useId();
+  return (
+    <Thing width={92} height={112}>
+      <svg width="92" height="112" viewBox="0 0 92 112">
+        <defs>
+          <linearGradient id={id} x1="0" x2="1"><stop stopColor="#cfd3dd" /><stop offset=".5" stopColor="#eef0f5" /><stop offset="1" stopColor="#a9aebd" /></linearGradient>
+          <clipPath id={`${id}c`}><path d="M0-20H92V62H0Z" /></clipPath>
+        </defs>
+        <ellipse cx="46" cy="58" rx="38" ry="7" fill="#3d414e" />
+        <g clipPath={`url(#${id}c)`}><g transform="translate(9 0)" className="ade-pc-lift-near"><Sheet name={null} />{name ? <text x="37" y="50" textAnchor="middle" fontWeight="600" fontSize={name.length > 9 ? 9 : 11} fill="#2a2733" stroke="#fbf8f1" strokeWidth="5" paintOrder="stroke">{cut(name, 13)}</text> : null}</g></g>
+        <g className="ade-pc-lift">
+          <path d="M8 58a38 7 0 0 0 76 0l-6 46a8 8 0 0 1-8 7H22a8 8 0 0 1-8-7Z" fill={`url(#${id})`} />
+          <path d="M30 74 32.5 101M46 75V102M62 74 59.5 101" stroke="#828798" strokeWidth="3" strokeLinecap="round" />
+          <path d="M8 58a38 7 0 0 0 76 0" fill="none" stroke="#7f8494" strokeWidth="2.4" />
+        </g>
+      </svg>
+    </Thing>
+  );
+}
+
+/** A folder with its name on the front. */
+function FolderArt({ name }: { name: string | null }) {
+  return (
+    <Thing width={104} height={80}>
+      <span className="ade-pc-tilt">
+        <svg width="104" height="80" viewBox="0 0 112 86" className="ade-pc-lift">
+          <path d="M8 6H40a8 8 0 0 1 6 2.7L52 15H104a8 8 0 0 1 8 8V70H0V14A8 8 0 0 1 8 6Z" fill="#d99a2b" />
+          <rect x="12" y="20" width="88" height="40" rx="4" fill="#fbf8f1" />
+          <path d="M0 34a7 7 0 0 1 7-7H105a7 7 0 0 1 7 7V78a8 8 0 0 1-8 8H8a8 8 0 0 1-8-8Z" fill="#ffc65a" />
+          {name ? <text x="56" y="62" textAnchor="middle" fontWeight="600" fontSize="12.5" fill="#4a3510">{cut(name, 14)}</text> : <rect x="36" y="56" width="40" height="5" rx="2.5" fill="#d99a2b" />}
+        </svg>
+      </span>
+    </Thing>
+  );
+}
+
 const HAND_OFF_TOOLS = {
   browser: (
     <>
@@ -386,4 +486,40 @@ export function HandOffArt({ kind, held, face }: { kind: "browser" | "screen" | 
       </span>
     </Thing>
   );
+}
+
+/** A browser on the site's own address. */
+function SiteArt({ host }: { host: string | null }) {
+  return (
+    <Thing width={122} height={104}>
+      <svg width="122" height="104" viewBox="0 0 122 104" className="ade-pc-lift">
+        {HAND_OFF_TOOLS.browser}
+        {host ? <text x="41" y="19.5" fontWeight="600" fontSize="7.5" fill="#4a4656">{cut(host, 17)}</text> : null}
+      </svg>
+    </Thing>
+  );
+}
+
+/** What an approval is about (`approvalAbout.ts`): the one drawing in its card's window. */
+export function ApprovalArt({ about, serverName, family }: { about: ApprovalAbout; serverName: string | null; family: string | null }) {
+  const label = about.label ?? null;
+  switch (about.kind) {
+    case "command": return <TerminalArt program={label} />;
+    case "delete": return <BinArt name={label} />;
+    case "edit": return <PageArt name={label} pencil />;
+    case "read": return <PageArt name={label} pencil={false} />;
+    case "folder": return <FolderArt name={label} />;
+    case "web": return <SiteArt host={label} />;
+    case "screen": return <HandOffArt kind="screen" held={false} face={null} />;
+    case "app": {
+      const entry = mcpCatalogueEntry(serverName);
+      return <SlipArt app={entry ? <McpTile entry={entry} size={42} /> : <AppTile size={42} background="#fff" color="#3f3f46"><Plugs size={25} weight="duotone" /></AppTile>} />;
+    }
+    default:
+      return (
+        <Thing width={64} height={64}>
+          <span className="ade-pc-agent ade-pc-agent-large">{family ? <ProviderLogo family={family} size={46} /> : <Robot size={36} weight="duotone" />}</span>
+        </Thing>
+      );
+  }
 }

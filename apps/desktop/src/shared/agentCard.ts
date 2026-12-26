@@ -16,9 +16,11 @@
  * DAEX's own cards (secret, connect, mcp-server, ...) stay in
  * `nativeInputCards.ts`; agentCard covers provider-raised cards only.
  */
+import { APPROVAL_ABOUT_KINDS, approvalSubject, type ApprovalAbout, type ApprovalAboutKind } from "./approvalAbout";
 import { BRAND } from "./brand";
 import { cutTextAtCodePoint } from "./codePointText";
 import { claudeApprovalOptionsOfferSession } from "./claudePermissionDialog";
+import { mcpCatalogueEntry } from "./mcpCatalogue";
 import { readNativeInputCard } from "./nativeInputCards";
 import { readAcpSessionGrantScope, sessionAllowButtonLabel } from "./sessionAllowLabel";
 import { cardAskerFamily, providerDisplayName } from "./pendingInputLabels";
@@ -78,6 +80,8 @@ export type AgentCardBody =
        * not the request's description, which repeats the command.
        */
       summary?: AgentCardCommandSummary | null;
+      /** What the ask is about, for the drawing in the card's window (`approvalAbout.ts`). Absent from an older host. */
+      about?: ApprovalAbout;
     }
   /** The fields are `request.questions`, unchanged. */
   | { kind: "answer" }
@@ -139,7 +143,8 @@ export const AGENT_CARD_LABELS = {
   planKeepPlanning: "Keep planning",
   planHeadline: "Plan ready for review",
   answerHeadline: (asker: string) => `${asker} needs your input`,
-  approveHeadline: (subject: string) => `Allow ${subject}?`,
+  /** `wants` is what `approvalAbout.ts` reads from the ask: "wants to run a command". */
+  approveHeadline: (agent: string, wants: string | null) => `${agent} ${wants ?? "needs your OK"}`,
   sending: "Sending…",
   restarting: "Restarting…",
   receiptWaiting: "Waiting on you",
@@ -192,6 +197,8 @@ function readText(value: unknown): string | null {
   return typeof value === "string" && value.trim().length ? value.trim() : null;
 }
 
+const ABOUT_KINDS: ReadonlySet<string> = new Set(APPROVAL_ABOUT_KINDS);
+
 const ALLOW_SCOPES: ReadonlySet<string> = new Set(["command", "tool", "server_session", "server_always"]);
 
 function readBody(value: unknown): AgentCardBody | null {
@@ -206,6 +213,7 @@ function readBody(value: unknown): AgentCardBody | null {
       const summary = readRecord(record.summary);
       const summaryLabel = readText(summary?.label);
       const summaryText = readText(summary?.text);
+      const about = readRecord(record.about);
       const choices = Array.isArray(record.choices)
         ? record.choices.flatMap((entry): AgentCardApproveChoice[] => {
             const choice = readRecord(entry);
@@ -225,6 +233,10 @@ function readBody(value: unknown): AgentCardBody | null {
         ...(record.denyNote === true ? { denyNote: true } : {}),
         ...(record.allow === false ? { allow: false as const } : {}),
         ...(summaryLabel && summaryText ? { summary: { label: summaryLabel, text: summaryText, note: readText(summary?.note) } } : {}),
+        // A drawing this client does not know yet: the agent's own mark.
+        ...(typeof about?.kind === "string"
+          ? { about: { kind: ABOUT_KINDS.has(about.kind) ? about.kind as ApprovalAboutKind : "agent" as const, label: readText(about.label) } }
+          : {}),
       };
     }
     case "answer":
@@ -314,6 +326,8 @@ export function buildLinkCardBody(url: string, options: { retriesOnAccept?: bool
 
 export type McpElicitationAgentCardInput = {
   serverName: string;
+  /** The agent that runs the tool, for an approval's title. */
+  agentName?: string | null;
   /** A tool the server is running, when known. */
   toolName?: string | null;
   mode: "link" | "answer" | "approve";
@@ -338,6 +352,7 @@ export function buildMcpElicitationAgentCard(input: McpElicitationAgentCardInput
     };
   }
   if (input.mode === "approve") {
+    const { about, wants } = approvalSubject({ serverName: input.serverName, toolName: input.toolName }, { command: null, paths: [], tool: input.toolName ?? null });
     const subject = input.toolName ? { label: input.toolName, verbatim: null } : { label: input.serverName, verbatim: null };
     return {
       v: 1,
@@ -349,9 +364,13 @@ export function buildMcpElicitationAgentCard(input: McpElicitationAgentCardInput
           : input.persistScope === "always"
             ? { label: AGENT_CARD_LABELS.allowServerAlways, scope: "server_always" }
             : null,
+        about,
       },
       asker,
-      headline: AGENT_CARD_LABELS.approveHeadline(subject.label),
+      // With no tool named, the server itself asks.
+      headline: input.toolName && input.agentName
+        ? AGENT_CARD_LABELS.approveHeadline(input.agentName, wants)
+        : AGENT_CARD_LABELS.approveHeadline(mcpCatalogueEntry(input.serverName)?.name ?? input.serverName, null),
       detail,
     };
   }
@@ -532,6 +551,17 @@ export type ToolApprovalAgentCardInput = {
   askerName?: string | null;
 };
 
+/** The agent as a card's words name it: the short "Copilot". */
+export function approvalAgentName(family: string | null | undefined): string {
+  const name = providerDisplayName(family);
+  return name === "GitHub Copilot" ? "Copilot" : name;
+}
+
+/** DAEX's own titles that say only that an approval is asked for. */
+const EMPTY_TITLE = /^(?:copilot [\w-]+ permission|(?:cursor|cursor sdk|droid) permission required|additional permissions requested|.+ needs permission)$/i;
+/** DAEX's own titles that say no more than the plain one: "Allow Bash?", "Run bash?", "Muse wants to run a command". */
+const PLAIN_TITLE = /^(?:(?:allow|run) \S+(?: once)?\?|muse wants .+)$/i;
+
 /** The verbatim subject is for Copy and a scrolling body; cap what rides every event. */
 const VERBATIM_SUBJECT_MAX_CHARS = 4_000;
 
@@ -548,6 +578,7 @@ function capVerbatim(text: string): string {
 export function buildToolApprovalAgentCard(input: ToolApprovalAgentCardInput): AgentCardV1 {
   const meta = input.request.providerMetadata;
   const command = commandOf(meta);
+  const title = readText(input.request.title);
   const tool = toolOf(meta);
   const paths = pathsOf(meta);
   const subject = command
@@ -567,18 +598,20 @@ export function buildToolApprovalAgentCard(input: ToolApprovalAgentCardInput): A
     : command
       ? { label: grantLabel ?? AGENT_CARD_LABELS.allowCommandForChat, scope: "command" as const }
       : { label: grantLabel ?? (tool ? AGENT_CARD_LABELS.allowToolForChat(tool) : AGENT_CARD_LABELS.allowServerForChat), scope: "tool" as const };
-  // A provider's own title can quote what it runs (a Pi extension's confirm
-  // sets any title): masked like every approval line on screen.
-  const title = readText(input.request.title);
-  const summary = commandSummaryOf(input.request, command, input.request.source === "copilot" ? "Copilot" : input.askerName ?? providerDisplayName(input.request.source));
-  const headline = (title ? redactCommandLine(title) : null)
-    ?? (subject ? AGENT_CARD_LABELS.approveHeadline(tool ?? (command ? "this command" : subject.label)) : "Approval needed");
+  const agent = input.askerName ?? approvalAgentName(input.request.source);
+  const summary = commandSummaryOf(input.request, command, agent);
+  const { about, wants, serverName } = approvalSubject(meta, { command, paths, tool });
+  // The asker's own title can quote what it runs (a Pi extension's confirm sets
+  // any title): masked like every approval line on screen. It is the title when
+  // the ask says nothing else, and else a line of its own.
+  const ownTitle = title && !EMPTY_TITLE.test(title) && !(wants && PLAIN_TITLE.test(title)) ? redactCommandLine(title) : null;
+  const headline = wants || !ownTitle ? AGENT_CARD_LABELS.approveHeadline(agent, wants) : ownTitle;
   return {
     v: 1,
-    body: withApproveChoices({ kind: "approve", subject, allowForChat, ...(summary ? { summary } : {}) }, input.request),
-    ...(tool ? { asker: { toolName: tool } } : {}),
+    body: withApproveChoices({ kind: "approve", subject, allowForChat, ...(summary ? { summary } : {}), about }, input.request),
+    ...(tool || serverName ? { asker: { ...(serverName ? { serverName } : {}), ...(tool ? { toolName: tool } : {}) } } : {}),
     headline,
-    detail: readText(input.detail),
+    detail: readText(input.detail) ?? (wants ? ownTitle : null),
   };
 }
 
@@ -685,7 +718,7 @@ export function deriveAgentCard(request: PendingInputRequest, chatProvider?: str
             ? readAcpSessionGrantScope(meta) !== null
               || requestProviderOptions(request).options.some((option) => option.kind === "allow_always")
             : request.source !== "claude" || claudeApprovalOptionsOfferSession(request.questions[0]?.options);
-      return buildToolApprovalAgentCard({ request, offersAllowForChat, allowForChatLabel: copilotSessionOption?.label ?? null, askerName: asker });
+      return buildToolApprovalAgentCard({ request, offersAllowForChat, allowForChatLabel: copilotSessionOption?.label ?? null, askerName: approvalAgentName(cardAskerFamily(request.source, chatProvider)) });
     }
     default:
       return {
@@ -709,14 +742,24 @@ export function agentCardForRequest(
 ): AgentCardV1 | null {
   if (!request) return null;
   const card = readAgentCard(request) ?? deriveAgentCard(request, chatProvider);
+  if (card?.body.kind !== "approve") return card;
+  const body = { ...card.body };
+  let { headline, asker } = card;
+  const mcpAsk = request.providerMetadata?.mcpElicitation === true;
   // An older host's approve descriptor names no choices: they are read from
   // the request here, so every choice it offers is still on the card.
-  if (card?.body.kind === "approve" && card.body.choices === undefined && request.providerMetadata?.mcpElicitation !== true) {
-    return { ...card, body: withApproveChoices(card.body, request) };
-  }
+  if (body.choices === undefined && !mcpAsk) Object.assign(body, withApproveChoices(body, request));
   // A mode switch an older host already put on the card is never drawn.
-  if (card?.body.kind === "approve" && card.body.choices?.some((choice) => isModeSwitchOption(choice.value, choice.label))) {
-    return { ...card, body: { ...card.body, choices: card.body.choices.filter((choice) => !isModeSwitchOption(choice.value, choice.label)) } };
+  if (body.choices) body.choices = body.choices.filter((choice) => !isModeSwitchOption(choice.value, choice.label));
+  // Nor does it say what the ask is about: the plain title and the drawing are read here.
+  if (!body.about) {
+    const { providerMetadata: { [AGENT_CARD_METADATA_KEY]: _old, ...providerMetadata } = {}, ...rest } = request;
+    const now = deriveAgentCard({ ...rest, providerMetadata }, chatProvider);
+    if (now?.body.kind === "approve") {
+      body.about = now.body.about;
+      headline = now.headline;
+      asker = { ...now.asker, ...asker };
+    }
   }
-  return card;
+  return { ...card, body, headline, ...(asker ? { asker } : {}) };
 }
