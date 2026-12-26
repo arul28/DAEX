@@ -145,6 +145,56 @@ function isImportableDroidStart(first: Record<string, unknown>): boolean {
     && asString(first.decompSessionType) !== "worker";
 }
 
+/**
+ * The Droid session a terminal that opened `sessionId` ended in. `/clear`
+ * archives the session and goes on in an empty fork, which Droid 1.42.0's own
+ * schema describes as `parent: previousSessionId` with `forkedAtMessageId:
+ * null`; line 1 of a session file holds both fields (seen in a file that
+ * `droid exec --fork` wrote, where `forkedAtMessageId` names a message, so a
+ * fork the person made is never followed). The walk goes from fork to fork
+ * and returns the newest that has a message. It stops wherever it is not sure:
+ * no such fork or more than one, one another terminal holds, or one first
+ * used after this terminal ended.
+ */
+export function droidSessionAfterClears(args: {
+  sessionId: string;
+  /** When the terminal ended, epoch ms; null when unknown. */
+  endedAtMs: number | null;
+  excludedIds: ReadonlySet<string>;
+}): string {
+  // By id, not by the terminal's folder: it may have started in a subfolder of its lane.
+  const folders = droidSessionStores({}).flatMap(({ sessionsDir, configHome }) => safeReadDir(sessionsDir)
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => ({ dir: path.join(sessionsDir, entry.name), configHome }))
+    .filter(({ dir }) => fs.existsSync(path.join(dir, `${args.sessionId}.jsonl`))));
+  if (folders.length !== 1) return args.sessionId;
+  const { dir, configHome } = folders[0]!;
+
+  const clearedInto = new Map<string, string[]>();
+  for (const entry of safeReadDir(dir)) {
+    if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+    const header = readFilePrefix(path.join(dir, entry.name), DROID_HEADER_BYTES);
+    const [start] = parseJsonlTextRecords(header?.split("\n", 1)[0] ?? "");
+    const parent = start && isImportableDroidStart(start) && start.forkedAtMessageId === null ? asString(start.parent) : null;
+    if (parent) clearedInto.set(parent, [...(clearedInto.get(parent) ?? []), path.basename(entry.name, ".jsonl")]);
+  }
+
+  let newest = args.sessionId;
+  const seen = new Set([args.sessionId]);
+  for (let current = args.sessionId; ;) {
+    const [next, ...others] = clearedInto.get(current) ?? [];
+    if (!next || others.length || seen.has(next) || args.excludedIds.has(next)) return newest;
+    seen.add(next);
+    current = next;
+    const candidate = sessionFileCandidate(path.join(dir, `${next}.jsonl`), { inRequestedScope: true, configHome });
+    const record = candidate ? readDroidSession(candidate, undefined) : null;
+    // Not `preview`: that drops a prompt as short as "ok". No count: too long a file to be empty.
+    if (!record || record.messageCount === 0) continue;
+    if (args.endedAtMs != null && record.createdAt != null && record.createdAt > args.endedAtMs) return newest;
+    newest = next;
+  }
+}
+
 export async function discoverDroidSessions(
   args: ExternalSessionDiscoveryArgs = {},
 ): Promise<ExternalSessionDiscoveryRecord[]> {
