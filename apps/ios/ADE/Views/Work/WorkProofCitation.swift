@@ -20,6 +20,10 @@ struct WorkProofCitationContext {
   /// for a video), from the account with no wake, awake or not. `fresh` asks
   /// again past a kept "none". Answers nil for a chat on any other machine.
   var savedProof: (@MainActor (String, Bool) async -> CloudSavedChatProof?)? = nil
+  /// The copy one of the chat's helpers saved, once the chat's own places have
+  /// none: a Lead cites its helper's picture. Account reads, no wake. `fresh`
+  /// as in `savedProof`.
+  var helperProof: (@MainActor (String, Bool) async -> CloudSavedChatProof?)? = nil
   /// Wakes the chat's own computer: a saved video's "Wake to play".
   var wakeComputer: (@MainActor () async -> Void)? = nil
   /// The chat's link reads connected. A citation asks the account again when
@@ -149,6 +153,8 @@ struct WorkProofCitationView: View {
   /// picture.
   @State private var saved: CloudSavedChatProof?
   @State private var savedImage: UIImage?
+  /// `saved` is a helper's copy: it says nothing of the chat's own computer.
+  @State private var savedByHelper = false
   @State private var waking = false
   @State private var retrying = false
   /// True once `resolveMissing` has run to completion for the current id
@@ -269,7 +275,14 @@ struct WorkProofCitationView: View {
         if saved == nil || (saved?.source == .video && citations?.linkLive == true) {
           await citations?.resolveMissing?(artifactId)
         }
+        // Found by the host, this view is gone and its task cancelled.
+        if saved == nil, !Task.isCancelled { await askHelpers() }
         resolvedMissingAttempt = true
+        // A Lead can cite a picture moments before its helper's computer saved it.
+        for wait in [15, 60] where saved == nil {
+          guard (try? await Task.sleep(for: .seconds(wait))) != nil else { return }
+          await askHelpers(fresh: true)
+        }
       }
     }
   }
@@ -333,10 +346,19 @@ struct WorkProofCitationView: View {
   /// Asks the account for the saved copy until it has one; nil (not a cloud chat, nothing saved) leaves the view as it was.
   private func askSaved(fresh: Bool = false) async {
     guard saved == nil, let ask = citations?.savedProof else { return }
-    guard let found = await ask(artifactId, fresh),
-          let image = await Self.savedPicture(found, artifactId: artifactId)
-    else { return }
+    if let found = await ask(artifactId, fresh) { await show(found, byHelper: false) }
+  }
+
+  /// The same, of the copies the chat's helpers saved.
+  private func askHelpers(fresh: Bool = false) async {
+    guard let found = await citations?.helperProof?(artifactId, fresh) else { return }
+    await show(found, byHelper: true)
+  }
+
+  private func show(_ found: CloudSavedChatProof, byHelper: Bool) async {
+    guard let image = await Self.savedPicture(found, artifactId: artifactId), !Task.isCancelled else { return }
     savedImage = image
+    savedByHelper = byHelper
     saved = found
     if found.source == .image { WorkProofShapes.remember(image.size, for: artifactId) }
   }
@@ -381,7 +403,7 @@ struct WorkProofCitationView: View {
               picture(image)
                 .accessibilityLabel(label)
             }
-            if proof.source == .video, let wake = citations?.wakeComputer {
+            if proof.source == .video, !savedByHelper, let wake = citations?.wakeComputer {
               Button {
                 waking = true
                 Task {
@@ -399,9 +421,15 @@ struct WorkProofCitationView: View {
           }
         }
       }
-      // An awake computer's picture shown from the account needs no note: it is
-      // the same picture, and there is nothing to retry.
-      if !(citations?.linkLive ?? false) {
+      if savedByHelper {
+        if proof.source == .video {
+          Text("A still from the video. The video is on the computer of the chat that made it.")
+            .font(.caption2)
+            .foregroundStyle(ADEColor.textMuted)
+        }
+      } else if !(citations?.linkLive ?? false) {
+        // An awake computer's picture shown from the account needs no note: it is
+        // the same picture, and there is nothing to retry.
         HStack(alignment: .firstTextBaseline, spacing: 8) {
           Text(proof.source == .video ? "A still from the video, saved while its computer rests." : "Saved copy, shown while its computer rests.")
             .font(.caption2)

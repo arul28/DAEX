@@ -130,7 +130,9 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
 - **Deterministic `Needs you` bubbling:** Blocking pending-input cards on managed
   children mirror into the Lead's composer queue (`scoutMirroredChildCards.ts`) and
   switch the Lead's avatar to `blocked`: its own shape, head tilted, eyes on the person
-  (DAEX's pose on both platforms, not the engine's `!`).
+  (DAEX's pose on both platforms, not the engine's `!`). "Where should iPhone work
+  run?" mirrors too: it lets the child go on, but only the person can answer it. It
+  stays open when the child's turn ends (`pendingInputRequestOutlivesItsTurn`).
 - **Reporting, anti-splice queuing & silent wakes:** With `childReportMode: "on_milestone"`
   (default), intermediate child turns with an active continuation (PR watch, scheduled
   wake, or running background tasks) stay quiet unless the child runs

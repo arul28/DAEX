@@ -28,7 +28,7 @@
  *    restores the chat from it with the same chat id. Every other provider
  *    needs none: the restore replays the saved transcript.
  *
- * 4c. The proof each saved chat cites (`cloudProofSave.ts`): a picture as
+ * 4c. The proof each saved chat cites or posted to a PR (`cloudProofSave.ts`): a picture as
  *    WebP, a video as one still, once per file, at most
  *    `PROOF_TRIES_PER_SAVE` a save (`buildChatProofTasks`). A client shows it with no wake.
  *

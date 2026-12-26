@@ -1893,14 +1893,18 @@ export function createComputerUseArtifactBrokerService(args: {
       try {
         for (const artifactId of ids) {
           const existing = readLinkRows([artifactId])
-            .some((link) => link.ownerKind === "github_pr" && link.ownerId === prUrl);
-          if (existing) continue;
-          insertLink(artifactId, {
-            kind: "github_pr",
-            id: prUrl,
-            relation: "published_to",
-            metadata: { publishedAt: at, ...(commentUrl ? { commentUrl } : {}) },
-          });
+            .find((link) => link.ownerKind === "github_pr" && link.ownerId === prUrl);
+          const published = { publishedAt: at, ...(commentUrl ? { commentUrl } : {}) };
+          if (!existing) {
+            insertLink(artifactId, { kind: "github_pr", id: prUrl, relation: "published_to", metadata: published });
+          } else if (!existing.metadata?.publishedAt) {
+            // Filed with the lane's PR as its owner and only now posted there
+            // (`publishedArtifactIdsByChat` reads the date).
+            db.run("update computer_use_artifact_links set metadata_json = ? where id = ?", [
+              JSON.stringify({ ...existing.metadata, ...published }),
+              existing.id,
+            ]);
+          }
         }
         db.run("release computer_use_publish");
       } catch (error) {
@@ -1925,6 +1929,39 @@ export function createComputerUseArtifactBrokerService(args: {
         });
       }
       return views;
+    },
+
+    /**
+     * The proof each chat filed that was posted to a pull request, oldest post
+     * first. A recording only filed under the lane's PR was not posted: its
+     * link has no `publishedAt`.
+     */
+    publishedArtifactIdsByChat(): Map<string, string[]> {
+      const rows = db.all<{ chat_id: string; artifact_id: string; metadata_json: string | null }>(
+        `
+          select chat.owner_id as chat_id, pr.artifact_id as artifact_id, pr.metadata_json as metadata_json
+          from computer_use_artifact_links pr
+          join computer_use_artifact_links chat
+            on chat.artifact_id = pr.artifact_id
+           and chat.project_id = pr.project_id
+           and chat.owner_kind = 'chat_session'
+          where pr.project_id = ?
+            and pr.owner_kind = 'github_pr'
+            and pr.relation = 'published_to'
+        `,
+        [projectId],
+      );
+      const posted = rows.flatMap((row) => {
+        const at = safeJsonParse<Record<string, unknown> | null>(row.metadata_json ?? "", null)?.publishedAt;
+        return typeof at === "string" ? [{ chatId: row.chat_id, artifactId: row.artifact_id, at }] : [];
+      }).sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
+      const byChat = new Map<string, string[]>();
+      for (const { chatId, artifactId } of posted) {
+        const ids = byChat.get(chatId) ?? [];
+        if (!ids.includes(artifactId)) ids.push(artifactId);
+        byChat.set(chatId, ids);
+      }
+      return byChat;
     },
 
     /**
