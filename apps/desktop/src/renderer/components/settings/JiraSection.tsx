@@ -22,7 +22,8 @@ import {
 import { ConnectionReachLine, useConnectionReach } from "./integrations/connectionReach";
 import { useRereadOnReturn } from "./integrations/useRereadOnReturn";
 import { useSettingsMachineScope } from "./SettingsMachineScope";
-import { NEEDS_ONLINE_COMPUTER, NoProjectCopyNotice } from "./ProjectComputersNotice";
+import { NoProjectCopyNotice } from "./ProjectComputersNotice";
+import { connectionChangeBlocked } from "../../lib/changeBlocked";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { useActiveProjectRoot } from "../../state/appStore";
 import { Banner } from "../ui/notice";
@@ -47,6 +48,8 @@ export function JiraSection() {
   const fromAccount = isAdeCloudBinding(pin);
   // DAEX Web has no account vault, so with no computer online it only reads the connection.
   const readOnly = isWebClientMode() && fromAccount;
+  const connectBlocked = connectionChangeBlocked("jira.connect", pin);
+  const disconnectBlocked = connectionChangeBlocked("jira.disconnect", pin);
   const projectRoot = useActiveProjectRoot();
   const issueTopBar = useIssueTopBarPreferences();
   const [connection, setConnection] = useState<JiraConnectionStatus | null>(null);
@@ -298,12 +301,10 @@ export function JiraSection() {
       anchor="jira-connection"
       icon={<JiraMark size={15} />}
       title={broken ? "Connect Jira again" : "Connect Jira Cloud"}
-      hint={readOnly
-        ? NEEDS_ONLINE_COMPUTER
-        : "Sign in with your Atlassian email and an API token. The token is stored encrypted and never shown to agents."}
+      hint={connectBlocked ?? "Sign in with your Atlassian email and an API token. The token is stored encrypted and never shown to agents."}
     >
       <ol className="ade-ig-steps" data-across="true">
-        <li className="ade-ig-step" data-waiting={readOnly ? "true" : undefined}>
+        <li className="ade-ig-step" data-waiting={connectBlocked ? "true" : undefined}>
           <span className="ade-ig-step-num" aria-hidden>1</span>
           <div className="ade-ig-step-main">
             <div className="ade-ig-step-head"><b>Create an API token</b></div>
@@ -315,15 +316,15 @@ export function JiraSection() {
             </div>
           </div>
         </li>
-        <li className="ade-ig-step" data-waiting={readOnly ? "true" : undefined}>
+        <li className="ade-ig-step" data-waiting={connectBlocked ? "true" : undefined}>
           <span className="ade-ig-step-num" aria-hidden>2</span>
           <div className="ade-ig-step-main">
             <div className="ade-ig-step-head"><b>Paste your details</b></div>
-            <fieldset className="ade-ig-form" style={{ margin: "6px 0 0", padding: 0, border: 0, minWidth: 0 }} disabled={readOnly}>
+            <fieldset className="ade-ig-form" style={{ margin: "6px 0 0", padding: 0, border: 0, minWidth: 0 }} disabled={connectBlocked != null}>
               <SettingsTextField value={siteUrl} onChange={setSiteUrl} type="url" placeholder="https://your-team.atlassian.net" ariaLabel="Jira site URL" autoCapitalize="none" autoCorrect="off" />
               <SettingsTextField value={email} onChange={setEmail} type="email" placeholder="you@example.com" ariaLabel="Atlassian account email" autoComplete="username" autoCapitalize="none" autoCorrect="off" />
               <SettingsTextField value={apiToken} onChange={setApiToken} type="password" placeholder="API token" ariaLabel="Jira API token" autoComplete="new-password" />
-              <button type="button" className="ade-modern-btn" data-tone="primary" style={{ justifySelf: "start" }} disabled={readOnly || busy || !siteUrl.trim() || !email.trim() || !apiToken.trim()} onClick={() => void handleConnect()}>
+              <button type="button" className="ade-modern-btn" data-tone="primary" style={{ justifySelf: "start" }} disabled={busy || !siteUrl.trim() || !email.trim() || !apiToken.trim()} onClick={() => void handleConnect()}>
                 {busy ? <CircleNotch size={12} className="animate-spin" /> : null}
                 Connect
               </button>
@@ -396,7 +397,7 @@ export function JiraSection() {
           detail={`${BRAND.NAME} forgets the API token of ${reach.projectName}${reach.where ? `, ${reach.where}` : ""}. Issues stay in Jira.`}
           actionLabel="Disconnect"
           busy={busy}
-          disabledReason={readOnly ? NEEDS_ONLINE_COMPUTER : null}
+          disabledReason={disconnectBlocked}
           confirm={{ title: "Disconnect Jira?", message: `This disconnects Jira for ${reach.projectName}${reach.where ? ` ${reach.where}` : ""}, and removes the saved API token. You can connect again anytime.` }}
           onConfirm={() => handleDisconnect()}
         />

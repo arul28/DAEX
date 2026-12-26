@@ -75,7 +75,7 @@ import type { AdapterEvents, AdapterInfra } from "./types";
 import { guardPreloadPassPinnedMembers } from "./preloadPassPins";
 import { createSearchNamespace } from "./search";
 import { BRAND } from "../../../shared/brand";
-import { remotePinMachineName, WEB_HOST_CAPABILITIES, type WebHostCapabilities } from "./hostCapabilities";
+import { remotePinMachineName, takenFromBrowser, WEB_HOST_CAPABILITIES, type WebHostCapabilities } from "./hostCapabilities";
 
 export type AdeWebAdapter = {
   ade: Window["ade"];
@@ -195,7 +195,7 @@ export function createAdeWebAdapter(
         || client.getStatus().hostName?.trim()
         || null;
       if (!commands.knowsActions()) return { supported: null, machineName };
-      return { supported: commands.hasAction(action), machineName };
+      return { supported: takenFromBrowser(commands.getDescriptor(action)), machineName };
     },
   };
 

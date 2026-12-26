@@ -17,6 +17,8 @@ import { Button } from "../ui/Button";
 import { LinearStateIcon } from "../lanes/linearBrand";
 import { LinearConflictBadge } from "./LinearIssueBrowserRows";
 import { LinearIssueView } from "../issues/LinearIssueView";
+import { IssueChangeBlockedNotice } from "../issues/issueViewerParts";
+import { issueChangeBlocked } from "../../lib/changeBlocked";
 import { isNormalizedIssue, type BrowserIssue, type LinearIssueEdit } from "./linearIssueBrowserModel";
 import { LinearIssueAdeStatusCell, type LinearIssueAdeStatus } from "./linear/adeStatus";
 import { LinearPrChips } from "./linear/LinearPrChips";
@@ -84,7 +86,7 @@ export function LinearIssueDetails({
   conflict,
   adeStatus = null,
   onLaunch,
-  onEdit,
+  onEdit: requestEdit,
   editPending,
   onOpenIssue,
   loadingIssueId,
@@ -118,10 +120,14 @@ export function LinearIssueDetails({
   }
 
   const branchName = showBranchPreview ? resolveLinearIssueBranchName(issue) : null;
+  const blocked = issueChangeBlocked("cto.updateLinearIssue", linearPin);
+  const onEdit = blocked ? undefined : requestEdit;
   return (
     <aside className="flex min-h-0 flex-col overflow-hidden bg-black/[0.08]">
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+        {blocked ? <div className="px-4 pt-3"><IssueChangeBlockedNotice pin={linearPin} reason={blocked} /></div> : null}
         <LinearIssueView
+          readOnlyReason={blocked}
           issue={issue}
           catalog={catalog}
           editPending={editPending}
@@ -131,7 +137,7 @@ export function LinearIssueDetails({
           branchName={branchName}
           onSaveTitle={onEdit ? async (title) => onEdit(issue, { title }) : undefined}
           onSaveDescription={onEdit ? async (description) => onEdit(issue, { description }) : undefined}
-          onComment={typeof window.ade?.cto?.createLinearIssueComment === "function" && linearPin
+          onComment={typeof window.ade?.cto?.createLinearIssueComment === "function" && linearPin && !blocked
             ? async (body) => {
               await window.ade.cto?.createLinearIssueComment({ issueId: issue.id, body }, linearPin);
             }

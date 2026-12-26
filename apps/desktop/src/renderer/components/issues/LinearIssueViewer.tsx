@@ -7,6 +7,7 @@ import { linearIssueRef, issueRefLabel } from "../../../shared/issueRefs";
 import { resolveLinearIssueBranchName } from "../../../shared/linearIssueBranch";
 import { requestLinearIssueLaunch } from "../../lib/linearLaunchRequests";
 import { requestIssueCreate } from "../../lib/issueCreateRequests";
+import { issueChangeBlocked } from "../../lib/changeBlocked";
 import { useAppStore } from "../../state/appStore";
 import { showToast } from "../app/toast/toastStore";
 import { settingsRouteFor } from "../settings/settingsManifest";
@@ -17,6 +18,7 @@ import { Banner } from "../ui/notice";
 import {
   copyIssueText,
   IssueActionDock,
+  IssueChangeBlockedNotice,
   IssueNoMachineNotice,
   IssueStaleBanner,
   IssueViewerFrame,
@@ -42,6 +44,8 @@ export function LinearIssueViewer({
   const entry = useLinearIssue(identifier);
   const catalog = useLinearPickerCatalog();
   const issue = entry.issue;
+  const blocked = issueChangeBlocked("cto.updateLinearIssue", entry.pin);
+  const editable = catalog && !blocked ? catalog : null;
 
   const handleEdit = useCallback((edit: Parameters<typeof editLinearIssue>[2]) => {
     if (!issue || !catalog) return;
@@ -116,18 +120,20 @@ export function LinearIssueViewer({
     body = (
       <>
         <IssueStaleBanner error={entry.error} onRetry={entry.refresh} />
+        {blocked ? <div className="px-4 pt-3"><IssueChangeBlockedNotice pin={entry.pin} reason={blocked} onLeave={onClose} /></div> : null}
         <LinearIssueView
           issue={issue}
           catalog={catalog ?? EMPTY_CATALOG}
-          onEdit={catalog ? handleEdit : undefined}
+          onEdit={editable ? handleEdit : undefined}
           editPending={entry.editing}
           onOpenIssue={openRelated}
           branchName={resolveLinearIssueBranchName(issue)}
           activityDefaultOpen
           sideExtra={<LinkedInAde issue={issue} />}
-          onSaveTitle={catalog ? (title) => editLinearIssue(entry.projectRoot, issue, { title }, catalog, entry.pin) : undefined}
-          onSaveDescription={catalog ? (description) => editLinearIssue(entry.projectRoot, issue, { description }, catalog, entry.pin) : undefined}
-          onComment={canComment && entry.pin ? async (body) => {
+          onSaveTitle={editable ? (title) => editLinearIssue(entry.projectRoot, issue, { title }, editable, entry.pin) : undefined}
+          onSaveDescription={editable ? (description) => editLinearIssue(entry.projectRoot, issue, { description }, editable, entry.pin) : undefined}
+          readOnlyReason={blocked}
+          onComment={canComment && entry.pin && !blocked ? async (body) => {
             if (!entry.pin) throw new Error("No computer that has this project is online.");
             await window.ade.cto?.createLinearIssueComment({ issueId: issue.id, body }, entry.pin);
           } : undefined}

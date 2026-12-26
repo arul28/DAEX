@@ -8614,13 +8614,11 @@ function registerCtoRemoteCommands({ args, register }: RemoteCommandRegistration
       : buildLinearConnectionStatus(args, result.message);
   });
   // Direct credential-store writes. The registry is the gate here, not the
-  // absence of client wiring. `setLinearToken` takes any secret, so no paired
-  // device may send it: a phone or a browser signs in with the interactive
-  // `*LinearMobileOAuth` pair, whose token Linear mints for a host session.
-  // `clearLinearToken` ends the connection: the person's own phone or browser
-  // may, a viewer or a lane-share guest never. Not queueable: a late one could
-  // remove a newer connection.
-  register("cto.setLinearToken", { viewerAllowed: false }, async (payload) => {
+  // absence of client wiring: the person's own phone or browser may save a key
+  // or end the connection, a viewer or a lane-share guest never. Not queueable:
+  // a key never waits in an outbox, and a late disconnect could remove a newer
+  // connection.
+  register("cto.setLinearToken", ctoPersonWrite, async (payload) => {
     const linearCredentialService = requireService(
       args.linearCredentialService,
       "Linear credential service not available.",
@@ -9121,32 +9119,33 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
   }, "project");
   const jira = () => requireService(args.getJiraService?.(), "Jira service not available on this machine.");
   register("jira.getConnectionStatus", { viewerAllowed: true, observesAbort: true }, async () => jira().getConnectionStatus());
-  // A project's Jira connection and the account's App Store Connect key are
-  // changed by the person's own phone or browser, never by a viewer or a
-  // lane-share guest. Not queueable: a key never waits in an outbox, and a late
-  // disconnect could remove a newer connection.
-  const connectionWrite = { viewerAllowed: false, controllerAllowed: true, queueable: false } as const;
-  register("jira.connect", connectionWrite, async (payload) => jira().connect({
+  // A project's Jira connection, its Jira issues and the account's App Store
+  // Connect key are changed by the person's own phone or browser, never by a
+  // viewer or a lane-share guest. Not queueable: a key never waits in an outbox,
+  // a late disconnect could remove a newer connection, and a late edit could
+  // undo a newer one on the issue.
+  const personWrite = { viewerAllowed: false, controllerAllowed: true, queueable: false } as const;
+  register("jira.connect", personWrite, async (payload) => jira().connect({
     siteUrl: requireString(payload.siteUrl, "jira.connect requires siteUrl."),
     email: requireString(payload.email, "jira.connect requires email."),
     apiToken: requireString(payload.apiToken, "jira.connect requires apiToken."),
   }));
-  register("jira.disconnect", connectionWrite, async () => jira().disconnect());
+  register("jira.disconnect", personWrite, async () => jira().disconnect());
   // The account's App Store Connect key: account-wide, so no project. The
   // .p8 key arrives once with `connect` and goes to Apple's check, then the vault.
   const appStoreConnect = () => requireService(args.getAppStoreConnectService?.(), "App Store Connect is not available on this machine.");
-  const appStoreCheck = { ...connectionWrite, budgetMs: APP_STORE_CONNECT_CHECK_BUDGET_MS } as const;
+  const appStoreCheck = { ...personWrite, budgetMs: APP_STORE_CONNECT_CHECK_BUDGET_MS } as const;
   register("appStoreConnect.getStatus", { viewerAllowed: true }, async () => appStoreConnect().getStatus(), "runtime");
   register("appStoreConnect.connect", appStoreCheck, async (payload) => {
     const { migrateDeviceKeys: _ignoreMigrate, pendingKeyId: _ignorePendingKey, ...safePayload } = payload;
     return appStoreConnect().connect(safePayload);
   }, "runtime");
   register("appStoreConnect.verify", appStoreCheck, async (payload) => appStoreConnect().verify(payload), "runtime");
-  register("appStoreConnect.disconnect", connectionWrite, async () => appStoreConnect().disconnect(), "runtime");
-  register("appStoreConnect.setWhere", connectionWrite, async (payload) => appStoreConnect().setWhere({ where: payload.where ?? null }), "runtime");
-  register("appStoreConnect.setDefaultTeam", connectionWrite, async (payload) => appStoreConnect().setDefaultTeam(payload), "runtime");
-  register("appStoreConnect.removeTeam", connectionWrite, async (payload) => appStoreConnect().removeTeam(payload), "runtime");
-  register("appStoreConnect.setProjectTeam", connectionWrite, async (payload) => appStoreConnect().setProjectTeam(payload), "runtime");
+  register("appStoreConnect.disconnect", personWrite, async () => appStoreConnect().disconnect(), "runtime");
+  register("appStoreConnect.setWhere", personWrite, async (payload) => appStoreConnect().setWhere({ where: payload.where ?? null }), "runtime");
+  register("appStoreConnect.setDefaultTeam", personWrite, async (payload) => appStoreConnect().setDefaultTeam(payload), "runtime");
+  register("appStoreConnect.removeTeam", personWrite, async (payload) => appStoreConnect().removeTeam(payload), "runtime");
+  register("appStoreConnect.setProjectTeam", personWrite, async (payload) => appStoreConnect().setProjectTeam(payload), "runtime");
   // The App Store Connect home: reads only (asc runs with ASC_READ_ONLY=1).
   const appStoreRead = { viewerAllowed: true, budgetMs: APP_STORE_CONNECT_CHECK_BUDGET_MS } as const;
   register("appStoreConnect.listApps", appStoreRead, async (payload) => appStoreConnect().listApps(payload), "runtime");
@@ -9189,11 +9188,11 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
     jira().listLabels({ ...(typeof payload.query === "string" ? { query: payload.query } : {}) }));
   register("jira.getCreateMeta", { viewerAllowed: true, observesAbort: true }, async (payload) =>
     jira().getCreateMeta({ projectKey: requireString(payload.projectKey, "jira.getCreateMeta requires projectKey.") }));
-  register("jira.addComment", { viewerAllowed: false }, async (payload) => jira().addComment({
+  register("jira.addComment", personWrite, async (payload) => jira().addComment({
     key: requireString(payload.key, "jira.addComment requires key."),
     body: requireString(payload.body, "jira.addComment requires body."),
   }));
-  register("jira.updateIssue", { viewerAllowed: false }, async (payload) => jira().updateIssue({
+  register("jira.updateIssue", personWrite, async (payload) => jira().updateIssue({
     key: requireString(payload.key, "jira.updateIssue requires key."),
     ...(typeof payload.title === "string" ? { title: payload.title } : {}),
     ...(typeof payload.description === "string" ? { description: payload.description } : {}),
@@ -9206,11 +9205,11 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
       ? { dueDate: typeof payload.dueDate === "string" ? payload.dueDate : null }
       : {}),
   }));
-  register("jira.transitionIssue", { viewerAllowed: false }, async (payload) => jira().transitionIssue({
+  register("jira.transitionIssue", personWrite, async (payload) => jira().transitionIssue({
     key: requireString(payload.key, "jira.transitionIssue requires key."),
     transitionId: requireString(payload.transitionId, "jira.transitionIssue requires transitionId."),
   }));
-  register("jira.createIssue", { viewerAllowed: false }, async (payload) => jira().createIssue({
+  register("jira.createIssue", personWrite, async (payload) => jira().createIssue({
     projectKey: requireString(payload.projectKey, "jira.createIssue requires projectKey."),
     issueTypeId: requireString(payload.issueTypeId, "jira.createIssue requires issueTypeId."),
     title: requireString(payload.title, "jira.createIssue requires title."),

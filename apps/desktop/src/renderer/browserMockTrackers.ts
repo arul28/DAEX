@@ -16,15 +16,15 @@
  * - `agent-on`: the agent has its rules;
  * - `agent-other`: Linear sends the agent's issues to another DAEX account;
  * - `agent-down` / `agent-signed-out`: the agent service does not answer, or wants an account;
- * - `old-host`: the computer is too old to change a connection from DAEX Web;
+ * - `old-host`: the computer is too old to change a connection or a Jira issue from DAEX Web;
  * - `templates`: the project has two lane templates (with no computer online);
  * - `lanes-unreadable`: the account's lane and pull request settings can't be read;
  * - `links-refused`: GitHub shows the repository's links to an admin only.
  */
 import { isAdeCloudBinding } from "../shared/adeCloud/binding";
 import { BRAND } from "../shared/brand";
-import { ADE_UNAVAILABLE, AdeUnavailableError } from "./lib/adeAvailability";
 import { isWebClientMode } from "./lib/webClientMode";
+import { WEB_HOST_CAPABILITIES, type WebHostCapabilities } from "./webclient/adapter/hostCapabilities";
 import { githubRepoIdentityFromOrigin } from "../shared/accountProject";
 import { isDaexHostedRemote } from "../shared/codeHost";
 import type { AccountProjectSettingChange, AccountProjectSettingValues } from "../shared/adeCloud/projectSettings";
@@ -87,11 +87,16 @@ export function applyBrowserMockTrackers(ade: Ade): void {
     if (on("long")) return LONG_REPOSITORY;
     return githubRepoIdentityFromOrigin(origin) ?? detectRepo(pin);
   };
-  // The web app has only a stand-in for this one.
-  if (isWebClientMode()) {
-    cto.setLinearToken = Object.assign(async () => { throw new AdeUnavailableError("cto.setLinearToken"); }, { [ADE_UNAVAILABLE]: true });
-  }
   if (!STATES.size) return;
+
+  if (on("old-host") && isWebClientMode()) {
+    // As `adapter/index.ts` answers for a computer that keeps these commands for itself.
+    const checkAction: WebHostCapabilities["checkAction"] = (action) => ({
+      supported: !/^(jira\.(connect|disconnect|(add|update|transition|create)[A-Z])|cto\.(setLinearToken|clearLinearToken|startLinearWebOAuth))/.test(action),
+      machineName: "Studio Mac",
+    });
+    Object.assign(ade, { [WEB_HOST_CAPABILITIES]: { checkAction } });
+  }
 
   if (on("links-refused")) {
     github.listRepoAutolinks = async () => {
@@ -123,12 +128,11 @@ export function applyBrowserMockTrackers(ade: Ade): void {
     };
   };
   cto.getLinearConnectionStatus = linear;
-  if (!isWebClientMode()) cto.setLinearToken = async (_args, pin) => {
+  cto.setLinearToken = async (_args, pin) => {
     linearConnected = !on("rejected");
     return linear(pin);
   };
   cto.clearLinearToken = async (pin) => {
-    if (on("old-host")) throw new Error(`Update ${BRAND.NAME} on Studio Mac to disconnect Linear here.`);
     linearConnected = false;
     STATES.add("off");
     return linear(pin);
@@ -185,12 +189,10 @@ export function applyBrowserMockTrackers(ade: Ade): void {
   };
   jira.getConnectionStatus = jiraStatus;
   jira.connect = async (_args, pin) => {
-    if (on("old-host")) throw new Error(`Update ${BRAND.NAME} on Studio Mac to connect Jira here.`);
     jiraConnected = !on("rejected");
     return jiraStatus(pin);
   };
   jira.disconnect = async (pin) => {
-    if (on("old-host")) throw new Error(`Update ${BRAND.NAME} on Studio Mac to disconnect Jira here.`);
     jiraConnected = false;
     STATES.add("off");
     return jiraStatus(pin);

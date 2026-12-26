@@ -73,7 +73,7 @@ import { createAndroidDeviceNamespace } from "./androidDevice";
 import { createSurfaceStreamMembers } from "./surfaceStream";
 import { createComputerUseNamespace } from "./computerUse";
 import { createGithubNamespace, githubUnknownStatus } from "./githubStub";
-import { createLinearSignInMembers, disconnectLinear } from "./linearSignIn";
+import { createLinearSignInMembers, disconnectLinear, saveLinearKey } from "./linearSignIn";
 import { createProviderAccountsNamespace } from "./providerAccounts";
 import { scoutAwareToolCommands } from "./scoutToolCommands";
 import type { AdapterInfra, AdeNamespace, MiscCall } from "./types";
@@ -1314,12 +1314,10 @@ function createLocalPersistenceNamespaces(localState: AdapterInfra["localState"]
 }
 
 
-// Wired method-by-method on purpose. `cto.setLinearToken` takes any secret, so
-// the host refuses it from every paired device and it stays with the fallback
-// proxy here. The browser sign-in (`linearSignIn.ts`) is open to one: Linear
-// mints that token for a session the host made. The person's own browser may
-// also disconnect. The agent and issue-tracker actions below use their scoped
-// action domains, whose policy explicitly controls their reads and writes.
+// Wired method-by-method on purpose. The person's own browser may sign in to
+// Linear, save a key and disconnect (`linearSignIn.ts`); the host refuses those
+// from any other device. The agent and issue-tracker actions below use their
+// scoped action domains, whose policy explicitly controls their reads and writes.
 // The CTO page passes its home machine's pin (preload/global.d.ts `cto`): a
 // pin naming another machine must refuse, not read or create a CTO session on
 // this one. Values are the pin's argument position.
@@ -1505,6 +1503,7 @@ function createCtoNamespace(
       checkedAt: new Date().toISOString(),
     }),
     ...createLinearSignInMembers({ commands }),
+    setLinearToken: (args: { token: string }, pin?: RuntimePinArg) => saveLinearKey(commands, args, pin),
     clearLinearToken: (pin?: RuntimePinArg) => disconnectLinear(commands, pin),
     getLinearProjects: () => call("cto.getLinearProjects", {}, []),
     getLinearQuickView: () => call("cto.getLinearQuickView", {}, null),

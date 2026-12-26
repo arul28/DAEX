@@ -15,9 +15,6 @@ import { Banner, type NoticeAction } from "../ui/notice";
 /** A copy the account lists on a computer that this app has no saved connection to. */
 const NOT_SAVED_PREFIX = "account-machine:";
 
-/** Why a control is off while none of the project's computers is online. The page's notice names them. */
-export const NEEDS_ONLINE_COMPUTER = "Needs a computer with this project online.";
-
 /** More names than this and the title counts them. */
 const NAMES_SHOWN = 3;
 const LIST_FORMAT = new Intl.ListFormat("en", { type: "conjunction" });
