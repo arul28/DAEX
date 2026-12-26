@@ -1,9 +1,11 @@
+import { readAgentCard } from "./agentCard";
 import { oneLine } from "./ansiStrip";
 import { BRAND } from "./brand";
 import type { AgentChatApprovalDecision, PendingInputOption, PendingInputRequest } from "./types/chat";
 import { isUserOnlyConsentCard } from "./types/macDesktop";
 import { commandFlag, isCommandId } from "./shell";
 import { buildAnswers, isQuestionKind, optionsForQuestion } from "./pendingInputAnswers";
+import { redactCommandLine } from "./secretRedaction";
 
 /**
  * A pending question or approval written for an agent that answers it through
@@ -47,6 +49,24 @@ export function pendingInputItemId(request: Pick<PendingInputRequest, "itemId" |
   return request.itemId?.trim() || request.requestId;
 }
 
+/**
+ * An approval's words where no card is drawn: a text message, the CLI, a parent
+ * agent. Cursor's own question keeps only Cursor's reason in `description`, so
+ * the command, file or arguments it asks about come after it.
+ */
+export function approvalPlainWords(request: Pick<PendingInputRequest, "description" | "providerMetadata">): string {
+  const description = request.description?.trim() ?? "";
+  if (!request.providerMetadata?.cursorToolApproval) return description;
+  const body = readAgentCard(request)?.body;
+  const subject = body?.kind === "approve" ? body.subject?.verbatim : null;
+  // Labelled, because some readers put it all on one line. The reason comes
+  // first: a long subject may be cut.
+  return [
+    description ? `Cursor's reason: ${description}` : "",
+    subject ? `What it asks about: ${redactCommandLine(subject)}` : "",
+  ].filter(Boolean).join("\n\n");
+}
+
 export function describePendingInputForAgent(sessionId: string, request: PendingInputRequest): string {
   const itemId = pendingInputItemId(request);
   // Another computer can send these ids, and an agent runs the command as written.
@@ -72,7 +92,7 @@ export function describePendingInputForAgent(sessionId: string, request: Pending
   }
 
   if (!answerable) {
-    const description = request.description?.trim();
+    const description = approvalPlainWords(request);
     if (description && clip(description, MAX_QUESTION_CHARS) !== heading) {
       lines.push(`  ${clip(description, MAX_QUESTION_CHARS)}`);
     }
