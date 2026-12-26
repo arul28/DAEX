@@ -459,7 +459,7 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
   bots: ["deleteBot"],
   // Changing or ending a DAEX Lead and drawing its avatar are the person's
   // calls. An agent may only make its own chat a Lead, which the action server
-  // allows by itself (`agentSetLeadArgs`); an automation never does.
+  // allows by itself (`agentSetLeadArgs`), but not for an automation's own chat.
   session: ["setLead", "generateLeadAvatar"],
   // Dropping a deleted lane's saved work means it can no longer be restored.
   lane: ["removeDeletedLane"],

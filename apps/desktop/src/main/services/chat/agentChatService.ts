@@ -618,6 +618,7 @@ import {
   LEAD_PROMPT_REVOKED,
 } from "./leadPrompt";
 import {
+  ALREADY_LEAD_REFUSAL,
   isLeadSession,
   leadMadeByAgent,
   normalizeSessionLeadConfig,
@@ -69398,6 +69399,8 @@ export function createAgentChatService(args: {
       throw new AdeExpectedError("CTO and Scout threads cannot be changed to or from a DAEX Lead.", "user");
     }
     const previousLead = getSessionLead(sessionId);
+    // The person can make it one while an agent's request is on its way: theirs stays.
+    if (args.byAgent && previousLead) throw new AdeExpectedError(ALREADY_LEAD_REFUSAL, "user");
     const updated = sessionService.setLead(sessionId, previousLead && args.lead && !args.generateAvatar
       ? leadAvatars.editedLead(sessionId, previousLead, args.lead)
       : args.lead);

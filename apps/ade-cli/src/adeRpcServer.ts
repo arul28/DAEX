@@ -28,7 +28,7 @@ import {
   cloudDomainEnabled,
   isMachineLocalCloudSelfApprovedAction,
 } from "../../desktop/src/shared/adeCloud";
-import { leadMadeByAgent, withAgentMadeLead, withoutLeadConfig } from "../../desktop/src/shared/lead";
+import { ALREADY_LEAD_REFUSAL, leadMadeByAgent, withAgentMadeLead, withoutLeadConfig } from "../../desktop/src/shared/lead";
 import { canStampViaCli, isVerifiedAdeMcpWriteRunCaller, stampCloudApprovalArgs } from "./services/account/cloudApprovalStamp";
 import { runWithExternalApprovalSignal } from "../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker";
 import { withRespondToInputAttribution } from "./services/personalChats/chatIngressGuards";
@@ -5284,8 +5284,8 @@ const LEAD_CREATE_CHAT_ACTIONS: ReadonlySet<string> = new Set(Object.keys(LEAD_C
 /**
  * `session.setLead` from an agent: only its own chat, only to become a Lead.
  * A chat it starts is made one at the start (`lead` on the create). Changing
- * or ending any Lead, and drawing its avatar, stay the person's. A chat that
- * an automation runs never becomes one.
+ * or ending any Lead, and drawing its avatar, stay the person's. An
+ * automation's own chat doesn't become one this way.
  */
 async function agentSetLeadArgs(runtime: AdeRuntime, session: SessionState, args: Record<string, unknown>): Promise<Record<string, unknown>> {
   const method = "run_ade_action:session.setLead";
@@ -5294,17 +5294,18 @@ async function agentSetLeadArgs(runtime: AdeRuntime, session: SessionState, args
   if (!callerChatSessionId || requestedSessionId !== callerChatSessionId) {
     chatAccessDenied(method, { callerChatSessionId, requestedSessionId });
   }
+  if (await chatRunsInAutomation(runtime, callerChatSessionId)) {
+    throw new JsonRpcError(JsonRpcErrorCode.policyDenied, "A chat that an automation runs can't become a Lead.");
+  }
+  // Read after the wait, in which the person can make it one. `byAgent` has the chat service look again at the write.
   const lead = args.clearLead === true ? null : leadMadeByAgent(args.lead);
   if (!lead || runtime.sessionService.get(callerChatSessionId)?.lead) {
     throw new JsonRpcError(
       JsonRpcErrorCode.policyDenied,
-      lead ? "This chat is already a Lead. Only the user changes its settings." : "Only the user can end a Lead.",
+      lead ? ALREADY_LEAD_REFUSAL : "Only the user can end a Lead.",
     );
   }
-  if (await chatRunsInAutomation(runtime, callerChatSessionId)) {
-    throw new JsonRpcError(JsonRpcErrorCode.policyDenied, "A chat that an automation runs can't become a Lead.");
-  }
-  return { sessionId: callerChatSessionId, lead };
+  return { sessionId: callerChatSessionId, lead, byAgent: true };
 }
 
 /**

@@ -189,8 +189,10 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
 - **Who makes a Lead:** The person, or an agent without a card, as for a lane: of a chat it
   starts (`lead` on the create, `--lead`) or of its own chat (`daex chat lead`,
   `agentSetLeadArgs` in `adeRpcServer.ts`). `setLead` stays user-only for everything else: no
-  agent changes or ends a Lead, promotes another chat or calls `generateLeadAvatar`, and no
-  automation makes one. `leadMadeByAgent` holds the config to the role and a look from the
+  agent changes or ends a Lead, promotes another chat or calls `generateLeadAvatar`. An
+  automation's own chat and an automation's own step make no Lead (`isAutomationChat`,
+  `scopeAutomationAdeActionArgs`); an ordinary chat that a rule starts or writes to may
+  make itself one, as any chat may. `leadMadeByAgent` holds the config to the role and a look from the
   catalog, with no drawing owed, on every path (`LEAD_CREATE_READERS`, `createSession`,
   `parseAgentChatCreateFields`, `cloudAgentActions.ts`, `withCloudParentGrant`,
   `cloudBootLaunch.ts`). The role grants nothing: access, spending and approvals are held to

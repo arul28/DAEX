@@ -319,7 +319,12 @@ export type SetSessionLeadArgs = {
   lead: SessionLeadConfig | null;
   generateAvatar?: boolean;
   avatarPrompt?: string | null;
+  /** An agent asks (the action server says so): refused when the chat is a Lead by the time of the write. */
+  byAgent?: boolean;
 };
+
+/** What an agent hears that asks to make a Lead of one. */
+export const ALREADY_LEAD_REFUSAL = "This chat is already a Lead. Only the user changes its settings.";
 
 export type GenerateLeadAvatarArgs = {
   sessionId: string;
@@ -368,6 +373,7 @@ export function parseSetSessionLeadArgs(raw: unknown): SetSessionLeadArgs {
     sessionId: record.sessionId,
     lead,
     ...(generateAvatar !== undefined ? { generateAvatar } : {}),
+    ...(record.byAgent === true ? { byAgent: true } : {}),
     ...(avatarPrompt !== undefined ? { avatarPrompt: avatarPrompt?.slice(0, LEAD_AVATAR_PROMPT_MAX_CHARS) ?? null } : {}),
   };
 }
@@ -479,7 +485,7 @@ export function leadMadeByAgent(raw: unknown): SessionLeadConfig | null {
   };
 }
 
-/** A chat that an automation runs, whoever saved its rule: only a person makes a Lead of it. */
+/** An automation's own chat, whoever saved its rule: only a person makes a Lead of it. An ordinary chat that it starts is none. */
 export function isAutomationChat(chat: { surface?: unknown; automationRunId?: unknown } | null | undefined): boolean {
   return chat?.surface === "automation" || Boolean(chat?.automationRunId);
 }

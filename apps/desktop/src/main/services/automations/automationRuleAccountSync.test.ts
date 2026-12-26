@@ -582,7 +582,7 @@ describe("automation rules that follow the account", () => {
       }
     }
 
-    // Nor make a Lead, in any shape that starts a chat.
+    // Nor does such a step make a Lead, in any shape that starts a chat.
     for (const [domain, action, stepArgs] of [
       ["chat", "createSession", { lead: {}, title: "x" }],
       ["chat", "createSession", [{ lead: {}, title: "x" }]],

@@ -131,12 +131,17 @@ describe("a Lead an agent makes over RPC", () => {
   it("is its own chat only, never a change to a Lead or another chat", async () => {
     const { runtime } = createFixture();
     const lead = createDefaultLeadConfig({ seed: "own", prompt: "a storm cloud", generating: true });
-    const rows: Record<string, { lead?: unknown }> = { "chat-1": {}, "child-chat": {}, "lead-chat": { lead }, "automation-chat": {} };
+    const rows: Record<string, { lead?: unknown }> = { "chat-1": {}, "child-chat": {}, "lead-chat": { lead }, "automation-chat": {}, "raced-chat": {} };
     const setSessionLead = vi.fn(async (args: Record<string, unknown>) => ({ id: args.sessionId }));
     runtime.sessionService = { get: vi.fn((id: string) => (rows[id] ? { id, laneId: "lane-1", toolType: "codex-chat", ...rows[id] } : null)) };
     const createSession = vi.fn(async (_args: Record<string, unknown>) => ({ id: "new-chat" }));
     const getSessionSummary = async (id: string) => ({ sessionId: id, automationRunId: id === "automation-chat" ? "run-1" : null });
-    runtime.agentChatService = { setSessionLead, createSession, getSessionSummary, getChatParentSessionId: (id: string) => (id === "child-chat" ? "chat-1" : null) };
+    // The automation check asks this first: the person makes the chat a Lead while an agent's request waits there.
+    const permissionLevelOf = (id: string) => {
+      if (id === "raced-chat") rows[id] = { lead };
+      return null;
+    };
+    runtime.agentChatService = { setSessionLead, createSession, getSessionSummary, permissionLevelOf, getChatParentSessionId: (id: string) => (id === "child-chat" ? "chat-1" : null) };
     const as = (chatSessionId: string | undefined, role = "agent") => initSession(runtime, { callerId: chatSessionId ?? "ade-cli", role, chatSessionId });
     const setLead = async (handler: Awaited<ReturnType<typeof as>>, args: Record<string, unknown>) =>
       runAction(handler, { domain: "session", action: "setLead", args });
@@ -148,6 +153,7 @@ describe("a Lead an agent makes over RPC", () => {
     expect((await setLead(await as("lead-chat"), { lead }))?.isError).toBe(true);
     expect((await setLead(await as("lead-chat"), { lead: null }))?.isError).toBe(true);
     expect((await setLead(await as("automation-chat"), { lead }))?.isError).toBe(true);
+    expect((await setLead(await as("raced-chat"), { lead }))?.isError).toBe(true);
     expect((await setLead(await as(undefined, "cto"), { sessionId: "chat-1", lead }))?.isError).toBe(true);
     expect((await runAction(agent, { domain: "session", action: "generateLeadAvatar", args: { sessionId: "chat-1" } }))?.isError).toBe(true);
     expect(setSessionLead).not.toHaveBeenCalled();
@@ -159,7 +165,7 @@ describe("a Lead an agent makes over RPC", () => {
     expect(made?.isError, JSON.stringify(made)).toBeFalsy();
     const { prompt: _prompt, generating: _generating, ...look } = lead.avatar;
     expect(setSessionLead.mock.calls).toEqual([[
-      { sessionId: "chat-1", lead: { ...lead, avatar: { ...look, autoUpgradedAt: expect.any(String) } } },
+      { sessionId: "chat-1", lead: { ...lead, avatar: { ...look, autoUpgradedAt: expect.any(String) } }, byAgent: true },
     ]]);
 
     // A chat it starts may be one too, unless that chat or the one that asks is an automation's.

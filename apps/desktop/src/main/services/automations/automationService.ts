@@ -993,7 +993,7 @@ export function scopeAutomationAdeActionArgs(
 ): void {
   const candidates = Array.isArray(resolvedArgs) ? resolvedArgs : [resolvedArgs];
   if (domain === "chat" || domain === "cloud") {
-    // An automation never makes a Lead: the args of a new chat, alone, with a message or in a launch.
+    // An automation's own step makes no Lead: the args of a new chat, alone, with a message or in a launch.
     for (const candidate of candidates) {
       if (!isRecord(candidate)) continue;
       for (const create of [candidate, candidate.create, isRecord(candidate.chat) ? candidate.chat.create : null]) {
