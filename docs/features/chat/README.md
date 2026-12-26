@@ -2980,7 +2980,7 @@ ends first answers `cancel` in the worker and retires the card
 
 Providers without host elicitation (checked 2026-12-07): Droid 0.11.0 exposes only
 its own permission and AskUser elicitations; Pi's MCP client (`pi-mcp` 1.8.0)
-has no `elicitation/create` handler; Muse 1.4.28 has no elicitation API;
+has no `elicitation/create` handler; Muse 1.5.5 has no elicitation API;
 OpenCode 2.4.x forms carry its `question` tool, not MCP elicitation.
 
 ### The chat follows Claude's fallback model
