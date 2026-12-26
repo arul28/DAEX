@@ -320,7 +320,7 @@ describe("indexNestedSubagents — DAEX Lead nesting rules", () => {
     const rest = (note: string | null, extra: Partial<Parameters<typeof leadRestLine>[0]> = {}) =>
       leadRestLine({ note, needsPerson: false, crewAtWork: 0, waitsFor: null, stopped: false, ...extra });
     for (const note of ["Login fix merged", "Done: all three shipped", "All tests passed."]) expect(rest(note)).toBe(note);
-    for (const note of ["Build in progress", "I'm running tests", "Not done", "2 of 5 done", "Merge once tests passed", "Review the merged branch", "Merged PR, tests underway", "Merged - deploy running"]) {
+    for (const note of ["Build in progress", "I'm running tests", "Not done", "2 of 5 done", "Merge once tests passed", "Review the merged branch", "Merged PR, tests underway", "Merged PR. Deploy is active.", "Deploy is live. PR merged"]) {
       expect(rest(note)).toBe("Done");
       expect(rest(note, { stopped: true })).toBeNull();
       expect(leadNoteAtRest(note)).toBeNull();

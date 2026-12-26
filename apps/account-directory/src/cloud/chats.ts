@@ -687,13 +687,22 @@ export async function openSummary(keys: UserKeys, row: CopyRow): Promise<Record<
 
 /**
  * The Leads among these chats, as the copy says that the computer `machineKey` saved. A chat that moved has several, and an
- * edit of an old one makes it the newest: only without a copy of that computer does the one with the last work speak.
+ * edit of an old one makes it the newest. So without a copy of that computer, the one speaks of the computer it took the place
+ * of last (`cloud_computer_moves`), and only without any of those the one with the last work.
  * Null when that can't be read now.
  */
 export async function savedLeadIds(env: CloudEnv, userId: string, chatIds: readonly string[], machineKey: string, now: number): Promise<Set<string> | null> {
   const rows = (await env.DB.prepare(`
-    select * from cloud_chat_copies where user_id = ? and chat_id in (select value from json_each(?))
-    order by lower(machine_key) = lower(?), coalesce(last_activity_at, 0), updated_at
+    with recursive source(instance_id, moves) as (
+      select instance_id, 0 from cloud_computers where user_id = ?1 and lower(machine_key) = lower(?3)
+      union
+      select m.source_instance_id, source.moves + 1 from source
+      join cloud_computer_moves m on m.target_instance_id = source.instance_id and m.user_id = ?1
+      where source.moves < 100
+    ), nearest(instance_id, moves) as (select instance_id, min(moves) from source group by instance_id)
+    select k.* from cloud_chat_copies k left join nearest on nearest.instance_id = k.instance_id
+    where k.user_id = ?1 and k.chat_id in (select value from json_each(?2))
+    order by lower(k.machine_key) = lower(?3), nearest.moves is not null, nearest.moves desc, coalesce(k.last_activity_at, 0), k.updated_at
   `).bind(userId, JSON.stringify(chatIds), machineKey).all<CopyRow>()).results ?? [];
   // The last row of a chat wins.
   const copies = new Map(rows.map((row) => [row.chat_id, row] as const));

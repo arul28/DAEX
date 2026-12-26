@@ -34065,7 +34065,7 @@ export function createAgentChatService(args: {
       // Lead's background wake it ended with no reply, and a subagent chat.
       // Every client reads these off the event itself.
       const leadQuietDone = Boolean(
-        leadWakeEndsQuiet(leadWake)
+        leadWakeEndsQuiet(leadWake, () => getSessionLead(managed.session.id)?.quietBackgroundWakes === true)
         && decoratedEvent.status === "completed"
         && !hasLivePendingInput(managed)
         && !hasMirroredChildPendingInput(managed)
@@ -97919,15 +97919,21 @@ export function createAgentChatService(args: {
 
   /**
    * What a Lead waits for through children here that only wait themselves (a
-   * timer, a pull request), in words. Read at each save of the Lead: from the
-   * lineage index, so only its own children are read, in whatever lane they are.
+   * timer, a pull request), in words. Read at each save of a Lead at rest, so
+   * it costs one indexed query and one read of the watches however large the
+   * crew is: no child is loaded.
    */
   const leadCrewWaitsFor = async (leadSessionId: string): Promise<string | null> => {
-    const childIds = (sessionService.listIndexedSubagentIds?.(leadSessionId) ?? []).filter((id) => !getSessionLead(id));
-    const children = await Promise.all(childIds.map((id) => getSessionSummary(id)));
-    return crewWaitsForLine(children.flatMap((child) => (
-      child && !child.archivedAt && leadWaitsForLine(child) ? [child] : []
-    )));
+    const childIds = sessionService.listOpenCrewIds?.(leadSessionId) ?? [];
+    if (!childIds.length) return null;
+    await scheduledWorkReady;
+    const scope = createSummaryCallScope();
+    const paused = scope.projectConfig().effective.ai?.chat?.scheduledWorkPaused === true;
+    return crewWaitsForLine(childIds.flatMap((id) => {
+      const wakeAt = scheduledWorkScheduler?.nextWakeAt(id, paused, isUpdateResumeScheduledWork) ?? null;
+      const child = { activePrWatch: scope.activePrWatch(id), nextWakeAt: wakeAt == null ? null : new Date(wakeAt).toISOString() };
+      return leadWaitsForLine(child) ? [child] : [];
+    }));
   };
 
   // --- Event-driven waits ---------------------------------------------------

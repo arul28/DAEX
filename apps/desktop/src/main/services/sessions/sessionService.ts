@@ -1348,6 +1348,19 @@ export function createSessionService({
       [parentSessionId],
     ).map((row) => row.id);
 
+  /** A Lead's own open crew, in any lane: no archived chat, and no Lead, which is not its crew. Ids only: no row is loaded. */
+  const listOpenCrewIds = (leadSessionId: string): string[] =>
+    db.all<{ id: string }>(
+      `
+        select sl.session_id as id
+        from session_spawn_lineage sl
+        join terminal_sessions s on s.id = sl.session_id
+        where sl.orchestration_parent_session_id = ? and sl.spawn_kind = 'subagent'
+          and s.archived_at is null and not (${isLeadSql("s")})
+      `,
+      [leadSessionId],
+    ).map((row) => row.id);
+
   const countSettledNestedSubagents = (parentIds: readonly string[]): Map<string, number> => {
     const uniqueIds = [...new Set(parentIds.map((id) => id.trim()).filter(Boolean))];
     const counts = new Map<string, number>();
@@ -1924,6 +1937,8 @@ export function createSessionService({
     /** Null for subagents that follow a settled parent; see `onChatSettled`. */
     announce: ((chat: SettledChat) => void) | null = onChatSettled ?? null,
     commitGuard?: SettleCommitGuard,
+    /** Of subagents that follow: the parents of each, one of which must still be settled when it settles. */
+    followedParents?: ReadonlyMap<string, readonly string[]>,
   ): Promise<SettleSessionsOutcome> => {
     const ids = normalizeSessionIds(sessionIds);
     const settled: string[] = [];
@@ -1987,6 +2002,12 @@ export function createSessionService({
         // Made a Lead on another computer while the check ran.
         if (leadIdsAmong([id]).size > 0) {
           outcome.aborted.push({ sessionId: id, reason: "lead" });
+          return outcome;
+        }
+        // Its parent came back, or became a Lead, while the check ran.
+        const parents = followedParents?.get(id);
+        if (parents && !parents.some((parentId) => settledAtMs(parentId) != null)) {
+          outcome.aborted.push({ sessionId: id, reason: "lifecycle_changed" });
           return outcome;
         }
         // The revision catches everything the abort flag cannot: a settle-tuple
@@ -2065,25 +2086,25 @@ export function createSessionService({
     // and is not reported as an abort: the caller asked about the parent, and
     // the PR-merge poller must not treat a busy subagent as a failure to file
     // the merged lane.
-    // Read now, and again after the lineage read: a parent can become a Lead
-    // while another session of this call is still checked.
+    // Read now, and again right before each subagent settles: a parent can
+    // become a Lead while another session of this call is still checked.
     const settledParents = ids.filter((id) => settledAtMs(id) != null);
     if (settledParents.length && listSubagentLinks) {
       const requested = new Set(ids);
-      let childIds: string[] = [];
+      let links: SubagentLink[] = [];
       try {
-        childIds = (await listSubagentLinks(settledParents))
-          .filter((child) => settledAtMs(child.parentSessionId) != null)
-          .map((child) => child.sessionId);
+        links = await listSubagentLinks(settledParents);
       } catch {
-        childIds = [];
+        links = [];
       }
+      const parentsOf = new Map<string, string[]>();
+      for (const link of links) parentsOf.set(link.sessionId, [...(parentsOf.get(link.sessionId) ?? []), link.parentSessionId]);
       // Only subagents still unsettled: that ends the recursion even if
       // lineage ever formed a cycle, and an already-settled subagent does not
       // get settled twice.
-      const children = [...new Set(childIds)].filter((childId) => !requested.has(childId) && settledAtMs(childId) == null);
+      const children = [...parentsOf.keys()].filter((childId) => !requested.has(childId) && settledAtMs(childId) == null);
       if (children.length) {
-        const followers = await settleManyThroughWindow(children, options, null);
+        const followers = await settleManyThroughWindow(children, options, null, undefined, parentsOf);
         settled.push(...followers.settled);
       }
     }
@@ -2298,6 +2319,7 @@ export function createSessionService({
     listMissingSpawnLineageSessionIds,
     listHiddenChatIds,
     listIndexedSubagentIds,
+    listOpenCrewIds,
     countSettledNestedSubagents,
 
     upsertClaudeSessionPointer(args: {

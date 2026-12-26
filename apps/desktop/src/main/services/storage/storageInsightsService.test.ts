@@ -1652,22 +1652,21 @@ describe("storageMaintenanceJournal", () => {
     writeSized(path.join(worktreePath, "file.bin"), 16);
     seedLane(db, { id: "lane-old", name: "lane-old", worktreePath, archivedAt: "2026-01-01T00:00:00.000Z" });
     if (lead) seedLead(db, "lane-old", lead);
+    // Its folder was in use when it was reclaimed before: the retry leaves it to the Lead too.
+    if (lead) db.run("insert into local_lane_storage_state(lane_id, project_id, worktree_path, updated_at, pending_removal_at) values ('lane-old', 'project-1', ?, '2026-01-02', '2026-01-02')", [worktreePath]);
     const remove = vi.fn(async () => undefined);
     const archiveAndReclaim = vi.fn(async () => ({ keptForRetry: false }));
     const service = createStorageInsightsService({
       projectRoot, adeHome, db, logger, projectId: "project-1",
       laneService: {
-        list: vi.fn(async () => []),
+        list: vi.fn(async () => []), getLiveWorkCounts: NOTHING_RUNNING,
         getAutoArchiveFacts: vi.fn(async () => ({ ...finishedLaneFacts(), ...overrides })),
-        getLiveWorkCounts: NOTHING_RUNNING,
         archive: vi.fn(async () => undefined), delete: remove, archiveAndReclaim,
       } as any,
-      projectConfigService: {
-        get: () => ({ effective: { laneCleanup: { deleteArchivedAfterDays: 7, deleteLocalBranchOnAutoDelete: true } } }),
-      },
+      projectConfigService: { get: () => ({ effective: { laneCleanup: { deleteArchivedAfterDays: 7, deleteLocalBranchOnAutoDelete: true } } }) },
     });
     try {
-      await service.runLifecycleScanNow();
+      await service.runMaintenanceNow();
       expect(remove.mock.calls.length > 0).toBe(deleted);
       for (const [args] of remove.mock.calls as unknown as Array<[{ laneId: string; deleteRemoteBranch?: boolean; force?: boolean }]>) {
         expect(args).toMatchObject({ laneId: "lane-old", deleteRemoteBranch: false, force: false });

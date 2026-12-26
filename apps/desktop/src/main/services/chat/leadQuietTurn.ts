@@ -7,7 +7,7 @@ export type LeadWakeTurn = {
   silent: boolean;
   /**
    * News came in after the no-reply and reopened the turn. The end stays quiet
-   * until the Lead says something about it.
+   * until the Lead says something about it (`reply`).
    */
   reopened: boolean;
   /** An error or a card already reached the person, so the end is not quiet. */
@@ -16,6 +16,8 @@ export type LeadWakeTurn = {
   updated?: boolean;
   /** Characters of normal reply text written in this turn. */
   replyChars: number;
+  /** The start of the text the person would see: this turn's, or since news reopened it. */
+  reply: string;
   /** Commands and helpers this turn started that still run: what comes of them can be news. */
   runningWork: Set<string>;
   /** The Lead's own words to DAEX that still run: later events of one may not repeat its command text. */
@@ -23,7 +25,25 @@ export type LeadWakeTurn = {
 };
 
 export function newLeadWakeTurn(): LeadWakeTurn {
-  return { silent: false, reopened: false, surfaced: false, replyChars: 0, runningWork: new Set(), housekeeping: new Set() };
+  return { silent: false, reopened: false, surfaced: false, replyChars: 0, reply: "", runningWork: new Set(), housekeeping: new Set() };
+}
+
+/** Words that only confirm that a report came in; the prompt forbids them (`buildLeadPrompt`). */
+const ACKNOWLEDGEMENTS: ReadonlySet<string> = new Set([
+  "noted", "got it", "ok", "okay", "understood", "acknowledged", "received", "thanks", "thank you", "will do", "great", "perfect",
+]);
+
+/** Long enough that no text made only of those words reaches it. */
+const REPLY_START_CHARS = 200;
+
+/**
+ * Whether a reply says nothing beyond that a report came in: "Noted.",
+ * "Got it, thanks!". Every part must be such a word, so a reply with any news
+ * in it, however short ("Noted, the deploy broke"), is none.
+ */
+function onlyAcknowledges(reply: string): boolean {
+  return reply.length < REPLY_START_CHARS && reply.toLowerCase().split(/[^\p{L}\p{N}'’ \t]+/u)
+    .every((part) => !part.trim() || ACKNOWLEDGEMENTS.has(part.trim().replace(/\s+/g, " ")));
 }
 
 /** The events of a silent Lead turn that say what it did; status, errors, cards and `done` stay as they are. */
@@ -75,6 +95,7 @@ export function stepLeadWakeTurn(wake: LeadWakeTurn, event: AgentChatEvent, prov
   if (isNews && wake.silent) {
     wake.silent = false;
     wake.reopened = true;
+    wake.reply = "";
     // The result itself belongs to the work that was hidden.
     return asLeadInternalEvent(event);
   }
@@ -85,15 +106,22 @@ export function stepLeadWakeTurn(wake: LeadWakeTurn, event: AgentChatEvent, prov
   } else if (event.type === "text" && event.metadata?.leadUserUpdate !== true) {
     // A lone "." is what a harness that refuses an empty final message makes the Lead write.
     if (wake.reopened && /^[\s.]*$/.test(event.text)) return asLeadInternalEvent(event);
-    if (!wake.silent) wake.reopened = false;
+    if (!wake.silent && wake.reply.length < REPLY_START_CHARS) wake.reply += event.text;
     wake.replyChars += event.text.trim().length;
   }
   return wake.silent ? asLeadInternalEvent(event) : event;
 }
 
-/** Whether the turn ends with nothing for the person. */
-export function leadWakeEndsQuiet(wake: LeadWakeTurn | null | undefined): boolean {
-  return Boolean(wake && (wake.silent || wake.reopened));
+/**
+ * Whether the turn ends with nothing for the person: hidden by a no-reply, or
+ * all it says is that a report came in. Decided at the end, as text comes in
+ * pieces. `hidesRoutineWakes`: the person did not ask to see every wake.
+ */
+export function leadWakeEndsQuiet(wake: LeadWakeTurn | null | undefined, hidesRoutineWakes: () => boolean): boolean {
+  if (!wake) return false;
+  if (wake.silent) return true;
+  if (wake.surfaced || !onlyAcknowledges(wake.reply)) return false;
+  return wake.reopened || (wake.reply.trim().length > 0 && hidesRoutineWakes());
 }
 
 /** What `no-reply` answers while work of this turn still runs; null when nothing does. */

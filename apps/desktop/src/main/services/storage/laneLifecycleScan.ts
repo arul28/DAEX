@@ -199,7 +199,8 @@ export function createLaneLifecycleScan(options: {
     for (const row of pending) {
       const lastTry = Date.parse(row.updated_at);
       if (Number.isFinite(lastTry) && Date.now() - lastTry < PENDING_REMOVAL_RETRY_MS) continue;
-      if (options.hasActiveLaneWorktreeLock(row.lane_id)) continue;
+      // A Lead that a person restored since holds the folder; it goes on once the Lead is archived again.
+      if (options.hasActiveLaneWorktreeLock(row.lane_id) || hasOpenLead(row.lane_id)) continue;
       if (row.attempts >= PENDING_REMOVAL_MAX_ATTEMPTS) {
         options.db.run(
           `update local_lane_storage_state

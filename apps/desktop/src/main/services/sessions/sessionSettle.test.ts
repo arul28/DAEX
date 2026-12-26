@@ -549,7 +549,13 @@ describe("settle race matrix", () => {
     });
     expect((await service.settleSessionsReportingAborts(["early", "late"])).settled).toEqual(["early", "late"]);
     expect(service.get("crew")?.settledAt).toBeNull();
-    for (const id of ["early", "late", "crew"]) service.deleteSession(id);
+    // Nor when the parent becomes one while the check of its own crew waits.
+    create("boss");
+    subagentsOf.set("boss", ["crew"]);
+    setDuringCheck((id) => { if (id === "crew") service.setLead("boss", lead); });
+    expect((await service.settleSessionsReportingAborts(["boss"])).settled).toEqual(["boss"]);
+    expect(service.get("crew")?.settledAt).toBeNull();
+    for (const id of ["early", "late", "boss", "crew"]) service.deleteSession(id);
     setDuringCheck(() => {});
     // The Work list keeps it, also as a subagent its parent would fold away, and past a full settled page.
     create("parent");

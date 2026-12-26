@@ -366,9 +366,17 @@ describe("changes to a chat whose cloud computer is not awake", () => {
           .toMatchObject(isLead ? refused : { sessionIds: ["moved"] });
       }
     }
+    // Then resized: the newest computer has saved nothing yet, so the one before it speaks, not the first one's copy edited since.
+    box.exec("insert into cloud_computers (instance_id, user_id, machine_key, name, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at) values ('inst3', 'user-1', 'mk-3', 'Box', 'container', 2, 4, 20, 1000, 'sleeping', ?, ?)", NOW, NOW);
+    box.exec("insert into cloud_computer_moves (source_instance_id, target_instance_id, user_id, created_at) values ('inst1', 'inst2', 'user-1', ?), ('inst2', 'inst3', 'user-1', ?)", NOW, NOW + 1);
+    box.exec("update cloud_computers set deleted_at = ? where instance_id = 'inst2'", NOW + 1);
+    for (const key of ["mk-2", "mk-3"]) {
+      expect(await box.call("POST", "", { sessionIds: ["moved"], edit: { settled: true } }, "user-1", NOW + 1000, key)).toMatchObject({ error: { code: "lead_stays_open" } });
+    }
+    box.exec("delete from cloud_computer_moves");
     box.exec("delete from cloud_session_edits");
     box.exec("delete from cloud_chat_copies where chat_id = 'moved'");
-    box.exec("delete from cloud_computers where machine_key = 'mk-2'");
+    box.exec("delete from cloud_computers where machine_key in ('mk-2', 'mk-3')");
 
     expect(JSON.stringify((await box.env.DB.prepare("select * from cloud_chat_copies").all()).results)).not.toContain("private fox");
     // The newest part again with the same text (its answer was lost) still brings a newer row; an older part brings nothing.

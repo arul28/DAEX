@@ -5,16 +5,16 @@ import { prWatchHint, type SessionActivePrWatch } from "./prWatch";
 /** What a session waits for on its own: a pull request it watches, its next scheduled check. */
 type SessionWaits = { activePrWatch?: SessionActivePrWatch | null; nextWakeAt?: string | null };
 
-/** "Login fix merged", "Done: all three shipped". */
-const FINISHED_NOTE = /^(?:all\s+)?(?:done|finished|completed|merged|shipped)\b|\b(?:done|completed?|finished|merged|shipped|passed)\W*$/i;
+/** Ends on the finished work: "Login fix merged", "Done: all three shipped". A finished first word says nothing of the rest. */
+const FINISHED_NOTE = /\b(?:done|completed?|finished|merged|shipped|passed)\W*$/i;
 
 /**
  * Words that leave open whether it is over: "Not done", "Merging once checks
- * passed", "2 of 5 done", "Merged PR, tests underway" (what follows the comma can be
- * open). Broad on purpose: a finished note that goes missing
- * costs little, a stale claim of work misleads.
+ * passed", "2 of 5 done", "Deploy blocked, PR merged". More than one clause or
+ * sentence is unsure too, as only the last one is read. Broad on purpose: a
+ * finished note that goes missing costs little, a stale claim of work misleads.
  */
-const UNSURE_NOTE = /\b(?:\w+ing|no|not|never|\w+n['’]t|yet|still|now|next|then|until|till|when|once|if|after|before|while|but|except|almost|nearly|half|part\w*|some|first|to|be|will|should|must|can|could|may|might|needs?|waits?|left|remain\w*|started|queued|in progress|under ?way)\b|\d\s*(?:\/|of)\s*\d|[?…,;]|\s[-–—]\s/i;
+const UNSURE_NOTE = /\b(?:\w+ing|no|not|never|\w+n['’]t|yet|still|now|next|then|until|till|when|once|if|after|before|while|but|except|almost|nearly|half|part\w*|some|first|to|be|will|should|must|can|could|may|might|needs?|waits?|left|remain\w*|started|queued|in progress|under ?way|and|active|pending|open|blocked|stuck|broken|fail\w*)\b|\d\s*(?:\/|of)\s*\d|[?…,;\n]|[.!]\s+\S|\s[-–—]\s/i;
 
 /** The lines `leadRestLine` makes itself, as a saved copy carries them. */
 const REST_LINE = /^(?:Needs you|Done|Waiting for (?:\d+ threads?|PR #\d+|\d+ pull requests|a pull request|its next check|a thread's next check))$/;
