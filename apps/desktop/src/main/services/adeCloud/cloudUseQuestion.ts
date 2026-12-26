@@ -123,14 +123,20 @@ export function cloudUseQuestionOf(scope: string, now: () => number = Date.now) 
     remember(account.passes, chatSessionId, [...kept, { key, size, until: now() + PASS_MS }]);
   };
 
-  /** Uses up one "Only this time" (or the size picked with a yes) for this start; the same start first. */
-  const takePass = (chatSessionId: string, key: string): { size: string | null } | null => {
+  /**
+   * Uses up one "Only this time" for this start: its own, else another one of
+   * this chat without that one's size. `ownOnly`: only the size the person
+   * picked for this very start, when the account already says yes.
+   */
+  const takePass = (chatSessionId: string, key: string, ownOnly = false): { size: string | null } | null => {
     const left = (account.passes.get(chatSessionId) ?? []).filter((pass) => pass.until > now());
-    const pass = left.find((entry) => entry.key === key) ?? left[0] ?? null;
+    // A pass a restart left has no key: it is its asker's.
+    const own = left.find((entry) => entry.key === key) ?? left.find((entry) => entry.key === "") ?? null;
+    const pass = own ?? (ownOnly ? null : left[0] ?? null);
     if (pass) left.splice(left.indexOf(pass), 1);
     if (left.length) account.passes.set(chatSessionId, left);
     else account.passes.delete(chatSessionId);
-    return pass ? { size: pass.size } : null;
+    return pass ? { size: pass === own ? pass.size : null } : null;
   };
 
   const tell = async (chats: CloudUseChats, chatSessionId: string, answer: Answer, logger: CloudLogger): Promise<void> => {
@@ -208,10 +214,10 @@ export function cloudUseQuestionOf(scope: string, now: () => number = Date.now) 
     const heldUntil = account.closed.get(root) ?? 0;
     let entry = account.open.get(root);
     if (!entry && heldUntil > now()) return { state: "closed", message: CLOSED_MESSAGE };
-    // The agent already knows the question is open: asking again tells it so at once.
-    const known = entry?.askers.get(chatSessionId)?.get(key);
-    if (known && known.waiting === 0) {
-      known.turn = turn;
+    // The agent already knows the question is open: the same start again, or its next one, hears so at once.
+    const known = entry?.askers.get(chatSessionId);
+    if (known && [...known.values()].some((start) => start.waiting === 0)) {
+      known.set(key, { waiting: known.get(key)?.waiting ?? 0, turn });
       return { state: "waiting", message: waitingMessage(told) };
     }
     if (!entry) {

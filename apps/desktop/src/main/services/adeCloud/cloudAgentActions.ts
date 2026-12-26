@@ -321,6 +321,9 @@ export type CloudLaneStartAsk = {
   why?: string | null;
 };
 
+/** The same start keeps its key when the agent runs its command again. */
+const cloudUseKeyOf = (card: { title: string; laneStart?: CloudLaneStartAsk }): string => `${card.title}\u0000${card.laneStart?.task?.trim() ?? ""}`;
+
 /** An approval card that gives up: nobody watching must never hold an agent. */
 const APPROVAL_TIMEOUT_MS = 5 * 60_000;
 /** The biggest disk an agent's `grow_disk` may name, in GB (`--free` or `--disk`). */
@@ -582,7 +585,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     const laneStart = card.laneStart!;
     const question = cloudUse();
     const task = laneStart.task?.trim() || null;
-    const key = `${card.title}\u0000${task ?? ""}`;
+    const key = cloudUseKeyOf(card);
     const pass = question.takePass(chatSessionId, key);
     if (pass) return cloudSizeIdOf(pass.size);
     const account = await readAccount();
@@ -910,7 +913,9 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
           } else {
             notice(`${BRAND.NAME} approved "${card.title}" for ${where}.`);
           }
-          return { maker, choice: "confirm" };
+          // A yes that came after this command had ended may have named another size for it.
+          const size = oneQuestion && matchedAlwaysAllow ? cloudSizeIdOf(useQuestion.takePass(oneQuestion.chatSessionId, cloudUseKeyOf(card), true)?.size) : null;
+          return { maker, choice: "confirm", size };
         }
         // Credits it couldn't read: a person may still decide; with nobody here it is a no.
         if (!personPresent) refuse(CLOUD_HOURS_UNKNOWN_MESSAGE);

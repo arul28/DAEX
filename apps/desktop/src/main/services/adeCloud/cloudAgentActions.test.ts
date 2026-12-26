@@ -100,7 +100,7 @@ describe("ADE Cloud agent actions: approvals", () => {
     const accountState = options.macOffered
       ? { hours: { state: "none" }, catalog: { ...cloudCatalog({ pro: false, max: false }), mac: MAC_OFFER } }
       : { hours: { state: options.noCredits ? "zero" : "none" } };
-    const open: Array<{ chatSessionId: string; answer(choice: string | null, byPerson?: boolean): void }> = [];
+    const open: Array<{ chatSessionId: string; answer(choice: string | null, byPerson?: boolean, size?: string): void }> = [];
     const told: string[] = [];
     const externalApprovals = options.withExternalApprovals ? createCloudExternalApprovalBroker() : null;
     const externalPushes: string[] = [];
@@ -198,8 +198,8 @@ describe("ADE Cloud agent actions: approvals", () => {
               card.signal?.addEventListener("abort", () => resolve({ decision: "cancel", answers: {} }));
               open.push({
                 chatSessionId: card.chatSessionId,
-                answer: (choice, byPerson = true) => resolve(choice
-                  ? { decision: "accept", answers: { decision: [choice] }, ...(byPerson ? { byPerson } : {}) }
+                answer: (choice, byPerson = true, size) => resolve(choice
+                  ? { decision: "accept", answers: { decision: [choice], ...(size ? { size: [size] } : {}) }, ...(byPerson ? { byPerson } : {}) }
                   : { decision: "decline", answers: {}, byPerson: true }),
               });
             });
@@ -940,13 +940,14 @@ describe("ADE Cloud agent actions: approvals", () => {
       expect(await env.actions.lane_launch!(from("chat_1")).then(() => "", (error: Error) => error.message)).toContain("the question is open");
       expect(env.open.map((card) => card.chatSessionId)).toEqual(["chat_1", "chat_2"]);
 
-      env.open[0]!.answer("always_all");
+      env.open[0]!.answer("always_all", true, "medium");
       await vi.advanceTimersByTimeAsync(0);
       expect(env.getRules().map((rule) => rule.id)).toEqual(["all:linux"]);
       expect(env.told.map((line) => line.split(":")[0]).sort()).toEqual(["chat_1", "chat_2"]);
-      // The late yes starts nothing by itself: the agent runs its command again, with no card.
+      // The late yes starts nothing by itself: the agent runs its command again, with no card, at the size the person picked for it.
       expect(env.ran).toEqual(["always_allow"]);
-      await env.actions.lane_launch!(from("chat_3"));
+      await env.actions.lane_launch!(from("chat_1"));
+      expect(env.starts[0]!.args.cloud).toMatchObject({ sizeId: "medium", sizeChoice: "picked" });
       expect(env.ran).toEqual(["always_allow", "lane_launch"]);
       expect(env.cards).toHaveLength(2);
     });
