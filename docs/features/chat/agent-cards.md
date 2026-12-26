@@ -242,7 +242,7 @@ type AgentCardBody =
   - Shell and command tools: the scope is **the exact command**.
   - Other tools: the tool, labelled honestly, "Allow `<tool>` for this chat".
   - Control of the computer (Devin's `computer` tool): the tool, labelled
-    "Allow for this chat", under the title "Devin wants to control apps on this
+    "Allow for this chat", under the title "Devin wants to control your
     computer". It asks in every mode, full access too.
   - The grant semantics belong to the session-grant code; the card only draws
     `allowForChat.label`.
