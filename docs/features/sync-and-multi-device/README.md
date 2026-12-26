@@ -1098,8 +1098,8 @@ them.
 
 `viewerAllowed: false` covers anything that hands out, mints or ends a credential
 (`sync.getWebPairingInfo`, `sync.getDesktopPairingInfo`, `cto.setLinearToken`).
-The person's own phone or browser may end a project's Linear connection and
-change its Jira one ([connection writes](remote-commands.md)).
+The person's own phone or browser may change a project's Linear and Jira
+connection, and its Jira issues ([connection writes](remote-commands.md)).
 `projectConfig.get` / `.save` stay viewer-allowed but drop `ai.apiKeys` and `providers` on read and keep the
 on-disk values on write. Full list: [remote-commands.md](remote-commands.md).
 

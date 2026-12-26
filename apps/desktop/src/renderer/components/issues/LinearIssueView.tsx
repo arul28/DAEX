@@ -287,7 +287,7 @@ export function LinearIssueView({
   onSaveTitle?: (title: string) => Promise<void>;
   onSaveDescription?: (description: string) => Promise<void>;
   onComment?: (body: string) => Promise<void>;
-  /** Why title, description and comments are read-only, when they are. */
+  /** Why the issue is read-only, when it is. */
   readOnlyReason?: string | null;
 }) {
   const description = issue.description ?? "";
@@ -301,6 +301,7 @@ export function LinearIssueView({
             pending={editPending}
             layout="rows"
             onEdit={onEdit}
+            readOnlyReason={readOnlyReason}
           />
           <div className="kit-rule my-2" />
           <IssueFacts issue={issue} branchName={branchName} />
@@ -311,7 +312,7 @@ export function LinearIssueView({
           <EditableIssueTitle value={issue.title} onSave={onSaveTitle} readOnlyReason={readOnlyReason} />
         </div>
         <div className="ade-issue-view-body">
-          <EditableIssueBody value={description} onSave={onSaveDescription} />
+          <EditableIssueBody value={description} onSave={onSaveDescription} readOnlyReason={readOnlyReason} />
           <IssueRelations issue={issue} onOpenIssue={onOpenIssue} loadingIssueId={loadingIssueId} />
           <ActivitySection
             issueId={issue.id}
