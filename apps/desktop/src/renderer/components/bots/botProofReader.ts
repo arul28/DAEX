@@ -12,6 +12,16 @@ type Slice = { totalSize: number; rangeEnd: number; content: string; eof: boolea
  * home may be another machine.
  */
 export function createBotProofReader(botId: BotId, target: BotMachineTarget): ChatProofReader {
+  async function* slices(artifactId: string): AsyncGenerator<Uint8Array<ArrayBuffer>, void> {
+    let offset = 0;
+    for (;;) {
+      const slice = await window.ade.bots.call<Slice>({ botId, method: "chat.readProof", args: { artifactId, offset } }, target);
+      yield base64ToBytes(slice.content);
+      if (slice.eof || slice.rangeEnd >= slice.totalSize) return;
+      if (slice.rangeEnd <= offset) throw new Error("The proof ended early.");
+      offset = slice.rangeEnd;
+    }
+  }
   return {
     get: async (artifactId) => {
       const rows = await window.ade.bots.call<ComputerUseArtifactView[]>({ botId, method: "chat.listProof", args: { artifactId } }, target);
@@ -19,16 +29,24 @@ export function createBotProofReader(botId: BotId, target: BotMachineTarget): Ch
     },
     read: async (artifact, stop) => {
       const parts: BlobPart[] = [];
-      let offset = 0;
-      for (;;) {
-        const slice = await window.ade.bots.call<Slice>({ botId, method: "chat.readProof", args: { artifactId: artifact.id, offset } }, target);
+      for await (const bytes of slices(artifact.id)) {
         if (stop()) return null;
-        parts.push(base64ToBytes(slice.content));
-        if (slice.eof || slice.rangeEnd >= slice.totalSize) break;
-        if (slice.rangeEnd <= offset) throw new Error("The proof ended early.");
-        offset = slice.rangeEnd;
+        parts.push(bytes);
       }
       return new Blob(parts, artifact.mimeType ? { type: playableVideoMime(artifact.mimeType) } : {});
+    },
+    stream: (artifact) => {
+      const source = slices(artifact.id);
+      return new ReadableStream<Uint8Array>({
+        pull: async (controller) => {
+          const next = await source.next();
+          if (next.done) controller.close();
+          else controller.enqueue(next.value);
+        },
+        cancel: async () => {
+          await source.return();
+        },
+      }, { highWaterMark: 0 });
     },
   };
 }

@@ -8,6 +8,7 @@ import { provideAccountProjectPublishNow } from "../../../shared/accountProjectR
 import { createPasswordService, type PasswordsRelay } from "../../../../../ade-cli/src/services/passwords/passwordService";
 import type { PasswordRelayItem, PasswordRelayWrite } from "../../../../../ade-cli/src/services/push/pushRelayClient";
 import type { AccountVaultItem } from "../../../shared/types/accountVault";
+import { projectSecretCreateRefusal } from "../../../shared/types/projectSecrets";
 import { formatProjectSecretEnv, parseProjectSecretEnv } from "./projectSecretEnv";
 import { createProjectSecretService, type LegacySecretVault } from "./projectSecretService";
 import { createSecretTempFileStore } from "./secretTempFiles";
@@ -319,6 +320,91 @@ describe("a project's secrets in Passwords & Secrets", () => {
     expect(await mac.passwords.allSecretEntries()).toEqual([]);
     // The old file's copy went too, so the name does not come back from it.
     expect(() => secrets.get({ name: "TOKEN" })).toThrow(/No secret named TOKEN/);
+  });
+
+  it("a create never changes a value the project already gets, wherever it is kept; an explicit set still replaces it", async () => {
+    const mac = computer();
+    const root = makeProjectRoot();
+    await mac.passwords.saveSecret({ name: "OURS", value: "kept", projectScope: SCOPE });
+    await mac.passwords.saveSecret({ name: "SHARED", value: "kept", projectScope: null });
+    await mac.passwords.saveSecret({ name: "LOCAL", value: "kept", projectScope: SCOPE, deviceOnly: true });
+    writeLegacyStore(root, [{ name: "OLD_FILE", value: "kept", storage: "account", updatedAt: "2026-11-01T00:00:00.000Z" }]);
+    const secrets = createProjectSecretService(root, { getPasswordService: () => mac.passwords });
+
+    for (const name of ["OURS", "SHARED", "LOCAL", "OLD_FILE"]) {
+      for (const storage of [undefined, "account", "device"] as const) {
+        const refused = await secrets.set({ name, createOnly: true, secretValue: "typed", storage }).catch((error: Error) => error);
+        expect([name, storage, projectSecretCreateRefusal((refused as Error).message, name)]).toEqual([name, storage, "exists"]);
+      }
+    }
+    expect(secrets.valuesForProcess()).toEqual({ OURS: "kept", SHARED: "kept", LOCAL: "kept", OLD_FILE: "kept" });
+
+    await secrets.set({ name: "OURS", value: "replaced" });
+    expect(secrets.get({ name: "OURS" }).value).toBe("replaced");
+
+    // Renamed, the item keeps its id: making the old name again must not write over it.
+    await secrets.set({ name: "FIRST", createOnly: true, secretValue: "first" });
+    const made = (await mac.passwords.allSecretEntries()).find((entry) => entry.name === "FIRST")!;
+    await mac.passwords.saveSecret({ id: made.id, name: "RENAMED", value: "first", projectScope: SCOPE });
+    await secrets.set({ name: "FIRST", createOnly: true, secretValue: "second" });
+    expect(secrets.valuesForProcess()).toMatchObject({ RENAMED: "first", FIRST: "second" });
+  });
+
+  it("of two creates of one name at once, on one computer or two, one is saved and the other is told", async () => {
+    const relay = fakeRelay();
+    const mac = computer({ relay });
+    const laptop = computer({ relay });
+    const onMac = createProjectSecretService(makeProjectRoot(), { getPasswordService: () => mac.passwords });
+    const onLaptop = createProjectSecretService(makeProjectRoot(), { getPasswordService: () => laptop.passwords });
+
+    for (const [name, second] of [["SAME_COMPUTER", onMac], ["TWO_COMPUTERS", onLaptop]] as const) {
+      const results = await Promise.allSettled([
+        onMac.set({ name, createOnly: true, secretValue: "one" }),
+        second.set({ name, createOnly: true, secretValue: "two" }),
+      ]);
+      expect(results.map((result) => result.status).sort()).toEqual(["fulfilled", "rejected"]);
+      const lost = results.find((result) => result.status === "rejected") as PromiseRejectedResult;
+      expect(projectSecretCreateRefusal(lost.reason.message, name)).toBe("exists");
+      const winner = results[0].status === "fulfilled" ? "one" : "two";
+      for (const { passwords } of [mac, laptop]) {
+        await passwords.sync();
+        expect((await passwords.allSecretEntries()).filter((entry) => entry.name === name).map((entry) => entry.value)).toEqual([winner]);
+      }
+    }
+  });
+
+  it("a create gives way to a value another computer saved between the check and the write, and saves nothing while the account can't answer", async () => {
+    const control = { online: true };
+    const relay = fakeRelay(control);
+    const mac = computer({ relay });
+    let beforePut: (() => Promise<void>) | null = null;
+    const laptop = computer({
+      relay: {
+        ...relay,
+        putPasswordItems: async (items, deviceId) => {
+          const run = beforePut;
+          beforePut = null;
+          await run?.();
+          return await relay.putPasswordItems(items, deviceId);
+        },
+      },
+    });
+    const secrets = createProjectSecretService(makeProjectRoot(), { getPasswordService: () => laptop.passwords });
+    beforePut = async () => {
+      await mac.passwords.saveSecret({ name: "KEY", value: "theirs", projectScope: SCOPE });
+      await mac.passwords.sync();
+    };
+    const lost = await secrets.set({ name: "KEY", createOnly: true, secretValue: "typed" }).catch((error: Error) => error);
+    expect(projectSecretCreateRefusal((lost as Error).message, "KEY")).toBe("exists");
+    for (const { passwords } of [laptop, mac]) {
+      await passwords.sync();
+      expect((await passwords.allSecretEntries()).map((entry) => entry.value)).toEqual(["theirs"]);
+    }
+
+    control.online = false;
+    const offline = await secrets.set({ name: "OTHER", createOnly: true, secretValue: "typed" }).catch((error: Error) => error);
+    expect(projectSecretCreateRefusal((offline as Error).message, "OTHER")).toBe("unconfirmed");
+    expect(secrets.list().secrets.map((secret) => secret.name)).toEqual(["KEY"]);
   });
 
   it("another process on this computer sees a this-computer-only save at once", async () => {

@@ -7,6 +7,8 @@
  * how an old per-project secret moves in.
  */
 import crypto from "node:crypto";
+import { AdeExpectedError } from "../../../../desktop/src/shared/expectedError";
+import { projectSecretExistsMessage, projectSecretUnconfirmedMessage } from "../../../../desktop/src/shared/types/projectSecrets";
 import {
   SECRET_NAME_PATTERN,
   SECRET_NAME_RULE,
@@ -44,6 +46,18 @@ export type LegacySecretAdoption = {
  * upload forever.
  */
 const LEGACY_ACCOUNT_VALUE_MAX_BYTES = 40_000;
+
+/** How long a create waits for the account each time it asks. */
+const CREATE_CHECK_WAIT_MS = 8_000;
+
+/**
+ * An item id only this vault's computers can work out from a project and name
+ * (the relay cannot read names from it), so two that write the same new name
+ * write the same item, and the relay keeps the first.
+ */
+function derivedItemId(key: Buffer, purpose: string, projectScope: string, name: string): string {
+  return `pw_${crypto.createHmac("sha256", key).update(`${purpose}\0${projectScope}\0${name}`).digest("base64url").slice(0, 32)}`;
+}
 
 /**
  * The keys one project's own secrets sit under: one key, a list of keys of
@@ -93,6 +107,10 @@ export type ProjectSecretsContext = {
   openedNow: () => Opened | null;
   /** Open the account's items; throws when signed out or off. */
   ensureOpened: () => Promise<{ accountId: string; opened: Opened }>;
+  /** Pull and push now; true when everything the relay holds was read. */
+  syncAccount: () => Promise<boolean>;
+  /** Open the account's items again from this computer's cache, which another process here may have changed. */
+  reopenAccount: () => Promise<{ accountId: string; opened: Opened }>;
   writeItem: (id: string, secret: PasswordItemSecret | null) => Promise<void>;
   /** Several of them as one step: all or none. */
   writeItems: (writes: ReadonlyArray<readonly [id: string, secret: PasswordItemSecret | null]>) => Promise<void>;
@@ -120,6 +138,17 @@ export type ProjectSecretSaveInput = {
    * own copies of the name under them, which would keep winning over it.
    */
   aliasScopes?: readonly string[];
+};
+
+export type ProjectSecretCreateInput = {
+  name: string;
+  value: string;
+  /** Where it is saved. */
+  projectScope: string;
+  /** Every key the project reads: a secret by this name under any of them, or for every project, refuses the create. */
+  readScopes: readonly string[];
+  /** True for this computer only. */
+  deviceOnly?: boolean;
 };
 
 export function createProjectSecrets(ctx: ProjectSecretsContext) {
@@ -285,7 +314,115 @@ export function createProjectSecrets(ctx: ProjectSecretsContext) {
     ];
   }
 
+  /**
+   * Save a secret only while its project has none by that name, else throw
+   * with nothing changed. The account is asked first, and one that can't
+   * answer refuses the create. Saves in this process wait their turn, the
+   * device store's lock covers other processes, and the relay keeps the first
+   * of two computers' writes (`derivedItemId`). A name another computer saved
+   * some other way at the same moment is seen after the write, and this one
+   * is taken back.
+   */
+  async function createSecret(input: ProjectSecretCreateInput): Promise<PasswordItemSummary> {
+    const name = input.name.trim();
+    if (!SECRET_NAME_PATTERN.test(name)) throw new Error(SECRET_NAME_RULE);
+    if (!input.value) throw new Error(`${name} has no value to save.`);
+    const deviceOnly = input.deviceOnly === true || SIGN_IN_CONFIG_SECRET_NAMES.has(name);
+    const accountId = ctx.accountUserId();
+    // Signed out, an account save says to sign in.
+    if (!accountId && !deviceOnly) await ctx.ensureOpened();
+    const readScopes = new Set<string | null>([null, input.projectScope, ...input.readScopes]);
+    const taken = (entry: { name: string; projectScope: string | null }) => entry.name === name && readScopes.has(entry.projectScope);
+    const exists = () => new AdeExpectedError(projectSecretExistsMessage(name), "user");
+    const unconfirmed = () => new AdeExpectedError(projectSecretUnconfirmedMessage(name), "network");
+    const couldNotCheck = (error: unknown) => {
+      logger.warn("passwords.create_check_failed", { error: error instanceof Error ? error.name : "unknown" });
+    };
+
+    /** Whether the account answered in time. */
+    const askAccount = async (): Promise<boolean> => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const tooLate = new Promise<false>((resolve) => {
+        timer = setTimeout(() => resolve(false), CREATE_CHECK_WAIT_MS);
+        timer.unref?.();
+      });
+      const answered = ctx.syncAccount().catch((error: unknown) => {
+        couldNotCheck(error);
+        return false;
+      });
+      return await Promise.race([answered, tooLate]).finally(() => {
+        if (timer) clearTimeout(timer);
+      });
+    };
+    const openCurrent = async (): Promise<Opened> => {
+      const current = await ctx.reopenAccount().catch((error: unknown) => {
+        couldNotCheck(error);
+        throw unconfirmed();
+      });
+      if (current.accountId !== accountId) throw unconfirmed();
+      return current.opened;
+    };
+
+    // The network waits stay outside the queue, so a slow relay never holds another save.
+    if (accountId && !(await askAccount())) throw unconfirmed();
+    const updatedAt = ctx.now().toISOString();
+    const secret: PasswordSecretSecret = {
+      kind: "secret",
+      name,
+      value: input.value,
+      projectScope: input.projectScope,
+      notes: "",
+      createdAt: updatedAt,
+      updatedAt,
+    };
+    const id = await oneAtATime(async () => {
+      if (ctx.accountUserId() !== accountId) throw unconfirmed();
+      if (accountId && accountEntries(await openCurrent()).some(taken)) throw exists();
+      if (deviceOnly) {
+        const deviceId = newDeviceSecretId();
+        await device.update((items) => {
+          if (items.some(taken)) throw exists();
+          return [...items, { ...secret, id: deviceId }];
+        });
+        return deviceId;
+      }
+      if ((await device.read()).some(taken)) throw exists();
+      const { key } = await ctx.vaultKey(accountId!);
+      const derived = derivedItemId(key, "secret", input.projectScope, name);
+      const cache = await ctx.cacheView(accountId!);
+      // A secret renamed or moved since it was made keeps its id: never write over it.
+      const inUse = [...cache.items, ...cache.pending].some((item) => item.id === derived && !item.deleted);
+      const itemId = inUse ? newPasswordItemId() : derived;
+      if (ctx.accountUserId() !== accountId) throw unconfirmed();
+      await ctx.writeItem(itemId, secret);
+      return itemId;
+    });
+    if (deviceOnly) {
+      logger.info("passwords.item_saved", { itemId: id, kind: "secret", deviceOnly: true, created: true });
+      return summarizePasswordItem(id, secret, true);
+    }
+
+    // Send it, then read what else arrived by then. Offline since the check,
+    // it waits here as any save does, and still never replaces another.
+    if (await askAccount()) await askAccount();
+    await oneAtATime(async () => {
+      const opened = await openCurrent();
+      const mine = opened.get(id);
+      const isNamed = mine?.kind === "secret" && mine.name === name;
+      const kept = isNamed && mine.value === secret.value;
+      const other = accountEntries(opened).some((entry) => entry.id !== id && taken(entry));
+      if (kept && !other) return;
+      if (kept && mine.updatedAt === secret.updatedAt) await ctx.writeItem(id, null);
+      logger.info("passwords.create_lost", { itemId: id });
+      throw other || isNamed ? exists() : unconfirmed();
+    });
+    logger.info("passwords.item_saved", { itemId: id, kind: "secret", created: true });
+    return summarizePasswordItem(id, secret);
+  }
+
   return {
+    createSecret,
+
     /**
      * Save one secret for exactly these projects (`PasswordSecretCopies`), as
      * one step. Each project has its own copy, so every reader (older apps
@@ -423,7 +560,7 @@ export function createProjectSecrets(ctx: ProjectSecretsContext) {
         return { outcome: "saved", id: existing[0] };
       }
       const { key } = await ctx.vaultKey(accountId);
-      const id = `pw_${crypto.createHmac("sha256", key).update(`legacy-secret\0${input.projectScope}\0${input.name}`).digest("base64url").slice(0, 32)}`;
+      const id = derivedItemId(key, "legacy-secret", input.projectScope, input.name);
       if (!existing) {
         const cache = await ctx.cacheView(accountId);
         if (cache.items.some((item) => item.id === id && item.deleted) || cache.pending.some((write) => write.id === id && write.deleted)) {

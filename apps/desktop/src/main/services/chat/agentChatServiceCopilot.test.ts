@@ -513,6 +513,81 @@ describe("copilot chat runtime", () => {
     expect(cards()).toEqual([]);
   });
 
+  it.each(["recap", "fresh", "cancel", "stop"])("asks before a message reaches a new session when Copilot lost the old one (%s)", async (choice) => {
+    mockState.copilotSendEvents = [
+      { type: "assistant.reasoning", data: { reasoningId: "r1", content: "private-thought" } },
+      { type: "tool.execution_start", data: { toolCallId: "t1", toolName: "bash", arguments: { command: "echo private-command" } } },
+      { type: "tool.execution_complete", data: { toolCallId: "t1", success: true, result: { content: "private-output" } } },
+      { type: "assistant.message", data: { messageId: "m1", content: "The port is 4310." } },
+    ];
+    const { harness: { service }, session: { id: sessionId }, events } = await openCopilotChat("ask");
+    const savedId = () => readPersistedChatState(sessionId).copilotSdkSessionId;
+    const lostId = savedId();
+    mockState.copilotSendEvents = [];
+
+    // The worker is gone, and the next one finds no session under the saved id.
+    mockState.copilotPooled.process.connected = false;
+    let lost = true;
+    const pools: any[] = [];
+    vi.mocked(acquireCopilotSdkConnection).mockImplementation(async (args) => {
+      const acquired = await openCopilotPool(args);
+      const pooled = acquired.pooled as any;
+      const open = pooled.openSession.getMockImplementation();
+      pooled.openSession.mockImplementation(async (config: Record<string, unknown>, resume: boolean) => {
+        if (resume && lost) throw new Error(`Request session.resume failed with message: Session not found: ${lostId}`);
+        return { ...await open(config), sessionId: resume ? config.sessionId : "copilot-sdk-session-2" };
+      });
+      pools.push(pooled);
+      return acquired;
+    });
+    try {
+      const prompts = () => pools.flatMap((pooled) => pooled.send.mock.calls.map((call: unknown[]) => call[1] as string));
+      const dones = () => events.flatMap(({ event }) => event.type === "done" ? [event.status] : []);
+      const card = () => service.listPendingInputs({ sessionId }).requests[0];
+      await service.sendMessage({ sessionId, text: "use that port" });
+      await waitFor(() => Boolean(card()));
+      const recap = card()!.questions[0]!.options!.find((option) => option.value === "recap")!.preview!;
+      expect(recap).toContain("The port is 4310.");
+      expect(recap).not.toMatch(/private-|use that port/);
+      expect(prompts()).toEqual([]);
+      expect(savedId()).toBe(lostId);
+
+      if (choice === "stop") {
+        await service.interrupt({ sessionId });
+      } else {
+        // A second message sent meanwhile waits for the choice.
+        const second = choice === "cancel" ? null : service.sendMessage({ sessionId, text: "and then test it", sentByUser: true });
+        await service.respondToInput({ sessionId, itemId: card()!.itemId!, decision: "accept", answers: { recovery: [choice] } });
+        await second;
+      }
+
+      if (choice === "recap" || choice === "fresh") {
+        await waitFor(() => prompts().length === 2 && dones().length >= 2);
+        const [first, second] = prompts();
+        expect(first).toContain("use that port");
+        expect(first!.includes("The port is 4310.")).toBe(choice === "recap");
+        expect(first).not.toContain("private-");
+        expect(second).toContain("and then test it");
+        expect(second).not.toMatch(/The port is 4310|use that port/);
+        expect(savedId()).toBe("copilot-sdk-session-2");
+        return;
+      }
+      await waitFor(() => dones().length === 2);
+      expect(dones()).toEqual(["completed", "interrupted"]);
+      expect(card()).toBeUndefined();
+      expect(prompts()).toEqual([]);
+      // Nothing was replaced: a session that comes back resumes as before.
+      lost = false;
+      await service.sendMessage({ sessionId, text: "try again" });
+      await waitFor(() => dones().length === 3);
+      expect(savedId()).toBe(lostId);
+      expect(prompts()).toHaveLength(1);
+      expect(prompts()[0]).not.toContain("The port is 4310.");
+    } finally {
+      vi.mocked(acquireCopilotSdkConnection).mockImplementation(openCopilotPool);
+    }
+  });
+
   it("rewinds the exact turn picked, even when another turn reads the same", async () => {
     // Copilot keys its rewind points by each prompt's `user.message` event, and
     // records the prompt with ADE's context ahead of what the user typed. Two

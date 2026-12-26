@@ -10,6 +10,7 @@ import {
   downloadWorkspaceFile,
   downloadWorkspaceFolderZip,
   MAX_CROSS_MACHINE_COPY_FILE_BYTES,
+  runFileCopy,
 } from "./fileTransfer";
 import type { PinnedFilesApi } from "./pinnedFilesApi";
 
@@ -143,6 +144,7 @@ function makeMemoryFilesApi(
 }
 
 function installNativeSaveHarness() {
+  const clipboardFiles: string[] = [];
   const chunks: Buffer[] = [];
   const aborted: string[] = [];
   const saved: { path: string; bytes: Buffer }[] = [];
@@ -151,7 +153,8 @@ function installNativeSaveHarness() {
   (globalThis as unknown as { window: unknown }).window = {
     ade: {
       files: {
-        beginLocalSave: async ({ defaultFileName }: { defaultFileName: string }) => {
+        beginLocalSave: async ({ defaultFileName, clipboard }: { defaultFileName: string; clipboard?: boolean }) => {
+          if (clipboard) clipboardFiles.push(defaultFileName);
           if (canceled) return { canceled: true as const };
           return { canceled: false as const, saveId: "save-1", filePath: `/downloads/${defaultFileName}` };
         },
@@ -171,6 +174,7 @@ function installNativeSaveHarness() {
   };
 
   return {
+    clipboardFiles,
     chunks,
     aborted,
     saved,
@@ -273,6 +277,34 @@ describe("interrupted editor saves", () => {
 });
 
 describe("fileTransfer download & folder zip contracts", () => {
+  it("publishes only the latest binary copy when an older file resolves late", async () => {
+    const harness = installNativeSaveHarness();
+    const bytes = new Uint8Array([0xff, 0x00, 1, 2, 3, 4, 5, 6, 0xfe]);
+    const { api } = makeMemoryFilesApi(makeBinding("remote:mac"), { "out/new.bin": bytes });
+    let release!: () => void;
+    const wait = new Promise<void>((resolve) => { release = resolve; });
+    const old = runFileCopy(async () => {
+      await wait;
+      return { fileName: "old.bin", bytes: new Uint8Array([1]) };
+    });
+    await runFileCopy({ files: api, workspaceId: "ws-1", path: "out/new.bin" });
+    release();
+    await old;
+    expect(harness.clipboardFiles).toEqual(["new.bin"]);
+    expect(harness.saved.map((file) => file.bytes)).toEqual([Buffer.from(bytes)]);
+  });
+
+  it("aborts clipboard staging without publishing a truncated remote stream", async () => {
+    const harness = installNativeSaveHarness();
+    const { api } = makeMemoryFilesApi(makeBinding("remote:mac"), {
+      "partial.bin": new Uint8Array(16),
+    }, { failAtOffset: 4 });
+    await runFileCopy({ files: api, workspaceId: "ws-1", path: "partial.bin" });
+    expect(harness.chunks).toHaveLength(1);
+    expect(harness.aborted).toEqual(["save-1"]);
+    expect(harness.saved).toHaveLength(0);
+  });
+
   it("streams multi-chunk binary files to native local save and handles 0-byte files", async () => {
     const harness = installNativeSaveHarness();
     const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x00, 0xff, 0x10, 0x20, 0x30, 0x40]);

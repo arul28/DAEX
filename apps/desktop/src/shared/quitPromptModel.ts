@@ -39,7 +39,7 @@ type QuitPromptModel = {
   title: string;
   description: string;
   tone: "accent" | "warning";
-  /** The "Don't ask again" checkbox, unticked. Null when quitting stops agents. */
+  /** The "Don't ask again" checkbox, unticked. Null when quitting stops or loses something. */
   dontAskAgainLabel: string | null;
   /** In display order, the cancel action first. */
   actions: QuitPromptAction[];
@@ -82,6 +82,14 @@ function unsavedEditorsSentence(request: QuitPromptRequest): string {
   return `You have ${pluralCount(unsaved, "unsaved file")}. ${action} will discard unsaved edits.`;
 }
 
+function recordingSentence(request: QuitPromptRequest): string {
+  if (!request.recording) return "";
+  const action = request.relaunch ? "Restarting" : "Quitting";
+  return request.recording === "recording"
+    ? `A recording is still running, and ${action.toLowerCase()} now loses it. To save it, keep ${BRAND.NAME} open and stop the recording first.`
+    : `A recording is still being saved, and ${action.toLowerCase()} now can lose it. Keep ${BRAND.NAME} open until it finishes.`;
+}
+
 function joinSentences(...parts: readonly string[]): string {
   return parts.filter(Boolean).join(" ");
 }
@@ -97,6 +105,10 @@ export function quitPromptModel(request: QuitPromptRequest, options: { canRepair
   const count = request.runningAgents;
   const owned = request.appOwnedService;
   const unsaved = request.unsavedEditors ?? 0;
+  const quitAnyway: QuitPromptAction = {
+    choice: "quit",
+    label: request.recording === "recording" ? `Discard recording and ${verb.toLowerCase()}` : `${verb} anyway`,
+  };
   if (owned) {
     const stopping = request.relaunch ? "restarting" : "quitting";
     const stops = count == null
@@ -104,7 +116,9 @@ export function quitPromptModel(request: QuitPromptRequest, options: { canRepair
       : count > 0
         ? `${BRAND.NAME} is running ${pluralCount(count, "agent")} itself for now, so ${stopping} stops ${agentsPronoun(count, "object")}.`
         : `${BRAND.NAME} is running it itself for now.`;
-    const offerRepair = options.canRepair && owned.repair !== "wait";
+    // Restarting the service drops an App Control recording, so that waits for it too.
+    const canRepair = options.canRepair && !(request.recording && owned.repair === "restart");
+    const offerRepair = canRepair && owned.repair !== "wait";
     const fixAction: QuitPromptAction = owned.repair === "system_settings"
       ? { choice: "system_settings", label: "Open System Settings", primary: true }
       : { choice: "repair", label: "Repair service", primary: true };
@@ -112,8 +126,9 @@ export function quitPromptModel(request: QuitPromptRequest, options: { canRepair
       title: `${BRAND.NAME}'s background service isn't running`,
       // Unknown is treated as "something is running": the fix that keeps agents is the safe advice.
       description: joinSentences(
+        recordingSentence(request),
         stops,
-        appOwnedFix(owned.repair, count ?? 1, options.canRepair),
+        appOwnedFix(owned.repair, count ?? 1, canRepair),
         unsavedEditorsSentence(request),
         updateOnQuitSentence(request),
       ),
@@ -121,7 +136,7 @@ export function quitPromptModel(request: QuitPromptRequest, options: { canRepair
       dontAskAgainLabel: null,
       actions: [
         { choice: "keep", label: `Keep ${BRAND.NAME} open`, primary: !offerRepair },
-        { choice: "quit", label: `${verb} anyway` },
+        quitAnyway,
         ...(offerRepair ? [fixAction] : []),
       ],
     };
@@ -129,15 +144,23 @@ export function quitPromptModel(request: QuitPromptRequest, options: { canRepair
   let description = `Your agents keep running in the background. Open ${BRAND.NAME} any time to check on them.`;
   if (count != null && count > 0) description = `${agentsAre(count)} working and will keep going in the background.`;
   else if (request.relaunch) description = `Your agents keep running in the background while ${BRAND.NAME} restarts.`;
-  if (unsaved > 0) {
+  if (request.recording || unsaved > 0) {
+    let title = `${verb} ${BRAND.NAME} with unsaved changes?`;
+    if (request.recording === "recording") title = `${verb} ${BRAND.NAME} and lose the recording?`;
+    else if (request.recording === "saving") title = `${verb} ${BRAND.NAME} before the recording is saved?`;
     return {
-      title: `${verb} ${BRAND.NAME} with unsaved changes?`,
-      description: joinSentences(unsavedEditorsSentence(request), description, updateOnQuitSentence(request)),
+      title,
+      description: joinSentences(
+        recordingSentence(request),
+        unsavedEditorsSentence(request),
+        description,
+        updateOnQuitSentence(request),
+      ),
       tone: "warning",
       dontAskAgainLabel: null,
       actions: [
         { choice: "keep", label: `Keep ${BRAND.NAME} open`, primary: true },
-        { choice: "quit", label: `${verb} anyway` },
+        quitAnyway,
       ],
     };
   }

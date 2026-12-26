@@ -158,7 +158,7 @@ export function createPasswordService(args: {
   const purgedSince = (count: number, accountId?: string): boolean =>
     purgeCount !== count || (accountId !== undefined && (!isEnabled() || args.getAccountUserId() !== accountId));
   const purgedError = (): Error => new PasswordsUnavailableError("Passwords & Secrets was signed out or turned off here while it opened.");
-  let syncing: Promise<void> | null = null;
+  let syncing: Promise<boolean> | null = null;
   let periodicSync: ReturnType<typeof setInterval> | null = null;
 
   const accountOrThrow = (): string => {
@@ -367,13 +367,14 @@ export function createPasswordService(args: {
 
   /** Pull new revisions, push pending writes, and reopen. Safe to call often; one at a time. */
   /** One more sync, asked for while a sync was running; shared by every caller that asked. */
-  let followUp: Promise<void> | null = null;
+  let followUp: Promise<boolean> | null = null;
   /**
    * Pull, then push this computer's unsent writes. A call while a sync is
    * running gets one more sync after it, so a save made mid-sync is sent now,
    * not at the next minute's tick (and a caller awaiting it sees it sent).
+   * True when it read everything the relay holds.
    */
-  async function sync(): Promise<void> {
+  async function sync(): Promise<boolean> {
     if (syncing) {
       followUp ??= syncing.catch(() => undefined).then(() => {
         followUp = null;
@@ -384,11 +385,11 @@ export function createPasswordService(args: {
     syncing = (async () => {
       const accountId = args.getAccountUserId();
       const relay = args.relay;
-      if (!accountId || !relay) return;
+      if (!accountId || !relay) return false;
       if (!isEnabled()) {
         // Turned off (here, or the cloud switch from another machine): keep nothing.
         if (memoryKey || openedFor) await purgeLocal();
-        return;
+        return false;
       }
       // A purge (off, sign-out, reset) after this point stops the sync: it
       // writes, fetches and opens nothing more, so off stays off.
@@ -397,6 +398,7 @@ export function createPasswordService(args: {
       const startCursor = (await withCache(() => readCache(accountId))).cursor;
       let cursor = startCursor;
       let relayEpoch: number | null = null;
+      let pulledAll = false;
       const pulled = new Map<string, StoredItem>();
       for (let page = 0; page < 50; page += 1) {
         const result = await relay.getPasswordItems({ since: cursor });
@@ -404,7 +406,8 @@ export function createPasswordService(args: {
         if (typeof result.epoch === "number") relayEpoch = result.epoch;
         for (const row of result.items) pulled.set(row.id, { id: row.id, revision: row.revision, deleted: row.deleted, envelope: row.ciphertext });
         cursor = result.cursor ?? cursor;
-        if (!result.truncated) break;
+        pulledAll = !result.truncated;
+        if (pulledAll) break;
       }
       // A reset on another computer: this one's key is stale. Drop it, so the
       // next use asks the relay for the current one, and re-seal unsent writes.
@@ -441,7 +444,7 @@ export function createPasswordService(args: {
         }
         return cache.pending.map((write) => ({ ...write }));
       });
-      if (!toPush) return;
+      if (!toPush) return false;
       // Push, also outside the queue.
       if (toPush.length) {
         // In batches the relay accepts (a big import made offline is many);
@@ -509,11 +512,11 @@ export function createPasswordService(args: {
           });
         }
       }
-      if (purgedSince(startedAt, accountId)) return;
+      if (purgedSince(startedAt, accountId)) return false;
       // A sync that pulled nothing, pushed nothing and kept the key leaves the
       // opened secrets as they are (a local save updates them itself), so they
       // are not decrypted again each minute.
-      if (!cacheChanged && !keyIsStale && toPush.length === 0 && openedFor === accountId) return;
+      if (!cacheChanged && !keyIsStale && toPush.length === 0 && openedFor === accountId) return pulledAll;
       openedFor = null;
       // Open what the sync brought in now, so a caller that cannot wait (a
       // webhook check) reads today's secrets, not the last open's.
@@ -522,6 +525,7 @@ export function createPasswordService(args: {
       } catch (error) {
         logger.warn("passwords.reopen_failed", { error: error instanceof Error ? error.name : "unknown" });
       }
+      return pulledAll;
     })().finally(() => {
       syncing = null;
     });
@@ -627,6 +631,13 @@ export function createPasswordService(args: {
     openedNow,
     ensureOpened: async () => {
       const accountId = await ensureOpened();
+      return { accountId, opened };
+    },
+    syncAccount: sync,
+    reopenAccount: async () => {
+      const accountId = accountOrThrow();
+      const startedAt = purgeCount;
+      await openAll(accountId, await withCache(() => readCache(accountId)), null, startedAt);
       return { accountId, opened };
     },
     writeItem,
@@ -1028,7 +1039,9 @@ export function createPasswordService(args: {
       return { imported: fresh.length, skippedDuplicate, skippedInvalid: parsed.skippedInvalid };
     },
 
-    sync,
+    sync: async (): Promise<void> => {
+      await sync();
+    },
 
     /** Keep this computer's copy in step with the account, once per service (unref'd). */
     startPeriodicSync(): void {

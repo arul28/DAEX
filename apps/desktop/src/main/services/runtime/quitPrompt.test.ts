@@ -34,6 +34,7 @@ vi.mock("electron", () => ({
 
 const { createQuitPrompt } = await import("./quitPrompt");
 const { registerBackgroundServiceControls } = await import("./backgroundServiceControls");
+const { createDesktopRecordings } = await import("./desktopRecordings");
 
 const RENDERER_URL = "http://localhost:5199/work";
 const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } as never;
@@ -249,6 +250,116 @@ describe("quit prompt", () => {
   });
 });
 
+describe("recordings that end with the desktop", () => {
+  const idleImpact = async (): Promise<UpdateInstallImpact> => ({
+    checked: true, chats: [], cliSessions: 0, terminals: 0, connectedPhones: [],
+  });
+
+  function setup() {
+    let browserRecording = false;
+    const recordings = createDesktopRecordings({
+      hasBrowserRecording: () => browserRecording,
+      hasInProcessRecording: () => false,
+    });
+    const prompt = createQuitPrompt({
+      logger,
+      globalStatePath: statePath,
+      getRuntimeStatus: () => status("primary"),
+      collectImpact: idleImpact,
+      collectLiveChats: async () => [],
+      restartService: async () => {},
+      armResume: async () => [],
+      getActiveRecording: recordings.state,
+    });
+    const { win, contents, event } = fakeWindow();
+    const requests = () => contents.send.mock.calls
+      .filter(([channel]) => channel === IPC.appQuitPrompt)
+      .map(([, request]) => request as QuitPromptRequest);
+    const answer = async (choice: string, dontAskAgain = false) => {
+      const { requestId } = requests().at(-1)!;
+      electron.listeners.get(IPC.appQuitPromptShown)?.(event, requestId);
+      await electron.handlers.get(IPC.appAnswerQuitPrompt)?.(event, { requestId, choice, dontAskAgain });
+      await settle();
+    };
+    return {
+      recordings, prompt, requests, answer,
+      confirm: () => prompt.confirm(win as never, false),
+      setBrowserRecording: (on: boolean) => { browserRecording = on; },
+    };
+  }
+
+  it("asks through Don't ask again until an App Control recording is stopped and its video made", async () => {
+    const { recordings, prompt, requests, answer, confirm } = setup();
+    prompt.setAskBeforeQuit(false);
+    const recorder = recordings.trackRecorder({
+      start: vi.fn<[unknown], Promise<{ filePath: string }>>().mockResolvedValueOnce({ filePath: "a" }).mockRejectedValueOnce(new Error("already running")),
+      pushFrame: () => {},
+      stop: async (_key: string) => ({ filePath: "a" }) as never,
+    });
+    const start = { key: "lane", filePath: "a", fps: 10, keepIdle: true };
+    await recorder.start(start);
+    await expect(recorder.start(start)).rejects.toThrow("already running");
+
+    const running = confirm();
+    await settle();
+    expect(requests().at(-1)).toMatchObject({ recording: "recording" });
+    await answer("keep");
+    expect(await running).toBe(false);
+
+    await recorder.stop("lane");
+    let finishVideo: () => void = () => {};
+    const engine = recordings.trackDemoEngine({
+      id: "chromium",
+      canRead: () => true,
+      analyze: async () => ({}) as never,
+      render: (_request) => new Promise((resolve) => { finishVideo = () => resolve({} as never); }),
+    });
+    const rendering = engine.render({} as never);
+    const saving = confirm();
+    await settle();
+    expect(requests().at(-1)).toMatchObject({ recording: "saving" });
+    await answer("keep");
+    expect(await saving).toBe(false);
+
+    finishVideo();
+    await rendering;
+    expect(await confirm()).toBe(true);
+    expect(requests()).toHaveLength(2);
+  });
+
+  it("asks again when a recording starts while the quit question is open", async () => {
+    const { requests, answer, confirm, setBrowserRecording, recordings } = setup();
+    const finish = recordings.trackDemoEngine({
+      id: "chromium", canRead: () => true, analyze: async () => ({}) as never, render: (_request) => new Promise(() => {}),
+    });
+    void finish.render({} as never);
+    const confirming = confirm();
+    await settle();
+    setBrowserRecording(true);
+    await answer("quit", true);
+    expect(requests().map((request) => request.recording)).toEqual(["saving", "recording"]);
+    await answer("quit", true);
+    expect(await confirming).toBe(true);
+    // Agreeing to lose this recording is not "never ask".
+    expect(fs.existsSync(statePath)).toBe(false);
+  });
+
+  it("holds only the window whose tab records, and any window while a start has no tab yet", () => {
+    const { recordings, setBrowserRecording } = setup();
+    const event = (tabId: string, on: boolean) => ({
+      type: "recording" as const, tabId, recording: on ? { startedAt: "t", fps: 30 } : null, frameCount: 0, updatedAt: "t",
+    });
+    expect(recordings.windowHasRecording(1)).toBe(false);
+    setBrowserRecording(true);
+    expect(recordings.windowHasRecording(1)).toBe(true);
+    recordings.noteBrowserEvent(event("a", true), 1);
+    recordings.noteBrowserEvent(event("b", true), 2);
+    expect([1, 2, 3].map((id) => recordings.windowHasRecording(id))).toEqual([true, true, false]);
+    recordings.noteBrowserEvent(event("a", false), 1);
+    expect([1, 2].map((id) => recordings.windowHasRecording(id))).toEqual([false, true]);
+  });
+});
+
 describe("Settings → Stop and quit ADE", () => {
   function setup(overrides: Record<string, unknown> = {}) {
     const order: string[] = [];
@@ -270,6 +381,7 @@ describe("Settings → Stop and quit ADE", () => {
       pool,
       collectLiveChats: vi.fn(async (): Promise<UpdateInterruptedChat[] | null> => [chat("a")]),
       getRunningLaneDeleteLabels: vi.fn(async () => [] as string[]),
+      hasDesktopRecording: () => false,
       isRepairing: () => false,
       isShuttingDown: () => false,
       shutdown: vi.fn(() => { order.push("shutdown"); }),
@@ -290,6 +402,7 @@ describe("Settings → Stop and quit ADE", () => {
     { name: "a project that isn't open became busy", overrides: {}, busyProjects: 2, request: confirmedA },
     { name: "a lane delete is running", overrides: { getRunningLaneDeleteLabels: async () => ["ADE"] }, request: confirmedA },
     { name: "a repair is running", overrides: { isRepairing: () => true }, request: confirmedA },
+    { name: "a recording is running or saving", overrides: { hasDesktopRecording: () => true }, request: confirmedA },
     { name: "ADE is already quitting", overrides: { isShuttingDown: () => true }, request: confirmedA },
     { name: "the request is malformed", overrides: {}, request: { confirmedSessionIds: "a" } },
   ])("refuses and stops nothing when $name", async ({ overrides, failActivity, busyProjects, request }) => {

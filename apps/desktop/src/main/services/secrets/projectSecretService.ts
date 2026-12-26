@@ -10,9 +10,14 @@ import { resolveAdeLayout } from "../../../shared/adeLayout";
 import type { AccountStoreResult } from "../../../shared/types/accountStore";
 import type { AccountVaultItem } from "../../../shared/types/accountVault";
 import { SECRET_NAME_PATTERN, SECRET_NAME_RULE, SIGN_IN_CONFIG_SECRET_NAMES } from "../../../shared/types/passwords";
+import {
+  projectSecretExistsMessage,
+  projectSecretUnconfirmedMessage,
+} from "../../../shared/types/projectSecrets";
 import type {
   ProjectSecretCopyArgs,
   ProjectSecretCopyResult,
+  ProjectSecretCreateArgs,
   ProjectSecretDeleteArgs,
   ProjectSecretGetArgs,
   ProjectSecretsListResult,
@@ -668,6 +673,53 @@ export function createProjectSecretService(projectRoot: string, options: Project
     return note ? { ...result, note } : result;
   };
 
+  const requireOn = (status: { enabled: boolean }): void => {
+    if (!status.enabled) {
+      throw new AdeExpectedError("Passwords & Secrets is off here. The person can turn it on in Settings › Passwords & Secrets.", "user");
+    }
+  };
+
+  /**
+   * What was just saved, from what this computer holds: a read that asks the
+   * account could fail after the save worked.
+   */
+  const savedSummary = (name: string): ProjectSecretSummary => {
+    const saved = snapshot().get(name);
+    if (!saved) throw notFound(name);
+    return toSummary(saved);
+  };
+
+  /**
+   * `set` with `createOnly`: saves a name the project does not have, under any
+   * address, for every project or in the old store, and never replaces one.
+   */
+  const create = async (args: Partial<ProjectSecretCreateArgs>): Promise<ProjectSecretSummary> => {
+    const name = normalizeSecretName(args.name);
+    const value = typeof args.secretValue === "string" ? args.secretValue : "";
+    if (!value.length) throw new AdeExpectedError(`${name} has no value to save.`, "user");
+    const service = passwords();
+    const status = await service.status();
+    requireOn(status);
+    let legacy: LegacyFileEntry[] | null;
+    try {
+      legacy = usableLegacy();
+    } catch (error) {
+      // The name may be in there, and the move would drop its value for this newer one.
+      logger?.warn?.("project_secret.legacy_unreadable", { error: errorMessage(error) });
+      throw new AdeExpectedError(projectSecretUnconfirmedMessage(name), "environment");
+    }
+    if (legacy?.some((entry) => entry.name === name)) throw new AdeExpectedError(projectSecretExistsMessage(name), "user");
+    const keys = scopes();
+    await service.createSecret({
+      name,
+      value,
+      projectScope: keys.write,
+      readScopes: [keys.own, ...keys.read],
+      deviceOnly: args.storage === "device" || (args.storage !== "account" && !status.signedIn),
+    });
+    return savedSummary(name);
+  };
+
   return {
     accountScope,
 
@@ -701,17 +753,16 @@ export function createProjectSecretService(projectRoot: string, options: Project
      * `storage` picks the place; without it, a name this computer already
      * keeps for itself (under any address of the repository) stays there, and
      * anything else goes to the account (or this computer while nobody is
-     * signed in).
+     * signed in). With `createOnly` it never replaces a value (`create`).
      */
     async set(args: ProjectSecretSetArgs): Promise<ProjectSecretSummary> {
+      if (args?.createOnly !== undefined || args?.secretValue !== undefined) return await create(args);
       const name = normalizeSecretName(args?.name);
       const value = typeof args?.value === "string" ? args.value : "";
       if (!value.length) throw new AdeExpectedError(`${name} needs a value.`, "user");
       const service = passwords();
       const status = await service.status();
-      if (!status.enabled) {
-        throw new AdeExpectedError("Passwords & Secrets is off here. The person can turn it on in Settings › Passwords & Secrets.", "user");
-      }
+      requireOn(status);
       const keys = scopes();
       // This computer's own copy wins over the account's, so a name it keeps
       // for itself under an earlier address stays on this computer.
@@ -724,11 +775,7 @@ export function createProjectSecretService(projectRoot: string, options: Project
       // Saved to the account on purpose, this computer's own copies under the
       // repository's other addresses go too: they would keep winning here.
       await service.saveSecret({ name, value, projectScope: target, deviceOnly, aliasScopes: keys.read.filter((key) => key !== target) });
-      // From what this computer holds: the save just put it there, and a read
-      // that asks the account could fail after the save worked.
-      const saved = snapshot().get(name);
-      if (!saved) throw notFound(name);
-      return toSummary(saved);
+      return savedSummary(name);
     },
 
     /**
@@ -801,10 +848,7 @@ export function createProjectSecretService(projectRoot: string, options: Project
         : null;
       const overwrite = args?.overwrite === true;
       const service = passwords();
-      const status = await service.status();
-      if (!status.enabled) {
-        throw new AdeExpectedError("Passwords & Secrets is off here. The person can turn it on in Settings › Passwords & Secrets.", "user");
-      }
+      requireOn(await service.status());
       return await oneAtATime(async () => {
         // The account whose secrets are read is the one every write must go to.
         const accountId = service.accountUserId();

@@ -374,6 +374,9 @@ Renderer components are under `renderer/components/`.
   `shared/types/keepAwake.ts`: keep-awake.
 - `main/services/runtime/quitPrompt.ts`, `app/QuitPromptHost.tsx`,
   `shared/quitPromptModel.ts`: the quit and restart confirmation.
+- `main/services/runtime/desktopRecordings.ts`: recordings that end with the
+  desktop app. Quitting, closing a window that records and updating read it, so
+  none of them drops a recording without asking, even after "Don't ask again".
 - `main/services/updates/` and `app/AutoUpdate*.tsx`: auto-update
   ([desktop-auto-update.md](./desktop-auto-update.md)).
 - `main/services/tools/agentToolsCacheService.ts`: the desktop half of the

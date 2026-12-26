@@ -7,7 +7,7 @@ import { base64ToBytes, bytesToBase64 } from "../../../lib/base64";
 import { sameBindingKey } from "../../../lib/pathUtils";
 import { plainErrorText } from "../../../lib/plainError";
 import { revealLabel } from "../../../lib/platform";
-import { showToast } from "../../app/toast/toastStore";
+import { dismissToast, showToast, updateToast } from "../../app/toast/toastStore";
 import type { PinnedFilesApi } from "./pinnedFilesApi";
 
 /** Matches fileService's max range length (`512 KB`). */
@@ -27,6 +27,8 @@ const TREE_PAGE_LIMIT = 2_000;
 const ALREADY_COMPRESSED_EXT = /\.(?:zip|gz|tgz|bz2|xz|7z|rar|png|jpe?g|gif|webp|avif|heic|mp4|mov|webm|mkv|mp3|aac|ogg|flac|pdf|docx|xlsx|pptx|jar|apk|ipa|woff2?)$/i;
 
 export type FileTransferProgress = {
+  /** Actual root, including any suffix chosen by Keep both. */
+  destinationPath?: string;
   filesDone: number;
   totalFiles: number;
   bytesTransferred: number;
@@ -175,12 +177,15 @@ async function openDownloadSink(args: {
   defaultFileName: string;
   dialogTitle: string;
   mimeType?: string;
+  clipboard?: boolean;
+  signal?: AbortSignal;
 }): Promise<DownloadSink | null> {
   const native = getNativeLocalSaveApi();
   if (native) {
     const begun = await native.beginLocalSave({
       defaultFileName: args.defaultFileName,
       title: args.dialogTitle,
+      ...(args.clipboard ? { clipboard: true } : {}),
     });
     if (begun.canceled) return null;
     let settled = false;
@@ -188,6 +193,7 @@ async function openDownloadSink(args: {
       isNative: true,
       write: async (bytes) => {
         for (let offset = 0; offset < bytes.byteLength; offset += MAX_IPC_RAW_CHUNK_BYTES) {
+          throwIfAborted(args.signal);
           const slice = bytes.subarray(offset, Math.min(offset + MAX_IPC_RAW_CHUNK_BYTES, bytes.byteLength));
           await native.writeLocalSaveChunk({
             saveId: begun.saveId,
@@ -213,6 +219,7 @@ async function openDownloadSink(args: {
     };
   }
 
+  if (args.clipboard) throw new Error("Copy file is available in the desktop app.");
   const parts: Uint8Array<ArrayBuffer>[] = [];
   return {
     isNative: false,
@@ -235,6 +242,91 @@ async function openDownloadSink(args: {
       parts.length = 0;
     },
   };
+}
+
+export function canCopyFile(): boolean {
+  return getNativeLocalSaveApi() !== null;
+}
+
+export type CopyFileSource =
+  | (TransferEndpoint & { isDirectory?: boolean; fileName?: string })
+  | { bytes: Uint8Array; fileName: string }
+  | { stream: ReadableStream<Uint8Array>; fileName: string; totalSize?: number };
+
+// Resolve paths *after* taking ownership. Otherwise an old, slow remote lookup
+// could overwrite the file the person picked next.
+let pendingCopy: AbortController | undefined;
+
+export async function runFileCopy(source: CopyFileSource | ((signal: AbortSignal) => Promise<CopyFileSource | null>)): Promise<void> {
+  pendingCopy?.abort();
+  const controller = new AbortController();
+  pendingCopy = controller;
+  const { signal } = controller;
+  const id = showToast({
+    title: "Preparing file…",
+    durationMs: 0,
+    actions: [{ label: "Cancel", onClick: () => controller.abort() }],
+  });
+  let sink: DownloadSink | null = null;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  const cancelRead = () => { void reader?.cancel().catch(() => undefined); };
+  const onAbort = () => {
+    dismissToast(id);
+    cancelRead();
+    void sink?.abort();
+  };
+  signal.addEventListener("abort", onAbort);
+  try {
+    const file = typeof source === "function" ? await source(signal) : source;
+    if (!file) return;
+    if ("stream" in file) reader = file.stream.getReader();
+    throwIfAborted(signal);
+    if ("files" in file && file.isDirectory) throw new Error("Choose a file, or use Download as zip for a folder.");
+    const name = basenameOfPath(file.fileName || ("files" in file ? file.path : "download"));
+    updateToast(id, { title: `Copying ${name}…`, replayMask: { title: true } });
+    const target = await openDownloadSink({ defaultFileName: name, dialogTitle: "Copy file", clipboard: true, signal });
+    if (!target) return;
+    sink = target;
+    throwIfAborted(signal);
+    let written = 0;
+    let lastProgress = 0;
+    const write = async (bytes: Uint8Array, total?: number) => {
+      await target.write(bytes);
+      written += bytes.byteLength;
+      if (Date.now() - lastProgress >= 150) {
+        lastProgress = Date.now();
+        updateToast(id, { message: total ? `${formatBytes(written)} of ${formatBytes(total)}` : formatBytes(written) });
+      }
+    };
+    if ("files" in file) {
+      await forEachFileChunk(file.files, file.workspaceId, file.path, write, { signal });
+    } else if ("bytes" in file) {
+      await write(file.bytes, file.bytes.byteLength);
+    } else if (reader) {
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        await write(chunk.value, file.totalSize);
+      }
+      if (file.totalSize != null && written !== file.totalSize) throw new Error("The file changed or ended early during transfer.");
+    }
+    throwIfAborted(signal);
+    updateToast(id, { actions: [], title: "Finishing copy…" });
+    await target.finish();
+    sink = null;
+    if (!signal.aborted) showToast({ tone: "success", title: `Copied ${name}`, message: "Ready to paste.", replayMask: { title: true } });
+  } catch (error) {
+    if (!signal.aborted && !isAbortError(error)) {
+      showToast({ tone: "error", title: "Could not copy file", message: plainErrorText(error, "Try downloading the file instead.") });
+    }
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+    cancelRead();
+    reader?.releaseLock();
+    dismissToast(id);
+    if (pendingCopy === controller) pendingCopy = undefined;
+    await sink?.abort();
+  }
 }
 
 /**
@@ -864,6 +956,7 @@ export async function copyBetweenWorkspaces(args: {
     filesCopied += 1;
     onProgress?.({
       filesDone: filesCopied,
+      destinationPath: destPath,
       totalFiles,
       bytesTransferred: bytesCopied,
       totalBytes: null,

@@ -6,6 +6,7 @@ import type {
   LocalRuntimeStatus,
   QuitPromptAnswer,
   QuitPromptChoice,
+  QuitPromptRecording,
   QuitPromptRepairResult,
   QuitPromptRequest,
   UpdateInstallImpact,
@@ -34,13 +35,16 @@ export type QuitPromptDeps = {
   armResume: (chats: readonly UpdateInterruptedChat[]) => Promise<UpdateInterruptedChat[]>;
   /** Number of unsaved Monaco editor buffers open across desktop windows. */
   getUnsavedEditorCount?: () => number;
+  /** A recording that ends with this app, running or still being saved. */
+  getActiveRecording?: () => QuitPromptRecording | null;
 };
 
 export type QuitPrompt = {
   /**
    * Asks before quitting or restarting. Resolves true when ADE may go.
    * Skipped when no agent is working and nothing would stop, and when the
-   * person ticked "Don't ask again", unless quitting would stop running agents.
+   * person ticked "Don't ask again", unless quitting would stop running agents,
+   * discard unsaved files or lose a recording.
    */
   confirm: (
     ownerWindow: BrowserWindow | null | undefined,
@@ -232,15 +236,17 @@ export function createQuitPrompt(deps: QuitPromptDeps): QuitPrompt {
     const owned = appOwnedService(deps.getRuntimeStatus());
     const directUnsavedEditors = Math.max(0, Math.floor(deps.getUnsavedEditorCount?.() ?? 0));
     // A normal quit stops nothing, so "Don't ask again" skips even the probe.
-    // When it would stop agents or discard unsaved Monaco files, ask every time.
-    if (!owned && directUnsavedEditors === 0 && !readAskBeforeQuit()) return true;
+    // When it would stop agents, discard unsaved Monaco files or lose a recording, ask every time.
+    const readRecording = () => deps.getActiveRecording?.() ?? null;
+    if (!owned && directUnsavedEditors === 0 && !readRecording() && !readAskBeforeQuit()) return true;
     const impact = await deps.collectImpact();
+    const recording = readRecording();
     const unsavedEditors = Math.max(directUnsavedEditors, impact.unsavedEditors ?? 0);
     // Nothing would stop, no unsaved files exist, and nothing is working: a quit
     // with nothing to say goes ahead. Unknown (the probe could not check) still
     // asks, and so does a quit that installs an update or discards unsaved edits.
     const nothingRunning = impact.checked && !impact.busyWithoutDetail && impact.chats.length === 0;
-    if (!owned && nothingRunning && unsavedEditors === 0 && !extras?.updateOnQuit) return true;
+    if (!owned && nothingRunning && unsavedEditors === 0 && !recording && !extras?.updateOnQuit) return true;
     const request: QuitPromptRequest = {
       requestId: randomUUID(),
       relaunch,
@@ -252,6 +258,7 @@ export function createQuitPrompt(deps: QuitPromptDeps): QuitPrompt {
       appOwnedService: owned,
       ...(extras?.updateOnQuit ? { updateOnQuit: extras.updateOnQuit } : {}),
       ...(unsavedEditors > 0 ? { unsavedEditors } : {}),
+      ...(recording ? { recording } : {}),
     };
     const parentWindow =
       ownerWindow && !ownerWindow.isDestroyed()
@@ -266,7 +273,13 @@ export function createQuitPrompt(deps: QuitPromptDeps): QuitPrompt {
     const answer = (parentWindow ? await askInWindow(parentWindow, request) : null)
       ?? await askNatively(parentWindow && !parentWindow.isDestroyed() ? parentWindow : null, request);
     if (answer.choice !== "quit") return false;
-    if (answer.dontAskAgain && !owned && unsavedEditors === 0) {
+    // An agent can start recording while the question is up; the person has
+    // not agreed to lose that one.
+    const recordingNow = readRecording();
+    if (recordingNow && recordingNow !== recording && recording !== "recording") {
+      return await confirm(ownerWindow, relaunch, extras);
+    }
+    if (answer.dontAskAgain && !owned && unsavedEditors === 0 && !recording) {
       try {
         writeAskBeforeQuit(false);
       } catch (error) {

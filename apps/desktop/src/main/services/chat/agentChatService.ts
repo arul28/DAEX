@@ -484,6 +484,14 @@ import {
 import { chatEventsPage, chatLifecycleEvents, transcriptEntriesFromEnvelopes, transcriptTurnFailuresFromEnvelopes } from "./chatTranscriptEntries";
 import { findStoredToolOutputAtSequence } from "./chatToolResultLookup";
 import {
+  buildCopilotRecoveryRecap,
+  copilotRecoveryCardMetadata,
+  copilotRecoveryQuestion,
+  CopilotSessionMissingError,
+  isCopilotRecoveryCard,
+  isCopilotSessionMissing,
+} from "./copilotSessionRecovery";
+import {
   buildFittedTranscriptReplay,
   buildTranscriptReplayDocument,
   CODEX_APP_SERVER_INPUT_MAX_CHARS,
@@ -495,6 +503,7 @@ import {
   newestLinesWithin,
   replayBudgetChars,
   MISSED_TURNS_REPLAY_HEADER,
+  REVIEWED_RECAP_REPLAY_HEADER,
   type TranscriptReplayMessage,
   type TranscriptReplayOptions,
   replayContextSharePercent,
@@ -40737,6 +40746,10 @@ export function createAgentChatService(args: {
       restageSectionsForNewProviderThread(managed);
     };
     if (!managed.runtime) {
+      // This card waits with no runtime behind it, so no branch below closes it.
+      for (const [itemId, pending] of [...managed.localPendingInputs]) {
+        if (isCopilotRecoveryCard(pending.request)) cancelLocalPendingInput(managed, itemId);
+      }
       if (!keepsProviderThread) {
         managed.runtimeInvalidated = true;
         clearDeliveredDirectiveEpoch(managed);
@@ -84738,7 +84751,13 @@ export function createAgentChatService(args: {
       const blocked = launchRouteBlockReason(managed);
       if (blocked) throw new AdeExpectedError(blocked, "user");
     }
-    const runtime = await ensureCopilotRuntime(managed);
+    const runtime = await ensureCopilotRuntime(managed).catch((error: unknown) => {
+      // Copilot lost the conversation, so there is no history to convert: the
+      // chat takes the new settings, and its next message asks how to go on.
+      if (error instanceof CopilotSessionMissingError) return null;
+      throw error;
+    });
+    if (!runtime) return;
     const previousModel = runtime.modelId;
     const effectiveEffort = model === "auto" && !managed.session.presetId ? null : effort;
     const options = { contextTier, ...(model === "auto" && autoTier ? { autoTier } : {}) };
@@ -84798,6 +84817,8 @@ export function createAgentChatService(args: {
     return Math.min(0.9, Math.max(0.1, atTokens / window));
   };
 
+  /** The lost Copilot session a new one may replace, while the turn that settled it opens one. */
+  const copilotFreshStartFor = new WeakMap<ManagedChatSession, string>();
   const copilotRuntimeStarts = new WeakMap<ManagedChatSession, { epoch: number; promise: Promise<CopilotRuntime> }>();
   const ensureCopilotRuntime = async (managed: ManagedChatSession): Promise<CopilotRuntime> => {
     // A changed "Compact at" reopens an idle session with the new threshold.
@@ -84993,22 +85014,15 @@ export function createAgentChatService(args: {
         }
       };
       const openFresh = () => openSession({ chatId: managed.session.id, ...sessionOptions }, false);
-      const opened = persistedSessionId
+      const freshStartChosen = () => copilotFreshStartFor.get(managed) === persistedSessionId;
+      const opened = persistedSessionId && !freshStartChosen()
         ? await openSession({ chatId: managed.session.id, sessionId: persistedSessionId, ...sessionOptions }, true)
           .catch(async (error: unknown) => {
-            // Copilot no longer has this conversation (its session store was
-            // cleared, or the chat moved from a machine that held it). Start a
-            // new one rather than failing every message.
-            // Only the resume call's own "no such session" answer: the same text
-            // from a later step of opening must not replace a live conversation.
-            if (!/session\.resume failed.*session not found/i.test(error instanceof Error ? error.message : String(error))) throw error;
+            if (!isCopilotSessionMissing(error)) throw error;
+            // A turn asks the person before a new session replaces this one
+            // (`openCopilotRuntimeForTurn`); every other caller stops here.
             logger.warn("agent_chat.copilot_session_missing", { sessionId: managed.session.id, copilotSessionId: persistedSessionId });
-            emitChatEvent(managed, {
-              type: "system_notice",
-              noticeKind: "warning",
-              severity: "warning",
-              message: "Copilot no longer has this conversation, so it started a new one. Earlier messages stay here but Copilot cannot see them.",
-            });
+            if (!freshStartChosen()) throw new CopilotSessionMissingError(persistedSessionId);
             return openFresh();
           })
         : await openFresh();
@@ -85815,6 +85829,111 @@ export function createAgentChatService(args: {
     args.onBackendDispatched?.();
   };
 
+  /**
+   * The runtime for a turn. When Copilot lost the chat's session, the person
+   * chooses first: a new session with a recap they can read, a new one with
+   * only the message, or nothing sent (null). The turn is shown but holds no
+   * runtime meanwhile, so other messages wait for it and none can reach a
+   * session that knows nothing.
+   */
+  const openCopilotRuntimeForTurn = async (managed: ManagedChatSession, turnId: string): Promise<CopilotRuntime | null> => {
+    let lostSessionId: string;
+    try {
+      return await ensureCopilotRuntime(managed);
+    } catch (error) {
+      if (!(error instanceof CopilotSessionMissingError)) throw error;
+      lostSessionId = error.copilotSessionId;
+    }
+    const sessionId = managed.session.id;
+    // A Stop during the start already ended this turn.
+    if (turnsShownBeforeRuntime.get(sessionId)?.stopped) return null;
+    // A thread kept through a provider switch gets the whole chat by itself
+    // (`confirmParkedThreadResume`), and a chat with no messages loses nothing.
+    const keptThread = managed.parkedThreadResume?.provider === "copilot";
+    const recap = keptThread ? null : buildCopilotRecoveryRecap(
+      readTranscriptEnvelopes(managed, { includeBuffered: true }),
+      turnId,
+      resolveSessionModelDescriptor(managed.session)?.contextWindow ?? null,
+    );
+    const asks = recap !== null && recap.turnCount > 0;
+    let choice: string | undefined;
+    if (asks) {
+      if (sessionTurnCollectors.get(sessionId)?.unattended) {
+        throw new AdeExpectedError("Copilot no longer has this chat's conversation, and nobody can choose how to continue in this automation run. Send a message in the chat to choose.", "user");
+      }
+      const question = copilotRecoveryQuestion(recap);
+      const response = await requestChatInput({
+        chatSessionId: sessionId,
+        title: "Copilot lost this conversation",
+        body: question.question,
+        allowsFreeform: false,
+        providerMetadata: copilotRecoveryCardMetadata(turnId),
+        questions: [question],
+      });
+      const accepted = response.decision === "accept" || response.decision === "accept_for_session";
+      choice = accepted && response.answers.recovery?.length === 1 ? response.answers.recovery[0] : undefined;
+      logger.info("agent_chat.copilot_session_recovery", { sessionId, choice: choice ?? "none", recapTurns: recap.keptTurnCount });
+      if (
+        (choice !== "recap" && choice !== "fresh")
+        || managed.closed || managed.deleted || serviceDisposed
+        || managed.session.provider !== "copilot"
+        || turnsShownBeforeRuntime.get(sessionId)?.stopped
+      ) return null;
+    }
+    const staged = {
+      pendingTranscriptReplay: managed.pendingTranscriptReplay,
+      pendingMissedTurnsRange: managed.pendingMissedTurnsRange,
+    };
+    if (asks) {
+      // Saved before the new session replaces the old one, so a crash in
+      // between cannot leave a new session without the recap.
+      managed.pendingTranscriptReplay = choice === "recap" ? recap.text : null;
+      managed.pendingMissedTurnsRange = null;
+      persistChatState(managed);
+    }
+    const restoreStaged = (): void => {
+      if (!asks) return;
+      Object.assign(managed, staged);
+      persistChatState(managed);
+    };
+    copilotFreshStartFor.set(managed, lostSessionId);
+    let runtime: CopilotRuntime;
+    try {
+      runtime = await ensureCopilotRuntime(managed);
+    } catch (error) {
+      restoreStaged();
+      throw error;
+    } finally {
+      copilotFreshStartFor.delete(managed);
+    }
+    if (runtime.sdkSessionId === lostSessionId) {
+      // A start that was already running found the session after all.
+      restoreStaged();
+      return runtime;
+    }
+    // The new session has heard none of DAEX's own once-per-session guidance.
+    rearmDeliveredDirectiveEpochForNewThread(managed);
+    if (asks) {
+      restageSectionsForNewProviderThread(managed);
+      // The recap carries the messages, and a fresh start was asked to have none.
+      managed.conversationTail = { threadKey: providerThreadContinuityKey(managed), contentKey: null, pending: false };
+      refreshReconstructionContext(managed);
+    }
+    emitChatEvent(managed, {
+      type: "system_notice",
+      noticeKind: "info",
+      turnId,
+      message: choice === "recap"
+        ? "Copilot started a new conversation with the recap."
+        : choice === "fresh"
+          ? "Copilot started a new conversation. It cannot see the earlier messages."
+          : keptThread
+            ? "Copilot no longer had its earlier conversation, so it started a new one with the messages of this chat."
+            : "Copilot no longer had this conversation, so it started a new one.",
+    });
+    return runtime;
+  };
+
   const runCopilotTurn = async (managed: ManagedChatSession, args: {
     promptText: string; userText?: string; displayText: string; attachments: AgentChatFileRef[];
     contextAttachments: AgentChatContextAttachment[]; resolvedAttachments: ResolvedAgentChatFileRef[];
@@ -85822,7 +85941,7 @@ export function createAgentChatService(args: {
     /** See `CursorSdkTurnArgs.steerId`. */
     steerId?: string;
     onDispatched?: () => void; onBackendDispatched?: () => void;
-  }): Promise<void> => {
+  }): Promise<"not_sent" | void> => {
     const quickQuestionMainId = copilotQuickQuestionMainId(managed);
     if (quickQuestionMainId) return runCopilotQuickQuestion(managed, quickQuestionMainId, args);
     let promptText = args.promptText;
@@ -85831,11 +85950,26 @@ export function createAgentChatService(args: {
     let controlReply: string | null = null;
     const rawGoalCommand = [args.userText, args.displayText, args.promptText].find((value) => /^\s*\/goal(?:\s|$)/i.test(value ?? ""));
     const goalCommand = rawGoalCommand?.trim().match(/^\/goal(?:\s+(.*))?$/is);
+    const goalNeedsAccess = "Copilot goals need Auto-edit or higher. Change the permission mode before setting a goal.";
+    const goalBefore = managed.session.claudeGoal;
+    /** The goal this message set never started: the chat has the one it had before. */
+    const undoGoal = (): void => {
+      if (agentMode !== "autopilot") return;
+      managed.session.claudeGoal = goalBefore;
+      emitChatEvent(managed, goalBefore ? { type: "claude_goal_updated", goal: goalBefore } : { type: "claude_goal_cleared" });
+      persistChatState(managed);
+      emitSessionModeMeta(managed);
+    };
     if (goalCommand) {
       const goalArg = goalCommand[1]?.trim() ?? "";
       // Opening the runtime settles the level first: an Assisted chat on a plan
       // without Assisted falls back to Ask there, and Ask cannot run a goal.
-      if (goalArg && !/^clear$/i.test(goalArg)) await ensureCopilotRuntime(managed);
+      // A lost conversation is asked about once the turn shows, below.
+      if (goalArg && !/^clear$/i.test(goalArg)) {
+        await ensureCopilotRuntime(managed).catch((error: unknown) => {
+          if (!(error instanceof CopilotSessionMissingError)) throw error;
+        });
+      }
       const copilotMode = managed.session.copilotPermissionMode ?? "ask";
       if (!goalArg) {
         controlReply = managed.session.claudeGoal ? `Goal: ${managed.session.claudeGoal.condition}` : "No goal set.";
@@ -85848,7 +85982,7 @@ export function createAgentChatService(args: {
         emitSessionModeMeta(managed);
         controlReply = previous ? "Goal cleared." : "No goal set.";
       } else if (copilotMode === "plan" || copilotMode === "ask") {
-        controlReply = "Copilot goals need Auto-edit or higher. Change the permission mode before setting a goal.";
+        controlReply = goalNeedsAccess;
       } else {
         managed.session.claudeGoal = {
           condition: goalArg,
@@ -85885,11 +86019,40 @@ export function createAgentChatService(args: {
       laneDirectiveKey: args.laneDirectiveKey, onDispatched: args.onDispatched,
     });
     // The Copilot worker can take a second to start: the turn shows as working meanwhile.
-    const shownEarly = showTurnBeforeRuntime(managed, turnId, emitUserMessage);
+    let shownEarly = showTurnBeforeRuntime(managed, turnId, emitUserMessage);
+    if (!shownEarly && turnsShownBeforeRuntime.has(managed.session.id)) {
+      // Another send's turn is still starting, or waits on the person's choice
+      // for a lost conversation. This message follows it: behind its turn, or
+      // as a turn of its own when that one ended.
+      const refuseIfChatEnded = chatEndCheck(managed);
+      await waitForTurnShownBeforeRuntime(managed.session.id);
+      refuseIfChatEnded();
+      shownEarly = showTurnBeforeRuntime(managed, turnId, emitUserMessage);
+    }
     let runtime: CopilotRuntime;
     let nativeCommand: { name: string; input: string } | null = null;
     try {
-      runtime = await ensureCopilotRuntime(managed);
+      const opened = await openCopilotRuntimeForTurn(managed, turnId);
+      if (!opened) {
+        undoGoal();
+        const stopped = settleTurnShownBeforeRuntime(managed, turnId);
+        if (stopped || managed.closed || managed.deleted || serviceDisposed) return "not_sent";
+        setSessionIdle(managed);
+        emitChatEvent(managed, {
+          type: "system_notice", noticeKind: "info", turnId,
+          message: "Your message was not sent to Copilot. Send a message to choose again how to continue.",
+        });
+        emitChatEvent(managed, { type: "status", turnStatus: "interrupted", turnId });
+        emitChatEvent(managed, { type: "done", status: "interrupted", turnId, model: managed.session.model, modelId: managed.session.modelId ?? undefined });
+        persistChatState(managed);
+        return "not_sent";
+      }
+      runtime = opened;
+      if (agentMode === "autopilot" && (managed.session.copilotPermissionMode ?? "ask") === "ask") {
+        // Opening the new session put an Assisted chat on Ask, which runs no goal.
+        undoGoal();
+        controlReply = goalNeedsAccess;
+      }
       if (typedCommand && !controlReply) {
         runtime.slashCommands ??= await listCopilotCommands(managed, runtime);
         const resolved = resolveCopilotSlashCommand(typedCommand.name, runtime.slashCommands);
@@ -85906,7 +86069,7 @@ export function createAgentChatService(args: {
       throw error;
     }
     // Stopped during the start: the Stop ended the turn, so nothing is sent.
-    if (shownEarly && settleTurnShownBeforeRuntime(managed, turnId)) return;
+    if (shownEarly && settleTurnShownBeforeRuntime(managed, turnId)) return "not_sent";
     // Another send's turn took the runtime while this one waited for it. Its
     // turn id is never overwritten and no second prompt runs alongside it:
     // this message goes on Copilot's own queue, as one sent during a turn does.
@@ -85972,7 +86135,10 @@ export function createAgentChatService(args: {
             displayPrompt = outcome.displayPrompt;
             agentMode = outcome.agentMode ?? agentMode;
             if (outcome.notice) emitChatEvent(managed, { type: "system_notice", noticeKind: "info", message: outcome.notice, turnId });
-          } else if (!outcome) {
+          }
+          // A command's own prompt goes out alone, except right after a lost
+          // conversation: the recap the person chose goes with it.
+          if (!outcome || managed.pendingTranscriptReplay?.startsWith(REVIEWED_RECAP_REPLAY_HEADER)) {
             // The staged context (the CTO's doctrine, notes, open work, live
             // state, the conversation tail; a lane directive) rides the prompt
             // as it does on every other provider. Copilot never consumed it, so
@@ -86980,12 +87146,12 @@ export function createAgentChatService(args: {
     }
 
     if (managed.session.provider === "copilot") {
-      await runCopilotTurn(managed, {
+      const outcome = await runCopilotTurn(managed, {
         promptText, userText: submittedText, displayText: visibleText,
         attachments, contextAttachments, resolvedAttachments, metadata, laneDirectiveKey, turnId,
         onDispatched, onBackendDispatched,
       });
-      markEpochDirectivesDelivered();
+      if (outcome !== "not_sent") markEpochDirectivesDelivered();
       return;
     }
 
@@ -93605,6 +93771,17 @@ export function createAgentChatService(args: {
       return result;
     }
 
+    if (managed.session.provider === "copilot" && !managed.runtime
+      && [...managed.localPendingInputs.values()].some((pending) => isCopilotRecoveryCard(pending.request))) {
+      // The turn waits on the choice for a lost conversation; it ended above.
+      if (stopModeClearsQueue(mode)) {
+        cancelQueuedSteers(managed, { pendingSteers: [], activeTurnId: null }, "interrupted");
+      }
+      settleOpenCards(managed, { reason: "stop", runtime: null });
+      persistChatState(managed);
+      return result;
+    }
+
     if (managed.runtime?.kind === "cursor") {
       const rt = managed.runtime;
       rt.interrupted = true;
@@ -94360,7 +94537,12 @@ export function createAgentChatService(args: {
       await ensureDroidRuntime(managed);
     } else if (managed.session.provider === "copilot") {
       // A quick-question side chat has no session to resume; it asks the main one.
-      if (!copilotQuickQuestionMainId(managed)) await ensureCopilotRuntime(managed);
+      if (!copilotQuickQuestionMainId(managed)) {
+        await ensureCopilotRuntime(managed).catch((error: unknown) => {
+          // The chat opens without a runtime; its next message asks how to go on.
+          if (!(error instanceof CopilotSessionMissingError)) throw error;
+        });
+      }
       managed.session.permissionMode = syncLegacyPermissionMode(managed.session) ?? managed.session.permissionMode;
       enforceManagedLocalHarnessPermissionMode(managed);
       sessionService.setResumeCommand(sessionId, `chat:copilot:${sessionId}`);
@@ -102315,6 +102497,13 @@ export function createAgentChatService(args: {
         }, request);
       }
       persistChatState(managed);
+      return;
+    }
+    if (isCopilotRecoveryCard(request)) {
+      // The message this card held did not outlive the restart, so its answer
+      // has nothing to send: as a message, it would itself reach Copilot.
+      endLoadedWait(managed, itemId);
+      settleDeadPendingInput(managed, itemId, decision, `${BRAND.NAME} restarted before your message was sent to Copilot. Send it again to choose how to continue.`);
       return;
     }
     if (isDevicePickCard(request)) {
