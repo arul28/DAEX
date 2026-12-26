@@ -23,7 +23,7 @@ type ClosedPendingInput = {
 
 const closedBySession = new Map<string, Map<string, ClosedPendingInput>>();
 /** Far more cards than a chat asks in a day. The oldest go first. */
-const MAX_CLOSED_PER_SESSION = 500;
+const MAX_CLOSED_PER_SESSION = 2_000;
 
 function closedEntry(sessionId: string, itemId: string): ClosedPendingInput {
   let closed = closedBySession.get(sessionId);
@@ -75,6 +75,12 @@ export function pendingInputClosedSince(
   if (!entry || !Number.isFinite(raisedAtMs)) return null;
   if (entry.receipt && raisedAtMs < entry.receipt.atMs) return { receipt: entry.receipt.row };
   return entry.sweptAtMs !== null && raisedAtMs < entry.sweptAtMs ? { receipt: null } : null;
+}
+
+/** Whether `envelope` raised a card that is over, also when no loaded row says so. */
+export function isClosedPendingInput({ event, sessionId, timestamp }: AgentChatEventEnvelope): boolean {
+  if (event.type !== "approval_request" && event.type !== "structured_question") return false;
+  return pendingInputClosedSince(sessionId, event.itemId, timestamp) !== null;
 }
 
 /** The receipt of the card `envelope` raised, also when no loaded row holds it. */

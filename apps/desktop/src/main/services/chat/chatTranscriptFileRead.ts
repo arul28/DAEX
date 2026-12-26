@@ -132,7 +132,7 @@ export function subagentProgressRowOfLine(line: Buffer, sessionId: string): Suba
   const agentKey = agentId ?? (mirror ? null : taskId);
   if (!agentKey) return null;
   if (!type.endsWith("progress")) return { kind: "boundary", agentKey };
-  return { kind: "progress", agentKey, shape: mirror ? "mirror" : `${fieldsHigh * 0x100000000 + fieldsLow}${states}` };
+  return { kind: "progress", agentKey, shape: `${mirror ? "mirror" : ""}${fieldsHigh * 0x100000000 + fieldsLow}${states}` };
 }
 
 const SUBAGENT = Buffer.from("subagent");

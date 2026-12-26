@@ -30726,7 +30726,7 @@ export function createAgentChatService(args: {
     // doctor removes old copies once their content is proven to be here.
     const bytes = writeChatTranscriptLine(managed.session.id, envelope, options);
     managed.transcriptBytesWritten += bytes;
-    progressSaves.noteSaved(managed, envelope, bytes);
+    if (bytes > 0) progressSaves.noteSaved(managed, envelope, bytes);
   };
 
   const progressSaves = createSubagentProgressSaveLimiter<ManagedChatSession>({
@@ -64698,12 +64698,14 @@ export function createAgentChatService(args: {
     compactingTranscripts = true;
     try {
       const names = await fs.promises.readdir(chatTranscriptsDir).catch(() => []);
+      // A linked folder can hold another project's files: nothing is deleted there.
+      const ownsFolder = isAtOwnPlace(projectRoot, chatTranscriptsDir);
       const large: Array<{ id: string; file: string; bytes: number; mtimeMs: number }> = [];
       for (const name of names) {
         const file = path.join(chatTranscriptsDir, name);
         const stat = await fs.promises.lstat(file).catch(() => null);
         // Left by a rewrite that this computer did not finish.
-        if (name.endsWith(COMPACT_TEMP_SUFFIX) && stat && Date.now() - stat.mtimeMs > TRANSCRIPT_COMPACTION_INTERVAL_MS) {
+        if (ownsFolder && name.endsWith(COMPACT_TEMP_SUFFIX) && stat && Date.now() - stat.mtimeMs > TRANSCRIPT_COMPACTION_INTERVAL_MS) {
           await fs.promises.rm(file, { force: true }).catch(() => undefined);
         }
         if (!name.endsWith(".jsonl")) continue;

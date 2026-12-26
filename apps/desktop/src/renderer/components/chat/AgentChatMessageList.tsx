@@ -9610,9 +9610,9 @@ function AgentChatMessageListMain({
     if (!hidesLeadBackground) return turnProofTimeline.unanchored;
     // While a Lead works, its next turn end takes them.
     if (leadTurnLive) return EMPTY_PROOF_ARTIFACTS;
-    // What came after its last turn end has no other place.
+    // What came after its last turn end has no other place, nor has any of it without a turn end.
     const lastEnd = allGroupedRows.findLast((row) => row.event.type === "done");
-    const lastEndMs = lastEnd ? Date.parse(lastEnd.timestamp) : Number.POSITIVE_INFINITY;
+    const lastEndMs = lastEnd ? Date.parse(lastEnd.timestamp) : Number.NEGATIVE_INFINITY;
     const late = [...turnProofTimeline.inlineByRowKey.values()].flat().filter((artifact) => Date.parse(artifact.createdAt) > lastEndMs);
     return late.length ? [...turnProofTimeline.unanchored, ...late] : turnProofTimeline.unanchored;
   }, [allGroupedRows, hidesLeadBackground, leadTurnLive, turnProofTimeline]);

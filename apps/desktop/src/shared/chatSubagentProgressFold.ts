@@ -57,6 +57,15 @@ function text(value: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+/** The names of the fields that say something. */
+function fieldNames(event: AgentChatEvent): string {
+  return Object.entries(event)
+    .filter(([, value]) => value !== undefined && value !== null)
+    .map(([name]) => name)
+    .sort()
+    .join(",");
+}
+
 /** What a chat event means to the fold; null for everything but a subagent's own events. */
 export function subagentProgressRow(event: AgentChatEvent | null | undefined): SubagentProgressRow | null {
   switch (event?.type) {
@@ -73,19 +82,16 @@ export function subagentProgressRow(event: AgentChatEvent | null | undefined): S
     case "subagent_progress": {
       const agentKey = text(event.agentId) ?? text(event.taskId);
       if (!agentKey) return null;
-      const fields = Object.entries(event)
-        .filter(([, value]) => value !== undefined && value !== null)
-        .map(([key]) => key);
       const usage = event.usage ? Object.keys(event.usage).join(",") : "";
       // A parked or blocked agent is a different state, not a newer copy, and
       // a filler ("Task updated") does not replace what the agent reported.
       const summary = !text(event.summary) ? "" : isSubagentPlaceholderSummary(event.summary) ? "p" : "s";
       const state = `${event.standby ?? ""}|${event.blockedReason ?? ""}|${summary}`;
-      return { kind: "progress", agentKey, shape: `${fields.sort().join(",")}|${usage}|${state}` };
+      return { kind: "progress", agentKey, shape: `${fieldNames(event)}|${usage}|${state}` };
     }
     case "subagent.progress": {
       const agentKey = text(event.agentId);
-      return agentKey ? { kind: "progress", agentKey, shape: "mirror" } : null;
+      return agentKey ? { kind: "progress", agentKey, shape: `mirror|${fieldNames(event)}` } : null;
     }
     default:
       return null;

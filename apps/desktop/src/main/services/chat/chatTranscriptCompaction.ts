@@ -168,7 +168,9 @@ export async function compactTranscriptFile(
       // The size last: nothing may come between the copy of the newest rows and the swap.
       const beforeBytes = size();
       if (beforeBytes === null) return null;
-      if (beforeBytes > position) fs.appendFileSync(temp, readFrom(transcriptPath, position, beforeBytes - position));
+      if (beforeBytes > position) {
+        fs.appendFileSync(temp, readFrom(transcriptPath, position, beforeBytes - position), { flush: true });
+      }
       fs.renameSync(temp, transcriptPath);
       return { beforeBytes, afterBytes: fs.statSync(transcriptPath).size };
     });

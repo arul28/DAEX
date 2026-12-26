@@ -397,6 +397,21 @@ export async function readChatTranscriptEventsSince(
       };
     }
 
+    if (wasSent && durableStart > 0) {
+      // A position is always the start of a row. In a file that was rewritten
+      // and is still longer than it, it almost never is.
+      const before = Buffer.alloc(1);
+      await fh.read(before, 0, 1, durableStart - 1);
+      if (before[0] !== 0x0a) {
+        return {
+          ...await rowsNotSentYet(fh, size, wasSent),
+          nextScanOffset: null,
+          droppedOversizedRecordBytes: null,
+          reachedEof: true,
+        };
+      }
+    }
+
     const readLength = Math.min(
       size - readStart,
       SYNC_HOST_CHAT_TRANSCRIPT_DELTA_MAX_BYTES,
