@@ -103,6 +103,7 @@ import {
   type AcpPromptUsage,
   type AcpSessionConfigOption,
   type AcpStopReason,
+  type AcpToolCall,
 } from "./acpProtocolTypes";
 import { acpSessionIdHeldByAnother, holdAcpSessionId } from "./acpSessionIdHolders";
 import { acpSessionPool, type AcpPooledConnection, type AcpSessionPool } from "./acpSessionPool";
@@ -760,10 +761,11 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
   };
 
   /** This session's recent tool calls, so a session-less ask (`userQuestion`) finds its owner. */
-  const seenToolCallIds = new Set<string>();
-  const rememberToolCall = (toolCallId: string): void => {
-    seenToolCallIds.add(toolCallId);
-    if (seenToolCallIds.size > 256) seenToolCallIds.delete(seenToolCallIds.values().next().value as string);
+  const seenToolCalls = new Map<string, AcpToolCall | null>();
+  const rememberToolCall = (call: AcpToolCall): void => {
+    // The call itself only when its permission request needs it: its input can be large.
+    seenToolCalls.set(call.toolCallId, dialect.permissionCall?.reads(call) ? call : null);
+    if (seenToolCalls.size > 256) seenToolCalls.delete(seenToolCalls.keys().next().value as string);
   };
 
   const ownPlanMode = dialect.ownPlanMode;
@@ -774,7 +776,10 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
         // Counted before the card is raised. Whether the user answers is the
         // user's business; what matters is that the agent asked at all.
         supervision.notePermissionRequest();
-        callbacks.onPermissionRequested(pending);
+        const { toolCall } = pending;
+        callbacks.onPermissionRequested(dialect.permissionCall
+          ? { ...pending, toolCall: dialect.permissionCall.complete(toolCall, seenToolCalls.get(toolCall.toolCallId) ?? null) }
+          : pending);
       },
       onPermissionSettled: callbacks.onPermissionSettled,
     },
@@ -804,7 +809,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
         : notification.update;
       if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
         supervision.noteToolCall(update.kind);
-        if (update.sessionUpdate === "tool_call" && update.toolCallId) rememberToolCall(update.toolCallId);
+        if (update.sessionUpdate === "tool_call" && update.toolCallId) rememberToolCall(update);
       }
       const events = translator.translate(update);
       if (events.length) callbacks.onEvents(events);
@@ -878,7 +883,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
             if (typeof requestSessionId === "string") return requestSessionId === (sessionId || rejoiningSessionId);
             // No session named (a pooled process carries several): the
             // session whose tool call is asking is the one that answers.
-            return typeof toolCallId === "string" && seenToolCallIds.has(toolCallId);
+            return typeof toolCallId === "string" && seenToolCalls.has(toolCallId);
           },
         },
       ),

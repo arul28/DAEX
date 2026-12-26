@@ -107,6 +107,10 @@ type AgentCardBody =
     `allowForChat`: desktop and the iPhone strip draw only the choices and
     Deny, so no Allow goes out as a cancel. A host that knows the choices
     always sends `choices`, even empty; its absence marks an older host.
+    `providerMetadata.subjectText` replaces a file or tool subject's text: Cursor's
+    own question puts the path with its diff there, or the tool's arguments.
+    `approvalPlainWords` puts the same subject after Cursor's reason where no card
+    is drawn: a text message, `daex chat pending` and inbox, a parent agent.
     `summary` says what a command does in the provider's own words: Copilot's
     `commandSummary` of a long command, or the `description` an agent sent
     with its command (Claude, Copilot's `intention`, and ACP agents that send
@@ -191,9 +195,12 @@ type AgentCardBody =
 - accept = the primary button. decline = **Not now** or **Deny**. cancel = the
   card closed without an answer (timeout, turn end, crash, Stop).
 - **"Allow for this chat" is only offered in modes that ask** (full access
-  shows no approve card).
+  shows no approve card, except for control of the computer).
   - Shell and command tools: the scope is **the exact command**.
   - Other tools: the tool, labelled honestly, "Allow `<tool>` for this chat".
+  - Control of the computer (Devin's `computer` tool): the tool, labelled
+    "Allow for this chat", under the title "Devin wants to control apps on this
+    computer". It asks in every mode, full access too.
   - The grant semantics belong to the session-grant code; the card only draws
     `allowForChat.label`.
 

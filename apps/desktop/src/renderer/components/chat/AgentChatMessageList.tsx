@@ -2498,6 +2498,7 @@ function WorkingIndicator({
           >
             <ChatToolActivityDetails
               entries={toolEntries}
+              live
               onNavigateSuggestion={onNavigateSuggestion}
               onInsertDraft={onInsertDraft}
               onRevealChatTerminal={onRevealChatTerminal}

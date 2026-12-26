@@ -905,6 +905,64 @@ describe("Qwen's own Plan mode", () => {
   });
 });
 
+describe("Devin controlling the person's computer", () => {
+  it("asks in Full access, and remembers Allow for this chat for that tool only", async () => {
+    const agent = createMockAcpAgent({ agentCapabilities: { loadSession: true } });
+    const mode = { id: "mode", name: "Mode", type: "select", currentValue: "bypass", options: [{ value: "bypass", name: "Bypass" }] };
+    agent.on("session/new", () => ({ result: { sessionId: "devin-1", configOptions: [mode] } }));
+    for (const method of ["session/close", "session/set_config_option", "session/set_mode", "session/cancel"]) {
+      agent.on(method, () => ({ result: { configOptions: [mode] } }));
+    }
+    const answers: unknown[] = [];
+    // As 3000.18.13 sends it: the request says neither the tool nor what it does; the call before it does.
+    const useComputer = async (sessionId: string, toolCallId: string, title: string, rawInput: Record<string, unknown>) => {
+      agent.emitUpdate(sessionId, { sessionUpdate: "tool_call", toolCallId, title, kind: "execute", rawInput, _meta: { "cognition.ai/inferenceToolName": "computer" } });
+      answers.push(await agent.callClient("session/request_permission", {
+        sessionId,
+        toolCall: { toolCallId, _meta: { "cognition.ai/computerUsePermission": { access: "all_apps" } } },
+        options: [{ optionId: "allow_once", name: "Allow once", kind: "allow_once" }, { optionId: "reject_once", name: "Reject", kind: "reject_once" }],
+      }));
+    };
+    agent.on("session/prompt", async (params) => {
+      const { sessionId } = params as { sessionId: string };
+      await useComputer(sessionId, "c-1", "Type in Terminal", { action: "type", app: "Terminal", text: "Terminal" });
+      await useComputer(sessionId, "c-2", "Take screenshot", { action: "screenshot" });
+      await useComputer(sessionId, "c-3", "Left click in the screen", { action: "left_click", coordinate: [4, 5] });
+      return { result: { stopReason: "end_turn" } };
+    });
+    const pool = createAcpSessionPool();
+    const events: AgentChatEventEnvelope[] = [];
+    const { service } = createService({
+      onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+      acpSpawnOverride: () => agent.child,
+      acpSessionPool: pool,
+    });
+    try {
+      const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "devin", model: "swe", devinPermissionMode: "bypass" });
+      const cards = () => events.map(({ event }) => event as Record<string, any>).filter((event) => event.type === "approval_request");
+      const answer = async (card: number, decision: "accept_for_session" | "decline") => {
+        await vi.waitFor(() => expect(cards()).toHaveLength(card), { timeout: 10_000 });
+        await service.respondToInput({ sessionId, itemId: cards()[card - 1]!.itemId, decision });
+      };
+      const send = service.sendMessage({ sessionId, text: "use my computer" });
+      await answer(1, "decline");
+      await answer(2, "accept_for_session");
+      await vi.waitFor(() => expect(answers).toHaveLength(3), { timeout: 10_000 });
+      await send;
+      expect(cards()).toHaveLength(2);
+      expect(cards()[0]!.detail.request).toMatchObject({
+        title: "Devin wants to control apps on this computer",
+        description: "Type in Terminal\nText: Terminal",
+        providerMetadata: { agentCard: { body: { kind: "approve", allowForChat: { label: "Allow for this chat" } } } },
+      });
+      expect(answers).toEqual(["reject_once", "allow_once", "allow_once"].map((optionId) => ({ outcome: { outcome: "selected", optionId } })));
+    } finally {
+      await service.disposeAll();
+      pool.disposeAll("test teardown");
+    }
+  });
+});
+
 describe("OpenCode chats in plan mode", () => {
   // OpenCode's ask leaves out every `cd` and the folder of the call.
   it("runs a read without a card only when the whole tool call reads", async () => {

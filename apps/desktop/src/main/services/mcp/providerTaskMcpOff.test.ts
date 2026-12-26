@@ -49,7 +49,7 @@ describe("background provider homes", () => {
     for (const name of ["mcp_config.json", "mcp_config.local.json"]) fs.writeFileSync(path.join(home, name), "{}");
     const job = openProviderTaskMcpOff("devin", { XDG_CONFIG_HOME: configHome, APPDATA: configHome });
     const copy = path.join(job.env[process.platform === "win32" ? "APPDATA" : "XDG_CONFIG_HOME"], "devin");
-    expect(JSON.parse(fs.readFileSync(path.join(copy, "config.json"), "utf8"))).toEqual({ theme: "dark", read_config_from: { custom: true, cursor: false, windsurf: false, claude: false, opencode: false, vscode: false, zed: false } });
+    expect(JSON.parse(fs.readFileSync(path.join(copy, "config.json"), "utf8"))).toEqual({ theme: "dark", read_config_from: { custom: true, cursor: false, windsurf: false, claude: false, opencode: false, vscode: false, zed: false }, permissions: { ask: ["Computer(*)"] }, disabled_tools: ["computer"] });
     expect(JSON.parse(fs.readFileSync(path.join(copy, "config.local.json"), "utf8"))).toEqual({ model: "x" });
     for (const name of ["mcp_config.json", "mcp_config.local.json"]) expect(fs.existsSync(path.join(copy, name))).toBe(false);
     job.close();
