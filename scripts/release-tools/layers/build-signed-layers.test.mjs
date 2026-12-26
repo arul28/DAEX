@@ -263,6 +263,67 @@ test("signed desktop code + media and the brain pass the shipped verifier; patch
   fs.rmSync(scratch, { recursive: true, force: true });
 });
 
+test("concurrent GitHub history keeps signed bytes and distinguishes optional patch bases from required signatures", async (t) => {
+  const scratch = tempDir("daex-release-history-");
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const keys = keyPair();
+  const root = path.join(scratch, "repo");
+  const previousDir = path.join(scratch, "previous");
+  const build = (version, outDir, history) => {
+    makeFixture(root, { version, active: keys.spki, rendererText: version });
+    return buildSignedLayers({
+      root, tag: `v${version}`, outDir, signingKeyPem: keys.pem, requireSigning: true,
+      shellCompat: { ...SHELL_COMPAT, shellVersion: version }, createdAt: "2026-12-17T00:00:00.000Z", ...history,
+    });
+  };
+  // Build a known-good serial reference with more than one batch of signed
+  // manifests. Only the newest three betas and the stable become patch bases.
+  const serial = t.mock.method(process, "availableMemory", () => 0);
+  const releases = [];
+  for (const version of ["1.2.144", "1.2.145-beta.4", "1.2.145-beta.2", "1.2.145-beta.3", "1.2.145-beta.1"]) {
+    const tag = `v${version}`;
+    const { outputs } = await build(version, path.join(previousDir, tag), { previousDir: path.join(scratch, "empty") });
+    const assets = outputs.map((name) => ({ name, browser_download_url: `https://cdn.test/${tag}/${name}` }));
+    releases.push({ tag_name: tag, prerelease: version.includes("-"), assets });
+  }
+  const referenceDir = path.join(scratch, "serial");
+  const reference = await build("1.2.145-beta.5", referenceDir, { previousDir });
+  serial.mock.mockImplementation(() => 16 * 2 ** 30);
+  let missing = null;
+  let active = 0;
+  let peak = 0;
+  t.mock.method(globalThis, "fetch", async (url, { headers }) => {
+    const { hostname, pathname } = new URL(url);
+    if (hostname === "api.github.com") return Response.json(releases);
+    assert.ok(!headers.authorization, "release downloads use public assets");
+    const [name, tag] = pathname.split("/").reverse();
+    if (missing === `${tag}/${name}`) return new Response(null, { status: 404 });
+    peak = Math.max(peak, ++active);
+    // Let signatures complete before their indexes.
+    await Promise.resolve();
+    if (name === "layer-release.json") await Promise.resolve();
+    active--;
+    return new Response(fs.readFileSync(path.join(previousDir, tag, name)));
+  });
+  const out = path.join(scratch, "github");
+  const remote = () => build("1.2.145-beta.5", out, { previousFromGithub: true });
+  const actual = await remote();
+  assert.ok(peak > 1 && peak <= 8);
+  assert.deepEqual(actual.outputs, reference.outputs);
+  for (const name of reference.outputs) {
+    assert.deepEqual(fs.readFileSync(path.join(out, name)), fs.readFileSync(path.join(referenceDir, name)), name);
+  }
+  // A failed desktop base download leaves the brain patches untouched.
+  const newest = releases.find(({ tag_name }) => tag_name === "v1.2.145-beta.4");
+  missing = `${newest.tag_name}/${newest.assets.find(({ name }) => name.startsWith("layer-desktop-")).name}`;
+  const partial = await remote();
+  assert.equal(partial.release.desktop.patches.length, reference.release.desktop.patches.length - 1);
+  assert.deepEqual(partial.release.brain.patches, reference.release.brain.patches);
+  // A failed signature download outside the patch set must still fail.
+  missing = "v1.2.145-beta.1/layer-release.json.sig";
+  await assert.rejects(remote(), /Layer history check failed: .*answered HTTP 404/);
+});
+
 test("tar packing is deterministic and unpacking refuses traversal and links; zstd patches round-trip multi-MB tars", () => {
   const files = [
     { path: "dist/renderer/b.js", bytes: Buffer.from("b") },
