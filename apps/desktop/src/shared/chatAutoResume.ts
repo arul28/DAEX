@@ -299,7 +299,7 @@ export function sessionAutoContinueAtUsageLimit(
  * cost of getting it wrong is an armed row that survives real user activity and
  * later fires an unattended prompt into the chat.
  */
-export const HOST_ONLY_CHAT_METADATA_KEYS = ["scheduledWake", "usageLimitResume"] as const;
+export const HOST_ONLY_CHAT_METADATA_KEYS = ["scheduledWake", "queuedWake", "usageLimitResume"] as const;
 
 /**
  * Resume after an ADE update restart.

@@ -505,7 +505,7 @@ async function handleRestored(request: Request, env: CloudEnv, userId: string, m
 async function handleForget(env: CloudEnv, userId: string, machineKey: string, laneId: string): Promise<Response> {
   const row = await readRow(env, userId, machineKey, laneId);
   if (!row) return notFound();
-  const live = await env.DB.prepare("select 1 as n from cloud_computers where user_id = ? and machine_key = ? and deleted_at is null limit 1")
+  const live = await env.DB.prepare("select 1 as n from cloud_computers where user_id = ? and machine_key = ? and deleted_at is null and mac_delete_after_save_at is null limit 1")
     .bind(userId, machineKey).first<{ n: number }>();
   if (live) return fail("backup_computer_live", "This lane's computer still has its work. Delete the lane or its computer instead.", 409);
   if (!await deleteBackup(env, row)) return backupStays();
@@ -709,6 +709,7 @@ export async function routeLaneBackups(request: Request, url: URL, path: string,
  *   lane (`personDeletedLane`) and no other live computer holds the lane. A
  *   failed create, a cancelled launch, a move or a cleanup keeps them: the lane's
  *   earlier computer may be gone, and its backup is then the only copy.
+ * A computer whose own delete is owed (`owedDeletes.ts`) is no live one.
  */
 export async function deleteBackupsWithComputer(
   env: CloudEnv,
@@ -716,7 +717,7 @@ export async function deleteBackupsWithComputer(
   personDeletedLane: boolean,
 ): Promise<number> {
   const liveOther = async (column: "machine_key" | "lane_id", value: string) => Boolean(await env.DB.prepare(
-    `select 1 from cloud_computers where user_id = ? and ${column} = ? and instance_id <> ? and deleted_at is null limit 1`,
+    `select 1 from cloud_computers where user_id = ? and ${column} = ? and instance_id <> ? and deleted_at is null and mac_delete_after_save_at is null limit 1`,
   ).bind(computer.user_id, value, computer.instance_id).first());
   let removed = 0;
   if (computer.machine_key && !(await liveOther("machine_key", computer.machine_key))) {

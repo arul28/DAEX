@@ -44,6 +44,7 @@ export { cleanupLegacyBundledAdeSkillsForCli, inferAgentSkillsRootForCliEntry };
 import { isSourceCheckoutRuntimeModule } from "./runtimePackaging";
 import { brainReportsAsRelease } from "./sentry/brainBuild";
 import { machineTelemetryIdReader } from "../../desktop/src/main/services/analytics/machineTelemetryId";
+import { spawnTakeoverMark } from "../../desktop/src/shared/sessionSpawnNesting";
 import { resolveReleaseChannel } from "../../desktop/src/shared/packageChannel";
 import { BRAND } from "../../desktop/src/shared/brand";
 import { disabledProviderSet } from "../../desktop/src/shared/providerEnablement";
@@ -3942,6 +3943,7 @@ export async function createAdeRuntime(args: {
               return null;
             }
           },
+          historyGeneration: (sessionId) => agentChatService?.getChatLogState(sessionId)?.historyGeneration ?? null,
           readChatRow: async (sessionId) => {
             const row = sessionService.get(sessionId);
             if (!row) return null;
@@ -3991,7 +3993,7 @@ export async function createAdeRuntime(args: {
               // isn't known: left out, so the copy keeps what it has.
               parentChatId: summary ? summary.orchestrationParentSessionId ?? null : row.orchestrationParentSessionId || undefined,
               spawnKind: summary ? summary.spawnKind ?? null : row.spawnKind || undefined,
-              ...(summary ? { parentKnown: true } : {}),
+              ...(summary ? { parentKnown: true, ...spawnTakeoverMark(summary) } : {}),
               // The composer's settings (thinking level, Fast, access mode):
               // a client shows them while this computer rests.
               settings: cloudChatRowSettingsOf(summary),
@@ -4001,6 +4003,8 @@ export async function createAdeRuntime(args: {
               snoozedUntil: row.snoozedUntil ?? null,
               workGroup: redactedWorkGroup(row.workGroup, redactSecrets),
               lead: redactedSessionLead(row.lead, redactSecrets),
+              startedAt: row.startedAt || null,
+              statusNote: row.statusNote ? redactSecrets(row.statusNote) : null,
             };
           },
           // A settle a client made while this computer rested (ADE-325): the

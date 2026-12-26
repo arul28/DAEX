@@ -70,6 +70,7 @@ describe("pending input recovery", () => {
       expect(readPendingInputRecord([asked("item-1", question())], "item-404")).toEqual({
         request: null,
         resolvedAs: null,
+        timedOut: false,
       });
     });
   });

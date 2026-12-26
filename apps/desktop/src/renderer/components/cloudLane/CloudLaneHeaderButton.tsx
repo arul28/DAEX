@@ -695,7 +695,8 @@ export function keepLaneComputer(instanceId: string, name: string): Promise<void
   return keepCloudComputer(instanceId, `${name}'s computer`, "Send a message in the lane to keep it.");
 }
 
-async function sleepRunnerComputer(instanceId: string, targetPhrase: string, running: number, what: CloudSleepRunning = "chats", mac = false): Promise<void> {
+/** `running`: how many of its chats run now, or null when the window can't tell; it then asks too. */
+export async function sleepRunnerComputer(instanceId: string, targetPhrase: string, running: number | null, what: CloudSleepRunning = "chats", mac = false): Promise<void> {
   if (cloudLanePendingPower(instanceId)) return;
   if (!(await confirmCloudSleep(targetPhrase, running, what, mac))) return;
   const hold = holdCloudLanePendingPower(instanceId, "stopping");
@@ -715,7 +716,7 @@ async function sleepRunnerComputer(instanceId: string, targetPhrase: string, run
   refreshCloudMachines();
 }
 
-export async function sleepLaneComputer(instanceId: string, name: string, running: number, what: CloudSleepRunning = "chats", mac = false): Promise<void> {
+export async function sleepLaneComputer(instanceId: string, name: string, running: number | null, what: CloudSleepRunning = "chats", mac = false): Promise<void> {
   if (cloudLanePendingPower(instanceId)) return;
   if (!(await confirmCloudSleep(mac ? `${name}'s Mac` : `${name}'s computer`, running, what, mac))) return;
   const hold = holdCloudLanePendingPower(instanceId, "stopping");

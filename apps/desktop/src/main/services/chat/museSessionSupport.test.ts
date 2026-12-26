@@ -3,6 +3,7 @@ import type { ApprovalChoice, UserInputRequestParams } from "@muse-code/sdk/dist
 import type { AgentChatControlSubagentArgs } from "../../../shared/types";
 import {
   isAgentChatSubagentControlAction,
+  museAccessServeArgs,
   museAnswersFor,
   museChoiceForAnswer,
   museSubagentControlRequest,
@@ -48,6 +49,16 @@ function questionRequest(): UserInputRequestParams {
     ],
   };
 }
+
+describe("museAccessServeArgs", () => {
+  // Muse holds only shell commands for approval, so Plan and Read-only are safe
+  // only while its file and shell tools are off.
+  it("leaves Plan and Read-only no tool that writes", () => {
+    expect(museAccessServeArgs("denyUnmatched")).toEqual(["--disable-write", "--disable-shell"]);
+    expect(museAccessServeArgs("denyUnmatched", { forUserCommand: true })).toEqual(["--disable-write"]);
+    expect(museAccessServeArgs("promptUnmatched")).toEqual([]);
+  });
+});
 
 describe("museAnswersFor", () => {
   it("maps picked labels to selections and anything else to free text per question", () => {

@@ -611,6 +611,8 @@ struct CloudPhoneAccount: Decodable, Equatable {
     }
     let instanceId: String
     let name: String?
+    /// A computer a chat borrowed, as a sentence names it. An older server leaves it out.
+    let borrowed: String?
     let deletesAt: Double
     let laneName: String?
     let branch: String?
@@ -630,7 +632,7 @@ struct CloudPhoneAccount: Decodable, Equatable {
     let held: Held?
 
     private enum CodingKeys: String, CodingKey {
-      case instanceId, name, deletesAt, laneName, branch, idleDays, usualDays, bigDiskGb, timersDontCount, scout, ignoredFiles, held
+      case instanceId, name, borrowed, deletesAt, laneName, branch, idleDays, usualDays, bigDiskGb, timersDontCount, scout, ignoredFiles, held
     }
 
     init(from decoder: Decoder) throws {
@@ -638,6 +640,7 @@ struct CloudPhoneAccount: Decodable, Equatable {
       instanceId = try c.decode(String.self, forKey: .instanceId)
       deletesAt = try c.decode(Double.self, forKey: .deletesAt)
       name = c.lenient(String.self, forKey: .name)
+      borrowed = c.lenient(String.self, forKey: .borrowed)
       laneName = c.lenient(String.self, forKey: .laneName)
       branch = c.lenient(String.self, forKey: .branch)
       idleDays = c.lenient(Int.self, forKey: .idleDays)
@@ -651,6 +654,7 @@ struct CloudPhoneAccount: Decodable, Equatable {
 
     var displayName: String {
       if let laneName, !laneName.isEmpty { return laneName }
+      if let borrowed, !borrowed.isEmpty { return borrowed }
       if let name, !name.isEmpty { return name }
       return "Computer \(instanceId.prefix(6))"
     }

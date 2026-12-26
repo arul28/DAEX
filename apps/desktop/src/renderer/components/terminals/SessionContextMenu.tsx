@@ -1577,14 +1577,14 @@ function SessionContextMenuPanel({
               role="menuitemcheckbox"
               aria-checked={leadBackgroundShown}
               data-testid="session-menu-lead-background"
-              title="Show what the Lead does by itself between your messages: reports from its threads and quiet turns."
+              title="Show everything in this thread: the Lead's steps and thoughts, and reports from its threads."
               onClick={() => {
                 setLeadBackgroundActivityShown(session.id, !leadBackgroundShown);
                 onClose();
               }}
             >
               <MenuRowIcon icon={leadBackgroundShown ? EyeSlash : Eye} />
-              {leadBackgroundShown ? "Hide background activity" : "Show background activity"}
+              {leadBackgroundShown ? "Hide the steps" : "Show every step"}
             </button>
             {onSaveLeadAsScout ? (
               <button

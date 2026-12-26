@@ -15,10 +15,12 @@ import {
 } from "../../../shared/chatHistoryMerge";
 import { retainUnresolvedApprovalRequests } from "../../../shared/chatPendingInputRetention";
 import { messageAlignedSnapshotStart } from "../../../shared/chatSnapshotBoundary";
+import { dropSupersededSubagentProgress } from "../../../shared/chatSubagentProgressFold";
 import { steerNoticeResolvesSteer } from "../../../shared/steerOrder";
 import { isParentVisibleTranscriptEnvelope, isSteerDeliveringNotice } from "../../../shared/chatTranscript";
 import { isQueuedSteer } from "../../../shared/chatUserMessageStatus";
 import type { DerivedRuntimeState } from "./chatRuntimeState";
+import { pendingInputReceiptOf } from "./closedPendingInputs";
 
 // Older hosts may still return private rows. Keep the common streaming path
 // proportional to the append and preserve array identity for unchanged windows.
@@ -81,6 +83,18 @@ export const CHAT_HISTORY_PAGE_MAX_BYTES = 256 * 1024;
  * reader waiting at the top still gets the smaller page above.
  */
 export const CHAT_HISTORY_BACKFILL_PAGE_MAX_BYTES = 512 * 1024;
+/** The largest page for a pane its rows do not fill yet (`underfillPageBytes`). */
+const CHAT_HISTORY_UNDERFILL_PAGE_MAX_BYTES = 1024 * 1024;
+
+/**
+ * Page size of the nth page in a row for a pane that its rows do not fill. A
+ * long turn, or a Lead with its steps hidden, can hold little to draw per page:
+ * each next page is twice as large, so a sleeping computer or a far machine is
+ * asked a few times and not dozens.
+ */
+export function underfillPageBytes(pagesBefore: number): number {
+  return Math.min(CHAT_HISTORY_UNDERFILL_PAGE_MAX_BYTES, CHAT_HISTORY_PAGE_MAX_BYTES * 2 ** Math.min(pagesBefore, 8));
+}
 export const MAX_SELECTED_CHAT_SESSION_RESIDENT_EVENTS = 60_000;
 export const MAX_SELECTED_CHAT_SESSION_RESIDENT_BYTES = 32 * 1024 * 1024;
 export const MAX_BACKGROUND_CHAT_SESSION_EVENTS = 250;
@@ -214,6 +228,22 @@ export function residentChatEventBytes(events: AgentChatEventEnvelope[]): number
 }
 
 /**
+ * `retainUnresolvedApprovalRequests`, without a card whose receipt this app
+ * has read: the receipt can be in rows an earlier trim dropped. A card that a
+ * row only implied to be over stays: `resolvePendingInputs` hides it, and
+ * needs it when the host still names it as the open one.
+ */
+function retainOpenCards(
+  source: AgentChatEventEnvelope[],
+  windowed: AgentChatEventEnvelope[],
+): AgentChatEventEnvelope[] {
+  const retained = retainUnresolvedApprovalRequests(source, windowed);
+  if (retained.length === windowed.length) return retained;
+  const inWindow = new Set(windowed);
+  return retained.filter((entry) => inWindow.has(entry) || !pendingInputReceiptOf(entry));
+}
+
+/**
  * Keep the newest `maxEvents` (and at most `maxBytes`) — plus every
  * `approval_request` that has no receipt yet, wherever it falls.
  *
@@ -274,7 +304,7 @@ export function trimChatEventHistory(
   );
   if (start <= 0) return events;
   const sliced = events.slice(start);
-  const retained = retainUnresolvedApprovalRequests(events, sliced);
+  const retained = retainOpenCards(events, sliced);
   // A slice loses the live merge's deduplication marker. Restore it so the
   // first append after a trim also records its base and inherits the turn.
   const result = foldRepeatedAgentChatToolCalls(retained);
@@ -308,8 +338,51 @@ export function trimChatEventHistory(
 }
 
 /**
+ * `events` without superseded subagent progress, when they are over a budget
+ * and that alone frees a trim step of it; null otherwise. Progress draws
+ * nothing, so hours of a crew's reports must not push the conversation out of
+ * the window. A fold that frees less is refused: the next event would be over
+ * the budget again, and every event would cost a walk of the whole window.
+ */
+function withoutSupersededProgress(
+  events: AgentChatEventEnvelope[],
+  maxEvents: number,
+  maxBytes: number,
+): AgentChatEventEnvelope[] | null {
+  if (events.length <= maxEvents && residentChatEventBytes(events) <= maxBytes) return null;
+  const folded = dropSupersededSubagentProgress(events);
+  if (
+    folded === events
+    || folded.length > maxEvents - residentTrimStep(maxEvents)
+    || residentChatEventBytes(folded) > maxBytes - residentTrimStep(maxBytes)
+  ) return null;
+  // As after a trim: the next append records its base and inherits the turn.
+  const result = foldRepeatedAgentChatToolCalls(folded);
+  liveTurns.set(result, { value: liveTurnEdge(events) });
+  return result;
+}
+
+/**
+ * A window brought inside its budgets: superseded subagent progress goes
+ * first, and the oldest rows ({@link trimChatEventHistory}) only when that is
+ * not enough. `trimmedHead` says that rows left the head, so the paging
+ * position no longer fits.
+ */
+export function fitChatEventHistory(
+  events: AgentChatEventEnvelope[],
+  maxEvents: number,
+  maxBytes: number,
+): { events: AgentChatEventEnvelope[]; trimmedHead: boolean } {
+  const folded = withoutSupersededProgress(parentChatEvents(events), maxEvents, maxBytes);
+  if (folded) return { events: folded, trimmedHead: false };
+  const trimmed = trimChatEventHistory(events, maxEvents, maxBytes);
+  // The trim only removes rows, so a shorter list is a dropped head.
+  return { events: trimmed, trimmedHead: trimmed.length < events.length };
+}
+
+/**
  * The older-history cursor once a resident trim ({@link trimChatEventHistory})
- * turned `untrimmed` into `trimmed`. A cursor names the transcript position
+ * dropped rows from the head. A cursor names the transcript position
  * just above the oldest row held. A trim that dropped rows from the head left
  * them below that position, so paging on from it skipped every one (thousands,
  * once a long chat was cut to the background window), and a 0 ("the whole
@@ -318,13 +391,8 @@ export function trimChatEventHistory(
  * (`loadOlderHistory`), and the page merge drops what that re-read finds
  * already on screen ({@link prependOlderChatHistoryPage}).
  */
-export function olderHistoryCursorAfterTrim(
-  untrimmed: readonly AgentChatEventEnvelope[],
-  trimmed: readonly AgentChatEventEnvelope[],
-  cursor: number | null,
-): number | null {
-  // The trim only removes rows, so a shorter list is a dropped head.
-  return trimmed.length < untrimmed.length ? null : cursor;
+export function olderHistoryCursorAfterTrim(trimmedHead: boolean, cursor: number | null): number | null {
+  return trimmedHead ? null : cursor;
 }
 
 function trimChatEventHistoryFromStart(
@@ -334,7 +402,7 @@ function trimChatEventHistoryFromStart(
 ): AgentChatEventEnvelope[] {
   const countEnd = Math.min(events.length, maxEvents);
   if (!Number.isFinite(maxBytes)) {
-    return countEnd < events.length ? retainUnresolvedApprovalRequests(events, events.slice(0, countEnd)) : events;
+    return countEnd < events.length ? retainOpenCards(events, events.slice(0, countEnd)) : events;
   }
   let estimatedBytes = 0;
   let byteEnd = 0;
@@ -345,7 +413,7 @@ function trimChatEventHistoryFromStart(
     byteEnd = index + 1;
   }
   const end = Math.min(countEnd, byteEnd);
-  return end < events.length ? retainUnresolvedApprovalRequests(events, events.slice(0, end)) : events;
+  return end < events.length ? retainOpenCards(events, events.slice(0, end)) : events;
 }
 
 /**
@@ -612,7 +680,8 @@ export function mergeOlderChatHistoryPageWithCap(args: {
   /** After a capped merge: the time of the oldest row it dropped (`olderPageMayDrop`). */
   droppedFrom: string | null;
 } {
-  const merged = prependOlderChatHistoryPage(args.older, args.existing, args.dedupeAll);
+  const joined = prependOlderChatHistoryPage(args.older, args.existing, args.dedupeAll);
+  const merged = args.maxBytes == null ? joined : withoutSupersededProgress(joined, args.maxEvents, args.maxBytes) ?? joined;
   const events = trimChatEventHistoryFromStart(merged, args.maxEvents, args.maxBytes);
   const hitResidentCap = events.length < merged.length;
   const kept = hitResidentCap ? new Set(events) : null;
@@ -677,7 +746,7 @@ export function newerHistoryCursorAfterTailTrim(
 /** A host's answer to `aroundSequence` or `afterOffset`. */
 export type ChatHistoryWindowPage = Pick<
   AgentChatEventHistoryPage,
-  "events" | "startOffset" | "hasMore" | "envelopeStartOffsets"
+  "events" | "startOffset" | "hasMore" | "envelopeStartOffsets" | "historyGeneration"
 > & { endOffset: number; hasNewer: boolean };
 
 /** The page answers the window or newer request it was sent for (a host before them omits `endOffset`). */
@@ -778,6 +847,26 @@ export function planChatHistoryWindowJump(args: {
 }
 
 /**
+ * Where a window goes on after the host rewrote the file: the newest row it
+ * holds without a gap before it. A request nobody answered is held past the
+ * window's end, so it does not count.
+ */
+export function newestWindowSequence(held: readonly AgentChatEventEnvelope[]): number | null {
+  for (let index = held.length - 1; index >= 0; index -= 1) {
+    const { event, sequence } = held[index]!;
+    if (typeof sequence === "number" && event.type !== "approval_request" && event.type !== "structured_question") return sequence;
+  }
+  return null;
+}
+
+/** The page's rows after the one with `sequence`. A row without a sequence goes with its neighbors. */
+export function chatHistoryPageAfterSequence(page: ChatHistoryWindowPage, sequence: number): ChatHistoryWindowPage {
+  let first = page.events.length;
+  while (first > 0 && !((page.events[first - 1]!.sequence ?? Number.POSITIVE_INFINITY) <= sequence)) first -= 1;
+  return { ...page, events: page.events.slice(first), envelopeStartOffsets: page.envelopeStartOffsets?.slice(first) };
+}
+
+/**
  * A newer page appended below a detached window (`afterOffset`). The live
  * merge places it, so a tool call sent twice across the seam folds as it does
  * live. While more is left, the window keeps its newest rows within the caps
@@ -856,6 +945,8 @@ export function detachedLiveBufferSeed(
       case "tool_result":
       case "command":
       case "file_change":
+      // A timed-out card stays listed after its receipt, which is what says so.
+      case "pending_input_resolved":
         if (pendingItemIds.has(event.itemId)) keep.add(index);
         break;
       case "done":
@@ -1268,9 +1359,7 @@ export function settleChatHistoryRead(args: {
   windowFull: boolean;
 } {
   const { existing } = args;
-  const events = trimChatEventHistory(args.untrimmed, args.maxEvents, args.maxBytes);
-  // The trim only removes rows: a shorter list dropped the head.
-  const trimmedHead = events.length < args.untrimmed.length;
+  const { events, trimmedHead } = fitChatEventHistory(args.untrimmed, args.maxEvents, args.maxBytes);
   // The oldest real rows, past the unanswered cards every trim keeps ahead
   // of them (a card kept at [0] says nothing about the rows after it).
   const existingBound = olderPageBound(existing);
@@ -1291,7 +1380,8 @@ export function settleChatHistoryRead(args: {
       currentCursor: args.currentCursor,
       snapshotEvents: args.snapshot.events,
       existingEvents: existing,
-      mergedEvents: events,
+      // Progress folded out of the window moves no position.
+      mergedEvents: trimmedHead ? events : args.untrimmed,
       detached: args.detached,
       trimmedHead,
     })

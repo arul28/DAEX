@@ -105,6 +105,8 @@ export type SearchServiceDeps = {
   cacheDir: string;
   transcriptsDir: string;
   chatTranscriptsDir: string;
+  /** A chat's history generation, which each rewrite of its transcript raises; null when not known. */
+  chatHistoryGeneration?: (sessionId: string) => number | null;
   logger?: Logger | null;
   repoSlug?: () => Promise<{ owner: string; name: string } | null>;
   /** This computer and project, so a result's chat link opens here from any computer. Never throws. */
@@ -655,6 +657,8 @@ export function createSearchService(deps: SearchServiceDeps) {
     path?: string;
     mtimeMs?: number;
     compressedSize?: number;
+    /** The chat's history generation the cursor is a place in; absent means 1. */
+    history?: number;
     metaHash?: string;
     metaUpdatedAt?: string;
   };
@@ -866,11 +870,22 @@ export function createSearchService(deps: SearchServiceDeps) {
       let metaDirty = priorState?.metaHash !== metaFields.metaHash;
       let metaTimestampDirty = !metaDirty && priorState?.metaUpdatedAt !== metaFields.updatedAt;
       let pendingResetBeforeFirstWrite = false;
+      const priorHistory = priorState?.history ?? 1;
+      const history = kind === "chat" ? deps.chatHistoryGeneration?.(session.id) ?? priorHistory : 1;
+      const sameArchive = filePath?.endsWith(".gz") === true && priorState?.path === filePath;
+      if (history !== priorHistory && source.cursor > 0 && !sameArchive) {
+        // The transcript was rewritten: the cursor is no place in it any more. An archive never is.
+        withTransaction(() => {
+          deleteDocsWhere("session_id = ? AND kind = ? AND doc_id NOT LIKE '%:meta'", [session.id, kind]);
+        });
+        source = { exists: source.exists, cursor: 0, docSeq: 0, state: null };
+      }
 
       const withMetaFields = (
         extra: Omit<SessionSourceState, "metaHash" | "metaUpdatedAt"> = {}
       ): SessionSourceState => ({
         ...extra,
+        ...(history > 1 ? { history } : {}),
         metaHash: metaFields.metaHash,
         metaUpdatedAt: metaFields.updatedAt,
       });

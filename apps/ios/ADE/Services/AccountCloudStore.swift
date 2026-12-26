@@ -441,12 +441,12 @@ final class AccountCloudStore: ObservableObject {
   }
 
   /// "Delete anyway" for a computer the idle cleanup kept after a failed save:
-  /// deleted (its lane kept when it has one), then the computer lists read
-  /// again. Nil when it worked, else the sentence to show.
+  /// deleted, then the computer lists read again. Its lane stays, or with no
+  /// lane its saved chats do. Nil when it worked, else the sentence to show.
   func deleteHeld(instanceId: String, keepLane: Bool, using sync: SyncService) async -> String? {
     guard let client = await sync.cloudServerClient() else { return sync.cloudSignInProblem("delete this computer") }
     do {
-      guard try await client.deleteInstanceConfirmed(instanceId, keepLane: keepLane) else { return "Try again in a moment." }
+      guard try await client.deleteInstanceConfirmed(instanceId, keepLane: keepLane, keepChats: !keepLane) else { return "Try again in a moment." }
       accountCloudLog.notice("cloud_store delete_held=done")
       CloudLaneActions.shared.deleted(instanceId: instanceId)
       await sync.refreshCloudServerInstances()

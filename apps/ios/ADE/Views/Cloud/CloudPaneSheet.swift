@@ -747,7 +747,7 @@ final class CloudPaneStore: ObservableObject {
   /// delete, since the server refuses to keep a lane it doesn't have.
   func deleteHeld(_ machine: CloudPhoneMachine, words: CloudIdleHeldWords) async {
     await act(on: machine, title: words.deletedTitle, gone: true) { client in
-      guard try await client.deleteInstanceConfirmed(machine.instanceId, keepLane: words.hasLane) else {
+      guard try await client.deleteInstanceConfirmed(machine.instanceId, keepLane: words.hasLane, keepChats: !words.hasLane) else {
         return CloudComputerOutcome(ok: false, message: "Try again in a moment.")
       }
       return words.deletedDetail.map { CloudComputerOutcome(ok: true, message: $0) }
