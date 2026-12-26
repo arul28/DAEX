@@ -55,6 +55,10 @@ jobs:
           # The PR merge commit and its base parent.
           fetch-depth: 2
           persist-credentials: false
+          # Pushes run every check and only need scripts/ci. Keep the full
+          # checkout on PRs and dispatches. Files missing from disk would
+          # disappear from the import graph and could silently skip tests.
+          sparse-checkout: ${{ github.event_name == 'push' && 'scripts/ci' || '' }}
       # The runner image's own Node: the script uses only node: built-ins.
       - name: Pick the checks this change needs
         id: scope
@@ -840,6 +844,11 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
+          # The gate compares commit trees, including paths outside this checkout.
+          sparse-checkout: |
+            scripts/ci
+            apps/desktop/scripts
+            apps/desktop/native/ADEDesktopDriverLinux
 
       # A push to main always builds it. A pull request and a dispatch on a
       # pins/* branch build it only when their diff touches it; any other
@@ -927,6 +936,12 @@ jobs:
         if: matrix.platform != 'none'
         with:
           persist-credentials: false
+          # The Windows music host embeds build/icon.ico. Cone mode includes
+          # the parent package.json files for npm run.
+          sparse-checkout: |
+            apps/desktop/build
+            apps/desktop/scripts
+            apps/desktop/native
 
       - uses: actions/setup-node@v7
         if: matrix.platform != 'none'
