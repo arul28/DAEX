@@ -53,6 +53,7 @@ import {
 import { commandExistsCached, prewarmCommandExists } from "../ai/utils";
 import { readArtifactByteRange } from "./artifactByteRange";
 import { AdeExpectedError, expectedErrorKind } from "../../../shared/expectedError";
+import { CHANGED_WHILE_ASLEEP_MESSAGE } from "../../../shared/chatActionsGuard";
 import { createComputerUseArtifactPath, getLocalComputerUseCapabilities, toProjectArtifactUri } from "./localComputerUse";
 import { isStreamableArtifactFile, knownArtifactMimeType } from "./artifactStreamProtocol";
 import {
@@ -1188,6 +1189,12 @@ export function createComputerUseArtifactBrokerService(args: {
       const record = readArtifactById(artifactId);
       if (!record) {
         missing.push(artifactId);
+        continue;
+      }
+      const expectedUri = args.expectedUris?.[artifactId];
+      if ((expectedUri !== undefined && record.uri !== expectedUri)
+        || (args.onlyIfBroken === true && resolveAvailability(record) === "available")) {
+        failed.push({ artifactId, reason: CHANGED_WHILE_ASLEEP_MESSAGE });
         continue;
       }
       // Read the owners before the rows go, so the delete can be announced to

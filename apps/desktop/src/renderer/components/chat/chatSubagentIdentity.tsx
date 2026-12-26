@@ -9,6 +9,7 @@ import {
   GitBranch,
   Globe,
   MagnifyingGlass,
+  Pause,
   ShieldCheck,
   Sparkle,
   Square,
@@ -213,7 +214,7 @@ export function ChatSubagentGlyph({
 }) {
   const ink = toneText(color);
   const isRunning = status === "running";
-  const dimmed = status === "completed" || status === "stopped" || status === "standby" || status === "paused";
+  const dimmed = status === "completed" || status === "stopped" || status === "standby" || status === "paused" || status === "last_seen_running";
   const resolvedBotId = resolveSubagentBotId(botId, id);
   const RoleIcon = !resolvedBotId && !spawnedChat ? subagentRoleIcon(agentType) : null;
   const knownProvider = resolveKnownSubagentProvider(provider);
@@ -317,6 +318,15 @@ export function ChatSubagentGlyph({
           className="absolute -bottom-0.5 -right-0.5 flex items-center justify-center rounded-full bg-zinc-500 text-white ring-[1.5px] ring-[color:var(--color-bg,#0c0b10)]"
         >
           <Square size={Math.max(5, badgeIconSize - 1)} weight="fill" />
+        </span>
+      ) : null}
+      {status === "paused" ? (
+        <span
+          aria-hidden
+          style={{ width: badgeBoxSize, height: badgeBoxSize }}
+          className="absolute -bottom-0.5 -right-0.5 flex items-center justify-center rounded-full bg-amber-500/90 text-white ring-[1.5px] ring-[color:var(--color-bg,#0c0b10)]"
+        >
+          <Pause size={Math.max(5, badgeIconSize - 1)} weight="fill" />
         </span>
       ) : null}
     </span>
