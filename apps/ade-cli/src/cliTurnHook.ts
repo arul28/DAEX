@@ -5,6 +5,7 @@ import {
   claudeHookPayloadSummary,
   claudeHookReadsTranscriptGoal,
   claudeTranscriptGoalSummary,
+  cliHookConversationSummary,
 } from "../../desktop/src/main/services/pty/cliTurnSignals";
 import {
   CLAUDE_WORKTREE_CREATE_GUARD_HOOK_MODE,
@@ -80,7 +81,7 @@ function parsePayload(raw: string): Record<string, unknown> | null {
     const event = pick("hook_event_name");
     if (!event) return null;
     const payload: Record<string, unknown> = { hook_event_name: event };
-    for (const key of ["prompt_id", "turn_id", "notification_type", "tool_name", "agent_id", "agent_type", "transcript_path"]) {
+    for (const key of ["session_id", "prompt_id", "turn_id", "notification_type", "tool_name", "agent_id", "agent_type", "transcript_path"]) {
       const value = pick(key);
       if (!value) continue;
       // A path's backslashes are JSON escapes here.
@@ -118,6 +119,32 @@ function readTranscriptGoal(payload: Record<string, unknown>): Record<string, st
     return claudeTranscriptGoalSummary(lines);
   } catch {
     return {};
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Already closed.
+      }
+    }
+  }
+}
+
+/** A rollout's first record holds Codex's whole instructions, so it can be long. */
+const CODEX_SESSION_META_LIMIT_BYTES = 2 * 1024 * 1024;
+
+/** The first record of the rollout a Codex hook names, or null when it cannot be read. */
+function readCodexSessionMeta(payload: Record<string, unknown>): unknown {
+  const rolloutPath = typeof payload.transcript_path === "string" ? payload.transcript_path.trim() : "";
+  if (!rolloutPath.endsWith(".jsonl")) return null;
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(rolloutPath, "r");
+    const buffer = Buffer.alloc(Math.min(fs.fstatSync(fd).size, CODEX_SESSION_META_LIMIT_BYTES));
+    const read = fs.readSync(fd, buffer, 0, buffer.length, 0);
+    return JSON.parse(buffer.subarray(0, read).toString("utf8").split("\n", 1)[0] ?? "") as unknown;
+  } catch {
+    return null;
   } finally {
     if (fd !== null) {
       try {
@@ -185,6 +212,13 @@ export async function runCliTurnHook(argv: string[], runCli: RunCli): Promise<nu
     // A goal the person approved inside Claude's TUI fires no hook; its
     // transcript has it (`claudeTranscriptGoalSummary`).
     if (provider === "claude" && claudeHookReadsTranscriptGoal(summary)) Object.assign(summary, readTranscriptGoal(payload));
+    Object.assign(summary, cliHookConversationSummary({
+      provider,
+      payload,
+      env: process.env,
+      hookStartedAtMs: performance.timeOrigin,
+      readCodexSessionMeta: () => readCodexSessionMeta(payload),
+    }));
     let timer: ReturnType<typeof setTimeout> | null = null;
     await Promise.race([
       runCli([

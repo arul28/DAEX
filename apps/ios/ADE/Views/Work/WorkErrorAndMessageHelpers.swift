@@ -2355,6 +2355,9 @@ func workReadAgentCard(detail: String?) -> WorkAgentCardModel? {
       model.choiceQuestionId = optionalString(body["choiceQuestionId"])
     }
     model.denyNote = workBoolValue(body["denyNote"]) == true
+    if let about = body["about"] as? [String: Any], let kind = optionalString(about["kind"]) {
+      model.about = WorkApprovalAbout(kind: WorkApprovalAbout.Kind(rawValue: kind) ?? .agent, label: optionalString(about["label"]))
+    }
     if let summary = body["summary"] as? [String: Any],
        let label = optionalString(summary["label"]),
        let text = optionalString(summary["text"]) {

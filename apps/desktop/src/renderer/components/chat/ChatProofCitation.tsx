@@ -27,7 +27,7 @@ import {
 import { useChatPaneScope } from "./agentChatApi";
 import { withChatPin } from "./chatMachinePin";
 import { BRAND } from "../../../shared/brand";
-import { SavedProofPicture, useSavedChatProof } from "./SavedChatProof";
+import { SavedProofPicture, useHelperSavedProof, useSavedChatProof } from "./SavedChatProof";
 import { useProofFileSource } from "./proofFileSource";
 import { runFileCopy } from "../files/v2/fileTransfer";
 
@@ -351,14 +351,22 @@ export function CitedProofSlot({ artifactId, caption, compact, fallback, renderN
   const saved = useSavedChatProof(artifactId, fallback == null);
   const savedShown = saved.status === "ready" && !(saved.proof.source === "video" && reach == null);
   const state = useCitedProofArtifact(artifactId, !(saved.status === "loading" || savedShown));
+  // Neither has it: a chat this one started may have made it, on another computer (a Lead's helper).
+  const ownMissed = saved.status !== "ready" && (state.status === "missing" || state.status === "unreadable");
+  const helper = useHelperSavedProof(artifactId, fallback == null && ownMissed);
   if (fallback != null && state.status !== "ready") return <>{fallback}</>;
-  // Shown first, or (a video while the computer is awake) when the live read failed.
-  if (saved.status === "ready" && (savedShown || state.status === "unreadable")) {
-    const label = caption?.trim() || (saved.proof.source === "video" ? "Video proof" : "Proof");
+  // Shown first, or (a video while the computer is awake) when the live read has nothing.
+  const shown = saved.status === "ready" && (savedShown || state.status === "unreadable" || state.status === "missing")
+    ? saved.proof
+    : helper.status === "ready" ? helper.proof : null;
+  if (shown) {
+    // The account also answers from the project's other chats: a video the chat's own computer doesn't know is one of theirs.
+    const fromHelper = helper.status === "ready" || state.status === "missing";
+    const label = caption?.trim() || (shown.source === "video" ? "Video proof" : "Proof");
     const retry = state.status === "unreadable" ? state.retry : () => undefined;
     // Marked as the live picture is, so Comment works on it too; it has no file path to attach.
     const mediaAttributes = threadMediaAttributes({
-      kind: saved.proof.source === "video" ? "video" : "image",
+      kind: shown.source === "video" ? "video" : "image",
       source: `ade-proof://${artifactId}`,
       label,
       attachPath: null,
@@ -366,10 +374,11 @@ export function CitedProofSlot({ artifactId, caption, compact, fallback, renderN
     return (
       <span data-proof-citation={artifactId} className="block min-w-0" {...mediaAttributes}>
         <SavedProofPicture
-          proof={saved.proof}
+          proof={shown}
           label={label}
           compact={compact}
-          onWake={reach === "asleep" || reach === "waking" ? () => void machine.wakeThen(retry, { pressed: true }) : reach == null && state.status === "unreadable" ? retry : null}
+          fromHelper={fromHelper}
+          onWake={fromHelper ? null : reach === "asleep" || reach === "waking" ? () => void machine.wakeThen(retry, { pressed: true }) : reach == null && state.status === "unreadable" ? retry : null}
         />
         {caption?.trim() ? (
           <span className="mt-1.5 block min-w-0 font-sans text-[length:calc(var(--chat-font-size)*11.5/14)] not-italic leading-5 text-fg/70">
@@ -387,7 +396,7 @@ export function CitedProofSlot({ artifactId, caption, compact, fallback, renderN
       </CitationPlaceholder>
     );
   }
-  if (state.status === "loading") {
+  if (state.status === "loading" || helper.status === "loading") {
     return (
       <CitationPlaceholder>
         <SpinnerGap size={14} className="animate-spin" aria-hidden />

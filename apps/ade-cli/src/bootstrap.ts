@@ -426,7 +426,7 @@ import { isAtOwnPlace, resolveDefaultAdeHome, resolveProjectAdeDir } from "../..
 import { redactSecrets, sha256Hex } from "../../desktop/src/main/services/shared/utils";
 import { redactedSessionLead } from "../../desktop/src/shared/lead";
 import { redactedWorkGroup } from "../../desktop/src/shared/workGroups";
-import { cloudChatStoppedForRest, createCloudChatUploader } from "./services/cloudChats/cloudChatUploader";
+import { cloudChatStoppedForRest, createCloudChatUploader, noteCloudChatPublishedProof } from "./services/cloudChats/cloudChatUploader";
 import { cloudDeleteFreezeRefusal } from "./services/power/cloudDeleteFreeze";
 import { SAVED_CHAT_STOPPED_STATUS, SAVED_CHAT_WAITING_STATUS, cloudChatRowSettingsOf, cloudLaneColorOf } from "../../desktop/src/shared/cloudSavedChats";
 import { noteAccountLanesChanged } from "./services/account/accountLaneIndexPublisher";
@@ -2765,9 +2765,15 @@ export async function createAdeRuntime(args: {
       onEvent: (event) => {
         pushEvent("runtime", { type: "computer_use_event", event });
         // DAEX MCP Events: a picture or video filed in a chat is `chat.proof` (the hub keeps only chat-owned proof).
-        if (event.type !== "artifact-ingested") return;
+        const ingested = event.type === "artifact-ingested";
+        // Posted to a pull request: its chat's saved copy on the account gets it too.
+        const posted = event.type === "artifact-linked" && event.owner?.kind === "github_pr" && cloudChatUploaderRef.current != null;
+        if (!ingested && !posted) return;
         const [artifact] = computerUseArtifactBrokerService.listArtifacts({ artifactId: event.artifactId, limit: 1 });
-        if (artifact) noteChatProofForMcp(mcpProjectId, artifact);
+        if (artifact && ingested) noteChatProofForMcp(mcpProjectId, artifact);
+        for (const link of posted ? artifact?.links ?? [] : []) {
+          if (link.ownerKind === "chat_session") noteCloudChatPublishedProof(link.ownerId);
+        }
       },
     });
     /**

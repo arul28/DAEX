@@ -106,7 +106,7 @@ Pins: `apps/ade-cli/scripts/pins/<tool>.json`.
 | grok | 1.0.116 | 1.0.92 | 1.0.116 (Linux x64, signed in): handshake identical to 1.0.92 apart from the version, the per-run ids and the default model, `session/new`, an Ask turn that asked before `rm`, a model picked for a terminal or a chat leaving the saved default alone. 1.0.92 (2026-11-28): handshake, live turns (image, write, delete), permissions (write and execute), Claude-settings kill switch, close | 2026-12-26 |
 | qwen | 0.32.0 | 0.29.10 | 0.32.0 (linux-x64, no login): handshake as 0.29.10 plus session close, delete and fork and `_meta.automaticMemory` (fixture re-captured), the same unauthenticated `session/new` error, no npm registry request with DAEX's system-defaults file (a run without it made one), the `tools.executionSandbox` and `security.auth.enforcedType` refusals (the off-Linux one with a faked platform). With a stub model server: `session/new` with a stdio MCP server, mode change, turns with a shell command, resume and load of a 0.29.10 session, and a terminal launch; no turn on a real model. 0.28.7 (2026-11-28): config options, resume/load of a 0.25.0 session, cancel, close, fork, stdio MCP injection; no live turn | 2026-12-26 |
 | kimi | 2.10.0 | 2.8.1 | 2.10.0 (Linux x64, no login, stub model server): failed, cancelled, bad-key and normal turns, `--prompt=<text>`, the trust dialog; fixture captured from it. 2.8.1 (2026-11-28): handshake, config options, fork/close/resume/load across 2.3.1↔2.8.1 homes, stdio MCP injection (API-key provider on a dead loopback endpoint); no login, no live turn | 2026-12-26 |
-| devin | 3000.17.16 | 3000.15.14 | 3000.17.16 (Linux x64): `--version` and both help pages only. 3000.15.14 (2026-11-28): handshake, methods without a prompt, set mode, unauthenticated prompt (auth error), signed-in session new/close/delete, each of the five chat modes set and read back, one Ask turn refusing an edit, terminal modes (`--permission-mode` footers, Normal asking before a write, `/ask`, `/plan`); no other signed-in chat turn | 2026-12-26 |
+| devin | 3000.18.13 | 3000.15.14 | 3000.18.13 (Linux x64, signed in): `--version` and both help pages, handshake, live Bypass turns with the `computer` tool (ask, allow, deny, subagents), a terminal, `devin -p`. 3000.15.14 (2026-11-28): handshake, methods without a prompt, set mode, unauthenticated prompt (auth error), signed-in session new/close/delete, each of the five chat modes set and read back, one Ask turn refusing an edit, terminal modes (`--permission-mode` footers, Normal asking before a write, `/ask`, `/plan`); no other signed-in chat turn | 2026-12-26 |
 | antigravity | 1.6.4 | 1.5.32 | 1.6.4 (Linux x64, signed in): handshake identical to 1.5.32 apart from the version (fixture updated), `session/new`, the model list, an Ask turn that asked before a command, the update switch, the terminal's mode line without Auto; no terminal turn. 1.5.32 (2026-12-16): signed-in edit, command, subagent, steer and `/usage`, resume/load of an empty session, the terminal's trust dialog. 1.5.19: handshake, signed-in turns (edit and command permissions, a subagent, a background and a daemon command, a large read, a stdio MCP tool, cancel, an API error), usage, terminal modes ([antigravity-provider.md](antigravity-provider.md)) | 2026-12-26 |
 
 ## Architecture
@@ -430,7 +430,8 @@ Checks:
 
 ## Devin (`devin acp`, preview)
 
-- Spawn: `devin acp --process-model in-process [--model <name>]` (`--model` is
+- Spawn: `devin --config <DAEX's copy> acp --process-model in-process
+  [--model <name>]` (`--config` goes before `acp`; `--model` is
   the server-wide default; the session `model` option overrides). `devin acp
   --cloud` is the separate `devinCloud.ts` dialect (options `repos`,
   `devin_version`, `platform`; load-only rejoin; unverified here).
@@ -441,6 +442,32 @@ Checks:
   closing a chat would not end its session. Chats, terminals (`cliLaunch.ts`,
   launch and resume) and `devin -p` tasks (`pinnedCliTaskRunners.ts`) all pass
   it. A signed-in account checked on 2026-11-28 defaulted to in-process.
+- **Control of the computer always asks.** Since 3000.18 Devin has a
+  `computer` tool that sees the person's screen and uses their mouse and
+  keyboard, and in Bypass it runs with no question. The ask rule `Computer(*)`
+  in the user layer of Devin's config stops that in every mode. `--config`
+  replaces the person's `config.json`, so `ai/devinAskFirstConfig.ts` writes a
+  private copy of it plus the rule
+  (`<machine ADE home>/devin-config/<hash>/config.json`, 0600) before each
+  launch, reads it back, and starts no Devin when that fails: with a missing or
+  broken file Devin would run the tool unasked. The person's file is only read;
+  a `deny` of theirs is kept, an `allow` for this tool is left out of the copy,
+  and settings that Devin saves into the copy (theme, setup done) stay.
+  - Chats: the request (`_meta["cognition.ai/computerUsePermission"]`) names
+    neither the tool nor what it does, so the session adds that from the
+    `tool_call` before it (`permissionCall`, `devinComputerUse.ts`). No
+    automatic allow answers it: not Full access, not a host policy, not the
+    reads of plan mode. Devin offers only a one-time allow; DAEX remembers
+    "Allow for this chat" for this tool (`acpSessionGrantFor`), until the chat
+    ends, the person restarts its agent, or DAEX restarts.
+  - Terminals (`withDevinAskFirst` in `cliLaunchArgs.ts`): Devin shows its own
+    question. A command with its own `--config` is refused, because Devin takes
+    only one. `devin auth`, `mcp`, `setup` and the like run without the copy, so
+    they save into the person's own files.
+  - `devin -p` tasks have no such tool (`disabled_tools: ["computer"]`).
+  - Not covered: a `PermissionRequest` hook of the person's own that approves
+    everything answers before Devin asks. Devin Cloud (`acp --cloud`) works on
+    its own computer.
 - Verified on 3000.15.14 (Windows x64, 2026-11-28; first on 3000.11.3, macOS
   arm64): `initialize` `agentInfo` is `affogato` 3000.15.14 (3000.11.3 said
   `0.0.0-dev`); `fixtures/devin.initialize.json` is that handshake. Beyond one

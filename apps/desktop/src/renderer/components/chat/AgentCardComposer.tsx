@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { Trash } from "@phosphor-icons/react";
 import type { AgentChatApprovalDecision, OpenProjectBinding, PendingInputRequest } from "../../../shared/types";
 import { AGENT_CARD_LABELS, type AgentCardV1 } from "../../../shared/agentCard";
+import type { ApprovalAboutKind } from "../../../shared/approvalAbout";
 import { readNativeInputCard } from "../../../shared/nativeInputCards";
 import { mcpCatalogueEntry } from "../../../shared/mcpCatalogue";
 import { PublishProjectCard } from "./PublishProjectCard";
@@ -8,8 +10,8 @@ import { redactCommandLine } from "../../../shared/secretRedaction";
 import { openUrlInAdeBrowser } from "../../lib/openExternal";
 import { ApprovalText } from "./ApprovalText";
 import { approvalDescriptionText, approvalDetailIsRedundant, approvalRequestDetail, type ApprovalRequestDetail } from "./approvalRequestDetail";
-import { PromptCard, PromptCardChip, usePromptCardAsker } from "./PromptCard";
-import { McpTile, PlugArt } from "./promptCardArt";
+import { agentCardColors, PromptCard, PromptCardChip, usePromptCardAsker } from "./PromptCard";
+import { ApprovalArt, McpTile, PlugArt } from "./promptCardArt";
 import {
   CardActionRow,
   CardError,
@@ -18,6 +20,9 @@ import {
   type CardAction,
   useCardAsker,
 } from "./composerCardParts";
+
+/** Each kind of ask has its own piece of the sky. A delete has the night above the clouds. */
+const APPROVAL_SKY: Record<ApprovalAboutKind, string> = { command: "60% 78%", delete: "50% 0%", edit: "25% 84%", read: "10% 76%", folder: "85% 80%", web: "75% 86%", app: "40% 74%", screen: "95% 78%", agent: "50% 82%" };
 
 /**
  * An agent's ask in the composer's place, drawn from its agentCard
@@ -134,14 +139,18 @@ function AgentCardComposerBody({
   }, [busyId, onAnswer]);
   const decline = useCallback(() => answer("decline", "decline"), [answer]);
 
-  const { family } = useCardAsker(request.source, chatProvider);
+  const { family, scoutName } = useCardAsker(request.source, chatProvider);
   const asker = usePromptCardAsker(family);
   const serverName = card.asker?.serverName ?? null;
   // The headline often names the server already, as a word of its own ("mail" is not in "send_gmail").
   const namesServer = serverName != null && asWords(card.headline).includes(asWords(serverName));
   const via = [request.subagent?.name, namesServer ? null : serverName].filter((name): name is string => Boolean(name));
-  // An MCP server's sign-in plugs that app in. A command or a tool comes up
-  // all day, so it has no picture.
+  // An MCP server's sign-in plugs that app in; an approval shows what it is
+  // about, read in one place for every provider (`approvalAbout.ts`).
+  const about = card.body.kind === "approve" ? card.body.about ?? null : null;
+  const deletes = about?.kind === "delete";
+  // The asking agent's own color, as on its questions; a scout keeps DAEX's.
+  const colors = scoutName || !family ? undefined : agentCardColors(family);
   const signInTo = card.body.kind === "link" ? mcpCatalogueEntry(serverName) : null;
   const onKeyDown = cardEscapeHandler({ responding: busyId != null, onDecline: decline });
 
@@ -210,7 +219,7 @@ function AgentCardComposerBody({
     const actions: CardAction[] = [
       ...(approve.allow === false
         ? []
-        : [{ id: "accept", label: AGENT_CARD_LABELS.allow, busyLabel: AGENT_CARD_LABELS.sending, tone: "primary" as const, onClick: () => answer("accept", "accept"), testId: "agent-card-allow", autoFocus: focusAllow }]),
+        : [{ id: "accept", label: AGENT_CARD_LABELS.allow, busyLabel: AGENT_CARD_LABELS.sending, tone: deletes ? "danger" as const : "primary" as const, onClick: () => answer("accept", "accept"), testId: "agent-card-allow", autoFocus: focusAllow }]),
       ...(approve.allowForChat
         ? [{
             id: "accept_for_session",
@@ -293,9 +302,17 @@ function AgentCardComposerBody({
       label={card.headline}
       asker={asker}
       question={card.headline}
-      art={signInTo ? <PlugArt app={<McpTile entry={signInTo} size={56} />} /> : undefined}
-      sky="60% 35%"
-      chips={via.map((name, index) => <PromptCardChip key={`${index}:${name}`} title={name}>{name}</PromptCardChip>)}
+      art={about
+        ? <ApprovalArt about={about} serverName={serverName} family={family || null} />
+        : signInTo ? <PlugArt app={<McpTile entry={signInTo} size={56} />} /> : undefined}
+      sky={about ? APPROVAL_SKY[about.kind] : "60% 35%"}
+      rootProps={{ "data-approval": about?.kind, ...(colors ? { "data-agent": "", style: colors } : {}) }}
+      chips={(
+        <>
+          {via.map((name, index) => <PromptCardChip key={`${index}:${name}`} title={name}>{name}</PromptCardChip>)}
+          {deletes ? <PromptCardChip tone="danger"><Trash size={11} weight="bold" aria-hidden />Delete</PromptCardChip> : null}
+        </>
+      )}
       onClose={decline}
       closeLabel="Not now (Esc)"
       closeTestId={`agent-card-${card.body.kind}-close`}
@@ -313,6 +330,8 @@ function AgentCardComposerBody({
   );
 }
 
+const SUBJECT_LABELS = { command: "Command", path: "Path", details: "Details" } as const;
+
 /**
  * What an approval is about, as it will run: the provider's words, then the
  * exact command or path, masked, with every character a screen would not
@@ -326,7 +345,11 @@ function AgentCardComposerBody({
 function ApproveSubject({ request, card }: { request: PendingInputRequest; card: AgentCardV1 }) {
   const subject = card.body.kind === "approve" ? card.body.subject : null;
   const summary = card.body.kind === "approve" ? card.body.summary : null;
-  const rawProse = card.detail ?? request.description ?? request.questions[0]?.question ?? null;
+  const words = request.description ?? request.questions[0]?.question ?? null;
+  // The asker's own title, or an MCP server's words, stand over the request's.
+  const rawProse = card.detail && words && !card.detail.includes(words)
+    ? words.includes(card.detail) ? words : `${card.detail}\n${words}`
+    : card.detail ?? words;
   const prose = approvalDescriptionText(rawProse);
   const showProse = Boolean(prose && prose.trim() !== card.headline.trim());
   // The request's own arguments first: they keep every character as sent
@@ -367,7 +390,7 @@ function SubjectBox({ detail, caption }: { detail: ApprovalRequestDetail; captio
       {caption ? <span className="ade-acf-caption">{caption}</span> : null}
       <ApprovalText
         text={detail.text}
-        label={detail.kind === "command" ? "Command" : "Path"}
+        label={SUBJECT_LABELS[detail.kind]}
         className="ade-acf-subject"
       />
     </div>

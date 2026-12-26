@@ -5857,8 +5857,7 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
         state: { passed: true, failedChecks: ["lint"] },
       });
 
-      // Repeated ticks after the move must not spend a turn on an empty
-      // review from our reply or a timestamp-only edit to a bot summary.
+      // Our empty reply and timestamp-only edits must not wake the chat after the move.
       const pr = { ...service.listAll().find(row => row.id === "pr-77")!, headSha: "head-77", checksStatus: "pending" as const };
       const posted = "2026-12-06T00:03:00Z";
       const comment = {
@@ -5869,7 +5868,6 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
       const inline = { ...comment, id: "review:bot", source: "review" as const, body: "Inline finding" };
       const delayed = Promise.withResolvers<typeof pr[]>();
       const refreshing = Promise.withResolvers<void>();
-      let first = true;
       service.chatWatchStore.recordAdeComment("pr-77", `reply-review:${posted}:daex`);
       const messageSession = vi.fn(async () => {});
       const watchLogger = makeLogger();
@@ -5880,12 +5878,10 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
         sessionService: { get: () => ({ toolType: "claude-chat" }) },
         prService: {
           chatWatchStore: service.chatWatchStore, listAll: () => [pr],
-          refresh: async () => {
-            if (!first) return [pr];
-            first = false;
+          refresh: vi.fn(async () => [pr]).mockImplementationOnce(() => {
             refreshing.resolve();
             return delayed.promise;
-          },
+          }),
           getHeadChecks: async () => ({ headSha: null, checks: [], complete: true, source: "rest", mergeConflicts: null }), readComments: async () => ({ comments: [comment, inline], complete: true }),
           getReviewThreadStates: async () => [],
           getReviews: async () => [{ reviewer: "daex", reviewerAvatarUrl: null, state: "commented", body: null, submittedAt: posted }],
@@ -5893,8 +5889,7 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
         messageSession, emitPrEvent: () => {},
       });
       try {
-        // Both batches captured the upgraded watch. The slower refresh must
-        // see the faster batch's committed cursor when it enters the worker.
+        // The slower refresh must see the faster batch's committed cursor.
         const stale = service.chatWatchStore.getForPair("pr-77", "chat-1")!;
         const slow = watcher.evaluate();
         await refreshing.promise;
@@ -5907,24 +5902,28 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
         })).toBe(false);
         expect(watchLogger.warn).not.toHaveBeenCalled();
         expect(service.chatWatchStore.getForPair("pr-77", "chat-1")).toMatchObject({
-          stoppedAt: null, state: { headSha: "head-77", remarkIds: ["issue:bot", "review:bot"] },
+          stoppedAt: null, state: { headSha: "head-77", remarkIds: ["review:bot"] },
         });
         expect(messageSession).toHaveBeenCalledTimes(1);
-        comment.updatedAt = new Date(Date.parse(posted) + 1000).toISOString();
-        await watcher.evaluate({ force: true });
-        expect(messageSession).toHaveBeenCalledTimes(1);
-        comment.body = "New issue with the cache";
-        comment.updatedAt = new Date(Date.parse(posted) + 2000).toISOString();
-        await watcher.evaluate({ force: true });
-        expect(messageSession).toHaveBeenCalledTimes(2);
+        const limit = "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\n> ## Review limit reached\n<!-- end of auto-generated comment: rate limited by coderabbit.ai -->";
+        let edited = Date.parse(posted);
+        async function edit(item: typeof comment | typeof inline, body: string, expected: number, advance = 1000) {
+          item.body = body;
+          item.updatedAt = new Date(edited += advance).toISOString();
+          await watcher.evaluate({ force: true });
+          expect(messageSession).toHaveBeenCalledTimes(expected);
+        }
+        await edit(comment, "CodeRabbit is reviewing your changes", 1);
+        await edit(comment, limit, 2, 0);
+        await edit(comment, limit + "\nNew issue with the cache", 3, 0);
+        await edit(comment, comment.body, 3);
         pr.headSha = "next-head";
-        inline.updatedAt = new Date(Date.parse(posted) + 3000).toISOString();
-        await watcher.evaluate({ force: true });
-        expect(messageSession).toHaveBeenCalledTimes(2);
-        inline.body = "Updated finding";
-        inline.updatedAt = new Date(Date.parse(posted) + 4000).toISOString();
-        await watcher.evaluate({ force: true });
-        expect(messageSession).toHaveBeenCalledTimes(3);
+        await edit(inline, inline.body, 3);
+        await edit(inline, "Updated finding", 4);
+        // A fresh edit first seen on another commit can repeat the same verdict.
+        pr.headSha = "third-head";
+        await edit(comment, comment.body, 5);
+        await edit(comment, comment.body, 5);
       } finally {
         watcher.dispose();
         expect(onPresence).toHaveBeenLastCalledWith(false);

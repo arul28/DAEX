@@ -3,7 +3,7 @@ import { isUserOnlyConsentCard } from "../../desktop/src/shared/types/macDesktop
 import { readPasswordLoginRequestCard } from "../../desktop/src/shared/passwordLoginRequest";
 import { optionsForQuestion } from "../../desktop/src/shared/pendingInputAnswers";
 import { oneLine, printableText } from "../../desktop/src/shared/ansiStrip";
-import { pendingInputIsAnswerable, pendingInputItemId } from "../../desktop/src/shared/pendingInputCommand";
+import { approvalPlainWords, pendingInputIsAnswerable, pendingInputItemId } from "../../desktop/src/shared/pendingInputCommand";
 import { isChatToolType } from "../../desktop/src/shared/sessionSpawnNesting";
 import { isTrackedAgentCliToolType, type TerminalToolType } from "../../desktop/src/shared/types/sessions";
 import { buildDeeplink, parseDeeplinkOwnership } from "../../desktop/src/shared/deeplinks";
@@ -267,7 +267,7 @@ function chatInboxFromValues(values: JsonObject): { items: ChatInboxItem[] } {
       }
       const heading = request.title?.trim() || request.description?.trim()
         || questions[0]?.question || "Input requested";
-      const description = request.description?.trim();
+      const description = approvalPlainWords(request);
       if (isUserOnlyConsentCard(request.providerMetadata)) {
         const descNote = description && clip(description) !== clip(heading) ? `${clip(description)} ` : "";
         items.push({

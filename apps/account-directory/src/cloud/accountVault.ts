@@ -62,7 +62,7 @@ export function relayFetch(env: RelayEnv): { base: string; fetch: typeof fetch }
  * or null when it isn't set up. A refused answer comes back without its body;
  * a `401 account_token_stale` is noted on the caller (`RelayCaller.tokenStale`).
  */
-export function callerRelayFetch(env: RelayEnv, authorization: string): ((path: string, init?: { method: string; body?: string }) => Promise<Response>) | null {
+export function callerRelayFetch(env: RelayEnv, authorization: string, extraHeaders: Record<string, string> = {}): ((path: string, init?: { method: string; body?: string }) => Promise<Response>) | null {
   const relay = relayFetch(env);
   if (!relay) return null;
   const machineKey = env.relayCaller?.machineKey;
@@ -76,6 +76,7 @@ export function callerRelayFetch(env: RelayEnv, authorization: string): ((path: 
         authorization,
         ...(init?.body === undefined ? {} : { "content-type": "application/json" }),
         ...(machineKey ? { [MACHINE_KEY_HEADER]: machineKey } : {}),
+        ...extraHeaders,
         ...(directoryAuth ? { "x-ade-directory-auth": directoryAuth } : {}),
         ...(directoryAuth && clientIp ? { "x-ade-forwarded-ip": clientIp } : {}),
       },
@@ -182,14 +183,14 @@ export function storedAgentsOf(raw: unknown): Record<string, unknown> | null {
 
 /** One vault row as the relay returns it. `value` is null for a tombstone or a row the relay can't open. */
 /** `updatedAt` is the row's revision. `refreshOwner`: the device that renews a rotating grant (rotatingCredentialOwner.ts). */
-export type VaultRecord = { scope: string; kind: string; key: string; value: string | null; updatedAt: string; refreshOwner?: string | null; deleted?: boolean };
+export type VaultRecord = { scope: string; kind: string; key: string; value: string | null; updatedAt: string; refreshOwner?: string | null; deleted?: boolean; withheld?: boolean };
 /** One live key with no value (`GET vault/keys`). */
 export type VaultKeyRecord = { scope: string; kind: string; key: string; updatedAt: string };
 /** `no_route`: a relay from before the narrow reads (it answers 404), so the caller reads the old way. */
 export type VaultRead<T> = { ok: true; value: T } | { ok: false; reason: "no_route" | "failed" };
 
-async function relayGet(env: RelayEnv, authorization: string, path: string, event: string): Promise<VaultRead<Record<string, unknown>>> {
-  const relay = callerRelayFetch(env, authorization);
+async function relayGet(env: RelayEnv, authorization: string, path: string, event: string, extraHeaders?: Record<string, string>): Promise<VaultRead<Record<string, unknown>>> {
+  const relay = callerRelayFetch(env, authorization, extraHeaders);
   if (!relay) return { ok: false, reason: "failed" };
   try {
     const response = await relay(path);
@@ -210,6 +211,9 @@ async function relayGet(env: RelayEnv, authorization: string, path: string, even
   }
 }
 
+/** How the relay's vault knows a DAEX Cloud reader, and one that understands `withheld` (`vaultCaller` in the push relay). */
+const FOR_CLOUD_HEADERS = { "x-ade-machine-kind": "cloud", "x-ade-vault-where": "1" } as const;
+
 /** `scope`: the scope that was read, for a row that does not name it (the older readers never needed it). */
 function vaultRecordOf(raw: unknown, scope?: string): VaultRecord | null {
   if (!raw || typeof raw !== "object") return null;
@@ -224,6 +228,7 @@ function vaultRecordOf(raw: unknown, scope?: string): VaultRecord | null {
     updatedAt: typeof item.updatedAt === "string" ? item.updatedAt : "",
     refreshOwner: typeof item.refreshOwner === "string" && item.refreshOwner.trim() ? item.refreshOwner.trim() : null,
     ...(item.deleted === true ? { deleted: true } : {}),
+    ...(item.withheld === true ? { withheld: true } : {}),
   };
 }
 
@@ -250,10 +255,18 @@ export async function readVaultScope(env: RelayEnv, authorization: string, scope
 /**
  * One named item through the relay's narrow read (`GET vault/item`), which
  * opens only that item. `value: null` when there is no live row.
+ * `forCloud`: the item is used in DAEX Cloud, not on the calling computer, so
+ * its Computers choice is checked for DAEX Cloud. One that is off there comes
+ * back `withheld`, with no value.
  */
-export async function readVaultItem(env: RelayEnv, authorization: string, item: { scope: string; kind: string; key: string }): Promise<VaultRead<VaultRecord | null>> {
+export async function readVaultItem(
+  env: RelayEnv,
+  authorization: string,
+  item: { scope: string; kind: string; key: string },
+  options: { forCloud?: boolean } = {},
+): Promise<VaultRead<VaultRecord | null>> {
   const query = new URLSearchParams({ scope: item.scope, kind: item.kind, key: item.key });
-  const read = await relayGet(env, authorization, `/attention/account/vault/item?${query.toString()}`, "cloud.vault_item_read");
+  const read = await relayGet(env, authorization, `/attention/account/vault/item?${query.toString()}`, "cloud.vault_item_read", options.forCloud ? FOR_CLOUD_HEADERS : undefined);
   if (!read.ok) return read;
   // A relay that knows the route always names `item` (null when absent); any other answer is not that route.
   if (!("item" in read.value)) return { ok: false, reason: "no_route" };

@@ -194,11 +194,16 @@ async function sweepReleaseSecrets(env: CloudEnv, workspace: WorkspaceRow): Prom
  * appstore }`: `{ keyId, issuerId, privateKeyPem }`, written by `daex
  * integrations connect appstore`). Held in memory for the one call: never
  * stored here or logged. A missing key says how to connect one (409
- * `appstore_not_connected`); an unread vault says to try again.
+ * `appstore_not_connected`); an unread vault says to try again. The key is
+ * used on a cloud runner, so its Computers choice must include DAEX Cloud,
+ * whichever computer asks (apps don't name theirs on a phone call).
  */
 async function appStoreKeyOf(env: RelayEnv, authorization: string | null): Promise<AppStoreConnectKey | Response> {
-  const read = authorization ? await readVaultItem(env, authorization, { scope: ACCOUNT_SCOPE_ALL, kind: "integration", key: "appstore" }) : null;
+  const read = authorization ? await readVaultItem(env, authorization, { scope: ACCOUNT_SCOPE_ALL, kind: "integration", key: "appstore" }, { forCloud: true }) : null;
   if (!read?.ok) return fail("vault_unavailable", "DAEX couldn't read this account's App Store Connect key right now. Try again in a moment.", 503);
+  if (read.value?.withheld) {
+    return fail("appstore_off_in_cloud", "This account's App Store Connect key is turned off for DAEX Cloud. Turn it on for DAEX Cloud in Settings › Integrations › App Store Connect, then run the release again.", 409);
+  }
   let parsed: Record<string, unknown> | null = null;
   try {
     const value = read.value?.value ? JSON.parse(read.value.value) as unknown : null;
