@@ -2,11 +2,15 @@ import { beforeEach, expect, it } from "vitest";
 import { routeLaneArchive, routeRunnerChatsArchived, runLaneArchives } from "../src/cloud/laneArchive";
 import { markRestedWithBackups, routeLaneBackups } from "../src/cloud/laneBackups";
 import { listLanesWithoutComputer } from "../src/cloud/lanesWithoutComputer";
+import { saveBeforeDelete } from "../src/cloud/planCleanup";
 import type { CloudProvider } from "../src/cloud/provider";
-import type { CloudEnv } from "../src/cloud/store";
+import type { CloudEnv, ComputerRow } from "../src/cloud/store";
 import { sqliteD1 } from "./sqliteD1";
 
-/** An archived lane's computer is deleted by nobody's click, so it goes only while it rests from the save that said "archived". */
+/**
+ * An archived lane's computer is deleted by nobody's click, so it goes only while it rests from the save that said
+ * "archived". A deleted lane's goes only with its work saved.
+ */
 
 const NOW = Date.now();
 const REPORT = "a".repeat(32);
@@ -22,9 +26,9 @@ const provider = {
   deleteInstance: async (instanceId: string) => void deleted.push(instanceId),
 } as unknown as CloudProvider;
 
-const report = async (reportId: string, archivedAt: number | null, lanes: unknown[] = [{ laneId: "lane-1", state: "clean" }]) => {
+const report = async (reportId: string, archivedAt: number | null, lanes: unknown[] = [{ laneId: "lane-1", state: "clean" }], complete = true) => {
   const url = new URL("https://directory.test/cloud/backups/report");
-  const body = JSON.stringify({ instanceId: "abcde12345", reportId, complete: true, lanes, archivedAt, archivedSaved: archivedAt != null });
+  const body = JSON.stringify({ instanceId: "abcde12345", reportId, complete, lanes, archivedAt, archivedSaved: archivedAt != null });
   return await (await routeLaneBackups(new Request(url, { method: "POST", body }), url, url.pathname, env, "user-1", NOW)).json();
 };
 const rest = async (reportId: string) => {
@@ -110,6 +114,24 @@ it("archives a sleeping lane at once, and its computer goes only with everything
   expect(await archive("lane-1", true)).toBe(200);
   expect(deleted).toEqual(["abcde12345"]);
   expect((await kept()).map(([laneId, at]) => [laneId, at != null])).toEqual([["lane-1", true]]);
+});
+
+// Files git ignores go with a deleted lane, so ones too large to save don't keep it. Anything else unsaved does.
+it.each<[string, unknown[], boolean, boolean]>([
+  ["only files git ignores were too large to save", [{ laneId: "lane-1", state: "clean" }, { laneId: "ignored:1", state: "too_large" }], true, true],
+  ["those, and a project it couldn't read", [{ laneId: "lane-1", state: "clean" }, { laneId: "ignored:1", state: "too_large" }], false, false],
+  ["the lane's work was too large to save", [{ laneId: "lane-1", state: "too_large" }], true, false],
+])("the save before a lane's delete: %s", async (_label, lanes, complete, goes) => {
+  const commands: string[] = [];
+  const awake = { ...provider, exec: async (_id: string, command: string) => {
+    commands.push(command);
+    if (command.includes("save-for-rest")) await report(REPORT, null, lanes, complete);
+    return { exitCode: 0, stdout: JSON.stringify({ result: { stillRunning: 0, chatsNotUploaded: 0, timedOut: false, frozen: true, backups: { reportId: REPORT } } }), stderr: "" };
+  } } as unknown as CloudProvider;
+  const computer = (await env.DB.prepare("select * from cloud_computers").first<ComputerRow>())!;
+  expect(await saveBeforeDelete(env, awake, computer, "lane_delete")).toMatchObject({ ok: goes });
+  // Nothing is written between the save and the delete: only a computer that stays takes work again.
+  expect(commands.filter((command) => command.includes("ade cloud unfreeze"))).toHaveLength(goes ? 0 : 1);
 });
 
 it("frees what an archived chat borrowed only when nothing on it is saved work, and not once the chat is back", async () => {
