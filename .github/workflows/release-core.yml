@@ -49,8 +49,8 @@ on:
         value: ${{ jobs.build-results.outputs.linux_result }}
       windows_result:
         description: >-
-          Result of build-win-release. 'skipped' when the Windows publication
-          gate is off and no proof run was requested.
+          Combined result of Windows packaging and both installer checks.
+          Skipped when Windows is off and no proof run was requested.
         value: ${{ jobs.build-results.outputs.windows_result }}
 
 # No job in this workflow may request more than these permissions. It is called
@@ -809,6 +809,9 @@ jobs:
     concurrency:
       group: release-${{ inputs.release_tag }}-win-x64
       cancel-in-progress: true
+    outputs:
+      installer_sha256: ${{ steps.installer.outputs.sha256 }}
+      source_sha: ${{ steps.installer.outputs.source }}
     steps:
       # One commit; see build-mac-release.
       - uses: actions/checkout@v7
@@ -992,14 +995,29 @@ jobs:
       - name: Enforce Windows installer size budget
         run: cd apps/desktop && npm run assert:artifact-size
 
+      # Proof runs keep both checks on this host before collecting evidence.
+      # Ordinary releases test the same installer on two clean hosts below.
+      - name: Bind installer checks to the signed file and its source
+        id: installer
+        if: ${{ !inputs.windows_proof }}
+        shell: pwsh
+        run: |
+          $installers = @(Get-ChildItem "apps/desktop/release/DAEX-[0-9]*-win-x64.exe" -File)
+          if ($installers.Count -ne 1) { throw "Expected exactly one signed Windows installer." }
+          $source = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $source -notmatch '^[0-9a-f]{40}$') { throw "Cannot identify the source commit." }
+          "source=$source" >> $env:GITHUB_OUTPUT
+          "sha256=$((Get-FileHash -LiteralPath $installers[0].FullName -Algorithm SHA256).Hash)" >> $env:GITHUB_OUTPUT
+
       - name: Test installed signed Windows product lifecycle
+        if: ${{ inputs.windows_proof }}
         shell: pwsh
         env:
           # A CI launch is not a person: with this the app sends no product
           # analytics and no Sentry events. Each beta's smoke install counted
           # as a new Windows user who never got past the first screen.
           DO_NOT_TRACK: "1"
-        run: |
+        run: &windows_lifecycle |
           $installers = @(Get-ChildItem "apps/desktop/release/DAEX-[0-9]*-win-x64.exe" -File)
           if ($installers.Count -ne 1) { throw "Expected exactly one signed Windows installer, found $($installers.Count)." }
           # Proof runs also install ten times in a row, counting installer
@@ -1015,12 +1033,13 @@ jobs:
       # update). It fails when the pre-update check refuses, the brain does
       # not come back on this version, or the project or chat is lost.
       - name: Update the last stable release to this build
+        if: ${{ inputs.windows_proof }}
         shell: pwsh
         timeout-minutes: 20
         env:
           # Only raises the API rate limit; the script sets DO_NOT_TRACK itself.
           GH_TOKEN: ${{ github.token }}
-        run: |
+        run: &windows_update |
           $installers = @(Get-ChildItem "apps/desktop/release/DAEX-[0-9]*-win-x64.exe" -File)
           if ($installers.Count -ne 1) { throw "Expected exactly one signed Windows installer, found $($installers.Count)." }
           & apps/desktop/scripts/windows-update-over-stable-smoke.ps1 -InstallerPath $installers[0].FullName
@@ -1032,7 +1051,7 @@ jobs:
           DO_NOT_TRACK: "1"
         run: node apps/desktop/scripts/old-database-launch-check.mjs --app apps/desktop/release/win-unpacked
 
-      - name: Upload validated Windows release artifacts
+      - name: Upload signed Windows release artifacts
         uses: actions/upload-artifact@v7
         with:
           name: ade-win-release-${{ inputs.release_tag }}
@@ -1156,6 +1175,56 @@ jobs:
             apps/desktop/release/windows-proof-manifest.json
           if-no-files-found: error
           compression-level: 0
+
+  # Use separate hosts because both checks install the same product, control
+  # its background service and modify its user profile. Neither needs signing
+  # credentials or node_modules. Only the same run's artifact can be used.
+  smoke-win-release:
+    needs: build-win-release
+    if: ${{ !inputs.windows_proof }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [lifecycle, update]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.build-win-release.outputs.source_sha }}
+          sparse-checkout: apps/desktop/scripts
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: ade-win-release-${{ inputs.release_tag }}
+          path: apps/desktop/release
+      - name: Verify the source commit and signed installer before running it
+        shell: pwsh
+        env:
+          EXPECTED_SOURCE: ${{ needs.build-win-release.outputs.source_sha }}
+          EXPECTED_INSTALLER: ${{ needs.build-win-release.outputs.installer_sha256 }}
+        run: |
+          $source = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or !$source -or $source -ne $env:EXPECTED_SOURCE) { throw "Wrong source commit." }
+          $installers = @(Get-ChildItem "apps/desktop/release/DAEX-[0-9]*-win-x64.exe" -File)
+          if ($installers.Count -ne 1) { throw "Expected exactly one signed Windows installer." }
+          $hash = (Get-FileHash -LiteralPath $installers[0].FullName -Algorithm SHA256).Hash
+          if (!$hash -or $hash -ne $env:EXPECTED_INSTALLER) { throw "Unexpected Windows installer." }
+      - name: Test installed signed Windows product lifecycle
+        if: ${{ matrix.check == 'lifecycle' }}
+        shell: pwsh
+        env:
+          DO_NOT_TRACK: "1"
+        run: *windows_lifecycle
+      - name: Update the last stable release to this build
+        if: ${{ matrix.check == 'update' }}
+        shell: pwsh
+        timeout-minutes: 20
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: *windows_update
 
   build-runtime-binaries:
     needs: verify
@@ -1694,6 +1763,7 @@ jobs:
       - build-mac-release
       - smoke-mac-x64
       - build-win-release
+      - smoke-win-release
       - build-linux-release
     runs-on: ubuntu-latest
     outputs:
@@ -1701,7 +1771,9 @@ jobs:
       # The macOS build counts only when the x64 smoke on x64 hardware passed.
       mac_result: ${{ needs.build-mac-release.result != 'success' && needs.build-mac-release.result || needs.smoke-mac-x64.result }}
       linux_result: ${{ needs.build-linux-release.result }}
-      windows_result: ${{ needs.build-win-release.result }}
+      # Preserve failures and the gate-off skip. Proof mode runs both checks
+      # inline. Ordinary builds need the full installer matrix to succeed.
+      windows_result: ${{ (inputs.windows_proof || needs.build-win-release.result != 'success') && needs.build-win-release.result || needs.smoke-win-release.result }}
     steps:
       - name: Report build results
         env:
@@ -1709,8 +1781,10 @@ jobs:
           MAC_RESULT: ${{ needs.build-mac-release.result }}
           SMOKE_RESULT: ${{ needs.smoke-mac-x64.result }}
           WINDOWS_RESULT: ${{ needs.build-win-release.result }}
+          WINDOWS_SMOKE_RESULT: ${{ needs.smoke-win-release.result }}
         run: |
           echo "build-runtime-binaries: $RUNTIME_RESULT"
           echo "build-mac-release: $MAC_RESULT"
           echo "smoke-mac-x64: $SMOKE_RESULT"
           echo "build-win-release: $WINDOWS_RESULT"
+          echo "smoke-win-release: $WINDOWS_SMOKE_RESULT"

@@ -241,7 +241,8 @@ computer.
   `gh run rerun <RUN_ID> --failed`.
 - A source fix reaches stable only through a new beta: merge it, let `beta.yml`
   publish the next beta, and promote that one.
-- `build-win-release` fails while the gate is on: no draft is created. Fix the
+- If `build-win-release` or either `smoke-win-release` check fails while
+  the gate is on, no draft is created. Fix the
   source, choose a higher version, tag again. Never turn the gate off to force a
   draft out.
 - Gate on but the draft has no Windows assets, or gate off but it has some: the

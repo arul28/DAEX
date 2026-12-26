@@ -529,7 +529,34 @@ test("Windows release assets are validated and published as one release set", ()
     buildResults,
     /mac_result: \$\{\{ needs\.build-mac-release\.result != 'success' && needs\.build-mac-release\.result \|\| needs\.smoke-mac-x64\.result \}\}/,
   );
-  assert.match(buildResults, /windows_result: \$\{\{ needs\.build-win-release\.result \}\}/);
+  // Proof runs finish the checks inline. Ordinary publication must wait for
+  // both checks against the signed installer from this run.
+  const { jobs } = parseYaml(releaseWorkflow);
+  const build = jobs["build-win-release"];
+  const smoke = jobs["smoke-win-release"];
+  const results = jobs["build-results"];
+  assert.ok(results.needs.includes("smoke-win-release"));
+  assert.equal(results.outputs.windows_result,
+    "${{ (inputs.windows_proof || needs.build-win-release.result != 'success') && needs.build-win-release.result || needs.smoke-win-release.result }}");
+  assert.equal(smoke.needs, "build-win-release");
+  assert.equal(smoke.if, "${{ !inputs.windows_proof }}");
+  assert.ok(!smoke["continue-on-error"] && smoke.steps.every(step => !step["continue-on-error"]));
+  assert.deepEqual(smoke.strategy.matrix.check, ["lifecycle", "update"]);
+  const upload = build.steps.find(step => step.with?.name?.startsWith("ade-win-release-"));
+  const download = smoke.steps.find(step => step.uses?.startsWith("actions/download-artifact"));
+  assert.equal(download.with.name, upload.with.name);
+  assert.equal(download.with["run-id"], undefined);
+  const verifyInstaller = smoke.steps.findIndex(step => step.env?.EXPECTED_INSTALLER);
+  assert.ok(verifyInstaller > smoke.steps.indexOf(download));
+  assert.equal(smoke.steps[verifyInstaller].env.EXPECTED_INSTALLER, "${{ needs.build-win-release.outputs.installer_sha256 }}");
+  for (const [check, script] of [["lifecycle", "windows-installed-product-smoke.ps1"], ["update", "windows-update-over-stable-smoke.ps1"]]) {
+    const proof = build.steps.find(step => step.run?.includes(script));
+    const parallel = smoke.steps.find(step => step.run?.includes(script));
+    assert.equal(proof.if, "${{ inputs.windows_proof }}");
+    assert.equal(parallel.if, "${{ matrix.check == '" + check + "' }}");
+    assert.equal(parallel.run, proof.run);
+    assert.ok(smoke.steps.indexOf(parallel) > verifyInstaller);
+  }
   // verify fails fast on missing signing material instead of on stale proof
   // bindings, which no longer exist.
   assert.match(verify, /Windows releases require the AZURE_TENANT_ID, AZURE_CLIENT_ID and AZURE_CLIENT_SECRET secrets/);
@@ -641,13 +668,13 @@ test("Windows builds fresh on the release tag with no approved-proof promotion",
   // inputs.windows_proof are staged separately in runner.temp).
   assert.match(windowsRelease, /needs:\s*\n\s+- verify\n/);
   assert.doesNotMatch(windowsRelease, /path: apps\/desktop\/resources\/runtime/);
-  assert.match(windowsRelease, /name: Upload validated Windows release artifacts/);
+  assert.match(windowsRelease, /name: Upload signed Windows release artifacts/);
   assert.match(windowsRelease, /name: ade-win-release-\$\{\{ inputs\.release_tag \}\}/);
   // The published artifact carries the installer set only; standalone runtime
   // files are published from build-runtime-binaries instead.
   assert.doesNotMatch(
     windowsRelease.slice(
-      windowsRelease.indexOf("- name: Upload validated Windows release artifacts"),
+      windowsRelease.indexOf("- name: Upload signed Windows release artifacts"),
       windowsRelease.indexOf("- name: Stage standalone runtime proof assets"),
     ),
     /ade-darwin-|ade-linux-|install\.sh/,

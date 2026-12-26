@@ -250,7 +250,7 @@ test("only build-linux-release stages resources/runtime; macOS and Windows gate 
   // Both size gates must precede their job's upload step.
   for (const [gate, upload] of [
     ["Enforce macOS update artifact size budget", "Upload ${{ matrix.arch }} artifacts"],
-    ["Enforce Windows installer size budget", "Upload validated Windows release artifacts"],
+    ["Enforce Windows installer size budget", "Upload signed Windows release artifacts"],
   ]) {
     assert.ok(workflow.indexOf(gate) > 0 && workflow.indexOf(gate) < workflow.indexOf(upload));
   }

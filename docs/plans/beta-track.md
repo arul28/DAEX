@@ -310,7 +310,8 @@ each failure.
   `smoke-mac-x64` and `build-win-release` (`release-core.yml`).
 - The Windows update over the last stable:
   `apps/desktop/scripts/windows-update-over-stable-smoke.ps1` runs in
-  `build-win-release` on every beta and stable. It installs the latest public
+  `smoke-win-release` on every Windows beta and stable, in parallel with
+  the fresh install check on another host. It installs the latest public
   stable, adds a project and a chat, then updates it to the build the way the
   app does (its pre-update brain check, then the installer with
   `--updated /S --force-run`), twice: stable to the build, then the build to

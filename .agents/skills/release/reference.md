@@ -679,9 +679,12 @@ Expected shape:
   independently, both on Apple Silicon; `smoke-mac-x64` then runs the x64
   validator on an Intel runner, and the macOS result counts only when it passes.
   DMGs are not notarized separately; the stapled app inside them is.
-- `build-win-release` builds/signs/validates Windows independently, in parallel
-  with the mac jobs, when `platforms` includes `win`. With the gate off it is
-  skipped, and a skipped Windows job does not block the mac release.
+- `build-win-release` builds and signs Windows alongside the Mac jobs when
+  `platforms` includes `win`. Both `smoke-win-release` jobs must then pass
+  on the same installer. They check fresh installation and upgrade on
+  separate hosts. With the Windows gate off, both stages are skipped and
+  the Mac release can proceed. Proof runs do both checks inside
+  `build-win-release` instead.
 - `publish-release` (in `release-publish.yml`, called by `release.yml` after
   `run-release` succeeds) merges the per-arch updater manifests and creates the
   draft
