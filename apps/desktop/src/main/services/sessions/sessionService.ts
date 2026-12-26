@@ -1148,6 +1148,8 @@ export function createSessionService({
       // Read from the stored record, not the resume metadata: a CLI ADE
       // cannot resume (Devin) still has the parent that launched it.
       ...(isTrackedAgentCliToolType(toolType) ? lineage : {}),
+      // A CLI has no takeover: a peer was started as one.
+      ...(isTrackedAgentCliToolType(toolType) && lineage.spawnKind === "peer" ? { reportingTakenOver: false } : {}),
     };
   };
 

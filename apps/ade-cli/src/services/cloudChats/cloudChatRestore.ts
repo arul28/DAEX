@@ -57,9 +57,13 @@ export type CloudChatRestoreDeps = {
     workGroup?: SessionWorkGroup | null;
     /** The Lead role its saved copy has; null or undefined: none that is known. */
     lead?: SessionLeadConfig | null;
+    /** When the chat first started, and its status note: it keeps its place and its line in the lists. */
+    startedAt?: string | null;
+    statusNote?: string | null;
     /** The chat it was started by, and whether it reports there. */
     parentChatId?: string | null;
     spawnKind?: string | null;
+    reportingTakenOver?: boolean;
     envelopes: AgentChatEventEnvelope[];
     capsule: AgentChatCrossMachineHandoffCapsule | null;
     olderPartLeftOut?: boolean;
@@ -77,6 +81,10 @@ export type CloudChatRestoreDeps = {
     toolType: string;
     title: string | null;
     workGroup?: SessionWorkGroup | null;
+    startedAt?: string | null;
+    statusNote?: string | null;
+    parentChatId?: string | null;
+    spawnKind?: string | null;
     capsule: AgentChatCrossMachineHandoffCapsule | null;
     prompt: string;
     clientMessageId: string;
@@ -285,6 +293,11 @@ async function restoreCloudCli(deps: CloudChatRestoreDeps, args: CloudChatRestor
       title: copy?.session.title ?? capsule?.source.title ?? null,
       // A copy that is there but could not be read may say the person took it out of the group its older capsule names.
       workGroup: copyUnread ? null : copy?.session.workGroup,
+      startedAt: copy?.session.startedAt,
+      statusNote: copy?.session.statusNote,
+      ...(copy
+        ? { parentChatId: copy.session.parentChatId, spawnKind: copy.session.spawnKind }
+        : { parentChatId: capsule?.source.orchestrationParentSessionId, spawnKind: capsule?.source.spawnKind }),
       capsule,
       prompt: args.prompt,
       clientMessageId: args.clientMessageId,
@@ -413,8 +426,11 @@ async function restoreSaved(deps: CloudChatRestoreDeps, args: CloudChatRestoreAr
       title: saved.chat.title ?? null,
       workGroup: saved.chat.workGroup,
       lead: saved.chat.lead,
+      startedAt: saved.chat.startedAt,
+      statusNote: saved.chat.statusNote,
       parentChatId: saved.chat.parentChatId,
       spawnKind: saved.chat.spawnKind,
+      reportingTakenOver: saved.chat.reportingTakenOver,
       envelopes,
       capsule,
       olderPartLeftOut: saved.olderPartLeftOut,

@@ -143,6 +143,7 @@ import { allocateAcpScratchDir } from "../acpScratchDirs";
 import { ANTIGRAVITY_PROMPT_MAX_BYTES } from "../../crossProviderReplayFork";
 import { watchAntigravityTurnOutcome } from "./antigravityTurnOutcome";
 import { normalizeAntigravitySessionUpdate } from "./antigravitySessionUpdates";
+import { antigravityChildQuestions } from "../antigravityChildToolFilter";
 import { createAntigravityBackgroundWork } from "./antigravityChildWork";
 import { antigravityStoredSubagentTranscript } from "./antigravitySubagentTranscript";
 import { antigravityCredentialEnv, readAntigravitySettings } from "../../../ai/antigravityAuth";
@@ -528,6 +529,8 @@ export const antigravityDialect = defineAcpDialect({
   asyncQuestions: antigravityAskQuestions,
   // Subagent cards, read from agy's session logs (antigravityChildWork.ts).
   backgroundWork: createAntigravityBackgroundWork,
+  // agy stops waiting on a subagent's permission question after 60 s (antigravityChildToolFilter.ts).
+  childQuestions: antigravityChildQuestions,
   // A child's thinking, replies and tools, from its own log (antigravitySubagentTranscript.ts).
   storedSubagentTranscript: antigravityStoredSubagentTranscript,
   // A message typed during a turn steers it: agy's 1.5.0 release added
