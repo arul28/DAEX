@@ -2541,7 +2541,10 @@ Rules:
 - `parentIdentityKey` (`"cto"`), and `parentBotId` for a scout, are host-stamped
   on summaries and rows. A link to such a parent opens its page, never its chat.
 - **Work list:** same-lane `subagent` chats and tracked CLI subagents are filed
-  under their parent row; peers stay top-level. `daex chat list` stays flat. See
+  under their parent row; peers stay top-level. In a Lead's crew everything
+  stays under the Lead: `subagent` and `peer`, any lane, any depth, and from
+  the first moment of setup, unless a person took the chat over
+  (`crewLeadIdOf`). `daex chat list` stays flat. See
   [Session sidebar](../terminals-and-sessions/ui-surfaces.md#session-sidebar-sessionlistpanetsx).
 
 ### A subagent's question reaches its parent

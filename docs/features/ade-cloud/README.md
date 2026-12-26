@@ -3532,6 +3532,11 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   a `CloudWakeReason` (`user_button`, `user_message`, `user_command`,
   `agent_work`) and logs `remote.cloud_woken_for_use` (desktop) or
   `ADE_SYNC_TRACE cloud_wake` (iOS).
+- **A row keeps its place over a sleep and a wake.** Saved rows carry the chat's
+  own start and status note (`startedAt`, `statusNote`; left out by older
+  computers, so the client keeps what it showed). A woken computer's saved rows
+  stay until its own list is read (`noteLiveMachineRead`, at most a minute), and
+  a lost connection's until the next saved read (`holdSliceUntilSavedRead`).
 - **While resting**, saved rows carry the chat's settings and lane color; model,
   reasoning, fast-mode, Daybreak, Cursor tier, and auto-continue picks ride the
   next queued send without waking; thread comments and pasted/attached files
