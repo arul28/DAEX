@@ -37,7 +37,7 @@ import { requirePin } from "../../state/repositoryScope";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
 import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
-import { NEEDS_ONLINE_COMPUTER } from "./ProjectComputersNotice";
+import { NEEDS_ONLINE_COMPUTER } from "../../lib/changeBlocked";
 import { readableLaneTemplate, UNREADABLE_MARK } from "../../../shared/readableLaneTemplate";
 import {
   codeStyle,

@@ -10,6 +10,7 @@ import { requestIssueCreate } from "../../lib/issueCreateRequests";
 import { buildJiraLaunchIssue } from "../../lib/linearBatchLaunch";
 import { requestIssueLaunch } from "../../lib/issueLaunchRequests";
 import { requestJiraIssuesPaneOpen } from "../../lib/issueNavigation";
+import { issueChangeBlocked } from "../../lib/changeBlocked";
 import { settingsRouteFor } from "../settings/settingsManifest";
 import { JiraMark, JiraStatusIcon } from "../lanes/jiraBrand";
 import { showToast } from "../app/toast/toastStore";
@@ -31,6 +32,7 @@ import {
 import {
   copyIssueText,
   IssueActionDock,
+  IssueChangeBlockedNotice,
   IssueNoMachineNotice,
   IssueStaleBanner,
   IssueViewerFrame,
@@ -62,9 +64,10 @@ export function JiraIssueViewer({
   const [createMeta, setCreateMeta] = useState<JiraCreateMeta | null>(null);
   const label = jiraRef.key;
   const url = issue?.url ?? jiraRef.url ?? `${jiraRef.siteUrl}/browse/${jiraRef.key}`;
+  const blocked = issueChangeBlocked("jira.updateIssue", pin);
   const readOnlyReason = issue && !isCompleteJiraIssue(entry)
     ? entry.error ? `${BRAND.NAME} couldn't read the whole issue. Retry to edit it.` : "Reading the whole issue from Jira…"
-    : issue?.permissions.edit ? null : "This Jira account does not have permission to edit this issue.";
+    : blocked ?? (issue?.permissions.edit ? null : "This Jira account does not have permission to edit this issue.");
 
   const loadTransitions = useCallback(async () => {
     if (!issue) return;
@@ -111,9 +114,7 @@ export function JiraIssueViewer({
     };
     return {
       readOnlyReason,
-      canTransition: issue.permissions.transition,
-      canAssign: issue.permissions.assign,
-      canComment: issue.permissions.comment,
+      commentReadOnlyReason: blocked ?? (issue.permissions.comment ? null : "This Jira account cannot add comments to this issue."),
       transitions,
       assignees,
       labels,
@@ -139,7 +140,7 @@ export function JiraIssueViewer({
       },
       onComment: (body) => addJiraIssueComment(entry.projectRoot, jiraRef.siteUrl, issue, body, pinRef.current),
     };
-  }, [assignees, createMeta, entry.projectRoot, issue, jiraRef.siteUrl, labels, loadAssignees, loadCreateMeta, loadLabels, loadTransitions, pinKey, readOnlyReason, transitions]);
+  }, [assignees, blocked, createMeta, entry.projectRoot, issue, jiraRef.siteUrl, labels, loadAssignees, loadCreateMeta, loadLabels, loadTransitions, pinKey, readOnlyReason, transitions]);
 
   const copyEntries = useMemo<ContextMenuEntry[]>(() => (issue ? jiraCopyEntries(issue, variant) : []), [issue, variant]);
   const header = (
@@ -167,7 +168,8 @@ export function JiraIssueViewer({
     body = (
       <>
         <IssueStaleBanner error={entry.error ? jiraErrorMessage(entry.error, "Jira request failed.") : null} onRetry={entry.refresh} />
-        {readOnlyReason && isCompleteJiraIssue(entry) ? <JiraPermissionNotice reason={readOnlyReason} onLeave={onClose} /> : null}
+        {blocked ? <div className="px-4 pt-3"><IssueChangeBlockedNotice reason={blocked} onLeave={onClose} /></div>
+          : readOnlyReason && isCompleteJiraIssue(entry) ? <JiraPermissionNotice reason={readOnlyReason} onLeave={onClose} /> : null}
         <JiraIssueView
           issue={issue}
           siteUrl={jiraRef.siteUrl}
