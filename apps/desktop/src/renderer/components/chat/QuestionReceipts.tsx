@@ -120,7 +120,7 @@ export function AnsweredQuestionReceipt({
           ) : (
             <ChatCardSub>
               {resolution === "declined"
-                ? `${provider} asked — you declined to answer`
+                ? `${provider} asked — you did not answer`
                 : `${provider} asked — the request closed before it was answered`}
             </ChatCardSub>
           )}

@@ -45,6 +45,7 @@ export type ProjectSearchServiceArgs = {
   };
   agentChatService?: {
     subscribeToEvents: (callback: (envelope: { sessionId: string }) => void) => unknown;
+    getChatLogState?: (sessionId: string) => { historyGeneration: number } | null;
   } | null;
   prService?: {
     listAll: (args?: { laneId?: string }) => PrSummary[] | Promise<PrSummary[]>;
@@ -96,6 +97,7 @@ export function createProjectSearchService(args: ProjectSearchServiceArgs): Sear
     cacheDir: args.cacheDir,
     transcriptsDir: args.transcriptsDir,
     chatTranscriptsDir: args.chatTranscriptsDir,
+    chatHistoryGeneration: (sessionId) => args.agentChatService?.getChatLogState?.(sessionId)?.historyGeneration ?? null,
     logger: args.logger,
     repoSlug: args.repoSlug,
     linkOwnership: args.linkOwnership,

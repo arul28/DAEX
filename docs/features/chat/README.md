@@ -128,10 +128,13 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   computer may still send them. The account server refuses both for a saved Lead
   (`lead_stays_open`, `/settle` and `/edits`) and tells no app of an old mark. The hourly lane
   clean-up keeps a lane with an open Lead (`laneLifecycleScan.ts`). Its crew settles by the usual rules.
-- **Clean Lead feed & bottom working indicator:** Lead transcripts stay Grokbot-clean —
-  hiding raw child relay bars (`metadata.leadRelay` / `spawnCompletion`), `spawn_completed`
-  notices, inline subagent spawn cards, and silent `done.quiet` / `leadInternal` wakes while
-  keeping user messages, clean Lead answers, questions, errors, and proof visible. The header
+- **Clean Lead feed & bottom working indicator:** a Lead's thread shows the
+  conversation (`leadTranscriptRows`): the person's messages, the Lead's first words after
+  each, its answers (a longer text, or the last one of a turn), questions, errors, problems,
+  images and proof. Steps, thoughts, short lines about the next step, CI, pull request and
+  lane cards, compaction, child reports and quiet wakes are hidden in every turn. **Show
+  every step** in the chat's menu brings them back. The sponsored line sits last, under the
+  working line. The header
   shows only avatar + title; active Lead or crew work displays a compact animated working
   footer above the composer (`LeadWorkingFooter`): one short phrase from the Lead's concrete
   step, its `statusNote`, its only thread's note, or "Working on N threads", never a list of
@@ -241,7 +244,9 @@ failure remains inspectable in the work log.
 - **Interrupt idempotency:** each adapter guards repeat `interrupt()`.
 - **Steer delivery:** `deliverNextQueuedSteer()` runs on every turn-end path;
   rows being dispatched sit in `dispatchingSteerIds` so a completing turn cannot
-  push them. Every runtime that drains its own queue (all but OpenCode and
+  push them. The composer lists only messages the person queued: a pull request
+  update, a crew report or a wake waits in the same queue unseen
+  (`PendingSteerEntry.automatic`). Every runtime that drains its own queue (all but OpenCode and
   Copilot) persists `pendingSteers` (`MAX_PENDING_STEERS`), paths re-resolved
   within the lane root. Claude's runtime reads them back when it is made; any
   other chat moves them to its held queue at load, which the next turn start
@@ -276,7 +281,7 @@ failure remains inspectable in the work log.
   trimmed out of history** (`shared/chatPendingInputRetention.ts`, applied in
   main, renderer, cloud disk cache, and file-backed sync). When a byte-capped
   initial tail misses an older unresolved card, the brain and sync tail readers
-  scan up to 64 MiB of pre-tail transcript bytes incrementally
+  scan up to 1 GiB of pre-tail transcript bytes incrementally
   (`scanTranscriptPendingInputEnvelopesBeforeOffset`) so Desktop, Web, and iOS
   (`pinnedEvents`, including `chatLogV2` sequence-resumed subscribes for clients
   advertising `chatLogV2PinnedEventsV1` when the scan is complete) receive
@@ -291,6 +296,10 @@ failure remains inspectable in the work log.
   without the field is from an older version and proves nothing: it closes only a
   card the person had already sent a new message past. Clients hide such a card
   unless the host's `pendingInputItemId` claims it.
+  The window can keep a card while the row that closed it is trimmed away, so
+  the renderer remembers every close it has read (`closedPendingInputs.ts`): a
+  card with a receipt never opens again, and one a turn start closed opens only
+  when the host names it. The same item id asked again later is a new card.
 - **No phantom "Needs you" when a card is gone.** Without a live runtime waiter,
   a restart-preserved wait (`awaitingInputAtLoad` / `persisted.awaitingInput`)
   only holds while an unresolved blocking card actually exists in the
