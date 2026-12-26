@@ -27,6 +27,8 @@ describe("ADE Cloud agent actions: approvals", () => {
   function setup(options: {
     level?: PermissionLevel | null;
     automation?: boolean;
+    /** An automation that an agent saved runs the chat. */
+    untrustedAutomation?: boolean;
     madeBy?: string;
     answer?: "yes" | "no" | "alternative" | "always_agent" | "always_project" | "always_all";
     /** Whether the person clicked the card (`byPerson: true` by default in tests when answering always-allow). */
@@ -182,6 +184,7 @@ describe("ADE Cloud agent actions: approvals", () => {
         },
         callerIdentity: async (chatSessionId: string) => options.callerIdentity?.(chatSessionId) ?? { kind: "chat", id: chatSessionId, label: "Fix login chat" },
         isAutomationRun: async () => options.automation ?? false,
+        runsInAutomation: async () => Boolean(options.automation || options.untrustedAutomation),
         planWorkGroup: async (chatSessionId: string, opts: { originUrl: string | null }) => {
           workGroupPlanCalls.push({ chatSessionId, originUrl: opts.originUrl });
           return options.plannedWorkGroup ?? null;
@@ -368,7 +371,7 @@ describe("ADE Cloud agent actions: approvals", () => {
     }
   });
 
-  it("strips chat.create.lead for non-person callers, preserves it for person callers, and captures requestedAt before pre-start awaits", async () => {
+  it("keeps a person's chat.create.lead, gives an agent a plain one and an automation none, and captures requestedAt before pre-start awaits", async () => {
     const leadConfig = createDefaultLeadConfig({ seed: "cloud-lead-authz" });
     const makeLaunch = () => ({
       ...laneLaunchArgs,
@@ -388,7 +391,7 @@ describe("ADE Cloud agent actions: approvals", () => {
     await personEnv.actions.lane_launch!({ ...makeLaunch(), approval: person } as never);
     expect(personEnv.starts[0]!.args.chat?.create?.lead).toEqual(leadConfig);
 
-    // Agent, automation, and CLI callers strip `lead` even after approval.
+    // An agent's Lead owes no drawn avatar; an automation's launch is never a Lead.
     for (const nonPerson of [
       agent,
       rule,
@@ -405,8 +408,15 @@ describe("ADE Cloud agent actions: approvals", () => {
         env.externalApprovals!.respond(pending.id, { decision: "accept" });
       }
       await call;
-      expect(env.starts[0]!.args.chat?.create).not.toHaveProperty("lead");
+      const lead = env.starts[0]!.args.chat?.create?.lead as { avatar?: unknown } | undefined;
+      if (nonPerson === rule) expect(lead).toBeUndefined();
+      else expect(lead?.avatar).toMatchObject({ autoUpgradedAt: expect.any(String) });
     }
+    // Nor is one from the chat of an automation that an agent saved, though its spending is an agent's.
+    const untrusted = setup({ level: "full-auto", answer: "yes", untrustedAutomation: true });
+    await untrusted.actions.lane_launch!({ ...makeLaunch(), approval: agent } as never);
+    expect(untrusted.cards).toHaveLength(1);
+    expect(untrusted.starts[0]!.args.chat?.create).not.toHaveProperty("lead");
 
     // `requestedAt` is stamped BEFORE async pre-start awaits (permissionLevel / approval card / planWorkGroup).
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -1296,6 +1306,7 @@ describe("ADE Cloud agent actions: approvals", () => {
         requestChatInput: async () => ({ decision: "decline", answers: {} }),
         permissionLevel: () => null,
         isAutomationRun: async () => false,
+        runsInAutomation: async () => false,
         notice: (_id, message) => { notices.push(message); },
         noteForNextTurn: vi.fn(async (_id: string, note: string) => { notes.push(note); }).mockRejectedValueOnce(new Error("The chat can't be reached.")),
         readCards: async () => [{ card: storedCard, personWroteSince }],
@@ -1360,6 +1371,7 @@ describe("ADE Cloud agent actions: approvals", () => {
         requestChatInput: async () => ({ decision: "decline", answers: {} }),
         permissionLevel: () => null,
         isAutomationRun: async () => false,
+        runsInAutomation: async () => false,
         notice: () => undefined,
         readCards: async () => [...transcript.values()],
         postCard,

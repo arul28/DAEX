@@ -541,6 +541,7 @@ function SessionContextMenuPanel({
   const statusModel = sessionStatusChangeModel({
     session,
     waitingReason: statusWaitingReason ?? null,
+    isLead: Boolean(effectiveLead),
   });
   /** Every status entry is the same write as a board drop. */
   const changeStatus = (target: WorkBoardMoveTarget): void => {
@@ -747,9 +748,13 @@ function SessionContextMenuPanel({
         </>
       ) : null}
 
-      <MenuSeparator />
-      <MenuSectionLabel>Snooze</MenuSectionLabel>
-      {snoozeItems}
+      {isLead ? null : (
+        <>
+          <MenuSeparator />
+          <MenuSectionLabel>Snooze</MenuSectionLabel>
+          {snoozeItems}
+        </>
+      )}
     </>
   );
 
@@ -1215,7 +1220,7 @@ function SessionContextMenuPanel({
             {cloud.wake.label}
           </button>
         ) : null}
-        {isSettled ? (
+        {isLead ? null : isSettled ? (
           <button type="button" role="menuitem" className={MENU_ITEM_CLASS} onClick={() => { void unsettleSession(session, binding); onClose(); }}>
             <MenuRowIcon icon={ArrowCounterClockwise} />
             Unsettle
@@ -1226,15 +1231,17 @@ function SessionContextMenuPanel({
             Settle
           </button>
         )}
-        <MenuSubmenu
-          role="menuitem"
-          label="Snooze"
-          icon={<MenuRowIcon icon={ClockCountdown} />}
-          className={MENU_ITEM_CLASS}
-          onOpen={() => setSnoozePresets(resolveSnoozePresets())}
-        >
-          {snoozeItems}
-        </MenuSubmenu>
+        {isLead ? null : (
+          <MenuSubmenu
+            role="menuitem"
+            label="Snooze"
+            icon={<MenuRowIcon icon={ClockCountdown} />}
+            className={MENU_ITEM_CLASS}
+            onOpen={() => setSnoozePresets(resolveSnoozePresets())}
+          >
+            {snoozeItems}
+          </MenuSubmenu>
+        )}
         {workGroupItem}
         {renaming ? renameInput : canRename ? renameItem : null}
         {pinAndGridItems}

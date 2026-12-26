@@ -1663,6 +1663,12 @@ export const handOverEditsSql = (to: string, from: string): string => {
 export const handedToSql = (id: string): string => `instr(char(10) || coalesce(e.handed_to, '') || char(10), char(10) || ${id} || char(10)) > 0`;
 
 /**
+ * Whether the saved copy `k` of a session has work from after its lane moved on at `movedAt`. The old computer stayed, and
+ * the session with it: that one never went along, so its copy says nothing of the one on the new computer.
+ */
+export const workedSinceMoveSql = (movedAt: string): string => `k.last_activity_at > ${movedAt}`;
+
+/**
  * What clients did to the sessions of a computer that closes, and it never read, is the one's to do that took its
  * place, and a delete can still be taken back there. By the link, as a change that ended with both computers has no
  * mark left; a session with later work here never went along, nor did what was deleted with it. What it got while this
@@ -1672,7 +1678,7 @@ function handOverEditsStatements(env: CloudDb, computer: Pick<ComputerRow, "user
   if (!computer.machine_key) return [];
   const taker = `(select machine_key, moved_at, first_id from ${REPLACED_BY_SQL} where machine_key is not null order by moved_at desc, created_at desc limit 1) m`;
   const laterWork = (table: string, id: string) => `exists (select 1 from ${table} k where k.user_id = ?1 and k.machine_key = ?3
-    and k.${id} = coalesce(e.deleted_with, e.session_id) and k.last_activity_at > m.moved_at)`;
+    and k.${id} = coalesce(e.deleted_with, e.session_id) and ${workedSinceMoveSql("m.moved_at")})`;
   // The same key on both: they are under it already.
   const wentAlong = `m.machine_key <> ?3 and not ${laterWork("cloud_chat_copies", "chat_id")} and not ${laterWork("cloud_session_copies", "session_id")}`;
   return [

@@ -913,6 +913,7 @@ import {
   parseSnoozeDuration,
   resolveSnoozeUntil,
 } from "./sessionSnoozeDuration";
+import { createDefaultLeadConfig, type SessionLeadConfig } from "../../desktop/src/shared/lead";
 import { snoozeWakeLabel } from "../../desktop/src/renderer/lib/sessionSnooze";
 import type { AdeRuntime } from "./bootstrap";
 import {
@@ -3156,6 +3157,8 @@ ${NEW_CLOUD_HELP}    --reasoning-effort <v> Reasoning tier. Alias: --effort.
   reports back to it. --no-report: it does not report back. --no-parent: a
   separate chat, only when the user asks. --parent <sessionId> names a
   different parent.
+  --lead starts the chat as a DAEX Lead, which runs its own crew. It keeps your
+  access limits.
   Without --permissions, both modes start where a chat would: an Auto
   or full-auto parent's subagent runs as its parent does, otherwise the
   project's default (full access unless configured), never above the agent
@@ -3596,7 +3599,7 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
   that work is finished is the user's call. A row leaves the active list when
   the user settles it in ${BRAND.NAME} or when its PR merges. Snooze is the agent-safe
   way to quiet a row you are waiting on — it hides the row without claiming
-  the work is done, and a hand-raise wakes it early.
+  the work is done, and a hand-raise wakes it early. A Lead can't be snoozed.
 
     $ daex session show <id> --text                 Print what the session is doing (status + elapsed), the agent
                                                     processes it is holding open, settle/snooze state, and the wake reason
@@ -3713,6 +3716,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex chat note --quiet-report "Waiting for checks" # Managed chat only. Save routine progress without waking the parent this turn when a PR watch or scheduled wake is armed.
     $ daex chat note --alert-parent "CI broke shared auth" # Managed chat only. Wake a DAEX Lead immediately on an intermediate turn (overrides milestone-only quiet mode).
     $ daex chat note "testing desktop auth fallback" # Update the Work status line (aim for ${STATUS_NOTE_GUIDELINE_WORDS} words or fewer; truncated past ${MAX_STATUS_NOTE_CHARACTERS} characters)
+    $ daex chat lead                                 # Make your own chat a DAEX Lead. No approval needed. Only the user changes or ends a Lead.
     $ daex chat no-reply                             # DAEX Lead only. End a routine background wake silently: the whole turn is hidden from the user. Refused when the user wrote in the turn.
     $ daex chat lead-update --text "All 3 PRs merged; starting beta build" # DAEX Lead only. Post a visible user-facing milestone bubble in the middle of a turn (accepts --text-file <path|->). A normal reply needs no command.
     $ daex chat activity debugging                   Name what this turn is doing when ${BRAND.NAME}'s own detection (from tool calls) cannot tell; use clear to remove it
@@ -3931,6 +3935,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     --no-fast, --standard   Disable fast mode explicitly.
     --print-config          Print the createSession payload and permission mapping;
                             does not create a chat.
+    --lead                  Start the chat as a DAEX Lead, which runs its own crew.
+                            It keeps your access limits.
     --parent <sessionId>    Link the new chat as a child of that session.
                             Defaults to $ADE_CHAT_SESSION_ID in tracked agent shells.
     --no-parent             A separate top-level chat that does not report back.
@@ -10835,6 +10841,21 @@ function readFastTierFlag(args: string[]): "ultrafast" | undefined {
   return readFlag(args, ["--ultrafast"]) ? "ultrafast" : undefined;
 }
 
+/** What makes a chat a DAEX Lead from here: the plain role, with a look picked at random. */
+function newLeadArgs(): { lead: SessionLeadConfig } {
+  return { lead: createDefaultLeadConfig({ seed: randomUUID() }) };
+}
+
+/** `--lead` on a new chat, to spread into its create args. */
+function readNewLeadFlag(args: string[]): { lead?: SessionLeadConfig } {
+  const end = firstTerminatorIndex(args);
+  // Not the words of a prompt: after `--`, or the value of another flag.
+  const index = args.findIndex((arg, at) => arg === "--lead" && (end < 0 || at < end) && !VALUE_CARRIER_FLAGS.has(args[at - 1] ?? ""));
+  if (index < 0) return {};
+  args.splice(index, 1);
+  return newLeadArgs();
+}
+
 /**
  * A merged call's provider, read as the flag is: `--arg provider=` and
  * `--input-json` land here too. A blank one is left out: the call's default applies.
@@ -11068,6 +11089,8 @@ function buildNewChatPlan(args: string[], defaultMode: "chat" | "cli"): CliPlan 
   const droidPermissionMode = readDroidPermissionMode(args);
   const fastMode = readFastModeFlag(args);
   const title = readValue(args, ["--title"]);
+  const lead = readNewLeadFlag(args);
+  if (lead.lead && mode !== "chat") throw new CliUsageError("--lead applies to chat mode only.");
   const printConfig = readFlag(args, ["--print-config"]);
 
   // One options object per surface, so the profile the flag is checked against
@@ -11128,6 +11151,7 @@ function buildNewChatPlan(args: string[], defaultMode: "chat" | "cli"): CliPlan 
         ...(droidPermissionMode ? { droidPermissionMode } : {}),
         ...devinPermissionArgs,
         ...copilotFlags,
+        ...lead,
         title,
         surface: readValue(args, ["--surface"]) ?? "work",
         ...(instanceId ? { instanceId } : {}),
@@ -14668,6 +14692,7 @@ const CHAT_LAUNCH_TERMINAL_PHASES = new Set(["completed", "failed", "cancelled"]
  */
 function buildChatLaunchPlan(args: string[]): CliPlan {
   refuseRemovedFlags(args, REMOVED_LAUNCH_FLAGS);
+  const lead = readNewLeadFlag(args);
   const modelArg = readValue(args, ["--model"]);
   const reasoningEffort = readValue(args, ["--reasoning-effort", "--effort"]);
   const permissionMode = readValue(args, ["--permission-mode", "--permissions"]);
@@ -14729,6 +14754,7 @@ function buildChatLaunchPlan(args: string[]): CliPlan {
   if (fastMode !== undefined) create.fastMode = fastMode;
   if (readFastTierFlag(args)) create.fastTier = "ultrafast";
   if (noParent) create.noParent = true;
+  Object.assign(create, lead);
   const launchArgs: JsonObject = {
     kind: "chat",
     // Nothing on this side opens the chat; "foreground" is for a client that does.
@@ -15434,7 +15460,7 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
   // the caller's own $ADE_CHAT_SESSION_ID and accept --session <id>.
   // `generate-names` takes no text, so a bare id names the session to rename
   // (otherwise it renamed the caller's own chat and lane by surprise).
-  const selfLifecycleSub = sub === "ask" || sub === "unask" || sub === "note" || sub === "activity" || sub === "group" || sub === "lead-update" || sub === "no-reply";
+  const selfLifecycleSub = sub === "ask" || sub === "unask" || sub === "note" || sub === "activity" || sub === "group" || sub === "lead-update" || sub === "no-reply" || sub === "lead";
   // New-lane launches take a prompt (`launch`) or a launch id (`launch-status`,
   // `launch-cancel`), never a session positional; they read their own.
   const launchSub = sub === "launch" || sub === "launches"
@@ -15514,6 +15540,20 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
           "chat",
           "leadSilent",
           collectGenericObjectArgs(args, targetSessionId ? { sessionId: targetSessionId } : {}),
+        ),
+      ],
+    };
+  }
+  if (sub === "lead") {
+    return {
+      kind: "execute",
+      label: "chat lead",
+      steps: [
+        actionStep(
+          "result",
+          "session",
+          "setLead",
+          withSession({ ...(sessionId ? {} : { sessionId: envChatSessionId() }), ...newLeadArgs() }),
         ),
       ],
     };
@@ -15960,6 +16000,7 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
   }
   if (sub === "create") {
     refuseRemovedFlags(args, REMOVED_LAUNCH_FLAGS);
+    const lead = readNewLeadFlag(args);
     const modelArg = readValue(args, ["--model"]);
     const reasoningEffort = readValue(args, ["--reasoning-effort", "--effort"]);
     const fastMode = readFastModeFlag(args);
@@ -16042,6 +16083,7 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
       ]),
       droidPermissionMode: readDroidPermissionMode(args),
       ...readCopilotLaunchFlags(args, provider ?? ""),
+      ...lead,
       title: readValue(args, ["--title"]),
       surface: readValue(args, ["--surface"]) ?? "work",
       // Which of this machine's provider accounts the session signs in as.

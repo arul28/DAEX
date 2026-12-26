@@ -61,7 +61,7 @@ import { readCloudSnapshotEnv, type SnapshotDeltaSyncResult } from "../../../../
 import { joinCloudBootLaunch } from "./cloudBootJoin";
 import type { CloudProvider } from "../../../../desktop/src/main/services/adeCloud/cloudProvider";
 import { cloudGrantReportMode, readCloudParentGrant } from "../../../../desktop/src/main/services/adeCloud/cloudLaunchParentGrant";
-import { withoutLeadConfig } from "../../../../desktop/src/shared/lead";
+import { withAgentMadeLead, withoutLeadConfig } from "../../../../desktop/src/shared/lead";
 import { rememberChildWakeToken, rememberExternalChat } from "../../../../desktop/src/main/services/chat/externalChats";
 import { parseChatLaunchArgs } from "../../../../desktop/src/main/services/chat/chatLaunchArgs";
 import { HOST_INSTANCE_ENV } from "../sync/hostInstanceGuard";
@@ -612,7 +612,7 @@ function underGrantedParent(args: ChatLaunchArgs, appArgs: unknown): ChatLaunchA
     chat: {
       ...args.chat,
       create: {
-        ...withoutLeadConfig(args.chat.create),
+        ...withAgentMadeLead(args.chat.create),
         orchestrationParentSessionId: grant.parentSessionId,
         spawnKind: grant.spawnKind,
         ...cloudGrantReportMode(grant),
@@ -673,17 +673,22 @@ function launchPayloadOf(
     ),
   );
   // Defense-in-depth alongside `cloudAgentActions.ts` and `withCloudParentGrant`:
-  // only a person-made launch (without a non-person `createdBy` stamp; iOS and
-  // web omit `createdBy`) may carry `lead` onto the cloud computer.
+  // a person-made launch (without a non-person `createdBy` stamp; iOS and web
+  // omit `createdBy`) carries `lead` onto the cloud computer as it is, an
+  // agent's only the plain one, an automation's or an unnamed maker's none.
   const rawCreatedBy = base?.createdBy;
   const createdByAllowed = rawCreatedBy == null
     || (typeof rawCreatedBy === "object"
       && !Array.isArray(rawCreatedBy)
       && (rawCreatedBy as { kind?: unknown }).kind === "person");
   const allowLead = request.madeBy?.kind === "person" && createdByAllowed;
-  const baseCreateForKeep = baseCreate
-    ? (allowLead ? baseCreate : withoutLeadConfig(baseCreate as Record<string, unknown> & { lead?: unknown }))
-    : null;
+  const createdByKind = createdByAllowed ? null : (rawCreatedBy as { kind?: unknown }).kind;
+  const agentLead = !allowLead
+    && ((request.madeBy?.kind === "agent" && request.madeBy.agent !== "automation") || request.madeBy?.kind === "person")
+    && (createdByAllowed || createdByKind === "agent" || createdByKind === "cli");
+  const heldLead = (create: Record<string, unknown> & { lead?: unknown }): Record<string, unknown> =>
+    allowLead ? create : agentLead ? withAgentMadeLead(create) : withoutLeadConfig(create);
+  const baseCreateForKeep = baseCreate ? heldLead(baseCreate) : null;
   // When the user switched models or providers during sign-in, drop the old
   // model's effort/fast options so the replacement model starts cleanly.
   const keptBaseCreate = baseCreateForKeep
@@ -701,7 +706,7 @@ function launchPayloadOf(
         ...topClean,
         chat: {
           ...baseChat,
-          create: withoutLeadConfig(baseCreate as Record<string, unknown> & { lead?: unknown }),
+          create: heldLead(baseCreate),
         },
       };
     }
