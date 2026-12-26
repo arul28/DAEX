@@ -528,8 +528,9 @@ const SAVED_CHATS_MAX_PAGES = 10;
 /**
  * Follow remaining saved-chat pages from an initial page (`overview.chats` or
  * `bridge.list`), deduplicating by `(machineKey, chatId)` keeping the newer
- * copy. A page that fails after the first keeps what the earlier pages read,
- * and says so (`partMissing`).
+ * copy. A page that fails after the first keeps what the earlier pages read
+ * (`pageFailed`). `partMissing`: the last page was not reached, for that reason
+ * or because there are more pages than one read takes.
  */
 async function paginateSavedChats(
   bridge: NonNullable<NonNullable<Window["ade"]["cloud"]>["savedChats"]>,
@@ -537,12 +538,12 @@ async function paginateSavedChats(
   initialChats: readonly CloudSavedChatRow[],
   initialCursor: string | null,
   maxContinuationPages: number,
-): Promise<{ chats: CloudSavedChatRow[]; partMissing: boolean }> {
+): Promise<{ chats: CloudSavedChatRow[]; partMissing: boolean; pageFailed: boolean }> {
   let cursor: string | null = initialCursor;
   if (!cursor) {
-    return { chats: [...initialChats], partMissing: false };
+    return { chats: [...initialChats], partMissing: false, pageFailed: false };
   }
-  let partMissing = false;
+  let pageFailed = false;
   const merged = new Map<string, CloudSavedChatRow>();
   const recordRow = (row: CloudSavedChatRow): void => {
     const key = `${row.machineKey.toLowerCase()}\u0000${row.chatId}`;
@@ -559,13 +560,13 @@ async function paginateSavedChats(
       return null;
     });
     if (!next) {
-      partMissing = true;
+      pageFailed = true;
       break;
     }
     for (const row of next.chats) recordRow(row);
     cursor = next.nextCursor;
   }
-  return { chats: [...merged.values()], partMissing };
+  return { chats: [...merged.values()], partMissing: Boolean(cursor), pageFailed };
 }
 
 /** The account machine key a saved row routes to under lane-move rules (`routeSavedChatsToLaneComputers`), or null. */
@@ -935,7 +936,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
       return null;
     });
     if (!stillWanted(context)) return;
-    let list: { chats: CloudSavedChatRow[]; partMissing: boolean } | null;
+    let list: Awaited<ReturnType<typeof paginateSavedChats>> | null;
     if (overview && Array.isArray(overview.chats)) {
       // Overview carries a smaller first page (50 rows vs 500), so allow a full
       // `SAVED_CHATS_MAX_PAGES` continuation budget to preserve 5,000+ chat coverage.
@@ -1082,13 +1083,17 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
     // name stays as listed, until a whole read or the computer's own list says
     // so. Never another project's rows (a tab switch), nor a row this read
     // shows on another computer, nor one deleted here.
-    const partial = overviewFailed || list.partMissing;
+    const terminalsMissing = overviewFailed || overview?.nextSessionCursor != null;
+    const partial = overviewFailed || list.partMissing || terminalsMissing;
     const listedIds = partial ? savedIdsByScope.get(scopeKey) : undefined;
     const namedChatIds = new Set(list.chats.map((row) => row.chatId));
+    const namedTerminalIds = new Set((overview?.sessions ?? []).map((row) => row.sessionId));
     const stillHeld = (session: TerminalSessionSummary): boolean =>
       session.cloudSavedCopy === true
       && listedIds?.has(session.id) === true
-      && (isSavedTerminalSession(session) ? overviewFailed : list.partMissing && !namedChatIds.has(session.id))
+      && (isSavedTerminalSession(session)
+        ? terminalsMissing && !namedTerminalIds.has(savedTerminalAddress(session.id)!.sessionId)
+        : list.partMissing && !namedChatIds.has(session.id))
       && !deletedAfter(-1, session.laneId, session.id);
     /** Its computer is live here and its own list came (or lists in the tab itself): nothing saved shows for it. */
     const ownListRead = (slice: CrossMachineMachineLanes): boolean => {
@@ -1408,8 +1413,11 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
         lanes.push(laneComputerLane({ laneId: row.laneId, laneName: row.laneName ?? row.laneId, laneColor: savedColor.get(row.laneId)?.color ?? null }, undefined));
       }
       const terminalComputerGone = (!box && !isLiveLaneComputer && isKeptWithoutComputer) || previous?.computerGone === true;
+      // The same CLI, as its computer last listed it itself: the saved copy takes its place.
+      const savedHere = new Set(rows.map((row) => row.sessionId));
       const priorSessions = (previous?.sessions ?? []).filter((session) => {
-        if (isSavedTerminalSession(session)) return false;
+        if (savedHere.has(session.id)) return false;
+        if (isSavedTerminalSession(session)) return stillHeld(session);
         if (!chatSliceIds.has(machineId) && session.cloudSavedCopy) return stillHeld(session);
         return true;
       });
@@ -1748,11 +1756,16 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
     // Rows of a connection this window lost, held until now: this read listed them again, or they are gone.
     // After a part, only the ones it listed leave.
     const listedNow = partial ? listedRowsNow() : null;
+    // A saved CLI's row id is not its session's: these are the sessions they stand for, each with its computer.
+    const savedTerminalsNow = [...(listedNow?.keys() ?? [])].flatMap((id) => savedTerminalAddress(id) ?? []);
     for (const [machineId, lostInScope] of slicesAwaitingSavedRead) {
       const slice = current[machineId];
       if (slice && !context.connections.some((connection) => connection.target.id === machineId)) {
+        const machineKey = sliceMachineKey(slice);
+        const showsSavedTerminal = (session: TerminalSessionSummary): boolean => savedTerminalsNow.some((saved) =>
+          saved.sessionId === session.id && (machineKey == null || sameMachineKey(saved.machineKey, machineKey)));
         const left = listedNow && (lostInScope == null || lostInScope === scopeKey)
-          ? slice.sessions.filter((session) => !namedChatIds.has(session.id) && (listedNow.get(session.id)?.length ?? 0) < 2 && !deletedAfter(-1, session.laneId, session.id))
+          ? slice.sessions.filter((session) => !namedChatIds.has(session.id) && (listedNow.get(session.id)?.length ?? 0) < 2 && !showsSavedTerminal(session) && !deletedAfter(-1, session.laneId, session.id))
           : [];
         if (left.length > 0) {
           if (left.length !== slice.sessions.length) store.mergeCrossMachineLanes({ machineId, machineName: slice.machineName, sessions: left });
@@ -1774,7 +1787,8 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
     ]));
     if (!partial) forgetChangesBefore(startTick);
     // The list shows what could be read. The rest (older chats, or the project's lanes) comes with the next try.
-    if (overviewFailed || list.partMissing) readFailed(context);
+    // More pages than one read takes is no failure: the next try would stop at the same page.
+    if (overviewFailed || list.pageFailed) readFailed(context);
     else forgetFailedReads();
   } catch (error) {
     // Keep what the list last showed.

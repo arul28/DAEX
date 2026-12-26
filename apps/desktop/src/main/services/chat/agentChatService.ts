@@ -70281,6 +70281,7 @@ export function createAgentChatService(args: {
   };
 
   const {
+    noteCliChildRestored,
     noteCliChildSelfReport,
     reportCliChildEnded,
     reportCliChildTurnEnded,
@@ -75383,6 +75384,16 @@ export function createAgentChatService(args: {
       ? ""
       : `This ${cliProviderName(provider)} CLI session goes on in a new ${BRAND.CLOUD_NAME} computer. Its earlier conversation could not move here, so it starts fresh in the same lane.`;
     const parentId = restoreArgs.parentChatId?.trim() ?? "";
+    // Before the CLI starts: what its parent already heard.
+    noteCliChildRestored(sessionId, resumeTargetId
+      ? await readCliProviderFinalMessage({
+          provider,
+          targetId: resumeTargetId,
+          cwd: lane.worktreePath,
+          configHome: cliMoveConfigHome(provider, instanceId),
+          startedAt: restoreArgs.startedAt ?? null,
+        })
+      : null);
     const launched = await cliLifecycle.launchMovedCli({
       id: sessionId,
       laneId: lane.id,
@@ -75411,12 +75422,10 @@ export function createAgentChatService(args: {
           ].join("\n")
         : "",
       goal: cli?.goal ?? null,
-      // Still under the chat that started it. As a restored chat, it reports there only within reach.
+      // Still under the chat that started it, exactly as saved: one that reported there goes on doing so (each
+      // report checks that the parent is within reach, and the parent may be restored after it), another never starts.
       parent: parentId && parentId !== sessionId
-        ? {
-            sessionId: parentId,
-            spawnKind: restoreArgs.spawnKind === "subagent" && (parentSessionReachableHere(parentId) || externalParentReachable(parentId)) ? "subagent" : "peer",
-          }
+        ? { sessionId: parentId, spawnKind: restoreArgs.spawnKind === "subagent" || restoreArgs.spawnKind === "peer" ? restoreArgs.spawnKind : null }
         : null,
     });
     // The same CLI, not a new one: it keeps its place and its line in the lists.

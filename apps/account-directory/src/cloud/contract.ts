@@ -3507,7 +3507,9 @@ export type CloudProjectOverview = {
   /** The first page of the project's saved chats (`GET /cloud/chats` reads the rest with `nextChatCursor`). */
   chats: CloudChatRow[];
   nextChatCursor: string | null;
+  /** The newest saved CLIs and shells. `nextSessionCursor`: there are more (`GET /cloud/sessions`); older servers leave it out. */
   sessions: CloudSessionRow[];
+  nextSessionCursor?: string | null;
   git: CloudGitSummaryCounts[];
   deletingSoon: Array<{ instanceId: string; laneId: string | null; deletesAt: number }>;
   checkedAt: number;
