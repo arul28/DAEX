@@ -7768,10 +7768,8 @@ describe("ADE Cloud lane backups", () => {
     harness.exec("drop table earlier");
     // The person deletes the lane (its computer, no lane kept): every backup of it stays for the undo only, until "remove now".
     expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${INSTANCE}`, { withoutCopy: true })).status).toBe(200);
-    expect(harness.rows("select machine_key, deleted_lane_id from cloud_lane_backups order by machine_key")).toEqual([{ machine_key: "key-a", deleted_lane_id: LANE }, { machine_key: "key-b", deleted_lane_id: LANE }]);
-    expect([await listedFor("key-a"), await listedFor("key-b")]).toEqual([[], []]);
-    expect((await harness.send(OWNER, "DELETE", `/cloud/lanes/deleted/${LANE}`)).status).toBe(200);
-    expect([harness.rows("select lane_id from cloud_lane_backups"), await objects()]).toEqual([[], []]);
+    expect([harness.rows("select machine_key || ':' || deleted_lane_id as kept from cloud_lane_backups order by machine_key"), await listedFor("key-a"), await listedFor("key-b")]).toEqual([[{ kept: `key-a:${LANE}` }, { kept: `key-b:${LANE}` }], [], []]);
+    expect([(await harness.send(OWNER, "DELETE", `/cloud/lanes/deleted/${LANE}`)).status, harness.rows("select lane_id from cloud_lane_backups"), await objects()]).toEqual([200, [], []]);
 
     // The account's delete: every object under backups/<user>/ and every row.
     // A computer of the account saves again, then the account goes.
@@ -7787,8 +7785,7 @@ describe("ADE Cloud lane backups", () => {
     expect([harness.rows("select lane_id from cloud_lane_backups"), await objects()]).toEqual([[], []]);
     harness.exec("update cloud_computers set deleted_at = null, idle_deleting_at = null, lane_id = ? where instance_id = ?", LANE, INSTANCE);
     await saveBackup();
-    // A deleted lane's kept copies go with the account too.
-    expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${INSTANCE}`, { withoutCopy: true })).status).toBe(200);
+    expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${INSTANCE}`, { withoutCopy: true })).status).toBe(200); // A deleted lane's kept copies go with the account too.
     expect((await objects()).length).toBeGreaterThan(0);
     await deleteAllAccountChats(harness.env, OWNER);
     expect([harness.rows("select lane_id from cloud_lane_backups where user_id = ?", OWNER), await objects()]).toEqual([[], []]);

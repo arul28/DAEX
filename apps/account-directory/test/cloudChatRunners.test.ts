@@ -586,7 +586,7 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
       `).bind(OWNER, b.laneId, NOW),
     ]);
     expect(await isGone(a.macId)).toBe(false);
-    expect((await send("DELETE", `/cloud/instances/${movedToId}`, { reason: "user" })).status).toBe(200);
+    expect((await send("DELETE", `/cloud/instances/${movedToId}`, { reason: "user", withoutCopy: true })).status).toBe(200);
     expect(await isGone(a.macId)).toBe(true);
   });
 

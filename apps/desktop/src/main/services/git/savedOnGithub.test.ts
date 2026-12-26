@@ -42,7 +42,7 @@ afterEach(() => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-it("never says saved for a branch that was deleted or force-pushed on GitHub, or that only another remote has", async () => {
+it("never says saved for a branch that was deleted or force-pushed on GitHub", async () => {
   git(clone, "push", "-q", "origin", "lane");
   expect(await ask()).toEqual({ count: 0, unchecked: false });
 
@@ -52,16 +52,19 @@ it("never says saved for a branch that was deleted or force-pushed on GitHub, or
   git(origin, "update-ref", "-d", "refs/heads/lane");
   expect(git(clone, "rev-list", "--count", "lane", "--not", "--remotes")).toBe("0");
   expect(await ask()).toEqual({ count: 2, unchecked: false });
+}, 60_000);
 
+it("never says saved for commits that only another remote has, or while GitHub doesn't answer", async () => {
   const other = path.join(root, "other.git");
   git(root, "init", "-q", "--bare", other);
   git(clone, "remote", "add", "other", other);
   git(clone, "push", "-q", "other", "lane");
   expect(await ask()).toEqual({ count: 2, unchecked: false });
 
-  // GitHub doesn't answer: a guess at most, and never "saved".
+  // A guess at most, also with everything pushed.
+  git(clone, "push", "-q", "origin", "lane");
   fs.renameSync(origin, `${origin}.away`);
-  expect(await ask()).toMatchObject({ unchecked: true });
+  expect(await ask()).toEqual({ count: 0, unchecked: true });
 }, 60_000);
 
 it("finds the commits where GitHub has them now: a branch or pull request that went on, and a squash merge", async () => {
