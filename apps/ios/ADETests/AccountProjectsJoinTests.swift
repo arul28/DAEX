@@ -222,6 +222,16 @@ final class AccountProjectsJoinTests: XCTestCase {
     XCTAssertNotNil(serviceErr)
     XCTAssertEqual(store.server(named: custom.name)?.url, custom.url)
 
+    // A pinned catalogue label must not hide a change to a different service.
+    var sentry = switchedService
+    sentry.catalogueId = "sentry"
+    let vendor = McpRegistryStore(client: PreviewMcpRegistryClient(servers: [sentry], vaultKeys: []))
+    var notion = sentry
+    notion.url = "https://mcp.notion.com/mcp"
+    let wrongVendor = await vendor.saveServer(notion, secrets: [], editing: sentry)
+    XCTAssertNotNil(wrongVendor)
+    XCTAssertEqual(vendor.server(named: sentry.name), sentry)
+
     // Transport failure before commit cleans only the newly staged slot and keeps old slot intact.
     var asStdio = custom
     asStdio.transport = .stdio

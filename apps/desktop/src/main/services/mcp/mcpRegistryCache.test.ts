@@ -268,6 +268,11 @@ describe("Vendor MCP multi-account naming and Computers/Projects scoping", () =>
     expect(launch()).toBeNull();
     await expect(edit({ ...registry[0]!, url: "https://mcp.sentry.dev/mcp" }, registry[0]!)).rejects.toThrow(MCP_SERVICE_CHANGE);
     expect(launch()).toBeNull();
+    const vendor = { ...registry[0]!, catalogueId: "sentry", url: "https://mcp.sentry.dev/mcp" };
+    registry = [vendor];
+    // A vendor label cannot carry the original project's grants to a new service.
+    await expect(edit({ ...vendor, url: "https://mcp.notion.com/mcp" }, vendor)).rejects.toThrow(MCP_SERVICE_CHANGE);
+    expect(registry).toEqual([vendor]);
   });
 
   it("waits for declared command values before starting an imported or custom server", () => {

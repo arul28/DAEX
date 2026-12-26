@@ -47,6 +47,8 @@ export function mcpServerStatus(
   const signIn = check?.signIns.get(server.name) ?? null;
   // An ended sign-in holds the server back from agents, whatever it answers.
   if (signIn?.state === "expired") return { kind: "sign-in-expired" };
+  // A previous successful handshake cannot make an incomplete account ready.
+  if (missing) return { kind: "missing-key" };
   const connection = registry.checking.has(server.name) ? null : registry.connections.get(server.name) ?? null;
   if (connection?.state === "connected") {
     if (signIn?.state === "valid") return { kind: "connected", toolCount: connection.toolCount };
@@ -60,7 +62,6 @@ export function mcpServerStatus(
     return { kind: "connected", toolCount: connection.toolCount };
   }
   if (connection?.state === "needs-sign-in") return { kind: "needs-sign-in", heldBack: true };
-  if (missing) return { kind: "missing-key" };
   if (connection?.state === "failed") return { kind: "failed", reason: connection.message };
   // Not checked yet: the sign-in check, which is quicker, may already know.
   if (signIn?.state === "needed") return { kind: "needs-sign-in", heldBack: true };

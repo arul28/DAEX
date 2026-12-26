@@ -100,6 +100,30 @@ describe("the MCP registry's transport repair", () => {
     ]);
   });
 
+  it("does not send a credential to a default workspace when a required header stops syncing", async () => {
+    const server: McpRegistryServer = {
+      name: "docs", transport: "http", url: "https://docs.example/mcp", envNames: [],
+      headerNames: ["Authorization", "X-Workspace-Id"], enabled: true, connectionId: "work",
+    };
+    const vault = emptyVault();
+    const key = (name: string) => mcpSecretVaultKey(server, "header", name);
+    const checked: string[] = [];
+    const service = createMcpRegistryService({
+      adeHome, vault, settings: accountSettings([server]).store,
+      checkConnection: async ({ headers }) => {
+        checked.push(headers?.["X-Workspace-Id"] ?? "default");
+        return { state: "connected", transport: "http", toolCount: 3, signInOffered: false, toolsNeedingSignIn: null };
+      },
+    });
+    await vault.set("all", "secret", key("Authorization"), "user-key");
+    await vault.set("all", "secret", key("X-Workspace-Id"), "work");
+    await service.connections(["docs"]);
+    await vault.remove("all", "secret", key("X-Workspace-Id"));
+    const result = await service.connections(["docs"], { force: true });
+    expect(checked).toEqual(["work"]);
+    expect(result.ok && result.value.connections).toMatchObject([{ state: "failed" }]);
+  });
+
   it("imports only the reviewed provider into a reserved second account without replacing the first", async () => {
     const url = "https://docs.example/mcp";
     const original: McpRegistryServer = {

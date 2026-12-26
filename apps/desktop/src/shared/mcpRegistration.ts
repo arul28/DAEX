@@ -24,6 +24,7 @@ import {
   type McpAccessRow,
   type McpProjectAccess,
 } from "./mcpProjectAccess";
+import { mcpCatalogueIdentity } from "./mcpServiceIdentity";
 import type { McpRegistryResult } from "./types/mcpRegistry";
 import {
   MAX_MACHINES_IN_LIST, intersectWhereScopes, normalizeProjectsScope, normalizeWhereScope,
@@ -207,6 +208,22 @@ export function mcpDestinationChanged(before: McpRegistryServer, after: McpRegis
     : before.transport === "stdio" || before.url !== after.url;
 }
 
+/** A saved catalogue label is an identity hint. Compare the target itself
+ * as well, or changing a named vendor's URL could retain the wrong grants. */
+export function mcpDestinationEditError(
+  previous: McpRegistryServer,
+  server: McpRegistryServer,
+  supplied: readonly string[],
+): string | null {
+  if (!mcpDestinationChanged(previous, server)) return null;
+  const inferred = (item: McpRegistryServer) => mcpCatalogueIdentity({ ...item, catalogueId: undefined })?.id;
+  if (inferred(previous) !== inferred(server) || mcpServiceKey(previous) !== mcpServiceKey(server)) {
+    return MCP_SERVICE_CHANGE;
+  }
+  const fields = server.transport === "stdio" ? server.envNames : server.headerNames;
+  return supplied.length && fields.some((name) => !supplied.includes(name)) ? MCP_REENTER_VALUES : null;
+}
+
 /** Save against the exact settings the editor opened. A different destination
  * must never see a mixture of the old and new credentials, even while a
  * second computer receives the vault and settings updates in either order. */
@@ -233,14 +250,15 @@ export async function editMcpConnection(args: {
     catalogueId: previous.catalogueId,
   };
   const service = mcpServiceKey(previous);
-  if (mcpServiceKey(server) !== service) throw new Error(MCP_SERVICE_CHANGE);
+  const values = args.secrets.filter((item) => item.value.length);
+  const editError = mcpDestinationEditError(previous, server, values.map((item) => item.name));
+  if (editError) throw new Error(editError);
   if (server.label && server.label !== previous.label && current.some((other) =>
     other !== previous && mcpServiceKey(other) === service
     && (other.label || other.name).trim().toLowerCase() === server.label!.toLowerCase())) {
     throw new Error("Choose a different name for this account.");
   }
 
-  const values = args.secrets.filter((item) => item.value.length);
   const field = server.transport === "stdio" ? "env" : "header";
   const fields = field === "env" ? server.envNames : server.headerNames;
   if (values.some((entry) => entry.field !== field || !fields.includes(entry.name))) {
@@ -248,9 +266,6 @@ export async function editMcpConnection(args: {
   }
   const rotate = mcpDestinationChanged(previous, server) && values.length > 0;
   if (rotate) {
-    if (fields.some((name) => !values.some((item) => item.field === field && item.name === name))) {
-      throw new Error(MCP_REENTER_VALUES);
-    }
     server.projectAccountId = mcpProjectAccountId(previous);
     server.connectionId = crypto.randomUUID();
   }

@@ -320,7 +320,10 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
     for (const name of server.headerNames) {
       const value = await vault.get(ACCOUNT_SCOPE_ALL, MCP_SECRET_VAULT_KIND, mcpSecretVaultKey(server, "header", name));
       if (!value.ok) return value;
-      if (value.value) headers[name] = value.value;
+      // Even a workspace header can select the account. Never check a
+      // different one by sending a partial set of headers.
+      if (!value.value) return { ok: false, rejected: true, message: `Enter a value for ${name} before checking this connection.` };
+      headers[name] = value.value;
     }
     const ownCredential = carriesMcpSignIn(headers);
     const current = await currentSignIn(server);

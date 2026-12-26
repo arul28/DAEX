@@ -540,10 +540,17 @@ struct McpRegistryServerItem: Identifiable, Equatable {
   /// Keep the form and the conditional write on the same rules. The form
   /// can separately ask for approval to reuse all previously saved values.
   func destinationEditError(from original: Self, supplying fields: Set<String>) -> String? {
-    guard serviceKey == original.serviceKey else {
+    guard !hasSameDestination(as: original) else { return nil }
+    // A stored catalogue label may still name the old service. Check the
+    // actual targets independently before carrying this account's grants.
+    var before = original
+    var after = self
+    before.catalogueId = nil
+    after.catalogueId = nil
+    guard serviceKey == original.serviceKey, before.matchedCatalogue?.id == after.matchedCatalogue?.id else {
       return "This is a different service. Add a new connection to keep your current project settings."
     }
-    if !fields.isEmpty, !hasSameDestination(as: original) {
+    if !fields.isEmpty {
       let required = Set(transport == .stdio ? envNames : headerNames)
       if !required.isSubset(of: fields) {
         return "Enter every value for this new destination or remove any fields you don’t need."

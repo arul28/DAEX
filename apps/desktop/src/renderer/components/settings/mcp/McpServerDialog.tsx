@@ -38,8 +38,7 @@ import { ModernRows, roveButtons, SettingsSegmented } from "../primitives";
 import { IntegrationScopeRows } from "../integrations/integrationAppShared";
 import type { IntegrationScopesState } from "../integrations/useIntegrationScopes";
 import { McpProjectExceptions, useMcpAccountChoice } from "./McpConnectionAccess";
-import { MCP_SERVICE_CHANGE, MCP_REENTER_VALUES, mcpDestinationChanged, type McpAccountChoice } from "../../../../shared/mcpRegistration";
-import { mcpServiceKey } from "../../../../shared/mcpProjectAccess";
+import { mcpDestinationChanged, mcpDestinationEditError, type McpAccountChoice } from "../../../../shared/mcpRegistration";
 import type { McpSettingsIndex } from "./mcpProjectSettings";
 import { McpSecretWarnings } from "./McpSecretWarnings";
 import type { McpSecretValue } from "./useMcpRegistry";
@@ -236,11 +235,10 @@ export function McpServerDialog({
     [form, argList, existingNames, isEditing],
   );
   const editProblem = editing && changedDestination && !firstFormProblem
-    ? mcpServiceKey({ ...editing, ...preview }) !== mcpServiceKey(editing)
-      ? MCP_SERVICE_CHANGE
-      : replacingValues && activeFieldRows.some((row) => row.name.trim() && !row.value)
-        ? MCP_REENTER_VALUES
-        : null
+    ? mcpDestinationEditError(editing, {
+        ...editing, ...preview,
+        [isCommand ? "envNames" : "headerNames"]: activeFieldRows.map((row) => row.name.trim()).filter(Boolean),
+      }, activeFieldRows.filter((row) => row.value).map((row) => row.name.trim()))
     : null;
   const jsonProblem = useMemo((): string | null => {
     if (!snippet.trim()) return "Paste a JSON snippet from the server's setup docs.";
