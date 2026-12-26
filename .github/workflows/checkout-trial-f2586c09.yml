@@ -1,0 +1,66 @@
+name: Compare CI checkout times f2586c09
+on:
+  push:
+    branches: [daex/ci-select-webclient]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    if: github.repository == 'arul28/DAEX' && github.event.created && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    name: Compare ${{ matrix.sample }} ${{ matrix.mode }}
+    strategy:
+      max-parallel: 2
+      fail-fast: false
+      matrix:
+        sample: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        mode: [full, sparse, limit]
+    env:
+      SAMPLE_SHA: b47bc6e6c8aa49cee3bc92b69b16989ca8bf410a
+      MODE: ${{ matrix.mode }}
+      PATTERNS: |
+        *.[jt]s
+        *.[jt]sx
+        *.[cm][jt]s
+        *.[cm][jt]sx
+        package.json
+        vitest.durations.json
+        .gitattributes
+        .npmrc
+        /scripts/ci/
+        /apps/web/package-lock.json
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SAMPLE_SHA }}
+          fetch-depth: 2
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: ${{ matrix.mode != 'full' && env.PATTERNS || '' }}
+          filter: ${{ matrix.mode == 'limit' && 'blob:limit=1m' || '' }}
+      - name: Verify the index, inputs and helper diff
+        run: |
+          node <<'JS'
+          const { execFileSync } = require('node:child_process');
+          const fs = require('node:fs');
+          const assert = require('node:assert/strict');
+          const git = (...args) => execFileSync('git', args, { encoding:'utf8', maxBuffer:16 * 1024 * 1024 });
+          assert.equal(git('rev-parse','HEAD').trim(), process.env.SAMPLE_SHA);
+          const files=git('ls-files','-t','-z').split('\0').filter(Boolean);
+          const names=files.map(s=>s.slice(2));
+          assert.deepEqual(names,git('ls-tree','-r','--name-only','-z','HEAD').split('\0').filter(Boolean));
+          const skipped=files.filter(s=>s.startsWith('S ')).length;
+          assert.ok(process.env.MODE==='full' ? skipped===0 : skipped>0);
+          const inputs=names.filter(n=>/\.[cm]?[jt]sx?$/.test(n)||/(^|\/)(package\.json|vitest\.durations\.json|\.npmrc|\.gitattributes)$/.test(n)||n.startsWith('scripts/ci/')||n==='apps/web/package-lock.json');
+          for (const n of inputs) assert.ok(fs.existsSync(n),n);
+          console.log(names.length, 'tracked,', skipped, 'sparse,', inputs.length, 'inputs present');
+          console.time('helper');
+          git('diff','--name-only','--no-renames','HEAD^1','HEAD');
+          const manifest=git('diff','HEAD^1','HEAD','--','apps/desktop/package.json');
+          assert.ok(manifest.includes('@@'));
+          console.timeEnd('helper');
+          JS
