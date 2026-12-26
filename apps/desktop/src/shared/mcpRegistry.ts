@@ -333,6 +333,8 @@ export type McpOAuthToken = {
   clientSecret: string | null;
   tokenEndpoint: string;
   resource: string;
+  /** ISO time the person signed in; a renewal keeps it. Absent on an older sign-in. */
+  signedInAt?: string;
 };
 
 /** A stored sign-in, or null for anything that is not one. */
@@ -362,6 +364,7 @@ export function parseMcpOAuthToken(raw: string | null | undefined): McpOAuthToke
     clientSecret: text(value.clientSecret),
     tokenEndpoint,
     resource: text(value.resource) ?? url,
+    ...(text(value.signedInAt) ? { signedInAt: text(value.signedInAt)! } : {}),
   };
 }
 

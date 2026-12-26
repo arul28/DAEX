@@ -125,6 +125,11 @@ export type McpRegistryChatStatus = {
    * back 401). The chat offers DAEX's own Sign in. Absent from an older brain.
    */
   needsSignIn?: string[];
+  /**
+   * Which sign-in of each `needsSignIn` server is missing, as an opaque key: it
+   * changes once the server gets signed in. Absent from an older brain.
+   */
+  signInKeys?: Record<string, string>;
 };
 
 export function mcpServerSecretQuestionId(field: McpSecretField, name: string): string {
