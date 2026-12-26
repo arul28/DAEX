@@ -561,7 +561,7 @@ export function approvalAgentName(family: string | null | undefined): string {
 const EMPTY_TITLE = /^(?:copilot [\w-]+ permission|(?:cursor|cursor sdk|droid) permission required|additional permissions requested)$/i;
 const EMPTY_ACP_TITLE = /^.+ needs permission$/i;
 /** DAEX's own titles that say no more than the plain one: "Allow Bash?", "Run bash?", "Muse wants to run a command", "Cursor asks before changing this file". */
-const PLAIN_TITLE = /^(?:(?:allow|run) \S+(?: once)?\?|muse wants .+|cursor asks before .+)$/i;
+const PLAIN_TITLE = /^(?:(?:allow|run) \S+(?: once)?\?|muse wants .+|cursor asks before .+|.+ wants to control apps on this computer)$/i;
 
 /** The verbatim subject is for Copy and a scrolling body; cap what rides every event. */
 const VERBATIM_SUBJECT_MAX_CHARS = 4_000;

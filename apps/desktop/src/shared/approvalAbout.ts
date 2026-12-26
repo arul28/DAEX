@@ -52,7 +52,7 @@ const KNOWN: ReadonlyMap<string, Known> = new Map(([
   [PAGE, "fetch webfetch fetchurl url"],
   [{ kind: "web", wants: "wants to search the web" }, "web websearch googlewebsearch"],
   [{ kind: "web", wants: "wants to use the internet" }, "network"],
-  [SCREEN, "computer computeruse"],
+  [SCREEN, "computer computeruse computercontrol"],
   [{ kind: "agent", wants: "wants to start a subagent" }, "task agent subagent spawnagent"],
   [{ kind: "agent", wants: "wants to start on its plan" }, "exitspecmode exitplanmode"],
   [{ kind: "agent", wants: "wants to save a memory" }, "memory"],
