@@ -162,6 +162,8 @@ export type AppControlAgentActionDeps<TClient extends AppControlAgentCdpClient =
   /** Runs `fn` against a connected CDP client, reusing the screencast socket when it fits. */
   withCdp: <T>(fn: (client: TClient, session: AppControlSession) => Promise<T>) => Promise<T>;
   enablePageDomain: (client: TClient) => Promise<void>;
+  /** Only App Control windows need an initial frame. Leave attached browser tabs alone. */
+  paintHiddenWindow?: boolean;
   normalizeViewportPoint: (
     client: TClient,
     point: { x: number; y: number; scale?: number | null; coordinateSpace?: AppControlCoordinateSpace | null },
@@ -207,6 +209,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
   // before/after pair is the only place these are read from.
   let lastObservedUrl: string | null = null;
   let lastObservedTitle: string | null = null;
+  let paintedDocument: { targetId: string | null; timeOrigin: number } | null = null;
   const recentObservationsBySession = new Map<string, Map<string, AppControlObservation>>();
   const knownObservationDirs = new Set<string>();
 
@@ -343,6 +346,69 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     }
   };
 
+  const captureFrame = async (
+    client: TClient,
+    format: "png" | "jpeg",
+    firstPixelOnly = false,
+  ): Promise<CdpScreenshotResponse> => {
+    await deps.enablePageDomain(client);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stopListening: (() => void) | undefined;
+    try {
+      return await Promise.race([
+        client.send<CdpScreenshotResponse>("Page.captureScreenshot", {
+          format,
+          ...(format === "jpeg" ? { quality: EPHEMERAL_IMAGE_JPEG_QUALITY } : {}),
+          fromSurface: true,
+          ...(firstPixelOnly ? {
+            clip: { x: 0, y: 0, width: 1, height: 1, scale: 1 },
+            captureBeyondViewport: false,
+          } : {}),
+        }),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error(`Page.captureScreenshot timed out after ${SCREENSHOT_TIMEOUT_MS}ms.`)), SCREENSHOT_TIMEOUT_MS);
+          stopListening = client.on?.("Page.frameNavigated", (event) => {
+            const frame = isRecord(event) && isRecord(event.frame) ? event.frame : null;
+            if (frame && !frame.parentId) reject(new Error("The page changed during the screenshot."));
+          });
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+      stopListening?.();
+    }
+  };
+
+  // Electron can accept pointer commands but drop them if a covered window
+  // loaded without painting. Request one pixel before resolving the target.
+  // Keep the window covered and discard the result. Never replay the input.
+  const ensurePointerFrame = async (client: TClient, session: AppControlSession, input: AppControlAgentClickArgs) => {
+    if (!deps.paintHiddenWindow) return;
+    const read = evaluatePage(client);
+    const identity = "[performance.timeOrigin, location.href]";
+    const before = await read(
+      `document.hidden && !performance.getEntriesByType('paint').length ? ${identity} : null`,
+    );
+    if (before === null) return;
+    if (!Array.isArray(before) || typeof before[0] !== "number" || typeof before[1] !== "string") {
+      throw new Error("Could not identify the page before the pointer action. Observe again.");
+    }
+    const [timeOrigin, url] = before;
+    // Paint timing may be unavailable in a background document.
+    if (paintedDocument && paintedDocument.targetId === session.cdpTargetId && paintedDocument.timeOrigin === timeOrigin) return;
+    await checkDispatch(client, input);
+    const frame = await captureFrame(client, "png", true).catch((error: unknown) => {
+      if (error instanceof Error && error.message.includes("timed out")) return null;
+      throw error;
+    });
+    if (!frame?.data) throw new Error("The covered page did not paint. No input was sent. Bring the window forward before clicking.");
+    const after = await read(identity);
+    if (!Array.isArray(after) || after[0] !== timeOrigin || after[1] !== url) {
+      throw new Error("The page changed before the pointer action. Observe again.");
+    }
+    paintedDocument = { targetId: session.cdpTargetId, timeOrigin };
+  };
+
   /**
    * Observations always want a fresh full-fidelity paint, so this forces
    * `Page.captureScreenshot` rather than reusing the throttled screencast
@@ -353,30 +419,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     session: AppControlSession,
     format: "png" | "jpeg" = "png",
   ): Promise<AppControlScreenshot> => {
-    await deps.enablePageDomain(client);
-    const capture = async (): Promise<CdpScreenshotResponse> => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      let stopListening: (() => void) | undefined;
-      try {
-        return await Promise.race([
-          client.send<CdpScreenshotResponse>("Page.captureScreenshot", {
-            format,
-            ...(format === "jpeg" ? { quality: EPHEMERAL_IMAGE_JPEG_QUALITY } : {}),
-            fromSurface: true,
-          }),
-          new Promise<never>((_resolve, reject) => {
-            timer = setTimeout(() => reject(new Error(`Page.captureScreenshot timed out after ${SCREENSHOT_TIMEOUT_MS}ms.`)), SCREENSHOT_TIMEOUT_MS);
-            stopListening = client.on?.("Page.frameNavigated", (event) => {
-              const frame = isRecord(event) && isRecord(event.frame) ? event.frame : null;
-              if (frame && !frame.parentId) reject(new Error("The page changed during the screenshot."));
-            });
-          }),
-        ]);
-      } finally {
-        clearTimeout(timer);
-        stopListening?.();
-      }
-    };
+    const capture = () => captureFrame(client, format);
     // Chromium never answers a capture of a page that is being replaced (a
     // click that opened another one); the page that replaced it answers.
     const response = await capture().catch(async () => {
@@ -715,21 +758,26 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     }
   };
 
+  const pointCoordinates = (input: AppControlAgentClickArgs | AppControlAgentHoverArgs) => {
+    const x = optionalFiniteNumber(input.x);
+    const y = optionalFiniteNumber(input.y);
+    if (x == null && y == null) return null;
+    if (x == null || y == null) {
+      throw new Error("App Control click requires both x and y when using coordinates.");
+    }
+    return { x, y };
+  };
+
   const resolveAgentPoint = async (
     client: TClient,
     session: AppControlSession,
     input: AppControlAgentClickArgs | AppControlAgentHoverArgs,
     tracker: AgentActionEffectTracker,
+    coordinates = pointCoordinates(input),
   ): Promise<{ x: number; y: number; element: AppControlElementSnapshot | null }> => {
-    const x = optionalFiniteNumber(input.x);
-    const y = optionalFiniteNumber(input.y);
-    if (x != null || y != null) {
-      if (x == null || y == null) {
-        throw new Error("App Control click requires both x and y when using coordinates.");
-      }
+    if (coordinates) {
       const point = await deps.normalizeViewportPoint(client, {
-        x,
-        y,
+        ...coordinates,
         scale: input.scale ?? null,
         coordinateSpace: input.coordinateSpace ?? null,
       });
@@ -944,6 +992,8 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
   const agentClick = async (input: AppControlAgentClickArgs): Promise<AppControlAgentActionResult> =>
     withPurchaseGuard(input, (checkPurchase) => runAgentAction("dragPath" in input ? "drag" : "click", input, async (client, session, tracker) => {
       const path = dragPath(input);
+      const coordinates = path ? null : pointCoordinates(input);
+      if (path || coordinates || hasElementTarget(input)) await ensurePointerFrame(client, session, input);
       if (path) {
         const normalizedPath = input.coordinateSpace === "screenshot"
           ? await (async () => {
@@ -964,7 +1014,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
         await checkDispatch(client, input);
         return drawPath(normalizedPath, (event) => client.send("Input.dispatchMouseEvent", event));
       }
-      const point = await resolveAgentPoint(client, session, input, tracker);
+      const point = await resolveAgentPoint(client, session, input, tracker, coordinates);
       await checkPurchase(() => purchaseAt(client, { x: point.x, y: point.y }, null, point.element));
       await noteDemoAction(client, session, "click", {
         point: { x: point.x, y: point.y },
@@ -1277,6 +1327,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
      */
     resetTrace: (): void => {
       actionTrace = [];
+      paintedDocument = null;
       recentObservationsBySession.clear();
     },
   };
