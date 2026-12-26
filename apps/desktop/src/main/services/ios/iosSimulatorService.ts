@@ -1001,6 +1001,13 @@ function isTerminatedByTimeout(error: unknown): boolean {
   return record.killed === true && record.signal === "SIGTERM";
 }
 
+/** The last thing a stopped `simctl` printed ("Waiting on Data Migration: …"): it names what the Mac waits for. */
+function lastSimctlLine(error: unknown): string | null {
+  const { stdout, stderr } = error as { stdout?: unknown; stderr?: unknown };
+  const lines = [stdout, stderr].flatMap((text) => (typeof text === "string" ? text.split(/\r?\n/) : []));
+  return lines.map((line) => line.trim()).filter(Boolean).at(-1)?.slice(0, 300) ?? null;
+}
+
 /**
  * A failed `simctl io … screenshot`. It often exits with nothing on stderr but
  * its "Note: No display specified" line, so the error says how it ended (a
@@ -4388,7 +4395,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     } catch (error) {
       // CoreSimulator did not answer in time: the Mac's simulator service is
       // stuck or the Mac is too busy. ADE only waited.
-      if (isTerminatedByTimeout(error)) throw markExpected(new Error(timeoutMessage, { cause: error }), "environment");
+      if (isTerminatedByTimeout(error)) {
+        const said = lastSimctlLine(error);
+        throw markExpected(new Error(said ? `${timeoutMessage} Its last message: ${said}` : timeoutMessage, { cause: error }), "environment");
+      }
       throw error;
     }
   };

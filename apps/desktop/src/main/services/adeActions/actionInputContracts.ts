@@ -922,9 +922,9 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run chat.getDevicePick --input-json '{\"sessionId\":\"chat-123\",\"kind\":\"ios\"}'",
     },
     askDevicePick: {
-      description: "Ask the person where one kind of device work runs. Answers at once with a saved pick; `change` asks for another place when that one can't do it, and needs `why`. The card doesn't stop other work, and a late answer arrives in the chat by itself.",
-      input: "object { sessionId: string, kind: \"ios\" | \"android\" | \"mac\", change?: boolean, why?: string }",
-      example: "daex devices ask ios --change --why \"Mac Studio has no Xcode\"",
+      description: "Ask the person where one kind of device work runs. Answers at once with a saved pick; `change` asks for another place when that one can't do it, and needs `why`. `recommend` highlights one place (a machine's name, `here` or `cloud`). The card doesn't stop other work, and a late answer arrives in the chat by itself.",
+      input: "object { sessionId: string, kind: \"ios\" | \"android\" | \"mac\", change?: boolean, why?: string, recommend?: string }",
+      example: "daex devices ask ios --change --why \"Mac Studio has no Xcode\" --recommend \"MacBook\"",
     },
     clearAsk: {
       description: "Take back a \"Needs you\" hand this chat raised with `daex chat ask`. Clears only the agent-raised marker: a hand the user raised, the turn-end inference, and a provider question card are left alone. Use it when you asked and then kept working anyway, so the row stops claiming it is blocked on the user.",

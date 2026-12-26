@@ -14802,6 +14802,8 @@ export type DevicePickHost = {
   askNow(args: DevicePickAskArgs): Promise<DevicePickAskResult>;
   /** The person switched a tool to another computer: that is their pick for this chat. */
   personChose(args: ChatSetDeviceSourceArgs): void;
+  /** An agent chose a place for a tool: throws when the person's pick is another one. */
+  refuseAgainstPick(args: ChatSetDeviceSourceArgs): Promise<void>;
 };
 
 /** What a caller hands `requestChatInput` to raise a blocking pending-input card in a chat. */
@@ -116185,6 +116187,10 @@ ${schedule.prompt}`
     notePersonDeviceChoice(args: ChatSetDeviceSourceArgs): void {
       devicePickHost?.personChose({ ...args, sessionId: deviceSourcesSession(args?.sessionId).session.id });
     },
+    /** Before `setDeviceSource` for an agent (`daex devices use`): throws when the person picked another place for this kind. */
+    async refuseDeviceChoiceAgainstPick(args: ChatSetDeviceSourceArgs): Promise<void> {
+      await devicePickHost?.refuseAgainstPick({ ...args, sessionId: deviceSourcesSession(args?.sessionId).session.id });
+    },
     async getDevicePick(args: { sessionId?: string; kind?: DevicePickKind } | null | undefined): Promise<DevicePickPanel> {
       const { sessionId, kind, host } = devicePickCall(args);
       return await host.panel(sessionId, kind);
@@ -116198,7 +116204,11 @@ ${schedule.prompt}`
     },
     async askDevicePick(args: DevicePickAskArgs): Promise<DevicePickAskResult> {
       const { sessionId, kind, host } = devicePickCall(args);
-      return await host.askNow({ sessionId, kind, change: args.change === true, why: typeof args.why === "string" ? args.why.trim().slice(0, 200) || null : null });
+      return await host.askNow({
+        sessionId, kind, change: args.change === true,
+        why: typeof args.why === "string" ? args.why.trim().slice(0, 200) || null : null,
+        recommend: typeof args.recommend === "string" ? args.recommend.trim() || null : null,
+      });
     },
     getMcpApp: mcpApps.get,
     mcpAppRequest: mcpApps.request,
