@@ -550,14 +550,17 @@ export function buildToolApprovalAgentCard(input: ToolApprovalAgentCardInput): A
   const command = commandOf(meta);
   const tool = toolOf(meta);
   const paths = pathsOf(meta);
+  // The whole subject when it is more than a path or a tool's name: a file
+  // with its diff, a tool with its arguments.
+  const subjectText = readText(meta?.subjectText);
   const subject = command
     // What the card shows is masked, as every approval headline is; the
     // exact command is what "Allow this command" covers.
     ? { label: shortCommand(redactCommandLine(command)), verbatim: capVerbatim(command) }
     : paths.length
-      ? { label: paths.length === 1 ? paths[0]! : `${paths.length} files`, verbatim: capVerbatim(paths.join("\n")) }
+      ? { label: paths.length === 1 ? paths[0]! : `${paths.length} files`, verbatim: capVerbatim(subjectText ?? paths.join("\n")) }
       : tool
-        ? { label: tool, verbatim: null }
+        ? { label: tool, verbatim: subjectText ? capVerbatim(subjectText) : null }
         : null;
   // The grant code's own words for what it remembers (`sessionAllowButtonLabel`),
   // so the card never claims less than "Allow for this chat" allows.

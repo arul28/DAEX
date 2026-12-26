@@ -517,6 +517,25 @@ With `mcp` on, the worker adds `createMcpExtension()`,
 - Hook timeout: the gate entry states `timeout: 86400`, the script denies 15 s
   earlier; an abandoned hook retires the card
   (`agent_chat.cursor_permission_hook_abandoned`).
+- **Cursor's own question** (`cursorSdkToolApproval.ts`): in Agent mode Cursor
+  checks each call after the hook allowed it (Auto-review, team and project
+  rules, protected files such as `.vscode/`). A call it wants a person for comes
+  through `local.onToolApproval` and gets its own card, "Cursor asks before …",
+  with Cursor's reason, Allow and Deny. Without a handler Cursor refuses the call.
+  - **Agent mode only.** With Auto-review off the SDK reads a handler as "ask
+    about every call", so Full access, Ask and Plan pass none. A chat switched to
+    Full access in the middle of a run answers the rest of its questions itself.
+  - **A flagged call has two cards**, DAEX's and then Cursor's. DAEX must answer
+    its hook before Cursor checks, so the first card cannot hold Cursor's reason,
+    and "allow for this chat" on the first never answers the second.
+  - **A delete has one.** Cursor asks about every delete and gives no reason, so
+    an Allow on DAEX's card answers Cursor too, for that call and that file, once
+    (`sdkAllowedDeletes`).
+  - The end of the run, a Stop, or the worker's death closes an open card.
+- **Cursor's rules** (SDK 1.7.0): Auto-review reads `autoRun` in
+  `.cursor/permissions.json` (project and user); the team's dashboard
+  instructions replace them. A team that turns Auto-review off gets the first
+  mode it leaves on: Allowlist, Run Everything, or ask before every call.
 - **Fork is a replay** (no SDK fork); `providerForkReplaysTranscript` marks it
   and cross-machine fork excludes it.
 - **Sending during a turn:** inline via `Run.steer`, local or Cursor Cloud
