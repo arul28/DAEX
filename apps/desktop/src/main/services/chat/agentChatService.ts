@@ -155,7 +155,7 @@ import {
   type AttachmentLabel,
 } from "../../../shared/attachmentLabels";
 import { attachmentMedia, mediaNotSupportedHint } from "../../../shared/attachmentMedia";
-import { codexAudioAttachmentDecision, droidPdfDocuments, openCodeMediaFiles } from "./attachmentMediaRouting";
+import { codexAudioAttachmentDecision, copilotAudioDecision, droidPdfDocuments, openCodeMediaFiles } from "./attachmentMediaRouting";
 import {
   claimScheduledDraft,
   createDraft,
@@ -895,6 +895,7 @@ import {
   imageNotInlinedHintPart,
   imageNotInlinedText,
   inlineAttachmentHintPart,
+  newInlineMediaBudget,
 } from "./attachmentInlineGuard";
 import { MAX_PROVIDER_INLINE_FILE_BYTES } from "../../../shared/chatAttachmentLimits";
 import {
@@ -16386,9 +16387,11 @@ export function createAgentChatService(args: {
     managed: ManagedChatSession,
     resolvedAttachments: readonly ResolvedAgentChatFileRef[],
   ): { files: ReturnType<typeof openCodePromptFiles>; hints: string[] } => {
+    const model = resolveSessionModelDescriptor(managed.session);
     const routed = openCodeMediaFiles({
       attachments: resolvedAttachments,
-      mediaInput: resolveSessionModelDescriptor(managed.session)?.openCodeMediaInput,
+      mediaInput: model?.openCodeMediaInput,
+      audioTypes: model?.openCodeAudioTypes,
       byteSize: resolvedAttachmentDiskSize,
     });
     return { files: openCodePromptFiles(routed.filePaths), hints: routed.hints };
@@ -85908,6 +85911,8 @@ export function createAgentChatService(args: {
    * rejects one over 5 MB of base64 and fails the whole request), and goes
    * only to a model that reads images; Auto picks one that does. An image
    * left out becomes a note in the prompt instead of a rejected request.
+   * Audio goes as sound for Copilot's runtime to pass on or leave out
+   * (`copilotAudioDecision`).
    */
   const copilotSdkAttachments = async (
     managed: ManagedChatSession,
@@ -85917,12 +85922,27 @@ export function createAgentChatService(args: {
     const readsImages = !descriptor || descriptor.providerModelId === "auto" || descriptor.capabilities.vision;
     const attachments: CopilotSdkAttachment[] = [];
     const notes: string[] = [];
+    const audioBudget = newInlineMediaBudget();
     for (const attachment of resolved) {
       if (attachment.type !== "image") {
-        // Copilot's models take no audio or video, so those go as a path the
-        // agent can open. A PDF and any other file go as Copilot's own file
-        // attachment, which its runtime reads for a model that takes it.
+        // Copilot's models take no video, so that goes as a path the agent can
+        // open. A PDF and any other file go as Copilot's own file attachment,
+        // which its runtime reads for a model that takes it.
         const media = attachmentMedia(attachment, attachment._resolvedPath);
+        if (media?.kind === "audio" && !attachmentIsReferenceOnly(attachment)) {
+          const audio = await copilotAudioDecision({
+            media,
+            agentPath: attachment._resolvedPath,
+            byteLength: resolvedAttachmentDiskSize(attachment),
+            readBytes: () => readResolvedAttachmentBytes(attachment),
+            budget: audioBudget,
+          });
+          notes.push(audio.note);
+          if (audio.bytes) {
+            attachments.push({ type: "blob", data: Buffer.from(audio.bytes).toString("base64"), mimeType: media.type, displayName: path.basename(attachment.path) });
+          }
+          continue;
+        }
         if (media && media.kind !== "pdf") {
           notes.push(mediaNotSupportedHint(attachment._resolvedPath, media));
           continue;

@@ -1820,9 +1820,9 @@ the only caller of `inference.trygravity.ai`.
 - **Attachments**: all three models read images and PDFs through Gravity
   (checked live on 2026-12-10, 1214 on 2026-12-15). Audio fails on GLM and 1017 in every format (502, or
   ignored). GLM 5.3 Flash reads video (`video_url`), DeepSeek V4.1 Flash does
-  not (502); OpenCode drops every video and audio file part anyway, so both go
-  to the agent as a path (`mediaInput` in `adeFreeModels.ts`,
-  `OPENCODE_DROPS_MEDIA`). OpenCode sends every earlier attachment again with
+  not (502); DAEX passes no video file part to OpenCode, and these models list no
+  audio, so both go to the agent as a path (`mediaInput` in `adeFreeModels.ts`,
+  `openCodeMediaFiles`). OpenCode sends every earlier attachment again with
   each call: a call past Gravity's 8 MiB loses its oldest attachments first,
   each as a short note (`fitAttachments`); text alone past it is
   `free_models_too_large`. The server reads up to 16 MiB, the desktop relay's
