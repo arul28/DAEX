@@ -58,7 +58,7 @@
     "@muse-code/sdk": "1.4.28",
     "@opencode/client": "2.6.7",
     "@sentry/node": "11.25.0",
-    "@types/node": "^24.19.2",
+    "@types/node": "^26.6.12",
     "@types/pngjs": "^6.0.5",
     "@types/ws": "^8.18.2",
     "esbuild": "0.28.2",
@@ -66,10 +66,10 @@
     "mp4-muxer": "^5.2.2",
     "pngjs": "^7.0.0",
     "postject": "^1.0.0-alpha.6",
-    "tsup": "^8.3.5",
+    "tsup": "^9.0.0",
     "tsx": "^4.23.15",
-    "typescript": "^5.7.3",
+    "typescript": "^7.1.2",
     "typescript-native": "npm:typescript@7.1.2",
-    "vitest": "^0.34.6"
+    "vitest": "^5.1.2"
   }
 }
