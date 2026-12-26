@@ -3117,16 +3117,21 @@ export function registerRuntimeBridge({
       }
       if (!bindingKey) return { released: 0 };
       // A pump's replay flag flips from `live` to `replay` once it is caught up,
-      // so it can own both key variants. Release the whole (binding, category).
-      const prefix = runtimeEventRequestKeyPrefix(
-        bindingKey,
-        isRemoteRuntimeEventCategory(arg?.category) ? arg.category : undefined,
-      );
+      // so it can own both key variants. Match the exact bindingKey and request
+      // keys rather than a raw string prefix so one POSIX checkout path cannot
+      // collide with another whose path begins with `${bindingKey}:${cat}:`.
+      const category = isRemoteRuntimeEventCategory(arg?.category) ? arg.category : undefined;
+      const prefix = runtimeEventRequestKeyPrefix(bindingKey, category);
+      const liveRequestKey = `${prefix}live`;
+      const replayRequestKey = `${prefix}replay`;
       const released = cleanupRuntimeEventSubscriptions(
         event.sender.id,
-        (subscription) => subscription.requestKey.startsWith(prefix),
+        (subscription) =>
+          subscription.bindingKey === bindingKey &&
+          (subscription.requestKey === liveRequestKey || subscription.requestKey === replayRequestKey),
       );
-      subscribeRetry.forget(event.sender.id, prefix);
+      subscribeRetry.forgetExact(event.sender.id, liveRequestKey);
+      subscribeRetry.forgetExact(event.sender.id, replayRequestKey);
       if (released > 0) {
         getMachineMainLogger().info("runtime_events.released", {
           webContentsId: event.sender.id,

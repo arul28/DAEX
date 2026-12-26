@@ -4067,7 +4067,12 @@ app.whenReady().then(async () => {
 
   const pendingProjectRootsForWindow = (windowId: number | null): string[] => {
     if (windowId == null) return [];
-    return Array.from(windowPendingProjectRoots.get(windowId)?.keys() ?? []);
+    const pending = Array.from(windowPendingProjectRoots.get(windowId)?.keys() ?? []);
+    const awaited = windowAwaitedProjectRoot.get(windowId);
+    if (awaited && !pending.some((root) => pathsEqual(root, awaited))) {
+      pending.push(awaited);
+    }
+    return pending;
   };
 
   const authorizePendingWindowProjectRoot = (
@@ -4517,6 +4522,7 @@ app.whenReady().then(async () => {
   ): void => {
     if (bindQuickPromptPopup(windowId, { remote: binding })) return;
     if (windowId != null) {
+      windowAwaitedProjectRoot.delete(windowId);
       windowProjectRoots.set(windowId, null);
       windowProjectBindings.set(windowId, binding);
     }
@@ -11051,16 +11057,13 @@ app.whenReady().then(async () => {
     "user",
   );
 
-  const switchProjectFromDialog = async (
+  const openResolvedProjectFromDialog = async (
+    windowId: number | null,
     selectedPath: string,
+    startedAt: number,
     options: { trustGitOwnership?: boolean; webContentsId?: number | null; savedProject?: boolean } = {},
   ): Promise<ProjectInfo> => {
-    const startedAt = Date.now();
-    const windowId = currentIpcWindowId();
-    const renamedRoot = await followRenamedFolder(selectedPath);
-    if (renamedRoot && !pathsEqual(renamedRoot, normalizeProjectRoot(selectedPath))) return await switchProjectFromDialog(renamedRoot, options);
     let repoRoot: string | null = null;
-    const pendingSelectedRootCleanup = authorizePendingWindowProjectRoot(windowId, selectedPath);
     let pendingRepoRootCleanup: (() => void) | null = null;
     const logOpenStep = (
       step: string,
@@ -11336,6 +11339,26 @@ app.whenReady().then(async () => {
       throw error;
     } finally {
       pendingRepoRootCleanup?.();
+    }
+  };
+
+  const switchProjectFromDialog = async (
+    selectedPath: string,
+    options: { trustGitOwnership?: boolean; webContentsId?: number | null; savedProject?: boolean } = {},
+  ): Promise<ProjectInfo> => {
+    const startedAt = Date.now();
+    const windowId = currentIpcWindowId();
+    // Authorize the requested root synchronously before any await (including
+    // `followRenamedFolder`) so local runtime calls triggered by the tab switch
+    // cannot race ahead of pending-root authorization and fail with a refusal.
+    const pendingSelectedRootCleanup = authorizePendingWindowProjectRoot(windowId, selectedPath);
+    try {
+      const renamedRoot = await followRenamedFolder(selectedPath);
+      if (renamedRoot && !pathsEqual(renamedRoot, normalizeProjectRoot(selectedPath))) {
+        return await switchProjectFromDialog(renamedRoot, options);
+      }
+      return await openResolvedProjectFromDialog(windowId, selectedPath, startedAt, options);
+    } finally {
       pendingSelectedRootCleanup();
     }
   };
@@ -11343,6 +11366,9 @@ app.whenReady().then(async () => {
   const closeProjectByPath = async (projectRoot: string): Promise<void> => {
     const normalizedRoot = normalizeProjectRoot(projectRoot);
     const wasActive = activeProjectRoot === normalizedRoot;
+    for (const [windowId, awaited] of windowAwaitedProjectRoot) {
+      if (pathsEqual(awaited, normalizedRoot)) windowAwaitedProjectRoot.delete(windowId);
+    }
     for (const [windowId, root] of windowProjectRoots) {
       const tabRoots = windowProjectTabRoots.get(windowId);
       tabRoots?.delete(normalizedRoot);
