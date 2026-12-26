@@ -776,6 +776,8 @@ import type {
   AgentCliLoginStatus,
   AgentCliLoginSubmitCodeArgs,
   AiApiKeyVerificationResult,
+  AiProviderModelListArgs,
+  AiProviderModelListResult,
   AiProviderSignInCheck,
   AiVerifyProviderSignInArgs,
   AiConfig,
@@ -6617,6 +6619,15 @@ export function registerIpc({
       const ctx = getCtx();
       requireAppContextServices(ctx, ["aiIntegrationService"] as const);
       return await ctx.aiIntegrationService.verifyApiKeyConnection(arg.provider);
+    },
+  );
+
+  handle(
+    IPC.aiLoadProviderModels,
+    async (_event, arg: AiProviderModelListArgs): Promise<AiProviderModelListResult> => {
+      const ctx = getCtx();
+      requireAppContextServices(ctx, ["aiIntegrationService"] as const);
+      return await ctx.aiIntegrationService.loadProviderModels(arg);
     },
   );
 

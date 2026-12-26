@@ -571,6 +571,8 @@ import type {
   AgentCliLoginStatus,
   AgentCliLoginSubmitCodeArgs,
   AiApiKeyVerificationResult,
+  AiProviderModelListArgs,
+  AiProviderModelListResult,
   AiProviderSignInCheck,
   AiVerifyProviderSignInArgs,
   AiConfig,
@@ -8021,6 +8023,12 @@ const adeBridge = {
             () => ipcRenderer.invoke(IPC.aiVerifyApiKey, { provider }),
           ),
       ),
+    // Asked by the machine that runs the chats, so its own network is the one that counts.
+    loadProviderModels: (
+      args: AiProviderModelListArgs, pin?: OpenProjectBinding | null
+    ): Promise<AiProviderModelListResult> =>
+      callPinnedOrBoundRuntimeActionOr(pin, "ai", "loadProviderModels", { args }, () =>
+        ipcRenderer.invoke(IPC.aiLoadProviderModels, args)),
     // Runs the provider's own sign-in check on the pinned machine (up to
     // 20 s), so the status cache is stale on both sides of it.
     verifyProviderSignIn: async (

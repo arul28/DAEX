@@ -166,7 +166,7 @@ import {
 } from "../shared/types";
 import { installTimingFromPatch, switchesFromInstallTiming } from "../shared/updateInstallTiming";
 import type { ChatLaunchEvent, ChatLaunchSnapshot } from "../shared/types/chatLaunch";
-import type { LaneEnvInitStep } from "../shared/types/config";
+import type { AiProviderModelListArgs, AiProviderModelListResult, LaneEnvInitStep } from "../shared/types/config";
 import type { AccountSettingRow } from "../shared/types/accountSettings";
 import { THIS_MACHINE_NAME } from "../shared/machineIdentity";
 import { BOT_GROUPS_SETTING_KEY, BOT_PINS_SETTING_KEY, BOT_SETTING_SCOPE, botSettingKey, ctoBotIdFor, ctoBotScopeFor, parseBotRows, type BotRegistryRowInput } from "../shared/botRegistry";
@@ -10680,6 +10680,15 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         cursorAuthLogin: { ok: false, error: "browser" }, cursorAuthLogout: { ok: false, error: "browser" },
         cursorAuthCancel: undefined, cursorCloudWatchMirror: undefined,
       }),
+      // A gateway with a long list. A key or endpoint with "bad" in it fails like a real one.
+      loadProviderModels: async (args: AiProviderModelListArgs): Promise<AiProviderModelListResult> => {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        const { host } = new URL(args.baseUrl);
+        if (args.apiKey?.includes("bad")) return { ok: false, message: `${host} refused the key. Check the key and try again.` };
+        if (host.includes("bad")) return { ok: false, message: `${BRAND.NAME} could not reach ${host}. Check the endpoint and try again.` };
+        const makers = ["anthropic/claude", "deepseek/chat", "google/gemini", "meta/llama", "mistral/large", "moonshot/kimi", "openai/gpt", "qwen/coder", "xai/grok"];
+        return { ok: true, models: makers.flatMap((maker) => Array.from({ length: 36 }, (_, i) => `${maker}-${(i + 10) / 10}`)) };
+      },
       ...stubEvents<Ade["ai"]>("onOpencodeOAuthStatus", "onPiAuthStatus", "onCursorAuthStatus"),
       verifyProviderSignIn: async (args: { provider: string }) => ({
         provider: args.provider,

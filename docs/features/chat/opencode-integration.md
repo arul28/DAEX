@@ -245,6 +245,17 @@ tool that changes a session's working directory exists only behind the
 
 ## Custom providers
 
+**Load models** (`keys/ProviderModelsField.tsx`, `ai.loadProviderModels`,
+`ai/providerModelList.ts`) lists the models of the provider's server, so nobody
+types every name. The page machine's brain asks `<endpoint>/models` and nothing
+else: no second path is tried and redirects are refused. A saved key is used
+only at the address it was saved with (the key's `baseUrl` or the project's
+`customProviders` entry); for another address the person types the key. Answers
+carry model names or one sentence, never the key or the server's text. DAEX does
+not use OpenCode's own `discovery` key: 2.6.7 asked a stand-in server nothing
+when tested, and other harnesses read the names DAEX saves (`models` on the key, through
+`harnessRouteCatalog.ts`). The web client cannot ask; names are typed there.
+
 Optional request compression (`settings.encoding`: gzip/zstd) and cache marker
 style (`compatibility.cacheFormat`: anthropic/alibaba). Both off by default; an
 endpoint that cannot read them rejects every request.

@@ -1476,6 +1476,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "storeApiCredential",
     "removeApiCredential",
     "verifyApiKeyConnection",
+    "loadProviderModels",
     "verifyProviderSignIn",
     "storeApiKey",
     "deleteApiKey",

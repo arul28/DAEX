@@ -206,6 +206,7 @@ import {
 } from "../chat/draftService";
 import type {
   AiConfig,
+  AiProviderModelListArgs,
   AcknowledgeLaneDependencyStatusArgs,
   ApplyLaneTemplateArgs,
   GetLaneDependencyStatusArgs,
@@ -4042,6 +4043,11 @@ function buildAiDomainService(runtime: AdeRuntime): OpaqueService | null {
     },
     verifyApiKeyConnection: (args?: { provider?: string }) =>
       aiIntegrationService.verifyApiKeyConnection(requireNonEmptyString(args?.provider, "provider")),
+    loadProviderModels: (args?: Partial<AiProviderModelListArgs>) =>
+      aiIntegrationService.loadProviderModels({
+        ...args,
+        baseUrl: requireNonEmptyString(args?.baseUrl, "baseUrl"),
+      }),
     // The one-provider sign-in check: it runs that provider's own check (its
     // CLI, agent or SDK) on this machine, within 20 s.
     verifyProviderSignIn: (args?: { provider?: string }) =>

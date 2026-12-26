@@ -17,6 +17,9 @@ import { COLORS, MONO_FONT, SANS_FONT } from "../../../lanes/laneDesignTokens";
 import { Dialog } from "../../../ui/dialog";
 import { Banner } from "../../../ui/notice/Banner";
 import type { ApiCredentialSummary } from "../../../../../shared/types/apiCredentials";
+import type { OpenProjectBinding } from "../../../../../shared/types";
+import { isAdeAvailable } from "../../../../lib/adeAvailability";
+import { ProviderModelsField, parseModelNames } from "./ProviderModelsField";
 import {
   PROTOCOL_OPTIONS,
   resolveKeyEnvVar,
@@ -50,6 +53,8 @@ export type AddApiKeySheetProps = {
    * key row there is nothing else to change, so Replace means a new key.
    */
   keyOptionalOnReplace?: boolean;
+  /** The machine whose brain asks a custom provider's server for its models. Null = the tab's own. */
+  modelListPin?: OpenProjectBinding | null;
   onSave: (draft: ApiKeyDraft) => Promise<void>;
   onClose: () => void;
 };
@@ -126,6 +131,7 @@ export function AddApiKeySheet({
   providerLabel,
   existing,
   keyOptionalOnReplace = false,
+  modelListPin = null,
   onSave,
   onClose,
 }: AddApiKeySheetProps) {
@@ -146,6 +152,10 @@ export function AddApiKeySheet({
   const labelInputRef = useRef<HTMLInputElement | null>(null);
 
   const envVar = useMemo(() => resolveKeyEnvVar(spec, baseUrl), [spec, baseUrl]);
+
+  // A custom provider's models are only what is listed here. The web client
+  // has no way to ask the machine for them, so there the names are typed.
+  const canLoadModels = spec.providerId && spec.models && isAdeAvailable(window.ade.ai.loadProviderModels);
 
   const keyOptional = replacing && keyOptionalOnReplace;
   const canSave = label.trim().length > 0
@@ -169,7 +179,7 @@ export function AddApiKeySheet({
         baseUrl: spec.endpoint ? baseUrl.trim() : "",
         protocol: spec.protocol ? protocol : null,
         models: spec.models
-          ? models.split(",").map((entry) => entry.trim()).filter(Boolean)
+          ? parseModelNames(models)
           : [],
       });
     } catch (err) {
@@ -297,7 +307,19 @@ export function AddApiKeySheet({
           </Field>
         ) : null}
 
-        {spec.models ? (
+        {canLoadModels ? (
+          <ProviderModelsField
+            value={models}
+            onChange={setModels}
+            source={JSON.stringify([baseUrl.trim(), protocol, key.trim()])}
+            problem={() => (baseUrl.trim() ? endpointProblem(baseUrl) : "Type the endpoint first.")}
+            onLoad={() => window.ade.ai.loadProviderModels({
+              baseUrl: baseUrl.trim(),
+              protocol,
+              ...(key.trim() ? { apiKey: key.trim() } : existing ? { provider: existing.provider } : {}),
+            }, modelListPin)}
+          />
+        ) : spec.models ? (
           <Field label="Models" help="Shown under this provider in the model picker. Optional, comma separated.">
             <input
               aria-label="Models"
