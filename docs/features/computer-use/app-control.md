@@ -135,6 +135,13 @@ its descendants. A sibling order showing "Ready" cannot satisfy that wait.
 With both `--selector` and `--test-id`, the ID must match the selected element
 or an element inside it. The same rules apply to `wait` steps in a batch.
 
+Electron can drop clicks if a covered or minimized window loads a page
+without painting it. Before a click or drag on such a page, App Control
+requests a single CSS pixel from the renderer and discards the image.
+It leaves the window in place and never retries the input. A failed paint
+or a change of document or URL during the capture stops the action before
+dispatch. This check does not run on attached personal browser tabs.
+
 The built-in browser and App Control both verify saved handles on click, hover,
 and fill: if the URL, document `timeOrigin`, label, link, role, text,
 `framePath`/`shadowPath`, or row/container `context` (recycled or reordered list
