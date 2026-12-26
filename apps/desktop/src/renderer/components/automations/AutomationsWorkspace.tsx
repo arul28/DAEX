@@ -35,7 +35,7 @@ import { RuleHistory } from "./history/RuleHistory";
 import { TemplateGallery } from "./templates/TemplateGallery";
 import { RuleMachineField } from "./builder/RuleMachineField";
 import { machineRuleKey, ruleListKey, useAutomationMachines, type MachineRule } from "./useAutomationMachines";
-import { followsAccount, needsNewerAdeReason, ruleElsewhereReason, ruleReadFrom, ruleSyncLine } from "./ruleSync";
+import { followsAccount, needsNewerAdeDetail, needsNewerAdeReason, ruleElsewhereReason, ruleReadFrom, ruleSyncLine } from "./ruleSync";
 import { confirmCancelEventWait } from "./confirmCancelEventWait";
 import { EventWaitDetail, EventWaitEmptyDetail } from "./EventWaitDetail";
 import { blankEventWaitDraft, EventWaitForm, type EventWaitDraft } from "./EventWaitForm";
@@ -1394,7 +1394,7 @@ export function AutomationsWorkspace({
                 tone: "warning",
                 icon: <CloudArrowDown size={16} weight="duotone" />,
                 title: `Made with a newer ${BRAND.NAME}`,
-                detail: `${selectedReadFrom ? `${BRAND.NAME} on ${selectedReadFrom}` : `This ${BRAND.NAME}`} can't read all of it, so it's view-only here and left as it is in your account. Update ${BRAND.NAME}${selectedReadFrom ? " there" : ""} to edit or run it.`,
+                detail: needsNewerAdeDetail(selectedReadFrom),
               }}
             />
           ) : null}

@@ -1,6 +1,7 @@
 import React from "react";
 import * as ContextMenu from "@radix-ui/react-context-menu";
 import type { GitCommitSummary, OpenProjectBinding } from "../../../shared/types";
+import { useAdeCloudLaneForBinding } from "../../state/adeCloudLaneIndex";
 import {
   buildCommitContextActions,
   groupCommitContextActions,
@@ -40,7 +41,8 @@ export function HistoryGitContextMenu({
   onError,
   navigate,
 }: HistoryGitContextMenuProps) {
-  const actions = buildCommitContextActions({ commit, isHead, hasWorktree, commitOnLaneHistory });
+  const onCloudLaneComputer = useAdeCloudLaneForBinding(pin) != null;
+  const actions = buildCommitContextActions({ commit, isHead, hasWorktree, commitOnLaneHistory, onCloudLaneComputer });
   const groups = groupCommitContextActions(actions);
 
   const run = (actionId: HistoryGitActionId) => {

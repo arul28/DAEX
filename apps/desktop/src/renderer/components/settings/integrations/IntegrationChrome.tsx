@@ -78,8 +78,7 @@ export function IntegrationHero({
   status: { tone: IntegrationTone; label: string };
   /** Null while not connected: the bar then says so. */
   account?: IntegrationAccount | null;
-  /** What the bar says with no account, when "not connected yet" would be wrong. */
-  /** Null for no line at all, also while the status says it checks. */
+  /** What the bar says with no account, when "not connected yet" would be wrong. Null for no line at all, also while the status says it checks. */
   accountNote?: string | null;
   /** The page's main actions, at the right of the bar (Check again, Switch workspace). Never Disconnect: that goes in `IntegrationDangerZone`. */
   actions?: ReactNode;

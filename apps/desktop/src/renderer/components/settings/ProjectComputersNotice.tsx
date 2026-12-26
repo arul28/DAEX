@@ -8,7 +8,7 @@ import { useCurrentProject } from "../../lib/useCurrentProject";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { useActiveRepositoryTab, useActiveStartOn } from "../../state/repositoryScope";
 import { CloneToMachineDialog, type CloneDialogMachine } from "../projects/CloneToMachineDialog";
-import { repoKeyForOriginIdentity } from "../projects/projectCopies";
+import { repoKeyForTab } from "../projects/projectCopies";
 import { formatRemoteTargetError } from "../remoteTargets/remoteMachineModel";
 import { Banner, type NoticeAction } from "../ui/notice";
 
@@ -22,7 +22,7 @@ export const NEEDS_ONLINE_COMPUTER = "Needs a computer with this project online.
 const NAMES_SHOWN = 3;
 const LIST_FORMAT = new Intl.ListFormat("en", { type: "conjunction" });
 
-export type ProjectComputers = {
+type ProjectComputers = {
   /** What is true of the project's computers, as a sentence with no full stop. */
   title: string;
   /** The next steps that work: connect a computer, or add a copy where one is missing. */
@@ -76,7 +76,7 @@ export function useProjectComputers(active = true): ProjectComputers {
     }
   }, []);
 
-  const repoKey = tab?.kind === "account" ? repoKeyForOriginIdentity(tab.repoKeys[0]?.slice("repo:".length) ?? null) : null;
+  const repoKey = repoKeyForTab(tab);
   const { name } = useCurrentProject();
   const projectName = name ?? tab?.displayName ?? "this project";
 

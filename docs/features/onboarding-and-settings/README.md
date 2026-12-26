@@ -307,8 +307,7 @@ Renderer components are under `renderer/components/`.
   `mcp/` (MCP servers and the catalogue dialog;
   [mcp-servers.md](./mcp-servers.md)),
   `GitHubIntegrationSection.tsx`, `GitHubSection.tsx`,
-  `github/GitHubAppInstallPanel.tsx`, `LinearIntegrationSection.tsx`,
-  `LinearSection.tsx`, `JiraSection.tsx`.
+  `github/GitHubAppInstallPanel.tsx`, `LinearSection.tsx`, `JiraSection.tsx`.
 - DAEX Cloud: `CloudSection.tsx`, `CloudAlwaysAllowCard.tsx`,
   `WebAccountCloudCards.tsx`, `cloudDashboard/CloudDashboard.tsx`.
 - Passwords & Secrets: `passwords/PasswordsSection.tsx`, `PasswordDialogs.tsx`

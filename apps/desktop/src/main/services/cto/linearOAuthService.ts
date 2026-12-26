@@ -9,20 +9,24 @@ import type { Logger } from "../logging/logger";
 import { markFeatureFound } from "../onboarding/featureFound";
 import type { LinearCredentialService } from "./linearCredentialService";
 import { createPkcePair } from "../shared/utils";
-import { isAddressInUseError } from "../shared/loopbackPort";
-import {
-  LINEAR_OAUTH_CALLBACK_HOST,
-  LINEAR_OAUTH_CALLBACK_PATH,
-  LINEAR_OAUTH_CALLBACK_PORT,
-  LINEAR_OAUTH_SESSION_TTL_MS,
-  listenOnLinearCallbackPort,
-} from "./linearOAuthCallbackPort";
+import { isAddressInUseError, listenOnLoopbackPort } from "../shared/loopbackPort";
 import { BRAND } from "../../../shared/brand";
 import { SIGN_IN_RETURN_HEADERS, signInReturnPage } from "../shared/signInReturnPage";
 
 const LINEAR_AUTHORIZE_URL = "https://linear.app/oauth/authorize";
 const LINEAR_TOKEN_URL = "https://api.linear.app/oauth/token";
 const EXTERNAL_SESSION_TTL_MS = 5 * 60 * 1000;
+/**
+ * Where Linear sends the browser back after a sign-in. The address is on file
+ * with Linear, so it is fixed. When the browser is on another computer, that
+ * computer's desktop app listens on it too and passes the request on
+ * (`remoteRuntime/signInCallbackBridge.ts`).
+ */
+const LINEAR_OAUTH_CALLBACK_HOST = "127.0.0.1";
+const LINEAR_OAUTH_CALLBACK_PORT = 19836;
+const LINEAR_OAUTH_CALLBACK_PATH = "/oauth/callback";
+/** How long a sign-in waits for the browser to come back. */
+const LINEAR_OAUTH_SESSION_TTL_MS = 10 * 60 * 1000;
 
 export const LINEAR_MOBILE_OAUTH_REDIRECT_URI =
   "https://ade-github-webhook-relay.arulsharma1028.workers.dev/linear/oauth/callback";
@@ -538,7 +542,7 @@ export function createLinearOAuthService(args: {
     startingServer = server;
 
     try {
-      await listenOnLinearCallbackPort(server, () => disposed);
+      await listenOnLoopbackPort(server, LINEAR_OAUTH_CALLBACK_HOST, LINEAR_OAUTH_CALLBACK_PORT, () => disposed);
     } catch (error) {
       if (startingServer === server) startingServer = null;
       try {

@@ -19,7 +19,7 @@ import type { BotId } from "../../../shared/types/bots";
 import type { McpRegistryContext } from "../../../shared/types/mcpRegistry";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { accountSettingsCacheValue, readAccountSettingsCache } from "../account/accountSettingsCacheFile";
-import { accountProjectsOnThisComputer, repositoryKeysOnThisComputer } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
+import { liveAccountProjectsOnThisComputer, repositoryKeysOnThisComputer } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
 import { readGitOriginUrl } from "../projects/recentProjectSummary";
 import type { RepositoryKeys } from "../../../shared/repositoryAliases";
 import { readMachineIdFile } from "../../../../../ade-cli/src/services/sync/machineIdFile";
@@ -52,8 +52,7 @@ export function readLocalMachineKey(adeHome: string): string | null {
 function repositoryKeysOfRemoteCheckout(own: string, accountUserId: string | null): Pick<RepositoryKeys, "read" | "write" | "unproven"> {
   const keys = repositoryKeysOnThisComputer(own, accountUserId);
   if (keys.aliasesKnown) return keys;
-  const project = accountProjectsOnThisComputer(accountUserId)?.find((row) =>
-    row.mergedInto === null && row.removedAt === null && row.aliases.includes(own));
+  const project = liveAccountProjectsOnThisComputer(accountUserId)?.find((row) => row.aliases.includes(own));
   if (!project) return keys;
   const read = [...new Set([project.repoKey, own])];
   return { write: project.repoKey, read, unproven: project.aliases.filter((alias) => !read.includes(alias)) };

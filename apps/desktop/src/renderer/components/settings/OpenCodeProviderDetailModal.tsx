@@ -220,7 +220,7 @@ export function OpenCodeProviderDetailModal({
   // Logins live on the computer this Settings page is showing.
   const { pin, machineName, isThisMachine } = useSettingsMachineScope();
   const machineLabel = signInMachineWords(isThisMachine, machineName);
-  const hostSignIn = useOpenCodeHostSignIn(signInTarget.providerId, signInTarget.methods);
+  const hostSignIn = useOpenCodeHostSignIn(signInTarget.providerId);
   // A computer whose DAEX predates accounts cannot list them; the sheet then
   // keeps its plain sign-in, which still works there.
   const accountsState = useOpenCodeAccounts(signInTarget.providerId, pin);

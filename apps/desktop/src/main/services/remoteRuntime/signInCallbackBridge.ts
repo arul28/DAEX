@@ -43,7 +43,7 @@ const MAX_FRAGMENT_ANSWER_BYTES = 64 * 1024;
 
 export type SignInMachine = { targetId: string; name: string };
 
-export type BridgedSignIn<Answer> = {
+type BridgedSignIn<Answer> = {
   machine: SignInMachine;
   /** Sign-ins of one family take the same callback ports. */
   family: string;

@@ -4,6 +4,7 @@ import { confirmDialog, promptDialog } from "../ui/dialog/confirm";
 import { trackPendingLaneCreate } from "../../lib/pendingLaneCreates";
 import { selectActiveProjectStateKey, useAppStore } from "../../state/appStore";
 import { requestCrossMachineLanesForMachine } from "../../state/crossMachineLanes";
+import { laneTabPath } from "../../lib/laneNavigation";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
 
@@ -200,8 +201,10 @@ export function buildCommitContextActions(args: {
   commitOnLaneHistory?: boolean;
   /** False when the project has no GitHub remote (hides dead-end GitHub links). */
   hasGithubOrigin?: boolean;
+  /** The lane has its own DAEX Cloud computer, which holds that one lane. */
+  onCloudLaneComputer?: boolean;
 }): HistoryGitAction[] {
-  const { commit, isHead, hasWorktree, commitOnLaneHistory = true, hasGithubOrigin = true } = args;
+  const { commit, isHead, hasWorktree, commitOnLaneHistory = true, hasGithubOrigin = true, onCloudLaneComputer = false } = args;
   const baseDisabled = !hasWorktree;
   const baseReason = baseDisabled ? "Lane worktree is missing" : undefined;
   const laneHistoryDisabled = hasWorktree && !commitOnLaneHistory;
@@ -227,8 +230,8 @@ export function buildCommitContextActions(args: {
     {
       id: "create_lane",
       label: "Create lane here",
-      disabled: gitMutationDisabled,
-      disabledReason: gitMutationReason,
+      disabled: gitMutationDisabled || onCloudLaneComputer,
+      disabledReason: gitMutationReason ?? (onCloudLaneComputer ? `A ${BRAND.CLOUD_NAME} computer holds one lane` : undefined),
     },
     {
       id: "create_tag",
@@ -391,7 +394,7 @@ export async function runHistoryGitAction(args: {
         onNotice?.(`Created lane ${lane.name}`);
         // The tab learns of a lane on another machine from that machine's list.
         if (machineId) requestCrossMachineLanesForMachine(machineId);
-        navigate?.(`/lanes?${new URLSearchParams({ laneId: lane.id, ...(machineId ? { machineId } : {}) }).toString()}`);
+        navigate?.(laneTabPath(lane.id, machineId));
         return;
       }
       case "create_tag": {

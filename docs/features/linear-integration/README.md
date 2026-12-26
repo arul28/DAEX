@@ -17,7 +17,7 @@ the CTO does not own):
   `LinearOAuthClientSource`.
 - `linearCredentialService.ts` — the project's encrypted connection,
   `ensureFreshToken()`.
-- `linearAccountSync.ts`, `linearOwedRemoval.ts`, `linearHomeFile.ts`, `../account/rotatingCredentialOwner.ts`
+- `linearAccountSync.ts`, `../account/owedRemoval.ts`, `linearHomeFile.ts`, `../account/rotatingCredentialOwner.ts`
   (`decideRotatingRenewal`) — the vault item and "one owner renews".
 - `linearOAuthService.ts` (loopback on port 19836 for the desktop app, worker
   bounce for the phone and DAEX Web), `linearOAuthRefreshLock.ts`,
@@ -149,7 +149,7 @@ account gave it up, or with another account.
 `linearAccountSync.disconnect` ends the connection here and removes it from the
 account at every proved address of the repository. Until a sync saw that the
 account has all of it (a DAEX sign-out deletes a removal that only waits for its
-upload), `linearOwedRemoval.ts` keeps one `linear-owed-removal.<hash>.json` for each
+upload), `account/owedRemoval.ts` keeps one `linear-owed-removal.<hash>.json` for each
 account (account id, addresses, time; never a token) in the project's folder in
 DAEX's own home, so it survives a restart while the project's drive is away. Each
 later try names the revision that it saw, and gives up when an item is newer than

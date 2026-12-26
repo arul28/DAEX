@@ -1,11 +1,16 @@
 import type { AccountProjectView } from "../../shared/accountProject";
 import { accountRepoScopeKey } from "../../shared/accountSettingsScope";
+import { normalizeGitRemoteIdentity } from "../../shared/crossMachineHandoff";
 import type { GithubRepoSlug } from "../../shared/githubRemote";
 import { sameRepository } from "../../shared/repositoryAliases";
-import { readAccountProjectList } from "../state/accountProjectListStore";
+import type { AppNavigationTarget } from "../../shared/types";
+import { originUrlForBinding } from "../components/lanes/laneMachines";
+import { readAccountProjectList, sameRepositoryNow } from "../state/accountProjectListStore";
+import { canonicalAccountProjectOrigin } from "../state/adeCloudTabs";
+import { useAppStore } from "../state/appStore";
 
 /** What the account says about a GitHub repository a link names. */
-export type AccountProjectForRepo =
+type AccountProjectForRepo =
   | { state: "found"; project: AccountProjectView }
   /** The account's list was read, and the repository is not in it. */
   | { state: "absent" }
@@ -49,4 +54,43 @@ export async function accountProjectForRepo(repo: GithubRepoSlug): Promise<Accou
   if (answer?.state !== "ready") return { state: "unread" };
   const project = projectAt(answer.projects, address);
   return project ? { state: "found", project } : { state: "absent" };
+}
+
+/**
+ * A saved chat of a repository that is not the one in front opens on that
+ * repository's own tab: the account-project request for it. Null when the
+ * link names no repository, the project in front is it (or has an address
+ * nobody read), or the account doesn't have it.
+ */
+export async function savedChatOnItsRepository(
+  link: AppNavigationTarget & { kind: "work" | "chat" },
+  saved: { sessionId: string; laneId: string | null; machineKey: string | null },
+  readRepoInFront: () => Promise<GithubRepoSlug | null>,
+): Promise<AppNavigationTarget | null> {
+  const { repoOwner, repoName } = link.envelope ?? {};
+  if (!repoOwner || !repoName) return null;
+  const front = useAppStore.getState().projectBinding;
+  let frontKey = front ? normalizeGitRemoteIdentity(originUrlForBinding(front)) : null;
+  if (front && !frontKey) {
+    const readNow = await readRepoInFront();
+    frontKey = readNow && `github.com/${readNow.owner}/${readNow.repo}`;
+  }
+  if (front && (!frontKey || sameRepositoryNow(frontKey, `github.com/${repoOwner}/${repoName}`))) return null;
+  const listed = await accountProjectForRepo({ owner: repoOwner, repo: repoName });
+  if (listed.state !== "found") return null;
+  const { project } = listed;
+  return {
+    kind: "account-project",
+    accountProjectId: project.id,
+    name: project.displayName || project.name,
+    reason: "no-copy",
+    savedCopy: true,
+    sessionId: saved.sessionId,
+    laneId: saved.laneId ?? link.laneId,
+    event: link.event,
+    offset: link.offset,
+    projectKey: normalizeGitRemoteIdentity(canonicalAccountProjectOrigin(project)),
+    accountMachineKey: saved.machineKey,
+    ...(link.startVoiceCall ? { startVoiceCall: true } : {}),
+  };
 }

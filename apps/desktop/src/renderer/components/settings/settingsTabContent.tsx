@@ -72,7 +72,8 @@ const UnifiedGitHubPage = React.lazy(() => import("./integrations/UnifiedBuiltIn
 const AppStoreConnectSection = React.lazy(() => import("./AppStoreConnectSection").then((m) => ({ default: m.AppStoreConnectSection })));
 const UnifiedProjectTrackerPage = React.lazy(() => import("./integrations/UnifiedBuiltInPages").then((m) => ({ default: m.UnifiedProjectTrackerPage })));
 import { PROVIDER_COMPUTER_PARAM, openProviderOn, useProvidersPlace } from "./SettingsMachineScope";
-import { NoProjectCopyNotice, ProjectCopyBar, ProjectCopyScopeProvider, settingsCopyScope, useAccountProjectPage, useProjectCopyPage } from "./ProjectCopyScope";
+import { NoProjectCopyNotice } from "./ProjectComputersNotice";
+import { ProjectCopyBar, ProjectCopyScopeProvider, settingsCopyScope, useAccountProjectPage, useProjectCopyPage } from "./ProjectCopyScope";
 import {
   SETTINGS_ENTRIES,
   SETTINGS_TAB_IDS,

@@ -33,8 +33,10 @@ const LOCALHOST_SIGN_IN_PROVIDER_IDS: ReadonlySet<string> = new Set([
   "snowflake-cortex",
 ]);
 
-/** ChatGPT also has a sign-in that shows a code; its label is all that tells it apart on every DAEX version. */
-const DEVICE_CODE_LABEL = /\b(?:device|headless)\b/iu;
+/** The sign-in shows a code to type on the page, in place of a page that comes back by itself. Its label is all that tells it apart on every DAEX version. */
+export function isDeviceCodeSignIn(label: string): boolean {
+  return /\b(?:device|headless)\b/iu.test(label);
+}
 
 /** Whether this method is known to come back to a localhost address on the computer OpenCode runs on. */
 export function openCodeSignInReturnsToLocalhost(
@@ -43,7 +45,7 @@ export function openCodeSignInReturnsToLocalhost(
 ): boolean {
   return method.type === "oauth"
     && LOCALHOST_SIGN_IN_PROVIDER_IDS.has(providerId)
-    && !DEVICE_CODE_LABEL.test(method.label);
+    && !isDeviceCodeSignIn(method.label);
 }
 
 /**

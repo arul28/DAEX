@@ -12,7 +12,7 @@ import { sourceAccent, sourceDef, sourceForTriggerType } from "../triggerCatalog
 import { RuleSentence } from "./RuleSentence";
 import { MachineChip } from "../../shared/MachineChip";
 import type { MachineChipModel } from "../../../state/laneMachineRouting";
-import { followsAccount, ruleSyncLine } from "../ruleSync";
+import { followsAccount, needsNewerAdeDetail, ruleSyncLine } from "../ruleSync";
 import { BRAND } from "../../../../shared/brand";
 
 /** Rules written before `origin` existed read as the user's own. */
@@ -168,7 +168,7 @@ export function RuleRow({
         ) : null}
         {rule.needsNewerAde ? (
           <SmartTooltip
-            content={{ label: `Made with a newer ${BRAND.NAME}`, description: `${readFrom ? `${BRAND.NAME} on ${readFrom}` : `This ${BRAND.NAME}`} can't read all of it, so it's view-only here. Update ${BRAND.NAME}${readFrom ? " there" : ""} to edit or run it.` }}
+            content={{ label: `Made with a newer ${BRAND.NAME}`, description: needsNewerAdeDetail(readFrom) }}
             wrapperClassName="shrink-0"
           >
             <span

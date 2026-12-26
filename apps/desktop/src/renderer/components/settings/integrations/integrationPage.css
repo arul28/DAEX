@@ -147,7 +147,6 @@
   color: var(--color-fg);
 }
 .ade-ig-hero-panel .ade-ig-account { flex: 1 1 260px; }
-.ade-ig-hero-panel-label,
 .ade-ig-hero-fact > span {
   font-size: 11.5px;
   color: var(--kit-text-3, var(--color-muted-fg));
@@ -155,8 +154,6 @@
 .ade-ig-hero-panel-empty { margin: 0; flex: 1 1 260px; font-size: 12.5px; line-height: 1.45; color: var(--kit-text-2, var(--color-muted-fg)); }
 .ade-ig-hero-panel .ade-ig-account-id b { white-space: normal; overflow-wrap: anywhere; }
 .ade-ig-hero-panel-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-/* A page's own bar (DAEX MCP): its label, value and switch flow in one row. */
-.ade-ig-hero-panel[data-custom="true"] > .ade-ig-hero-panel-label { flex: 0 0 auto; }
 
 /* A few facts and the top-bar switch along the bottom, on the same surface. */
 .ade-ig-hero-strip {

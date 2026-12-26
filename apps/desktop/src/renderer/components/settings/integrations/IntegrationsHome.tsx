@@ -21,9 +21,7 @@ import {
   Plus,
 } from "@phosphor-icons/react";
 import type { OpenProjectBinding } from "../../../../shared/types";
-import { isAdeCloudBinding } from "../../../../shared/adeCloud/binding";
 import { BRAND } from "../../../../shared/brand";
-import { machineScopePin } from "../../../../shared/machineScope";
 import { captureError } from "../../../../shared/sentry/capture";
 import { isUnsupportedRemoteCommandError } from "../../../webclient/adapter/infra/commandCaller";
 import {
@@ -51,6 +49,7 @@ import { showToast } from "../../app/toast/toastStore";
 import { requirePin } from "../../../state/repositoryScope";
 import { MachineIntegrationWarning } from "./MachineIntegrationWarning";
 import { isWebClientMode } from "../../../lib/webClientMode";
+import { githubStatusPin } from "../ProjectCopyScope";
 import { Banner } from "../../ui/notice";
 import { AnchoredMenu } from "../../ui/AnchoredMenu";
 import { useAnchoredActionMenu } from "../../remoteTargets/MachineActionsMenu";
@@ -97,10 +96,9 @@ async function readSummary(id: IntegrationId, pin: OpenProjectBinding | null): P
     return asc ? appStoreConnectSummary(await asc.getStatus()) : UNKNOWN;
   }
   if (id === "github") {
-    // GitHub sign-ins are each computer's own. With no copy of the project
-    // online, this computer answers for itself; a browser has none of its own.
-    if (isAdeCloudBinding(pin) && isWebClientMode()) return OFFLINE;
-    const status = await window.ade.github.getStatus(undefined, isAdeCloudBinding(pin) ? machineScopePin({ kind: "this", name: "This computer" }) : pin);
+    const answers = githubStatusPin(pin);
+    if (answers === undefined) return OFFLINE;
+    const status = await window.ade.github.getStatus(undefined, answers);
     if (status.authFailure || status.credentialStoreUnreadable) return { tone: "warn", label: "Needs attention" };
     if (status.connected) {
       return {

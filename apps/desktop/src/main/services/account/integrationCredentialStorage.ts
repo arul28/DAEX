@@ -9,11 +9,12 @@
  */
 
 import { accountRepoScopeKey } from "../../../shared/accountSettingsScope";
+import { AdeExpectedError } from "../../../shared/expectedError";
 import type { IntegrationCredentialStorage } from "../../../shared/types/integrationCredentialStorage";
 import { readGitOriginUrl } from "../projects/recentProjectSummary";
 import { BRAND } from "../../../shared/brand";
 import type { RepositoryKeys } from "../../../shared/repositoryAliases";
-import { accountProjectsOnThisComputer, repositoryKeysOnThisComputer } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
+import { liveAccountProjectsOnThisComputer, repositoryKeysOnThisComputer } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
 import { parseCodeHostRemote } from "../../../shared/codeHost";
 import { accountProjectAtOlderAddress } from "../projects/repoProjectResolver";
 
@@ -60,7 +61,7 @@ export type AccountProjectCredentialKeys = {
  * computer only, or an address that another repository has now.
  */
 export function accountProjectCredentialKeys(project: string, accountUserId: string | null): AccountProjectCredentialKeys | null {
-  const rows = accountProjectsOnThisComputer(accountUserId)?.filter((row) => row.mergedInto === null && row.removedAt === null);
+  const rows = liveAccountProjectsOnThisComputer(accountUserId);
   if (!accountUserId || !rows) return null;
   const given = project.startsWith("repo:") ? parseCodeHostRemote(project) : null;
   const row = rows.find((entry) => entry.id === project)
@@ -75,6 +76,18 @@ export function accountProjectCredentialKeys(project: string, accountUserId: str
     unproved: row.aliases.filter((alias) => !proved.includes(alias)),
     defaultBranch: row.defaultBranch ?? null,
   };
+}
+
+/** `accountProjectCredentialKeys` for a call of a person: it says why there are none. */
+export function requireAccountProjectKeys(
+  project: string,
+  accountUserId: string | null,
+  because: { signedOut: string; noRepository: string },
+): AccountProjectCredentialKeys {
+  if (!accountUserId) throw new AdeExpectedError(because.signedOut, "user");
+  const keys = accountProjectCredentialKeys(project, accountUserId);
+  if (!keys) throw new AdeExpectedError(because.noRepository, "user");
+  return keys;
 }
 
 export function describeIntegrationCredentialStorage(args: {

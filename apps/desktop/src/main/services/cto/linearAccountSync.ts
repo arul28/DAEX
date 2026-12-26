@@ -22,23 +22,22 @@ import { isDeepStrictEqual } from "node:util";
 import type { RepositoryKeys } from "../../../shared/repositoryAliases";
 import type { AccountVaultBridge } from "../account/accountVaultBridge";
 import { readAccountVaultItem, readAccountVaultItemAcross, safeVault } from "../account/accountVaultRead";
+import { createOwedRemoval, readOwedRemoval, type OwedRemoval } from "../account/owedRemoval";
 import { newerConnection, savedConnection, syncOwnChange } from "../account/sharedConnection";
-import { isAccountVaultItemUploaded } from "../../../shared/types/accountVault";
 import { describeVaultFailure, fireAndForgetVaultWrite } from "../account/vaultWrite";
 import { decideRotatingRenewal } from "../account/rotatingCredentialOwner";
 import { createLinearDoneRemoval, createLinearSignInNote, LINEAR_STORES, type LinearSignInNote, type LinearStoreName } from "./linearHomeFile";
-import { createLinearOwedRemoval, type LinearOwedRemoval } from "./linearOwedRemoval";
 import {
   describeIntegrationCredentialStorage,
   projectCredentialAccountKeys,
   type IntegrationCredentialStorage,
 } from "../account/integrationCredentialStorage";
 
-const LINEAR_ACCOUNT_VAULT_KIND = "integration";
-const LINEAR_ACCOUNT_VAULT_KEY = "linear";
-/** The account-wide row ADE wrote before connections were per project. */
+export const LINEAR_ACCOUNT_VAULT_KIND = "integration";
+export const LINEAR_ACCOUNT_VAULT_KEY = "linear";
 /** The provenance entry that names the account a device's own connection was given to. It holds no credential. */
 export const LINEAR_SHARED_WITH_KEY = "linear.sharedWith.v1";
+/** The account-wide row ADE wrote before connections were per project. */
 const LEGACY_SCOPE = "all";
 const LEGACY_KIND = "linear_refresh_token";
 const LEGACY_KEY = "default";
@@ -259,7 +258,7 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
   /** Removals from the account that still run or wait for another try. */
   let removalsPending = 0;
   /** The removal that the account has not taken at every address. The next sync tries it again. */
-  const owedRemoval = createLinearOwedRemoval({ projectRoot: args.projectRoot, onFailure: logFailure });
+  const owedRemoval = createOwedRemoval({ service: "linear", projectRoot: args.projectRoot, onFailure: logFailure });
   type VaultWrite = () => Promise<{ ok: boolean; message?: string; stale?: boolean }>;
   /**
    * Guards the writes of one publish. A later publish or a different account
@@ -307,7 +306,7 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
             // A sign-in replaced the connection that still had to go, but not one that the person disconnected after it.
             const signIn = waitingSignInFor(target.userId);
             const owed = owedRemoval.read(target.userId);
-            if (signIn && owed && owed.askedAt <= signIn.at) owedRemoval.clear(target.userId, owed);
+            if (signIn && owed && owed.askedAt <= signIn.at) owedRemoval.clear(owed);
             signInNote.save({ userId: target.userId, scopes: target.scopes, at: signIn?.at ?? startedAt, state: "sent" });
             doneRemoval.clear();
           }
@@ -367,38 +366,14 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
       .catch((error: unknown) => logFailure("sync_change", error));
   };
 
-  /**
-   * What the account still has of an owed removal: the revision for each
-   * address, or that a later connection replaced it. Null when the account
-   * can't say. `othersAt`: when the newest one that is not `own` was saved.
-   * `isWaiting`: a removal of this computer still waits for its upload.
-   */
-  const readOwed = async (vault: AccountVaultBridge, owed: LinearOwedRemoval, own: LinearAccountCredential | null = null) => {
-    const revisions = new Map<string, string | undefined>();
-    let isReplaced = false;
-    let isWaiting = false;
-    let othersAt = 0;
-    // The folder can have another repository now, and nobody disconnected that one.
-    const current = keys(owed.userId)?.read ?? [];
-    const isSameRepository = owed.scopes.length === 0 || current.some((address) => owed.scopes.includes(address));
-    // Every address, not only that of the newest copy: a computer can read just one of them.
-    for (const address of new Set([...owed.scopes, ...(isSameRepository ? current : [])])) {
-      const read = await readAccountVaultItem(
-        vault,
-        { scope: address, kind: LINEAR_ACCOUNT_VAULT_KIND, key: LINEAR_ACCOUNT_VAULT_KEY },
-        decodeLinearAccountCredential,
-        logFailure,
-      );
-      if (!read) return null;
-      if (read.item?.deleted === true && !isAccountVaultItemUploaded(read.item)) isWaiting = true;
-      if (!read.item || read.item.deleted === true) continue;
-      const updatedAt = Date.parse(read.item.updatedAt);
-      if (!own || !read.value || !sameCredential(own, read.value)) othersAt = Math.max(othersAt, updatedAt);
-      if (updatedAt > owed.askedAt) isReplaced = true;
-      else revisions.set(address, read.item.revision);
-    }
-    return { revisions, isReplaced, isWaiting, othersAt };
-  };
+  const readOwed = (vault: AccountVaultBridge, owed: OwedRemoval, own: LinearAccountCredential | null = null) => readOwedRemoval(vault, owed, {
+    kind: LINEAR_ACCOUNT_VAULT_KIND,
+    key: LINEAR_ACCOUNT_VAULT_KEY,
+    decode: decodeLinearAccountCredential,
+    current: keys(owed.userId)?.read ?? [],
+    isOwn: (value) => own !== null && sameCredential(own, value),
+    logFailure,
+  });
 
   /**
    * Remove the connection from the vault: under every proved address, or an
@@ -408,7 +383,7 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
    * revision that it saw (`seen`, or its own read), so it removes nothing that
    * came after the disconnect.
    */
-  const remove = (owed: LinearOwedRemoval, seen?: ReadonlyMap<string, string | undefined>): Promise<unknown> => {
+  const remove = (owed: OwedRemoval, seen?: ReadonlyMap<string, string | undefined>): Promise<unknown> => {
     owedRemoval.save(owed);
     const addresses = seen ? [...seen.keys()] : owed.scopes;
     const guarded = startPublish(owed);
@@ -452,7 +427,7 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
   };
 
   /** Whose connection a disconnect ends now, also while the account can't be read. Null after a sign-out: the account keeps its own. */
-  const removalToAsk = (): LinearOwedRemoval | null => {
+  const removalToAsk = (): OwedRemoval | null => {
     let userId = accountUserId();
     if (!userId) {
       const known = absentUserId();
@@ -535,7 +510,7 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
     // An item saved after the sign-out here is a new sign-in, or a renewal, of another computer. An older copy at
     // another address stays then too: its removal would be the newest entry, and would hide the new sign-in.
     if (isReplaced || revisions.size === 0) {
-      owedRemoval.clear(userId, owed);
+      owedRemoval.clear(owed);
       if (!isReplaced) doneRemoval.save({ userId });
       return true;
     }

@@ -22,7 +22,6 @@ export function OAuthConnectModal({
   providerId,
   providerName,
   methods,
-  initialMethodIndex,
   onClose,
   onConnected,
 }: {
@@ -30,8 +29,6 @@ export function OAuthConnectModal({
   providerName: string;
   /** The provider's full auth-method list (index is meaningful to the backend). */
   methods: OpenCodeProviderAuthMethod[];
-  /** The way to start with, when the person already picked one. */
-  initialMethodIndex?: number;
   onClose: () => void;
   /** Runs once "Signed in" has been seen, or when the sheet closes before that. */
   onConnected: () => void;
@@ -54,7 +51,7 @@ export function OAuthConnectModal({
   }, []);
 
   const signIn = useOpenCodeSignIn({ target, onConnected: () => { connectedRef.current = true; } });
-  const hostSignIn = useOpenCodeHostSignIn(providerId, methods);
+  const hostSignIn = useOpenCodeHostSignIn(providerId);
   const { rows, more } = openCodeMethodRows({
     providerId,
     providerName,
@@ -69,7 +66,7 @@ export function OAuthConnectModal({
   const [lead, ...rest] = oauthRows;
 
   // Nothing to choose: go straight to the one way there is.
-  const only = initialMethodIndex ?? (oauthRows.length === 1 && oauthMore.length === 0 && !lead?.blocked ? Number(lead!.id) : null);
+  const only = oauthRows.length === 1 && oauthMore.length === 0 && !lead?.blocked ? Number(lead!.id) : null;
   const startedRef = useRef(false);
   const { pick } = signIn;
   useEffect(() => {

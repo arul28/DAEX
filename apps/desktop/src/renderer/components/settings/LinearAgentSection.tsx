@@ -20,7 +20,7 @@ import { isAdeAvailable } from "../../lib/adeAvailability";
 import { IntegrationCard } from "./integrations/IntegrationChrome";
 import { linearBrowserSignInAvailable, useLinearSignIn } from "./integrations/linearSignIn";
 import { useRereadOnReturn } from "./integrations/useRereadOnReturn";
-import { useThisComputerCopyPin } from "./ProjectCopyScope";
+import { useThisComputerCopyPin } from "../../state/repositoryScope";
 import { useProjectComputers } from "./ProjectComputersNotice";
 import { useSettingsMachineScope } from "./SettingsMachineScope";
 import { requirePin } from "../../state/repositoryScope";

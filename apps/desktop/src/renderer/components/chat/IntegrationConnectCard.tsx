@@ -102,6 +102,8 @@ function useGithubDeviceSignIn(onSignedIn: () => void): {
   const onSignedInRef = useRef(onSignedIn);
   onSignedInRef.current = onSignedIn;
 
+  /** The start that is still wanted: a cancel or an unmount makes the running one late. */
+  const startRef = useRef(0);
   const start = useCallback(() => {
     const startAuth = window.ade?.github?.startAppUserDeviceAuth;
     if (!startAuth) {
@@ -110,13 +112,16 @@ function useGithubDeviceSignIn(onSignedIn: () => void): {
     }
     setError(null);
     setState({ phase: "starting" });
+    const mine = ++startRef.current;
     void (async () => {
       try {
         const session = await withChatPin(pin, (chatPin) => startAuth(chatPin));
+        if (startRef.current !== mine) return;
         const url = session.verificationUriComplete ?? session.verificationUri;
         openExternalUrl(url);
         setState({ phase: "waiting", sessionId: session.sessionId, code: session.userCode, url, intervalMs: Math.max(1, session.intervalSec) * 1000 });
       } catch (startError) {
+        if (startRef.current !== mine) return;
         setState({ phase: "idle" });
         setError(deviceAuthErrorCopy(startError));
       }
@@ -125,7 +130,10 @@ function useGithubDeviceSignIn(onSignedIn: () => void): {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pin?.key]);
 
-  const cancel = useCallback(() => setState({ phase: "idle" }), []);
+  const cancel = useCallback(() => {
+    startRef.current += 1;
+    setState({ phase: "idle" });
+  }, []);
 
   const sessionId = state.phase === "waiting" ? state.sessionId : null;
   const intervalMs = state.phase === "waiting" ? state.intervalMs : 0;
@@ -142,6 +150,7 @@ function useGithubDeviceSignIn(onSignedIn: () => void): {
     aliveRef.current = true;
     return () => {
       aliveRef.current = false;
+      startRef.current += 1;
     };
   }, []);
   useSignInPoll({
@@ -332,6 +341,39 @@ type RunningSignIn = {
   /** Only while it can still be stopped. */
   onCancel?: () => void;
 };
+
+/** What the card shows while a sign-in of its own runs in the browser. */
+function runningSignIn(
+  service: string,
+  oauth: Pick<ReturnType<typeof useLinearOAuth>, "phase" | "url">,
+  device: ReturnType<typeof useGithubDeviceSignIn>["state"],
+  onCancel: () => void,
+): RunningSignIn | null {
+  if (oauth.phase === "starting") {
+    return { title: "Starting the sign-in…", line: `${service}'s page opens in your browser.`, onCancel };
+  }
+  if (oauth.phase === "waiting") {
+    return {
+      title: "Waiting for you in the browser",
+      line: `Approve ${BRAND.NAME} on ${service}'s page. This card closes by itself.`,
+      url: oauth.url,
+      onCancel,
+    };
+  }
+  if (device.phase === "starting") {
+    return { title: `Getting a code from ${service}…`, line: "Its page opens in your browser.", onCancel };
+  }
+  if (device.phase === "waiting") {
+    return {
+      title: `Type this code on ${service}`,
+      line: "The page is open in your browser. This card closes by itself.",
+      code: device.code,
+      url: device.url,
+      onCancel,
+    };
+  }
+  return null;
+}
 
 /** A sign-in that runs: what to do on the page, the page again, and the way out. */
 function ConnectRunning({ running }: { running: RunningSignIn }) {
@@ -582,28 +624,9 @@ export function IntegrationConnectComposer({
   const localAscLabel = `Use this ${localAscHost}'s local asc login`;
 
   const signedIn = oauth.phase === "done" || device.state.phase === "done";
-  const running: RunningSignIn | null = signedIn
+  const running = signedIn
     ? { title: `Signed in to ${spec.label}`, line: "Checking the connection…" }
-    : oauth.phase === "starting"
-      ? { title: "Starting the sign-in…", line: `${spec.label}'s page opens in your browser.`, onCancel: cancelSignIn }
-      : oauth.phase === "waiting"
-        ? {
-            title: "Waiting for you in the browser",
-            line: `Approve ${BRAND.NAME} on ${spec.label}'s page. This card closes by itself.`,
-            url: oauth.url,
-            onCancel: cancelSignIn,
-          }
-        : device.state.phase === "starting"
-          ? { title: `Getting a code from ${spec.label}…`, line: "Its page opens in your browser.", onCancel: cancelSignIn }
-          : device.state.phase === "waiting"
-            ? {
-                title: `Type this code on ${spec.label}`,
-                line: "The page is open in your browser. This card closes by itself.",
-                code: device.state.code,
-                url: device.state.url,
-                onCancel: cancelSignIn,
-              }
-            : null;
+    : runningSignIn(spec.label, oauth, device.state, cancelSignIn);
 
   return (
     <PromptCard

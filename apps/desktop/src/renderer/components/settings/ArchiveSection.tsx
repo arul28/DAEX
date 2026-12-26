@@ -24,7 +24,7 @@ import type { OpenProjectBinding } from "../../../shared/types";
 import { useEveryCopyRead } from "../../state/everyCopyRead";
 import { CopyReadErrors, CopyReadsPending, KindFilterSearchBar, LaneColorMark, machineHint } from "./EveryCopyList";
 import { MetaLine } from "./MetaLine";
-import { NoProjectCopyNotice } from "./ProjectCopyScope";
+import { NoProjectCopyNotice } from "./ProjectComputersNotice";
 import { borrowedLead } from "../cloudLane/borrowedLead";
 import { borrowedRunnersWarningForLanesAndChats, readBorrowersOnce } from "../cloudLane/cloudRunnerDeleteNotice";
 

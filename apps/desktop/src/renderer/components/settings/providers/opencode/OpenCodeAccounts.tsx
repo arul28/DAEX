@@ -29,8 +29,7 @@ import { confirmDialog, promptDialog } from "../../../ui/dialog";
 import { Banner } from "../../../ui/notice/Banner";
 import { showToast } from "../../../app/toast/toastStore";
 import { copyTextToClipboard } from "../../../../lib/launchPromptClipboard";
-import { isImeComposing } from "../../../../lib/imeComposition";
-import { OpenCodePromptFields, promptDefaults, promptsMissing, visiblePrompts } from "./OpenCodePromptFields";
+import { OpenCodePromptFields, SheetForm, promptDefaults, promptsMissing, visiblePrompts } from "./OpenCodePromptFields";
 import { cloudMethodName } from "./openCodeMethods";
 import "../signInSheet.css";
 import "../signInMethods.css";
@@ -439,17 +438,7 @@ export function OpenCodeCloudLoginForm({ login, machineName }: {
 }) {
   const kind = cloudMethodName(login.method?.methodId);
   return (
-    <form
-      className="ade-sif"
-      onSubmit={(event) => {
-        event.preventDefault();
-        login.submit();
-      }}
-      onKeyDown={(event) => {
-        // Enter that ends an IME word is not a submit.
-        if (event.key === "Enter" && isImeComposing(event)) event.preventDefault();
-      }}
-    >
+    <SheetForm submitLabel="Add login" canSubmit={login.canSubmit} onSubmit={login.submit}>
       <p className="ade-oc-intro">
         {`OpenCode uses the ${kind} already on ${machineName}, and ${BRAND.NAME} stores no key. These answers are saved to your account, for all your computers.`}
       </p>
@@ -469,7 +458,6 @@ export function OpenCodeCloudLoginForm({ login, machineName }: {
       {login.error ? (
         <div className="ade-sif-error" role="alert"><WarningCircle size={14} weight="fill" aria-hidden />{login.error}</div>
       ) : null}
-      <button type="submit" className="ade-sis-sr-only" tabIndex={-1} aria-hidden disabled={!login.canSubmit}>Add login</button>
-    </form>
+    </SheetForm>
   );
 }

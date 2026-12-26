@@ -100,7 +100,7 @@ export const LOBE_PROVIDER_ICON_SRC: Record<string, string> = {
   cloudflare: cloudflareColor,
   "vercel-ai-gateway": vercel,
   vercel,
-  // The makers OpenCode signs in to that had only a letter before.
+  // Makers that OpenCode signs in to.
   digitalocean,
   github,
   "github-models": github,

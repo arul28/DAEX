@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { CtoGetLinearOAuthSessionResult, OpenProjectBinding } from "../../../../shared/types";
 import { isAdeAvailable } from "../../../lib/adeAvailability";
+import { announceLinearConnectionChanged } from "../../../lib/linearConnectionEvents";
 import { plainErrorText } from "../../../lib/plainError";
 import { requirePin } from "../../../lib/requirePin";
 import { isWebClientMode } from "../../../lib/webClientMode";
@@ -61,7 +62,26 @@ registerAccountOwnedCache("linearSignIns", () => {
   }
 });
 
-export type LinearSignInFailure = "start" | "timeout" | "failed";
+type LinearSignInFailure = "start" | "timeout" | "failed";
+
+/** The sign-ins that a page on screen reads itself. */
+const followed = new Set<string>();
+
+/**
+ * The person's own sign-in that no page reads any more: they left the page,
+ * approved in the browser and came back to another one. The window looks when
+ * it is in front again, so chats and the top bar learn of the connection.
+ */
+async function settleLeftSignIn(key: string, attempt: Attempt): Promise<void> {
+  if (attempt.phase !== "waiting" || !key.startsWith("user\n") || followed.has(key)) return;
+  const session = await window.ade?.cto?.getLinearOAuthSession({ sessionId: attempt.sessionId }, attempt.pin).catch(() => null);
+  if (session?.status !== "completed" || attempts.get(key) !== attempt || followed.has(key)) return;
+  setAttempt(key, null);
+  announceLinearConnectionChanged();
+}
+window.addEventListener("focus", () => {
+  for (const [key, attempt] of attempts) void settleLeftSignIn(key, attempt);
+});
 
 /** Ends the session on its machine. Null when the machine did not answer or is too old to cancel. */
 function cancelOnMachine(sessionId: string, pin: OpenProjectBinding): Promise<CtoGetLinearOAuthSessionResult | null> {
@@ -111,6 +131,11 @@ export function useLinearSignIn({ purpose, pin, project, paused = false, onDone,
       aliveRef.current = false;
     };
   }, []);
+  useEffect(() => {
+    if (paused) return undefined;
+    followed.add(key);
+    return () => { followed.delete(key); };
+  }, [key, paused]);
   // A sign-in with no project goes with its component; its machine still ends it.
   useEffect(() => (project ? undefined : () => { attempts.delete(key); }), [key, project]);
 

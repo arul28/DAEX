@@ -825,6 +825,17 @@ export function useAllMachineLanes(active = true): AllMachineLanes {
   );
 }
 
+/** A lane named by its machine and id: one of `lanes`, the tab's own, when it names no machine. */
+export function laneOnMachine(
+  { lanesByKey }: Pick<AllMachineLanes, "lanesByKey">,
+  lanes: readonly LaneSummary[],
+  machineId: string | null,
+  laneId: string | null,
+): LaneSummary | null {
+  if (!laneId) return null;
+  return (machineId ? lanesByKey.get(foreignLaneKey(machineId, laneId))?.lane : lanes.find((lane) => lane.id === laneId)) ?? null;
+}
+
 /** Where a call about one lane has to go. */
 export type LaneRoute =
   /** Pass this pin; `machine.isActiveBinding` says whether it is the tab's machine. */

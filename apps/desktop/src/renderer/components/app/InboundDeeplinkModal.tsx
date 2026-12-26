@@ -55,7 +55,7 @@ export type InboundBranchDeeplink = {
 export type InboundLinkMiss = "not_in_project" | "absent" | "signed_out" | "unread";
 
 /** What the link points at. */
-export type InboundLinkEntity = "chat" | "lane" | "commit" | "branch";
+type InboundLinkEntity = "chat" | "lane" | "commit" | "branch";
 
 export type InboundDeeplinkTarget =
   | ({ kind: "branch" } & InboundBranchDeeplink)
@@ -235,6 +235,7 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
+/** One card for one link: the owner gives each new link its own `key`. */
 export function InboundDeeplinkModal({
   target,
   onClose,
@@ -263,14 +264,6 @@ export function InboundDeeplinkModal({
   const machineHint = currentTarget.kind === "foreign" ? machineHintOfNavigationTarget(currentTarget.original) : null;
   const thisMachineKey = useThisMachineKey(machineHint != null);
   const { machines: accountMachines } = useAccountMachines(machineHint != null);
-
-  React.useEffect(() => {
-    setCurrentTarget(normalizeInboundTarget(target));
-    setPreflight(null);
-    setLoading(false);
-    setBusy(false);
-    setError(null);
-  }, [target]);
 
   const existingLane = React.useMemo(
     () => branchTarget ? laneOwnedByBranch(lanes, branchTarget.branch) : null,

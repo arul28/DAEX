@@ -32,6 +32,8 @@ type SignIn = {
   pin: OpenProjectBinding | null | undefined;
   /** Linear's tab. */
   page: Window;
+  /** Linear's page was shown in it once. */
+  shown: boolean;
   code: string | null;
   saving: Promise<void> | null;
   result: CtoGetLinearOAuthSessionResult | null;
@@ -70,12 +72,23 @@ function endSignIn(sessionId: string): void {
   signIn?.page.close();
 }
 
-/** Shows Linear's page in the tab that `startLinearOAuth` opened. False when `url` is no sign-in's. */
+/**
+ * Shows Linear's page in the tab that `startLinearOAuth` opened, or in a new
+ * one when the person closed that tab and asks again. False when `url` is no
+ * sign-in's.
+ */
 export function openLinearSignInPage(url: string): boolean {
   const signIn = [...signIns.values()].find((candidate) => candidate.authUrl === url);
   if (!signIn) return false;
-  if (signIn.page.closed) throw markExpected(new Error("The Linear tab was closed. Try again."), "user");
+  if (signIn.page.closed) {
+    const page = signIn.shown ? window.open("", "_blank") : null;
+    if (!page) throw markExpected(new Error("The Linear tab was closed. Try again."), "user");
+    page.opener = null;
+    signIn.page = page;
+  }
+  signIn.shown = true;
   signIn.page.location.replace(url);
+  signIn.page.focus();
   return true;
 }
 
@@ -137,7 +150,7 @@ export function createLinearSignInMembers({ commands }: Pick<AdapterInfra, "comm
         const url = new URL(authorizeUrl);
         const state = url.searchParams.get("state");
         if (url.origin !== "https://linear.app" || !state) throw new Error("The computer gave no Linear sign-in link.");
-        signIns.set(sessionId, { state, authUrl: authorizeUrl, pin, page, code: null, saving: null, result: null });
+        signIns.set(sessionId, { state, authUrl: authorizeUrl, pin, page, shown: false, code: null, saving: null, result: null });
         return { sessionId, authUrl: authorizeUrl, redirectUri: url.searchParams.get("redirect_uri") ?? "" };
       } catch (error) {
         page.close();

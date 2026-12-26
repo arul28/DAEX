@@ -18,15 +18,19 @@ import {
 } from "@phosphor-icons/react";
 import type { ExportHistoryResult, GitConflictState, LaneSummary, OpenProjectBinding } from "../../../shared/types";
 import { useTabCopyPin } from "../../state/repositoryScope";
+import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { useAppStore } from "../../state/appStore";
+import { requestCrossMachineLanesForMachine } from "../../state/crossMachineLanes";
 import {
   foreignLaneKey,
+  laneOnMachine,
   machineBlockedReason,
   personMachineCount,
   shouldShowMachineChips,
   useAllMachineLanes,
 } from "../../state/laneMachineRouting";
 import { HistoryLanePicker, type HistoryLanePickerGroup } from "./HistoryLanePicker";
+import { cloudLaneComputerOfLane } from "../cloudLane/cloudLaneActions";
 import { useMachineLabelForMachine } from "../cloudLane/useMachineLabelForMachine";
 import { ADE_CLOUD_NAME, isAccountAnsweredPin } from "../../../shared/adeCloud/binding";
 import { ADE_CLOUD_MACHINE_ID } from "../../../shared/adeCloudMachine";
@@ -250,9 +254,7 @@ export function TimelineToolbar({
   const allMachineLanes = useAllMachineLanes(surface === "commits");
   // A lane on another machine is named by machine + id; its git actions go
   // there through `lanePin`.
-  const focusLane = focusLaneMachineId
-    ? (focusLaneId ? allMachineLanes.lanesByKey.get(foreignLaneKey(focusLaneMachineId, focusLaneId))?.lane ?? null : null)
-    : lanes.find((lane) => lane.id === focusLaneId) ?? null;
+  const focusLane = laneOnMachine(allMachineLanes, lanes, focusLaneMachineId, focusLaneId);
   const focusLaneHasWorktree = Boolean(focusLane?.worktreePath?.trim());
   const multiMachine = shouldShowMachineChips(personMachineCount(allMachineLanes.machines));
   const hasMultipleUnderlyingMachines = allMachineLanes.machines.length > 1;
@@ -665,7 +667,12 @@ function LaneGitActionsMenu({
   const [conflictState, setConflictState] = useState<GitConflictState | null>(null);
   const [notice, setNotice] = useAutoDismiss<string | null>(null, 3500);
   const [error, setError] = useAutoDismiss<string | null>(null, 5000);
-  const actions = buildHistoryLaneActions({ hasLane: Boolean(laneId) && laneHasWorktree, conflictState });
+  const { computers } = useAdeCloudLaneComputers();
+  const actions = buildHistoryLaneActions({
+    hasLane: Boolean(laneId) && laneHasWorktree,
+    conflictState,
+    onCloudLaneComputer: Boolean(laneId && cloudLaneComputerOfLane(pin, laneId, computers)),
+  });
 
   const refreshConflictState = useCallback(async () => {
     if (!laneId || !pin) {
@@ -685,8 +692,10 @@ function LaneGitActionsMenu({
 
   const handleComplete = useCallback(() => {
     onComplete?.();
+    // The tab learns of a renamed or deleted lane on another machine from that machine's list.
+    if (machineId) requestCrossMachineLanesForMachine(machineId);
     void refreshConflictState();
-  }, [onComplete, refreshConflictState]);
+  }, [machineId, onComplete, refreshConflictState]);
 
   const run = useCallback(
     async (actionId: HistoryLaneActionId) => {

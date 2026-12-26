@@ -25,9 +25,10 @@ import { useAutoUpdateSnapshot } from "../../app/useAutoUpdateSnapshot";
 import { MachineAvatar, machineFormFactor } from "../../remoteTargets/MachineIdentity";
 import { GitHubIntegrationSection } from "../GitHubIntegrationSection";
 import type { IntegrationTone } from "./IntegrationChrome";
-import { LinearIntegrationSection } from "../LinearIntegrationSection";
+import { LinearSection } from "../LinearSection";
 import { JiraSection } from "../JiraSection";
-import { NoProjectCopyNotice, ProjectCopyScopeProvider, settingsCopyScope, useAccountProjectPage, useOpenProjectKey, useProjectCopyPage } from "../ProjectCopyScope";
+import { NoProjectCopyNotice } from "../ProjectComputersNotice";
+import { ProjectCopyScopeProvider, settingsCopyScope, useAccountProjectPage, useOpenProjectKey, useProjectCopyPage } from "../ProjectCopyScope";
 import { SettingsMachineScopeProvider } from "../SettingsMachineScope";
 import { machineRouteAnswers, routedPageFor, settingsMachinePageFor } from "../SettingsMachinesNav";
 import { useSettingsMachines } from "../machines/settingsMachinesContext";
@@ -267,7 +268,7 @@ export function UnifiedProjectTrackerPage({
   return (
     <div className="ade-ig-unified-builtin">
       <ProjectCopyScopeProvider page={page} project={projectKey}>
-        {kind === "linear" ? <LinearIntegrationSection /> : <JiraSection />}
+        {kind === "linear" ? <LinearSection /> : <JiraSection />}
       </ProjectCopyScopeProvider>
     </div>
   );

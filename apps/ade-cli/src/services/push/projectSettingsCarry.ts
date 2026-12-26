@@ -20,9 +20,9 @@ const RETRY_MS = 10 * 60_000;
  *
  * The choice is saved on the account under a hash of the repository's address
  * (`repositorySettingsKey`). A Publish to GitHub or a rename changes that
- * address, so the relay looked under a key that holds nothing and a muted
- * project notified again. A computer on the current address copies the choice
- * there, once, from the repository's other addresses.
+ * address, and the relay looks only under the new one. So a computer on the
+ * current address copies the choice there, once, from the repository's other
+ * addresses.
  *
  * - Only addresses this computer proved count (`repositoryKeys`), so a new
  *   repository that took an old name gives and gets nothing.

@@ -53,7 +53,8 @@ export function JiraSection() {
   const [email, setEmail] = useState("");
   const [apiToken, setApiToken] = useState("");
   const [projects, setProjects] = useState<JiraProject[]>([]);
-  const [projectKeys, setProjectKeys] = useState<string[]>([]);
+  // Null until read: a save from an unread list would replace the saved projects.
+  const [projectKeys, setProjectKeys] = useState<string[] | null>(null);
   // The status read failed: the page can't say whether Jira is connected.
   const [readError, setReadError] = useState<string | null>(null);
   // A connect or a disconnect failed.
@@ -112,6 +113,7 @@ export function JiraSection() {
         : (await window.ade.projectConfig.get(target)).effective.issueTrackers?.jira?.projectKeys;
       if (pinRef.current?.key === target.key) setProjectKeys(keys ?? []);
     } catch (error) {
+      setProjectKeys(null);
       setProjectError(jiraErrorMessage(error, "Couldn't load this project's Jira project bindings."));
     }
   }, []);
@@ -201,8 +203,9 @@ export function JiraSection() {
       setProjectKeys(nextKeys);
       window.dispatchEvent(new Event(JIRA_PROJECT_BINDINGS_CHANGED_EVENT));
     } catch (error) {
-      setProjectError(jiraErrorMessage(error, "Couldn't save Jira project bindings."));
+      // The read clears the notice, so the save's own failure comes after it.
       await loadProjectBinding();
+      setProjectError(jiraErrorMessage(error, "Couldn't save Jira project bindings."));
     } finally {
       setProjectBusy(false);
     }
@@ -225,7 +228,7 @@ export function JiraSection() {
   const facts: IntegrationFact[] = connected
     ? [
         { label: "Site", value: siteHost || "—" },
-        ...(readOnly ? [] : [{ label: "Projects here", value: projectKeys.length ? projectKeys.join(", ") : "None chosen" }]),
+        ...(readOnly ? [] : [{ label: "Projects here", value: !projectKeys ? "—" : projectKeys.length ? projectKeys.join(", ") : "None chosen" }]),
       ]
     : [];
   const query = projectQuery.trim().toLowerCase();
@@ -233,7 +236,7 @@ export function JiraSection() {
     ? projects.filter((project) => project.key.toLowerCase().includes(query) || project.name.toLowerCase().includes(query))
     : projects;
   const toggleProject = (key: string) => {
-    if (projectBusy) return;
+    if (projectBusy || !projectKeys) return;
     void saveProjectKeys(projectKeys.includes(key) ? projectKeys.filter((entry) => entry !== key) : [...projectKeys, key]);
   };
 
@@ -244,7 +247,7 @@ export function JiraSection() {
       icon={<Kanban size={16} weight="duotone" />}
       title="Projects for this repository"
       hint={`New issues from ${reach.projectName} default to these, and ${BRAND.NAME} recognizes their issue keys in chat.`}
-      badge={projectKeys.length ? <span className="kit-tag" data-tone="ok">{projectKeys.length} chosen</span> : null}
+      badge={projectKeys?.length ? <span className="kit-tag" data-tone="ok">{projectKeys.length} chosen</span> : null}
       actions={projects.length > 8 ? (
         <SettingsTextField value={projectQuery} onChange={setProjectQuery} placeholder="Search projects" ariaLabel="Search Jira projects" />
       ) : null}
@@ -256,14 +259,14 @@ export function JiraSection() {
       ) : (
         <div className="ade-ig-checklist" role="group" aria-label="Jira projects">
           {shownProjects.map((project) => {
-            const on = projectKeys.includes(project.key);
+            const on = projectKeys?.includes(project.key) ?? false;
             return (
               <button
                 key={project.key}
                 type="button"
                 className="ade-ig-check"
                 aria-pressed={on}
-                disabled={projectBusy}
+                disabled={projectBusy || !projectKeys}
                 onClick={() => toggleProject(project.key)}
               >
                 <span className="ade-ig-check-box" aria-hidden>{on ? <Check size={11} weight="bold" /> : null}</span>

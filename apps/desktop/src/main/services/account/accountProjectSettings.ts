@@ -30,7 +30,7 @@ import { hideLaneTemplateSecrets } from "../lanes/laneTemplateSecrets";
 import { createNewLaneSettingsStore, type NewLaneSettingsStore } from "../lanes/newLaneSettingsStore";
 import type { Logger } from "../logging/logger";
 import type { AccountSettingsSyncService } from "./accountSettingsSync";
-import { accountProjectCredentialKeys, type AccountProjectCredentialKeys } from "./integrationCredentialStorage";
+import { requireAccountProjectKeys, type AccountProjectCredentialKeys } from "./integrationCredentialStorage";
 
 /** The account's rows, as the new-lane store reads and writes them. */
 type Rows = {
@@ -47,20 +47,10 @@ export function createAccountProjectSettings(deps: {
   accountUserId: () => string | null;
   logger?: Logger | null;
 }) {
-  const keysOf = (projectId: string): AccountProjectCredentialKeys => {
-    const accountUserId = deps.accountUserId();
-    if (!accountUserId) {
-      throw new AdeExpectedError(`Sign in to your ${BRAND.NAME} account to see this project's settings.`, "user");
-    }
-    const keys = accountProjectCredentialKeys(projectId, accountUserId);
-    if (!keys) {
-      throw new AdeExpectedError(
-        `Your ${BRAND.NAME} account has no GitHub or ${BRAND.NAME}-hosted repository for this project, so its settings are on the computer that has it.`,
-        "user",
-      );
-    }
-    return keys;
-  };
+  const keysOf = (projectId: string): AccountProjectCredentialKeys => requireAccountProjectKeys(projectId, deps.accountUserId(), {
+    signedOut: `Sign in to your ${BRAND.NAME} account to see this project's settings.`,
+    noRepository: `Your ${BRAND.NAME} account has no GitHub or ${BRAND.NAME}-hosted repository for this project, so its settings are on the computer that has it.`,
+  });
 
   /** One call at a time: each starts from what the one before it saved. */
   let tail: Promise<unknown> = Promise.resolve();

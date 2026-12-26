@@ -26,7 +26,7 @@ import type { TimelineEvent } from "./timelineTypes";
 import type { GitCommitSummary, LaneSummary, OpenProjectBinding, OperationRecord } from "../../../shared/types";
 import {
   createLaneMachineRouter,
-  foreignLaneKey,
+  laneOnMachine,
   routableMachines,
   useAllMachineLanes,
   useStableBinding,
@@ -696,9 +696,7 @@ function HistoryPageContent({ active = true }: { active?: boolean } = {}) {
       : lanes),
     [allMachineLanes.lanes, focusLaneMachineId, lanes],
   );
-  const focusLane = focusLaneMachineId
-    ? (focusLaneId ? allMachineLanes.lanesByKey.get(foreignLaneKey(focusLaneMachineId, focusLaneId))?.lane ?? null : null)
-    : lanes.find((l) => l.id === focusLaneId) ?? null;
+  const focusLane = laneOnMachine(allMachineLanes, lanes, focusLaneMachineId, focusLaneId);
   const focusLaneHasWorktree = Boolean(focusLane?.worktreePath?.trim());
   const actionLane = actionLaneId === focusLaneId ? focusLane : machineLanes.find((l) => l.id === actionLaneId) ?? null;
   const actionLaneHasWorktree = Boolean(actionLane?.worktreePath?.trim());

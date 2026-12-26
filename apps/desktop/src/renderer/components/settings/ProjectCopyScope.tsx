@@ -1,8 +1,9 @@
 import React, { useMemo } from "react";
 import { ADE_CLOUD_MACHINE_ID, ADE_CLOUD_NAME, adeCloudBinding, isAdeCloudBinding } from "../../../shared/adeCloud/binding";
-import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
-import { isMachineScopePin } from "../../../shared/machineScope";
+import { THIS_MACHINE_ID, THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
+import { isMachineScopePin, machineScopePin } from "../../../shared/machineScope";
 import type { OpenProjectBinding } from "../../../shared/types";
+import { isWebClientMode } from "../../lib/webClientMode";
 import { adeCloudProjectForTabId } from "../../state/adeCloudTabs";
 import { useAppStore } from "../../state/appStore";
 import type { ProjectMachine } from "../../state/projectMachines";
@@ -33,8 +34,15 @@ import "./machines/machinesPage.css";
  * included, so no call takes the tab's default route.
  */
 
-export { useThisComputerCopyPin } from "../../state/repositoryScope";
-export { NoProjectCopyNotice };
+/**
+ * Who answers for the GitHub sign-in of a page on `pin`. A GitHub sign-in is
+ * each computer's own: with no copy of the project online, this computer
+ * answers for itself. Undefined for a browser, which has no sign-in.
+ */
+export function githubStatusPin<Pin extends OpenProjectBinding | null>(pin: Pin): Pin | OpenProjectBinding | undefined {
+  if (!isAdeCloudBinding(pin)) return pin;
+  return isWebClientMode() ? undefined : machineScopePin({ kind: "this", name: THIS_MACHINE_NAME });
+}
 
 /**
  * The pin for a read on the machine a Settings page is about. A pinned page

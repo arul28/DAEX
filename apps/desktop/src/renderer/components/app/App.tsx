@@ -289,7 +289,7 @@ import {
   useAppStore,
   type AppStoreApi,
 } from "../../state/appStore";
-import { adeCloudProjectForTabId, adeCloudProjectOf, canonicalAccountProjectOrigin } from "../../state/adeCloudTabs";
+import { adeCloudProjectForTabId, adeCloudProjectOf } from "../../state/adeCloudTabs";
 import { adeCloudAccountProjectId, adeCloudBinding, isAdeCloudBinding, openAdeCloudTabFor, type AdeCloudBindingProject } from "../../../shared/adeCloud/binding";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { getDirtyFileTextForWindow } from "../../lib/dirtyWorkspaceBuffers";
@@ -337,7 +337,7 @@ import { runFirstLoadWithRetry } from "../../lib/firstLoadRetry";
 import { useHomeAppEffects } from "../home/useHomeAppEffects";
 import { StartupProgress } from "./StartupProgress";
 import { BootSplashReveal, skipBootSplash, useBootSplashHold } from "./BootSplashReveal";
-import { accountProjectForRepo } from "../../lib/accountProjectForRepo";
+import { accountProjectForRepo, savedChatOnItsRepository } from "../../lib/accountProjectForRepo";
 import { connectOnlineUnconnectedMachinesForTarget, findOnOtherMachines, lookupSavedCopyForSession, readOtherMachines, waitForSavedCopyListing, type OtherMachines } from "../../lib/otherMachineNavigation";
 import { scoutsByChatId } from "../../state/botsStore";
 import { scoutRoute } from "../bots/useMainScout";
@@ -1738,7 +1738,13 @@ function AppNavigationBridge() {
   const project = useAppStore((s) => s.project);
   const lanes = useAppStore((s) => s.lanes);
   const refreshLanes = useAppStore((s) => s.refreshLanes);
-  const [inboundTarget, setInboundTarget] = React.useState<InboundDeeplinkTarget | null>(null);
+  // Each link is a new card, so an action of the card before can't change or close it.
+  const [inbound, setInbound] = React.useState<{ id: number; target: InboundDeeplinkTarget } | null>(null);
+  const inboundIdRef = React.useRef(0);
+  const setInboundTarget = React.useCallback((target: InboundDeeplinkTarget) => {
+    inboundIdRef.current += 1;
+    setInbound({ id: inboundIdRef.current, target });
+  }, []);
   // Refs keep async dispatch paths reading FRESH state: the switch-project
   // modal re-dispatches after `switchToPath`, and a callback captured before
   // the switch would otherwise close over the previous project's lanes/root.
@@ -2160,42 +2166,6 @@ function AppNavigationBridge() {
       }
     };
 
-    // A saved chat of a repository that is not the one in front opens on that
-    // repository's own tab: the account-project request for it. Null when the
-    // link names no repository, the project in front is it (or has an address
-    // nobody read), or the account doesn't have it.
-    const savedChatOnItsRepository = async (
-      link: AppNavigationTarget & { kind: "work" | "chat" },
-      saved: { sessionId: string; laneId: string | null; machineKey: string | null },
-    ): Promise<AppNavigationTarget | null> => {
-      const { repoOwner, repoName } = link.envelope ?? {};
-      if (!repoOwner || !repoName) return null;
-      const front = useAppStore.getState().projectBinding;
-      let frontKey = front ? normalizeGitRemoteIdentity(originUrlForBinding(front)) : null;
-      if (front && !frontKey) {
-        const readNow = await resolveActiveProjectRepo();
-        frontKey = readNow && `github.com/${readNow.owner}/${readNow.repo}`;
-      }
-      if (front && (!frontKey || sameRepositoryNow(frontKey, `github.com/${repoOwner}/${repoName}`))) return null;
-      const listed = await accountProjectForRepo({ owner: repoOwner, repo: repoName });
-      if (listed.state !== "found") return null;
-      const { project: accountProject } = listed;
-      return {
-        kind: "account-project",
-        accountProjectId: accountProject.id,
-        name: accountProject.displayName || accountProject.name,
-        reason: "no-copy",
-        savedCopy: true,
-        sessionId: saved.sessionId,
-        laneId: saved.laneId ?? link.laneId,
-        event: link.event,
-        offset: link.offset,
-        projectKey: normalizeGitRemoteIdentity(canonicalAccountProjectOrigin(accountProject)),
-        accountMachineKey: saved.machineKey,
-        ...(link.startVoiceCall ? { startVoiceCall: true } : {}),
-      };
-    };
-
     const currentSessionPin = (): OpenProjectBinding | null => {
       const live = useAppStore.getState().projectBinding ?? null;
       if (!live) return tabCopyPinRef.current;
@@ -2355,7 +2325,7 @@ function AppNavigationBridge() {
             });
             if (abandoned()) return true;
             if (autoConnect.kind === "saved-copy") {
-              const onItsTab = await savedChatOnItsRepository(target, { ...autoConnect, machineKey: autoConnect.savedRow?.machineKey ?? ownerMachineKey });
+              const onItsTab = await savedChatOnItsRepository(target, { ...autoConnect, machineKey: autoConnect.savedRow?.machineKey ?? ownerMachineKey }, resolveActiveProjectRepo);
               if (abandoned()) return true;
               if (onItsTab) return await dispatchTargetRef.current(onItsTab, options);
               return await openFromSavedCopy(autoConnect.sessionId, autoConnect.laneId, {
@@ -2393,7 +2363,7 @@ function AppNavigationBridge() {
                 });
                 if (abandoned()) return true;
                 if (saved) {
-                  const onItsTab = await savedChatOnItsRepository(target, { ...saved, machineKey: saved.machineKey ?? ownerMachineKey });
+                  const onItsTab = await savedChatOnItsRepository(target, { ...saved, machineKey: saved.machineKey ?? ownerMachineKey }, resolveActiveProjectRepo);
                   if (abandoned()) return true;
                   if (onItsTab) return await dispatchTargetRef.current(onItsTab, options);
                   return await openFromSavedCopy(saved.sessionId, saved.laneId ?? target.laneId, {
@@ -3037,15 +3007,16 @@ function AppNavigationBridge() {
       </React.Suspense>
     );
   }
-  if (!inboundTarget) return lookupSync;
+  if (!inbound) return lookupSync;
   return (
     <>
       {lookupSync}
       <React.Suspense fallback={null}>
         <InboundDeeplinkModal
-          target={inboundTarget}
+          key={inbound.id}
+          target={inbound.target}
           lanes={lanes}
-          onClose={() => setInboundTarget(null)}
+          onClose={() => setInbound((now) => (now === inbound ? null : now))}
           onDispatchTarget={dispatchLatest}
           projectOpen={Boolean(project?.rootPath)}
           onLaneOpened={(laneId) => {

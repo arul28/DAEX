@@ -37,12 +37,19 @@ import type { AccountVaultBridge } from "../account/accountVaultBridge";
 import { readAccountVaultItemAcross } from "../account/accountVaultRead";
 import {
   accountProjectCredentialKeys,
+  requireAccountProjectKeys,
   type AccountProjectCredentialKeys,
   type IntegrationCredentialStorage,
 } from "../account/integrationCredentialStorage";
 import { describeVaultFailure } from "../account/vaultWrite";
 import { resolveLinearRelayBaseUrl } from "../automations/linearRelayConfig";
-import { decodeLinearAccountCredential, encodeLinearAccountCredential, type LinearAccountCredential } from "../cto/linearAccountSync";
+import {
+  decodeLinearAccountCredential,
+  encodeLinearAccountCredential,
+  LINEAR_ACCOUNT_VAULT_KEY,
+  LINEAR_ACCOUNT_VAULT_KIND,
+  type LinearAccountCredential,
+} from "../cto/linearAccountSync";
 import { createLinearAgentRelayClient, type LinearAgentRelayClient } from "../cto/linearAgentRelayClient";
 import { ADE_LINEAR_APP_CLIENT_ID } from "../cto/linearAppClient";
 import { createLinearOAuthService, type LinearOAuthService } from "../cto/linearOAuthService";
@@ -55,13 +62,15 @@ import {
 import { createJiraService } from "../jira/jiraService";
 import type { Logger } from "../logging/logger";
 
-const LINEAR = { kind: "integration", key: "linear", name: "Linear" } as const;
+const LINEAR = { kind: LINEAR_ACCOUNT_VAULT_KIND, key: LINEAR_ACCOUNT_VAULT_KEY, name: "Linear" } as const;
 const JIRA = { kind: JIRA_ACCOUNT_VAULT_KIND, key: JIRA_ACCOUNT_VAULT_KEY, name: "Jira" } as const;
 type Connection = typeof LINEAR | typeof JIRA;
 
 const IN_ACCOUNT: IntegrationCredentialStorage = { storage: "account", reason: null, message: null };
 /** A second sync that finds nothing left to upload answers without the network. */
 const JUST_SYNCED_MS = 60_000;
+/** The reads of one page share one sync. */
+const FRESH_READ_MS = 10_000;
 /** A Linear token this close to its end counts as ended. */
 const LINEAR_EXPIRY_MARGIN_MS = 60_000;
 
@@ -89,20 +98,10 @@ export function createAccountProjectConnections(deps: {
     deps.logger?.warn("account_project_connection.vault_failed", { operation, error: describeVaultFailure(detail) });
   };
 
-  const keysOf = (projectId: string): AccountProjectCredentialKeys => {
-    const accountUserId = deps.accountUserId();
-    if (!accountUserId) {
-      throw new AdeExpectedError(`Sign in to your ${BRAND.NAME} account to change this project's connections.`, "user");
-    }
-    const keys = accountProjectCredentialKeys(projectId, accountUserId);
-    if (!keys) {
-      throw new AdeExpectedError(
-        `Your ${BRAND.NAME} account has no GitHub or ${BRAND.NAME}-hosted repository for this project. Change its connections on a computer that has it.`,
-        "user",
-      );
-    }
-    return keys;
-  };
+  const keysOf = (projectId: string): AccountProjectCredentialKeys => requireAccountProjectKeys(projectId, deps.accountUserId(), {
+    signedOut: `Sign in to your ${BRAND.NAME} account to change this project's connections.`,
+    noRepository: `Your ${BRAND.NAME} account has no GitHub or ${BRAND.NAME}-hosted repository for this project. Change its connections on a computer that has it.`,
+  });
 
   /** The vault takes a write first on this computer. The panes and other computers read the account, so the upload is part of the change. */
   const upload = async (): Promise<void> => {
@@ -127,7 +126,17 @@ export function createAccountProjectConnections(deps: {
     await upload();
   };
 
+  /**
+   * The changes of the projects' connections, in the order a person asked for
+   * them. The newest one wins, also when the sign-in or the check of an
+   * earlier one ends after it.
+   */
+  let lastChangeAsked = 0;
+  const lastChangeMade = new Map<string, number>();
+  const changeKey = (keys: AccountProjectCredentialKeys, connection: Connection): string => `${connection.key} ${keys.accountUserId} ${keys.proved[0]}`;
+
   const remove = async (keys: AccountProjectCredentialKeys, connection: Connection): Promise<void> => {
+    lastChangeMade.set(changeKey(keys, connection), ++lastChangeAsked);
     for (const address of keys.proved) {
       const removed = await deps.vault.remove(address, connection.kind, connection.key, { expectedAccountUserId: keys.accountUserId });
       if (removed.ok) continue;
@@ -140,7 +149,14 @@ export function createAccountProjectConnections(deps: {
     // address may remove it. The list names the item and has no value.
     for (const address of keys.unproved) {
       const listed = await deps.vault.list(address);
-      if (!listed.ok || !listed.value.some((item) => item.kind === connection.kind && item.key === connection.key && item.deleted !== true)) continue;
+      if (!listed.ok) {
+        logFailure("list", listed);
+        throw new AdeExpectedError(
+          `${BRAND.NAME} disconnected ${connection.name}, but could not check the earlier addresses of this repository. Look at this page again in a minute.`,
+          "environment",
+        );
+      }
+      if (!listed.value.some((item) => item.kind === connection.kind && item.key === connection.key && item.deleted !== true)) continue;
       throw new AdeExpectedError(
         `${connection.name} is still connected through an earlier address of this repository. Disconnect it on a computer that has the project.`,
         "user",
@@ -172,6 +188,8 @@ export function createAccountProjectConnections(deps: {
         credentials: {
           getOAuthClientCredentials: () => ({ clientId: ADE_LINEAR_APP_CLIENT_ID, clientSecret: null }),
           getOAuthClientSource: () => "ade-app",
+          // Only a disconnect counts for Linear, so its number changes with each one.
+          getDisconnects: () => lastChangeMade.get(changeKey(keys, LINEAR)) ?? 0,
           setOAuthToken: (token) => saveLinear(keys, {
             token: token.accessToken,
             authMode: "oauth",
@@ -195,27 +213,30 @@ export function createAccountProjectConnections(deps: {
 
   // ---- The Linear agent ----
 
-  /** The project's Linear connection in the account, never renewed here. */
-  const readLinear = async (keys: AccountProjectCredentialKeys): Promise<LinearAccountCredential | null> => {
-    const read = () => readAccountVaultItemAcross(deps.vault, keys.proved, LINEAR, decodeLinearAccountCredential, logFailure);
-    const ended = (credential: LinearAccountCredential): boolean =>
-      credential.authMode === "oauth" && credential.expiresAt !== null && Date.parse(credential.expiresAt) <= Date.now() + LINEAR_EXPIRY_MARGIN_MS;
-    const held = (await read())?.value ?? null;
-    if (held && !ended(held)) return held;
-    // The account server renews a sign-in that ended, and another computer can have made one.
-    await deps.vault.sync();
-    const synced = (await read())?.value ?? null;
-    if (synced && ended(synced)) {
+  /**
+   * The project's Linear connection as the account has it now, never renewed
+   * here. Another computer can have connected another workspace since the last
+   * sync, so a change of the agent needs an answer from the account first.
+   */
+  const readLinear = async (keys: AccountProjectCredentialKeys, isForChange: boolean): Promise<LinearAccountCredential | null> => {
+    const synced = await deps.vault.sync(isForChange ? undefined : { maxAgeMs: FRESH_READ_MS });
+    if (isForChange && !(synced.ok && synced.value === "ready")) {
+      logFailure("sync", synced.ok ? synced.value : synced);
+      throw new AdeExpectedError(`${BRAND.NAME} could not reach your account to check which Linear workspace this project uses. Try again.`, "network");
+    }
+    const held = (await readAccountVaultItemAcross(deps.vault, keys.proved, LINEAR, decodeLinearAccountCredential, logFailure))?.value ?? null;
+    // The account server renews a sign-in that ended.
+    if (held?.authMode === "oauth" && held.expiresAt !== null && Date.parse(held.expiresAt) <= Date.now() + LINEAR_EXPIRY_MARGIN_MS) {
       throw new AdeExpectedError("Your Linear sign-in is being renewed. Try again in a minute.", "environment");
     }
-    return synced;
+    return held;
   };
 
-  const linearAgent = (keys: AccountProjectCredentialKeys): LinearAgentRelayClient => createLinearAgentRelayClient({
+  const linearAgent = (keys: AccountProjectCredentialKeys, isForChange: boolean): LinearAgentRelayClient => createLinearAgentRelayClient({
     getRelayBaseUrl: resolveLinearRelayBaseUrl,
     // As every computer sends it (`createLinearAccessTokenGetter`): a sign-in as a Bearer token, an API key as it is.
     getLinearAccessToken: async () => {
-      const credential = await readLinear(keys);
+      const credential = await readLinear(keys, isForChange);
       if (!credential) return null;
       const token = credential.token.replace(/^bearer\s+/i, "");
       return credential.authMode === "oauth" ? `Bearer ${token}` : token;
@@ -254,7 +275,7 @@ export function createAccountProjectConnections(deps: {
   const agentOverview = async (keys: AccountProjectCredentialKeys): Promise<LinearAgentOverview> => {
     const rules = await agentRules(keys);
     try {
-      return { available: true, message: null, status: await linearAgent(keys).getStatus(), rules, activeSessions: [] };
+      return { available: true, message: null, status: await linearAgent(keys, false).getStatus(), rules, activeSessions: [] };
     } catch (error) {
       return { available: false, message: errorMessage(error), status: null, rules, activeSessions: [] };
     }
@@ -294,15 +315,19 @@ export function createAccountProjectConnections(deps: {
 
   /**
    * An answer from Jira with the project's connection. No connection here is
-   * no answer: the account can have one that this computer did not get yet, or
-   * has at an address it did not prove.
+   * no answer: the account can have one at an address that this computer did
+   * not prove. A vault that is not in sync is none either: another computer
+   * can have replaced or removed the connection.
    */
   const askJira = async (
     projectId: string,
     ask: (service: ReturnType<typeof createJiraService>) => Promise<unknown>,
   ): Promise<AccountProjectConnectionAnswer> => {
     const keys = accountProjectCredentialKeys(projectId, deps.accountUserId());
-    const read = keys && await readAccountVaultItemAcross(deps.vault, keys.proved, JIRA, decodeJiraCredential, logFailure);
+    if (!keys) return { handled: false };
+    const synced = await deps.vault.sync({ maxAgeMs: FRESH_READ_MS });
+    if (!synced.ok || synced.value !== "ready") return { handled: false };
+    const read = await readAccountVaultItemAcross(deps.vault, keys.proved, JIRA, decodeJiraCredential, logFailure);
     if (!read?.value) return { handled: false };
     return { handled: true, result: await ask(jiraWith(read.value).service) };
   };
@@ -333,7 +358,12 @@ export function createAccountProjectConnections(deps: {
       case "jira.connect": {
         const keys = keysOf(projectId);
         const jira = jiraWith(null);
+        const change = ++lastChangeAsked;
         const status = await jira.service.connect({ siteUrl: text(args.siteUrl), email: text(args.email), apiToken: text(args.apiToken) });
+        if (change < (lastChangeMade.get(changeKey(keys, JIRA)) ?? 0)) {
+          throw new AdeExpectedError("Jira was connected or disconnected again during this check. That later change stays.", "user");
+        }
+        lastChangeMade.set(changeKey(keys, JIRA), change);
         await save(keys, JIRA, encodeJiraCredential(jira.held()!));
         return { handled: true, result: status };
       }
@@ -344,7 +374,7 @@ export function createAccountProjectConnections(deps: {
         return { handled: true, result: await agentOverview(keysOf(projectId)) };
       case "linear_agent.startInstall": {
         const keys = keysOf(projectId);
-        return { handled: true, result: await startSignIn(keys, linearAgent(keys).install) };
+        return { handled: true, result: await startSignIn(keys, linearAgent(keys, true).install) };
       }
       case "linear_agent.getInstallSession":
         return { handled: true, result: signIn?.getSession(text(args.sessionId)) ?? noSignIn };
@@ -353,7 +383,7 @@ export function createAccountProjectConnections(deps: {
       case "linear_agent.updateSettings":
       case "linear_agent.uninstall": {
         const keys = keysOf(projectId);
-        const agent = linearAgent(keys);
+        const agent = linearAgent(keys, true);
         if (call.action === "registerMember") await agent.registerMember({ replace: args.replace === true });
         else if (call.action === "unregisterMember") await agent.unregisterMember();
         else if (call.action === "uninstall") await agent.uninstall();

@@ -41,6 +41,7 @@ import {
 import { PR_STATE_COLOR } from "./commitRowModel";
 import { copyText, stripIpcErrorPrefix } from "./historyClipboard";
 import { InlineErrorNotice } from "../ui/notice";
+import { useAdeCloudLaneForBinding } from "../../state/adeCloudLaneIndex";
 import { usePinTargetsTab } from "../../state/crossMachineLanes";
 import { pinKey } from "../../state/pinKey";
 import { useProjectPageShown } from "../../lib/projectPageShown";
@@ -230,6 +231,7 @@ export function CommitDetailPanel({
       ? { number: subjectPr.pr, title: null, state: "merged" as const, linkedPrId: null, owner: repo.owner, name: repo.name }
       : null;
 
+  const onCloudLaneComputer = useAdeCloudLaneForBinding(pin) != null;
   const actions = useMemo(
     () =>
       resolvedCommit
@@ -238,9 +240,10 @@ export function CommitDetailPanel({
             isHead: headSha === resolvedCommit.sha,
             hasWorktree: Boolean(laneId) && laneHasWorktree,
             commitOnLaneHistory,
+            onCloudLaneComputer,
           })
         : [],
-    [headSha, laneHasWorktree, resolvedCommit, laneId, commitOnLaneHistory],
+    [headSha, laneHasWorktree, resolvedCommit, laneId, commitOnLaneHistory, onCloudLaneComputer],
   );
   const groups = useMemo(() => groupCommitContextActions(actions), [actions]);
   const createLane = actions.find((action) => action.id === "create_lane") ?? null;

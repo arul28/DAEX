@@ -26,7 +26,7 @@ import { refreshAccountProjectProofs } from "../../../shared/accountProjectRefre
 import { repositoryKeysOnThisComputer } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
 import type { RepositoryKeys } from "../../../shared/repositoryAliases";
 import { errorMessage } from "../../../shared/runtimeErrors";
-import { writeFileAtomic } from "../state/durableFile";
+import { createFolderSecrets } from "./folderSecrets";
 
 /**
  * A project's secrets, as its processes and `ade secrets` see them.
@@ -67,6 +67,9 @@ export type ProjectSecretServiceOptions = {
   getAccountVault?: () => LegacySecretVault | null | undefined;
   logger?: Logger | null;
 };
+
+/** Passwords & Secrets as this view of it uses it. */
+export type ProjectSecretPasswords = PasswordService;
 
 /** What one move did: secrets saved in the new place, and old ones still waiting. */
 export type LegacySecretMoveResult = { moved: number; waiting: number; done: boolean };
@@ -129,10 +132,6 @@ const LEGACY_KEY_FILE = ".project-secrets-key";
 const LEGACY_INDEX_KEY = "__ade_project_secrets_index_v1";
 const LEGACY_VALUE_PREFIX = "secret:";
 const LEGACY_VAULT_KIND = "project_secret";
-/** Under the project's `.ade/secrets`: this folder had secrets while it had no remote, seen by these accounts (`moveFolderSecrets`). */
-const FOLDER_MARK_FILE = "folder-secrets.json";
-/** How long a move that failed waits, and how long a look at the mark is trusted. */
-const FOLDER_MARK_RECHECK_MS = 60_000;
 /** A pull of the account's rows this recent is fresh enough to read the old rows from. */
 const LEGACY_VAULT_PULL_MAX_AGE_MS = 60_000;
 /** How long a look that found no old store is trusted; see `openLegacyStore`. */
@@ -221,102 +220,8 @@ export function createProjectSecretService(projectRoot: string, options: Project
   /** Where this project's new names are saved. */
   const accountScope = (): string => scopes().write;
 
-  // ---- A folder's secrets, when it gets its first remote -----------------
-  //
-  // A folder with no remote keeps its secrets under its path. Its repository's
-  // key is another one, so a Publish or a `git remote add` made them vanish.
-  // Another computer of the account can have another project at the same path,
-  // so only a folder that was seen with secrets and no remote takes them along:
-  // it says so in its own `.ade/secrets`.
-
-  /** This folder's key while it has no remote. */
-  const folderScope = `path:${path.resolve(projectRoot)}`;
-  type FolderMark = { accounts: string[] };
-  const folderMarkPath = (): string => path.join(resolveAdeLayout(projectRoot).secretsDir, FOLDER_MARK_FILE);
-  let folderMark: { read: FolderMark | null; at: number } | null = null;
-  const readFolderMark = (): FolderMark | null => {
-    if (folderMark && Date.now() - folderMark.at < FOLDER_MARK_RECHECK_MS) return folderMark.read;
-    let read: FolderMark | null = null;
-    try {
-      const parsed = JSON.parse(fs.readFileSync(folderMarkPath(), "utf8")) as { accounts?: unknown };
-      read = { accounts: Array.isArray(parsed?.accounts) ? parsed.accounts.filter((id): id is string => typeof id === "string") : [] };
-    } catch {
-      // No mark, or one that can't be read: the folder's secrets stay under its path.
-    }
-    folderMark = { read, at: Date.now() };
-    return read;
-  };
-  const writeFolderMark = (mark: FolderMark | null): void => {
-    const file = folderMarkPath();
-    if (mark) {
-      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-      writeFileAtomic(file, `${JSON.stringify(mark)}\n`, { mode: 0o600 });
-    } else fs.rmSync(file, { force: true });
-    folderMark = { read: mark, at: Date.now() };
-  };
-
-  /** While this folder has no remote: note that it has secrets of its own. Only the runtime that owns the project does. */
-  const noteFolderSecrets = (): void => {
-    const service = options.getPasswordService?.();
-    if (!service) return;
-    const account = service.accountUserId();
-    const mark = readFolderMark();
-    if (mark && (!account || mark.accounts.includes(account))) return;
-    if (!service.entriesSnapshot().some((entry) => entry.projectScope === folderScope)) return;
-    try {
-      writeFolderMark({ accounts: [...(mark?.accounts ?? []), ...(account ? [account] : [])] });
-    } catch (error) {
-      logger?.warn?.("project_secret.folder_mark_failed", { error: errorMessage(error) });
-    }
-  };
-
-  /** The keys a read takes values from: the repository's, then the folder's own until its secrets moved. */
-  const readKeys = (): readonly string[] => {
-    const { own, read } = scopes();
-    if (own === folderScope) {
-      noteFolderSecrets();
-      return read;
-    }
-    const mark = readFolderMark();
-    const account = passwords().accountUserId();
-    return mark && (!account || mark.accounts.includes(account)) ? [...read, folderScope] : read;
-  };
-
-  let folderRetryAt = 0;
-  /**
-   * Files the folder's secrets under its repository, once. A name the
-   * repository already has keeps the repository's value, on the account and
-   * here. A secret stays in its own place: this computer's never goes to the
-   * account, and an account's never to another (an account that is not signed
-   * in now moves its own when it is). Runs in `oneAtATime`, like a delete.
-   */
-  const moveFolderSecrets = async (): Promise<void> => {
-    const service = options.getPasswordService?.() ?? null;
-    const mark = service ? readFolderMark() : null;
-    if (!service || !mark || Date.now() < folderRetryAt) return;
-    try {
-      const keys = scopes();
-      if (keys.own === folderScope) return;
-      // Its other addresses can hold these names: wait until they are known.
-      // Reads give the folder's values until then.
-      if (!keys.aliasesKnown && keys.own.startsWith("repo:github.com/")) return;
-      const account = service.accountUserId();
-      const ownAccount = Boolean(account && mark.accounts.includes(account));
-      // Signed out, what the repository has on that account is not known.
-      if (!account && mark.accounts.length > 0) return;
-      if (account && !ownAccount && !service.entriesSnapshot().some((entry) => entry.deviceOnly && entry.projectScope === folderScope)) return;
-      if (!(await service.status()).enabled) return;
-      if (account) await service.sync();
-      if (service.accountUserId() !== account) return;
-      const result = await service.refileSecrets({ from: folderScope, to: keys.write, taken: [...keys.read, ...keys.unproven], account: ownAccount });
-      const waiting = mark.accounts.filter((id) => id !== account);
-      writeFolderMark(waiting.length > 0 ? { accounts: waiting } : null);
-      logger?.info?.("project_secret.folder_secrets_moved", result);
-    } catch (error) {
-      folderRetryAt = Date.now() + FOLDER_MARK_RECHECK_MS;
-      logger?.warn?.("project_secret.folder_move_failed", { error: errorMessage(error) });
-    }
-  };
+  const folderSecrets = createFolderSecrets({ projectRoot, getPasswordService: options.getPasswordService, passwords, scopes, logger });
+  const { readKeys } = folderSecrets;
 
   /**
    * Where a save of `name` goes: only ever this folder's own key or the
@@ -365,7 +270,7 @@ export function createProjectSecretService(projectRoot: string, options: Project
           logger?.warn?.("project_secret.fresh_sync_failed", { error: errorMessage(error) });
         }),
       ]);
-      if (!keys && readFolderMark()) await oneAtATime(moveFolderSecrets);
+      if (!keys && folderSecrets.hasMark()) await oneAtATime(folderSecrets.move);
       if (account !== service.accountUserId()) return new Map<string, ProjectSecretEntry>();
       return await service.secretsForProject(scope());
     })();
@@ -566,7 +471,7 @@ export function createProjectSecretService(projectRoot: string, options: Project
    */
   const migrateLegacy = (): Promise<LegacySecretMoveResult> => {
     migrating ??= oneAtATime(async (): Promise<LegacySecretMoveResult> => {
-      await moveFolderSecrets();
+      await folderSecrets.move();
       // Only the runtime that owns this project moves it: two processes
       // writing the same Passwords cache would lose each other's writes.
       const service = options.getPasswordService?.() ?? null;

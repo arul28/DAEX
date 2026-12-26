@@ -16,6 +16,8 @@ import { CLOUD_VAULT_KIND } from "./cloudAccess";
 import { CLOUD_ALWAYS_ALLOW_VAULT_KEY } from "./cloudAlwaysAllow";
 import { BRAND } from "../../../shared/brand";
 import { isSharedRepositoryKey } from "../account/integrationCredentialStorage";
+import { LINEAR_ACCOUNT_VAULT_KEY, LINEAR_ACCOUNT_VAULT_KIND } from "../cto/linearAccountSync";
+import { JIRA_ACCOUNT_VAULT_KEY, JIRA_ACCOUNT_VAULT_KIND } from "../jira/jiraCredentialService";
 
 /** What desktop main writes itself: the always-allow rules. */
 const DESKTOP_ITEMS: ReadonlySet<string> = new Set([
@@ -40,8 +42,8 @@ function isMcpRegistryItem(scope: unknown, kind: unknown, key: unknown): boolean
 }
 
 function isProjectConnection(scope: unknown, kind: unknown, key: unknown): boolean {
-  return kind === CLOUD_VAULT_KIND && (key === "linear" || key === "jira")
-    && typeof scope === "string" && isSharedRepositoryKey(scope);
+  return typeof scope === "string" && isSharedRepositoryKey(scope)
+    && ((kind === LINEAR_ACCOUNT_VAULT_KIND && key === LINEAR_ACCOUNT_VAULT_KEY) || (kind === JIRA_ACCOUNT_VAULT_KIND && key === JIRA_ACCOUNT_VAULT_KEY));
 }
 
 /** The projectless desktop vault, limited to the settings surfaces that use it. */

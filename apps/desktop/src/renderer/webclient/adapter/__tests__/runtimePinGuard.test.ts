@@ -410,6 +410,7 @@ describe("Linear sign-in", () => {
       opener: {},
       document: { title: "", body: null },
       location: { replace: vi.fn() },
+      focus: vi.fn(),
     };
     const open = vi.fn(() => linearPage);
     vi.stubGlobal("window", { open });

@@ -1,4 +1,4 @@
-import { ACCOUNT_PROJECT_ID_PATTERN, ACCOUNT_PROJECT_PATHS, coerceAccountProjectListResult, type AccountProjectListResult } from "../../../shared/accountProject";
+import { ACCOUNT_PROJECT_ID_PATTERN, ACCOUNT_PROJECT_LIST_MAX_BYTES, ACCOUNT_PROJECT_PATHS, coerceAccountProjectListResult, type AccountProjectListResult } from "../../../shared/accountProject";
 import {
   createAccountProjectPublisher,
   type AccountProjectPublishAnswer,
@@ -11,8 +11,6 @@ import { isRecord } from "../../../shared/guards";
 import type { PublishProjectInput } from "../../../shared/types";
 
 const LIST_TIMEOUT_MS = 20_000;
-/** As DAEX Web reads it: the rows carry the projects' icons. */
-const LIST_MAX_BYTES = 24 * 1024 * 1024;
 
 type AccountProjectPublishDeps = {
   /** The signed-in account now, or null. */
@@ -57,7 +55,7 @@ export function createAccountProjectPublish(deps: AccountProjectPublishDeps) {
     let response = await send(false);
     if (response.status === 401) response = await send(true);
     if (!response.ok) throw new Error(`The account server answered ${response.status}.`);
-    const body = await readBoundedAccountDirectoryJson(response, LIST_MAX_BYTES);
+    const body = await readBoundedAccountDirectoryJson(response, ACCOUNT_PROJECT_LIST_MAX_BYTES);
     return coerceAccountProjectListResult({ ...(isRecord(body) ? body : {}), state: "ready" });
   };
 

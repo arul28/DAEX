@@ -55,8 +55,6 @@
 .ade-oc-key-row { grid-template-columns: 34px minmax(0, 1fr) auto; }
 .ade-oc-key-body { padding: 0 14px 14px 58px; }
 
-.ade-oc-out { display: flex; justify-content: flex-end; margin-top: -6px; }
-
 @media (max-width: 520px) {
   .ade-oc-acct-row { grid-template-columns: 34px minmax(0, 1fr); }
   .ade-oc-acct-actions { grid-column: 2; }

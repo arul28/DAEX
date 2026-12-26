@@ -1,5 +1,6 @@
 /** The questions OpenCode asks before a sign-in (a GitLab address, a cloud project), as plain fields. */
-import { useId } from "react";
+import { useId, type ReactNode } from "react";
+import { isImeComposing } from "../../../../lib/imeComposition";
 import type { OpenCodeProviderAuthPrompt } from "../../../../../shared/types/config";
 
 function promptVisible(prompt: OpenCodeProviderAuthPrompt, answers: Record<string, string>): boolean {
@@ -146,5 +147,30 @@ export function OpenCodePromptFields({
         />
       ))}
     </>
+  );
+}
+
+/** A form whose button is in the footer of its sheet. Its own hidden one makes Enter submit. */
+export function SheetForm({ children, submitLabel, canSubmit, onSubmit }: {
+  children: ReactNode;
+  submitLabel: string;
+  canSubmit: boolean;
+  onSubmit: () => void;
+}) {
+  return (
+    <form
+      className="ade-sif"
+      onSubmit={(event) => {
+        event.preventDefault();
+        onSubmit();
+      }}
+      onKeyDown={(event) => {
+        // Enter that ends an IME word is not a submit.
+        if (event.key === "Enter" && isImeComposing(event)) event.preventDefault();
+      }}
+    >
+      {children}
+      <button type="submit" className="ade-sis-sr-only" tabIndex={-1} aria-hidden disabled={!canSubmit}>{submitLabel}</button>
+    </form>
   );
 }

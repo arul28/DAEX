@@ -9073,9 +9073,7 @@ const adeBridge = {
       /** The kind the person confirmed; the host spends nothing if its next differs. */
       kind?: UsageResetCreditKind;
     }, pin?: OpenProjectBinding | null): Promise<UsageResetCreditResult> =>
-      callPinnedOrBoundRuntimeActionOr(pin, "usage", "consumeResetCredit", { args }, () =>
-        ipcRenderer.invoke(IPC.usageConsumeResetCredit, args),
-      ),
+      callAccountUsage("consumeResetCredit", IPC.usageConsumeResetCredit, args, pin),
     getCostBreakdown: bindScopedInvoke<GetAdeUsageCostBreakdownArgs, AdeUsageCostBreakdown | null>("usage", "getCostBreakdown", IPC.usageGetCostBreakdown),
     getModelDetail: bindScopedInvoke<GetAdeUsageModelDetailArgs, AdeUsageModelDetail | null>("usage", "getModelDetail", IPC.usageGetModelDetail),
     // The models the machine `pin` names can run, with their registry

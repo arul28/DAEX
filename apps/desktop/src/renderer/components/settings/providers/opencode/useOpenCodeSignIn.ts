@@ -22,7 +22,7 @@ import { useActiveSignInLock } from "../signInTransport";
 import { promptDefaults, promptsMissing, visiblePrompts } from "./OpenCodePromptFields";
 import { useOpenCodeHostSignIn } from "./openCodeHostSignIn";
 
-export type OpenCodeSignInTarget = {
+type OpenCodeSignInTarget = {
   providerId: string;
   providerName: string;
   /** The provider's full method list; a method's index is OpenCode's. */
@@ -30,12 +30,12 @@ export type OpenCodeSignInTarget = {
 };
 
 /** `idle`: nothing picked yet, or the sign-in was cancelled. */
-export type OpenCodeSignInStage = "idle" | "form" | "starting" | "waiting" | "done" | "failed";
+type OpenCodeSignInStage = "idle" | "form" | "starting" | "waiting" | "done" | "failed";
 
-export type OpenCodeSignInFailure = { title: string; detail: string | null; stopped?: boolean };
+type OpenCodeSignInFailure = { title: string; detail: string | null; stopped?: boolean };
 
 /** Where the sign-in page opens by itself. `copy`: nowhere; the link is copied. */
-export type OpenCodeSignInBrowser = "system" | "ade-browser" | "copy";
+type OpenCodeSignInBrowser = "system" | "ade-browser" | "copy";
 
 const BROWSER_STORAGE_KEY = "ade.opencode.oauthOpenTarget";
 const CODE_PATTERN = /[A-Z0-9]{4,}-[A-Z0-9]{4,}/;
@@ -58,6 +58,11 @@ function rememberBrowser(browser: OpenCodeSignInBrowser): void {
   } catch {
     // Not remembered; this sign-in still opens where the person asked.
   }
+}
+
+function openIn(browser: Exclude<OpenCodeSignInBrowser, "copy">, url: string): void {
+  if (browser === "ade-browser") openUrlInAdeBrowser(url);
+  else openExternalUrl(url);
 }
 
 type Run = OpenCodeSignInTarget & { methodIndex: number };
@@ -111,7 +116,7 @@ export function useOpenCodeSignIn({
   // A refresh that changes the page's provider must not retarget a sign-in
   // that runs: it would lose its own "connected" event.
   const shown: OpenCodeSignInTarget = run ?? target;
-  const hostSignIn = useOpenCodeHostSignIn(shown.providerId, shown.methods);
+  const { localhostWorks } = useOpenCodeHostSignIn(shown.providerId);
   const prompts = run?.methods[run.methodIndex]?.prompts ?? NO_PROMPTS;
   useActiveSignInLock(stage === "starting" || stage === "waiting");
 
@@ -199,7 +204,7 @@ export function useOpenCodeSignIn({
           ? null
           : !isAllowedOpenCodeOAuthUrl(url)
             ? "OpenCode returned an unsafe sign-in link."
-            : hostSignIn.browserOn && openCodeOAuthUrlReturnsToLocalhost(url)
+            : !localhostWorks && openCodeOAuthUrlReturnsToLocalhost(url)
               ? `A web page can't finish this sign-in. Use another way, or sign in from the ${BRAND.NAME} desktop app.`
               : null;
         if (late() || refusal) {
@@ -218,15 +223,14 @@ export function useOpenCodeSignIn({
         if (!url) return;
         const where = readBrowser();
         if (where === "copy") void copy(url);
-        else if (where === "ade-browser") openUrlInAdeBrowser(url);
-        else openExternalUrl(url);
+        else openIn(where, url);
       } catch (err) {
         if (late()) return;
         activeRef.current = null;
         fail({ title: "The sign-in could not start.", detail: plainErrorText(err, `${BRAND.NAME} couldn't start that sign-in.`) });
       }
     })();
-  }, [copy, hostSignIn.browserOn, setStage]);
+  }, [copy, localhostWorks, setStage]);
 
   const pick = useCallback((methodIndex: number) => {
     const next: Run = { ...target, methodIndex };
@@ -245,8 +249,8 @@ export function useOpenCodeSignIn({
 
   const canContinue = run !== null && !promptsMissing(prompts, answers);
   const submit = useCallback(() => {
-    if (run && !promptsMissing(run.methods[run.methodIndex]?.prompts ?? NO_PROMPTS, answers)) start(run, answers);
-  }, [answers, run, start]);
+    if (run && canContinue) start(run, answers);
+  }, [answers, canContinue, run, start]);
 
   const leave = useCallback(() => {
     const running = latest.current.stage === "starting" || latest.current.stage === "waiting";
@@ -258,20 +262,16 @@ export function useOpenCodeSignIn({
 
   const tryAgain = useCallback(() => {
     if (!run) return;
-    if ((run.methods[run.methodIndex]?.prompts ?? NO_PROMPTS).length > 0) setStage("form");
+    if (prompts.length > 0) setStage("form");
     else start(run, answers);
-  }, [answers, run, setStage, start]);
+  }, [answers, prompts, run, setStage, start]);
 
-  const openPage = useCallback((url: string) => {
-    if (browser === "ade-browser") openUrlInAdeBrowser(url);
-    else openExternalUrl(url);
-  }, [browser]);
+  // Someone who only copies links still gets a page from the button that opens it.
+  const openPage = useCallback((url: string) => openIn(browser === "copy" ? "system" : browser, url), [browser]);
   const openPageIn = useCallback((next: "system" | "ade-browser") => {
     setBrowser(next);
     rememberBrowser(next);
-    if (!page?.url) return;
-    if (next === "ade-browser") openUrlInAdeBrowser(page.url);
-    else openExternalUrl(page.url);
+    if (page?.url) openIn(next, page.url);
   }, [page]);
 
   const answer = useCallback((key: string, value: string) => setAnswers((prev) => ({ ...prev, [key]: value })), []);

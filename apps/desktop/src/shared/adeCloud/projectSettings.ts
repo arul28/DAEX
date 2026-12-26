@@ -18,15 +18,14 @@ export type AccountProjectSettingChange = {
   [K in AccountProjectSettingKey]: { key: K; value: NonNullable<AccountProjectSettingValues[K]> };
 }[AccountProjectSettingKey];
 
-/**
- * The value as every computer takes it. The limits are the project config's
- * own (`projectConfigService.ts`): a value past them would make the config of
- * every computer with the project invalid.
- */
+/** How often pull requests may be checked. A value past these makes the config of every computer with the project invalid (`projectConfigService.ts`). */
+export const PR_POLL_SECONDS = { min: 5, max: 300 } as const;
+
+/** The value as every computer takes it. */
 export function readAccountProjectSetting<K extends AccountProjectSettingKey>(key: K, value: unknown): AccountProjectSettingValues[K];
 export function readAccountProjectSetting(key: AccountProjectSettingKey, value: unknown): boolean | number | string[] | null {
   if (key === "prs.transcriptGists") return typeof value === "boolean" ? value : null;
-  if (key === "prs.pollIntervalSeconds") return typeof value === "number" && value >= 5 && value <= 300 ? value : null;
+  if (key === "prs.pollIntervalSeconds") return typeof value === "number" && value >= PR_POLL_SECONDS.min && value <= PR_POLL_SECONDS.max ? value : null;
   if (!Array.isArray(value)) return null;
   const keys = value.flatMap((entry) => (typeof entry === "string" ? [entry.trim().toUpperCase()] : []));
   return [...new Set(keys)].filter((entry) => /^[A-Z][A-Z0-9_]{0,9}$/.test(entry));

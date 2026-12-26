@@ -14,7 +14,7 @@ import { lobeProviderIconSrc } from "../../../../lib/lobeProviderIconSrc";
 import { GitLabMark, InkMark } from "../../../shared/ProviderLogos";
 import { THEME_ACCENT, providerBrand, type ProviderBrand } from "../providerBrand";
 
-export type OpenCodeProviderBrand = ProviderBrand & {
+type OpenCodeProviderBrand = ProviderBrand & {
   /** The mark again, for the banner's art. Null when the brand has art of its own. */
   artMark: ((size: number) => ReactNode) | null;
 };

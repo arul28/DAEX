@@ -11,9 +11,9 @@ import type { AccountSettingRow } from "../../../shared/types";
 import { createAccountProjectConnections } from "./accountProjectConnections";
 
 // Another process on this computer can hold Linear's fixed port, so a sign-in here listens on a free one.
-vi.mock("../cto/linearOAuthCallbackPort", async (importOriginal) => {
-  const real = await importOriginal<typeof import("../cto/linearOAuthCallbackPort")>();
-  return { ...real, listenOnLinearCallbackPort: (server: http.Server) => real.listenOnLinearCallbackPort(server, undefined, 0) };
+vi.mock("../shared/loopbackPort", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../shared/loopbackPort")>();
+  return { ...real, listenOnLoopbackPort: (server: http.Server, host: "127.0.0.1" | "::1") => real.listenOnLoopbackPort(server, host, 0) };
 });
 
 const HOSTED = "repo:git.ade-app.dev/p/abcdefghijklmnopqrstuvwx";

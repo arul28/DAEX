@@ -136,6 +136,12 @@ export function needsNewerAdeReason(readFrom: string | null, purpose: string): s
   return `Made with a newer ${BRAND.NAME}. Update ${BRAND.NAME} on ${readFrom ?? "this computer"} to ${purpose}.`;
 }
 
+/** The same, in full: under "Made with a newer DAEX". */
+export function needsNewerAdeDetail(readFrom: string | null): string {
+  const reader = readFrom ? `${BRAND.NAME} on ${readFrom}` : `This ${BRAND.NAME}`;
+  return `${reader} can't read all of it, so it's view-only here and left as it is in your account. Update ${BRAND.NAME}${readFrom ? " there" : ""} to edit or run it.`;
+}
+
 /**
  * Why Run now and History cannot reach a rule from this window, or null.
  * History lives on the computer that runs the rule.

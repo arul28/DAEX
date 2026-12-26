@@ -6,13 +6,12 @@
 import type { ReactNode } from "react";
 import { Browser, CloudCheck, Password } from "@phosphor-icons/react";
 import { BRAND } from "../../../../../shared/brand";
+import { isDeviceCodeSignIn } from "../../../../../shared/opencodeOAuth";
 import type { OpenCodeProviderAuthMethod } from "../../../../../shared/types/config";
 import type { SignInMethodRow } from "../SignInMethodRows";
 import type { OpenCodeHostSignIn } from "./openCodeHostSignIn";
 
 const LEGACY = /\blegacy\b/iu;
-/** A code to type on the page, in place of a page that comes back by itself. */
-const SHOWS_CODE = /\b(?:device|headless)\b/iu;
 const CODE_PROVIDER_IDS: ReadonlySet<string> = new Set(["opencode", "opencode-go", "xai", "github-copilot"]);
 
 const CLOUD_METHOD_NAMES: Record<string, string> = {
@@ -40,7 +39,7 @@ export function providerPossessive(providerName: string): string {
 }
 
 /** Each method's readable name, by index. OpenCode's own label stays where two would read the same. */
-export function openCodeMethodNames(
+function openCodeMethodNames(
   methods: readonly OpenCodeProviderAuthMethod[],
   providerName: string,
 ): string[] {
@@ -68,7 +67,7 @@ export function openCodeMethodRows({
   providerName: string;
   /** The provider's full list; indexes are OpenCode's. */
   methods: readonly OpenCodeProviderAuthMethod[];
-  hostSignIn: OpenCodeHostSignIn;
+  hostSignIn: Pick<OpenCodeHostSignIn, "isBlocked">;
   /** The computer inside a sentence ("this computer", "Mac Studio"). */
   machineLabel: string;
   disabled: boolean;
@@ -82,7 +81,7 @@ export function openCodeMethodRows({
     if (method.type === "cloud") {
       icon = <CloudCheck size={17} />;
       line = `Uses the ${cloudMethodName(method.methodId)} already on ${machineLabel}. ${BRAND.NAME} stores no key.`;
-    } else if (SHOWS_CODE.test(method.label) || CODE_PROVIDER_IDS.has(providerId)) {
+    } else if (isDeviceCodeSignIn(method.label) || CODE_PROVIDER_IDS.has(providerId)) {
       icon = <Password size={17} />;
       line = `Gives you a code for ${providerPossessive(providerName)} page.`;
     } else {

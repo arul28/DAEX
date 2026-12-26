@@ -74,6 +74,13 @@ export function accountProjectsOnThisComputer(accountUserId: string | null | und
   return factsFor(accountUserId)?.projects ?? null;
 }
 
+const isLive = (project: AccountProjectView): boolean => project.mergedInto === null && project.removedAt === null;
+
+/** `accountProjectsOnThisComputer` without the projects that were removed or joined to another one. */
+export function liveAccountProjectsOnThisComputer(accountUserId: string | null | undefined): AccountProjectView[] | null {
+  return accountProjectsOnThisComputer(accountUserId)?.filter(isLive) ?? null;
+}
+
 /**
  * The records with each repository's main folder marked (`isMain`), so a
  * caller that picks one of two folders (`pickLiveCheckout`) takes the one
@@ -129,8 +136,7 @@ function liveAccountProjectForKey(key: string): AccountProjectView | undefined {
   const normalized = key.toLowerCase();
   return factsOnThisComputer()?.projects?.find((row) =>
     row.repoId != null
-    && row.mergedInto === null
-    && row.removedAt === null
+    && isLive(row)
     && (row.repoKey.toLowerCase() === normalized || row.aliases.some((alias) => alias.toLowerCase() === normalized)));
 }
 
@@ -170,8 +176,7 @@ function canonicalCasingForKey(
   const normalized = key.toLowerCase();
   const project = projects?.find((row) =>
     row.repoId != null
-    && row.mergedInto === null
-    && row.removedAt === null
+    && isLive(row)
     && row.repoKey.toLowerCase() === normalized);
   if (project && project.host.toLowerCase() === "github.com" && project.owner && project.name) {
     return { owner: project.owner, name: project.name };

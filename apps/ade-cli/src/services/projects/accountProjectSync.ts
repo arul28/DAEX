@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  ACCOUNT_PROJECT_LIST_MAX_BYTES,
   ACCOUNT_PROJECT_PATHS,
   accountProjectStableId,
   daexRepoIdentityFromOrigin,
@@ -96,7 +97,6 @@ const FOLDER_READ_BUDGET_MS = 1_000;
 /** When a new folder that could not be read is looked at again. */
 const UNREAD_FOLDER_RECHECK_MS = 5 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 15_000;
-const MAX_LIST_BODY_BYTES = 24 * 1024 * 1024;
 /** Path segments that mark a scratch folder. */
 const SCRATCH_SEGMENT = /^(tmp|temp|scratch)$/i;
 /** Folders a tool owns, by name. */
@@ -635,12 +635,12 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
         return { ok: false, status: response.status };
       }
       const declared = Number(response.headers.get("content-length") ?? "");
-      if (Number.isFinite(declared) && declared > MAX_LIST_BODY_BYTES) {
+      if (Number.isFinite(declared) && declared > ACCOUNT_PROJECT_LIST_MAX_BYTES) {
         await response.body?.cancel().catch(() => {});
         return { ok: false, status: null };
       }
       const text = await response.text();
-      if (text.length > MAX_LIST_BODY_BYTES) return { ok: false, status: null };
+      if (text.length > ACCOUNT_PROJECT_LIST_MAX_BYTES) return { ok: false, status: null };
       return { ok: true, value: JSON.parse(text) as T };
     } catch {
       return { ok: false, status: null };

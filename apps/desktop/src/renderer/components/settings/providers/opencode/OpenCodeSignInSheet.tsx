@@ -8,7 +8,6 @@ import { useEffect, useMemo, useRef, type ReactNode } from "react";
 import { Globe } from "@phosphor-icons/react";
 import { BRAND } from "../../../../../shared/brand";
 import { openCodeOAuthUrlReturnsToLocalhost } from "../../../../../shared/opencodeOAuth";
-import { isImeComposing } from "../../../../lib/imeComposition";
 import { isWebClientMode } from "../../../../lib/webClientMode";
 import type { DialogAction } from "../../../ui/dialog";
 import { useSettingsMachineScope } from "../../SettingsMachineScope";
@@ -25,7 +24,7 @@ import {
   signInPlace,
   useEnterOpensSignInPage,
 } from "../signInSheetParts";
-import { OpenCodePromptFields } from "./OpenCodePromptFields";
+import { OpenCodePromptFields, SheetForm } from "./OpenCodePromptFields";
 import { openCodeProviderBrand } from "./openCodeProviderBrand";
 import type { OpenCodeSignIn } from "./useOpenCodeSignIn";
 import "./openCodeAccounts.css";
@@ -155,21 +154,9 @@ export function OpenCodeSignInBody({ signIn }: { signIn: OpenCodeSignIn }) {
   return (
     <div className="ade-oc-flow" ref={rootRef}>
       {stage === "form" ? (
-        <form
-          className="ade-sif"
-          onSubmit={(event) => {
-            event.preventDefault();
-            signIn.submit();
-          }}
-          onKeyDown={(event) => {
-            // Enter that ends an IME word is not a submit.
-            if (event.key === "Enter" && isImeComposing(event)) event.preventDefault();
-          }}
-        >
+        <SheetForm submitLabel="Continue" canSubmit={signIn.canContinue} onSubmit={signIn.submit}>
           <OpenCodePromptFields prompts={signIn.prompts} answers={signIn.answers} onAnswer={signIn.answer} />
-          {/* The sheet's footer has the button; this one makes Enter submit. */}
-          <button type="submit" className="ade-sis-sr-only" tabIndex={-1} aria-hidden disabled={!signIn.canContinue}>Continue</button>
-        </form>
+        </SheetForm>
       ) : null}
       {running ? <SignInAccountNote providerLabel={target.providerName} expectedAccount={null} /> : null}
       {running || stage === "done" ? (

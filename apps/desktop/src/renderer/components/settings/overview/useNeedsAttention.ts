@@ -37,11 +37,9 @@ import { missingMcpSecrets } from "../mcp/useMcpRegistry";
 import { settingsRouteFor } from "../settingsManifest";
 import { accountBalanceIssueRoute } from "../../app/AccountBalanceIndicator";
 import { isAdeAvailable } from "../../../lib/adeAvailability";
-import { isWebClientMode } from "../../../lib/webClientMode";
-import { machineScopePin } from "../../../../shared/machineScope";
 import { isDegradedSyncSnapshot } from "../../../lib/localSyncStatusReader";
-import { onlineCopyPin, settingsCopyScope, useAccountProjectPage, useProjectCopyPage, useThisComputerCopyPin } from "../ProjectCopyScope";
-import { isAdeCloudBinding } from "../../../../shared/adeCloud/binding";
+import { githubStatusPin, onlineCopyPin, settingsCopyScope, useAccountProjectPage, useProjectCopyPage } from "../ProjectCopyScope";
+import { useThisComputerCopyPin } from "../../../state/repositoryScope";
 import { BRAND } from "../../../../shared/brand";
 import { isStoppedByCanary } from "../../remoteTargets/canaryFleetUpdate";
 
@@ -850,9 +848,7 @@ export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
     if (opts.force) setChecking(true);
     const ade = window.ade;
     const { projectPin: reportPin, connectionsPin: githubPin, providersPin: aiPin } = pinsRef.current;
-    // A GitHub sign-in is each computer's own: with no copy online, this one answers, as on Integrations.
-    const gitHubStatusPin = !isAdeCloudBinding(githubPin) ? githubPin
-      : isWebClientMode() ? null : machineScopePin({ kind: "this", name: THIS_MACHINE_NAME });
+    const gitHubStatusPin = githubStatusPin(githubPin);
     // A different computer's copy: its answers never show under the new one,
     // and a failure there never keeps the old copy's answer.
     const pinKeys = { project: reportPin?.key ?? null, connections: githubPin?.key ?? null, providers: aiPin?.key ?? null };

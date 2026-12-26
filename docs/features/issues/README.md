@@ -158,7 +158,7 @@ through the account vault (scope `repo:<host>/<owner>/<repo>`, kind
 `integration`, key `jira`), DAEX Cloud included; a project with no remote keeps
 it on that computer. The newest change wins as for
 [Linear](../linear-integration/README.md#it-follows-the-project), and a
-disconnect stays owed (`jiraOwedRemoval.ts`) until a sync saw that the account
+disconnect stays owed (`account/owedRemoval.ts`) until a sync saw that the account
 has it. The token is never logged or returned. The site must be
 `https://` (plain `http://` only for loopback). The project binding is
 `issueTrackers.jira.projectKeys` in `local.yaml`. `window.ade.jira` is

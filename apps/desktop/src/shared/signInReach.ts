@@ -10,7 +10,7 @@ import { parseLoopbackUrl } from "./remoteLoopbackUrl";
  */
 
 /** How the browser gets back to the program that started the sign-in. */
-export type SignInReturn =
+type SignInReturn =
   /** It does not: a page shows a code, or the provider's server is asked. */
   | "any-browser"
   /** To a localhost address that the sign-in link names, on the provider's computer. */

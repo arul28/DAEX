@@ -20,16 +20,15 @@ import { isDeepStrictEqual } from "node:util";
 import type { SyncCredentialStore } from "../../../../../ade-cli/src/services/credentials/credentialStore";
 import type { JiraConnectArgs } from "../../../shared/types/jira";
 import type { AccountVaultBridge } from "../account/accountVaultBridge";
-import { readAccountVaultItem, readAccountVaultItemAcross, safeVault } from "../account/accountVaultRead";
+import { readAccountVaultItemAcross, safeVault } from "../account/accountVaultRead";
+import { createOwedRemoval, readOwedRemoval, type OwedRemoval } from "../account/owedRemoval";
 import { decodeSharedConnectionState, newerConnection, savedConnection, syncOwnChange, type SharedConnection } from "../account/sharedConnection";
-import { isAccountVaultItemUploaded } from "../../../shared/types/accountVault";
 import { describeVaultFailure, fireAndForgetVaultWrite } from "../account/vaultWrite";
 import {
   describeIntegrationCredentialStorage,
   projectCredentialAccountKeys,
   type IntegrationCredentialStorage,
 } from "../account/integrationCredentialStorage";
-import { createJiraOwedRemoval, type JiraOwedRemoval } from "./jiraOwedRemoval";
 
 export const JIRA_SITE_URL_KEY = "jira.siteUrl";
 export const JIRA_EMAIL_KEY = "jira.email";
@@ -206,7 +205,7 @@ export function createJiraCredentialService(args: {
   /** Counts the changes of the connection here, and the account sign-outs. Work that started before one of them must not undo it. */
   let connectionTurn = 0;
   /** The removal that the account has not taken at every address. The next sync tries it again. */
-  const owedRemoval = args.projectRoot ? createJiraOwedRemoval({ projectRoot: args.projectRoot, onFailure: logFailure }) : null;
+  const owedRemoval = args.projectRoot ? createOwedRemoval({ service: "jira", projectRoot: args.projectRoot, onFailure: logFailure }) : null;
 
   /** Saves the connection under every proved address, so no computer reads an older one under another address. */
   const publish = (credentials: JiraConnectArgs): Promise<void> => {
@@ -237,7 +236,7 @@ export function createJiraCredentialService(args: {
    * the disconnect itself removes what is there; a later one names the
    * revision that it saw (`seen`).
    */
-  const remove = (owed: JiraOwedRemoval, seen?: ReadonlyMap<string, string | undefined>): Promise<unknown> => {
+  const remove = (owed: OwedRemoval, seen?: ReadonlyMap<string, string | undefined>): Promise<unknown> => {
     owedRemoval?.save(owed);
     // One try: the next sync looks at the account again before another one.
     const removals = (seen ? [...seen.keys()] : owed.scopes).map((address) => {
@@ -263,28 +262,16 @@ export function createJiraCredentialService(args: {
     const local = readLocal();
     const isFromAccount = local !== null && readSource() === "account";
     const connectedAgain = local && !isFromAccount && !isOfAnotherAccount(userId) && owed.connectedAt !== undefined ? { local, at: owed.connectedAt } : null;
-    const current = keys(userId)?.read ?? [];
-    // The folder can have another repository now, and nobody disconnected that one.
-    const isSameRepository = current.some((address) => owed.scopes.includes(address));
-    const revisions = new Map<string, string | undefined>();
-    let isReplaced = false;
-    let isWaiting = false;
-    let othersAt = 0;
-    for (const address of new Set([...owed.scopes, ...(isSameRepository ? current : [])])) {
-      const read = await readAccountVaultItem(
-        vault,
-        { scope: address, kind: JIRA_ACCOUNT_VAULT_KIND, key: JIRA_ACCOUNT_VAULT_KEY },
-        decodeJiraCredential,
-        logFailure,
-      );
-      if (!read) return false;
-      if (read.item?.deleted === true && !isAccountVaultItemUploaded(read.item)) isWaiting = true;
-      if (!read.item || read.item.deleted === true) continue;
-      const updatedAt = Date.parse(read.item.updatedAt);
-      if (!connectedAgain || !read.value || !sameJiraCredential(connectedAgain.local, read.value)) othersAt = Math.max(othersAt, updatedAt);
-      if (updatedAt > owed.askedAt) isReplaced = true;
-      else revisions.set(address, read.item.revision);
-    }
+    const now = await readOwedRemoval(vault, owed, {
+      kind: JIRA_ACCOUNT_VAULT_KIND,
+      key: JIRA_ACCOUNT_VAULT_KEY,
+      decode: decodeJiraCredential,
+      current: keys(userId)?.read ?? [],
+      isOwn: (value) => connectedAgain !== null && sameJiraCredential(connectedAgain.local, value),
+      logFailure,
+    });
+    if (!now) return false;
+    const { revisions, isReplaced, isWaiting, othersAt } = now;
     if (!isCurrent() || owedRemoval?.read(userId)?.askedAt !== owed.askedAt) return false;
     if (connectedAgain && othersAt <= connectedAgain.at) {
       void publish(connectedAgain.local);

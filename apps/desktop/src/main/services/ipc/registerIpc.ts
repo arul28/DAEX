@@ -254,7 +254,8 @@ import {
   brainActionFailureFrame,
   createMachineRegisterRefusalObserver,
 } from "../analytics/reliabilityTelemetry";
-import { projectSecretScopes, projectSecretScopesForRoot, type createProjectSecretService } from "../secrets/projectSecretService";
+import type { createProjectSecretService } from "../secrets/projectSecretService";
+import { listPasswordProjects } from "../secrets/passwordProjects";
 import { purgeAccountApiKeys } from "../ai/apiKeyStore";
 import { parseProjectSecretEnv, PROJECT_SECRET_ENV_MAX_BYTES } from "../secrets/projectSecretEnv";
 import { PASSWORDS_PERSON_CHECK_DECLINED, type PasswordEnvFile, type PasswordsProject } from "../../../shared/types/passwords";
@@ -1107,7 +1108,7 @@ import { accountProjectStatePath, createAccountProjectMetadata } from "../projec
 import { resolveMobileProjectIconDataUrl } from "../projects/projectIconThumbnail";
 import { createDesktopProjectRecords } from "../projects/desktopProjectRecords";
 import { createDesktopProjectNames, projectNamesOnThisComputer } from "../projects/desktopProjectNames";
-import { accountProjectsOnThisComputer, repositoryKeysOnThisComputer, withMainFolders } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
+import { liveAccountProjectsOnThisComputer, repositoryKeysOnThisComputer, withMainFolders } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
 import type { ProjectDisplayNames, ProjectDisplayNameSetArgs, ProjectDisplayNameSetResult } from "../../../shared/types/projectDisplayName";
 import { pruneOrphanedPresetConfigHomesFromMachine } from "../chat/harnessPresetConfigHomes";
 import { readHarnessPresetsFromMachine } from "../chat/harnessPresetSettings";
@@ -6932,33 +6933,13 @@ export function registerIpc({
     return { lastFetchedAt: getModelsDevLastFetchedAt() };
   });
 
-  // Passwords & Secrets: the projects a secret can be for, each by the key its
-  // secrets are saved under (its repository, so every clone on every computer
-  // shares them), with the earlier addresses of that repository its secrets
-  // are also read from: this computer's folders, then the account's other
-  // repositories, which have a copy on another computer or none.
   handle(IPC.passwordsProjects, async (): Promise<PasswordsProject[]> => {
-    const out = new Map<string, PasswordsProject>();
     const refusalPool = localRuntimeConnectionPool ?? projectRecoveryConnectionPool;
+    // A project the brain refused as too slow to open is left out: reading
+    // its git config here could freeze this process's main thread.
+    const roots = localRecentRoots().filter((root) => !refusalPool?.isKnownRefused(root));
     const accountUserId = signedInAccountUserId();
-    for (const root of localRecentRoots()) {
-      // A project the brain refused as too slow to open is left out: reading
-      // its git config here could freeze this process's main thread.
-      if (refusalPool?.isKnownRefused(root)) continue;
-      const { write: scope, read } = projectSecretScopesForRoot(root, accountUserId);
-      const aliases = read.filter((key) => key !== scope);
-      if (!out.has(scope)) out.set(scope, { scope, name: path.basename(root), rootPath: root, ...(aliases.length ? { aliases } : {}) });
-    }
-    const listed = new Set([...out.values()].flatMap((project) => [project.scope, ...(project.aliases ?? [])]));
-    for (const project of accountProjectsOnThisComputer(accountUserId) ?? []) {
-      if (project.removedAt !== null || project.mergedInto !== null || !project.repoKey.startsWith("repo:")) continue;
-      if ([project.repoKey, ...project.aliases].some((key) => listed.has(key))) continue;
-      const { write: scope, read } = projectSecretScopes(project.repoKey, accountUserId);
-      if (out.has(scope)) continue;
-      const aliases = read.filter((key) => key !== scope);
-      out.set(scope, { scope, name: project.displayName ?? project.name, rootPath: "", ...(aliases.length ? { aliases } : {}) });
-    }
-    return [...out.values()];
+    return listPasswordProjects(roots, liveAccountProjectsOnThisComputer(accountUserId) ?? [], accountUserId);
   });
 
   // A card's key button on a Mac: the native menu where macOS offers AutoFill → Passwords.
@@ -8320,6 +8301,15 @@ export function registerIpc({
       if (!accountId) {
         return { ok: false, status: "failure", message: "Pick an account to reset." };
       }
+      // The service checks the kind; anything unknown or malformed is refused.
+      const args = { accountId, ...(arg?.kind !== undefined && arg?.kind !== null ? { kind: arg.kind } : {}) };
+      // The brain, as for the snapshot that showed the credit. No second try
+      // here when it fails: it can have spent the credit before the error.
+      const rootPath = localRuntimeConnectionPool ? bootedUsageScopeRoot(getResourceUsageContexts?.() ?? []) : null;
+      if (localRuntimeConnectionPool && rootPath) {
+        const response = await localRuntimeConnectionPool.callActionForRoot(rootPath, { domain: "usage", action: "consumeResetCredit", args });
+        return response.result as UsageResetCreditResult;
+      }
       const service = getCtx().usageTrackingService;
       if (!service) {
         return {
@@ -8327,11 +8317,7 @@ export function registerIpc({
           message: "Reset credits are not available on this host yet.",
         };
       }
-      // The service checks the kind; anything unknown or malformed is refused.
-      return service.consumeResetCredit({
-        accountId,
-        ...(arg?.kind !== undefined && arg?.kind !== null ? { kind: arg.kind } : {}),
-      });
+      return service.consumeResetCredit(args);
     }
   );
 
