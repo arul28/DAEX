@@ -409,7 +409,8 @@ chats, and provider accounts omit individual cloud computers.
   (`POST /cloud/launches/:launch/messages`) and swaps to the chat once it runs.
 - **Saved chats** read from the account (`CloudServerClient.savedChats`, pages of
   200) and page older parts with `before`. A saved proof shows the picture the
-  computer saved (`savedChatProof`).
+  computer saved (`savedChatProof`). Those of a deleted cloud computer find their
+  project by address, on GitHub or DAEX-hosted (`accountProjectIdentities`).
 - **The queue.** A send with no live link goes to
   `POST /cloud/chats/:machine/:chat/messages` with `clientSendId` as the message
   id. A live send to a cloud chat waits 10 s for an answer, then the same id goes
@@ -425,7 +426,9 @@ chats, and provider accounts omit individual cloud computers.
   never a destination.
 - **CTO, Linear, Settings.** The CTO account copy (`GET /cloud/cto`); Linear via
   `POST /cloud/integrations/linear/query` (2 pages per load, more only to read
-  a longer list again; writes need a computer); Settings › DAEX Cloud reads `/cloud/account`, `/cloud/instances`,
+  a longer list again; writes need a computer); Settings › Integrations shows the
+  open project's Linear and Jira the same way (`accountJiraStatus`), read-only;
+  Settings › DAEX Cloud reads `/cloud/account`, `/cloud/instances`,
   `/cloud/limits` and `/cloud/sign-ins` (status only); Settings › Machines shows
   one DAEX Cloud row.
 - **Linear issue list** (`Views/Linear/LinearIssueListScreen.swift`,

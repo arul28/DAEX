@@ -3565,6 +3565,12 @@ struct AgentChatRunScheduledWorkNowResult: Codable, Hashable {
 /// Mirrors desktop `LinearConnectionStatus` (as returned by
 /// `cto.getLinearConnectionStatus`).
 struct LinearConnectionStatus: Codable, Hashable {
+  /// `IntegrationCredentialStorage` on the desktop.
+  struct CredentialStorage: Codable, Hashable {
+    /// `account`: all the person's computers. `device`: only the one that answered.
+    var storage: String?
+  }
+
   var tokenStored: Bool?
   var connected: Bool
   var viewerId: String?
@@ -3580,6 +3586,11 @@ struct LinearConnectionStatus: Codable, Hashable {
   var authMode: String?
   var oauthAvailable: Bool?
   var tokenExpiresAt: String?
+  /// Where the computer keeps the connection. Nil from an older one.
+  var credentialStorage: CredentialStorage?
+  /// Set on this phone when nobody answered, so `connected: false` is not an
+  /// answer. A computer never sends it.
+  var checkFailed: Bool?
 
   /// Convenience for the connection strip header.
   var lastSyncAt: String? { checkedAt }

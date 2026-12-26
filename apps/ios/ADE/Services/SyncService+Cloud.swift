@@ -2146,7 +2146,9 @@ extension SyncService {
       }
     }
     if let activeProject,
-       let activeIdentity = workRepoIdentity(owner: activeProject.repoOwner, name: activeProject.repoName),
+       // A project DAEX hosts has no owner and name, only its address.
+       let activeIdentity = workRepoIdentity(owner: activeProject.repoOwner, name: activeProject.repoName)
+         ?? workRepoIdentity(originUrl: rosterProject(for: activeProject)?.repoOriginUrl),
        identities.contains(activeIdentity) {
       out.append(contentsOf: (try? await fetchLanes()) ?? [])
     }

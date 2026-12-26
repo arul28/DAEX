@@ -1207,7 +1207,9 @@ computer then reads the account again for up to 10 s before it answers. Local
 asc login only when the chat runs on the computer in front of the person. Keys are verified
 with the provider first (`integrationConnectAdapters.ts`) and saved in
 `beforeAccept` (`requestIntegrationConnect`). User-only. `daex integrations
-status` lists connections, never credentials.
+status` lists connections, never credentials. The iPhone shows the reason and the
+key form for every provider, and for Linear also **Sign in with Linear**
+(`WorkLinearConnectCard`) when the chat's computer can take a phone sign-in.
 
 ### Approval vs question
 

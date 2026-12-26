@@ -2549,6 +2549,23 @@ func workReadCloudLaneApproval(_ request: [String: Any]) -> WorkCloudLaneApprova
   )
 }
 
+/// A connect card (`IntegrationConnectRequestCard` in
+/// apps/desktop/src/shared/integrationConnect.ts). The host's questions ask
+/// only for keys: a sign-in is not a question, the card runs it and answers
+/// with the method alone.
+func workReadConnectCard(_ request: [String: Any]) -> WorkConnectCardModel? {
+  guard let metadata = request["providerMetadata"] as? [String: Any],
+        let card = metadata["integrationConnectRequest"] as? [String: Any],
+        let provider = optionalString(card["provider"]) else { return nil }
+  // No list: every method.
+  let methods = card["methods"] as? [String]
+  return WorkConnectCardModel(
+    reason: optionalString(card["reason"]),
+    offersLinearSignIn: provider == "linear" && methods?.contains("oauth") != false,
+    staysOnComputer: optionalString(card["savedNote"]) != nil
+  )
+}
+
 func pendingWorkQuestionFromApproval(
   description: String,
   detail: String?,
@@ -2605,7 +2622,8 @@ func pendingWorkQuestionFromApproval(
       isCloudApproval: workReadIsCloudApproval(request),
       cloudLaneApproval: workReadCloudLaneApproval(request),
       applePlanCard: workReadApplePlanCard(request),
-      scoutTextingCard: workReadScoutTextingCard(request)
+      scoutTextingCard: workReadScoutTextingCard(request),
+      connectCard: workReadConnectCard(request)
     )
   }
 

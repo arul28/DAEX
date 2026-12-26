@@ -63,7 +63,8 @@ final class AccountLinearCache {
 
 extension SyncService {
   /// The Linear pane reads through the account: no computer answers for the
-  /// open project, and the project has a GitHub repository the account knows.
+  /// open project, and the project has an address the account knows (GitHub,
+  /// or one DAEX hosts).
   var linearReadsThroughAccount: Bool {
     guard AccountService.shared.isSignedIn, cloudProjectOrigin != nil else { return false }
     return activeProjectId == nil || connectionState != .connected || !projectHostIsLive
@@ -83,7 +84,7 @@ extension SyncService {
   /// One Linear read through the account server, with its refusal as a sentence.
   func accountLinear(_ op: String, vars: [String: Any] = [:]) async throws -> [String: Any] {
     guard let origin = cloudProjectOrigin else {
-      throw AccountLinearError(code: nil, message: "This project has no GitHub repository, so Linear needs \(Brand.name) on a computer.")
+      throw AccountLinearError(code: nil, message: "This project is only on a computer, so Linear needs that computer online.")
     }
     guard let client = await cloudServerClient() else {
       throw AccountLinearError(code: nil, message: cloudSignInProblem("see Linear issues here"))
@@ -130,11 +131,46 @@ extension SyncService {
       let renewing = error.code == "linear_needs_renewal" || error.code == "linear_renewing"
       var status = LinearConnectionStatus(connected: renewing)
       status.message = error.message
+      status.checkFailed = !renewing && error.code != "linear_not_connected"
       return status
     } catch {
-      var status = LinearConnectionStatus(connected: false)
+      var status = LinearConnectionStatus(connected: false, checkFailed: true)
       status.message = error.localizedDescription
       return status
+    }
+  }
+
+  /// The account keeps the open project's Linear connection, so it is on every
+  /// computer of the account. The computer says so; for an older one, a
+  /// project with a Git address and a signed-in account are the rule.
+  var projectConnectionsAreShared: Bool {
+    if let storage = linearConnectionStatus?.credentialStorage?.storage { return storage == "account" }
+    return AccountService.shared.isSignedIn && cloudProjectOrigin != nil
+  }
+
+  /// A computer answers for the open project. A Linear sign-in and an API key
+  /// go through one: the phone never holds the token.
+  var computerCanChangeConnections: Bool {
+    activeProjectId != nil && presentedLink.showsLive
+  }
+
+  /// Why the phone can't connect, change or disconnect Linear now.
+  func linearChangeBlockedReason(to change: String = "change") -> String {
+    computerCanChangeConnections
+      ? "Update \(Brand.name) on \(machineDisplayName) to \(change) Linear from your phone."
+      : "To change Linear here, open this project on a computer that is online."
+  }
+
+  /// The project's Jira connection as the account server sees it. There is no
+  /// status read: one issue from the site answers (desktop `integrationReads.ts`).
+  func accountJiraStatus() async throws -> SettingsJiraStatus {
+    guard let origin = cloudProjectOrigin, let client = await cloudServerClient() else {
+      throw AccountLinearError(code: nil, message: cloudSignInProblem("see Jira here"))
+    }
+    do {
+      return SettingsJiraStatus(connected: true, siteUrl: try await client.jiraSiteUrl(origin: origin))
+    } catch CloudServerClient.Failure.refused(let code, _, _) where code == "jira_not_connected" || code == "jira_site_unsupported" {
+      return SettingsJiraStatus(connected: false)
     }
   }
 

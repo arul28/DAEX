@@ -133,10 +133,6 @@ struct LinearPaneSheet: View {
     }
   }
 
-  /// Machine name for connect copy — the connected host's display name when
-  /// known, else a neutral "your computer".
-  private var machineName: String { syncService.machineDisplayName }
-
   private var connectPrompt: some View {
     ScrollView {
       VStack(spacing: 20) {
@@ -147,7 +143,7 @@ struct LinearPaneSheet: View {
             Text("Connect Linear")
               .font(.title3.weight(.semibold))
               .foregroundStyle(ADEColor.textPrimary)
-            Text("Sign in to browse and launch Linear issues from \(machineName). The token stays on your machine.")
+            Text(linearConnectIntro(shared: syncService.projectConnectionsAreShared))
               .font(.subheadline)
               .foregroundStyle(ADEColor.textSecondary)
               .multilineTextAlignment(.center)

@@ -1412,6 +1412,14 @@ struct WorkStructuredQuestionCard: View {
   var onRefreshApplePlan: (@MainActor (WorkApplePlanCardModel) async -> Bool)? = nil
   /// Closes a "where should it run" card with no answer, which is not a No.
   var onCloseApplePlan: (@MainActor () async -> Bool)? = nil
+  /// The chat whose project a Linear connect card connects. Nil: no sign-in.
+  var linearSignInChatId: String? = nil
+  /// Why the last try did not work, over the choices.
+  var problem: String? = nil
+  /// Goes back to the choices before this question.
+  var onBack: (() -> Void)? = nil
+  /// A tapped choice that was not taken is no longer marked.
+  var clearsRefusedPick = false
 
   @State private var showingAlwaysAllowed = false
 
@@ -1556,6 +1564,8 @@ struct WorkStructuredQuestionCard: View {
         )
       } else if let textingCard = question.scoutTextingCard {
         WorkScoutTextingCard(card: textingCard, busy: busy, onDecline: { _ = await onDecline() })
+      } else if question.connectCard?.offersLinearSignIn == true, let linearSignInChatId {
+        WorkLinearConnectCard(card: self, chatId: linearSignInChatId)
       } else {
         standardQuestionBody
       }
@@ -1774,13 +1784,14 @@ struct WorkStructuredQuestionCard: View {
           .frame(maxWidth: .infinity, alignment: .leading)
       }
       if !factsOnBanner { ForEach(facts, id: \.self) { WorkQuestionFact(text: $0) } }
+      if let problem { WorkQuestionFact(text: problem, isProblem: true) }
       questionPage(activeQuestion)
     }
   }
 
   private var hasScrollableBody: Bool {
     let q = activeQuestion
-    return !asksOnBanner || !q.options.isEmpty || (!factsOnBanner && !facts.isEmpty)
+    return !asksOnBanner || !q.options.isEmpty || problem != nil || (!factsOnBanner && !facts.isEmpty)
   }
 
   /// The request's own words, what a yes does or where it runs, and what
@@ -1796,7 +1807,14 @@ struct WorkStructuredQuestionCard: View {
     said.insert(normalizedText(question.title ?? ""))
     said.insert(normalizedText(askerLine))
     said.formUnion(question.questions.compactMap(\.impact).map(normalizedText))
-    return [scoutAvatar == nil ? question.cardHeadline : nil, isPaged ? nil : question.body].compactMap { words in
+    // Why an integration is needed is what the person decides on: a card with
+    // pages says it on the first one.
+    let body: String? = if let connect = question.connectCard {
+      currentPage == 0 ? connect.reason : nil
+    } else {
+      isPaged ? nil : question.body
+    }
+    return [scoutAvatar == nil ? question.cardHeadline : nil, body].compactMap { words in
       guard let words, !words.isEmpty, !Self.saysOnlyThatItAsks(words), said.insert(normalizedText(words)).inserted else { return nil }
       return words
     }
@@ -2039,15 +2057,15 @@ struct WorkStructuredQuestionCard: View {
   @ViewBuilder
   private func submitButton(wide: Bool) -> some View {
     HStack(spacing: 8) {
-      if isPaged {
-        Button { show(currentPage - 1) } label: {
+      if isPaged || onBack != nil {
+        Button { if let onBack { onBack() } else { show(currentPage - 1) } } label: {
           HStack(spacing: 5) {
             Image(systemName: "chevron.left").font(.footnote.weight(.bold))
             Text("Back")
           }
         }
         .buttonStyle(WorkPromptButtonStyle())
-        .disabled(busy || currentPage == 0)
+        .disabled(busy || (onBack == nil && currentPage == 0))
         .accessibilityLabel("Previous question")
       }
       if isPaged, currentPage < question.questions.count - 1 {
@@ -2228,6 +2246,8 @@ struct WorkStructuredQuestionCard: View {
       Task { @MainActor in
         if await onSelectOption(option, freeform.isEmpty ? nil : freeform) {
           clearQuestionDrafts()
+        } else if clearsRefusedPick {
+          selections[q.questionId] = nil
         }
       }
     }

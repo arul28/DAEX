@@ -684,7 +684,8 @@ extension WorkChatSessionView {
           : max(240, transcriptVisibleHeight * 0.85),
         answerError: errorMessage,
         onRefreshApplePlan: applePlanRefreshHandler(question.id),
-        onCloseApplePlan: cardCloseHandler(question.id)
+        onCloseApplePlan: cardCloseHandler(question.id),
+        linearSignInChatId: session.id
       )
       .id("pending-question-\(question.id)")
     case .pendingPermission(let permission):
@@ -1517,7 +1518,8 @@ extension WorkChatSessionView {
         maxCardHeight: model.applePlanCard == nil ? pendingInputMaxHeight : applePlanMaxHeight,
         answerError: errorMessage,
         onRefreshApplePlan: applePlanRefreshHandler(model.id),
-        onCloseApplePlan: cardCloseHandler(model.id)
+        onCloseApplePlan: cardCloseHandler(model.id),
+        linearSignInChatId: session.id
       )
     case .modelSelection(let model):
       WorkModelSelectionPendingCard(

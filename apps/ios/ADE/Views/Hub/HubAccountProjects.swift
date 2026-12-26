@@ -19,8 +19,9 @@ struct HubAccountCopyRef: Hashable {
 /// A Hub card as the join sees it.
 struct HubAccountJoinCard: Equatable {
   let cardId: String
-  /// `owner/name`, lowercased, only for a github.com origin.
-  let gitHubIdentity: String?
+  /// Its address (`accountProjectIdentities`): `owner/name` on github.com, the
+  /// whole address of a project DAEX hosts, nil for any other origin.
+  let repoIdentity: String?
   let copies: [HubAccountCopyRef]
   /// The account project a machine says the card's folder is a copy of
   /// (newer brains), or the one `HubAccountResolver` found for it.
@@ -34,7 +35,7 @@ struct HubAccountJoin: Equatable {
   var unmatchedProjects: [AccountProject] = []
   /// Cards of repositories that were removed from the account.
   var hiddenCardIds: Set<String> = []
-  /// GitHub repositories a machine shows that the list does not name yet.
+  /// Repositories a machine shows that the list does not name yet.
   var unknownIdentities: Set<String> = []
   /// Cards of a project another card already shows (a second folder of the
   /// same repository): card id -> that project. The Hub lists the project
@@ -82,7 +83,7 @@ func hubJoinAccountProjects(
       join.unknownIdentities.insert("id:\(id)")
     }
     let byCopy = card.copies.lazy.compactMap { index.projectByCopy[$0] }.first
-    let byName = card.gitHubIdentity.flatMap { index.projectByIdentity[$0] }
+    let byName = card.repoIdentity.flatMap { index.projectByIdentity[$0] }
     if let projectId = byCopy ?? byName {
       if claimed.insert(projectId).inserted {
         join.accountIdByCardId[card.cardId] = projectId
@@ -95,7 +96,7 @@ func hubJoinAccountProjects(
       join.hiddenCardIds.insert(card.cardId)
       continue
     }
-    if let identity = card.gitHubIdentity {
+    if let identity = card.repoIdentity {
       if index.removedByIdentity[identity] != nil {
         join.hiddenCardIds.insert(card.cardId)
       } else {
@@ -124,6 +125,19 @@ func accountProjectGitHubIdentities(_ project: AccountProject) -> [String] {
   return identities
 }
 
+/// Every address a project answers to: its github.com names, and the address
+/// of one that DAEX hosts, or hosted before it went to GitHub (an alias).
+/// The account server has the same rule (`projectKeysOf`).
+func accountProjectIdentities(_ project: AccountProject) -> [String] {
+  var identities = accountProjectGitHubIdentities(project)
+  for key in [project.canonicalCloudOrigin ?? ""] + project.aliases {
+    guard let address = hostedRepoIdentity(originUrl: AccountProject.normalizeCloudOrigin(key)),
+          !identities.contains(address) else { continue }
+    identities.append(address)
+  }
+  return identities
+}
+
 /// `repo:<host>/<owner>/<name>` into its parts, host lowercased.
 func accountRepoKeyParts(_ key: String) -> (host: String, owner: String, name: String)? {
   guard key.hasPrefix("repo:") else { return nil }
@@ -137,6 +151,22 @@ func accountRepoKeyParts(_ key: String) -> (host: String, owner: String, name: S
 func hubGitHubRepoIdentity(originUrl: String?) -> String? {
   guard workRepoHost(originUrl: originUrl) == "github.com" else { return nil }
   return workRepoIdentity(originUrl: originUrl)
+}
+
+/// The whole address of a project that DAEX hosts
+/// (`git.ade-app.dev/p/<slug>`), nil on any other host. Never an `owner/name`:
+/// a GitHub account can be called `p`.
+func hostedRepoIdentity(originUrl: String?) -> String? {
+  guard let host = workRepoHost(originUrl: originUrl), hostedRepoHosts.contains(host),
+        let path = workRepoIdentity(originUrl: originUrl) else { return nil }
+  return "\(host)/\(path)"
+}
+
+private let hostedRepoHosts: Set<String> = ["git.ade-app.dev", "git-dev.ade-app.dev"]
+
+/// The address a roster's origin may match an account project by.
+func hubRepoIdentity(originUrl: String?) -> String? {
+  hubGitHubRepoIdentity(originUrl: originUrl) ?? hostedRepoIdentity(originUrl: originUrl)
 }
 
 /// The lowercase host of a git origin in any common form (`www.` and `ssh.`
@@ -175,16 +205,16 @@ struct HubAccountResolver {
   var accountMachineKey: (String) -> String? = { _ in nil }
 
   /// In order: the id the machine sent (a merged id becomes the project it
-  /// became); the copy table; the GitHub `owner/name` of a live project; then
+  /// became); the copy table; the address of a live project; then
   /// a removed project by a copy it had or by its address (so the join hides
   /// it). Nil when nothing names it.
-  func accountProjectId(fleetKey: String?, checkoutId: String, gitHubIdentity: String?, sentId: String?) -> String? {
+  func accountProjectId(fleetKey: String?, checkoutId: String, repoIdentity: String?, sentId: String?) -> String? {
     if let sentId, !sentId.isEmpty { return mergedTargets[sentId] ?? sentId }
     let copy = fleetKey.flatMap(accountMachineKey).map { HubAccountCopyRef(accountMachineKey: $0, checkoutId: checkoutId) }
     if let copy, let id = projectByCopy[copy] { return id }
-    if let gitHubIdentity, let id = projectByIdentity[gitHubIdentity] { return id }
+    if let repoIdentity, let id = projectByIdentity[repoIdentity] { return id }
     if let copy, let id = removedByCopy[copy] { return id }
-    return gitHubIdentity.flatMap { removedByIdentity[$0] }
+    return repoIdentity.flatMap { removedByIdentity[$0] }
   }
 }
 
@@ -206,7 +236,7 @@ func hubAccountResolver(
       let ref = HubAccountCopyRef(accountMachineKey: copy.machineKey, checkoutId: copy.checkoutId)
       if resolver.projectByCopy[ref] == nil { resolver.projectByCopy[ref] = project.id }
     }
-    for identity in accountProjectGitHubIdentities(project) where resolver.projectByIdentity[identity] == nil {
+    for identity in accountProjectIdentities(project) where resolver.projectByIdentity[identity] == nil {
       resolver.projectByIdentity[identity] = project.id
     }
   }
@@ -215,7 +245,7 @@ func hubAccountResolver(
       let ref = HubAccountCopyRef(accountMachineKey: copy.machineKey, checkoutId: copy.checkoutId)
       if resolver.projectByCopy[ref] == nil, resolver.removedByCopy[ref] == nil { resolver.removedByCopy[ref] = project.id }
     }
-    for identity in accountProjectGitHubIdentities(project)
+    for identity in accountProjectIdentities(project)
     where resolver.projectByIdentity[identity] == nil && resolver.removedByIdentity[identity] == nil {
       resolver.removedByIdentity[identity] = project.id
     }

@@ -181,7 +181,7 @@ final class AccountProjectsJoinTests: XCTestCase {
     ]
     for (fleetKey, checkout, identity, sent, expected) in cases {
       XCTAssertEqual(
-        resolver.accountProjectId(fleetKey: fleetKey, checkoutId: checkout, gitHubIdentity: identity, sentId: sent),
+        resolver.accountProjectId(fleetKey: fleetKey, checkoutId: checkout, repoIdentity: identity, sentId: sent),
         expected,
         "\(fleetKey ?? "-") \(checkout) \(identity ?? "-") \(sent ?? "-")"
       )
@@ -218,6 +218,39 @@ final class AccountProjectsJoinTests: XCTestCase {
     // Without an account the same folder name merges, and `ade-checkout` does not.
     let plain = hubMergeFleetRosters(focused: [(project: focused, roster: nil)], machines: machines)
     XCTAssertEqual(plain.projectLocations["project_f"]?.map(\.project.id), ["project_2"])
+  }
+
+  /// A project DAEX hosts has no copy left once its cloud computers are
+  /// deleted: only its address names its saved chats. They stay on its card and
+  /// in its Work list, as a GitHub project's do, also after it went to GitHub.
+  func testAHostedProjectKeepsTheSavedWorkOfDeletedCloudComputers() throws {
+    let slug = "k3jd92ksla0x1mfpq7rt5uvw"
+    let address = "git.ade-app.dev/p/\(slug)"
+    var hosted = AccountProject(
+      id: projectId("a"), host: "daex", repoId: nil, repoKey: "repo:\(address)", owner: "p", name: "Notes",
+      defaultBranch: nil, addedAt: 1, removedAt: nil, mergedInto: nil, aliases: ["repo:\(address)"], copies: []
+    )
+    hosted.storageKind = "daex"
+    let published = project("b", name: "notes", aliases: ["repo:github.com/owner/notes", "repo:\(address)"])
+    let machines = [fleetMachine("cloud-saved:gone", [
+      rosterProject(address, folder: slug, origin: address, sentId: nil),
+      rosterProject("other", folder: slug, origin: "git.ade-app.dev/p/\(String(slug.reversed()))", sentId: nil),
+    ])]
+    for account in [hosted, published] {
+      let join = try XCTUnwrap(HubCardBuild(
+        focusedRosters: [], states: [], machines: machines, focusedKey: nil, computers: [:],
+        governsHub: true, live: [account], removed: [], merged: [:], display: [:], directory: [],
+        hidden: [], hasOwnComputer: false
+      ).build()?.pass?.join)
+      XCTAssertEqual(Array(join.accountIdByCardId.values), [account.id], account.host)
+      XCTAssertTrue(join.unmatchedProjects.isEmpty, account.host)
+
+      let checkouts = workRemoteMachineRepos(
+        machines: machines, identity: nil, folderKey: slug,
+        account: WorkAccountCopies(project: account) { _ in (ids: [], main: nil) }
+      )
+      XCTAssertEqual(checkouts.map(\.projectId), [address], account.host)
+    }
   }
 
   func testBackgroundMergeHidesFoldedCheckoutsByBothMachineIdentities() throws {
@@ -882,7 +915,7 @@ final class AccountProjectsJoinTests: XCTestCase {
   ) -> HubAccountJoinCard {
     HubAccountJoinCard(
       cardId: id,
-      gitHubIdentity: identity,
+      repoIdentity: identity,
       copies: copies.map { HubAccountCopyRef(accountMachineKey: $0.0, checkoutId: $0.1) },
       accountProjectId: sentId
     )

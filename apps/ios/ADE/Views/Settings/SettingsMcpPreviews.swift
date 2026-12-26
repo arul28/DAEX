@@ -3,11 +3,13 @@ import SwiftUI
 #if DEBUG
 /// Fixture hosts for inspecting the new mobile MCP UI/UX in the iOS Simulator:
 /// - `-adePreviewScreen settings-integrations-mcp`: Settings › Integrations with MCP servers
+/// - `-adePreviewScreen settings-integrations-offline`: the same with no computer; the account answers for Linear and Jira
 /// - `-adePreviewScreen settings-mcp-detail`: Unified MCP detail page (`sentry`, scoped to Mac Studio + DAEX Cloud)
 /// - `-adePreviewScreen settings-mcp-add`: Add MCP server sheet with `"Use it on"` computer tiles (DAEX Cloud unchecked)
 struct SettingsMcpPreviewHost: View {
   enum Kind {
     case integrations
+    case integrationsOffline
     case detail
     case addSheet
   }
@@ -25,6 +27,19 @@ struct SettingsMcpPreviewHost: View {
           syncService: syncService,
           composioStore: composioStore,
           mcpStore: mcpStore
+        )
+      }
+    case .integrationsOffline:
+      NavigationStack {
+        SettingsIntegrationsPage(
+          syncService: syncService,
+          composioStore: composioStore,
+          mcpStore: mcpStore,
+          initialAnchor: "linear",
+          previewConnections: (
+            linear: LinearConnectionStatus(connected: true, organizationName: "Acme"),
+            jira: SettingsJiraStatus(connected: false)
+          )
         )
       }
     case .detail:

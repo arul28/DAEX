@@ -415,9 +415,19 @@ struct WorkCloudLaneApprovalCardModel: Hashable {
   var isIphone: Bool { os == "iphone" }
 }
 
+/// What a connect card says beside its questions.
+struct WorkConnectCardModel: Hashable {
+  /// The agent's one line on why it needs the integration.
+  let reason: String?
+  /// Linear, and the host takes Linear's own sign-in.
+  let offersLinearSignIn: Bool
+  /// The connection will stay on the chat's computer (`savedNote`).
+  let staysOnComputer: Bool
+}
+
 struct WorkPendingQuestionModel: Identifiable, Hashable {
   let id: String
-  let questions: [WorkPendingQuestion]
+  var questions: [WorkPendingQuestion]
   var title: String? = nil
   /// What the agent card says it asks (agentCard's `answer` headline), and
   /// the MCP server that asks, for the frame's header. Nil from an older host.
@@ -445,6 +455,8 @@ struct WorkPendingQuestionModel: Identifiable, Hashable {
   var applePlanCard: WorkApplePlanCardModel? = nil
   /// A scout's texting setup card (`providerMetadata.scoutTextingRequest`), when present.
   var scoutTextingCard: WorkScoutTextingCardModel? = nil
+  /// An integration's connect card (`providerMetadata.integrationConnectRequest`), when present.
+  var connectCard: WorkConnectCardModel? = nil
 
   var primary: WorkPendingQuestion { questions.first ?? WorkPendingQuestion(questionId: "response", question: "", options: [], allowsFreeform: true) }
   var questionId: String { primary.questionId }

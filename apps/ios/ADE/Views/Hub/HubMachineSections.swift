@@ -130,8 +130,8 @@ func hubMergeFleetRosters(
     if let accountId = resolver?.accountProjectId(
       fleetKey: focusedMachineKey,
       checkoutId: entry.project.id,
-      gitHubIdentity: workRepoIdentity(owner: entry.project.repoOwner, name: entry.project.repoName)
-        ?? hubGitHubRepoIdentity(originUrl: entry.roster?.repoOriginUrl),
+      repoIdentity: workRepoIdentity(owner: entry.project.repoOwner, name: entry.project.repoName)
+        ?? hubRepoIdentity(originUrl: entry.roster?.repoOriginUrl),
       sentId: entry.project.accountProjectId ?? entry.roster?.accountProjectId
     ) {
       merge.accountIdByCardId[entry.project.id] = accountId
@@ -192,7 +192,7 @@ func hubMergeFleetRosters(
       let accountId = resolver?.accountProjectId(
         fleetKey: machine.machineKey,
         checkoutId: remote.projectId,
-        gitHubIdentity: slice.gitHubIdentity,
+        repoIdentity: slice.repoIdentity,
         sentId: remote.accountProjectId
       )
       // Two folders the account knows as different projects never merge.
@@ -290,7 +290,7 @@ func hubMergeFleetRosters(
 /// chats under that machine's namespaced lane ids, and who owns each.
 private struct HubMachineProjectSlice {
   let identity: String?
-  let gitHubIdentity: String?
+  let repoIdentity: String?
   let folder: String?
   let ownerProject: MobileProjectSummary
   let lanes: [RemoteRosterLane]
@@ -351,7 +351,7 @@ private func makeHubMachineProjectSlice(machineKey: String, remote: RemoteRoster
   }
   let slice = HubMachineProjectSlice(
     identity: workRepoIdentity(originUrl: remote.repoOriginUrl),
-    gitHubIdentity: hubGitHubRepoIdentity(originUrl: remote.repoOriginUrl),
+    repoIdentity: hubRepoIdentity(originUrl: remote.repoOriginUrl),
     folder: hubProjectFolderKey(remote.rootPath, displayName: remote.displayName),
     ownerProject: ownerProject,
     lanes: lanes,

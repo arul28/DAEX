@@ -163,6 +163,7 @@ struct LanesStatePreviewHost: View {
         }
       },
       manageableCount: bucket.displayCount,
+      machineName: "MacBook Pro",
       onManage: {}
     )
     .textCase(nil)

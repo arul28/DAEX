@@ -242,7 +242,7 @@ struct GitHubAuthRecoveryControls: View {
       }
 
       if showHostCliHintWhenConnected && connection.state.isConnected {
-        Text("If this computer uses GitHub CLI only, run gh auth login on that computer and retry.")
+        Text("If your computer uses GitHub CLI only, run gh auth login on it and retry.")
           .font(.caption)
           .foregroundStyle(ADEColor.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
