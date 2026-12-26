@@ -6,9 +6,9 @@ import { CLOUD_PUBLIC_PRICING_PATH } from "../account-directory/src/cloud/contra
 import { accountDirectoryBase } from "./src/lib/accountDirectory";
 
 /**
- * Inlines small imported SVGs (the provider logos) as data URLs. Vite 4 emits
- * every SVG as its own file whatever its size, and each file is one edge
- * request for every page view: the home page's logos alone were 49.
+ * Inlines small imported SVGs (the provider logos) as data URLs. The default 4 KB
+ * threshold leaves larger logos as separate requests on every page view.
+ * The home page alone used to make 49 requests for logos.
  * Base64, because the logos also go into unquoted CSS `url()`.
  */
 function inlineSmallSvgs(limit = 12 * 1024): Plugin {
@@ -60,7 +60,11 @@ export default defineConfig(({ mode }) => {
     },
     // The plan cards live in the desktop app's folder: their React is this app's, the only one its build installs.
     resolve: { dedupe: ["react", "react-dom"] },
-    build: { sourcemap: false },
+    build: {
+      // Keep the site's pre-upgrade JS and CSS targets across Vite releases.
+      target: ["es2020", "edge88", "firefox78", "chrome87", "safari14"],
+      sourcemap: false,
+    },
     // The prerender (`scripts/prerender.mjs`) bundles the provider logos, which are SVG files imported from a package.
     ssr: { noExternal: ["@lobehub/icons-static-svg"] },
   };
