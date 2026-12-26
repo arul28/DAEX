@@ -122,7 +122,7 @@ type MuseNotificationParams = {
 
 /** A notification ADE models: narrow on `method` to get its SDK params. */
 type MuseKnownNotification = {
-  [M in keyof MuseNotificationParams]: { method: M; params: MuseNotificationParams[M] };
+  [M in keyof MuseNotificationParams]: { method: M; params: MuseNotificationParams[M]; serverRequest?: true };
 }[keyof MuseNotificationParams];
 
 /**
@@ -132,8 +132,10 @@ type MuseKnownNotification = {
 type MuseUnknownNotification = {
   method: string;
   params: Record<string, unknown>;
+  serverRequest?: true;
 };
 
+/** `serverRequest` marks the server-to-client request that mirrors a view event; it can arrive before older view events. */
 export type MuseNotification = MuseKnownNotification | MuseUnknownNotification;
 
 const MUSE_KNOWN_METHODS: { readonly [M in keyof MuseNotificationParams]: true } = {
@@ -333,6 +335,8 @@ export function museErrorKindText(kind: string | null | undefined): string | nul
       return "Muse's approval service isn't available right now, so the answer wasn't recorded. Try again.";
     case "approvalResolving":
       return "Muse is already settling this approval.";
+    case "journalError":
+      return "Muse closed this chat's session because it couldn't save new messages to this computer. Check that the disk has free space, then send your message again.";
     default:
       return null;
   }
@@ -342,6 +346,11 @@ export function describeMuseError(error: unknown): string {
   if (error instanceof MspError) {
     const plain = museErrorKindText(String(error.kind));
     if (plain) return plain;
+    // 1.5.5 names its own request member here (`missingInputAssets`), which says nothing to a person.
+    const details = error.data?.details;
+    if (error.data?.reason === "rewind_selection_blocked" && isRecord(details) && Array.isArray(details.unavailablePrefixAssets)) {
+      return "an image sent earlier in this chat is no longer on this computer.";
+    }
     const reason = typeof error.data?.reason === "string" ? ` (${error.data.reason})` : "";
     return `${error.message}${reason}`;
   }
@@ -351,6 +360,12 @@ export function describeMuseError(error: unknown): string {
 
 export function isMuseErrorKind(error: unknown, ...kinds: string[]): boolean {
   return error instanceof MspError && kinds.includes(String(error.kind));
+}
+
+/** Muse refused an approval mode its permission profile does not allow (1.5.5), so asking again gets the same answer. */
+export function isMuseApprovalModeCeiling(error: unknown): boolean {
+  return isMuseErrorKind(error, "approval_mode_ceiling")
+    || (error instanceof MspError && error.data?.reason === "approval_mode_ceiling");
 }
 
 export async function startMuseHost(options: MuseHostStartOptions): Promise<MuseHost> {
@@ -443,9 +458,9 @@ export async function startMuseHost(options: MuseHostStartOptions): Promise<Muse
   let alive = true;
   let closing = false;
 
-  const route = (raw: { method: string; params?: unknown }) => {
+  const route = (raw: { method: string; params?: unknown }, origin: { serverRequest?: true } = {}) => {
     const params = wireParams(raw.params);
-    const notification: MuseNotification = { method: raw.method, params };
+    const notification: MuseNotification = { method: raw.method, params, ...origin };
     const sessionId = typeof params.sessionId === "string" ? params.sessionId : null;
     // The SDK calls this inside its read loop, and a throw there ends the
     // connection (every later request then fails "connection is closed").
@@ -489,7 +504,7 @@ export async function startMuseHost(options: MuseHostStartOptions): Promise<Muse
     const params = wireParams(raw.params);
     const sessionId = typeof params.sessionId === "string" ? params.sessionId : null;
     if (mirrored && sessionId && sessionHandlers.get(sessionId)?.size) {
-      route({ method: mirrored, params });
+      route({ method: mirrored, params }, { serverRequest: true });
       return {};
     }
     options.logger?.warn("agent_chat.muse_unexpected_server_request", { method });

@@ -1228,6 +1228,7 @@ import {
   AGENT_CHAT_OPENCODE_PERMISSION_MODE_VALUES,
   AGENT_CHAT_COPILOT_PERMISSION_MODE_VALUES,
   AGENT_CHAT_PERMISSION_MODE_VALUES,
+  AGENT_CHAT_MUSE_PERMISSION_MODE_DETAILS,
   AGENT_CHAT_MUSE_PERMISSION_MODE_VALUES,
   isAgentChatDevinPermissionMode,
   AGENT_CHAT_DEVIN_PERMISSION_MODE_VALUES,
@@ -2375,6 +2376,7 @@ import {
 import { DROID_LOOP_SCHEDULE_PREFIX, droidLoopScheduleId, droidLoopToolAction, readDroidLoopToolResult } from "./droidLoopScheduledWork";
 import {
   describeMuseError,
+  isMuseApprovalModeCeiling,
   isMuseErrorKind,
   isMuseKnownNotification,
   museErrorKindText,
@@ -2409,6 +2411,7 @@ import {
   MUSE_MEDIA_UPLOAD_MAX_BYTES,
   museAnswersFor,
   museApprovalAbortText,
+  museApprovalModeCeiling,
   museChoiceForAnswer,
   museDoneEvent,
   museMediaUploadChunks,
@@ -2422,6 +2425,7 @@ import {
   readMuseRewindAvailability,
   readMuseRewindPointsPage,
   museRewindBuildChecked,
+  museRewindMissingAssets,
   toMuseSessionMcpServers,
   type MuseRewindCandidate,
   type MuseSubagentItemRef,
@@ -5678,6 +5682,7 @@ type MuseRuntime = {
   activeTurnId: string | null;
   busy: boolean;
   interrupted: boolean;
+  /** The host exited, or Muse closed the session under it: the next turn takes a fresh host. */
   hostDied: boolean;
   pendingSteers: QueuedSteer[];
   /** Settles the awaited foreground turn: MSP `turn/completed` (or host death). */
@@ -5691,6 +5696,10 @@ type MuseRuntime = {
   /** Approval and question ids Muse already settled, so a replayed request never reopens its card. */
   settledApprovalIds: Set<string>;
   settledQuestionIds: Set<string>;
+  /** How often Muse's reviewer took an approval's card back, so asking again raises a card of its own. */
+  approvalTakeBacks: Map<string, number>;
+  /** Approvals whose card came from the server request, before their own view event. */
+  approvalsAheadOfView: Set<string>;
   mapperState: MuseEventMapperState;
   /** What ADE last applied, so a change is sent once. */
   appliedModelId: string | null;
@@ -50636,6 +50645,21 @@ export function createAgentChatService(args: {
     );
   };
 
+  /**
+   * Muse's reviewer took an open approval back (`approval/reviewing`, 1.5.1).
+   * The card closes unanswered and the id stays open: Muse may settle it alone
+   * or ask again, with a reason. Clients keep the first request and the first
+   * receipt of a card id, so asking again uses a new id (`approvalTakeBacks`).
+   */
+  const takeBackMuseApproval = (managed: ManagedChatSession, runtime: MuseRuntime, approvalId: string): void => {
+    // The server request overtook this older view event: Muse asked after it reviewed.
+    if (runtime.approvalsAheadOfView.has(approvalId)) return;
+    if (!runtime.openApprovalCards.has(approvalId)) return;
+    runtime.approvalRequests.delete(approvalId);
+    runtime.approvalTakeBacks.set(approvalId, (runtime.approvalTakeBacks.get(approvalId) ?? 0) + 1);
+    settleMuseCard(managed, runtime.openApprovalCards, approvalId, "cancel");
+  };
+
   const presentMuseApproval = (
     managed: ManagedChatSession,
     runtime: MuseRuntime,
@@ -50646,7 +50670,8 @@ export function createAgentChatService(args: {
     const raiseMuseCard = (): void => {
       if (runtime.settledApprovalIds.has(request.approvalId) || runtime.openApprovalCards.has(request.approvalId)) return;
       runtime.approvalRequests.set(request.approvalId, request);
-      const cardId = `muse-approval:${request.approvalId}`;
+      const takeBacks = runtime.approvalTakeBacks.get(request.approvalId) ?? 0;
+      const cardId = `muse-approval:${request.approvalId}${takeBacks ? `:${takeBacks + 1}` : ""}`;
       const card = buildMuseApprovalCard(request, cardId);
       const subagent = origin
         ? subagentForCard(managed, resolveMuseSubagentRef(runtime, origin.subagentId)?.[0] ?? origin.subagentId)
@@ -50943,6 +50968,70 @@ export function createAgentChatService(args: {
     });
   };
 
+  /**
+   * The host exited, or Muse closed the session: nothing it ran goes on, and
+   * no `turn/completed` follows. Every open turn, card and background row ends
+   * here, or the chat reads as working forever; the next turn takes a fresh
+   * host, which resumes the session.
+   */
+  const endMuseRuntimeWork = (
+    managed: ManagedChatSession,
+    runtime: MuseRuntime,
+    outcome: Pick<MuseTurnOutcome, "terminal" | "errorMessage" | "errorKind">,
+  ): void => {
+    runtime.hostDied = true;
+    for (const settle of runtime.turnWaiters.values()) settle(outcome);
+    runtime.turnWaiters.clear();
+    // Turns Muse started on its own have no waiter.
+    for (const turnId of runtime.hostStartedTurnIds) {
+      emitChatEvent(managed, { type: "status", turnStatus: "failed", turnId });
+      emitChatEvent(managed, museDoneEvent({
+        turnId,
+        terminal: "failed",
+        model: managed.session.model,
+        modelId: managed.session.modelId,
+      }));
+    }
+    const hadHostTurns = runtime.hostStartedTurnIds.size > 0;
+    runtime.hostStartedTurnIds.clear();
+    if (hadHostTurns && !runtime.busy) {
+      markSessionIdleWithFreshCache(managed);
+      persistChatState(managed);
+    }
+    settleOpenCards(managed, { reason: "worker_exit", runtime });
+    // Its background tools and subagents ended with it, and no longer count as work.
+    runtime.runningBackgroundItems.clear();
+    for (const item of runtime.subagentItems.values()) item.running = false;
+    closeRowsOfEndedProcess(managed, runtime, { cause: "runtime_exit", atRest: !runtime.busy });
+  };
+
+  /**
+   * Muse's permission profile does not allow the mode the chat asked for. The
+   * chat takes the mode Muse runs, so its picker tells the truth and the next
+   * turn does not ask for the refused one again.
+   */
+  const adoptMuseApprovalCeiling = (
+    managed: ManagedChatSession,
+    applied: AgentChatMusePermissionMode,
+    detail: string | null,
+  ): void => {
+    const { session } = managed;
+    const refused = museSessionInPlanMode(session)
+      ? "Plan"
+      : AGENT_CHAT_MUSE_PERMISSION_MODE_DETAILS[resolveSessionMusePermissionMode(session)].label;
+    session.interactionMode = "default";
+    session.musePermissionMode = applied;
+    session.permissionMode = syncLegacyPermissionMode(session) ?? session.permissionMode;
+    emitChatEvent(managed, {
+      type: "system_notice",
+      noticeKind: "warning",
+      severity: "warning",
+      message: `Your Muse permission settings don't allow ${refused}, so this chat runs in ${AGENT_CHAT_MUSE_PERMISSION_MODE_DETAILS[applied].label}.`,
+      ...(detail ? { detail } : {}),
+    });
+    persistChatState(managed);
+  };
+
   /** One view notification for this chat's Muse session. */
   const handleMuseNotification = (
     managed: ManagedChatSession,
@@ -50986,9 +51075,30 @@ export function createAgentChatService(args: {
           usage: null,
         });
         return;
-      case "approval/requested":
+      case "approval/requested": {
+        const { approvalId, reviewerReason } = notification.params;
+        const { serverRequest } = notification;
+        // Another reason than the open card's: Muse asked again.
+        const askedAgain = runtime.openApprovalCards.has(approvalId)
+          && (runtime.approvalRequests.get(approvalId)?.reviewerReason ?? null) !== (reviewerReason ?? null);
+        if (askedAgain) {
+          // An event older than the open card's request says nothing new.
+          if (options?.replay || (!serverRequest && runtime.approvalsAheadOfView.has(approvalId))) return;
+          // The take-back itself may have been lost, so the request stands in for it.
+          runtime.approvalsAheadOfView.delete(approvalId);
+          takeBackMuseApproval(managed, runtime, approvalId);
+        }
+        const wasOpen = runtime.openApprovalCards.has(approvalId);
         presentMuseApproval(managed, runtime, notification.params);
+        if (!serverRequest) runtime.approvalsAheadOfView.delete(approvalId);
+        else if (!wasOpen && runtime.openApprovalCards.has(approvalId)) runtime.approvalsAheadOfView.add(approvalId);
         return;
+      }
+      case "approval/reviewing":
+        // A replayed page is older than the open card, so it takes nothing back.
+        if (!options?.replay) takeBackMuseApproval(managed, runtime, notification.params.approvalId);
+        // The mapper still says that Muse is reviewing.
+        break;
       case "approval/updated": {
         // A multi-stage approval moved to its next stage. `ApprovalUpdatedParams`
         // carries only what changed (choices, requirement, subject), so the
@@ -51103,8 +51213,19 @@ export function createAgentChatService(args: {
         return;
       }
       case "session/closed":
-        // Muse unloaded the session (host shutdown, another client deleted
-        // it). The host-exit handler owns the death case.
+        // Muse unloaded the session: idle, another client let go of it, a
+        // rewind moved on to its child, or its log could not be saved
+        // (`journalError`, 1.5.5). A turn still open then has ended, and no
+        // `turn/completed` follows. The host-exit handler owns a shutdown.
+        if (options?.replay || notification.params.reason === "hostShutdown") return;
+        if (notification.params.reason !== "journalError" && !runtime.turnWaiters.size && !runtime.hostStartedTurnIds.size) return;
+        logger.warn("agent_chat.muse_session_closed", { sessionId: managed.session.id, reason: notification.params.reason });
+        {
+          const atRest = !runtime.busy;
+          const errorMessage = museErrorKindText(notification.params.reason) ?? "Muse closed this chat's session. Send your message again.";
+          endMuseRuntimeWork(managed, runtime, { terminal: "failed", errorMessage });
+          if (atRest) emitChatEvent(managed, { type: "system_notice", noticeKind: "provider_health", severity: "warning", message: errorMessage });
+        }
         return;
       case "view/gap": {
         // Deliveries between `after` and `next` were dropped. Page that range
@@ -51502,10 +51623,12 @@ export function createAgentChatService(args: {
       let resumedPendingRequests = 0;
       let checkpointChildren: ResumedPrunedSubagent[] = [];
       let resumedSession = false;
+      let resumedApproval: AgentChatMusePermissionMode | null = null;
+      let startedApproval = desiredApproval;
       if (resumeId) {
         try {
           const resumed = await host.command<{
-            session: { sessionId: string; modelId?: string | null };
+            session: { sessionId: string; modelId?: string | null; approvalMode?: { mode?: string } };
             viewCursor: string;
             pendingRequests?: unknown[];
             prunedSubagents?: ResumedPrunedSubagent[];
@@ -51516,6 +51639,7 @@ export function createAgentChatService(args: {
           museSessionId = resumed.session.sessionId;
           viewCursor = resumed.viewCursor;
           sessionModelId = resumed.session.modelId ?? null;
+          resumedApproval = normalizePersistedMusePermissionMode(resumed.session.approvalMode?.mode) ?? null;
           resumedPendingRequests = Array.isArray(resumed.pendingRequests) ? resumed.pendingRequests.length : 0;
           checkpointChildren = resumed.prunedSubagents ?? [];
           resumedSession = true;
@@ -51537,7 +51661,7 @@ export function createAgentChatService(args: {
         }
       }
       if (!museSessionId) {
-        const started = await host.command<{ session: { sessionId: string; modelId?: string | null }; viewCursor: string }>(
+        const started = await host.command<{ session: { sessionId: string; modelId?: string | null }; viewCursor: string; warnings?: unknown }>(
           "session/start",
           {
             workspaceRoot: managed.laneWorktreePath,
@@ -51549,6 +51673,12 @@ export function createAgentChatService(args: {
         museSessionId = started.session.sessionId;
         viewCursor = started.viewCursor;
         sessionModelId = started.session.modelId ?? desiredModel;
+        const ceiling = museApprovalModeCeiling(started.warnings);
+        const ceilingMode = normalizePersistedMusePermissionMode(ceiling?.mode);
+        if (ceilingMode && ceilingMode !== desiredApproval) {
+          startedApproval = ceilingMode;
+          adoptMuseApprovalCeiling(managed, ceilingMode, ceiling?.message ?? null);
+        }
       }
       if (managed.closed) throw new Error("Muse session closed during setup.");
 
@@ -51565,33 +51695,7 @@ export function createAgentChatService(args: {
       });
       const unsubscribeExit = host.onExit((exit) => {
         if (managed.runtime !== runtime) return;
-        runtime.hostDied = true;
-        for (const settle of runtime.turnWaiters.values()) {
-          settle({ terminal: "hostDied", errorMessage: museNoticeForHostExit(exit) });
-        }
-        runtime.turnWaiters.clear();
-        // Turns Muse started on its own have no waiter; close them here or the
-        // chat reads as working forever.
-        for (const turnId of runtime.hostStartedTurnIds) {
-          emitChatEvent(managed, { type: "status", turnStatus: "failed", turnId });
-          emitChatEvent(managed, museDoneEvent({
-            turnId,
-            terminal: "failed",
-            model: managed.session.model,
-            modelId: managed.session.modelId,
-          }));
-        }
-        const hadHostTurns = runtime.hostStartedTurnIds.size > 0;
-        runtime.hostStartedTurnIds.clear();
-        if (hadHostTurns && !runtime.busy) {
-          markSessionIdleWithFreshCache(managed);
-          persistChatState(managed);
-        }
-        settleOpenCards(managed, { reason: "worker_exit", runtime });
-        // Its background tools and subagents died with it, and no longer count as work.
-        runtime.runningBackgroundItems.clear();
-        for (const item of runtime.subagentItems.values()) item.running = false;
-        closeRowsOfEndedProcess(managed, runtime, { cause: "runtime_exit", atRest: !runtime.busy });
+        endMuseRuntimeWork(managed, runtime, { terminal: "hostDied", errorMessage: museNoticeForHostExit(exit) });
         if (!runtime.busy && exit.kind !== "clean") {
           emitChatEvent(managed, {
             type: "system_notice",
@@ -51623,9 +51727,11 @@ export function createAgentChatService(args: {
         openQuestionCards: new Map(),
         settledApprovalIds: new Set(),
         settledQuestionIds: new Set(),
+        approvalTakeBacks: new Map(),
+        approvalsAheadOfView: new Set(),
         mapperState: createMuseEventMapperState(),
         appliedModelId: sessionModelId,
-        appliedApprovalMode: resumedSession ? null : desiredApproval,
+        appliedApprovalMode: resumedSession ? null : startedApproval,
         viewCursor,
         goal: null,
         skills: [],
@@ -51640,7 +51746,7 @@ export function createAgentChatService(args: {
       managed.runtime = runtime;
       managed.session.museSessionId = museSessionId;
       syncMuseSessionModel(managed, sessionModelId);
-      await applyMuseSessionSettings(managed, runtime);
+      await applyMuseSessionSettings(managed, runtime, resumedApproval);
       void refreshMuseSlashCatalog(managed, runtime);
       void readMuseSubscriptionUsage(managed, runtime);
       if (resumedSession) {
@@ -51658,7 +51764,12 @@ export function createAgentChatService(args: {
   };
 
   /** Push the chat's model and approval mode to Muse when they differ from what it has. */
-  const applyMuseSessionSettings = async (managed: ManagedChatSession, runtime: MuseRuntime): Promise<void> => {
+  const applyMuseSessionSettings = async (
+    managed: ManagedChatSession,
+    runtime: MuseRuntime,
+    /** The mode a just-resumed session says it runs in; the chat's own is still sent over it. */
+    resumedApproval: AgentChatMusePermissionMode | null = null,
+  ): Promise<void> => {
     const desiredModel = museModelIdFor(managed.session);
     if (desiredModel && desiredModel !== runtime.appliedModelId) {
       try {
@@ -51683,6 +51794,12 @@ export function createAgentChatService(args: {
         await runtime.host.command("session/setApprovalMode", { sessionId: runtime.museSessionId, mode: desiredApproval });
         runtime.appliedApprovalMode = desiredApproval;
       } catch (error) {
+        const kept = runtime.appliedApprovalMode ?? resumedApproval;
+        if (kept && isMuseApprovalModeCeiling(error)) {
+          runtime.appliedApprovalMode = kept;
+          if (kept !== desiredApproval) adoptMuseApprovalCeiling(managed, kept, describeMuseError(error));
+          return;
+        }
         emitChatEvent(managed, {
           type: "system_notice",
           noticeKind: "warning",
@@ -111928,6 +112045,7 @@ export function createAgentChatService(args: {
         sessionId: sourceSessionId,
         sourceInstanceId,
         publicationCommandId: runtime.host.mintCommandId(),
+        ...museRewindMissingAssets(runtime.host.initializeResult),
         childSessionId,
         backgroundTasks: "keep",
         selection: match.candidate.selection,

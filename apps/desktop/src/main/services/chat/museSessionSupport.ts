@@ -26,6 +26,7 @@ import type {
 } from "@muse-code/sdk/dist/src/msp.js";
 import { buildAcpPromptBlocks, type AcpResolvedAttachment } from "./acpHost/acpPromptBlocks";
 import { chooseProviderOption, museProviderOptions, pickedOptionCandidates } from "../../../shared/providerOptionChooser";
+import { isRecord } from "../shared/utils";
 
 const MUSE_REASONING_EFFORTS: readonly ReasoningEffort[] = [
   "none",
@@ -552,6 +553,18 @@ export function museDoneEvent(args: {
   };
 }
 
+/**
+ * The mode Muse runs a new session in when its permission profile does not
+ * allow the one DAEX asked for (`session/start` warning, experimental, 1.5.5).
+ */
+export function museApprovalModeCeiling(warnings: unknown): { mode: string; message: string | null } | null {
+  for (const warning of Array.isArray(warnings) ? warnings : []) {
+    if (!isRecord(warning) || warning.code !== "approval_mode_ceiling" || typeof warning.mode !== "string") continue;
+    return { mode: warning.mode, message: typeof warning.message === "string" ? warning.message : null };
+  }
+  return null;
+}
+
 /*
  * Muse's conversation rewind (MSP 1.4.25, ADR 50280 D7). The whole family is
  * experimental: a connection that did not opt into `experimentalApi` gets
@@ -577,7 +590,17 @@ export function museDoneEvent(args: {
 
 // Checked the experimental schemas and signed-out refusals on 1.4.28-R10562.1.
 // Its additional rewindAttach model, config and permission overrides are optional.
-const MUSE_REWIND_CHECKED_VERSIONS = ["1.4.25", "1.4.28"] as const;
+// 1.5.5-R11585.1 changed one thing, `missingInputAssets` (see below); a full
+// rewind ran on that build against a stand-in model.
+const MUSE_REWIND_CHECKED_VERSIONS = ["1.4.25", "1.4.28", "1.5.5"] as const;
+
+function museBuildIsOneOf(initialize: MuseServerInfo, versions: readonly string[]): boolean {
+  const version = typeof initialize?.serverInfo?.version === "string" ? initialize.serverInfo.version : "";
+  return versions.some((checked) =>
+    new RegExp(`(?:^|[^\\d.])${checked.replaceAll(".", "\\.")}(?![\\d])`, "u").test(version));
+}
+
+type MuseServerInfo = { serverInfo?: { version?: unknown } | null } | null | undefined;
 
 /**
  * True when the Muse host is a build whose experimental rewind DAEX checked.
@@ -585,10 +608,17 @@ const MUSE_REWIND_CHECKED_VERSIONS = ["1.4.25", "1.4.28"] as const;
  * so on another build (one DAEX fell forward to, or the person's own) DAEX
  * makes no experimental call. Read from the served `serverInfo.version`.
  */
-export function museRewindBuildChecked(initialize: { serverInfo?: { version?: unknown } | null } | null | undefined): boolean {
-  const version = typeof initialize?.serverInfo?.version === "string" ? initialize.serverInfo.version : "";
-  return MUSE_REWIND_CHECKED_VERSIONS.some((checked) =>
-    new RegExp(`(?:^|[^\\d.])${checked.replaceAll(".", "\\.")}(?![\\d])`, "u").test(version));
+export function museRewindBuildChecked(initialize: MuseServerInfo): boolean {
+  return museBuildIsOneOf(initialize, MUSE_REWIND_CHECKED_VERSIONS);
+}
+
+/**
+ * What `session/rewind` does when an image or file an earlier message carried
+ * is gone. 1.4.x always refused and does not know the member; 1.5.x goes ahead
+ * without it unless asked to `fail`, so DAEX asks for the refusal.
+ */
+export function museRewindMissingAssets(initialize: MuseServerInfo): { missingInputAssets?: "fail" } {
+  return museBuildIsOneOf(initialize, ["1.5.5"]) ? { missingInputAssets: "fail" } : {};
 }
 
 /** One rewind point: a user input Muse can rewind the conversation to. */

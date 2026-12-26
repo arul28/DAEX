@@ -566,7 +566,31 @@ These rules live in `sessionPermissionControls.ts` and run on every create
 path: a launch, the phone, a DAEX Cloud computer and the renderer's direct
 create.
 
-#### Muse rewind (1.4.25 and 1.4.28)
+#### Muse approvals and session end (1.5.5)
+
+- Muse's reviewer can take back an approval it already handed over
+  (`approval/reviewing` for an open card). DAEX closes that card and keeps the
+  approval open. When Muse asks again, with a reason, the card gets a new id
+  (`muse-approval:<id>:2`), because clients keep the first request and the
+  first receipt of an id. The `approval/request` server request can arrive
+  before the older `approval/reviewing` event; that event takes nothing back.
+- `session/start` can warn `approval_mode_ceiling`: the permission profile in
+  the person's Muse settings does not allow the mode DAEX asked for. The chat
+  takes the mode Muse runs, says so once, and does not ask for the refused one
+  again. A refused `session/setApprovalMode` with that reason does the same.
+- `session/closed` ends every turn still open, because no `turn/completed`
+  follows. `journalError` means Muse could not save its log. The next turn
+  starts a fresh host, which resumes the session.
+- Since 1.5.4 every tool call also streams a `toolCallArguments` item, a draft
+  of its arguments. The event mapper hides it.
+- More actions reach Muse's reviewer in auto-edit and auto: forced
+  `git checkout`/`git switch`, `git push --mirror`/`--prune`, and commands that
+  print a credential. The reviewer allows, refuses or asks. No Muse setting
+  turns these checks off one by one. Full access never asks. Muse's "Always
+  allow in this workspace: git checkout ..." choice, DAEX's "Allow bash for
+  this chat" button, saves a rule that covers the forced form too.
+
+#### Muse rewind (1.4.25, 1.4.28 and 1.5.5)
 
 - Muse's rewind is MSP-experimental, so the chat host's `initialize` sends
   `experimentalApi: true`; without it every `session/rewind*` call answers
@@ -577,10 +601,13 @@ create.
   DAEX-minted `childSessionId`, a `session/rewindRead` poll to phase `ready`,
   then `session/rewindAttach`. The chat moves to the child session on the same
   host; a failure after admission restarts the host on the old session.
+- 1.5.x would rewind past an image that is gone and put a marker in its place.
+  DAEX sends `missingInputAssets: "fail"`, so the rewind is refused, as on
+  1.4.x.
 - Muse rewinds the conversation only; files go back through DAEX's Git restore,
   as for Codex. Muse's experimental `skillProvider` needs its internal
   `MUSE_EXPERIMENTAL_SKILL_PROVIDER` gate, so DAEX does not offer it.
-- On resume or rewind, 1.4.28 can include a checkpoint summary of older
+- On resume or rewind, Muse (since 1.4.28) can include a checkpoint summary of older
   subagents. DAEX fills gaps in the roster from terminal records and ended
   workflows, without starting tasks or granting control of those children.
 
