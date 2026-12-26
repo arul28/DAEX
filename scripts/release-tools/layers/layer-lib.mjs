@@ -206,6 +206,11 @@ export function zstdPatch(baseTar, nextTar) {
   return { bytes, windowLog };
 }
 
+/** Same codec and framing on the release thread and its compression worker. */
+export function compressLayer({ tar, base }) {
+  return base ? zstdPatch(base, tar) : { bytes: zstdArchive(tar) };
+}
+
 export function zstdApplyPatch(baseTar, patch, windowLog) {
   return zlib.zstdDecompressSync(patch, {
     dictionary: baseTar,

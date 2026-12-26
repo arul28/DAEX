@@ -123,6 +123,7 @@ export function CtoWorkingLine({
             <div className="ade-cto-working-details">
               <ChatToolActivityDetails
                 entries={toolEntries}
+                live
                 onNavigateSuggestion={onNavigateSuggestion}
                 onInsertDraft={onInsertDraft}
                 onRevealChatTerminal={onRevealChatTerminal}

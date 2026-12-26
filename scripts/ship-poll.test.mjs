@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  fetchGraphqlChecks,
   formatText,
   normalizeRestChecks,
   parseArgs,
@@ -50,7 +51,7 @@ const CODERABBIT_REVIEW_BODY = [
 ].join("\n");
 
 const PUSHED_AT = "2026-10-05T17:30:00Z";
-const CI_PASS = { name: "ci-pass", state: "SUCCESS", bucket: "pass" };
+const CI_PASS = { name: "ci-pass", state: "SUCCESS", bucket: "pass", app: "github-actions", suiteId: 100 };
 const CI_PASS_FAILED = { name: "ci-pass", state: "FAILURE", bucket: "fail" };
 
 function poll(overrides = {}) {
@@ -163,6 +164,16 @@ test("routes the loop from every surface, never from CI alone", () => {
       "fix",
     ],
     ["a new head with no CI run or check yet is never merge-ready", { checks: [], workflowRuns: [] }, "wait"],
+    ["a skipped gate never proves success", { checks: [{ name: "ci-pass", state: "SKIPPED" }] }, "wait"],
+    ["a status with the same name cannot stand in for the job", {
+      checks: normalizeRestChecks([], [{context: "ci-pass", state: "success"}]),
+    }, "wait"],
+    ["an old suite cannot establish a new run's gate", {
+      checks: [{ ...CI_PASS, suiteId: 100 }], workflowRuns: [{ name: "CI", suiteId: 101, status: "completed", conclusion: "success" }],
+    }, "wait"],
+    ["a completed workflow without its gate is insufficient", {
+      checks: [], workflowRuns: [{ name: "CI", status: "completed", conclusion: "success" }],
+    }, "wait"],
     [
       "checks other than CI's (a bot, a docs deploy) are not evidence that CI ran",
       {
@@ -239,6 +250,87 @@ test("routes the loop from every surface, never from CI alone", () => {
   // The dispatch command is one shell word whatever the branch is called.
   const stacked = cases.find(([label]) => label.startsWith("a stacked PR"))[1];
   assert.equal(poll(stacked).ciDispatch, "gh workflow run ci.yml --ref 'fix(ci)-it'\\''s'");
+});
+
+test("the GraphQL fallback verifies the head, Actions app and CI suite across every page", () => {
+  const sha = "abc1234567";
+  const workflowRuns = [{ name: "CI", status: "completed", conclusion: "success", suiteId: 100 }];
+  const gate = {
+    __typename: "CheckRun", name: "ci-pass", id: 1, status: "COMPLETED", conclusion: "SUCCESS",
+    check_suite: { id: 100, app: { slug: "github-actions" } },
+  };
+  const status = { __typename: "StatusContext", context: "docs", state: "SUCCESS" };
+  function read(last, oid = sha, errors = []) {
+    const checks = fetchGraphqlChecks("o", "r", sha, workflowRuns, (_, args) => {
+      assert.ok(args.includes(`oid=${sha}`));
+      const first = !args.includes("after=next");
+      const contexts = {
+        pageInfo: { hasNextPage: first, endCursor: "next" },
+        nodes: first ? [status] : [last],
+      };
+      return JSON.stringify({ errors, data: { repository: { object: { oid, statusCheckRollup: { contexts } } } } });
+    });
+    return poll({ workflowRuns, checks });
+  }
+  assert.equal(read(gate).next, "merge");
+  assert.equal(read({ ...gate, check_suite: { ...gate.check_suite, id: 101 } }).next, "wait");
+  assert.equal(read({ ...gate, check_suite: { id: 100, app: { slug: "another-app" } } }).next, "wait");
+  assert.equal(read({ ...status, context: gate.name }).next, "wait");
+  assert.equal(read({ ...gate, status: "QUEUED", conclusion: null }).next, "wait");
+  assert.equal(read({ ...gate, conclusion: "FAILURE" }).next, "fix");
+  assert.throws(() => read(gate, "stale"), /verify the commit/);
+  assert.throws(() => read(gate, sha, [{ message: "incomplete" }]), /verify the commit/);
+});
+
+test("Greptile start notices wait, and only a verified optional review can supersede a lagging check", () => {
+  const user = { login: "greptile-apps[bot]" };
+  const start = { user, created_at: "2026-10-05T17:31:00Z", body: "Greptile is reviewing this PR" };
+  const review = { user, commit_id: "abc1234567", submitted_at: "2026-10-05T17:35:00Z", body: "Confidence Score: 5/5", state: "COMMENTED" };
+  assert.equal(poll({ issueComments: [start] }).next, "wait");
+  assert.equal(poll({ issueComments: [start], state: { lastPushAt: "2026-10-05T17:31:00.001Z" } }).next, "wait");
+  for (const bucket of ["fail", "cancel", "skipping"]) {
+    const blocked = poll({ requiredChecks: [CI_PASS, { name: "Greptile Review", bucket }] });
+    assert.equal(blocked.next, "fix");
+    assert.match(blocked.ciFailed[0].name, /Greptile Review/);
+  }
+  const preliminary = { ...review, body: start.body, submitted_at: start.created_at };
+  assert.equal(poll({ reviews: [preliminary] }).next, "wait");
+  assert.equal(poll({ reviews: [preliminary, review] }).next, "merge");
+  assert.equal(poll({ reviews: [{ ...preliminary, commit_id: "prior" }] }).next, "merge");
+  assert.equal(poll({ issueComments: [start], reviews: [review] }).next, "merge");
+  assert.equal(poll({ issueComments: [start], reviews: [{ ...review, body: start.body }] }).next, "wait");
+  assert.equal(poll({ issueComments: [start, { ...start, body: "Review limit reached", created_at: review.submitted_at }] }).next, "merge");
+  assert.equal(poll({ checks: [CI_PASS, { name: "Greptile Review", state: "FAILURE", bucket: "fail" }] }).next, "wait");
+  assert.equal(poll({ checks: [CI_PASS, { name: "Greptile Review", state: "FAILURE", bucket: "fail" }], requiredChecks: [] }).next, "wait");
+  const skipped = { name: "Greptile Review", state: "SKIPPED", bucket: "skipping" };
+  assert.equal(poll({ checks: [CI_PASS, skipped], requiredChecks: null }).next, "wait");
+  assert.equal(poll({ checks: [CI_PASS, skipped], requiredChecks: [] }).next, "merge");
+  assert.equal(poll({ checks: [CI_PASS, skipped], requiredChecks: [CI_PASS, skipped] }).next, "fix");
+  const [check] = normalizeRestChecks([{ app: { slug: "greptile-apps" }, name: "Greptile Review", started_at: start.created_at, status: "in_progress" }]);
+  const data = { checks: [CI_PASS, check], reviews: [review], requiredChecks: [CI_PASS], nowMs: Date.parse(review.submitted_at) + 60_000 };
+  assert.equal(poll({ ...data, nowMs: data.nowMs - 1 }).next, "wait");
+  assert.equal(poll(data).next, "merge");
+  assert.equal(poll({ ...data, requiredChecks: null }).next, "wait");
+  assert.equal(poll({ ...data, requiredChecks: [CI_PASS, check] }).next, "wait");
+  assert.equal(poll({ ...data, threads: [thread(81)] }).next, "fix");
+  const failed = { ...data, checks: [CI_PASS_FAILED, check] };
+  const interrupted = { ...data, checks: [{ ...CI_PASS, state: "CANCELLED", bucket: "cancel" }, check] };
+  for (const requiredChecks of [null, [], [CI_PASS_FAILED, check]]) {
+    assert.equal(poll({ ...failed, requiredChecks }).next, "wait");
+    assert.equal(poll({ ...interrupted, requiredChecks }).next, "wait");
+  }
+  assert.equal(poll({ ...failed, requiredChecks: [CI_PASS_FAILED] }).next, "fix");
+  assert.equal(poll({ ...interrupted, requiredChecks: [interrupted.checks[0]] }).next, "rerun");
+  assert.equal(poll({ ...data, reviews: [{ ...review, commit_id: "older" }] }).next, "wait");
+  assert.equal(poll({ ...data, checks: [CI_PASS, { ...check, startedAt: "2026-10-05T17:40:00Z" }] }).next, "wait");
+  const sha = "a".repeat(40);
+  const pr = { state: "OPEN", headRefOid: sha, baseRefName: "main",
+    body: `<!-- greptile_comment --><!-- greptile_confidence_score:5 -->Last reviewed commit: [subject](https://github.com/o/r/commit/${sha})<!-- /greptile_comment -->` };
+  assert.equal(poll({ ...data, pr, reviews: [] }).next, "wait");
+  for (const body of ["", start.body + "\nConfidence Score: 5/5", "Confidence Score: 4/5"]) {
+    assert.equal(poll({ ...data, pr, reviews: [{ ...review, body, commit_id: sha }] }).next, "wait");
+  }
+  assert.equal(poll({ ...data, pr, reviews: [{ ...review, commit_id: sha }] }).next, "merge");
 });
 
 test("a cancelled or timed-out job is reported apart from failures, with one rerun command per run", () => {

@@ -1,4 +1,4 @@
-import { APPLE_PLAN_CARD_METADATA_KEY, APPLE_PLAN_CLOSED_ANSWER_KEY, APPLE_PLAN_REPLACED, readApplePlanCard } from "../../../shared/applePlan";
+import { APPLE_PLAN_CLOSED_ANSWER_KEY, APPLE_PLAN_REPLACED, readApplePlanCard } from "../../../shared/applePlan";
 import { DAEX_ENV_MIRROR_KEY, applyDaexEnvAliases, daexEnvCopies, withDaexEnvAliases } from "../../../shared/envAliases";
 import {
   buildMirroredChildPendingRequest,
@@ -235,6 +235,7 @@ import {
 import { readClaudeWorkflowAgentMessages } from "./claudeWorkflowTranscript";
 import { readClaudeTeamBoard } from "./teamBoard/claudeTeamBoard";
 import { decodeTeamBoardCursor } from "./teamBoard/teamBoardTail";
+import { asksForDevinComputer } from "./acpHost/devinComputerUse";
 import { antigravitySwarmMemberIds, readAntigravitySwarmBoard } from "./acpHost/acpDialects/antigravitySwarmBoard";
 import { readPendingInputRequest } from "../../../shared/pendingInputRequest";
 import { answerAfterRestartMessage, isQuestionShapedPendingInput, pendingInputIsLatestWork, pickedOptionsAllow, readPendingInputRecord } from "./pendingInputRecovery";
@@ -1357,6 +1358,7 @@ import { describePendingInputForAgent, pendingInputIsAnswerable, pendingInputIte
 import {
   applyPendingInputEvent,
   pendingInputEnvelopeOutlivesTurnStart,
+  pendingInputRequestOutlivesItsTurn,
   resolvePreWindowUnresolvedApprovals,
   retainUnresolvedApprovalRequests,
   unresolvedApprovalRequestEnvelopes,
@@ -2114,6 +2116,7 @@ import {
   acpInlineMedia,
   acpModelRefusal,
   acpSessionGrantFor,
+  isComputerControlGrant,
   acpCallNamesMcpTool,
   acpOwnToolReads,
   acpToolCallOnlyReads,
@@ -4307,6 +4310,8 @@ type CodexRuntime = {
   commandOutputByItemId: Map<string, string>;
   commandOutputStorageClosedItemIds: Set<string>;
   fileDeltaByItemId: Map<string, string>;
+  /** Each MCP call that runs, so its progress names the tool as its row does. */
+  mcpCallByItemId: Map<string, { tool: string; mcp: AgentChatMcpToolSource }>;
   fileChangesByItemId: Map<string, CodexFileChanges>;
   planTextByItemId: Map<string, string>;
   manualCompactionItemIds: Set<string>;
@@ -6178,17 +6183,6 @@ function hasOpenQuestion(managed: ManagedChatSession | null | undefined): boolea
 }
 
 /**
- * A card that stays open after the turn that raised it completes: an Apple
- * plan card (`daex apple plan --ask`) or a scout's "Buy this?" card waits for
- * the person while the agent ends its turn, and the person's answer arrives as
- * a message that wakes it.
- */
-function cardOutlivesTurn(request: PendingInputRequest | null | undefined): boolean {
-  const card = request?.providerMetadata?.[APPLE_PLAN_CARD_METADATA_KEY];
-  return Boolean(card && typeof card === "object") || request?.providerMetadata?.[PURCHASE_CARD_METADATA_KEY] === true;
-}
-
-/**
  * "Where should iPhone work run?": it holds one kind of work, not the chat.
  * It is the person's, not the turn's, so Stop, a failed turn, a closed runtime
  * or a new turn leave it open; only an answer, a newer card or the chat's own
@@ -7578,6 +7572,8 @@ type ManagedChatSession = {
     delta: string;
     timer: NodeJS.Timeout | null;
   } | null;
+  /** What each running tool last said about its progress, by item, not yet sent (`queueToolProgress`). */
+  bufferedToolProgress?: { byItemId: Map<string, ToolProgressEvent>; timer: NodeJS.Timeout } | null;
   previewTextBuffer: {
     text: string;
     messageId?: string;
@@ -8293,6 +8289,10 @@ const CLAUDE_POST_TOOL_HOOK_SKIPPED_TOOLS: ReadonlySet<string> = new Set(["WebFe
 const CLAUDE_POST_TOOL_HOOK_MATCHER = `^(?!${[...CLAUDE_POST_TOOL_HOOK_SKIPPED_TOOLS].map((tool) => `${tool}$`).join("|")}).*`;
 const CLAUDE_TOOL_OUTPUT_TRIM_PREVIEW_CHARS = 24 * 1024;
 const BUFFERED_TEXT_FLUSH_MS = 100;
+/** A tool's progress is read by a person: two new lines a second is plenty. */
+const TOOL_PROGRESS_FLUSH_MS = 500;
+type ToolProgressEvent = Extract<AgentChatEvent, { type: "tool_result" }> & { progress: true };
+const isToolProgressEvent = (event: AgentChatEvent): event is ToolProgressEvent => event.type === "tool_result" && event.progress === true;
 /**
  * A Codex command's joined output goes out early at this size, so one fast
  * burst does not become one very large event before the 100 ms clock fires.
@@ -8924,8 +8924,6 @@ const CODEX_REASONING_EFFORTS: Array<{ effort: string; description: string }> = 
 
 const QUIET_CODEX_NOTIFICATION_METHODS = new Set([
   "item/commandExecution/terminalInteraction",
-  // Counts as the turn's activity (`isCodexUsefulProgressNotification`); its text is not shown.
-  "item/mcpToolCall/progress",
   "remoteControl/status/changed",
   "thread/archived",
   // Codex 0.164 sends its durable read receipt after every turn; ADE keeps its own unread state.
@@ -19410,6 +19408,10 @@ export function createAgentChatService(args: {
       },
       endProviderProcess: (managed) => {
         teardownRuntime(managed, "restart", { backgroundLossCause: "explicit_restart" });
+        // The person restarted the agent: it asks again before it controls this computer.
+        for (const key of managed.sessionApprovalGrants ?? []) {
+          if (isComputerControlGrant(key)) managed.sessionApprovalGrants?.delete(key);
+        }
         if (managed.session.status === "active") markSessionIdleWithFreshCache(managed);
       },
       resumeLastRequest: async (managed) => {
@@ -34971,8 +34973,34 @@ export function createAgentChatService(args: {
     );
   };
 
-  /** Sends the buffered command output now. Safe to call with nothing buffered. */
+  /** Sends the buffered tool progress now. Safe to call with nothing buffered. */
+  const flushBufferedToolProgress = (managed: ManagedChatSession): void => {
+    const buffered = managed.bufferedToolProgress;
+    if (!buffered) return;
+    clearTimeout(buffered.timer);
+    // Cleared first: the emit below re-enters this through `flushBufferedCommandOutput`.
+    managed.bufferedToolProgress = null;
+    if (managed.deleted) return;
+    for (const event of buffered.byItemId.values()) emitLiveOnlyChatEvent(managed, event);
+  };
+
+  /**
+   * How far a running tool is. A tool can say it many times a second and only
+   * the last word counts, so each tool sends at most one line per
+   * `TOOL_PROGRESS_FLUSH_MS`. Any other event of the session flushes it first,
+   * so a tool's progress never follows its result.
+   */
+  const queueToolProgress = (managed: ManagedChatSession, event: ToolProgressEvent): void => {
+    managed.bufferedToolProgress ??= {
+      byItemId: new Map(),
+      timer: setTimeout(() => flushBufferedToolProgress(managed), TOOL_PROGRESS_FLUSH_MS),
+    };
+    managed.bufferedToolProgress.byItemId.set(event.logicalItemId ?? event.itemId, event);
+  };
+
+  /** Sends the buffered tool progress and command output now. Safe to call with nothing buffered. */
   const flushBufferedCommandOutput = (managed: ManagedChatSession): void => {
+    flushBufferedToolProgress(managed);
     const buffered = managed.bufferedCommandOutput;
     if (!buffered) return;
     if (buffered.timer) clearTimeout(buffered.timer);
@@ -35528,6 +35556,10 @@ export function createAgentChatService(args: {
     // A draft warmup has no chat to show an event in, and an event would put
     // an empty chat in every client's list.
     if (managed.draftWarm) return;
+    if (isToolProgressEvent(event)) {
+      queueToolProgress(managed, event);
+      return;
+    }
     if (event.type === "done" && !options.alreadyWritten) {
       if (storageOwed.isMarked()) {
         endTurnWithoutDrive(managed, event, options);
@@ -40437,7 +40469,7 @@ export function createAgentChatService(args: {
       if (options.planApprovals === "retain-waiters") {
         for (const [itemId, pending] of [...managed.localPendingInputs]) {
           if (pending.request.source !== "codex" && pending.request.source !== "ade") continue;
-          if (cardOutlivesTurn(pending.request)) continue;
+          if (pendingInputRequestOutlivesItsTurn(pending.request)) continue;
           cancelLocalPendingInput(managed, itemId);
         }
       } else {
@@ -48915,8 +48947,11 @@ export function createAgentChatService(args: {
     // `matchAcpDaexOwnMcpTool` strictly refuses file locations, shell commands,
     // and third-party servers.
     const hostPolicy = managed.session.permissionPolicy ?? null;
+    // Control of the person's screen, mouse and keyboard: only the person
+    // allows it, in every mode. A host policy can still refuse it.
+    const onlyPersonAllows = asksForDevinComputer(pending.toolCall);
     // With a host policy also when the tool says that it reads: a server says that itself.
-    const daexOwnMcp = matchAcpDaexOwnMcpTool(pending.toolCall, { orReads: hostPolicy !== null });
+    const daexOwnMcp = onlyPersonAllows ? null : matchAcpDaexOwnMcpTool(pending.toolCall, { orReads: hostPolicy !== null });
     let hostPolicyRequiresAsk = false;
     // The chat's mode now, or the one its runtime opened with.
     const readOnlyPosture = runtime.permissionMode === "plan"
@@ -48988,7 +49023,7 @@ export function createAgentChatService(args: {
         planMode: readOnlyPosture,
         reads: () => acpOwnToolReads(runtime.provider, pending.toolCall) || shellCallOnlyReads(),
       });
-      if (answeredByPolicy(hostPolicy, verdict)) return;
+      if (answeredByPolicy(hostPolicy, onlyPersonAllows && verdict === "allow" ? "ask" : verdict)) return;
       hostPolicyRequiresAsk = true;
     }
 
@@ -48999,6 +49034,7 @@ export function createAgentChatService(args: {
     // the host wins.
     if (
       !hostPolicyRequiresAsk
+      && !onlyPersonAllows
       && readOnlyPosture
       && !permissionPolicyDeniesByFallback(managed.session)
       && shellCallOnlyReads()
@@ -49016,7 +49052,7 @@ export function createAgentChatService(args: {
     // before this hide those cards (`autoApproved` in chatTranscriptRows.ts).
     // Only an allow is ever sent; a request that offers none still shows its card.
     // A plan is always shown, as Claude's is in a Bypass chat: it is there to be read.
-    if (!hostPolicyRequiresAsk && !plan) {
+    if (!hostPolicyRequiresAsk && !plan && !onlyPersonAllows) {
       const autoAllow = fullAccessAutoAllow(managed, acpProviderOptions(pending), { acpRuntime: runtime });
       if (autoAllow) {
         pending.select(autoAllow.id);
@@ -55518,6 +55554,7 @@ export function createAgentChatService(args: {
     runtime.commandOutputByItemId.clear();
     runtime.commandOutputStorageClosedItemIds.clear();
     runtime.fileDeltaByItemId.clear();
+    runtime.mcpCallByItemId.clear();
     runtime.fileChangesByItemId.clear();
     runtime.webSearchActionsByItemId.clear();
     runtime.agentMessageScopeByTurn.clear();
@@ -58586,6 +58623,8 @@ export function createAgentChatService(args: {
       const mcp = normalizeCodexMcpToolSource(item);
       const label = `${mcp.server}:${mcp.tool}`;
       if (eventKind === "started") {
+        runtime.mcpCallByItemId.set(itemId, { tool: label, mcp });
+        evictOldestEntries(runtime.mcpCallByItemId, MAX_SESSION_MAP_ENTRIES);
         emitChatEvent(managed, {
           type: "activity",
           activity: "tool_calling",
@@ -58602,6 +58641,7 @@ export function createAgentChatService(args: {
         });
       }
       if (eventKind === "completed") {
+        runtime.mcpCallByItemId.delete(itemId);
         const failed = String(item.status ?? "completed") === "failed" || item.error != null;
         const resourceLinks = failed ? [] : parseMcpResultResourceLinks(item.result);
         emitChatEvent(managed, {
@@ -60513,6 +60553,18 @@ export function createAgentChatService(args: {
       return;
     }
 
+    if (method === "item/mcpToolCall/progress") {
+      const itemId = stringOrNull(params.itemId);
+      const message = stringOrNull(params.message);
+      const call = itemId ? runtime.mcpCallByItemId.get(itemId) : undefined;
+      // No call: it ended already, or its row is not in this chat.
+      if (itemId && message && call) {
+        const turnId = turnIdFromParams ?? runtime.itemTurnIdByItemId.get(itemId) ?? runtime.activeTurnId ?? undefined;
+        emitChatEvent(managed, { type: "tool_result", ...call, result: message, progress: true, itemId, turnId, status: "running" });
+      }
+      return;
+    }
+
     if (method === "item/commandExecution/outputDelta") {
       const itemId = String((params.itemId as string | undefined) ?? randomUUID());
       const delta = String((params.delta as string | undefined) ?? "");
@@ -60629,6 +60681,7 @@ export function createAgentChatService(args: {
       runtime.commandOutputByItemId.clear();
       runtime.commandOutputStorageClosedItemIds.clear();
       runtime.fileDeltaByItemId.clear();
+      runtime.mcpCallByItemId.clear();
       runtime.fileChangesByItemId.clear();
       runtime.webSearchActionsByItemId.clear();
       runtime.agentMessageScopeByTurn.clear();
@@ -61693,6 +61746,7 @@ export function createAgentChatService(args: {
       commandOutputByItemId: new Map<string, string>(),
       commandOutputStorageClosedItemIds: new Set<string>(),
       fileDeltaByItemId: new Map<string, string>(),
+      mcpCallByItemId: new Map(),
       fileChangesByItemId: new Map<string, CodexFileChanges>(),
       planTextByItemId: new Map<string, string>(),
       manualCompactionItemIds: new Set<string>(),
@@ -68575,7 +68629,8 @@ export function createAgentChatService(args: {
   ): request is PendingInputRequest => Boolean(
     request
     && typeof request === "object"
-    && request.blocking !== false
+    // A device question lets the child go on, but the person must still answer it.
+    && (request.blocking !== false || isDevicePickCard(request))
     && (pendingInputIsAnswerable(request) || request.kind === "approval" || request.kind === "plan_approval"),
   );
 
@@ -69379,7 +69434,7 @@ export function createAgentChatService(args: {
     const textAt = (at: { link: string; machine: string }) => [
       `Your subagent "${childTitle}" (${child.session.id}) on ${at.machine} is waiting on the user: ${what}.`,
       `The card is in that chat: [Open "${childTitle}"](${at.link}).`,
-      cardOutlivesTurn(request)
+      pendingInputRequestOutlivesItsTurn(request)
         ? "Only the user can answer this card; an agent cannot answer or decline it. The subagent ended its turn to wait and picks up again on its own once they answer."
         : "Only the user can answer this card; an agent cannot answer or decline it. The subagent is paused on it and continues on its own once they answer.",
       "Do not start another chat for the same work. Tell the user (include the link) if it is urgent, then carry on with other work.",
@@ -79193,6 +79248,7 @@ export function createAgentChatService(args: {
       managed.runtime.commandOutputByItemId.clear();
       managed.runtime.commandOutputStorageClosedItemIds.clear();
       managed.runtime.fileDeltaByItemId.clear();
+      managed.runtime.mcpCallByItemId.clear();
       managed.runtime.fileChangesByItemId.clear();
       managed.runtime.webSearchActionsByItemId.clear();
       managed.runtime.agentMessageScopeByTurn.clear();

@@ -854,6 +854,30 @@ describe("createAgentChatService", () => {
       expect(Buffer.byteLength(historyEvent.event.output, "utf8")).toBeLessThan(20 * 1024);
     });
 
+    it("shows a running tool's progress live, last line only, never stored and never after its result", async () => {
+      const events: AgentChatEventEnvelope[] = [];
+      const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+      const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.5" });
+      await service.sendMessage({ sessionId: session.id, text: "Export the issues." }, { awaitDispatch: true });
+      await vi.waitFor(() => expect(events.some(({ event }) => event.type === "status" && event.turnId === "turn-1")).toBe(true));
+
+      const item = { type: "mcpToolCall", id: "mcp-1", server: "linear", tool: "export_issues", arguments: {} };
+      const emit = (method: string, params: Record<string, unknown>) => mockState.emitCodexPayload({ jsonrpc: "2.0", method, params: { turnId: "turn-1", ...params } });
+      const say = (message: string) => emit("item/mcpToolCall/progress", { itemId: "mcp-1", message });
+      const results = (from: AgentChatEventEnvelope[]) => from.flatMap(({ event }) => event.type === "tool_result" ? [[event.tool, event.status, event.result]] : []);
+      emit("item/started", { item: { ...item, status: "inProgress" } });
+      say("Exported 10 of 400");
+      say("Exported 120 of 400");
+      await vi.waitFor(() => expect(results(events)).toEqual([["linear:export_issues", "running", "Exported 120 of 400"]]));
+      say("Exported 400 of 400");
+      emit("item/completed", { item: { ...item, status: "completed", result: "issues.csv" } });
+      say("Too late");
+      await vi.waitFor(() => expect(results(events).at(-1)).toEqual(["linear:export_issues", "completed", "issues.csv"]));
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(results(events).slice(1)).toEqual([["linear:export_issues", "running", "Exported 400 of 400"], ["linear:export_issues", "completed", "issues.csv"]]);
+      expect(results((await service.getChatEventHistory(session.id)).events)).toEqual([["linear:export_issues", "completed", "issues.csv"]]);
+    });
+
     it("joins Codex command output deltas in order and bounds the stored copy", async () => {
       const events: AgentChatEventEnvelope[] = [];
       const { service } = createService({

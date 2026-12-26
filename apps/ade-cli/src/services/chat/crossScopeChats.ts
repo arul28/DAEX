@@ -72,6 +72,7 @@ import {
   type TerminalWatchSummary,
 } from "../../../../desktop/src/shared/terminalWatch";
 import { sanitizeAnswersForTranscript } from "../../../../desktop/src/shared/pendingInputAnswers";
+import { pendingInputRequestOutlivesItsTurn } from "../../../../desktop/src/shared/chatPendingInputRetention";
 import { createFileVersionTracker, setAsideCorruptFile, writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
 import { withSyncFileLock } from "../../../../desktop/src/main/services/state/syncFileLock";
 import { resolveReadableHistoryPath } from "../../../../desktop/src/main/services/storage/historyCompression";
@@ -3692,7 +3693,8 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
    * Closes mirrored cards of a remote child:
    * - Explicit answer (`options.childItemId`): closes that exact card regardless of `childTurnId`.
    * - Turn completion (`!options.childItemId`): closes cards when any of:
-   *   1. `endedTurnId` or `open.childTurnId` is absent, or `open.childTurnId === endedTurnId`;
+   *   1. `endedTurnId` or `open.childTurnId` is absent, or `open.childTurnId === endedTurnId`, and the
+   *      card is not one that waits past its own turn ("Where should iPhone work run?");
    *   2. `pendingAnsweredMirroredCards.has(key)` (the parent already answered this card into `"pending"`,
    *      so any subsequent child turn completion closes it even on a new turn ID after restart/sleep);
    *   3. `open` has gone unrefreshed past `STALE_REMOTE_CARD_MS` (longer than the child's repeat-open
@@ -3720,7 +3722,8 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       if (!open.childMachineKey || open.parentSessionId !== parentSessionId || open.childSessionId !== childSessionId) continue;
       if (targetItemId) {
         if (open.childItemId !== targetItemId) continue;
-      } else if (endedTurnId && open.childTurnId && open.childTurnId !== endedTurnId) {
+      } else if (pendingInputRequestOutlivesItsTurn(open.request)
+        || (endedTurnId && open.childTurnId && open.childTurnId !== endedTurnId)) {
         const staleCard = at - open.lastSeenAt > STALE_REMOTE_CARD_MS
           && (wakeQueuedAt === null || wakeQueuedAt >= open.openedAt);
         if (!pendingAnsweredMirroredCards.has(key) && !staleCard) continue;

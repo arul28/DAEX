@@ -70,6 +70,12 @@
  * error on a prompt. New: it advertises and answers `session/close`, which ADE
  * now uses (`closeStyle: "close_request"`, rule 2).
  *
+ * 3000.18.13 (Linux x64, signed in, 2026-12-26) has a `computer` tool that
+ * controls the person's screen, mouse and keyboard, and runs it with no question
+ * in `bypass`. DAEX starts Devin with a config that makes it ask each time
+ * (`ai/devinAskFirstConfig.ts`), and answers that request itself in no mode
+ * (`devinComputerUse.ts`).
+ *
  * Unverified and left alone: `session/prompt` beyond the auth error, usage,
  * compaction, closing a busy session, and `authenticate`.
  */
@@ -98,6 +104,8 @@ import {
 } from "./shared";
 import { readDevinAccount } from "./acpAccounts";
 import { getApiCredentialKey } from "../../../ai/apiKeyStore";
+import { devinAskFirstArgs } from "../../../ai/devinAskFirstConfig";
+import { completeDevinComputerCall, isDevinComputerCall } from "../devinComputerUse";
 import { DEVIN_IN_PROCESS_ARGS, resolveDevinCliModelForLaunch } from "../../../../../shared/cliLaunch";
 import { isAgentChatDevinPermissionMode } from "../../../../../shared/types/chat";
 import { devinChatPermissionMode, devinPermissionModeFromAcpPermissionMode } from "../../../../../shared/modelPermissions";
@@ -341,7 +349,14 @@ function buildSpawnPlan(context: AcpSpawnContext): AcpSpawnPlan {
   // CLI accepts the same fuzzy family names ADE's registry rows carry.
   const model = resolveDevinCliModelForLaunch(context.modelId);
   // In-process, so this spawn's key and model apply and closing it ends its sessions (rule 8).
-  const args = ["acp", ...DEVIN_IN_PROCESS_ARGS, ...(model ? ["--model", model] : [])];
+  // The config that makes Devin ask before it controls the computer. Throws
+  // when it cannot be written, so no Devin starts without the rule.
+  const args = [
+    ...devinAskFirstArgs(context.baseEnv),
+    "acp",
+    ...DEVIN_IN_PROCESS_ARGS,
+    ...(model ? ["--model", model] : []),
+  ];
   return {
     command: context.binaryPath,
     args,
@@ -431,6 +446,7 @@ export const devinDialect = defineAcpDialect({
   },
 
   normalizeSessionUpdate: normalizeDevinSessionUpdate,
+  permissionCall: { reads: isDevinComputerCall, complete: completeDevinComputerCall },
 
   degradationNotes: [
     "Devin CLI does not yet expose account Knowledge, Playbooks, or Secrets to local sessions.",
