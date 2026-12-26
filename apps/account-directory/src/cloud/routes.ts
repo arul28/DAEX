@@ -1,6 +1,6 @@
 import { BRAND } from "../../../desktop/src/shared/brand";
 import { tightUnverifiedCreates, unverifiedLimit } from "./unverifiedBackstop";
-import { adsOnHere, countStoredFirstProof, firstMessageRoom, freeSmallWayOut, messageTurnIds, nextProofDayAt, noRoomOf, noteActivityReport, noteOutsideAgentWork, proofDayFull, readWakePrice, syncComputerPrice, wakeRateMilli, type ProofAnswer } from "./adPrice";
+import { adsOnHere, countStoredFirstProof, firstMessageRoom, freeSmallWayOut, messageTurnIds, newComputerFullRateMilli, nextProofDayAt, noRoomOf, noteActivityReport, noteOutsideAgentWork, proofDayFull, readWakePrice, syncComputerPrice, wakeRateMilli, type ProofAnswer } from "./adPrice";
 import { firstMessageRate, proofIds, proveWakeMessage } from "./adProof";
 import { authenticate } from "../callerToken";
 import { accountTokenStaleResponse, refuseSignedOutMachine } from "../machineGrants";
@@ -1076,7 +1076,7 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
   const count = accountComputerCountSql("?", { moveFrom: args.moveFromInstanceId, cutoff, hideMacs });
   // Free's Small uses hours while the account shows no sponsored cards (`gravity.ts` `smallUsesNoHours`).
   const rate = args.adPrice ? args.adPrice.rates.adMilli
-    : args.size.tier === "small" ? rateMilliFor(args.size, await smallUsesNoHours(env, account)) : args.size.multiplierMilli;
+    : args.size.tier === "small" ? rateMilliFor(args.size, await smallUsesNoHours(env, account)) : await newComputerFullRateMilli(env as GravityEnv, account.user_id, args.size);
   // One live computer per bot, in this same write: a bot's own create is refused when another holds the bot (a
   // move leaves its source out); a legacy CTO home's create goes ahead and records no bot then (`botComputers.ts`).
   const botId = args.bot?.botId ?? null;

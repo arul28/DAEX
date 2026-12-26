@@ -20,12 +20,13 @@ import {
   type CloudIgnoredFiles,
 } from "./contract";
 import { sendCloudEmail } from "./email";
-import { computerJobBusy, computersInJobs, notInJobSql, notUpdatingSql, unclaimComputerDelete } from "./jobs";
+import { computerJobBusy, computersInJobs, deleteClaimCutoff, notDeletingSql, notInJobSql, notUpdatingSql, unclaimComputerDelete } from "./jobs";
 import { isCloudBlocked, notBlockedSql } from "./blocks";
 import { laneFactsOf, laneFactsOfRow, mergeLaneFacts, namesLane } from "./lanesWithoutComputer";
+import { borrowerPhrase, borrowingChatTitle } from "./runnerComputers";
 import { cloudSizeFor, isRestingStatus, tierOf } from "./plans";
 import { BACKUP_NEVER_SAVED_CODE, BACKUP_STATE_CODES, deleteClaimedComputer, saveBeforeDelete } from "./planCleanup";
-import { CloudProviderError, type CloudProvider } from "./provider";
+import { CloudProviderError, isGoneError, type CloudProvider } from "./provider";
 import {
   groupByUser,
   hydrateUpstreamCredits,
@@ -175,7 +176,7 @@ const EMAIL_RETRY_MAX_MS = 6 * HOUR;
 /** A run that died left its claim; it stops counting after this long. */
 const CLAIM_STALE_MS = 20 * MINUTE;
 /** No run holds the delete (one older than `CLAIM_STALE_MS` died): binds the stale cutoff. */
-const NOT_DELETING_SQL = "(idle_deleting_at is null or idle_deleting_at < ?)";
+const NOT_DELETING_SQL = notDeletingSql("cloud_computers");
 /** Save-and-delete runs one tick starts (each can take minutes on the computer). */
 const SAVES_PER_TICK = 3;
 /**
@@ -410,13 +411,24 @@ const botNameOf = (computer: Pick<ComputerRow, "name">): string | null => {
   return name && name !== BRAND.BOT_NOUN ? name : null;
 };
 
-const labelOf = (computer: Pick<ComputerRow, "lane_name" | "name"> & Partial<Pick<ComputerRow, "bot_id" | "runner_chat_id">>): string => {
+/** "DAEX Cloud Mac used by "Fix the login"": a borrowed computer, by the chat that borrowed it. */
+const borrowedLabel = (computer: Partial<Pick<ComputerRow, "runner_chat_title" | "runner_project_origin" | "type">>): string =>
+  `${BRAND.CLOUD_NAME} ${computer.type === "mac" ? "Mac" : "computer"} used by ${borrowerPhrase(computer.runner_chat_title, computer.runner_project_origin)}`;
+
+/** Before an email names a borrowed computer: the title of its chat, on the row. */
+async function withBorrowerTitle(env: CloudEnv, computer: ComputerRow): Promise<void> {
+  if (computer.runner_chat_id && computer.runner_chat_title === undefined) {
+    computer.runner_chat_title = await borrowingChatTitle(env, computer.user_id, computer.runner_chat_id);
+  }
+}
+
+const labelOf = (computer: Pick<ComputerRow, "lane_name" | "name"> & Partial<Pick<ComputerRow, "bot_id" | "runner_chat_id" | "runner_chat_title" | "runner_project_origin" | "type">>): string => {
   if (computer.bot_id) {
     const botName = botNameOf(computer);
     return `The ${BRAND.CLOUD_NAME} computer for your ${BRAND.BOT_NOUN}${botName ? ` ${botName}` : ""}`;
   }
   if (computer.runner_chat_id) {
-    return `Your borrowed ${BRAND.CLOUD_NAME} runner`;
+    return `The ${borrowedLabel(computer)}`;
   }
   return computer.lane_name ? `The computer for ${computer.lane_name}` : computer.name ? `${computer.name}` : "A DAEX Cloud computer";
 };
@@ -478,6 +490,7 @@ export function idleHeldEmail(computer: ComputerRow, reason: string, retryAt: nu
   const words = idleHeldWords({
     laneName: computer.lane_name,
     name: computer.name,
+    ...(computer.runner_chat_id ? { borrowed: `the ${borrowedLabel(computer)}` } : {}),
     branch: computer.lane_branch,
     idleDays: rule.days,
     ...(rule.usualDays != null ? { usualDays: rule.usualDays } : {}),
@@ -649,6 +662,7 @@ async function emailAgain(env: CloudEnv, waitUntil: CloudWaitUntil, account: Acc
  */
 async function sendWarning(env: CloudEnv, waitUntil: CloudWaitUntil, account: AccountRow, computer: ComputerRow, state: IdleState, now: number): Promise<boolean> {
   const first = computer.idle_emailed_at == null;
+  await withBorrowerTitle(env, computer);
   const key = `idle-${computer.instance_id}-${computer.idle_warned_at}-${computer.idle_emailed_at ?? 0}`;
   const result = await sendStepEmail(env, waitUntil, account, computer, first ? "warning" : "follow_up", idleWarningEmail(computer, state, now), now, key);
   if (result === "failed") return false;
@@ -769,12 +783,13 @@ async function clearMovedPast(env: CloudEnv, waitUntil: CloudWaitUntil, now: num
  */
 export async function runIdleCleanup(env: CloudEnv, provider: CloudProvider, now = Date.now(), waitUntil?: CloudWaitUntil): Promise<void> {
   await clearMovedPast(env, waitUntil, now);
-  // A computer with a wake booked that counts as use is in use until it fires.
+  // A computer with a wake booked that counts as use is in use until it fires. One with a delete on its way may be
+  // gone already, only its row still open: it gets no warning and no second delete.
   const candidates = ((await env.DB.prepare(`
     select * from cloud_computers c
     where c.deleted_at is null and c.awake_since is null and ${lastUseSql("c")} <= ?
-      and not ${bookedWakeOf("c", now)}
-  `).bind(now - MIN_IDLE_TO_WARN_MS).all<ComputerRow>()).results ?? []).filter((computer) => !isPendingId(computer.instance_id));
+      and not ${bookedWakeOf("c", now)} and ${notDeletingSql("c")}
+  `).bind(now - MIN_IDLE_TO_WARN_MS, deleteClaimCutoff(now)).all<ComputerRow>()).results ?? []).filter((computer) => !isPendingId(computer.instance_id));
   if (candidates.length === 0) return;
   // A scout's computer is named as one in its emails (`labelOf`), and one only timers woke has its clock from before them.
   await Promise.all([withBotLinks(env, candidates), withEventWakes(env, candidates, now), withEmailTries(env, candidates), withTimerIdle(env, candidates)]);
@@ -865,6 +880,7 @@ async function freshDue(env: CloudEnv, instanceId: string, now: number): Promise
     withEventWakes(env, [computer], now),
   ]);
   // A move, a copy, a free or a resize may have begun since the tick read them.
+  if ((computer.idle_deleting_at ?? 0) >= deleteClaimCutoff(now)) return null;
   if (computer.disk_reserved_at != null || inMoveOrUpdate(computer, movingSourcesOf(ownedRows)) || await computerJobBusy(env, instanceId)) return null;
   const state = idleStateOf(computer, account, liveUsedMilli(account, ownedRows, now), now, scheduled);
   if (!state?.saveDue) return null;
@@ -879,8 +895,8 @@ const unclaimSave = (env: CloudEnv, instanceId: string, now: number): Promise<un
 async function claimSave(env: CloudEnv, instanceId: string, now: number): Promise<Fresh | null> {
   const claimed = await env.DB.prepare(`
     update cloud_computers set idle_claimed_at = ?
-    where instance_id = ? and deleted_at is null and (idle_claimed_at is null or idle_claimed_at < ?)
-  `).bind(now, instanceId, now - CLAIM_STALE_MS).run();
+    where instance_id = ? and deleted_at is null and (idle_claimed_at is null or idle_claimed_at < ?) and ${NOT_DELETING_SQL}
+  `).bind(now, instanceId, now - CLAIM_STALE_MS, deleteClaimCutoff(now)).run();
   if ((claimed.meta?.changes ?? 0) !== 1) return null;
   try {
     // Never woken for nothing.
@@ -974,6 +990,11 @@ async function saveAndDelete(env: CloudEnv, provider: CloudProvider, waitUntil: 
     try {
       work = await saveBeforeDelete(env, provider, computer, "idle_cleanup");
     } catch (error) {
+      if (isGoneError(error)) {
+        // Deleted already: nothing was kept, and the tick that finds it gone closes its row.
+        logCloud("cloud.idle_cleanup_already_gone", { instanceId: computer.instance_id });
+        return;
+      }
       work = { ok: false, reason: CLOUD_SAVE_UNREACHABLE_SENTENCE, code: error instanceof CloudProviderError ? error.code : "unknown" };
     }
     if (!work.ok) {
@@ -1010,6 +1031,7 @@ async function saveAndDelete(env: CloudEnv, provider: CloudProvider, waitUntil: 
     captureCloudIdleCleanup(env, waitUntil, account.user_id, { step: "deleted", plan, ...(comp ? { comp: true } : {}), disk: cloudDiskBucket(computer.disk_gb) }, computer.instance_id, now);
     const size = cloudSizeFor(computer.type, computer.cpu, computer.memory_gb);
     captureCloudAction(env, waitUntil, account.user_id, { action: "delete", plan, ...(comp ? { comp: true } : {}), origin: "system", tier: tierOf(size) }, computer.instance_id, now);
+    await withBorrowerTitle(env, computer);
     await sendStepEmail(env, waitUntil, account, computer, "deleted", idleDeletedEmail(computer, lane.branch, laneKept, now - fresh.state.since), now);
   } catch (error) {
     reportCloudFailure("cloud.idle_cleanup_run_failed", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" });
@@ -1037,10 +1059,12 @@ async function hold(env: CloudEnv, waitUntil: CloudWaitUntil, fresh: Fresh, reas
     where instance_id = ? and deleted_at is null
   `).bind(now, reason.slice(0, 300), count, computer.instance_id).run();
   const retryAt = now + backoffMs(HELD_RETRY_MS, HELD_RETRY_MAX_MS, count);
-  // A computer that never reported a save rested before its ADE saved lane
+  // A lane's computer that never reported a save rested before its ADE saved lane
   // work: nothing failed, the owner's daily report counts it, and it waits for
-  // its next rest without an email.
-  const neverSaved = code === BACKUP_NEVER_SAVED_CODE;
+  // its next rest without an email. A borrowed one has no lane whose next message
+  // wakes it, and a sleep the server made (no check-in, no sign-in) leaves no
+  // report either: its person is told once, or it holds a place for good.
+  const untold = code === BACKUP_NEVER_SAVED_CODE && !computer.runner_chat_id;
   if (BACKUP_STATE_CODES.has(code)) {
     // Expected backup-state hold (`backup_not_current` / `backup_never_saved`): the guard
     // held deletion safely; keep the structured log and drop the noisy Sentry alert.
@@ -1051,7 +1075,9 @@ async function hold(env: CloudEnv, waitUntil: CloudWaitUntil, fresh: Fresh, reas
   }
   await logStep(env, computer, "push_refused", code, now);
   captureCloudIdleCleanup(env, waitUntil, account.user_id, { step: "push_refused", plan: planIdOf(account), ...(isCompAccount(account) ? { comp: true } : {}), reason: code }, computer.instance_id, now);
-  if (first && !neverSaved) await sendStepEmail(env, waitUntil, account, computer, "held", idleHeldEmail(computer, reason, retryAt, now, state.rule), now);
+  if (!first || untold) return;
+  await withBorrowerTitle(env, computer);
+  await sendStepEmail(env, waitUntil, account, computer, "held", idleHeldEmail(computer, reason, retryAt, now, state.rule), now);
 }
 
 /** The owner's daily report line: what the idle cleanup did on `day`, and how many computers it keeps now because their save failed. */

@@ -19,7 +19,7 @@ import {
   type CloudPricingState,
 } from "./contract";
 import { PLATFORM_URL, adsCountryHas, type GravityEnv } from "./gravity";
-import { CREDIT_SCALE, EXTRA_HOUR_MICROS, MAC_MILLI_PER_MINUTE, SMALL_NO_CARDS_RATE_MILLI, SMALL_SHAPE, adRateMilli, cloudSizeFor, isMeteredStatus, METERED_STATUS_SQL, utcDay, v3FullRateMilli, type V3CatalogTerms, type V3Rate } from "./plans";
+import { CREDIT_SCALE, EXTRA_HOUR_MICROS, MAC_MILLI_PER_MINUTE, SMALL_NO_CARDS_RATE_MILLI, SMALL_SHAPE, adRateMilli, cloudSizeFor, isMeteredStatus, METERED_STATUS_SQL, utcDay, v3FullRateMilli, type CloudSize, type V3CatalogTerms, type V3Rate } from "./plans";
 import { macMode } from "./macSwitch";
 import { readCloudSettings, settingChangedAt, type CloudSettings } from "./settings";
 import { readConsent, sponsoredRequester, startsOnFor, yesHolds, type ConsentRow, type SponsoredRequester } from "./sponsoredConsent";
@@ -396,9 +396,7 @@ export function computerPriceStatements(env: GravityEnv, computer: ComputerRow, 
     return rateMoveStatements(env, computer, rate, null, edge, target);
   };
   if (!ctx.v3) {
-    const size = cloudSizeFor(computer.type, computer.cpu, computer.memory_gb);
-    const v3Full = size && size.tier !== "small" && computer.multiplier_milli === v3FullRateMilli(size.multiplierMilli) && computer.multiplier_milli !== size.multiplierMilli;
-    if (computer.ad_full_milli == null && !v3Full) return [];
+    if (!isOnV3Rate(computer)) return [];
     return computer.ad_full_milli != null ? offAd(v2RateMilli(computer, ctx, now)) : rateMoveStatements(env, computer, v2RateMilli(computer, ctx, now), null, now);
   }
   const decision = decidePrice(proofs, ctx, computer.awake_since, now, { smallLook: isChargedSmall(rates) });
@@ -416,7 +414,7 @@ export async function syncAccountPrices(env: GravityEnv, account: AccountRow, no
     const { ctx } = await adContextFor(env, account);
     const rows = await env.DB.prepare("select * from cloud_computers where user_id = ? and deleted_at is null").bind(account.user_id).all<ComputerRow>();
     const computers = (rows.results ?? []).filter((computer) => !instanceIds || instanceIds.includes(computer.instance_id));
-    if (!ctx.v3 && !computers.some((computer) => computer.ad_full_milli != null)) return 0;
+    if (!ctx.v3 && !computers.some(isOnV3Rate)) return 0;
     const targets = await targetsOf(env, computers.map((computer) => computer.instance_id));
     const statements = computers.flatMap((computer) => computerPriceStatements(env, computer, targets.get(computer.instance_id) ?? null, ctx, now));
     if (statements.length) await env.DB.batch(statements);
@@ -454,8 +452,9 @@ export async function syncAdPricesInTick(env: GravityEnv, tickRows: ComputerRow[
         .bind(JSON.stringify(tickRows.map((computer) => computer.instance_id))).all<ComputerRow>()).results ?? [];
     const running = computers.filter((computer) => computer.awake_since != null && isMeteredStatus(computer.status));
     const candidates = switches.mode === "off"
-      ? computers.filter((computer) => computer.ad_full_milli != null || isV3OnlyRate(computer))
-      : [...new Set([...running, ...computers.filter((computer) => computer.ad_full_milli != null)])];
+      ? computers.filter(isOnV3Rate)
+      // `testers`: a sleeping computer whose account left the list goes back too. At `all` nobody left.
+      : [...new Set([...running, ...computers.filter((computer) => switches.mode === "testers" ? isOnV3Rate(computer) : computer.ad_full_milli != null)])];
     const userIds = [...new Set(candidates.map((computer) => computer.user_id))];
     const ctxs = await contextsFor(env, switches, userIds);
     const targets = await targetsOf(env, candidates.map((computer) => computer.instance_id));
@@ -504,6 +503,20 @@ const isV3OnlyRate = (computer: ComputerRow): boolean => {
   const size = cloudSizeFor(computer.type, computer.cpu, computer.memory_gb);
   return Boolean(size && size.tier !== "small" && computer.multiplier_milli !== size.multiplierMilli && computer.multiplier_milli === v3FullRateMilli(size.multiplierMilli));
 };
+
+/** Whether a computer runs at a rate only Pricing v3 gives: the ad price, or a full rate that differs from its size's own. */
+const isOnV3Rate = (computer: ComputerRow): boolean => computer.ad_full_milli != null || isV3OnlyRate(computer);
+
+/**
+ * The rate a new computer of `size` (not a Small) starts at with no ad price:
+ * the full rate the catalog shows this account, so its first minute never
+ * costs more than that.
+ */
+export async function newComputerFullRateMilli(env: GravityEnv, userId: string, size: Pick<CloudSize, "multiplierMilli">): Promise<number> {
+  const v3Full = v3FullRateMilli(size.multiplierMilli);
+  if (v3Full === size.multiplierMilli) return v3Full;
+  return await pricingV3Reaches(env, userId, await pricingV3Mode(env)) ? v3Full : size.multiplierMilli;
+}
 
 async function contextsFor(env: GravityEnv, switches: PricingSwitches, userIds: readonly string[]): Promise<Map<string, AdContext>> {
   if (userIds.length === 0) return new Map();
@@ -1732,17 +1745,17 @@ export async function syncComputerPrice(env: GravityEnv, computer: Pick<Computer
  * the batch (the account's terms, the computer's proofs and reports), then
  * the statements for the computer as the wake left it (awake from `now`), so
  * no minute after the wake runs at the rate it slept at. Null while Pricing v3
- * doesn't reach the account and the computer is on no ad rate (one settings
+ * doesn't reach the account and the computer is on no Pricing v3 rate (one settings
  * read), or when the read fails: the next tick puts it right.
  */
 export async function readWakePrice(env: GravityEnv, computer: ComputerRow): Promise<((awake: ComputerRow, now: number) => D1PreparedStatement[]) | null> {
   try {
     const settings = await readCloudSettings(env);
-    if ((await pricingV3Mode(env, settings)) === "off" && computer.ad_full_milli == null) return null;
+    if ((await pricingV3Mode(env, settings)) === "off" && !isOnV3Rate(computer)) return null;
     const account = await env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(computer.user_id).first<AccountRow>();
     if (!account) return null;
     const { ctx } = await adContextFor(env, account, await pricingSwitches(env, settings));
-    if (!ctx.v3 && computer.ad_full_milli == null) return null;
+    if (!ctx.v3 && !isOnV3Rate(computer)) return null;
     const target = (await targetsOf(env, [computer.instance_id])).get(computer.instance_id) ?? null;
     return (awake, now) => computerPriceStatements(env, awake, target, ctx, now);
   } catch (error) {

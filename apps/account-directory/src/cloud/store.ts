@@ -275,6 +275,8 @@ export type ComputerRow = {
    */
   runner_chat_id?: string | null;
   runner_project_origin?: string | null;
+  /** The title of that chat, read just before an email names it (`idleCleanup.ts`); never a column. */
+  runner_chat_title?: string | null;
   /**
    * When it was found signed out of DAEX, null once it checked in after that (migration 0146, `computerSignIn.ts`).
    * Kept in `cloud_computer_sign_ins`, not on the row: hydrated alongside `bot_id` by `withBotLinks`.

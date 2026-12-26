@@ -13,7 +13,7 @@ import { claimComputerDelete, cleanupBusy } from "./jobs";
 import { laneFactsOfRow } from "./lanesWithoutComputer";
 import { deleteClaimedComputer, saveBeforeDelete, stillRestsWithBackups, unfreezeComputer } from "./planCleanup";
 import { cloudSizeFor, isMeteredStatus, tierOf } from "./plans";
-import { CloudProviderError, type CloudProvider } from "./provider";
+import { CloudProviderError, isGoneError, type CloudProvider } from "./provider";
 import { listComputers, logCloud, ownedComputer, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
 
 /**
@@ -138,6 +138,12 @@ async function settle(env: CloudEnv, row: JobRow, state: CloudProjectComputerDel
     .bind(state, reason, Date.now(), row.job_id, row.instance_id).run();
 }
 
+/** Another delete holds the computer: a later tick reads it as gone, or takes it when that delete gave it back. */
+async function wait(env: CloudEnv, row: JobRow): Promise<void> {
+  await env.DB.prepare("update cloud_project_deletes set state = 'pending', claimed_at = null, updated_at = ? where job_id = ? and instance_id = ?")
+    .bind(Date.now(), row.job_id, row.instance_id).run();
+}
+
 /** One computer: its lanes saved (no wake), then deleted. Anything short of "every lane saved" keeps it. */
 async function runOne(env: CloudEnv, provider: CloudProvider, row: JobRow): Promise<void> {
   const computer = await ownedComputer(env, row.user_id, row.instance_id);
@@ -145,7 +151,7 @@ async function runOne(env: CloudEnv, provider: CloudProvider, row: JobRow): Prom
   try {
     // A move or a copy works on it: deleting one end while the other holds half the files could lose both. Nor does it cut a resize or an update.
     const busy = await cleanupBusy(env, computer.instance_id);
-    if (busy) return settle(env, row, "kept", busy);
+    if (busy) return await (busy.code === "computer_deleting" ? wait(env, row) : settle(env, row, "kept", busy.message));
     const work = await saveBeforeDelete(env, provider, computer, "project_delete");
     if (!work.ok) {
       logCloud("cloud.project_delete_computer_kept", { instanceId: computer.instance_id, code: work.code });
@@ -158,12 +164,13 @@ async function runOne(env: CloudEnv, provider: CloudProvider, row: JobRow): Prom
     const held = await claimComputerDelete(env, computer.instance_id, now, { waits: true });
     if (held) {
       if (!work.resting) await unfreezeComputer(env, provider, computer.instance_id);
-      return settle(env, row, "kept", held.message);
+      return await (held.code === "computer_deleting" ? wait(env, row) : settle(env, row, "kept", held.message));
     }
     await deleteClaimedComputer(env, provider, computer, { who: "project_delete", reason: "project_delete" }, { claimedAt: now, frozen: !work.resting });
     logCloud("cloud.project_delete_computer_deleted", { instanceId: computer.instance_id });
     return settle(env, row, "deleted", null);
   } catch (error) {
+    if (isGoneError(error)) return settle(env, row, "gone", null);
     reportCloudFailure("cloud.project_delete_computer_failed", { instanceId: computer.instance_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
     return settle(env, row, "kept", "DAEX Cloud couldn't reach the computer to save its work.");
   }
@@ -179,7 +186,7 @@ export async function runProjectComputerDeletes(env: CloudEnv, provider: CloudPr
   const rows = (await env.DB.prepare(`
     select * from cloud_project_deletes
     where state = 'pending' or (state = 'working' and claimed_at < ?)
-    order by created_at limit ?
+    order by updated_at limit ?
   `).bind(now - CLAIM_STALE_MS, DELETES_PER_TICK).all<JobRow>()).results ?? [];
   const runs: Promise<void>[] = [];
   for (const row of rows) {

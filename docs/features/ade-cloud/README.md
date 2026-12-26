@@ -846,6 +846,20 @@ and its chats stay, and nothing is checked, saved, pushed or woken. A held
 computer with no lane gets a plain delete that keeps its saved chats (the
 server refuses `keepLane` there with `no_lane`).
 
+**A borrowed computer** is named by the chat that borrowed it in every cleanup
+email: `The DAEX Cloud Mac used by "Fix the login"`. The server has the title
+only of a chat it saved; for a chat on the person's own machine the email says
+"a chat in acme/web". A title is read for the email and never stored with the
+notice (`borrowingChatTitle`, `runnerComputers.ts`); a plan cleanup's entry
+carries `runnerChatId`. A sleep the server makes leaves no backup report, so
+such a computer can be held as never saved: a lane's computer then waits for
+its next rest with no email, a borrowed one emails its person once.
+
+**A delete on its way** (`idle_deleting_at`, 20 minutes) stops every other
+cleanup of that computer: the idle cleanup, a cheaper plan's pick, the end of an
+automation's run and a project's delete (which waits as `pending`). A provider's
+404 means deleted already, never "kept": the minute cron closes the row.
+
 ### Lane backups at rest
 
 Server `laneBackups.ts`, computer `cloudLaneBackup.ts`. Before every rest, each

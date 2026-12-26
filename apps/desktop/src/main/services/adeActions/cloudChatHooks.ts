@@ -9,7 +9,7 @@ import type { SessionWorkGroup } from "../../../shared/workGroups";
 // before the first action. Keep those hooks independent of the action graph.
 export type CloudCardChatService = ReturnType<typeof createAgentChatService>;
 export type CloudCardSessionService = {
-  get(sessionId: string): { workGroup?: SessionWorkGroup | null } | null | undefined;
+  get(sessionId: string): { title?: string | null; workGroup?: SessionWorkGroup | null } | null | undefined;
   setWorkGroup(sessionId: string, group: SessionWorkGroup | null): unknown;
   isManuallyUngrouped?(sessionId: string): boolean;
 };

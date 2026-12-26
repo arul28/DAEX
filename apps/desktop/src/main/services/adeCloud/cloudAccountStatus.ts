@@ -91,6 +91,8 @@ export type CloudStatusComputer = {
   name: string | null;
   machineKey: string | null;
   lane: { id: string; name: string; projectOrigin: string | null } | null;
+  /** The chat or CLI session that borrowed it; absent on any other computer. `title` is null for a chat this DAEX and the saved chats don't have. */
+  borrowedBy?: { chatId: string; title: string | null };
   /** The size it runs at (offered for new lanes or not), or null at one the catalog doesn't list. */
   size: { id: CloudSizeId; label: string } | null;
   /** "Large · full computer · 4 CPU · 8 GB", "Standard · 4 CPU · 16 GB", else what the computer is. */
@@ -356,6 +358,8 @@ export function canStartLaneOf(result: CloudMachinesResult): CloudCanStartLane {
 export function buildCloudAccountStatus(input: {
   result: CloudMachinesResult;
   defaultSize: CloudSizeId | null;
+  /** The title of a chat that borrowed a computer, when it is known. */
+  chatTitle?: (chatId: string) => string | null;
 }): CloudAccountStatus {
   const { result } = input;
   const canStartLane = canStartLaneOf(result);
@@ -370,6 +374,8 @@ export function buildCloudAccountStatus(input: {
   // A Mac always costs credits. Match cloudMacTimeAt for malformed discounts.
   const macOffer = offer && ad != null && !(ad > 0 && ad < offer.creditMilliPerMinute)
     ? { ...offer, adCreditMilliPerMinute: undefined } : offer;
+  const borrowedBy = (box: CloudMachine): Pick<CloudStatusComputer, "borrowedBy"> =>
+    box.runnerChatId ? { borrowedBy: { chatId: box.runnerChatId, title: input.chatTitle?.(box.runnerChatId) ?? null } } : {};
   const lanes: CloudStatusComputer[] = (result.machines as CloudLaneMachine[]).map((box) => {
     if (box.os === "mac") {
       const phase = cloudMacPhaseOf(box.mac, box.status);
@@ -379,6 +385,7 @@ export function buildCloudAccountStatus(input: {
         name: box.name,
         machineKey: box.machineKey,
         lane: box.lane ? { id: box.lane.laneId, name: box.lane.laneName, projectOrigin: box.lane.projectOrigin } : null,
+        ...borrowedBy(box),
         size: null,
         sizeLabel: macOffer ? `Mac · ${cloudMacShapeText(macOffer)}` : "Mac",
         hoursRate: null,
@@ -406,6 +413,7 @@ export function buildCloudAccountStatus(input: {
       name: box.name,
       machineKey: box.machineKey,
       lane: box.lane ? { id: box.lane.laneId, name: box.lane.laneName, projectOrigin: box.lane.projectOrigin } : null,
+      ...borrowedBy(box),
       size: tier ? { id: tier.id, label: tier.label } : null,
       // The lane size's own name: the older shape names call a full 4 CPU / 8 GB "Medium".
       sizeLabel: tier ? cloudSizeListLabel(tier) : describeCloudMachineSize(box, catalog),
