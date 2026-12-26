@@ -325,28 +325,33 @@ function nextEmailAt(lastEmailDue: number, emailed: number, daily: boolean): num
   return lastEmailDue - Math.max(0, slotsBack) * DAY;
 }
 
-/** The account read's warnings: each computer warned about or kept after a failed save, soonest first. Rows read through `withBotLinks` and `withTimerIdle`. */
-export function idleCleanupEntries(account: AccountRow, computers: ComputerRow[], liveUsed: number, now: number): CloudIdleCleanupEntry[] {
-  return computers
-    .flatMap((computer): CloudIdleCleanupEntry[] => {
-      const state = idleStateOf(computer, account, liveUsed, now);
-      if (!state || (!state.announced && !state.held)) return [];
-      return [{
-        instanceId: computer.instance_id,
-        name: computer.name,
-        deletesAt: state.deletesAt,
-        laneName: computer.lane_name ?? null,
-        branch: computer.lane_branch ?? null,
-        warnedAt: computer.idle_warned_at ?? null,
-        idleDays: state.rule.days,
-        ...(state.rule.bigDiskGb != null ? { bigDiskGb: state.rule.bigDiskGb } : {}),
-        ...(state.rule.usualDays != null ? { usualDays: state.rule.usualDays } : {}),
-        ...(timersDontCount(computer, state.rule) ? { timersDontCount: true } : {}),
-        ...(computer.bot_launched ? { scout: { name: botNameOf(computer) } } : {}),
-        ignoredFiles: ignoredFilesOf(computer),
-        held: state.held ? { at: state.held.at, reason: idleHeldReasonNow(state.held.reason), retryAt: state.deletesAt, kind: idleHeldKindOf(state.held.reason) } : null,
-      }];
-    })
+/**
+ * The account read's warnings: each computer warned about or kept after a failed save, soonest first. Rows read through
+ * `withBotLinks` and `withTimerIdle`. A borrowed one is named by its chat, as its emails name it.
+ */
+export async function idleCleanupEntries(env: CloudEnv, account: AccountRow, computers: ComputerRow[], liveUsed: number, now: number): Promise<CloudIdleCleanupEntry[]> {
+  const due = computers.flatMap((computer) => {
+    const state = idleStateOf(computer, account, liveUsed, now);
+    return state && (state.announced || state.held) ? [{ computer, state }] : [];
+  });
+  await Promise.all(due.map(({ computer }) => withBorrowerTitle(env, computer)));
+  return due
+    .map(({ computer, state }): CloudIdleCleanupEntry => ({
+      instanceId: computer.instance_id,
+      name: computer.name,
+      deletesAt: state.deletesAt,
+      laneName: computer.lane_name ?? null,
+      branch: computer.lane_branch ?? null,
+      warnedAt: computer.idle_warned_at ?? null,
+      idleDays: state.rule.days,
+      ...(state.rule.bigDiskGb != null ? { bigDiskGb: state.rule.bigDiskGb } : {}),
+      ...(state.rule.usualDays != null ? { usualDays: state.rule.usualDays } : {}),
+      ...(timersDontCount(computer, state.rule) ? { timersDontCount: true } : {}),
+      ...(computer.bot_launched ? { scout: { name: botNameOf(computer) } } : {}),
+      ...(computer.runner_chat_id ? { borrowed: `the ${borrowedLabel(computer)}` } : {}),
+      ignoredFiles: ignoredFilesOf(computer),
+      held: state.held ? { at: state.held.at, reason: idleHeldReasonNow(state.held.reason), retryAt: state.deletesAt, kind: idleHeldKindOf(state.held.reason) } : null,
+    }))
     .sort((a, b) => a.deletesAt - b.deletesAt);
 }
 

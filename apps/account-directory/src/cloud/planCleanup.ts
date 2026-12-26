@@ -422,7 +422,7 @@ export async function warnPlanCleanupAhead(env: CloudEnv, account: AccountRow, c
 async function tellPlanCleanupDone(env: CloudEnv, userId: string, stored: CloudPlanCleanupDone): Promise<void> {
   // The chat's title is read for the email alone, never kept in the stored notice: saved chats are sealed.
   const withChat = async <T extends Named>(entry: T): Promise<T> =>
-    entry.runnerChatId ? { ...entry, name: `${entry.name} used by ${borrowerPhrase(await borrowingChatTitle(env, userId, entry.runnerChatId))}` } : entry;
+    entry.runnerChatId ? { ...entry, name: `${entry.name} used by ${borrowerPhrase(await borrowingChatTitle(env, userId, entry.runnerChatId), entry.runnerProjectOrigin)}` } : entry;
   const done: CloudPlanCleanupDone = { ...stored, freed: await Promise.all(stored.freed.map(withChat)), kept: await Promise.all(stored.kept.map(withChat)) };
   const lines = [planCleanupDoneSentence(done)];
   for (const entry of done.kept) lines.push(`${entry.name}: ${entry.reason}`);
@@ -599,7 +599,7 @@ async function finishChoice(env: CloudEnv, account: AccountRow, choice: PlanClea
 }
 
 /** A computer as the notice names it. */
-type Named = { name: string; runnerChatId?: string };
+type Named = { name: string; runnerChatId?: string; runnerProjectOrigin?: string };
 type Outcome = Named & { kind: "freed"; branch: string | null; laneKept: boolean } | Named & { kind: "kept"; reason: string } | { kind: "skipped" };
 
 /**
@@ -615,7 +615,11 @@ async function recordOutcome(env: CloudEnv, userId: string, choice: PlanCleanupC
     const done: StoredDone = current && current.choiceAt === choice.at
       ? current
       : { at: now, planId: choice.planId, freed: [], kept: [], choiceAt: choice.at };
-    const named: Named = { name: outcome.name, ...(outcome.runnerChatId ? { runnerChatId: outcome.runnerChatId } : {}) };
+    const named: Named = {
+      name: outcome.name,
+      ...(outcome.runnerChatId ? { runnerChatId: outcome.runnerChatId } : {}),
+      ...(outcome.runnerProjectOrigin ? { runnerProjectOrigin: outcome.runnerProjectOrigin } : {}),
+    };
     if (outcome.kind === "freed") done.freed.push({ ...named, branch: outcome.branch, laneKept: outcome.laneKept, pushed: choice.push });
     else done.kept.push({ ...named, reason: outcome.reason });
     done.at = now;
@@ -627,7 +631,11 @@ async function recordOutcome(env: CloudEnv, userId: string, choice: PlanCleanupC
 }
 
 const namedOf = (computer: ComputerRow): Named => computer.runner_chat_id
-  ? { name: borrowedComputerNoun(isMacRow(computer) ? "mac" : "linux"), runnerChatId: computer.runner_chat_id }
+  ? {
+    name: borrowedComputerNoun(isMacRow(computer) ? "mac" : "linux"),
+    runnerChatId: computer.runner_chat_id,
+    ...(computer.runner_project_origin ? { runnerProjectOrigin: computer.runner_project_origin } : {}),
+  }
   : { name: computer.lane_name ?? computer.name ?? computer.instance_id };
 
 /**

@@ -158,7 +158,7 @@ export async function buildAccountState(
     withTimerIdle(env, cleanup).catch((error: unknown) =>
       reportCloudFailure("cloud.timer_idle_read_failed", { userId, message: error instanceof Error ? error.message : "unknown" })),
   ]);
-  const due = idleCleanupEntries(account, computers, live, now);
+  const due = await idleCleanupEntries(env, account, computers, live, now);
   // Sponsored cards (`gravity.ts`): left out while the switch doesn't reach the account. A read that fails never costs the account read.
   const who = sponsoredRequester(request ?? null);
   // Read before Pricing v3's state below: an older app (no `X-ADE-Pricing: 3`) gets today's Free rule.
