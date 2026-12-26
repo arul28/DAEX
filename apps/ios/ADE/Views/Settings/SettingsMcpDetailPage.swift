@@ -159,7 +159,7 @@ struct SettingsMcpDetailPage: View {
         ADESettingsNotice(message: error, tone: .crit, dismiss: { store.errorMessage = nil })
       }
 
-      if store.retryCredentialsFor?.effectiveConnectionId == server.effectiveConnectionId {
+      if store.retryCredentialsFor?.vaultSlot == server.vaultSlot {
         ADESettingsActionRow(title: "Retry credential sync") {
           Task { await store.retryCredentialUpdate() }
         }

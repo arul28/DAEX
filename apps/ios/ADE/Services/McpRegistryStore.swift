@@ -13,7 +13,7 @@ final class McpRegistryStore: ObservableObject {
 
   @Published private(set) var settings = McpSettingsIndex()
   var servers: [McpRegistryServerItem] { settings.servers }
-  @Published private var credentialRetry: (item: McpRegistryServerItem, clearOAuth: Bool)?
+  @Published private var credentialRetry: (item: McpRegistryServerItem, clearOAuth: Bool, retiredSlots: Set<String>)?
   var retryCredentialsFor: McpRegistryServerItem? { credentialRetry?.item }
   @Published private(set) var vaultKeys: Set<String> = []
   @Published private(set) var phase: Phase = .loading
@@ -424,6 +424,16 @@ final class McpRegistryStore: ObservableObject {
         var next = current
         var item = isNew ? draft.groupedWith(current) : draft
         item.name = trimmedName
+        if item.transport == .stdio {
+          item.command = item.command?.trimmingCharacters(in: .whitespacesAndNewlines)
+          item.url = nil
+          item.headerNames = []
+        } else {
+          item.url = item.url?.trimmingCharacters(in: .whitespacesAndNewlines)
+          item.command = nil
+          item.args = []
+          item.envNames = []
+        }
         if let whereScope = item.whereScope, whereScope.isEverywhere {
           item.whereScope = nil
         }
@@ -431,13 +441,25 @@ final class McpRegistryStore: ObservableObject {
           item.projects = nil
         }
 
+        let additions = secrets.filter { !$0.value.isEmpty }
+        let expectedField: McpSecretField = item.transport == .stdio ? .env : .header
+        let declaredNames = Set(item.transport == .stdio ? item.envNames : item.headerNames)
+        if additions.contains(where: { $0.field != expectedField || !declaredNames.contains($0.name) }) {
+          return "Every entered credential must match a field on this server."
+        }
+
         var previousWhere: IntegrationWhereScope?
         var previousItem: McpRegistryServerItem?
-        let siblings = current.filter { $0.serviceKey == item.serviceKey && (isNew || $0.name != item.name) }
-        if siblings.contains(where: { $0.accountDisplayLabel.caseInsensitiveCompare(item.accountDisplayLabel) == .orderedSame }) {
-          return "Choose a different label for this account."
-        }
+        let siblings: [McpRegistryServerItem]
+        var destinationChanged = false
+        var rotatesSlot = false
+
         if isNew {
+          item.projectAccountId = nil
+          siblings = current.filter { $0.serviceKey == item.serviceKey }
+          if siblings.contains(where: { $0.accountDisplayLabel.caseInsensitiveCompare(item.accountDisplayLabel) == .orderedSame }) {
+            return "Choose a different label for this account."
+          }
           if siblings != (confirmedAccounts ?? []) { return Self.editConflict }
           if current.contains(where: { $0.name == item.name }) {
             return "You already have a server named \(item.name)."
@@ -452,19 +474,39 @@ final class McpRegistryStore: ObservableObject {
           } else {
             item.connectionId = UUID().uuidString.lowercased()
           }
-          if current.contains(where: { $0.connectionId == item.connectionId }) { return Self.editConflict }
+          if current.contains(where: { $0.connectionId == item.connectionId || $0.projectSelectionId == item.connectionId }) {
+            return Self.editConflict
+          }
           next.append(item)
         } else if let idx = current.firstIndex(where: { $0.name == item.name }) {
           let existing = current[idx]
           guard existing == original else { return Self.editConflict }
           previousItem = existing
           previousWhere = existing.whereScope
-          // Preserve immutable incarnation, in-flight reservation & service grouping ids across round trips.
+          // Preserve immutable incarnation, project identity, in-flight reservation & service grouping ids.
           item.connectionId = existing.connectionId
+          item.projectAccountId = existing.projectAccountId
           if !item.enabled && item.pendingSince == nil { item.pendingSince = existing.pendingSince }
           if item.enabled { item.pendingSince = nil }
-          if item.groupId == nil { item.groupId = existing.groupId }
-          if item.catalogueId == nil { item.catalogueId = existing.catalogueId }
+          item.groupId = existing.groupId
+          item.catalogueId = existing.catalogueId
+          if let error = item.destinationEditError(from: existing, supplying: Set(additions.map(\.name))) {
+            return error
+          }
+          siblings = current.filter { $0.serviceKey == item.serviceKey && $0.name != item.name }
+          if siblings.contains(where: { $0.accountDisplayLabel.caseInsensitiveCompare(item.accountDisplayLabel) == .orderedSame }) {
+            return "Choose a different label for this account."
+          }
+          destinationChanged = !item.hasSameDestination(as: existing)
+          rotatesSlot = destinationChanged && !additions.isEmpty
+          if rotatesSlot {
+            item.projectAccountId = existing.projectSelectionId
+            var freshId = UUID().uuidString.lowercased()
+            while current.contains(where: { $0.connectionId == freshId || $0.projectSelectionId == freshId }) {
+              freshId = UUID().uuidString.lowercased()
+            }
+            item.connectionId = freshId
+          }
           next[idx] = item
         } else {
           return "\(item.name) was removed on another computer."
@@ -480,22 +522,21 @@ final class McpRegistryStore: ObservableObject {
           let keys = project.mcpScopeKeys
           let others = siblings.filter {
             snapshot.includes($0, keys: keys) && snapshot.access.allowsConnection($0, projectKeys: keys)
-          }.map(\.effectiveConnectionId)
-          let ids = (keepOthers ? others : []) + [item.effectiveConnectionId]
+          }.map(\.projectSelectionId)
+          let ids = (keepOthers ? others : []) + [item.projectSelectionId]
           pin = McpProjectPin(row: row, access: snapshot.access.selectingAccounts(service: service, ids: ids))
         }
 
-        // Security ordering (mirrors desktop `useMcpRegistry.saveServer`):
-        // - Newly-removed computers are excluded from the vault BEFORE `writeServers`.
-        // - Newly-added computers are withheld from existing and new secrets until
-        //   AFTER `writeServers` lands.
-        // - Post-save reconciliation runs on every edit so retries heal failed
-        //   post-save syncs and concurrent writes during narrowing are restricted.
+        // Match the order in desktop editMcpConnection.
+        // - Newly-removed computers are excluded from the OLD vault slot BEFORE `writeSettings`.
+        // - Destination + new-secret edits stage all declared values in a fresh slot
+        //   under the intersection scope, then clean up the previous slot and widen the new slot.
+        // - Same-destination replacements are never written to the existing slot before
+        //   the conditional settings commit succeeds.
         let effectivePrevious = previousWhere ?? .everywhere
         let effectiveNext = item.effectiveWhere
         let whereChanged = !isNew && (effectivePrevious.whereMode != effectiveNext.whereMode
           || Set(effectivePrevious.machines) != Set(effectiveNext.machines))
-        let destinationChanged = previousItem.map { $0.url != item.url || ($0.transport == .stdio) != (item.transport == .stdio) } ?? false
         let fieldsChanged = previousItem?.declaredSecretVaultKeys != item.declaredSecretVaultKeys || destinationChanged
         let preSaveWhere: IntegrationWhereScope? = isNew
           ? item.whereScope
@@ -507,34 +548,64 @@ final class McpRegistryStore: ObservableObject {
 
         try Self.checkSize(next.map(\.json))
         if let pin { try Self.checkSize(pin.access.json) }
-        if whereChanged, let preSaveWhere, preSaveWhere != effectivePrevious {
-          try await restrictCredentials(for: item, to: preSaveWhere, fence: fence)
+        if whereChanged, let preSaveWhere, preSaveWhere != effectivePrevious, let previousItem {
+          try await restrictCredentials(for: previousItem, to: preSaveWhere, fence: fence)
         }
 
-        let additions = secrets.filter { !$0.value.isEmpty }
         let newKeys = additions.map {
           McpRegistryServerItem.vaultSecretKey(server: item.vaultSlot, field: $0.field, name: $0.name)
         }
-        do {
-          if !additions.isEmpty {
-            try await client.putSecrets(server: item.vaultSlot, secrets: additions, whereScope: preSaveWhere, fence: fence)
+        if isNew || rotatesSlot {
+          do {
+            if !additions.isEmpty {
+              try await client.putSecrets(server: item.vaultSlot, secrets: additions, whereScope: preSaveWhere, fence: fence)
+            }
+            try await client.writeSettings(servers: next, pin: pin,
+                                           expected: projectSettings?.revisions ?? index.comparedRows(), fence: fence)
+          } catch {
+            // A lost response may mean the save landed. Only clean the fresh
+            // slot's own keys after confirming the slot is unused.
+            if isCurrent, try await reconcileRegistration(
+              item, pin: pin, keys: newKeys, retiredSlot: rotatesSlot ? previousItem?.vaultSlot : nil, error: error
+            ) {
+              return nil
+            }
+            throw error
           }
-          try await client.writeSettings(servers: next, pin: pin,
-                                         expected: projectSettings?.revisions ?? index.comparedRows(), fence: fence)
-        } catch {
-          // A lost response may mean the save landed. Only clean a new
-          // registration's own keys after confirming the slot is unused.
-          if isNew && isCurrent, try await reconcileRegistration(item, pin: pin, keys: newKeys, error: error) {
-            return nil
+          guard isCurrent else { return signedOut }
+          index.servers = next
+          if let pin { index.access[pin.row] = pin.access }
+          settings = index
+          vaultKeys.formUnion(newKeys)
+          if rotatesSlot {
+            await finishCredentialUpdate(item, destinationChanged: false, retiredSlot: previousItem?.vaultSlot)
           }
-          throw error
+          return nil
         }
+
+        try await client.writeSettings(servers: next, pin: pin,
+                                       expected: projectSettings?.revisions ?? index.comparedRows(), fence: fence)
         guard isCurrent else { return signedOut }
         index.servers = next
         if let pin { index.access[pin.row] = pin.access }
         settings = index
-        vaultKeys.formUnion(newKeys)
-        if !isNew && (whereChanged || fieldsChanged || !additions.isEmpty || previousItem == item) {
+        if !additions.isEmpty {
+          do {
+            try await client.putSecrets(server: item.vaultSlot, secrets: additions, whereScope: item.whereScope, fence: fence)
+            guard isCurrent else { return signedOut }
+            vaultKeys.formUnion(newKeys)
+          } catch {
+            guard isCurrent else { return signedOut }
+            if whereChanged || fieldsChanged || previousItem == item {
+              await finishCredentialUpdate(item, destinationChanged: destinationChanged)
+            }
+            let message = (error as? McpRegistryClientError)?.userMessage
+              ?? "Saved \(item.accountDisplayLabel), but couldn't update its credentials. Try again."
+            errorMessage = message
+            return message
+          }
+        }
+        if whereChanged || fieldsChanged || !additions.isEmpty || previousItem == item {
           await finishCredentialUpdate(item, destinationChanged: destinationChanged)
         }
         return nil
@@ -615,11 +686,20 @@ final class McpRegistryStore: ObservableObject {
         // An inventory includes obsolete field names too. If the inventory
         // fails, still delete all deterministic keys and the local inventory.
         if let keys = try? await client.listSecretVaultKeys(fence: fence), isCurrent { vaultKeys = keys }
-        let removed = heldVaultKeys(for: original)
+        var removedSet = Set(heldVaultKeys(for: original))
+        if let retry = credentialRetry, retry.item.name == original.name {
+          for slot in retry.retiredSlots {
+            let retiredPrefix = McpRegistryServerItem.vaultPrefix(server: slot)
+            removedSet.formUnion(vaultKeys.filter { $0.hasPrefix(retiredPrefix) })
+          }
+        }
+        let removed = removedSet.sorted()
         try await client.writeSettings(servers: index.servers, pin: nil, expected: index.comparedRows(), fence: fence)
         guard isCurrent else { return false }
         settings = index
-        if retryCredentialsFor?.vaultSlot == original.vaultSlot { credentialRetry = nil }
+        if retryCredentialsFor?.name == original.name || retryCredentialsFor?.vaultSlot == original.vaultSlot {
+          credentialRetry = nil
+        }
         do {
           try await client.deleteVaultKeys(removed, fence: fence)
           if isCurrent { vaultKeys.subtract(removed) }
@@ -637,8 +717,9 @@ final class McpRegistryStore: ObservableObject {
   }
 
   private func reconcileRegistration(
-    _ item: McpRegistryServerItem, pin: McpProjectPin?, keys: [String], error: Error
+    _ item: McpRegistryServerItem, pin: McpProjectPin?, keys: [String], retiredSlot: String? = nil, error: Error
   ) async throws -> Bool {
+    if case .signedOut? = error as? McpRegistryClientError { return false }
     do {
       if case .refused? = error as? McpRegistryClientError {
         if !keys.isEmpty { try await client.deleteVaultKeys(keys, fence: owner) }
@@ -648,6 +729,9 @@ final class McpRegistryStore: ObservableObject {
       settings = index
       if index.servers.contains(item), pin.map({ index.access[$0.row] == $0.access }) ?? true {
         vaultKeys.formUnion(keys)
+        if let retiredSlot {
+          await finishCredentialUpdate(item, destinationChanged: false, retiredSlot: retiredSlot)
+        }
         return true
       }
       if !keys.isEmpty && !index.servers.contains(where: { $0.vaultSlot == item.vaultSlot }) {
@@ -680,13 +764,35 @@ final class McpRegistryStore: ObservableObject {
   }
 
   /// Finish only after the registry landed. A retry never replays the edit.
-  private func finishCredentialUpdate(_ item: McpRegistryServerItem, destinationChanged: Bool = false) async {
+  private func finishCredentialUpdate(
+    _ item: McpRegistryServerItem,
+    destinationChanged: Bool = false,
+    retiredSlot: String? = nil
+  ) async {
     // A transport failure before cleanup must preserve the old endpoint's
     // cleanup step. After it succeeds a retry must leave new sign-ins alone.
-    var clearOAuth = destinationChanged || (credentialRetry?.item.vaultSlot == item.vaultSlot && credentialRetry?.clearOAuth == true)
+    let previousRetry = credentialRetry?.item.name == item.name ? credentialRetry : nil
+    var clearOAuth = destinationChanged
+      || (previousRetry?.item.vaultSlot == item.vaultSlot && previousRetry?.clearOAuth == true)
+    var pendingRetiredSlots = previousRetry?.retiredSlots ?? []
+    if let retiredSlot, retiredSlot != item.vaultSlot {
+      pendingRetiredSlots.insert(retiredSlot)
+    }
     do {
       let latest = try await read()
+      let activeSlots = Set(latest.servers.map(\.vaultSlot))
+      let unusedRetired = pendingRetiredSlots.subtracting(activeSlots)
       guard latest.servers.contains(item) else {
+        if !unusedRetired.isEmpty {
+          let keys = try await client.listSecretVaultKeys(fence: owner)
+          guard isCurrent else { return }
+          let retiredKeys = keys.filter { key in
+            unusedRetired.contains { key.hasPrefix(McpRegistryServerItem.vaultPrefix(server: $0)) }
+          }
+          if !retiredKeys.isEmpty { try await client.deleteVaultKeys(Array(retiredKeys), fence: owner) }
+          guard isCurrent else { return }
+          vaultKeys = keys.subtracting(retiredKeys)
+        }
         credentialRetry = nil
         errorMessage = Self.editConflict
         return
@@ -700,8 +806,13 @@ final class McpRegistryStore: ObservableObject {
         // Sign-ins and the sign-in-required marker belong to the old endpoint.
         stale.formUnion(keys.filter { $0.hasPrefix("\(prefix)oauth/") })
       }
+      for slot in unusedRetired {
+        let retiredPrefix = McpRegistryServerItem.vaultPrefix(server: slot)
+        stale.formUnion(keys.filter { $0.hasPrefix(retiredPrefix) })
+      }
       if !stale.isEmpty { try await client.deleteVaultKeys(Array(stale), fence: owner) }
       clearOAuth = false
+      pendingRetiredSlots.subtract(unusedRetired)
       guard isCurrent else { return }
       vaultKeys = keys.subtracting(stale)
       let allowed = item.declaredSecretVaultKeys.union([
@@ -711,11 +822,11 @@ final class McpRegistryStore: ObservableObject {
       let held = allowed.intersection(vaultKeys)
       if !held.isEmpty { try await client.syncVaultWhere(keys: held.sorted(), whereScope: item.whereScope, fence: owner) }
       guard isCurrent else { return }
-      if retryCredentialsFor?.vaultSlot == item.vaultSlot { credentialRetry = nil }
+      if retryCredentialsFor?.name == item.name { credentialRetry = nil }
       errorMessage = nil
     } catch {
       guard isCurrent else { return }
-      credentialRetry = (item: item, clearOAuth: clearOAuth)
+      credentialRetry = (item: item, clearOAuth: clearOAuth, retiredSlots: pendingRetiredSlots)
       errorMessage = "The connection was saved, but credential sync is incomplete. Retry to finish."
     }
   }

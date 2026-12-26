@@ -514,8 +514,8 @@ struct SettingsProjectDetailPage: View {
     let explicit = draft.selections[group.serviceKey]
     let ids = explicit ?? group.servers.filter {
       snapshot.includes($0, keys: keys) && draft.allowsConnection($0, projectKeys: keys)
-    }.map(\.effectiveConnectionId)
-    let missing = ids.contains { id in !group.servers.contains { $0.effectiveConnectionId == id } }
+    }.map(\.projectSelectionId)
+    let missing = ids.contains { id in !group.servers.contains { $0.projectSelectionId == id } }
     let preview = previewMachine
 
     let single = group.servers.count == 1 && !missing
@@ -532,7 +532,7 @@ struct SettingsProjectDetailPage: View {
         )
       }
       ForEach(group.servers) { server in
-        let id = server.effectiveConnectionId
+        let id = server.projectSelectionId
         let selected = ids.contains(id)
         let eligible = snapshot.includes(server, keys: keys)
         let hint = accessSummary(server, snapshot: snapshot, selected: selected, eligible: eligible, preview: preview)

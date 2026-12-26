@@ -38,7 +38,8 @@ import { ModernRows, roveButtons, SettingsSegmented } from "../primitives";
 import { IntegrationScopeRows } from "../integrations/integrationAppShared";
 import type { IntegrationScopesState } from "../integrations/useIntegrationScopes";
 import { McpProjectExceptions, useMcpAccountChoice } from "./McpConnectionAccess";
-import type { McpAccountChoice } from "../../../../shared/mcpRegistration";
+import { MCP_SERVICE_CHANGE, MCP_REENTER_VALUES, mcpDestinationChanged, type McpAccountChoice } from "../../../../shared/mcpRegistration";
+import { mcpServiceKey } from "../../../../shared/mcpProjectAccess";
 import type { McpSettingsIndex } from "./mcpProjectSettings";
 import { McpSecretWarnings } from "./McpSecretWarnings";
 import type { McpSecretValue } from "./useMcpRegistry";
@@ -191,10 +192,12 @@ export function McpServerDialog({
   // selected fields are withheld and we can't inspect their presence.
   const [approvedDestination, setApprovedDestination] = useState<string | null>(null);
   const previousFields = isCommand ? editing?.envNames : editing?.headerNames;
-  const reusedFields = editing && !sameMcpServerTarget(editing, preview)
+  const changedDestination = editing && mcpDestinationChanged(editing, preview);
+  const reusedFields = changedDestination
     ? activeFieldRows.filter((row) => !row.value && previousFields?.includes(row.name.trim())).map((row) => row.name.trim())
     : [];
-  const destination = reusedFields.length
+  const replacingValues = changedDestination && activeFieldRows.some((row) => row.value.length > 0);
+  const destination = !replacingValues && reusedFields.length
     ? JSON.stringify([isCommand ? [preview.command, ...argList] : preview.url, reusedFields])
     : null;
   const needsDestinationApproval = destination != null && approvedDestination !== destination;
@@ -232,6 +235,13 @@ export function McpServerDialog({
     () => validateServerForm(form, argList, existingNames, isEditing),
     [form, argList, existingNames, isEditing],
   );
+  const editProblem = editing && changedDestination && !firstFormProblem
+    ? mcpServiceKey({ ...editing, ...preview }) !== mcpServiceKey(editing)
+      ? MCP_SERVICE_CHANGE
+      : replacingValues && activeFieldRows.some((row) => row.name.trim() && !row.value)
+        ? MCP_REENTER_VALUES
+        : null
+    : null;
   const jsonProblem = useMemo((): string | null => {
     if (!snippet.trim()) return "Paste a JSON snippet from the server's setup docs.";
     if (parsedServers.length === 0) return "No server definition found in that JSON.";
@@ -423,6 +433,7 @@ export function McpServerDialog({
       focusInvalidField(firstFormProblem.field);
       return;
     }
+    if (editProblem) return;
     const namedFields = activeFieldRows
       .map((field) => ({ ...field, name: field.name.trim() }))
       .filter((field) => field.name.length > 0);
@@ -544,7 +555,7 @@ export function McpServerDialog({
 
   const footerValidationHint = isJsonMode
     ? (jsonAttempted ? jsonProblem : null)
-    : (submitAttempted && firstFormProblem ? firstFormProblem.message : null);
+    : editProblem ?? (submitAttempted && firstFormProblem ? firstFormProblem.message : null);
 
   const primaryActionLabel = isJsonMode
     ? (parsedServers.length > 1 && selectedSnippetIndex !== null ? "Use selected" : "Fill form")
@@ -552,7 +563,7 @@ export function McpServerDialog({
       ? (saving ? "Saving…" : "Save")
       : (saving ? "Adding…" : "Add");
 
-  const primaryActionDisabled = saving || (isJsonMode ? !snippet.trim() : confirmRequired);
+  const primaryActionDisabled = saving || Boolean(editProblem) || (isJsonMode ? !snippet.trim() : confirmRequired);
 
   const modeTabs: ReadonlyArray<{ id: DialogMode; label: string; icon: typeof Globe }> = isEditing
     ? [
@@ -871,7 +882,7 @@ export function McpServerDialog({
                 </div>
               )}
 
-              {destination ? (
+              {destination && !editProblem ? (
                 <label className="ade-mcp-share-confirm">
                   <input type="checkbox" checked={!needsDestinationApproval} disabled={saving}
                     onChange={(event) => {

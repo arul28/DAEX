@@ -20,7 +20,6 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { mcpServiceKey } from "../../../../shared/mcpProjectAccess";
 import { ACCOUNT_SCOPE_ALL } from "../../../../shared/accountSettingsScope";
 import {
   MCP_OFF_SETTING_KEY,
@@ -39,9 +38,6 @@ import type { McpFoundServer, McpRegistryContext, McpServerConnection, McpServer
 import {
   MAX_MACHINES_IN_LIST,
   MAX_PROJECTS_IN_LIST,
-  intersectWhereScopes,
-  normalizeProjectsScope,
-  normalizeWhereScope,
   type ProjectsScope,
   type WhereScope,
 } from "../../../../shared/whereScope";
@@ -50,7 +46,7 @@ import { useAccountUserId } from "../../../lib/account";
 import { mcpSettingsStore } from "./mcpSettingsStore";
 import { indexMcpSettings, type McpSettingsIndex } from "./mcpProjectSettings";
 import {
-  checkMcpSettingSize, MCP_EDIT_CONFLICT, registerMcpConnection, type McpAccountChoice,
+  editMcpConnection, MCP_EDIT_CONFLICT, registerMcpConnection, type McpAccountChoice,
 } from "../../../../shared/mcpRegistration";
 import { useAppStore } from "../../../state/appStore";
 import { originUrlForBinding } from "../../lanes/laneMachines";
@@ -127,24 +123,6 @@ export type McpRegistryApi = McpRegistryView & {
   cancelSignIn: (name: string) => void;
   signOut: (name: string) => Promise<string | null>;
 };
-
-function sameWhereScope(left: WhereScope | null | undefined, right: WhereScope | null | undefined): boolean {
-  const a = normalizeWhereScope(left);
-  const b = normalizeWhereScope(right);
-  if (a.mode !== b.mode || a.machines.length !== b.machines.length) return false;
-  const sortedA = [...a.machines].sort();
-  const sortedB = [...b.machines].sort();
-  return sortedA.every((value, idx) => value === sortedB[idx]);
-}
-
-function sameProjectsScope(left: ProjectsScope | undefined, right: ProjectsScope | undefined): boolean {
-  const a = normalizeProjectsScope(left);
-  const b = normalizeProjectsScope(right);
-  if (a.mode !== b.mode || a.personalChats !== b.personalChats || a.projects.length !== b.projects.length) return false;
-  const sortedA = [...a.projects].sort();
-  const sortedB = [...b.projects].sort();
-  return sortedA.every((value, idx) => value === sortedB[idx]);
-}
 
 /** Where one "switched off here" list is saved, and what it holds before its first save there. */
 type OffTarget = { scope: string; key: string; inherited: string[] };
@@ -507,11 +485,7 @@ export function useMcpRegistry(
     if ((draft.where?.machines.length ?? 0) > MAX_MACHINES_IN_LIST || (draft.projects?.projects.length ?? 0) > MAX_PROJECTS_IN_LIST) {
       return `Choose up to ${MAX_MACHINES_IN_LIST} computers or ${MAX_PROJECTS_IN_LIST} projects. No access changes were saved.`;
     }
-    const normalized = normalizeMcpRegistryServer(draft);
-    const original = options.original ?? view.servers.find((existing) => existing.name === draft.name);
-    const server = normalized && mode === "edit" && original
-      ? { ...normalized, connectionId: original.connectionId, groupId: original.groupId }
-      : normalized;
+    const server = normalizeMcpRegistryServer(draft);
     if (!server) return `${BRAND.NAME} can't save that server. Check its name and its command or URL.`;
     const settings = window.ade?.accountSettings;
     if (!settings) return NO_BRIDGE;
@@ -548,86 +522,17 @@ export function useMcpRegistry(
       markFoundHere("mcp-once");
       return null;
     }
-    const currentRow = await settings.get({ scope: ACCOUNT_SCOPE_ALL, key: MCP_SERVERS_SETTING_KEY });
-    if (!currentRow.ok) return currentRow.message;
-    const currentServers = normalizeMcpRegistry(currentRow.value);
-    const existingServer = currentServers.find((entry) => entry.name === server.name);
-    if (!existingServer || !original || JSON.stringify(existingServer) !== JSON.stringify(normalizeMcpRegistryServer(original))) {
-      return MCP_EDIT_CONFLICT;
-    }
-    if (server.label && server.label !== existingServer.label && currentServers.some((entry) =>
-      entry !== existingServer && mcpServiceKey(entry) === mcpServiceKey(server)
-      && (entry.label || entry.name).trim().toLowerCase() === server.label!.toLowerCase())) {
-      return "Choose a different name for this account.";
-    }
-    const whereChanged = !sameWhereScope(existingServer.where, server.where);
-    const projectsChanged = !sameProjectsScope(existingServer.projects, server.projects);
-    checkMcpSettingSize(currentServers.map((entry) => entry === existingServer ? server : entry));
-    // Security ordering for scope + credential writes:
-    // Compute the intersection of the previous and next computer scopes.
-    // - Any computer being REMOVED is excluded from the vault BEFORE `writeServers`.
-    // - Any computer being ADDED is withheld from both existing and newly-entered
-    //   secrets until AFTER `writeServers` succeeds (then widened via `syncWhere`).
-    const preSaveWhere = whereChanged
-      ? intersectWhereScopes(existingServer.where, server.where)
-      : (existingServer.where ?? null);
-    // Reject `except ∩ except` intersections that exceed the 64-machine wire
-    // cap before any side effects so normalization can never silently drop an exclusion.
-    if (preSaveWhere && preSaveWhere.mode === "except" && preSaveWhere.machines.length > MAX_MACHINES_IN_LIST) {
-      return "Too many excluded computers to update in one step. Switch to Only selected computers instead.";
-    }
-    const needsPreSaveSync = whereChanged && !sameWhereScope(existingServer?.where, preSaveWhere);
-    // Reconcile vault `where_scope` after `writeServers` on every edit so:
-    // 1. Widening changes apply only after the settings write succeeds.
-    // 2. Retrying after an interrupted post-save `syncWhere` heals credentials
-    //    even though `mcp.servers` already holds the updated scope.
-    // 3. Any credential created concurrently on another device during a
-    //    narrowing window is immediately restricted to the final `server.where`.
-    // A project-only edit or rename has no effect on credential delivery.
-    // A retry with unchanged metadata still reconciles an interrupted save.
-    const fieldsChanged = JSON.stringify([server.headerNames, server.envNames]) !== JSON.stringify([existingServer.headerNames, existingServer.envNames]);
-    const needsPostSaveSync = whereChanged || fieldsChanged || secrets.length > 0
-      || (!projectsChanged && existingServer.label === server.label);
-    if (needsPreSaveSync && typeof registry.syncWhere === "function") {
-      const synced = await registry.syncWhere({ server: server.name, connectionId: server.connectionId, where: preSaveWhere });
-      if (!synced.ok) return synced.message;
-    }
-    // Values first: once the server is in the list the next chat starts it,
-    // and it must find its values already there — tagged with `preSaveWhere`
-    // so neither removed computers nor newly-added computers receive a secret
-    // early if `writeServers` fails.
-    for (const secret of secrets) {
-      if (!secret.value.length) continue;
-      const stored = await registry.setSecret({
-        server: server.name,
-        connectionId: server.connectionId,
-        field: secret.field,
-        name: secret.name,
-        value: secret.value,
-        where: preSaveWhere,
-      });
-      if (!stored.ok) return stored.message;
-    }
-    const written = await writeServers((current) => {
-      const index = current.findIndex((entry) => entry.name === server.name);
-      if (index < 0 || JSON.stringify(current[index]) !== JSON.stringify(existingServer)) return MCP_EDIT_CONFLICT;
-      return current.map((entry, at) => (at === index ? server : entry));
+    const original = options.original ?? view.servers.find((item) => item.name === server.name);
+    if (!original) return MCP_EDIT_CONFLICT;
+    const { setSecret, syncWhere, pruneSecrets } = registry;
+    if (!isAdeAvailable(syncWhere)) return NO_BRIDGE;
+    await editMcpConnection({
+      store: mcpSettingsStore(owner),
+      vault: { setSecret, syncWhere, pruneSecrets },
+      original, server, secrets,
     });
-    if (written) return written;
-    // Now that the server list update landed, widen all credentials (existing
-    // and newly written) to the final `server.where`.
-    if (needsPostSaveSync && typeof registry.syncWhere === "function") {
-      const synced = await registry.syncWhere({ server: server.name, connectionId: server.connectionId, where: server.where ?? null });
-      if (!synced.ok) return synced.message;
-    }
-    // Older per-device and repository exclusions are independent decisions.
-    // A change to the shared defaults must never clear those implicitly.
-    if (fieldsChanged) {
-      const result = await registry.pruneSecrets({ server: server.name, connectionId: server.connectionId, keep: server });
-      if (!result.ok) return result.message;
-    }
     return null;
-  }), [mutate, owner, view.servers, writeServers]);
+  }), [mutate, owner, view.servers]);
 
   const removeServer = useCallback((name: string) => mutate(async () => {
     const registry = window.ade?.mcpRegistry;

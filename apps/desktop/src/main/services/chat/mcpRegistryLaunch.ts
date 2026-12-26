@@ -486,7 +486,7 @@ export function resolveNativeMcpBlock(args: {
 export function mcpRegistryLaunchNotices(registry: McpRegistryLaunch): string[] {
   return [
     ...(registry.missing.length
-      ? [`Missing MCP values on this computer. Servers missing credentials are unavailable. Add them in Settings > Integrations > MCP servers. ${registry.missing.join(", ")}.`]
+      ? [`Servers with missing MCP values are unavailable on this computer. Add them in Settings > Integrations > MCP servers. ${registry.missing.join(", ")}.`]
       : []),
     ...(registry.unsupported.length
       ? [`This provider cannot connect to these MCP servers, so they were left out: ${registry.unsupported.join(", ")}.`]

@@ -624,6 +624,8 @@ describe("the user's MCP servers at launch", () => {
       settings: {
         "all\u0000mcp.servers": {
           value: [
+            { name: "documents", connectionId: "conn_docs", transport: "http", url: "https://docs.example/mcp",
+              headerNames: ["Authorization", "X-Workspace-Id"], enabled: true },
             { name: "sentry-work", connectionId: "conn_work", catalogueId: "sentry", transport: "http", url: sentryUrl, enabled: true },
             { name: "sentry-personal", connectionId: "conn_personal", catalogueId: "sentry", transport: "http", url: sentryUrl, enabled: true },
           ],
@@ -634,12 +636,14 @@ describe("the user's MCP servers at launch", () => {
       },
     }));
     write(path.join(codexHome, "config.toml"), [
+      `[mcp_servers.documents]\nurl = "https://docs.example/mcp"\n`,
       `[mcp_servers.sentry-personal]\nurl = "${sentryUrl}"\nbearer_token_env_var = "SENTRY_TOKEN"\n`,
       `[mcp_servers.sentry]\nurl = "${sentryUrl}"\n`,
       `[mcp_servers.own]\nurl = "https://own.example/mcp"\n`,
     ].join("\n"));
     write(path.join(claudeHome, ".claude.json"), JSON.stringify({
       mcpServers: {
+        documents: { type: "http", url: "https://docs.example/mcp" },
         "sentry-personal": { type: "http", url: sentryUrl, headers: { Authorization: "Bearer local-key" } },
         sentry: { type: "http", url: sentryUrl },
         own: { type: "http", url: "https://own.example/mcp" },
@@ -648,19 +652,21 @@ describe("the user's MCP servers at launch", () => {
     vi.stubEnv("ADE_HOME", adeHome);
     vi.stubEnv("CLAUDE_CONFIG_DIR", claudeHome);
     vi.stubEnv("CODEX_HOME", codexHome);
-    setTrackedCliRegistrySecretReader(() => null);
+    // Having the auth header alone must not enable the native account when
+    // the managed connection also needs a workspace to identify the account.
+    setTrackedCliRegistrySecretReader((key) => key === "mcp/_conn_docs/header/Authorization" ? "Bearer example" : null);
 
     const codex = await resolveTrackedCliUserMcp({ provider: "codex", cwd: project, projectRoot: project });
     const claude = await resolveTrackedCliUserMcp({ provider: "claude", cwd: project, projectRoot: project });
 
-    expect(codex).toEqual({ codex: { "sentry-personal": { enabled: false }, sentry: { enabled: false } } });
+    expect(codex).toEqual({ codex: { documents: { enabled: false }, "sentry-personal": { enabled: false }, sentry: { enabled: false } } });
     const codexFlags = trackedCliUserMcpFlags("codex", codex).join(" ");
     expect(codexFlags).toContain("mcp_servers.sentry-personal.enabled=false");
     expect(codexFlags).toContain("mcp_servers.sentry.enabled=false");
     expect(codexFlags).not.toContain("local-key");
 
     expect(claude?.claudeConfigPath).toBeUndefined();
-    expect([...(claude?.claudeDeniedMcpServers ?? [])].sort()).toEqual(["sentry", "sentry-personal"]);
+    expect([...(claude?.claudeDeniedMcpServers ?? [])].sort()).toEqual(["documents", "sentry", "sentry-personal"]);
 
     // A provider would otherwise start with both native copies.
     setTrackedCliRegistrySecretReader(() => { throw new Error("vault unavailable"); });

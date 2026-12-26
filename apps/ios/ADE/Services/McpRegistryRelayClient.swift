@@ -327,15 +327,19 @@ final class PreviewMcpRegistryClient: McpRegistryClient {
   var isSignedIn: Bool = true
   private var storedServers: [McpRegistryServerItem]
   private var storedVaultKeys: Set<String>
+  private(set) var storedVaultValues: [String: String]
+  private(set) var storedVaultWhere: [String: IntegrationWhereScope] = [:]
   private var storedProjectAccess: [McpAccessRow: McpProjectAccess]
 
   init(
     servers: [McpRegistryServerItem],
     vaultKeys: Set<String>,
-    projectAccess: [McpAccessRow: McpProjectAccess] = [:]
+    projectAccess: [McpAccessRow: McpProjectAccess] = [:],
+    vaultValues: [String: String] = [:]
   ) {
     self.storedServers = servers
-    self.storedVaultKeys = vaultKeys
+    self.storedVaultValues = vaultValues
+    self.storedVaultKeys = vaultKeys.union(vaultValues.keys)
     self.storedProjectAccess = projectAccess
   }
 
@@ -348,10 +352,27 @@ final class PreviewMcpRegistryClient: McpRegistryClient {
   }
 
   private var revisions: [McpAccessRow: String] = [:]
+  var changeRevisionBeforeWrite = false
+  var nextWriteError: McpRegistryClientError?
+  var dropNextWriteResponse = false
+
+  func seedVaultKey(_ key: String, value: String = "seeded", whereScope: IntegrationWhereScope? = nil) {
+    storedVaultKeys.insert(key)
+    storedVaultValues[key] = value
+    storedVaultWhere[key] = whereScope
+  }
 
   func writeSettings(servers: [McpRegistryServerItem]?, pin: McpProjectPin?,
                      expected: [McpSettingRevision], fence: String?) async throws {
     guard isAccountFenceValid(fence) else { throw McpRegistryClientError.signedOut }
+    if changeRevisionBeforeWrite {
+      changeRevisionBeforeWrite = false
+      revisions[.registry] = UUID().uuidString
+    }
+    if let error = nextWriteError {
+      nextWriteError = nil
+      throw error
+    }
     guard expected.allSatisfy({ revisions[$0.row] == $0.revision }) else {
       throw McpRegistryClientError.refused("Connections changed on another device.")
     }
@@ -363,6 +384,10 @@ final class PreviewMcpRegistryClient: McpRegistryClient {
       storedServers = servers
       revisions[.registry] = UUID().uuidString
     }
+    if dropNextWriteResponse {
+      dropNextWriteResponse = false
+      throw McpRegistryClientError.transport
+    }
   }
 
   func listSecretVaultKeys(fence _: String?) async throws -> Set<String> {
@@ -372,15 +397,22 @@ final class PreviewMcpRegistryClient: McpRegistryClient {
   func putSecrets(
     server: String,
     secrets: [McpSecretDraft],
-    whereScope _: IntegrationWhereScope?,
+    whereScope: IntegrationWhereScope?,
     fence _: String?
   ) async throws {
     for secret in secrets where !secret.value.isEmpty {
-      storedVaultKeys.insert(McpRegistryServerItem.vaultSecretKey(server: server, field: secret.field, name: secret.name))
+      let key = McpRegistryServerItem.vaultSecretKey(server: server, field: secret.field, name: secret.name)
+      storedVaultKeys.insert(key)
+      storedVaultValues[key] = secret.value
+      storedVaultWhere[key] = whereScope
     }
   }
 
-  func syncVaultWhere(keys _: [String], whereScope _: IntegrationWhereScope?, fence _: String?) async throws {}
+  func syncVaultWhere(keys: [String], whereScope: IntegrationWhereScope?, fence _: String?) async throws {
+    for key in keys where key.hasPrefix("mcp/") {
+      storedVaultWhere[key] = whereScope
+    }
+  }
 
   var failNextVaultDelete = false
   func deleteVaultKeys(_ keys: [String], fence _: String?) async throws {
@@ -390,6 +422,8 @@ final class PreviewMcpRegistryClient: McpRegistryClient {
     }
     for key in keys {
       storedVaultKeys.remove(key)
+      storedVaultValues.removeValue(forKey: key)
+      storedVaultWhere.removeValue(forKey: key)
     }
   }
 }

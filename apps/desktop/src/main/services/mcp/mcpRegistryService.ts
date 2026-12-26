@@ -18,7 +18,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
-import { MCP_PROJECT_ACCESS_KEY, mcpConnectionId } from "../../../shared/mcpProjectAccess";
+import { MCP_PROJECT_ACCESS_KEY, mcpProjectAccountId } from "../../../shared/mcpProjectAccess";
 import {
   MCP_SECRET_VAULT_KIND,
   MCP_SERVERS_SETTING_KEY,
@@ -102,10 +102,11 @@ export function mcpSettingsDecision(
 ): "account_created" | "run_on_changed" | null {
   if (key === MCP_PROJECT_ACCESS_KEY || key.startsWith(`${MCP_PROJECT_ACCESS_KEY}.`)) return "run_on_changed";
   if (key !== MCP_SERVERS_SETTING_KEY || before === undefined) return null;
-  const previous = new Map(normalizeMcpRegistry(before).map((item) => [mcpConnectionId(item), item]));
+  // Moving an existing account to a fresh credential slot is still an edit.
+  const previous = new Map(normalizeMcpRegistry(before).map((item) => [mcpProjectAccountId(item), item]));
   for (const item of normalizeMcpRegistry(after)) {
     if (item.pendingSince != null) continue;
-    const old = previous.get(mcpConnectionId(item));
+    const old = previous.get(mcpProjectAccountId(item));
     if (!old || old.pendingSince != null) return "account_created";
     if (old.enabled !== item.enabled || JSON.stringify(old.projects) !== JSON.stringify(item.projects)
       || JSON.stringify(old.where) !== JSON.stringify(item.where)) return "run_on_changed";

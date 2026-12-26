@@ -9,11 +9,13 @@ import {
   MCP_SERVERS_SETTING_KEY,
   normalizeMcpRegistry,
   normalizeMcpRegistryServer,
+  sameMcpServerTarget,
   type McpRegistryServer,
+  type McpSecretField,
 } from "./mcpRegistry";
 import {
   mcpAccessRow,
-  mcpConnectionId,
+  mcpProjectAccountId,
   mcpServiceKey,
   DEFAULT_MCP_PROJECT_ACCESS,
   normalizeMcpProjectAccess,
@@ -22,6 +24,11 @@ import {
   type McpAccessRow,
   type McpProjectAccess,
 } from "./mcpProjectAccess";
+import type { McpRegistryResult } from "./types/mcpRegistry";
+import {
+  MAX_MACHINES_IN_LIST, intersectWhereScopes, normalizeProjectsScope, normalizeWhereScope,
+  type ProjectsScope, type WhereScope,
+} from "./whereScope";
 
 export type McpAccountChoice = {
   projectKey: string;
@@ -69,6 +76,8 @@ export async function registerMcpConnection(args: {
 }): Promise<McpRegistryServer> {
   const { store, choice } = args;
   const server = { ...args.server, connectionId: args.reservationId ?? crypto.randomUUID() };
+  // A template sets up a different account, with no previous project's grants.
+  delete server.projectAccountId;
   const initial = await store.get(registryRow);
   const current = normalizeMcpRegistry(initial);
   const service = mcpServiceKey(server);
@@ -134,7 +143,7 @@ export async function registerMcpConnection(args: {
           ?? DEFAULT_MCP_PROJECT_ACCESS;
       }
       if (JSON.stringify(previous) !== JSON.stringify(choice.previous)) throw new Error(MCP_EDIT_CONFLICT);
-      const access = selectMcpAccounts(previous, service, [...choice.keep, mcpConnectionId(server)]);
+      const access = selectMcpAccounts(previous, service, [...choice.keep, mcpProjectAccountId(server)]);
       checkMcpSettingSize(access);
       // A replacement must take effect before the new name can launch. If
       // interrupted here, the old account stays off rather than both working.
@@ -155,4 +164,142 @@ export async function registerMcpConnection(args: {
     }
     throw error;
   }
+}
+
+type VaultOwner = { server: string; connectionId?: string };
+type EnteredValue = { field: McpSecretField; name: string; value: string };
+type CredentialWriter = {
+  setSecret(args: VaultOwner & EnteredValue & { where: WhereScope | null }): Promise<McpRegistryResult<null>>;
+  syncWhere(args: VaultOwner & { where: WhereScope | null }): Promise<McpRegistryResult<null>>;
+  pruneSecrets(args: VaultOwner & { keep: McpRegistryServer | null }): Promise<McpRegistryResult<null>>;
+};
+
+async function requireVaultWrite(result: Promise<McpRegistryResult<null>>): Promise<void> {
+  const answer = await result;
+  if (!answer.ok) throw new Error(answer.message);
+}
+
+function sameWhereScope(left: WhereScope | null | undefined, right: WhereScope | null | undefined): boolean {
+  const a = normalizeWhereScope(left);
+  const b = normalizeWhereScope(right);
+  if (a.mode !== b.mode || a.machines.length !== b.machines.length) return false;
+  const sortedA = [...a.machines].sort();
+  const sortedB = [...b.machines].sort();
+  return sortedA.every((value, idx) => value === sortedB[idx]);
+}
+
+function sameProjectsScope(left: ProjectsScope | undefined, right: ProjectsScope | undefined): boolean {
+  const a = normalizeProjectsScope(left);
+  const b = normalizeProjectsScope(right);
+  if (a.mode !== b.mode || a.personalChats !== b.personalChats || a.projects.length !== b.projects.length) return false;
+  const sortedA = [...a.projects].sort();
+  const sortedB = [...b.projects].sort();
+  return sortedA.every((value, idx) => value === sortedB[idx]);
+}
+
+export const MCP_SERVICE_CHANGE = "This is a different service. Add a new connection to keep your current project settings.";
+export const MCP_REENTER_VALUES = "Enter every value for this new destination or remove any fields you don’t need.";
+
+/** Editing credentials requires the exact destination, even if an OAuth
+ * provider would regard URLs with different trailing slashes as equivalent. */
+export function mcpDestinationChanged(before: McpRegistryServer, after: McpRegistryServer): boolean {
+  return after.transport === "stdio" ? !sameMcpServerTarget(before, after)
+    : before.transport === "stdio" || before.url !== after.url;
+}
+
+/** Save against the exact settings the editor opened. A different destination
+ * must never see a mixture of the old and new credentials, even while a
+ * second computer receives the vault and settings updates in either order. */
+export async function editMcpConnection(args: {
+  store: RegistrationStore;
+  vault: CredentialWriter;
+  original: McpRegistryServer;
+  server: McpRegistryServer;
+  secrets: readonly EnteredValue[];
+}): Promise<void> {
+  const { store, vault } = args;
+  const raw = await store.get(registryRow);
+  const current = normalizeMcpRegistry(raw);
+  const previous = current.find((item) => item.name === args.server.name);
+  if (!previous || JSON.stringify(previous) !== JSON.stringify(normalizeMcpRegistryServer(args.original))) {
+    throw new Error(MCP_EDIT_CONFLICT);
+  }
+
+  const server = {
+    ...args.server,
+    connectionId: previous.connectionId,
+    projectAccountId: previous.projectAccountId,
+    groupId: previous.groupId,
+    catalogueId: previous.catalogueId,
+  };
+  const service = mcpServiceKey(previous);
+  if (mcpServiceKey(server) !== service) throw new Error(MCP_SERVICE_CHANGE);
+  if (server.label && server.label !== previous.label && current.some((other) =>
+    other !== previous && mcpServiceKey(other) === service
+    && (other.label || other.name).trim().toLowerCase() === server.label!.toLowerCase())) {
+    throw new Error("Choose a different name for this account.");
+  }
+
+  const values = args.secrets.filter((item) => item.value.length);
+  const field = server.transport === "stdio" ? "env" : "header";
+  const fields = field === "env" ? server.envNames : server.headerNames;
+  if (values.some((entry) => entry.field !== field || !fields.includes(entry.name))) {
+    throw new Error("Every entered credential must match a field on this server.");
+  }
+  const rotate = mcpDestinationChanged(previous, server) && values.length > 0;
+  if (rotate) {
+    if (fields.some((name) => !values.some((item) => item.field === field && item.name === name))) {
+      throw new Error(MCP_REENTER_VALUES);
+    }
+    server.projectAccountId = mcpProjectAccountId(previous);
+    server.connectionId = crypto.randomUUID();
+  }
+  const next = current.map((entry) => entry === previous ? server : entry);
+  checkMcpSettingSize(next);
+
+  // Removed computers lose access before the edit. New ones get it only after
+  // the conditional write. A refused edit can leave a narrower scope.
+  const whereChanged = !sameWhereScope(previous.where, server.where);
+  const before = whereChanged ? intersectWhereScopes(previous.where, server.where) : previous.where ?? null;
+  if (before?.mode === "except" && before.machines.length > MAX_MACHINES_IN_LIST) {
+    throw new Error("Too many excluded computers to update in one step. Pick specific computers instead.");
+  }
+  const oldSlot = { server: previous.name, connectionId: previous.connectionId };
+  const slot = { server: server.name, connectionId: server.connectionId };
+  if (whereChanged && !sameWhereScope(previous.where, before)) {
+    await requireVaultWrite(vault.syncWhere({ ...oldSlot, where: before }));
+  }
+
+  const writeValues = async () => {
+    for (const value of values) {
+      await requireVaultWrite(vault.setSecret({ ...value, ...slot, where: before }));
+    }
+  };
+  try {
+    if (rotate) await writeValues();
+    await store.set(registryRow, next, raw);
+  } catch (error) {
+    if (!rotate) throw error;
+    // A lost response may mean the edit landed. Only delete an unused slot.
+    const live = normalizeMcpRegistry(await store.get(registryRow));
+    const saved = live.find((entry) => entry.connectionId === slot.connectionId);
+    if (!saved) {
+      await requireVaultWrite(vault.pruneSecrets({ ...slot, keep: null }));
+      throw error;
+    }
+    if (JSON.stringify(saved) !== JSON.stringify(normalizeMcpRegistryServer(server))) throw error;
+  }
+
+  // In-place updates must wait for the comparison to succeed too. Otherwise
+  // rejecting a stale edit would still replace a live account's values.
+  if (!rotate && values.length) await writeValues();
+  const fieldsChanged = JSON.stringify([server.headerNames, server.envNames])
+    !== JSON.stringify([previous.headerNames, previous.envNames]);
+  if (rotate) await requireVaultWrite(vault.pruneSecrets({ ...oldSlot, keep: null }));
+  // Changing only projects or the label does not touch the vault. An unchanged
+  // retry does reconcile a previously interrupted computer scope update.
+  if (whereChanged || fieldsChanged || values.length || (sameProjectsScope(previous.projects, server.projects) && previous.label === server.label)) {
+    await requireVaultWrite(vault.syncWhere({ ...slot, where: server.where ?? null }));
+  }
+  if (!rotate && fieldsChanged) await requireVaultWrite(vault.pruneSecrets({ ...slot, keep: server }));
 }

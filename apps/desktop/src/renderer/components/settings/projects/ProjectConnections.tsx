@@ -9,7 +9,7 @@ import { BRAND } from "../../../../shared/brand";
 import { accountDeviceSettingKey } from "../../../../shared/accountSettingsScope";
 import { mcpCatalogueEntry } from "../../../../shared/mcpCatalogue";
 import {
-  mcpAccessRow, mcpConnectionId, mcpProjectAllowsConnection, mcpServiceKey, selectMcpAccounts, type McpProjectAccess,
+  mcpAccessRow, mcpProjectAccountId, mcpProjectAllowsConnection, mcpServiceKey, selectMcpAccounts, type McpProjectAccess,
 } from "../../../../shared/mcpProjectAccess";
 import {
   MCP_OFF_SETTING_KEY, mcpRegistryState, normalizeMcpOffList, type McpRegistryServer,
@@ -198,10 +198,10 @@ export function ProjectConnections({ entry, sources, settings, webMode }: {
             const explicit = access.selections[service];
             const picked = accounts.filter((s) => mcpProjectAllowsConnection(s, keys, access));
             const active = accounts.filter(allowed);
-            const missing = explicit?.filter((id) => !accounts.some((s) => mcpConnectionId(s) === id)) ?? [];
+            const missing = explicit?.filter((id) => !accounts.some((s) => mcpProjectAccountId(s) === id)) ?? [];
             const brand = vendor ? mcpCatalogueBrand(vendor) : null;
             const choose = (ids: string[] | null) => change(selectMcpAccounts(access, service, ids));
-            const selected = explicit ?? picked.map(mcpConnectionId);
+            const selected = explicit ?? picked.map(mcpProjectAccountId);
             const names = active.map((s) => s.label || s.name).join(", ");
             const summary = names === name ? `Allowed on ${machine.name}` : names
               || (missing.length ? "Account unavailable" : picked.length ? `Unavailable on ${machine.name}` : "Off here");
@@ -225,7 +225,7 @@ export function ProjectConnections({ entry, sources, settings, webMode }: {
                     <button className="ade-modern-btn" type="button" disabled={locked || explicit?.length === 0} onClick={() => choose([])}>Turn off here</button>
                   </div>
                   {accounts.map((account) => {
-                    const id = mcpConnectionId(account);
+                    const id = mcpProjectAccountId(account);
                     const excluded = !projectsAllowsProject(account.projects, keys, false) || off.project.includes(account.name);
                     const checked = selected.includes(id);
                     const status = excluded ? "Excluded by connection settings" : !account.enabled ? "Paused on your account"

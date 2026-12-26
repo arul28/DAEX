@@ -239,7 +239,7 @@ struct McpProjectAccess: Equatable, Hashable {
     }
     if isPersonalChat { return true }
     if let choice = selections[server.serviceKey] {
-      return choice.contains(server.effectiveConnectionId)
+      return choice.contains(server.projectSelectionId)
     }
     // Explicitly choosing "Only selected projects" during setup is itself a grant.
     return mode == .all || server.projects?.projectsMode == .only
@@ -472,6 +472,11 @@ struct McpRegistryServerItem: Identifiable, Equatable {
   /// Immutable registration incarnation id (`connectionId` in `mcp.servers`).
   /// New registrations on iOS assign a stable UUID; older rows may omit it.
   var connectionId: String?
+  /// Optional stable project-selection identity preserved when an edit rotates
+  /// `connectionId` to stage new credentials for a changed destination.
+  /// Used ONLY for project selections (`projectSelectionId`), never for
+  /// `vaultSlot`, OAuth keys, or stale-version checks.
+  var projectAccountId: String?
   /// Optional epoch-ms timestamp for a disabled in-flight OAuth reservation
   /// (`pendingSince` in `mcp.servers`). Preserved across round trips while `!enabled`.
   var pendingSince: Double?
@@ -509,13 +514,42 @@ struct McpRegistryServerItem: Identifiable, Equatable {
     return nowMs - pendingSince < Self.pendingRegistrationWindowMs
   }
 
-  /// Mirrors `mcpConnectionId` in `apps/desktop/src/shared/mcpProjectAccess.ts`.
-  var effectiveConnectionId: String {
+  /// Mirrors `mcpProjectAccountId` / `mcpConnectionId` in `apps/desktop/src/shared/mcpProjectAccess.ts`.
+  var projectSelectionId: String {
     if let connectionId = connectionId?.trimmingCharacters(in: .whitespacesAndNewlines),
        Self.isValidName(connectionId) {
+      if let projectAccountId = projectAccountId?.trimmingCharacters(in: .whitespacesAndNewlines),
+         Self.isValidProjectAccountId(projectAccountId, serverName: name) {
+        return projectAccountId
+      }
       return connectionId
     }
     return "legacy:\(name)"
+  }
+
+  /// True when two definitions point to the same transport kind (stdio vs remote)
+  /// and the same endpoint URL or command + arguments.
+  func hasSameDestination(as other: McpRegistryServerItem) -> Bool {
+    if (transport == .stdio) != (other.transport == .stdio) { return false }
+    if transport == .stdio {
+      return command == other.command && args == other.args
+    }
+    return url == other.url
+  }
+
+  /// Keep the form and the conditional write on the same rules. The form
+  /// can separately ask for approval to reuse all previously saved values.
+  func destinationEditError(from original: Self, supplying fields: Set<String>) -> String? {
+    guard serviceKey == original.serviceKey else {
+      return "This is a different service. Add a new connection to keep your current project settings."
+    }
+    if !fields.isEmpty, !hasSameDestination(as: original) {
+      let required = Set(transport == .stdio ? envNames : headerNames)
+      if !required.isSubset(of: fields) {
+        return "Enter every value for this new destination or remove any fields you don’t need."
+      }
+    }
+    return nil
   }
 
   /// Group a second custom connection by the same target as the reviewed one.
@@ -634,6 +668,11 @@ struct McpRegistryServerItem: Identifiable, Equatable {
     return trimmed.unicodeScalars.allSatisfy { isAsciiAlphaNum($0) || $0 == "_" || $0 == "-" }
   }
 
+  static func isValidProjectAccountId(_ raw: String, serverName: String) -> Bool {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    return isValidName(trimmed) || trimmed == "legacy:\(serverName)"
+  }
+
   static func isValidFieldName(_ raw: String) -> Bool {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty, trimmed.count <= McpRegistryLimits.maxFieldNameLength else { return false }
@@ -734,6 +773,7 @@ struct McpRegistryServerItem: Identifiable, Equatable {
   init(
     name: String,
     connectionId: String? = nil,
+    projectAccountId: String? = nil,
     pendingSince: Double? = nil,
     groupId: String? = nil,
     label: String? = nil,
@@ -750,6 +790,14 @@ struct McpRegistryServerItem: Identifiable, Equatable {
   ) {
     self.name = name
     self.connectionId = connectionId
+    let hasValidConnectionId = connectionId
+      .map { Self.isValidName($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? false
+    self.projectAccountId = hasValidConnectionId
+      ? projectAccountId?
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+        .nilIfEmpty
+        .flatMap { Self.isValidProjectAccountId($0, serverName: name) ? $0 : nil }
+      : nil
     self.pendingSince = (!enabled && (pendingSince?.isFinite == true)) ? pendingSince : nil
     self.groupId = groupId
     self.label = label
@@ -777,6 +825,10 @@ struct McpRegistryServerItem: Identifiable, Equatable {
       .trimmingCharacters(in: .whitespacesAndNewlines)
       .nilIfEmpty
       .flatMap { Self.isValidName($0) ? $0 : nil }
+    let projectAccountId: String? = connectionId == nil ? nil : (json["projectAccountId"] as? String)?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .nilIfEmpty
+      .flatMap { Self.isValidProjectAccountId($0, serverName: rawName) ? $0 : nil }
     let pendingSince: Double? = {
       guard !enabled,
             let num = json["pendingSince"] as? NSNumber,
@@ -811,7 +863,8 @@ struct McpRegistryServerItem: Identifiable, Equatable {
         .prefix(McpRegistryLimits.maxArgs))
       let envNames = Self.dedupeFieldNames(((json["envNames"] as? [Any]) ?? []).compactMap { $0 as? String })
       self.init(
-        name: rawName, connectionId: connectionId, pendingSince: pendingSince, groupId: groupId,
+        name: rawName, connectionId: connectionId, projectAccountId: projectAccountId,
+        pendingSince: pendingSince, groupId: groupId,
         label: label, catalogueId: catalogueId, transport: .stdio,
         command: cmd, args: args, url: nil, envNames: envNames, headerNames: [],
         enabled: enabled, whereScope: whereScope, projects: projects
@@ -823,7 +876,8 @@ struct McpRegistryServerItem: Identifiable, Equatable {
       else { return nil }
       let headerNames = Self.dedupeFieldNames(((json["headerNames"] as? [Any]) ?? []).compactMap { $0 as? String })
       self.init(
-        name: rawName, connectionId: connectionId, pendingSince: pendingSince, groupId: groupId,
+        name: rawName, connectionId: connectionId, projectAccountId: projectAccountId,
+        pendingSince: pendingSince, groupId: groupId,
         label: label, catalogueId: catalogueId, transport: transport,
         command: nil, args: [], url: url, envNames: [], headerNames: headerNames,
         enabled: enabled, whereScope: whereScope, projects: projects
@@ -854,6 +908,10 @@ struct McpRegistryServerItem: Identifiable, Equatable {
     if let connectionId = connectionId?.trimmingCharacters(in: .whitespacesAndNewlines),
        Self.isValidName(connectionId) {
       out["connectionId"] = connectionId
+      if let projectAccountId = projectAccountId?.trimmingCharacters(in: .whitespacesAndNewlines),
+         Self.isValidProjectAccountId(projectAccountId, serverName: name) {
+        out["projectAccountId"] = projectAccountId
+      }
     }
     if !enabled, let pendingSince, pendingSince.isFinite {
       if pendingSince.rounded(.towardZero) == pendingSince,

@@ -39,6 +39,12 @@ export function mcpConnectionId(server: McpRegistryServer): string {
   return server.connectionId ?? `legacy:${server.name}`;
 }
 
+/** The choice follows the edited account, even when new credentials require
+ * a fresh vault slot. Removing and adding an account always creates a new ID. */
+export function mcpProjectAccountId(server: McpRegistryServer): string {
+  return server.projectAccountId ?? mcpConnectionId(server);
+}
+
 /** Only the service is inferred from catalogue metadata. Never select an
  * account, a credential or a replacement by comparing endpoints. */
 export function mcpServiceKey(server: McpRegistryServer): string {
@@ -84,7 +90,7 @@ export function mcpProjectAllowsConnection(
   if (server.projects && !projectsAllowsProject(server.projects, projectKeys, isPersonalChat)) return false;
   if (isPersonalChat || !access) return true;
   const choice = access.selections[mcpServiceKey(server)];
-  if (choice) return choice.includes(mcpConnectionId(server));
+  if (choice) return choice.includes(mcpProjectAccountId(server));
   // Explicitly choosing "Only these projects" during setup is itself a grant.
   return access.mode === "all" || server.projects?.mode === "only";
 }

@@ -68,6 +68,9 @@ export type McpRegistryServer = {
   name: string;
   /** Immutable registration identity. Older registrations use their original name. */
   connectionId?: string;
+  /** Stable project selection after a destination and credential change.
+   * Never used to look up credentials or identify a live sign-in. */
+  projectAccountId?: string;
   /** Disabled reservation while this connection is being authorized. */
   pendingSince?: number;
   /** Custom accounts added to the same service share this group. */
@@ -144,8 +147,13 @@ export function normalizeMcpRegistryServer(value: unknown): McpRegistryServer | 
     : undefined;
   const where = isRecord(value.where) ? normalizeWhereScope(value.where) : undefined;
   const projects = isRecord(value.projects) ? normalizeProjectsScope(value.projects) : undefined;
+  const connectionId = typeof value.connectionId === "string" && isValidMcpRegistryName(value.connectionId)
+    ? value.connectionId : undefined;
   const shared = {
-    ...(typeof value.connectionId === "string" && isValidMcpRegistryName(value.connectionId) ? { connectionId: value.connectionId } : {}),
+    ...(connectionId ? { connectionId } : {}),
+    ...(connectionId && typeof value.projectAccountId === "string"
+      && (isValidMcpRegistryName(value.projectAccountId) || value.projectAccountId === `legacy:${name}`)
+      ? { projectAccountId: value.projectAccountId } : {}),
     ...(!enabled && typeof value.pendingSince === "number" && Number.isFinite(value.pendingSince) ? { pendingSince: value.pendingSince } : {}),
     ...(typeof value.groupId === "string" && isValidMcpRegistryName(value.groupId) ? { groupId: value.groupId } : {}),
     ...(label ? { label } : {}),
@@ -549,9 +557,10 @@ export function mcpRegistrySignInGap(
  * embedder injects, so every provider's existing conversion applies.
  *
  * `secret` answers one vault key, or null when this machine does not hold the
- * value. Leave optional metadata out, but withhold a server missing an
- * authentication field rather than letting it start under a different account.
- * `missing` names the fields the person can provide.
+ * value. Every declared field is required. Even a workspace header or
+ * a command-specific variable can select the account. Starting without it
+ * could inherit another account from the runner or the server's defaults.
+ * Optional fields can be left out of the saved definition.
  *
  * A server that wants a browser sign-in this account does not have (or whose
  * sign-in ran out) is never returned, on any provider or surface: a bare URL
@@ -572,15 +581,14 @@ export function mcpRegistryToCallerServers(
     if (mcpRegistryState(server, off, scope) !== "on") continue;
     if (server.transport === "stdio") {
       const env: Record<string, string> = {};
-      let missingCredential = false;
+      const before = missing.length;
       for (const name of server.envNames) {
         const value = secret(mcpSecretVaultKey(server, "env", name));
         if (value == null) {
           missing.push(`${server.name}: ${name}`);
-          if (isMcpAuthHeaderName(name) || server.catalogueId) missingCredential = true;
         } else env[name] = value;
       }
-      if (missingCredential) continue;
+      if (missing.length !== before) continue;
       out[server.name] = {
         type: "stdio",
         command: server.command ?? "",
@@ -602,7 +610,7 @@ export function mcpRegistryToCallerServers(
       continue;
     }
     missing.push(...missingHere);
-    if (missingHere.length && server.headerNames.some((name) => !Object.hasOwn(headers, name) && (server.catalogueId || isMcpAuthHeaderName(name)))) continue;
+    if (missingHere.length) continue;
     // ADE's own browser sign-in, as the header every provider understands. A
     // header the user set by hand wins: it is the more deliberate choice.
     if (signIn.validToken && !Object.keys(headers).some((name) => name.toLowerCase() === "authorization")) {

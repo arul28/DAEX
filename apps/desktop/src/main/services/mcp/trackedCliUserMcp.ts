@@ -200,11 +200,11 @@ function trackedCliRegistryServers(args: {
   // A server that wants a sign-in this account lacks is already held back
   // (`registry.withheld`): a CLI handed its bare URL can open a browser tab
   // on every 401.
-  const incomplete = new Set(registry.missing.map((entry) => entry.split(":")[0]!.trim()));
+  // The shared resolver omits incomplete definitions. Native suppression
+  // uses that same readiness decision for collisions with provider files.
   const complete: CallerMcpServers = {};
   const filters = FILTER_SUPPORT[args.provider] ?? { allow: false, deny: false };
   for (const [name, server] of Object.entries(registry.servers)) {
-    if (incomplete.has(name)) continue;
     if ((server.disallowedTools?.length && !filters.deny) || (server.allowedTools?.length && !filters.allow)) continue;
     complete[name] = server;
   }

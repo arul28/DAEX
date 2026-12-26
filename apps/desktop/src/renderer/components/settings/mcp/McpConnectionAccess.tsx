@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useState } from "react";
 import type { McpRegistryServer } from "../../../../shared/mcpRegistry";
 import type { McpAccountChoice } from "../../../../shared/mcpRegistration";
-import { mcpAccessRow, mcpConnectionId, mcpProjectAllowsConnection, mcpServiceKey } from "../../../../shared/mcpProjectAccess";
+import { mcpAccessRow, mcpProjectAccountId, mcpProjectAllowsConnection, mcpServiceKey } from "../../../../shared/mcpProjectAccess";
 import {
   findProjectOption, formatProjectsLabel, formatWhereLabel, normalizeProjectsScope, normalizeWhereScope, projectsAllowsProject,
   type ProjectsScope, type WhereScope,
@@ -59,7 +59,7 @@ export function useMcpAccountChoice({
     const alongside = current === "alongside";
     const changed = selected.length > 0 && accepted != null && !current;
     const choice: McpAccountChoice = {
-      projectKey: project.key, aliases: project.aliases, previous, keep: alongside ? selected.map(mcpConnectionId) : [],
+      projectKey: project.key, aliases: project.aliases, previous, keep: alongside ? selected.map(mcpProjectAccountId) : [],
     };
     return {
       choice, needsConfirmation: changed,

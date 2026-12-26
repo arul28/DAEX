@@ -64,7 +64,7 @@ import {
 } from "../../../shared/mcpServerRequest";
 import { DAEX_CLOUD_WHERE_KEY, type WhereScope } from "../../../shared/whereScope";
 import {
-  DEFAULT_MCP_PROJECT_ACCESS, mcpAccessRow, mcpConnectionId, mcpProjectAllowsConnection, mcpServiceKey, readMcpProjectAccess,
+  DEFAULT_MCP_PROJECT_ACCESS, mcpAccessRow, mcpConnectionId, mcpProjectAccountId, mcpProjectAllowsConnection, mcpServiceKey, readMcpProjectAccess,
 } from "../../../shared/mcpProjectAccess";
 import { isPendingMcpRegistration, MCP_EDIT_CONFLICT, registerMcpConnection } from "../../../shared/mcpRegistration";
 import type { AccountVaultItem, AccountVaultWriteOptions } from "../../../shared/types/accountVault";
@@ -724,7 +724,7 @@ async function askToAdd(
       reservationId: server.connectionId,
       choice: here && (additional || access.restricted) ? {
         projectKey: here, aliases: keys.filter((key) => key !== here), unproven: context.unprovenProjectKeys,
-        previous, keep: projects === "both" ? existing.map(mcpConnectionId) : [],
+        previous, keep: projects === "both" ? existing.map(mcpProjectAccountId) : [],
       } : undefined,
       prepare: proposal.source === "imported" || asked.length ? async (reserved) => {
         if (proposal.source === "imported") {

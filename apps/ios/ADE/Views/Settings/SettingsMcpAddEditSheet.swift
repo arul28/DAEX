@@ -530,6 +530,7 @@ struct SettingsMcpAddEditSheet: View {
       .filter { !$0.isEmpty }
 
     let connectionId: String?
+    let projectAccountId: String?
     let pendingSince: Double?
     let groupId: String?
     let catalogueId: String?
@@ -538,12 +539,14 @@ struct SettingsMcpAddEditSheet: View {
     switch mode {
     case .create:
       connectionId = UUID().uuidString.lowercased()
+      projectAccountId = nil
       pendingSince = nil
       groupId = nil
       catalogueId = nil
       enabled = true
     case .addAccount(let base):
       connectionId = UUID().uuidString.lowercased()
+      projectAccountId = nil
       pendingSince = nil
       if let match = base.matchedCatalogue, !match.isNative {
         catalogueId = base.catalogueId ?? match.id
@@ -555,6 +558,7 @@ struct SettingsMcpAddEditSheet: View {
       enabled = true
     case .edit(let existing):
       connectionId = existing.connectionId
+      projectAccountId = existing.projectAccountId
       pendingSince = existing.pendingSince
       groupId = existing.groupId
       catalogueId = existing.catalogueId
@@ -567,6 +571,7 @@ struct SettingsMcpAddEditSheet: View {
     var item = McpRegistryServerItem(
       name: trimmedName,
       connectionId: connectionId,
+      projectAccountId: projectAccountId,
       pendingSince: pendingSince,
       groupId: groupId,
       label: trimmedLabel.isEmpty ? nil : String(trimmedLabel.prefix(80)),
@@ -582,15 +587,17 @@ struct SettingsMcpAddEditSheet: View {
       projects: storedProjects
     )
 
-    if let original = mode.editingServer, !allowSavedValues {
-      let changed = item.transport == .stdio
-        ? item.command != original.command || item.args != original.args
-        : item.url != original.url
-      let fields = Set(item.transport == .stdio ? original.envNames : original.headerNames)
-      let reentered = Set(drafts.map(\.name))
-      if changed && cleanFieldNames.contains(where: { fields.contains($0) && !reentered.contains($0) }) {
-        confirmDestination = true
+    if let original = mode.editingServer {
+      if let error = item.destinationEditError(from: original, supplying: Set(drafts.map(\.name))) {
+        errorMessage = error
         return
+      }
+      if !allowSavedValues, drafts.isEmpty, !item.hasSameDestination(as: original) {
+        let saved = Set(item.transport == .stdio ? original.envNames : original.headerNames)
+        if !saved.isDisjoint(with: cleanFieldNames) {
+          confirmDestination = true
+          return
+        }
       }
     }
 

@@ -105,7 +105,7 @@ Account settings hold the following rows.
 
 | Row | Scope | Holds |
 |---|---|---|
-| `mcp.servers` | `all` | Stable tool name, optional account label, `connectionId`, `catalogueId` or `groupId`, `where`, `projects`, transport and target, names of variables and headers, `enabled` and optional `pendingSince` |
+| `mcp.servers` | `all` | Stable tool name, optional account label, `connectionId`, optional `projectAccountId`, `catalogueId` or `groupId`, `where`, `projects`, transport and target, names of variables and headers, `enabled` and optional `pendingSince` |
 | `mcp.access` | `repo:<remote>` | Project rule and explicit account selections for each service |
 | `mcp.access.<machineKey>.<checkoutId>` | `all` | The same rule for a local project identified by machine and checkout |
 | `device.<deviceId>.mcp.off` | `all` | Legacy names off on one computer |
@@ -121,7 +121,10 @@ Account settings hold the following rows.
   connections by their shared group or original name. Each new account gets
   a unique tool name, its own vault keys and a fresh `connectionId`. Existing
   entries without an ID use `legacy:<name>`. Matching a URL or package helps
-  identify a service. It cannot select an account's sign-in.
+  identify a service. It cannot select an account's sign-in. If a new
+  destination and new credentials are saved together, the connection moves
+  to a fresh vault slot. Its original ID stays in `projectAccountId` for
+  project choices only. Removing and adding a connection starts fresh.
 - **Project rule.** Version 1 stores `mode` (`all` or `only`) and `selections`.
   A missing service follows the rule. An empty array turns that service off.
   A list of IDs allows exactly those accounts, even if another account is
@@ -226,8 +229,12 @@ Account settings hold the following rows.
   servers)**, which DAEX corrects after the save if the server answers the
   other way. Saved values show as "Saved" and are never read back into the
   editor. Changing the destination URL or command requires confirmation to
-  reuse saved headers or environment variables. **Paste JSON** accepts the
-  usual `mcpServers`, OpenCode's `mcp`, a bare map or one object.
+  reuse saved headers or environment variables. When replacing values at a
+  new destination, enter all the values you want to keep. They stay separate
+  from the previous destination until the edit succeeds. Switching services
+  requires a new connection so existing project rules stay in force.
+  **Paste JSON** accepts the usual `mcpServers`, OpenCode's `mcp`, a bare map
+  or one object.
 - **Saving** checks the account and the last reviewed settings. Desktop Settings
   and chat reserve a disabled tool name before writing credentials or changing
   project selection. Only that registration can complete or roll back the
@@ -464,8 +471,10 @@ of the lane (a lane `.grok` linked to `~/.grok`) is left alone, and a file DAEX 
 goes in the checkout's `.git/info/exclude`. Deleting the lane forgets them
 (`forgetLaneMcpFiles`).
 
-A server missing its value or with an expired sign-in is left out of a terminal
-(a chat starts it and says so). Values come from the vault through
+Chats and tracked terminals leave out a server if its sign-in has expired or
+any declared header or environment variable is missing. Even a workspace ID
+can determine the account. Omit optional fields from the saved definition
+if you don't need them. Tracked terminals read values through
 `setTrackedCliRegistrySecretReader`, set by the brain at boot.
 
 ## `npx` servers start without npm's launcher
