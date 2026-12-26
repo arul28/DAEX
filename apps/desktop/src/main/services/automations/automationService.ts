@@ -992,6 +992,15 @@ export function scopeAutomationAdeActionArgs(
   personSaved = true,
 ): void {
   const candidates = Array.isArray(resolvedArgs) ? resolvedArgs : [resolvedArgs];
+  if (domain === "chat" || domain === "cloud") {
+    // An automation's own step makes no Lead: the args of a new chat, alone, with a message or in a launch.
+    for (const candidate of candidates) {
+      if (!isRecord(candidate)) continue;
+      for (const create of [candidate, candidate.create, isRecord(candidate.chat) ? candidate.chat.create : null]) {
+        if (isRecord(create)) delete create.lead;
+      }
+    }
+  }
   if (domain === "automations" && AUTOMATION_START_ACTIONS.has(action ?? "")) {
     // A step that starts a rule is an agent asking, whatever its args say: a
     // forged `{ by: "person" }` would skip the runaway guards and limits.
@@ -1012,6 +1021,11 @@ export function scopeAutomationAdeActionArgs(
       if (domain === "automations" && action === "webhookCreateAutomation") {
         delete candidate.callerChatSessionId;
       }
+    }
+  } else if (domain === "lane" && (action === "archive" || action === "delete" || action === "archiveAndReclaim")) {
+    // Refused while a Lead is open in the lane, as the `delete-lane` step is.
+    for (const candidate of candidates) {
+      if (isRecord(candidate)) candidate.automatic = true;
     }
   } else if (domain === "chat") {
     for (const candidate of candidates) {
@@ -3157,7 +3171,7 @@ export function createAutomationService({
       if (!lanes.some((lane) => lane.id === cleanup.laneId)) {
         output = `Scheduled cleanup ${cleanup.id}: lane ${cleanup.laneId} was already deleted.`;
       } else {
-        await laneService.delete({ laneId: cleanup.laneId, ...cleanup.options });
+        await laneService.delete({ laneId: cleanup.laneId, ...cleanup.options }, { automatic: true });
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -4280,7 +4294,7 @@ export function createAutomationService({
           }),
         };
       }
-      await laneService.delete({ laneId, ...options });
+      await laneService.delete({ laneId, ...options }, { automatic: true });
       return {
         status: "succeeded",
         output: JSON.stringify({ status: "deleted", laneId }),

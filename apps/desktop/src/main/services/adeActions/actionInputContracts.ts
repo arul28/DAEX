@@ -963,7 +963,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     cancelScheduledWork: {
       description: "Cancel one DAEX-managed scheduled job. Claude cron cancellation is also requested through CronDelete.",
-      input: "object { sessionId: string, scheduleId: string }",
+      input: "object { sessionId: string, scheduleId: string, ifUnchanged?: { kind, createdAt, cron?, nextRunAt? } }",
       example: "daex actions run chat.cancelScheduledWork --input-json '{\"sessionId\":\"chat-123\",\"scheduleId\":\"cron-abc\"}' --text",
     },
     resumeUsageLimitNow: {

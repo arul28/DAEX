@@ -194,7 +194,7 @@ export function ctoTurnReadsPersonMessage(
  * wake such as a child's report arriving while the turn still runs. Either
  * one is news the CTO may answer, so it reopens a turn `noReply` closed.
  */
-function ctoTurnReadsNewMessage(
+export function ctoTurnReadsNewMessage(
   event: Extract<AgentChatEvent, { type: "user_message" }>,
   provider: AgentChatProvider,
 ): boolean {

@@ -23,6 +23,8 @@ export type SettleAbortReason =
   | "turn_start"
   | "turn_failed"
   | "attention_requested"
+  /** The chat is a Lead, or became one. A Lead stays until the person archives or deletes it. */
+  | "lead"
   /** A peer changed the settle tuple; its decision outranks a settle in flight. */
   | "remote_lifecycle_changed";
 

@@ -3897,6 +3897,8 @@ declare global {
         getOwnerSnapshot: (
           args: ComputerUseOwnerSnapshotArgs,
           pin: OpenProjectBinding,
+          /** `fresh`: skip the short read cache, for a check before a change. */
+          options?: { fresh?: boolean },
         ) => Promise<ComputerUseOwnerSnapshot>;
         deleteArtifacts: (
           args: ComputerUseArtifactDeleteArgs,

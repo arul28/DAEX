@@ -169,6 +169,8 @@ export function useArtifactPreview<E extends HTMLElement = HTMLDivElement>(
      * (`held`), so a chat full of pictures does not fill a slow link.
      */
     holdOnSlowLink?: boolean;
+    /** False when a saved account copy already supplies the preview (skip live reads). */
+    enabled?: boolean;
   } = {},
 ): {
   containerRef: RefObject<E>;
@@ -308,9 +310,11 @@ export function useArtifactPreview<E extends HTMLElement = HTMLDivElement>(
     if (scoutHomeAnswers) setState((s) => (s.failure === "unsent" ? EMPTY_PREVIEW : s));
   }, [scoutHomeAnswers]);
 
+  const enabled = options.enabled !== false;
   useEffect(() => {
     if (
-      !visible
+      !enabled
+      || !visible
       || holding
       || loaded
       || !artifact.uri
@@ -430,6 +434,7 @@ export function useArtifactPreview<E extends HTMLElement = HTMLDivElement>(
   }, [
     allowLocalArtifactProtocol,
     artifact,
+    enabled,
     holding,
     loaded,
     ownProof,

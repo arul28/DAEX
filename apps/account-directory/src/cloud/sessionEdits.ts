@@ -10,7 +10,7 @@ import {
   type CloudSessionEditResponse,
 } from "./contract";
 import type { CloudWaitUntil } from "./analytics";
-import { deleteSavedChat, isoTimeOf, patchChatSummary, type CopyRow } from "./chats";
+import { deleteSavedChat, isoTimeOf, leadStaysOpen, patchChatSummary, savedLeadIds, unavailable, type CopyRow } from "./chats";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, readJson } from "./http";
 import { dropChatFromMentionSnapshots } from "./mentionSnapshots";
 import type { CloudProvider } from "./provider";
@@ -18,7 +18,7 @@ import { LAUNCHED_CHATS_SQL, SAVED_RUNNER_OWNERS_SQL, borrowedNotReleased, chats
 import { userKeys, type UserKeys } from "./seal";
 import { callingComputer, deleteSessionCopy, patchSessionSummary, segmentsAfter, subagentSessionIdsUnder } from "./sessionCopies";
 import { editValues, openEditText, pendingValues, sealEditText, showPendingSettles, takeBackDelete, type EditRow, type EditText, type SummaryPatch } from "./sessionEditRows";
-import { logCloud, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
+import { logCloud, reportCloudFailure, workedSinceMoveSql, type CloudEnv, type ComputerRow } from "./store";
 
 /**
  * What a person does to a chat, CLI or shell of a DAEX Cloud computer that is
@@ -209,7 +209,7 @@ async function movedTo(env: CloudEnv, userId: string, sessionIds: string[], notO
       union
       select held.id, m.target_instance_id, null, m.created_at from held
       join cloud_computer_moves m on m.source_instance_id = held.instance_id and m.user_id = ?1
-      where not exists (select 1 from copies k where k.id = held.id and k.instance_id = m.source_instance_id and k.last_activity_at > m.created_at)
+      where not exists (select 1 from copies k where k.id = held.id and k.instance_id = m.source_instance_id and ${workedSinceMoveSql("m.created_at")})
     )
     select held.id, c.machine_key from held
     join cloud_computers c on c.user_id = ?1 and c.machine_key is not null and c.deleted_at is null and c.mac_delete_after_save_at is null
@@ -251,7 +251,7 @@ async function handleEdit(
   const sessionIds = [...new Set(named.filter((id): id is string => typeof id === "string" && ROW_ID.test(id)))];
   if (!edit || !sessionIds.length || sessionIds.length > CLOUD_SESSION_EDIT_MAX_IDS) return fail("bad_request", UNREADABLE_REQUEST_MESSAGE, 400);
   const keys = edit.deleted === undefined ? await userKeys(env, userId, now) : null;
-  if (edit.deleted === undefined && !keys) return fail("unavailable", "Saved chats aren't available right now. Try again soon.", 503);
+  if (edit.deleted === undefined && !keys) return unavailable();
 
   // Each session is changed where it lives now.
   const own = await liveComputer(env, userId, machineKey);
@@ -260,6 +260,15 @@ async function handleEdit(
   const targets: Array<{ computer: ComputerRow | null; key: string; ids: string[] }> = [{ computer: own, key: machineKey, ids: here }];
   for (const key of new Set(moved.values())) {
     targets.push({ computer: await liveComputer(env, userId, key), key, ids: sessionIds.filter((id) => moved.get(id) === key) });
+  }
+  if (edit.settled || edit.snoozedUntil) {
+    // A Lead stays open: the edit is refused for it as a whole, and goes on for the others.
+    for (const target of targets) {
+      const leads = await savedLeadIds(env, userId, target.ids, target.key, now);
+      if (!leads) return unavailable();
+      target.ids = target.ids.filter((id) => !leads.has(id));
+    }
+    if (!targets.some((target) => target.ids.length)) return leadStaysOpen();
   }
   // Asked of every target, the one a lane moved to as well: it can be deleted by now too.
   if (edit.deleted && !edit.permanent && targets.some((target) => !target.computer && target.ids.length)) {

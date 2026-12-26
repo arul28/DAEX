@@ -20,8 +20,13 @@ import { MENU_CONTENT_CLASS, MENU_ITEM_CLASS, MENU_LABEL_CLASS } from "../ui/pan
 import { useAgentChatApi } from "./agentChatApi";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { extractError } from "../../lib/format";
+import { registerAccountOwnedCache, useAccountOwnedDropEpoch } from "../../state/accountOwnedCaches";
+import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
 import { usePinTargetsTab } from "../../state/crossMachineLanes";
+import { saveChatPart, savedAccountOf, useSavedChatPart } from "../../state/chatActionsCache";
 import { withChatPin } from "./chatMachinePin";
+import { useChatRuntimeScope } from "./ChatRuntimeScope";
+import { useChatActionsAvailabilityContext } from "./chatActionsCloudState";
 
 /**
  * Which login, key or endpoint a chat runs on, as one quiet row pinned to the
@@ -206,40 +211,43 @@ function roomLeft(snapshot: UsageSnapshot | null, provider: string, instanceId: 
  */
 const readCache = new Map<string, unknown>();
 
+registerAccountOwnedCache("chatAccountNoteReads", () => {
+  readCache.clear();
+});
+
 function pinScopeKey(pin: OpenProjectBinding | null): string {
   return pin?.key ?? "bound";
 }
 
-/**
- * One cached read for the note. It runs when `cacheKey` or `rereadToken`
- * changes; `once` skips the read when the cache already holds an answer.
- * Nothing here emits change events, so nothing is polled. A failed read
- * leaves the last answer (or nothing) on screen: the note is decoration on a
- * working chat.
- */
 function useCachedRead<T>(
   cacheKey: string | null,
   read: () => Promise<T> | null,
-  options: { rereadToken?: string | null; once?: boolean } = {},
+  /** `remote`: another computer answers, so the answer goes when the DAEX account changes. */
+  options: { remote: boolean; rereadToken?: string | null; once?: boolean; enabled?: boolean },
 ): T | null {
-  const [answer, setAnswer] = useState<{ key: string; value: T } | null>(null);
+  const { remote } = options;
+  const accountEpoch = useAccountOwnedDropEpoch(remote);
+  const [answer, setAnswer] = useState<{ epoch: number; key: string; value: T } | null>(null);
+  const enabled = options.enabled !== false;
   useEffect(() => {
-    if (!cacheKey || (options.once && readCache.has(cacheKey))) return;
+    if (!cacheKey || !enabled || (options.once && readCache.has(cacheKey))) return;
+    const stamp = accountReadStamp();
     const pending = read();
     if (!pending) return;
     let cancelled = false;
     pending.then((value) => {
+      if (cancelled || (remote && !isAccountReadCurrent(stamp))) return;
       readCache.set(cacheKey, value);
-      if (!cancelled) setAnswer({ key: cacheKey, value });
+      setAnswer({ epoch: accountEpoch, key: cacheKey, value });
     }).catch(() => undefined);
     return () => {
       cancelled = true;
     };
-    // `read` is rebuilt each render; the key and token say when to call it.
+    // `read` is rebuilt each render; the key, account epoch, enabled flag and token say when to call it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cacheKey, options.rereadToken]);
+  }, [accountEpoch, cacheKey, enabled, options.rereadToken, remote]);
   if (!cacheKey) return null;
-  if (answer?.key === cacheKey) return answer.value;
+  if (answer?.epoch === accountEpoch && answer.key === cacheKey) return answer.value;
   return (readCache.get(cacheKey) as T | undefined) ?? null;
 }
 
@@ -270,16 +278,30 @@ export function ChatAccountNote({
   onSwitched?: () => void;
 }) {
   const agentChatApi = useAgentChatApi();
+  const scope = useChatRuntimeScope();
+  const availability = useChatActionsAvailabilityContext();
   const runsOnTab = usePinTargetsTab(runtimePin);
+  const computerAway = scope.computerGone || scope.machineRests || !scope.online;
   const turnAccount = useMemo(() => latestTurnAccount(events), [events]);
   const multi = isProviderInstanceProvider(provider) ? provider : null;
   const boundInstanceId = multi ? (clean(instanceId) ?? multi) : null;
-  // The registry is read again when the bound account changes (a move).
-  const instances = useCachedRead<ProviderInstance[]>(
+  const accountEpoch = useAccountOwnedDropEpoch(scope.isRemote);
+  const [wokenRegistry, setWokenRegistry] = useState<{
+    epoch: number;
+    sessionId: string;
+    pin: OpenProjectBinding | null;
+    instances: ProviderInstance[];
+  } | null>(null);
+  const liveInstances = useCachedRead<ProviderInstance[]>(
     multi ? `accounts|${pinScopeKey(runtimePin)}|${multi}` : null,
     () => (multi ? window.ade?.providerInstances?.list({ provider: multi }, runtimePin) ?? null : null),
-    { rereadToken: boundInstanceId },
+    { remote: scope.isRemote, rereadToken: `${boundInstanceId ?? ""}|${computerAway ? "away" : "live"}`, enabled: !computerAway },
   );
+  const instances = liveInstances
+    ?? (wokenRegistry?.epoch === accountEpoch && wokenRegistry.sessionId === sessionId ? wokenRegistry.instances : null);
+  const activeSwitchPin = liveInstances
+    ? runtimePin
+    : (wokenRegistry?.epoch === accountEpoch && wokenRegistry.sessionId === sessionId ? wokenRegistry.pin : runtimePin);
   const keyId = !preset ? clean(credentialId) : null;
   const credentialLabel = useCachedRead<string | null>(
     keyId ? `key|${pinScopeKey(runtimePin)}|${keyId}` : null,
@@ -287,9 +309,9 @@ export function ChatAccountNote({
       ? window.ade.apiCredentials.list({}, runtimePin)
         .then((rows) => clean(rows.find((row) => row.credentialId === keyId)?.label))
       : null,
-    { once: true },
+    { remote: scope.isRemote, once: true, enabled: !computerAway },
   );
-  const model = useMemo(
+  const liveModel = useMemo(
     () => resolveChatAccountNote({
       provider,
       sessionInstanceId: instanceId,
@@ -302,6 +324,17 @@ export function ChatAccountNote({
     }),
     [provider, instanceId, credentialId, turnAccount, instances, preset, credentialLabel, subject],
   );
+  const livePrimary = scope.isRemote && !computerAway ? liveModel?.primary ?? null : null;
+  const liveDetail = liveModel?.detail ?? "";
+  useEffect(() => {
+    if (!sessionId || !livePrimary) return;
+    void saveChatPart(sessionId, "account", savedAccountOf({ provider, primary: livePrimary, detail: liveDetail }), { atMs: Date.now(), account: accountReadStamp() });
+  }, [liveDetail, livePrimary, provider, sessionId]);
+  const saved = useSavedChatPart(sessionId, "account", computerAway && !liveModel);
+  const savedModel = saved && (!clean(provider) || saved.provider === clean(provider))
+    ? { family: saved.provider, primary: saved.primary, detail: saved.detail }
+    : null;
+  const model = liveModel ?? savedModel;
   const current = multi && boundInstanceId ? findInstance(instances, multi, boundInstanceId) : null;
   const targets = useMemo(
     () => switchTargets(instances, multi, current?.id ?? null),
@@ -311,6 +344,12 @@ export function ChatAccountNote({
   const [pendingId, setPendingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [usage, setUsage] = useState<UsageSnapshot | null>(null);
+  const wakingAccount = availability.isRowWaking("account");
+  useEffect(() => {
+    setOpen(false);
+    setError(null);
+    setUsage(null);
+  }, [accountEpoch]);
 
   if (!model) return null;
   const row = (
@@ -321,42 +360,104 @@ export function ChatAccountNote({
       {/* Only the email (or key / endpoint): the label and plan live in the
           hover title, so the row never has to cut anything off. */}
       <span className="min-w-0 truncate text-fg/60">{model.primary}</span>
+      {wakingAccount ? (
+        <span className="ml-auto shrink-0 text-fg/45">{availability.wakingLabel}</span>
+      ) : null}
     </>
   );
   const rowClass = "flex h-[30px] w-full min-w-0 items-center gap-2 px-4 font-sans text-[11px] leading-4";
   // A saved key or custom provider pays for the turns, so there is no account to switch.
+  // While a sleeping multi-account chat hasn't cached its account registry yet,
+  // keep the row clickable to wake and load the switcher on demand (never on read).
   const keyed = Boolean(preset) || Boolean(clean(credentialId));
-  if (keyed || !current || targets.length === 0 || typeof agentChatApi?.switchAccount !== "function") {
+  const canSwitchApi = !keyed && Boolean(multi) && typeof agentChatApi?.switchAccount === "function";
+  const canWakeToLoadAccounts = computerAway
+    && canSwitchApi
+    && instances === null
+    && availability.canWake
+    && !availability.blockedReason;
+  const cannotSwitch = !canSwitchApi
+    || Boolean(availability.blockedReason)
+    || (!canWakeToLoadAccounts && (!current || targets.length === 0));
+  if (cannotSwitch) {
     return (
       <div data-testid="chat-account-note" className={rowClass} title={model.detail}>
         {row}
       </div>
     );
   }
+  if (canWakeToLoadAccounts) {
+    return (
+      <button
+        type="button"
+        data-testid="chat-account-note"
+        disabled={wakingAccount}
+        onClick={() => {
+          const stamp = accountReadStamp();
+          void availability.runOnAwakeComputer("account", async ({ livePin, isCurrent }) => {
+            const targetPin = livePin ?? runtimePin;
+            if (multi && window.ade?.providerInstances?.list) {
+              const list = await window.ade.providerInstances.list({ provider: multi }, targetPin).catch(() => null);
+              if (list && isCurrent() && isAccountReadCurrent(stamp)) {
+                readCache.set(`accounts|${pinScopeKey(targetPin)}|${multi}`, list);
+                setWokenRegistry({ epoch: accountEpoch, sessionId, pin: targetPin, instances: list });
+                const nextCurrent = boundInstanceId ? findInstance(list, multi, boundInstanceId) : null;
+                if (nextCurrent && switchTargets(list, multi, nextCurrent.id).length > 0) {
+                  setOpen(true);
+                }
+              }
+            }
+          }, { itemId: "load", errorTitle: availability.isMac ? "Couldn't start" : "Couldn't wake" });
+        }}
+        className={cn(
+          rowClass,
+          "group cursor-pointer text-left outline-none transition-colors hover:bg-fg/[0.03] focus-visible:bg-fg/[0.05] disabled:cursor-default disabled:opacity-60",
+        )}
+        title={`${model.detail}\n${availability.isMac ? "Start computer to switch accounts." : "Wake computer to switch accounts."}`}
+      >
+        {row}
+        {!wakingAccount ? (
+          <CaretUpDown
+            size={11}
+            className="ml-auto shrink-0 text-fg/30 transition-colors group-hover:text-fg/60"
+            aria-hidden
+          />
+        ) : null}
+      </button>
+    );
+  }
+  if (!current) return null;
 
   const onOpenChange = (next: boolean) => {
-    if (pendingId) return;
+    if (pendingId || wakingAccount) return;
     setOpen(next);
     setError(null);
     // Usage numbers are this machine's; a chat on another machine shows none.
-    if (next && runsOnTab) {
+    if (next && runsOnTab && !computerAway) {
       window.ade?.usage?.getSnapshot().then(setUsage).catch(() => undefined);
     }
   };
 
   const switchTo = (target: ProviderInstance) => {
-    if (busy || pendingId) return;
+    if (busy || pendingId || wakingAccount) return;
     setPendingId(target.id);
     setError(null);
-    withChatPin(runtimePin, (chatPin) => agentChatApi.switchAccount({ sessionId, instanceId: target.id }, chatPin))
-      .then((result) => {
-        if (!result.ok) {
-          setError(result.message);
-          return;
-        }
-        setOpen(false);
-        onSwitched?.();
-      })
+    const runSwitch = async (pin: OpenProjectBinding | null) => {
+      const result = await withChatPin(pin, (chatPin) => agentChatApi.switchAccount({ sessionId, instanceId: target.id }, chatPin));
+      if (!result.ok) {
+        setError(result.message);
+        return;
+      }
+      setOpen(false);
+      onSwitched?.();
+    };
+    const task = computerAway
+      ? availability.runOnAwakeComputer("account", ({ livePin, isCurrent }) => {
+          if (!isCurrent()) return;
+          return runSwitch(livePin);
+        }, { itemId: target.id, onError: setError })
+      : runSwitch(activeSwitchPin);
+    void task
       .catch((cause: unknown) => setError(extractError(cause)))
       .finally(() => setPendingId(null));
   };
@@ -365,7 +466,7 @@ export function ChatAccountNote({
     const left = roomLeft(usage, instance.provider, instance.id);
     const name = accountName(instance);
     let side: string | null = left === null ? null : `${Math.round(left)}% left`;
-    if (pendingId === instance.id) side = "Switching…";
+    if (pendingId === instance.id) side = wakingAccount ? availability.wakingLabel : "Switching…";
     return (
       <>
         <span className="flex w-3.5 shrink-0 justify-center text-fg/70">

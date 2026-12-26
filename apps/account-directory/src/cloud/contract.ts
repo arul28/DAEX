@@ -2332,8 +2332,13 @@ export type CloudChatRowInput = {
    * place. Left out by older computers: a client then has only `lastActivityAt`.
    */
   startedAt?: string | null;
-  /** The chat's one-line status note; null: none. Left out: an older computer that says nothing about it. */
+  /** The chat's one-line status note, as the chat wrote it; null: none. Left out: an older computer that says nothing about it. */
   statusNote?: string | null;
+  /**
+   * What a Lead waited for when its computer saved it ("Waiting for 2 threads", `leadRestLine`); it goes before its note.
+   * Null: nothing. Left out: no Lead, or an older computer.
+   */
+  restLine?: string | null;
 };
 
 /** A lane color as a saved row or a launch carries it: `#rrggbb`. */
