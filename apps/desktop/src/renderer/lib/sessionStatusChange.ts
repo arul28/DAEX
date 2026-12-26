@@ -67,6 +67,8 @@ export function sessionStatusChangeModel(args: {
   session: TerminalSessionSummary;
   nowMs?: number;
   waitingReason?: WorkBoardWaitingReason | null;
+  /** Also a Lead whose promotion is still on its way (`isEffectiveLeadSession`). */
+  isLead: boolean;
 }): SessionStatusChangeModel {
   const { session } = args;
   const nowMs = args.nowMs ?? Date.now();
@@ -172,5 +174,9 @@ export function sessionStatusChangeModel(args: {
     },
   ];
 
-  return { options, snoozed, currentLabel };
+  // A Lead stays until the person archives or deletes it: it can't be filed away.
+  const offered = args.isLead
+    ? options.filter((option) => option.target !== "done" && option.target !== "snoozed")
+    : options;
+  return { options: offered, snoozed, currentLabel };
 }

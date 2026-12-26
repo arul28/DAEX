@@ -582,28 +582,28 @@ describe("DAEX Leads runtime contracts", () => {
     expect(sessionService.get(lead.id)?.lead?.avatar.generating).toBeFalsy();
   });
 
-  it("strips lead config for agent and cto callers on createSession and startLaunch parsing", async () => {
+  it("starts an agent's Lead without a drawn avatar owed, on createSession and startLaunch parsing", async () => {
     mockClaudeReplies([]);
     const { service, sessionService } = createService();
-    const config = createDefaultLeadConfig({ seed: "agent-attempt" });
+    const config = createDefaultLeadConfig({ seed: "agent-attempt", generating: true });
+    const plain = { avatar: { autoUpgradedAt: expect.any(String) } };
 
     const created = await service.createSession({
       laneId: "lane-1",
       provider: "claude",
       model: "sonnet",
-      lead: config,
-      runtimeActor: { kind: "agent", chatSessionId: "caller-chat" },
+      lead: config, runtimeActor: { kind: "agent", chatSessionId: "caller-chat" },
     });
-    expect(sessionService.get(created.id)?.lead ?? null).toBeNull();
+    expect(sessionService.get(created.id)?.lead).toMatchObject(plain);
+    expect(sessionService.get(created.id)?.lead?.avatar.generating).toBeUndefined();
 
     const ctoCreated = await service.createSession({
       laneId: "lane-1",
       provider: "claude",
       model: "sonnet",
-      lead: config,
-      runtimeActor: { kind: "cto" },
+      lead: config, runtimeActor: { kind: "cto" },
     });
-    expect(sessionService.get(ctoCreated.id)?.lead ?? null).toBeNull();
+    expect(sessionService.get(ctoCreated.id)?.lead).toMatchObject(plain);
 
     const parsedAgentLaunch = parseAgentChatCreateFields({
       provider: "claude",
@@ -611,7 +611,7 @@ describe("DAEX Leads runtime contracts", () => {
       lead: config,
       runtimeActor: { kind: "agent", chatSessionId: "caller-chat" },
     });
-    expect(parsedAgentLaunch.lead).toBeUndefined();
+    expect(parsedAgentLaunch.lead).toMatchObject(plain);
 
     const parsedCtoLaunch = parseAgentChatCreateFields({
       provider: "claude",
@@ -619,7 +619,7 @@ describe("DAEX Leads runtime contracts", () => {
       lead: config,
       runtimeActor: { kind: "cto" },
     });
-    expect(parsedCtoLaunch.lead).toBeUndefined();
+    expect(parsedCtoLaunch.lead).toMatchObject(plain);
 
     const parsedUserLaunch = parseAgentChatCreateFields({
       provider: "claude",

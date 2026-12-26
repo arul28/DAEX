@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useMemo } from "react";
+import React, { createContext, useContext, useMemo, useSyncExternalStore } from "react";
 
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import type { LaneSummary } from "../../../shared/types/lanes";
@@ -9,6 +9,8 @@ import {
   useLanesForPin,
   useMachineEntryForBinding,
 } from "../../state/crossMachineLanes";
+import { isSavedChatsMachineId } from "../../state/cloudSavedChats";
+import { machineOnline, subscribeCloudConnectionOnline } from "../../state/cloudSavedChatsSync";
 import { selectActiveProjectRoot, useAppStore } from "../../state/appStore";
 import { isActiveBindingPin } from "../../lib/chatMachineRouting";
 
@@ -159,10 +161,14 @@ export function chatRunsOnThisComputer(scope: Pick<ChatMachineScope, "isActiveBi
   return !scope.isRemote && scope.isActiveBinding;
 }
 
+const NOOP_SUBSCRIBE = () => () => undefined;
+const ALWAYS_TRUE = () => true;
+
 export function useChatRuntimeScopeForPin(
   pin: OpenProjectBinding | null,
   laneId: string | null,
   bindingOverride?: OpenProjectBinding | null,
+  onlineOverride?: boolean,
 ): ChatMachineScope {
   // The pinned machine's own slice of the cross-machine union. A foreign lane
   // is absent from the tab-bound `lanes` array, so its worktree path — and
@@ -173,11 +179,26 @@ export function useChatRuntimeScopeForPin(
   const boundBinding = useAppStore((state) => state.projectBinding);
   // An ADE Cloud computer reads "ADE Cloud", never its generated name.
   const { computers: cloudComputers } = useAdeCloudLaneComputers();
+  const resolvedBinding = bindingOverride !== undefined ? bindingOverride : (pin ?? boundBinding ?? null);
+  const remoteTargetId = onlineOverride === undefined && resolvedBinding?.kind === "remote" ? resolvedBinding.targetId : null;
+  const syncedOnline = useSyncExternalStore(
+    remoteTargetId ? subscribeCloudConnectionOnline : NOOP_SUBSCRIBE,
+    remoteTargetId ? () => machineOnline(remoteTargetId) : ALWAYS_TRUE,
+    remoteTargetId ? () => machineOnline(remoteTargetId) : ALWAYS_TRUE,
+  );
+  const targetOnline = onlineOverride !== undefined ? onlineOverride : syncedOnline;
 
   return useMemo<ChatMachineScope>(() => {
-    const binding = bindingOverride !== undefined ? bindingOverride : (pin ?? boundBinding ?? null);
+    const binding = resolvedBinding;
     const lane = laneId ? lanes.find((entry) => entry.id === laneId) ?? null : null;
     const isActiveBinding = !pin || isActiveBindingPin(pin, boundBinding);
+    const online = binding?.kind !== "remote"
+      ? true
+      : isSavedChatsMachineId(binding.targetId)
+        ? false
+        : isActiveBinding
+          ? targetOnline
+          : (pinnedMachine ? pinnedMachine.online !== false : targetOnline);
     return {
       pin,
       isActiveBinding,
@@ -188,12 +209,9 @@ export function useChatRuntimeScopeForPin(
       rootPath: pin && !isActiveBinding ? pin.rootPath : boundProjectRoot,
       isRemote: binding?.kind === "remote",
       machineName: machineLabelForBinding(binding, cloudComputers),
-      // Only another machine can be known-offline. The bound machine's own
-      // liveness is the window's problem, not this chat's.
-      online: isActiveBinding || pinnedMachine?.online !== false,
+      online,
     };
   }, [
-    bindingOverride,
     boundBinding,
     boundProjectRoot,
     cloudComputers,
@@ -201,6 +219,8 @@ export function useChatRuntimeScopeForPin(
     lanes,
     pin,
     pinnedMachine,
+    resolvedBinding,
+    targetOnline,
   ]);
 }
 
@@ -361,6 +381,8 @@ export type ChatRuntimeScopeProviderProps = {
   cloudMachine?: AdeCloudMachineRef | null;
   /** Whether a scout's cloud computer rests (`chatScope.resting === true`). Absent for every other chat. */
   scoutRests?: boolean;
+  /** Pre-computed remote reachability shared by the host pane to avoid a duplicate subscription. */
+  onlineOverride?: boolean;
   children: React.ReactNode;
 };
 
@@ -375,9 +397,10 @@ export function ChatRuntimeScopeProvider({
   home,
   cloudMachine = null,
   scoutRests,
+  onlineOverride,
   children,
 }: ChatRuntimeScopeProviderProps) {
-  const machineScope = useChatRuntimeScopeForPin(pin, laneId, binding);
+  const machineScope = useChatRuntimeScopeForPin(pin, laneId, binding, onlineOverride);
   const scope = useMemo(
     () => ({
       ...machineScope,

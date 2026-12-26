@@ -120,7 +120,9 @@ export function SessionStatusSlot({
     // Structured provider attention can arrive without a chat tool type or
     // ADE's explicit `ask`; keep its session card dismissible as well.
     || session.attentionSource === "provider_structured";
-  const canSettle = settled || (!isActivelyRunning && canDismissNeedsYou);
+  // A Lead stays until the person archives or deletes it.
+  const isLead = Boolean(session.lead);
+  const canSettle = !isLead && (settled || (!isActivelyRunning && canDismissNeedsYou));
   const settleNudgeTurnId = session.settleNudgeTurnId ?? null;
   const showSettleNudge = Boolean(
     actionsEnabled
@@ -190,13 +192,15 @@ export function SessionStatusSlot({
             (snoozeMenuOpen || showSettleNudge) && "static opacity-100",
           )}
         >
-          <SessionSnoozeControl
-            session={session}
-            snoozed={snoozed}
-            compact={compact}
-            runtimePin={runtimePin}
-            onOpenChange={setSnoozeMenuOpen}
-          />
+          {isLead ? null : (
+            <SessionSnoozeControl
+              session={session}
+              snoozed={snoozed}
+              compact={compact}
+              runtimePin={runtimePin}
+              onOpenChange={setSnoozeMenuOpen}
+            />
+          )}
           {canSettle ? (
             <PaneTooltip
               label={settled ? "Un-settle session" : "Settle session"}

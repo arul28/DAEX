@@ -581,5 +581,18 @@ describe("automation rules that follow the account", () => {
         expect(actionArgs.callerChatSessionId).toBeUndefined();
       }
     }
+
+    // Nor does such a step make a Lead, in any shape that starts a chat.
+    for (const [domain, action, stepArgs] of [
+      ["chat", "createSession", { lead: {}, title: "x" }],
+      ["chat", "createSession", [{ lead: {}, title: "x" }]],
+      ["chat", "createSessionAndSend", { create: { lead: {}, title: "x" } }],
+      ["chat", "startLaunch", { chat: { create: { lead: {}, title: "x" } } }],
+      ["cloud", "lane_launch", { chat: { create: { lead: {}, title: "x" } } }],
+    ] as const) {
+      scopeAutomationAdeActionArgs(domain, stepArgs, "rule-1", action, null, false);
+      expect(JSON.stringify(stepArgs), `${domain}.${action}`).not.toContain("lead");
+      expect(JSON.stringify(stepArgs), `${domain}.${action}`).toContain("title");
+    }
   });
 });
