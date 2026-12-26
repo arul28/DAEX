@@ -5857,8 +5857,7 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
         state: { passed: true, failedChecks: ["lint"] },
       });
 
-      // Repeated ticks after the move must not spend a turn on an empty
-      // review from our reply or a timestamp-only edit to a bot summary.
+      // Our empty reply and timestamp-only edits must not wake the chat after the move.
       const pr = { ...service.listAll().find(row => row.id === "pr-77")!, headSha: "head-77", checksStatus: "pending" as const };
       const posted = "2026-12-06T00:03:00Z";
       const comment = {
@@ -5869,7 +5868,6 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
       const inline = { ...comment, id: "review:bot", source: "review" as const, body: "Inline finding" };
       const delayed = Promise.withResolvers<typeof pr[]>();
       const refreshing = Promise.withResolvers<void>();
-      let first = true;
       service.chatWatchStore.recordAdeComment("pr-77", `reply-review:${posted}:daex`);
       const messageSession = vi.fn(async () => {});
       const watchLogger = makeLogger();
@@ -5880,12 +5878,10 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
         sessionService: { get: () => ({ toolType: "claude-chat" }) },
         prService: {
           chatWatchStore: service.chatWatchStore, listAll: () => [pr],
-          refresh: async () => {
-            if (!first) return [pr];
-            first = false;
+          refresh: vi.fn(async () => [pr]).mockImplementationOnce(() => {
             refreshing.resolve();
             return delayed.promise;
-          },
+          }),
           getHeadChecks: async () => ({ headSha: null, checks: [], complete: true, source: "rest", mergeConflicts: null }), readComments: async () => ({ comments: [comment, inline], complete: true }),
           getReviewThreadStates: async () => [],
           getReviews: async () => [{ reviewer: "daex", reviewerAvatarUrl: null, state: "commented", body: null, submittedAt: posted }],
@@ -5893,8 +5889,7 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
         messageSession, emitPrEvent: () => {},
       });
       try {
-        // Both batches captured the upgraded watch. The slower refresh must
-        // see the faster batch's committed cursor when it enters the worker.
+        // The slower refresh must see the faster batch's committed cursor.
         const stale = service.chatWatchStore.getForPair("pr-77", "chat-1")!;
         const slow = watcher.evaluate();
         await refreshing.promise;
