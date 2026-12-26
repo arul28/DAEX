@@ -3582,6 +3582,7 @@ function parseAutoNamedTargetLane(value: unknown): { expectedName: string; tempo
 }
 
 type PersistedChatState = {
+  mcpGapsTold?: string;
   deferredChildNotes?: DeferredChildNote[];
   version: 1 | 2;
   sessionId: string;
@@ -7086,6 +7087,8 @@ type ForkLaneNaming = {
 };
 
 type ManagedChatSession = {
+  /** The registry gaps this chat was last told about (a hash). Saved, so a restart does not write the same notice again. */
+  mcpGapsTold?: string;
   deferredChildNotes?: DeferredChildNote[];
   deliveringChildNote?: boolean;
   retryChildNote?: boolean;
@@ -15838,9 +15841,6 @@ export function createAgentChatService(args: {
    */
   const callerMcpMissingHeadersNoticeBySession = new Map<string, string>();
 
-  /** Which registry gaps each chat was last told about, so a notice is written once, not once per launch. */
-  const mcpRegistryNoticeBySession = new Map<string, string>();
-
   /**
    * The registry servers each chat's running agent was started with, by the
    * runtime epoch they were read in. A teardown bumps the epoch, so the next
@@ -15965,11 +15965,10 @@ export function createAgentChatService(args: {
       }));
     }
     const { gaps } = registry;
-    const key = gaps.join("\n");
-    if (!key) {
-      mcpRegistryNoticeBySession.delete(managed.session.id);
-    } else if (mcpRegistryNoticeBySession.get(managed.session.id) !== key) {
-      mcpRegistryNoticeBySession.set(managed.session.id, key);
+    const told = gaps.length ? createHash("sha256").update(gaps.join("\n")).digest("hex").slice(0, 16) : undefined;
+    if (managed.mcpGapsTold !== told) {
+      managed.mcpGapsTold = told;
+      persistChatState(managed);
       for (const message of gaps) {
         emitChatEvent(managed, { type: "system_notice", noticeKind: "warning", severity: "warning", message });
       }
@@ -28891,6 +28890,7 @@ export function createAgentChatService(args: {
       ...(managed.session.identityKey ? { identityKey: managed.session.identityKey } : {}),
       ...(managed.session.identityKey && managed.session.botId ? { botId: managed.session.botId } : {}),
       ...(managed.botLastReply ? { botLastReply: managed.botLastReply } : {}),
+      ...(managed.mcpGapsTold ? { mcpGapsTold: managed.mcpGapsTold } : {}),
       ...(managed.deferredChildNotes?.length ? { deferredChildNotes: managed.deferredChildNotes } : {}),
       ...(managed.pendingBotAsks?.length ? { pendingBotAsks: managed.pendingBotAsks } : {}),
       ...(managed.botAskInFlight ? { botAskInFlight: managed.botAskInFlight } : {}),
@@ -29863,6 +29863,7 @@ export function createAgentChatService(args: {
         ...(devinCloud ? { devinCloud } : {}),
         ...(approvalOverrides?.length ? { approvalOverrides } : {}),
         ...(pendingSteers?.length ? { pendingSteers } : {}),
+        ...(typeof record.mcpGapsTold === "string" ? { mcpGapsTold: record.mcpGapsTold } : {}),
         ...(Array.isArray(record.deferredChildNotes)
           ? { deferredChildNotes: record.deferredChildNotes.filter(isDeferredChildNote).slice(0, MAX_PENDING_STEERS) }
           : {}),
@@ -41848,6 +41849,7 @@ export function createAgentChatService(args: {
       return managed;
     }
     const transcriptHydration = readTranscriptHydrationState(managed);
+    if (persisted?.mcpGapsTold) managed.mcpGapsTold = persisted.mcpGapsTold;
     if (persisted?.deferredChildNotes?.length) {
       // A restart between the transcript append and the queue save must
       // not replay a note already handed to the conversation.
@@ -106676,7 +106678,6 @@ export function createAgentChatService(args: {
     }
     mcpApps.deleteSession(trimmedSessionId);
     generatedMedia.deleteSession(trimmedSessionId);
-    mcpRegistryNoticeBySession.delete(trimmedSessionId);
     turnsBlockedOnSignIn.delete(trimmedSessionId);
     signInAttentionRaised.delete(trimmedSessionId);
 
