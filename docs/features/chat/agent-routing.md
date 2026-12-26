@@ -630,9 +630,11 @@ create.
   the next turn, which resumes the same session and can write again. A mode
   change during a turn sends the approval mode at once; the flags wait for the
   next turn, so the running turn keeps its file tools and the chat says so.
-  Queued messages move to the new host. A turn Muse started by itself (a goal, a
-  finished subagent) is stopped and its host replaced at once
-  (`endMuseOwnTurnWithTools`).
+  Queued messages move to the new host. A message sent into that running turn
+  waits for the next one instead of joining it (`museHostKeepsTools`). What Muse
+  does by itself (a goal's turn, a background subagent or task) is stopped and
+  its host replaced at once, or when that turn ends (`endMuseOwnWorkWithTools`).
+- The chat's model wins over the one a resumed session last ran.
 - Each turn tells the agent that the tools are off (`museReadOnlyDirective`).
 - `--disable-shell` also refuses the person's own `!command`, so that command
   gets a host with only `--disable-write`; the next message takes the shell
