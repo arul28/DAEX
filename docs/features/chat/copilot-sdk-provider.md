@@ -65,8 +65,8 @@ renderer or iOS.
   standalone runtime's build installs only that package, and the CLI bundle
   inlines the SDK from there. Bump both together; `verify-built-cli.mjs`
   fails a build whose bundles name a package `apps/ade-cli` does not install.
-- `@microsoft/copilot-sdk` 2.0.12 (`apps/desktop/package.json`) ships runtime
-  1.0.125 (SDK protocol 4) in `@microsoft/copilot-sdk-<platform>`. DAEX pins
+- `@microsoft/copilot-sdk` 2.0.16 (`apps/desktop/package.json`) ships runtime
+  1.0.129 (SDK protocol 4) in `@microsoft/copilot-sdk-<platform>`. DAEX pins
   it as tool `copilot` (from `package-lock.json`) and downloads it to
   `~/.ade/tools`; the installer does not carry it.
 - The worker starts it as a child process with
@@ -75,7 +75,7 @@ renderer or iOS.
   default is to load the runtime into the worker process; DAEX never does,
   since it runs its own pinned runtime with its own env and home.
 - The terminal pin `copilot-cli` (`apps/ade-cli/scripts/pins/copilot-cli.json`)
-  is 1.0.125 too, so a chat and a terminal run the same Copilot. The runtime
+  is 1.0.129 too, so a chat and a terminal run the same Copilot. The runtime
   must stay the version its SDK names (the SDK's `package.json`
   `copilotCliVersion`); move `copilot-cli` to that version with a chat bump.
   Both share `~/.copilot`, so a session one wrote can be continued in the
@@ -328,8 +328,12 @@ takes paths (`Get-Content paths.txt | Get-Item`).
   it with the SDK's `createAttributedResult` (`source: "human_response"`), and
   Copilot records `permission.completed` `decisionSource: "human_response"`;
   Assisted treats that as the person's own authority. DAEX's automatic
-  approvals (Auto-edit, Full-auto, an Assisted `approve`), cancels, timeouts and
-  fallbacks go back unlabeled, and so does any answer an agent gives: a stamped
+  approvals are labeled too (`copilotDecisionLabel`): `assisted_approval` for an
+  Assisted `approve`, `host_policy` for every other one (Auto-edit, Full-auto,
+  read-only commands, a host policy). The label does not change the decision:
+  runtime 1.0.129 also runs a sandbox bypass approved as `host_policy`. Cancels,
+  timeouts and fallbacks go back unlabeled (`decisionSource` is then absent),
+  and so does any answer an agent gives: a stamped
   agent or CTO caller of `chat.respondToInput`, and every answer through
   `approveToolUse`, which agents reach unstamped. The phone's approve buttons
   use `chat.approve`, which is that path, so they are unlabeled too.
@@ -431,6 +435,10 @@ commands."
   (`limitPrediction.predict`).
 - Mapping lives in `copilotSdkEventMapper.ts`. Notable rules:
   - A full `assistant.message` is skipped when its deltas streamed.
+  - After a dropped model stream (`assistant.turn_retry`), Copilot writes the
+    reply again from its start under a new message id. When the new text
+    starts, a `transcript_retraction` takes the old one back; if no new text
+    comes, the old text stays.
   - `tool.execution_complete` `fileEdits` → file-change rows with diffs from
     `result.detailedContent`; write approvals also carry a `diff`.
   - A running shell call's `tool.shell_output` chunks (append-only; runtime
@@ -481,6 +489,9 @@ prompt.
   return that token; otherwise cancel and post one notice per chat and server
   telling the user to add or sign in to the server in Settings → Integrations → MCP servers.
   DAEX never starts a browser OAuth flow for these.
+- `mcp.oauthTokenStorage` is `"in-memory"` for every session: unset, SDK 2.0.13
+  and newer share MCP sign-ins with Copilot terminals through
+  `~/.copilot/mcp-oauth-config`.
 
 ## Background tasks never start user MCP servers
 

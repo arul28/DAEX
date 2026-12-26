@@ -180,7 +180,7 @@ export async function readCliLaunchSignIn(
 }
 
 /**
- * The sign-in `cursor-agent status --format json` reports (2026.11.22 and 2026.12.04
+ * The sign-in `cursor-agent status --format json` reports (2026.11.22 to 2026.12.23
  * `status.ts`): `authenticated` with both tokens, `unauthenticated` with none.
  * A lone access token ("partially-authenticated"), an error or anything else
  * is "unknown", so only a plain "not logged in" holds a launch.
@@ -212,10 +212,11 @@ const cursorStatusInFlight = new Map<string, Promise<CliLaunchSignInState>>();
  * for ten minutes per config home; a signed-out answer is never kept, so a
  * sign-in made outside DAEX is seen at the next launch. A key in the env
  * needs no check (`status` reports "unauthenticated" even with one): the CLI
- * reads `GROK_BUILD_API_KEY` (2026.12.04+), then `CURSOR_API_KEY`.
+ * reads `GROK_BUILD_API_KEY` (2026.12.04+), then `CURSOR_API_KEY`, then the
+ * file named by `CURSOR_API_KEY_FILE` (2026.12.23+).
  */
 async function readCursorCliSignIn(env: NodeJS.ProcessEnv): Promise<CliLaunchSignInState> {
-  if (envSet(env, "GROK_BUILD_API_KEY", "CURSOR_API_KEY")) return "signed-in";
+  if (envSet(env, "GROK_BUILD_API_KEY", "CURSOR_API_KEY", "CURSOR_API_KEY_FILE")) return "signed-in";
   const { resolvePinnedCursorAgentCli } = await import("../ai/pinnedProviderTools");
   const cli = resolvePinnedCursorAgentCli();
   if (!cli) return "unknown";
@@ -295,7 +296,7 @@ export function signedOutScreenIn(provider: TerminalResumeProvider, text: string
 export const SIGN_IN_REFUSALS: Partial<Record<TerminalResumeProvider, RegExp>> = {
   claude: /(?:api error: 401|invalid api key|not logged in|session has expired|session expired)[^\n]*please run \/login[^\n]*/i,
   codex: /your (?:access token|authentication session) could not be refreshed[^\n]*/i,
-  cursor: /not logged in\. run \/login first\.|your stored authentication is invalid\. please log in again\./i,
+  cursor: /not logged in\. run \/login first\.|your stored authentication is invalid\. please log in again\.|this login's key \([^\n]{1,80}?\) cannot be used right now/i,
   droid: /authentication failed\. [^\n]*/i,
   muse: /not logged in: run \/login[^\n]*/i,
   devin: /please log in to use devin[^\n]*/i,

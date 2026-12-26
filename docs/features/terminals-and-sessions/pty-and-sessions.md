@@ -186,10 +186,10 @@ would write itself. A launch carries those settings as data
 metadata); only a session saved with no resume metadata has them read off its
 saved line. No server value reaches the command line.
 
-Cursor's CLI (cursor-agent 2026.11.22 and 2026.12.04 send no OSC 7501), and any other CLI
+Cursor's CLI (cursor-agent 2026.11.22 to 2026.12.23 send no OSC 7501), and any other CLI
 without a row above, use the heuristic row. Cursor's plugin hooks
 (`beforeSubmitPrompt` / `stop` through `--plugin-dir`) are left out on
-purpose: cursor-agent 2026.11.22 and 2026.12.04 have only command and prompt hooks (no HTTP,
+purpose: cursor-agent 2026.11.22 to 2026.12.23 have only command and prompt hooks (no HTTP,
 no `async`), run a command hook through their shell transport (PowerShell on
 Windows) and wait for it, and `beforeSubmitPrompt` gates the prompt. Measured
 on Windows 11 (2026-11-29): bare PowerShell start 215 ms, DAEX's hook command

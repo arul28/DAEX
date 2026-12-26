@@ -3,6 +3,7 @@ import type {
   ElicitationResult,
   ExitPlanModeRequest,
   ExitPlanModeResult,
+  PermissionDecisionContext,
   PermissionRequest,
   PermissionRequestResult,
   SessionMcpOptions,
@@ -173,7 +174,7 @@ export type CopilotSdkWorkerRequest =
   | { type: "schedule_stop"; requestId: string; payload: { chatId: string; id: number } }
   /** One subagent's own events from the session history (envelope `agentId`), oldest first. */
   | { type: "subagent_events"; requestId: string; payload: { chatId: string; agentId: string } }
-  | { type: "respond_permission"; requestId: string; payload: { waiterId: string; result: PermissionRequestResult; byPerson?: boolean } }
+  | { type: "respond_permission"; requestId: string; payload: { waiterId: string; result: PermissionRequestResult; byPerson?: boolean; assisted?: boolean } }
   | { type: "respond_exit_plan"; requestId: string; payload: { waiterId: string; result: ExitPlanModeResult; byPerson?: boolean } }
   | { type: "respond_user_input"; requestId: string; payload: { waiterId: string; response: { answer: string; wasFreeform: boolean }; byPerson?: boolean } }
   | { type: "respond_mcp_auth"; requestId: string; payload: { waiterId: string; result: { kind: "cancelled" } | { kind: "token"; accessToken: string; expiresIn: number } } }
@@ -224,7 +225,8 @@ export const COPILOT_SDK_WAITERS = {
  * A bridge answer that a person gave on ADE's card. The pool sends it with
  * `byPerson`, and the worker labels it with the SDK's createAttributedResult
  * so Copilot counts it as the person's own decision (Assisted reads that as
- * their authority). Automatic answers and fallbacks are sent bare.
+ * their authority). What DAEX approved by itself is labeled as that instead
+ * (`copilotDecisionLabel`); every other answer is sent bare.
  */
 export type CopilotPersonAnswer = { copilotPersonAnswer: true; answer: unknown };
 
@@ -236,6 +238,17 @@ export function isCopilotPersonAnswer(value: unknown): value is CopilotPersonAns
   return Boolean(value) && typeof value === "object" && (value as { copilotPersonAnswer?: unknown }).copilotPersonAnswer === true;
 }
 
+/** An approval DAEX gave because Assisted's safety judge recommended it. The pool sends it with `assisted`. */
+export type CopilotAssistedAnswer = { copilotAssistedAnswer: true; answer: PermissionRequestResult };
+
+export function copilotAssistedAnswer(answer: PermissionRequestResult): CopilotAssistedAnswer {
+  return { copilotAssistedAnswer: true, answer };
+}
+
+export function isCopilotAssistedAnswer(value: unknown): value is CopilotAssistedAnswer {
+  return Boolean(value) && typeof value === "object" && (value as { copilotAssistedAnswer?: unknown }).copilotAssistedAnswer === true;
+}
+
 /** The waiters whose answer Copilot can attribute to a person. */
 export const COPILOT_PERSON_ATTRIBUTED_WAITERS: ReadonlySet<CopilotSdkWaiterType> = new Set([
   "permission_request",
@@ -243,6 +256,27 @@ export const COPILOT_PERSON_ATTRIBUTED_WAITERS: ReadonlySet<CopilotSdkWaiterType
   "user_input_request",
   "elicitation_request",
 ]);
+
+/**
+ * Who Copilot is told gave an answer, or null for an answer sent bare. The SDK
+ * (2.0.16) says an approval with no label counts as the person's; runtime
+ * 1.0.129 records no source for it. So an approval nobody was asked about
+ * (`approvedInteractively: false`) names the host's policy or Assisted's
+ * recommendation. An answer an agent gave on a card stays bare. The label never
+ * changes the decision: a sandbox bypass labeled `host_policy` still runs.
+ */
+export function copilotDecisionLabel(
+  waiter: CopilotSdkWaiterType,
+  result: unknown,
+  payload: { waiterId: string; byPerson?: boolean; assisted?: boolean },
+): PermissionDecisionContext | null {
+  if (payload.byPerson === true && COPILOT_PERSON_ATTRIBUTED_WAITERS.has(waiter)) {
+    return { source: "human_response", responseCapability: "interactive", surface: "sdk", outcome: "prompted_user" };
+  }
+  const answer = result as { kind?: unknown; approvedInteractively?: unknown } | null | undefined;
+  if (waiter !== "permission_request" || answer?.kind !== "approve-once" || answer.approvedInteractively !== false) return null;
+  return { source: payload.assisted === true ? "assisted_approval" : "host_policy", surface: "sdk", outcome: "auto_approved" };
+}
 
 /** Worker answers to the `rewind` request, one per action. */
 export type CopilotRewindListing = {

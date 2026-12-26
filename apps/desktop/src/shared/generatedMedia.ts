@@ -13,7 +13,7 @@ import type { AgentChatEvent, GeneratedMediaKind } from "./types/chat";
 
 export type GeneratedMediaEvent = Extract<AgentChatEvent, { type: "generated_media" }>;
 
-const IMAGE_EXTS = ["png", "jpg", "jpeg", "gif", "webp", "avif", "bmp"] as const;
+const IMAGE_EXTS = ["png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "svg", "heic", "heif", "tif", "tiff"] as const;
 const VIDEO_EXTS = ["mp4", "mov", "webm", "m4v", "mkv", "ogv"] as const;
 /** 3D model files. Which of them DAEX can draw is the viewer's call (`model3dFormat`). */
 export const MODEL_3D_EXTS = ["glb", "gltf", "fbx", "usdz", "usd", "usda", "usdc"] as const;

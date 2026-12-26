@@ -1,8 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
+import type { OpenCodeClient } from "@opencode/client";
 import { resolveAdeOpenCodeStoreDir } from "../../../shared/opencodeDataHome";
 import type { HarnessSourceSignInKind } from "../../../shared/harnessRoutes";
-import { openReadOnlyDatabase } from "../projects/readOnlySqlite";
+import { loadNodeSqlite, openReadOnlyDatabase } from "../projects/readOnlySqlite";
 import { OPENCODE_HOUSE_PROVIDER_IDS, openCodeSignInViaProvider } from "../../../shared/opencodeProviders";
 
 /**
@@ -275,6 +276,52 @@ export function readOpenCodeCredentialValue(dbPath: string, id: string): Record<
     const row = db.prepare("SELECT value AS value FROM credential WHERE id = ?").get(id) as Record<string, unknown> | undefined;
     return row ? credentialValueOf(row.value) : null;
   });
+}
+
+/** One write to one credential row; waits up to 2 s for a server's lock. Answers whether a row changed. */
+function writeCredentialRow(dbPath: string, sql: string, id: string): boolean {
+  const { DatabaseSync } = loadNodeSqlite();
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec("PRAGMA busy_timeout = 2000");
+    return Number(db.prepare(sql).run(id).changes) > 0;
+  } finally {
+    db.close();
+  }
+}
+
+/** One row out by SQL, for a store whose OpenCode cannot be asked. */
+export function deleteOpenCodeCredentialRow(dbPath: string, id: string): void {
+  writeCredentialRow(dbPath, "DELETE FROM credential WHERE id = ?", id);
+}
+
+/**
+ * Remove one login from this computer's store and end it nowhere else.
+ *
+ * Since 2.6.0 OpenCode revokes an opencode.ai login at the server when its row
+ * is removed, which would sign out every other computer that shares it. It
+ * finds the revoke by the row's method id, so the row is detached first: with
+ * no known method id and no refresh token there is nothing to revoke. Other
+ * providers' logins are never copied between computers and keep OpenCode's own
+ * removal. When OpenCode cannot remove a detached row, SQL does: it can no
+ * longer renew, and a carried copy's row would read as changed by the person.
+ */
+export async function removeOpenCodeCredentialHere(
+  client: OpenCodeClient,
+  id: string,
+  dbPath: string = resolveAdeOpenCodeDbPath(),
+): Promise<void> {
+  const detached = writeCredentialRow(dbPath, `
+    UPDATE credential
+       SET value = json_set(value, '$.methodID', 'daex-removed', '$.refresh', '')
+     WHERE id = ? AND integration_id = '${CARRY_INTEGRATION}' AND json_extract(value, '$.type') = 'oauth'
+  `, id);
+  try {
+    await client.credential.remove({ credentialID: id });
+  } catch (error) {
+    if (!detached) throw error;
+    deleteOpenCodeCredentialRow(dbPath, id);
+  }
 }
 
 /** OpenCode provider ids to offer for a set of signed-in integrations. */

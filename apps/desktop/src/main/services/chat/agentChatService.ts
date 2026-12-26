@@ -2212,7 +2212,7 @@ import {
 } from "./copilotSlashCommands";
 import type { CopilotRewindListing, CopilotRewindPreview, CopilotRewindResult } from "./copilotSdkProtocol";
 import type { CopilotSdkQueueRequest, CopilotSdkQueueResult, CopilotSdkTaskControl, CopilotSdkTaskControlResult } from "./copilotSdkProtocol";
-import { copilotPersonAnswer } from "./copilotSdkProtocol";
+import { copilotAssistedAnswer, copilotPersonAnswer } from "./copilotSdkProtocol";
 import { copilotBreadcrumb, reportCopilotProblem } from "./copilotSentry";
 import { classifyCopilotError, createCopilotSdkEventMapperState, nextCopilotTurnMapperState, mapCopilotSdkEvent, mapCopilotSubagentEventsToTranscript, copilotGoalBlockedDetail, copilotSdkDoneUsage, copilotTurnOwnPaths, isCopilotFusionPassEvent, takeCopilotFusionTurnNotice, type CopilotSdkEventMapperState } from "./copilotSdkEventMapper";
 import { copilotParentDomainApproval, copilotSessionApproval, copilotSessionApprovalLabel, copilotShellRequestReadsOnly, copilotUserInputReply, evaluateCopilotPermissionPolicy } from "./copilotSdkPermissions";
@@ -85446,8 +85446,9 @@ export function createAgentChatService(args: {
           tags: { "copilot.turn_active": current.busy },
         });
       };
-      // A card a person answered is labeled as theirs (copilotPersonAnswer);
-      // ADE's own approvals, cancels and timeouts go back unlabeled.
+      // A card a person answered is labeled as theirs (copilotPersonAnswer). The
+      // worker labels ADE's own approvals (copilotDecisionLabel); cancels and
+      // timeouts go back unlabeled.
       const answeredOnCard = (response: { byPerson?: boolean }, answer: unknown): unknown =>
         response.byPerson === true ? copilotPersonAnswer(answer) : answer;
       acquired.pooled.bridge.onExitPlanRequest = async (chatId, _waiterId, rawRequest) => {
@@ -85595,7 +85596,7 @@ export function createAgentChatService(args: {
         const assistedRaw = prompt?.assistedApproval ?? request.assistedApproval;
         const assisted = assistedRaw && typeof assistedRaw === "object" ? assistedRaw as Record<string, unknown> : null;
         if (!managedApprovalRequired && !policyRequiresAsk && mode === "assisted" && assisted?.recommendation === "approve") {
-          return { kind: "approve-once", approvedInteractively: false };
+          return copilotAssistedAnswer({ kind: "approve-once", approvedInteractively: false });
         }
         // The reviewer itself failed (runtime 1.0.117 sends `recommendation:
         // "error"`): the request asks like Ask, and the chat says why once per session.

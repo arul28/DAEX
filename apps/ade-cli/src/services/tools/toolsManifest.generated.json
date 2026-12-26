@@ -98,33 +98,33 @@
       "targets": {
         "darwin-arm64": {
           "package": "@opencode/cli-darwin-arm64",
-          "version": "2.5.1",
-          "tarball": "https://registry.npmjs.org/@opencode/cli-darwin-arm64/-/cli-darwin-arm64-2.5.1.tgz",
-          "integrity": "sha512-MrYv7MmRl4WB5o2Vo/B4JrfRMR1pvb7ModuSb0uWBngZ8nS0ZxNKMsrTgKv/mcZEtIwAOXzNq6amQILneAsxVQ=="
+          "version": "2.6.7",
+          "tarball": "https://registry.npmjs.org/@opencode/cli-darwin-arm64/-/cli-darwin-arm64-2.6.7.tgz",
+          "integrity": "sha512-mgAUxpX7mVpQRyMUaEFw2/bZI6GiVSr56aCCEShJGHRB+AYIG9bZhj/+v4VCITClBbUVKxu8PV1Q6F2tWAYtHw=="
         },
         "darwin-x64": {
           "package": "@opencode/cli-darwin-x64",
-          "version": "2.5.1",
-          "tarball": "https://registry.npmjs.org/@opencode/cli-darwin-x64/-/cli-darwin-x64-2.5.1.tgz",
-          "integrity": "sha512-bZXX3uIV/1FHUwdE4nyiqDvD8d5o7CqGIKylB3TU5SxFA4C0dC1BnqBEP+N3t37Fv9T9ttv/oFI+gEQI1rrLGg=="
+          "version": "2.6.7",
+          "tarball": "https://registry.npmjs.org/@opencode/cli-darwin-x64/-/cli-darwin-x64-2.6.7.tgz",
+          "integrity": "sha512-co0JHA+WZ+C+/0DY4kt15R5+IVCOPWLJZO/nlOef4NxoKC6w7q7Ljq9YykTpQfN2jcsNTLUaxjF1vs+i3+ZACg=="
         },
         "linux-arm64": {
           "package": "@opencode/cli-linux-arm64",
-          "version": "2.5.1",
-          "tarball": "https://registry.npmjs.org/@opencode/cli-linux-arm64/-/cli-linux-arm64-2.5.1.tgz",
-          "integrity": "sha512-2CZ0V0Fd5be4B1K+eh9B8UISg+LxifXlwsiOMGCCgZswYeqVrPLu7XbXA0+WYk/sAAC6sydUer8YJxoEJJwMpA=="
+          "version": "2.6.7",
+          "tarball": "https://registry.npmjs.org/@opencode/cli-linux-arm64/-/cli-linux-arm64-2.6.7.tgz",
+          "integrity": "sha512-AorHS/AjYMOe28JI/EWBVpNLf7eQSMpU8sGf8rK8SENixtiKGtYxPRGdwPvNUVtyf+5tuVgiwmmOiZdiS4K1Ug=="
         },
         "linux-x64": {
           "package": "@opencode/cli-linux-x64",
-          "version": "2.5.1",
-          "tarball": "https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-2.5.1.tgz",
-          "integrity": "sha512-U0NG5ofVscMnoZoDas9NUfZ+6dDc26Tm1yhBBpcR2LioteLzy4dyKjxYVFTFjS0UinqiKLn0iJfbDzG4XUONjg=="
+          "version": "2.6.7",
+          "tarball": "https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-2.6.7.tgz",
+          "integrity": "sha512-4pfpm0qmYurFPWJe30ev/hw6BTub0mgdLkBgqukTsQxwOh/DIF0erJsB0mSbT6VSMJS8i/ZyHlMOQVAvSfbvRA=="
         },
         "win32-x64": {
           "package": "@opencode/cli-windows-x64-baseline",
-          "version": "2.5.1",
-          "tarball": "https://registry.npmjs.org/@opencode/cli-windows-x64-baseline/-/cli-windows-x64-baseline-2.5.1.tgz",
-          "integrity": "sha512-6IUqRq527XAwulrQuq7Y5/jpapSqlxDJhxW6X/6uYUibQnd+f4eg7MvquCs8rRpa7bdgVDrNa5tiWlqarXKMvA=="
+          "version": "2.6.7",
+          "tarball": "https://registry.npmjs.org/@opencode/cli-windows-x64-baseline/-/cli-windows-x64-baseline-2.6.7.tgz",
+          "integrity": "sha512-wbskb9LVWtXWLuyiL3G3SFfGY+U5UNkJQUcnAKLUFTZlRD+5yGei1woTp52zquZ+f1OUZQbzhAEclFU71gx45A=="
         }
       }
     },
@@ -140,33 +140,33 @@
       "targets": {
         "darwin-arm64": {
           "package": "@microsoft/copilot-sdk-darwin-arm64",
-          "version": "2.0.12",
-          "tarball": "https://registry.npmjs.org/@microsoft/copilot-sdk-darwin-arm64/-/copilot-sdk-darwin-arm64-2.0.12.tgz",
-          "integrity": "sha512-/g+4+qU3nnGBk/klHaL4vE5+bdOCvJ5Xb7DDe6MA7Dcsrcl5ltinNqg44QRGlGbD2gjfZTiuyXVmHBmvVdrqWg=="
+          "version": "2.0.16",
+          "tarball": "https://registry.npmjs.org/@microsoft/copilot-sdk-darwin-arm64/-/copilot-sdk-darwin-arm64-2.0.16.tgz",
+          "integrity": "sha512-u4HI+WyZCZh80S/hYpiTzsBZ0yzkjFEz2vhLcCJIYHVZDcJ8QkMmEFlCFnBT5byGc0VctrPBr9wzc3pGBpv4nQ=="
         },
         "darwin-x64": {
           "package": "@microsoft/copilot-sdk-darwin-x64",
-          "version": "2.0.12",
-          "tarball": "https://registry.npmjs.org/@microsoft/copilot-sdk-darwin-x64/-/copilot-sdk-darwin-x64-2.0.12.tgz",
-          "integrity": "sha512-TsrTyGhP8cjM5BOtffZBVabo7ib4x0QwRLGBt+utMqAK85ZOz6aWE4/pgc7cV67EJdLJsyxmScOJk+Vb6aBGAA=="
+          "version": "2.0.16",
+          "tarball": "https://registry.npmjs.org/@microsoft/copilot-sdk-darwin-x64/-/copilot-sdk-darwin-x64-2.0.16.tgz",
+          "integrity": "sha512-yStb+HwFXHv8p9zAQVKC0wd4syI/7MeKbwxqYUeDffP1wTIN95Q7STb7nJoD3YMsqwPKH+tvEpSIr1H2PrDssQ=="
         },
         "linux-arm64": {
           "package": "@microsoft/copilot-sdk-linux-arm64",
-          "version": "2.0.12",
-          "tarball": "https://registry.npmjs.org/@microsoft/copilot-sdk-linux-arm64/-/copilot-sdk-linux-arm64-2.0.12.tgz",
-          "integrity": "sha512-RP6THHAHz0clyd8fAYeASnyASHgExLNDEAAms4F0mSiLSMspdBdqdxm+WzVBm5CYvlgCJGlAOACGye3ObSJCng=="
+          "version": "2.0.16",
+          "tarball": "https://registry.npmjs.org/@microsoft/copilot-sdk-linux-arm64/-/copilot-sdk-linux-arm64-2.0.16.tgz",
+          "integrity": "sha512-PziGp6fVYlRs9Ab76Ct8zP41QsIdu6IQK+0CVMKEahCSVMG5zwnGgDIFv5RkvzTiWfkk2w3UjGQ6OZBZ9lufgw=="
         },
         "linux-x64": {
           "package": "@microsoft/copilot-sdk-linux-x64",
-          "version": "2.0.12",
-          "tarball": "https://registry.npmjs.org/@microsoft/copilot-sdk-linux-x64/-/copilot-sdk-linux-x64-2.0.12.tgz",
-          "integrity": "sha512-ksZJWx1R3s7QOjPTdHUjqcSYEl4DfejRQc1PBcoq3Tr0LYp8fjrY6c6ON9ozqipI5mPnfw8pTjVDWbpJdJWa6g=="
+          "version": "2.0.16",
+          "tarball": "https://registry.npmjs.org/@microsoft/copilot-sdk-linux-x64/-/copilot-sdk-linux-x64-2.0.16.tgz",
+          "integrity": "sha512-GOMrPzcwbcKgehRsRuCJXEU1YnMLvYC2RWq9ZYOFnXg2kur0cAkv2uH8a6jRvnOy9Ot3qXiima+gkloNUDARXw=="
         },
         "win32-x64": {
           "package": "@microsoft/copilot-sdk-win32-x64",
-          "version": "2.0.12",
-          "tarball": "https://registry.npmjs.org/@microsoft/copilot-sdk-win32-x64/-/copilot-sdk-win32-x64-2.0.12.tgz",
-          "integrity": "sha512-k/44oZSDtH0/z7P7zbChbRSnmCB50F6mRhJV9+FuyyuYECtuDFevqHG7XEc0p9rFVLmpCNHqHITyKDf4TgdBAQ=="
+          "version": "2.0.16",
+          "tarball": "https://registry.npmjs.org/@microsoft/copilot-sdk-win32-x64/-/copilot-sdk-win32-x64-2.0.16.tgz",
+          "integrity": "sha512-ulFSaRYoaG9iyr80msxvPCkKej4k70KT1eIhuwKYMxiX9RDHI4RaK/M4Wb+JGJVAXOiSZItGe01/+1qYnMevsw=="
         }
       }
     },
@@ -233,37 +233,37 @@
         "darwin-arm64": {
           "format": "npm-tarball",
           "package": "@factory/cli-darwin-arm64",
-          "version": "1.33.0",
-          "tarball": "https://registry.npmjs.org/@factory/cli-darwin-arm64/-/cli-darwin-arm64-1.33.0.tgz",
-          "integrity": "sha512-yqvVUU4DPzNn6veJQ016Ku+NydMm0b6+cdp0m9t+/7NCl0t9f7VP4EU1FCXUrzEJtfLQou/8tSWiNM86bsPhtA=="
+          "version": "1.42.0",
+          "tarball": "https://registry.npmjs.org/@factory/cli-darwin-arm64/-/cli-darwin-arm64-1.42.0.tgz",
+          "integrity": "sha512-26taWJ3Lm8Ccta9QQdKFTJR9K/RoO66F3CtsHCIxasewfHvGVAFMUdUpm5xHJMk61w9u6o/XdPsFKk4h5kxhMw=="
         },
         "darwin-x64": {
           "format": "npm-tarball",
-          "package": "@factory/cli-darwin-x64-baseline",
-          "version": "1.33.0",
-          "tarball": "https://registry.npmjs.org/@factory/cli-darwin-x64-baseline/-/cli-darwin-x64-baseline-1.33.0.tgz",
-          "integrity": "sha512-LMBbrYrmWF09Avh6dtuquIdsF7NnHt194en3MqFp8/aStbJMkV1DNUIH9pmPbzrIn3p0SdZ5gEbAWQQ44uhlig=="
+          "package": "@factory/cli-darwin-x64",
+          "version": "1.42.0",
+          "tarball": "https://registry.npmjs.org/@factory/cli-darwin-x64/-/cli-darwin-x64-1.42.0.tgz",
+          "integrity": "sha512-D2nZmRYwuR45LkMfxxCGW0yqCWU/oW8WOHXJfQPmydZn6+mea6+MPOeFViIz+89azR67eVQ9eAdFc9ziBzO3Bg=="
         },
         "linux-arm64": {
           "format": "npm-tarball",
           "package": "@factory/cli-linux-arm64",
-          "version": "1.33.0",
-          "tarball": "https://registry.npmjs.org/@factory/cli-linux-arm64/-/cli-linux-arm64-1.33.0.tgz",
-          "integrity": "sha512-cZrpvRzH4GrtXWwQfpmxJHzDgGdl5zVGKkN45gCo16t8KFv9P93Vhw/UNMctEV1cRTRUMUHG4pU06M6DxHIMmw=="
+          "version": "1.42.0",
+          "tarball": "https://registry.npmjs.org/@factory/cli-linux-arm64/-/cli-linux-arm64-1.42.0.tgz",
+          "integrity": "sha512-zbkWhr+w+7TyQdzoR21nRZ3NROdX+k1kZH9HjnNhN3I4HT691ytYMr81GRZ0VS4W/dQHVJVmJbS9gefrsBu7mQ=="
         },
         "linux-x64": {
           "format": "npm-tarball",
-          "package": "@factory/cli-linux-x64-baseline",
-          "version": "1.33.0",
-          "tarball": "https://registry.npmjs.org/@factory/cli-linux-x64-baseline/-/cli-linux-x64-baseline-1.33.0.tgz",
-          "integrity": "sha512-RaCDEVOrdMQPsokEQtfF4NPLWpenqmKfz3b8cXevca4FvyQgJ2jSzTyzuZsGvbZEQPLzXCE2XZ+CqIsr7eq0JQ=="
+          "package": "@factory/cli-linux-x64",
+          "version": "1.42.0",
+          "tarball": "https://registry.npmjs.org/@factory/cli-linux-x64/-/cli-linux-x64-1.42.0.tgz",
+          "integrity": "sha512-tzfgWcjtGfSUY3Nmak6EasXjTvCWOLb3XIozL9kqBLVQXaXtZfEQrft6jdtD5j8MNZVbIyrabUtLSus2x1Is2Q=="
         },
         "win32-x64": {
           "format": "npm-tarball",
-          "package": "@factory/cli-win32-x64-baseline",
-          "version": "1.33.0",
-          "tarball": "https://registry.npmjs.org/@factory/cli-win32-x64-baseline/-/cli-win32-x64-baseline-1.33.0.tgz",
-          "integrity": "sha512-5mWshvKGvjdv4no7B8pbQGA32Rd2DvDX5qFV2inaze/2sGztHNn2JJIhKo1rg+EImByGzLJMQrbDPXI8le++ig=="
+          "package": "@factory/cli-win32-x64",
+          "version": "1.42.0",
+          "tarball": "https://registry.npmjs.org/@factory/cli-win32-x64/-/cli-win32-x64-1.42.0.tgz",
+          "integrity": "sha512-TjV9rk1Vr0uLCG6AylRA3AA2Wgl+lhnjDyzD9cp2qFppkBaVCuVMJfqwEw/R44YjxTZMaNijYxf9MABDnaDrAg=="
         }
       }
     },
@@ -4297,37 +4297,37 @@
         "darwin-arm64": {
           "format": "npm-tarball",
           "package": "@github/copilot-darwin-arm64",
-          "version": "1.0.125",
-          "tarball": "https://registry.npmjs.org/@github/copilot-darwin-arm64/-/copilot-darwin-arm64-1.0.125.tgz",
-          "integrity": "sha512-bttYHIZkeg5zSzXjGMY40P43vE4etG5SgllkwljKANSm5TvcgvLxAcUSWlJUCJAf5DR2oxIo3HUgh/oKSONkeQ=="
+          "version": "1.0.129",
+          "tarball": "https://registry.npmjs.org/@github/copilot-darwin-arm64/-/copilot-darwin-arm64-1.0.129.tgz",
+          "integrity": "sha512-fH9f3y6NFDHJboy/Gy0BmlrV19vC2Aq83HwHBmDhbHUDKgZURWu2NBu4t7SXpJgYyX/TJK/2swJOo3MdmN8SSg=="
         },
         "darwin-x64": {
           "format": "npm-tarball",
           "package": "@github/copilot-darwin-x64",
-          "version": "1.0.125",
-          "tarball": "https://registry.npmjs.org/@github/copilot-darwin-x64/-/copilot-darwin-x64-1.0.125.tgz",
-          "integrity": "sha512-obxk9jvsnubFkc1nIPIRDlBKnsYYajSMKe5wU5tdy1+A2rfhnIr5MmaVgspWXEu+Hr9kBPKjT/8rTXN31IYHgQ=="
+          "version": "1.0.129",
+          "tarball": "https://registry.npmjs.org/@github/copilot-darwin-x64/-/copilot-darwin-x64-1.0.129.tgz",
+          "integrity": "sha512-ieynTbG/QJMnXveWCVRpsRS92NY9sJVqZrju4wZnMQUEzPF9wO0wtC3KoGJeACkpwVeYBpH+NCGLCOsgWJ4ecQ=="
         },
         "linux-arm64": {
           "format": "npm-tarball",
           "package": "@github/copilot-linux-arm64",
-          "version": "1.0.125",
-          "tarball": "https://registry.npmjs.org/@github/copilot-linux-arm64/-/copilot-linux-arm64-1.0.125.tgz",
-          "integrity": "sha512-Q9X5sQcxFMgYXFWLqySdmPylyJkd14ot9jqtK+yiqtyuZHh+xo5g04AqFMnLjPiTxOr81EgNqctIwWpPq+Xbcg=="
+          "version": "1.0.129",
+          "tarball": "https://registry.npmjs.org/@github/copilot-linux-arm64/-/copilot-linux-arm64-1.0.129.tgz",
+          "integrity": "sha512-5kkwnnEWwznzaC6Bc/75+a9K6KQXs2bPmi30ga4cdiyp9AAinluh3ewnQLq7Qs65U1MC8Ro8HQE56+LwDMvmZA=="
         },
         "linux-x64": {
           "format": "npm-tarball",
           "package": "@github/copilot-linux-x64",
-          "version": "1.0.125",
-          "tarball": "https://registry.npmjs.org/@github/copilot-linux-x64/-/copilot-linux-x64-1.0.125.tgz",
-          "integrity": "sha512-B1u13b9/zi1Q04lkZQv0liBHrbMeO4shFJEy59qQwrXRyZ2xcqM+oVgPcw0OLvb/TomtPBy/oCiDwkmaYM+GUQ=="
+          "version": "1.0.129",
+          "tarball": "https://registry.npmjs.org/@github/copilot-linux-x64/-/copilot-linux-x64-1.0.129.tgz",
+          "integrity": "sha512-1LcDFLzfkcIRhGK4nyaPLaASjb28THwld+Q1ZLLihVL1ok1AjRk0y7BRzvVvaefQnd1nDTAybAuq/6/XGqw8Rw=="
         },
         "win32-x64": {
           "format": "npm-tarball",
           "package": "@github/copilot-win32-x64",
-          "version": "1.0.125",
-          "tarball": "https://registry.npmjs.org/@github/copilot-win32-x64/-/copilot-win32-x64-1.0.125.tgz",
-          "integrity": "sha512-5DUy3bfaHvUEFpRuRMxv8QQtFzLqVXybDjVIV60nK6SBTlf3SMU9Y7F7aMwjCF47h0iqx65GiEHjwhkw7Q9olg=="
+          "version": "1.0.129",
+          "tarball": "https://registry.npmjs.org/@github/copilot-win32-x64/-/copilot-win32-x64-1.0.129.tgz",
+          "integrity": "sha512-j+84j4psMS030DJeciojt59YB3XfERP17F9yfBHocqYgEZoamKf8acMeLFVUe3+G3Dzixd+YJ7iFpS+LzcL96w=="
         }
       }
     },
@@ -4348,52 +4348,52 @@
         "darwin-arm64": {
           "format": "archive",
           "package": "cursor-agent-darwin-arm64",
-          "version": "2026.12.10-bbb5732",
-          "url": "https://downloads.cursor.com/lab/2026.12.10-bbb5732/darwin/arm64/agent-cli-package.tar.gz",
+          "version": "2026.12.23-045d656",
+          "url": "https://downloads.cursor.com/lab/2026.12.23-045d656/darwin/arm64/agent-cli-package.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 1,
-          "sha256": "cf50ffd75dd14682be97ccb03c7482c683afeab02b482fb9cee70cfb5602637f",
-          "size": 168854928
+          "sha256": "9bc6d9a99fe771015175a198dc2fd727d5d782ebc12cb1b4642ad3a2ec74189a",
+          "size": 173358672
         },
         "darwin-x64": {
           "format": "archive",
           "package": "cursor-agent-darwin-x64",
-          "version": "2026.12.10-bbb5732",
-          "url": "https://downloads.cursor.com/lab/2026.12.10-bbb5732/darwin/x64/agent-cli-package.tar.gz",
+          "version": "2026.12.23-045d656",
+          "url": "https://downloads.cursor.com/lab/2026.12.23-045d656/darwin/x64/agent-cli-package.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 1,
-          "sha256": "3a872d61bac269dac38c68c37ab735d2a496ceced73423b6407f690b3a6af95d",
-          "size": 176015052
+          "sha256": "0299749f699ec2ad2f72f269c205e071cbad51696e09e8e2012fdb716ca5a59a",
+          "size": 180683712
         },
         "linux-arm64": {
           "format": "archive",
           "package": "cursor-agent-linux-arm64",
-          "version": "2026.12.10-bbb5732",
-          "url": "https://downloads.cursor.com/lab/2026.12.10-bbb5732/linux/arm64/agent-cli-package.tar.gz",
+          "version": "2026.12.23-045d656",
+          "url": "https://downloads.cursor.com/lab/2026.12.23-045d656/linux/arm64/agent-cli-package.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 1,
-          "sha256": "867102a8c063f1dff9333c443eb7f04a4c3a446bae9a4f03227d63afa70395cc",
-          "size": 168813003
+          "sha256": "9e4036633c7f34754a335156876a5bd257c97387e8f2de39277205ecbaaa004d",
+          "size": 172343762
         },
         "linux-x64": {
           "format": "archive",
           "package": "cursor-agent-linux-x64",
-          "version": "2026.12.10-bbb5732",
-          "url": "https://downloads.cursor.com/lab/2026.12.10-bbb5732/linux/x64/agent-cli-package.tar.gz",
+          "version": "2026.12.23-045d656",
+          "url": "https://downloads.cursor.com/lab/2026.12.23-045d656/linux/x64/agent-cli-package.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 1,
-          "sha256": "05cc4609d415b89d2ef087739d98c08c1cef8e01f96ffaf8ead766bab7794df5",
-          "size": 170725762
+          "sha256": "a3e30342107d18925ec8f0caaddfdaea187ea05b7d8498259c34e3bbb5635094",
+          "size": 174252700
         },
         "win32-x64": {
           "format": "archive",
           "package": "cursor-agent-win32-x64",
-          "version": "2026.12.10-bbb5732",
-          "url": "https://downloads.cursor.com/lab/2026.12.10-bbb5732/windows/x64/agent-cli-package.zip",
+          "version": "2026.12.23-045d656",
+          "url": "https://downloads.cursor.com/lab/2026.12.23-045d656/windows/x64/agent-cli-package.zip",
           "archive": "zip",
           "stripComponents": 1,
-          "sha256": "08e09455787ce33d6acde2095e7ebb6f815f0c46028cb99c97c5a9a59da1e39d",
-          "size": 72704932
+          "sha256": "1e30ad3277ace7bd53a0ea49ef1d6ed73e205612172381a14acfc8d784fc28a2",
+          "size": 73232624
         }
       }
     },

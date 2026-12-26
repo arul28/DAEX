@@ -61,6 +61,10 @@ export type CopilotSdkEventMapperState = {
   servedModel: string | null;
   premiumRequestCost: number;
   streamedMessages: Set<string>;
+  /** The root reply streaming now, until its `assistant.message`. */
+  openReplyId: string | null;
+  /** A reply Copilot gave up on (`assistant.turn_retry`), taken back when the retry's text starts. */
+  abandonedReplyId: string | null;
   compactionTokens: number | null;
   /**
    * The turn each open compaction started in (`""` between turns), by
@@ -140,6 +144,8 @@ export function createCopilotSdkEventMapperState(): CopilotSdkEventMapperState {
     servedModel: null,
     premiumRequestCost: 0,
     streamedMessages: new Set(),
+    openReplyId: null,
+    abandonedReplyId: null,
     compactionTokens: null,
     compactionTurns: new Map(),
     requestedModel: null,
@@ -432,6 +438,7 @@ const COPILOT_QUIET_INFO_TYPES = new Set(["cancellation", "timing", "snapshot", 
 const ROOT_ONLY_EVENTS = new Set([
   "assistant.message_delta",
   "assistant.message",
+  "assistant.turn_retry",
   "assistant.reasoning_delta",
   "assistant.reasoning",
   "session.model_change",
@@ -643,6 +650,18 @@ export function mapCopilotSdkEvent(event: unknown, args: { turnId: string; state
   return noteCopilotTurnWrites(args.state, mapCopilotSdkEventRows(event, args));
 }
 
+/**
+ * A retried reply repeats what Copilot kept of the one it gave up on, under a
+ * new message id (SDK 2.0.15), so the old text is taken back. Not before the
+ * retry writes: if that fails too, the person keeps the words they saw.
+ */
+function takeAbandonedReply(state: CopilotSdkEventMapperState, id: string | null, turnId: string): AgentChatEvent[] {
+  const abandoned = state.abandonedReplyId;
+  if (!abandoned || !id) return [];
+  state.abandonedReplyId = null;
+  return abandoned === id ? [] : [{ type: "transcript_retraction", messageIds: [abandoned], reason: "provider", turnId }];
+}
+
 function mapCopilotSdkEventRows(event: unknown, args: { turnId: string; state: CopilotSdkEventMapperState }): AgentChatEvent[] {
   const root = record(event);
   const data = record(root?.data) ?? {};
@@ -663,7 +682,15 @@ function mapCopilotSdkEventRows(event: unknown, args: { turnId: string; state: C
       const chunk = text(data.deltaContent);
       const id = text(data.messageId);
       if (id) state.streamedMessages.add(id);
-      return chunk ? [{ type: "text", text: chunk, turnId, itemId: id ?? undefined }] : [];
+      if (!chunk) return [];
+      const retraction = takeAbandonedReply(state, id, turnId);
+      if (id) state.openReplyId = id;
+      return [...retraction, { type: "text", text: chunk, turnId, itemId: id ?? undefined, ...(id ? { messageId: id } : {}) }];
+    }
+    case "assistant.turn_retry": {
+      if (state.openReplyId) state.abandonedReplyId = state.openReplyId;
+      state.openReplyId = null;
+      return [];
     }
     case "assistant.message": {
       const content = text(data.content);
@@ -675,9 +702,10 @@ function mapCopilotSdkEventRows(event: unknown, args: { turnId: string; state: C
       if (content && (record(data.fusion) || state.fusionUsage)) state.fusionReplyShown = true;
       // Each reply names the model that wrote it. Auto's own resolution event
       // can arrive while the session reopens, before any turn is listening.
-      const notice = servedModelNotice(state, text(data.model), turnId);
+      const notice = [...takeAbandonedReply(state, id, turnId), ...servedModelNotice(state, text(data.model), turnId)];
+      if (id && state.openReplyId === id) state.openReplyId = null;
       if (id && state.streamedMessages.has(id)) return notice;
-      return content ? [...notice, { type: "text", text: content, turnId, itemId: id ?? undefined }] : notice;
+      return content ? [...notice, { type: "text", text: content, turnId, itemId: id ?? undefined, ...(id ? { messageId: id } : {}) }] : notice;
     }
     case "assistant.reasoning_delta": {
       const chunk = text(data.deltaContent);

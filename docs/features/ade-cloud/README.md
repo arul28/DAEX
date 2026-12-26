@@ -2355,8 +2355,10 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   (`integration/github-cli`), which Settings > Integrations manages.
 - **OpenCode** (`providerLoginCarry.ts`, `openCodeCarryWriter.ts`): only the
   opencode.ai credential travels, written through OpenCode's own API as an
-  access-only copy; the computer that signed in renews ahead of expiry (it
-  makes OpenCode renew by loading an empty folder; checked on 2.0.29 and 2.4.2).
+  access-only copy, and detached before it is removed, because OpenCode 2.6
+  revokes a removed login at the server; the computer that signed in renews
+  ahead of expiry (it makes OpenCode renew by loading an empty folder; checked
+  on 2.0.29 and 2.4.2).
 - A card per account picks the freshest usable copy (`cloudPlacePicks`).
 - **Where each sign-in is** (read-only): a provider's page has one Accounts
   list, each account once with the computers it is on (a click shows how it got
