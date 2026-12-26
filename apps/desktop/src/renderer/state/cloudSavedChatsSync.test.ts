@@ -8,6 +8,7 @@ import { SAVED_CHATS_MACHINE_PREFIX } from "../../shared/cloudSavedChats";
 import {
   beginSavedChatRead,
   cloudMachineKeyAtRest,
+  holdSliceUntilSavedRead,
   hydrateSavedChatRowInUnion,
   machineOnline,
   markCloudWakeForSend,
@@ -413,12 +414,46 @@ describe("a saved chats read that gets only a part", () => {
     noteCloudSavedChatsDeleted({ chatIds: ["old"] });
     await read("connected");
     expect(listed()).toEqual(["child", "lead"]);
+    // More pages than one read takes: the Lead is on one it never reached.
+    pages = [[row("child", peer)], ...Array.from({ length: 12 }, () => [] as ReturnType<typeof row>[])];
+    await read("connected");
+    expect(listed()).toEqual(["child", "lead"]);
     pages = [[row("child", peer)]];
     await read("connected");
     expect(listed()).toEqual(["child"]);
     pages = [[row("elsewhere", { projectKey: "other-key" })], null];
     await read("connected", "other-key");
     expect(listed()).not.toContain("child");
+
+    // A CLI its computer listed itself, then only its saved copy: one row, also when a chat page fails,
+    // whether the connection is down or gone. Another computer's CLI of the same id is not it.
+    const cli = (machineKey: string) => ({ ...row("cli"), machineKey, sessionId: "cli", kind: "cli", toolType: "claude", status: "running" });
+    const slice = () => useAppStore.getState().crossMachineLanesByMachineId["target-asleep"]!;
+    const live = { ...slice().sessions[0], id: "cli", toolType: "claude" } as TerminalSessionSummary;
+    const shown = () => Object.values(useAppStore.getState().crossMachineLanesByMachineId).flatMap((entry) => entry.sessions.map((session) => session.id)).filter((id) => id.endsWith("cli"));
+    for (const [savedOn, gone, expected] of [
+      ["key-asleep", false, ["cloud-saved-terminal:key-asleep:cli"]],
+      ["key-asleep", true, ["cloud-saved-terminal:key-asleep:cli"]],
+      ["key-other", true, ["cli", "cloud-saved-terminal:key-other:cli"]],
+    ] as const) {
+      noteCloudLaneMachines([]);
+      useAppStore.setState({ crossMachineLanesByMachineId: { "target-asleep": { ...slice(), accountMachineKey: "key-asleep", sessions: [live] } } });
+      (window.ade as { adeCloud?: unknown }).adeCloud = { projectOverview: async () => ({
+        origin: "repo-key", lanes: [{ laneId: "lane-1", laneName: "Lane One", machineKey: savedOn, computer: null }], truncated: false,
+        chats: [], nextChatCursor: "1", sessions: [cli(savedOn)], git: [], deletingSoon: [], checkedAt: 1,
+      }) };
+      pages = [[], null];
+      if (gone) holdSliceUntilSavedRead("target-asleep");
+      await (gone ? refreshCloudSavedChats({ projectKey: "repo-key", isActive: () => true, connections: [] }) : read("disconnected"));
+      expect(shown().sort()).toEqual(expected);
+    }
+    // The server lists only the newest CLIs: one that is not among them stays while it says there are more.
+    const overview = await (window.ade.adeCloud!.projectOverview!)({ origin: "repo-key" });
+    for (const [nextSessionCursor, kept] of [["more", true], [null, false]] as const) {
+      window.ade.adeCloud!.projectOverview = async () => ({ ...overview!, chats: [], nextChatCursor: null, sessions: [], nextSessionCursor });
+      await refreshCloudSavedChats({ projectKey: "repo-key", isActive: () => true, connections: [] });
+      expect(shown().includes("cloud-saved-terminal:key-other:cli")).toBe(kept);
+    }
   });
 });
 

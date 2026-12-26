@@ -38,9 +38,12 @@
 // (every real release) makes a missing key an error.
 import packagedResources from "../../../apps/desktop/scripts/packaged-ade-cli-resources.cjs";
 import fs from "node:fs";
+import { availableParallelism } from "node:os";
 import path from "node:path";
+import { Worker } from "node:worker_threads";
 import { isDirectExecution } from "../../beta/beta-lib.mjs";
 import {
+  compressLayer,
   layerSeqForVersion,
   loadSigningKey,
   packTar,
@@ -52,7 +55,6 @@ import {
   verifySignature,
   zstdApplyPatch,
   zstdArchive,
-  zstdPatch,
   zstdUnarchive,
 } from "./layer-lib.mjs";
 import { computeShellCompat, shellCompatMatches } from "./shell-compat.mjs";
@@ -83,6 +85,9 @@ const MEDIA_DIR_PREFIXES = [
   "dist/renderer/app-icons/",
 ];
 const PATCH_BETA_BASES = 3;
+// Each public release has two small files. Keep at most eight CDN requests
+// in flight, even when checking two full pages of release history.
+const HISTORY_BATCH_SIZE = 4;
 const PREVIEW_TAG = /-beta\.0\.preview\.\d+$/;
 /**
  * Kept as `"darwin"` so already-shipped Wave 3 macOS clients (which check
@@ -306,19 +311,32 @@ async function loadPreviousReleases({ repo, fromGithub, dir, currentTag, keys })
     for (let page = 1; page <= 2; page += 1) {
       const listUrl = `https://api.github.com/repos/${repo}/releases?per_page=100&page=${page}`;
       const releases = JSON.parse((await downloadWithRetry(listUrl, { headers, timeoutMs: 30_000 })).toString("utf8"));
+      const pairs = [];
       for (const release of releases) {
         if (release.draft || release.tag_name === currentTag) continue;
         const asset = (name) => release.assets?.find((entry) => entry.name === name);
         const index = asset(LAYER_RELEASE_FILE);
         const signature = asset(LAYER_RELEASE_SIGNATURE_FILE);
         if (!index || !signature) continue;
-        candidates.push({
-          label: release.tag_name,
-          bytes: await download(index.browser_download_url),
-          signature: (await download(signature.browser_download_url)).toString("utf8"),
-          prerelease: Boolean(release.prerelease),
-          readAsset: download,
-        });
+        pairs.push({ release, index, signature });
+      }
+      for (let start = 0; start < pairs.length; start += HISTORY_BATCH_SIZE) {
+        const batch = pairs.slice(start, start + HISTORY_BATCH_SIZE);
+        // Keep each signature paired with its index and preserve listing
+        // order regardless of download order. A failed GET fails history.
+        candidates.push(...await Promise.all(batch.map(async ({ release, index, signature }) => {
+          const [bytes, sig] = await Promise.all([
+            download(index.browser_download_url),
+            download(signature.browser_download_url),
+          ]);
+          return {
+            label: release.tag_name,
+            bytes,
+            signature: sig.toString("utf8"),
+            prerelease: Boolean(release.prerelease),
+            readAsset: download,
+          };
+        })));
       }
       if (releases.length < 100) break;
     }
@@ -461,6 +479,41 @@ export function compatibleChain(shellCompat, previous, version = shellCompat?.sh
 
 /* ---------------------------------- build ---------------------------------- */
 
+// Async zstd streams change the frame bytes. Use the same synchronous codec
+// in short-lived workers and wait for exit to free each dictionary before
+// starting the next pair. Only tar bytes cross this boundary.
+function compressInWorker(workerData) {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL("./compress-layer-worker.mjs", import.meta.url), {
+      workerData, env: {}, execArgv: [],
+    });
+    let result;
+    worker.once("message", (value) => { result = value; });
+    worker.once("error", reject);
+    worker.once("exit", (code) => {
+      if (code !== 0 || !result) return reject(new Error(`Layer compressor failed (exit code ${code}).`));
+      resolve(result);
+    });
+  });
+}
+
+const MiB = 2 ** 20;
+function canRunPair() {
+  return availableParallelism() >= 2 && process.availableMemory() >= 8192 * MiB;
+}
+
+async function compressComponents(jobs) {
+  // Keep large dictionaries (hash + chain tables grow with the window),
+  // constrained machines and builds with only one base serial.
+  if (jobs.length !== 2 || !canRunPair()
+    || jobs.some(({ tar, base }) => tar.length + (base?.length ?? 0) > 256 * MiB)) {
+    return jobs.map(compressLayer);
+  }
+  const results = await Promise.all(jobs.map(compressInWorker));
+  // Structured cloning turns Buffer into Uint8Array.
+  return results.map((result) => ({ ...result, bytes: Buffer.from(result.bytes) }));
+}
+
 function parseArgs(argv) {
   const options = { flags: new Set() };
   for (let index = 0; index < argv.length; index += 1) {
@@ -564,10 +617,16 @@ export async function buildSignedLayers({
     entries.push({ path: "layer.json", bytes: layerJson });
     if (privateKey) entries.push({ path: "layer.json.sig", bytes: Buffer.from(signBytes(layerJson, privateKey)) });
     const tar = packTar(entries);
-    const archive = zstdArchive(tar);
+    components[component] = { manifest, layerJson, tar };
+  }
+  const componentNames = Object.keys(components);
+  const archives = await compressComponents(componentNames.map((name) => ({ tar: components[name].tar })));
+  for (const [index, component] of componentNames.entries()) {
+    const { manifest } = components[component];
+    const archive = archives[index].bytes;
     const archiveName = `layer-${component}-${manifest.id}.tar.zst`;
     write(archiveName, archive);
-    components[component] = { manifest, layerJson, tar, archive, archiveName };
+    Object.assign(components[component], { archive, archiveName });
   }
   const mediaTar = packTar(desktop.media.map((file) => ({ path: file.path, bytes: file.bytes })));
   const mediaArchive = zstdArchive(mediaTar);
@@ -575,17 +634,23 @@ export async function buildSignedLayers({
   write(mediaName, mediaArchive);
 
   const patches = { desktop: [], brain: [] };
-  for (const entry of patchBases(previous)) {
-    for (const component of ["desktop", "brain"]) {
-      let base = null;
+  async function buildPatches(entry, names) {
+    const bases = await Promise.all(names.map(async (component) => {
       try {
-        base = await readBaseTar(entry, component);
+        const base = await readBaseTar(entry, component);
+        return base && { component, base };
       } catch (error) {
         console.warn(`[layers] No ${component} patch from ${entry.release.tag}: ${describeFetchError(error)}`);
+        return null;
       }
-      if (!base) continue;
+    }));
+    const available = bases.filter(Boolean);
+    const compressed = await compressComponents(available.map(({ component, base }) => ({
+      base: base.tar, tar: components[component].tar,
+    })));
+    for (const [index, { component, base }] of available.entries()) {
       const current = components[component];
-      const patch = zstdPatch(base.tar, current.tar);
+      const patch = compressed[index];
       if (!zstdApplyPatch(base.tar, patch.bytes, patch.windowLog).equals(current.tar)) {
         throw new Error(`The ${component} patch from ${base.id} does not rebuild the new tar.`);
       }
@@ -601,6 +666,12 @@ export async function buildSignedLayers({
         windowLog: patch.windowLog,
       });
     }
+  }
+
+  for (const entry of patchBases(previous)) {
+    // On constrained hosts, release one uncompressed base before reading the next.
+    if (canRunPair()) await buildPatches(entry, componentNames);
+    else for (const name of componentNames) await buildPatches(entry, [name]);
   }
 
   const digests = codeDigests(allDesktop, brainFiles);
