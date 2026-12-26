@@ -505,7 +505,7 @@ async function handleRestored(request: Request, env: CloudEnv, userId: string, m
 async function handleForget(env: CloudEnv, userId: string, machineKey: string, laneId: string): Promise<Response> {
   const row = await readRow(env, userId, machineKey, laneId);
   if (!row) return notFound();
-  const live = await env.DB.prepare("select 1 as n from cloud_computers where user_id = ? and machine_key = ? and deleted_at is null limit 1")
+  const live = await env.DB.prepare("select 1 as n from cloud_computers where user_id = ? and machine_key = ? and deleted_at is null and mac_delete_after_save_at is null limit 1")
     .bind(userId, machineKey).first<{ n: number }>();
   if (live) return fail("backup_computer_live", "This lane's computer still has its work. Delete the lane or its computer instead.", 409);
   if (!await deleteBackup(env, row)) return backupStays();

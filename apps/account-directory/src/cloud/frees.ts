@@ -292,6 +292,8 @@ async function remove(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<Step
   const facts = factsOf(job);
   // Gone already: a tick that died after the delete.
   if (!computer) return { kind: "next", step: "confirm_delete" };
+  // One whose delete is owed is gone too: the sweep closes its row.
+  if (computer.mac_delete_after_save_at != null) return { kind: "next", step: "confirm_delete", patch: { source_deleted: 1 } };
   const lane = mergeLaneFacts(laneFactsOfRow(computer), laneFactsOf((await ctx.provider.getInstance(computer.instance_id).catch(() => null))?.metadata));
   if (facts.branchRef) lane.branch = facts.branchRef;
   if (!namesLane(lane)) return { kind: "fail", error: "DAEX Cloud doesn't know a lane on this computer, so there is no lane to keep. Nothing was deleted." };
@@ -328,8 +330,13 @@ async function confirmDelete(env: CloudEnv, job: JobRow, ctx: JobContext): Promi
   }
   const facts = factsOf(job);
   const kept = facts.laneId
-    ? await env.DB.prepare("select 1 as kept from cloud_lanes_without_computer where user_id = ? and lane_id = ? limit 1")
-      .bind(job.user_id, facts.laneId).first<{ kept: number }>()
+    // A lane whose computer the sweep still has to close is kept at that close.
+    ? await env.DB.prepare(`
+        select 1 as kept from cloud_lanes_without_computer where user_id = ?1 and lane_id = ?2
+        union all select 1 from cloud_computers where user_id = ?1 and lane_id = ?2 and instance_id = ?3
+          and deleted_at is null and mac_delete_after_save_at is not null and lane_keep_reason is not null
+        limit 1
+      `).bind(job.user_id, facts.laneId, job.source_instance_id).first<{ kept: number }>()
     : null;
   const laneKept = kept != null;
   logCloud("cloud.lane_freed", { jobId: job.job_id, instanceId: job.source_instance_id, laneKept, confirmed: gone });
