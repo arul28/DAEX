@@ -39,8 +39,8 @@ jobs:
           node-version: 24
           check-latest: ${{ matrix.target == 'darwin-x64' }}
 
-      # npm's download cache for macOS/Windows only, restored on every run and
-      # saved only from main. Skip Linux: Linux npm ci takes ~15s cold while
+      # npm's download cache for macOS/Windows only, saved only from main.
+      # Skip Linux: Linux npm ci takes ~15s cold while
       # Linux X64 + ARM64 npm-dl caches consumed 2.24 GB of GitHub's 10 GB
       # repo cache limit and helped evict main's iOS build caches.
       - name: Locate npm download cache
@@ -48,6 +48,9 @@ jobs:
         if: runner.os != 'Linux'
         shell: bash
         run: echo "dir=$(npm config get cache)" >> "$GITHUB_OUTPUT"
+      # Only read-only runs can reuse an older lockfile's cache. Saving it
+      # again on main would carry superseded CLI binaries into every new key
+      # even after the old Actions entry is pruned.
       - name: Restore npm download cache
         id: npm_cache
         if: runner.os != 'Linux'
@@ -55,7 +58,7 @@ jobs:
         with:
           path: ${{ steps.npm_cache_dir.outputs.dir }}
           key: npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/ade-cli/package-lock.json') }}
-          restore-keys: npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-
+          restore-keys: ${{ github.event_name != 'push' && format('npm-dl-v1-{0}-{1}-', runner.os, runner.arch) || '' }}
 
       - uses: actions/setup-python@v7
         if: runner.os == 'macOS'
