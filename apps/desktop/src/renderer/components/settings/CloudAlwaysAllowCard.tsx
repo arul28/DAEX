@@ -1,10 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ChatCircle, GitBranch, Globe, Robot, Trash } from "@phosphor-icons/react";
+import { ChatCircle, GitBranch, Globe, Robot } from "@phosphor-icons/react";
 import {
+  activeCloudAlwaysAllowRules,
+  cloudAgentUseAnswerOf,
   describeCloudAlwaysAllowRule,
-  normalizeCloudAlwaysAllowRules,
+  isCloudAgentUseRule,
+  withCloudAgentUseAnswer,
   type CloudAgentAlwaysAllowRule,
+  type CloudAgentUseAnswer,
+  type CloudAlwaysAllow,
 } from "../../../shared/adeCloud";
+import { CLOUD_USE_NO, CLOUD_USE_QUESTION, CLOUD_USE_YES } from "../../../shared/cloudLaneApprovalCard";
 import { Banner } from "../ui/notice";
 import { ipcErrorMessage } from "../../lib/format";
 import { adeCloudAccountCallFn, runAccountCall } from "../../lib/adeCloudAccountRead";
@@ -13,7 +19,14 @@ import { captureError } from "../../../shared/sentry/capture";
 import { parseCodedErrorMessage } from "../../../shared/codedError";
 import { BRAND } from "../../../shared/brand";
 
-const CARD_TITLE = "Always allowed to start";
+/** The rules, and when the person said no. */
+type Limits = Pick<CloudAlwaysAllow, "alwaysAllow" | "linuxRefusedAt">;
+
+const ANSWERS: ReadonlyArray<{ value: CloudAgentUseAnswer; label: string }> = [
+  { value: "yes", label: CLOUD_USE_YES },
+  { value: "ask", label: "Ask me each time" },
+  { value: "no", label: CLOUD_USE_NO },
+];
 
 /** A save that named an older revision: another device saved first. */
 const LIST_CHANGED_SENTENCE = `Your list changed on another device. ${BRAND.NAME} loaded the new one.`;
@@ -44,20 +57,22 @@ function noticeOf(error: unknown, fallback: string): ListNotice {
 }
 
 function ruleIcon(rule: CloudAgentAlwaysAllowRule) {
-  if (rule.scope === "all") return <Globe size={13} weight="regular" />;
-  if (rule.scope === "project") return <GitBranch size={13} weight="regular" />;
-  if (rule.scope === "scout") return <Robot size={13} weight="regular" />;
-  return <ChatCircle size={13} weight="regular" />;
+  if (rule.scope === "all") return <Globe size={14} />;
+  if (rule.scope === "project") return <GitBranch size={14} />;
+  if (rule.scope === "scout") return <Robot size={14} />;
+  return <ChatCircle size={14} />;
 }
 
 /**
- * Settings › ADE Cloud › Always allowed to start: the rules the person saved
- * on approval cards, each with Remove. Account-wide (the account vault), so it
- * asks this desktop's main process with no pin.
+ * Settings › DAEX Cloud › Can agents use DAEX Cloud?: the account's one answer
+ * for its Linux computers, then the narrower rules the person saved on
+ * approval cards (a Mac, an iPhone, one project), each with Remove.
+ * Account-wide (the account vault), so it asks this desktop's main process
+ * with no pin.
  */
 export function CloudAlwaysAllowCard() {
   const bridge = window.ade.cloud;
-  const [rules, setRules] = useState<CloudAgentAlwaysAllowRule[] | null>(null);
+  const [limits, setLimits] = useState<Limits | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<ListNotice | null>(null);
   // The web app reads and saves the list in the account (`/cloud/limits`),
@@ -68,25 +83,22 @@ export function CloudAlwaysAllowCard() {
   // another device's newer one is refused instead of undoing it.
   const revisionRef = useRef<string | null>(null);
 
-  const readAccount = useCallback(async (): Promise<CloudAgentAlwaysAllowRule[] | null> => {
+  const readAccount = useCallback(async (): Promise<Limits | null> => {
     const answer = await runAccountCall({ call: "limits" });
     if (!answer) return null;
     if (!answer.ok) throw accountFailure(answer);
     if (!answer.result) throw new ListRouteMissing("limits route missing");
     revisionRef.current = answer.result.revision;
-    return normalizeCloudAlwaysAllowRules(answer.result.limits.alwaysAllow);
+    return answer.result.limits;
   }, []);
 
-  const readComputer = useCallback(async (): Promise<CloudAgentAlwaysAllowRule[] | null> => {
-    const answer = await bridge?.getAgentLimits?.();
-    return answer ? normalizeCloudAlwaysAllowRules(answer.alwaysAllow) : null;
-  }, [bridge]);
+  const readComputer = useCallback(async (): Promise<Limits | null> => await bridge?.getAgentLimits?.() ?? null, [bridge]);
 
   const load = useCallback(async () => {
     if (!viaAccount && !bridge?.getAgentLimits) return;
     try {
       const next = await (viaAccount ? readAccount() : readComputer());
-      setRules(next);
+      setLimits(next);
       // No answer: no computer could read them (the web app with every computer offline, or an older ADE on it).
       setError(next
         ? null
@@ -105,8 +117,8 @@ export function CloudAlwaysAllowCard() {
     }
   }, [bridge, readAccount, readComputer, viaAccount]);
 
-  const writeAccount = useCallback(async (next: CloudAgentAlwaysAllowRule[]): Promise<CloudAgentAlwaysAllowRule[] | null> => {
-    const answer = await runAccountCall({ call: "saveLimits", update: { limits: { alwaysAllow: next }, ifRevision: revisionRef.current } });
+  const writeAccount = useCallback(async (next: Limits): Promise<Limits | null> => {
+    const answer = await runAccountCall({ call: "saveLimits", update: { limits: next, ifRevision: revisionRef.current } });
     if (!answer) return null;
     if (!answer.ok) {
       if (answer.code === "limits_changed") {
@@ -114,20 +126,17 @@ export function CloudAlwaysAllowCard() {
           captureError(readError, { level: "warning", handled: true, fingerprint: ["ade-cloud", "always-allow-reread-after-conflict"] });
           return null;
         });
-        if (fresh) setRules(fresh);
+        if (fresh) setLimits(fresh);
         throw new ListRefused(LIST_CHANGED_SENTENCE);
       }
       throw accountFailure(answer);
     }
     if (!answer.result) throw new ListRouteMissing("limits route missing");
     revisionRef.current = answer.result.revision;
-    return normalizeCloudAlwaysAllowRules(answer.result.limits.alwaysAllow);
+    return answer.result.limits;
   }, [readAccount]);
 
-  const writeComputer = useCallback(async (next: CloudAgentAlwaysAllowRule[]): Promise<CloudAgentAlwaysAllowRule[] | null> => {
-    const answer = await bridge?.setAgentLimits?.({ alwaysAllow: next });
-    return answer ? normalizeCloudAlwaysAllowRules(answer.alwaysAllow) : null;
-  }, [bridge]);
+  const writeComputer = useCallback(async (next: Limits): Promise<Limits | null> => await bridge?.setAgentLimits?.(next) ?? null, [bridge]);
 
   useEffect(() => {
     void load();
@@ -137,11 +146,12 @@ export function CloudAlwaysAllowCard() {
 
   if (!viaAccount && !(bridge?.getAgentLimits && bridge.setAgentLimits)) return null;
 
-  const save = async (next: CloudAgentAlwaysAllowRule[]) => {
+  const save = async (next: Limits) => {
     setBusy(true);
     setError(null);
     try {
-      let saved: CloudAgentAlwaysAllowRule[] | null;
+      const wanted = cloudAgentUseAnswerOf(next);
+      let saved: Limits | null;
       if (viaAccount) {
         try {
           saved = await writeAccount(next);
@@ -156,7 +166,12 @@ export function CloudAlwaysAllowCard() {
       } else {
         saved = await writeComputer(next);
       }
-      if (saved) setRules(saved);
+      // A server from before the "no" drops it: a computer on this DAEX saves it another way.
+      if (viaAccount && saved && cloudAgentUseAnswerOf(saved) !== wanted) saved = await writeComputer(next) ?? saved;
+      if (saved) setLimits(saved);
+      if (saved && cloudAgentUseAnswerOf(saved) !== wanted) {
+        setError({ refused: true, text: `That answer isn't saved yet. Update ${BRAND.NAME} on your computer and try again.` });
+      }
     } catch (saveError) {
       setError(noticeOf(saveError, "Couldn't save that."));
     } finally {
@@ -164,68 +179,58 @@ export function CloudAlwaysAllowCard() {
     }
   };
 
-  const shown = rules ?? [];
+  const answer = limits ? cloudAgentUseAnswerOf(limits) : null;
+  // "Yes" covers every other Linux rule, so only the Mac and iPhone ones still say something.
+  const shown = activeCloudAlwaysAllowRules(limits).filter((rule) => !isCloudAgentUseRule(rule) && !(answer === "yes" && rule.os === "linux"));
+  const without = (gone: CloudAgentAlwaysAllowRule): Limits => ({ ...limits, alwaysAllow: (limits?.alwaysAllow ?? []).filter((rule) => rule.id !== gone.id) });
 
   return (
-    <section id="cloud-agent-limits" data-settings-anchor="cloud-agent-limits" className="kit-card adecd-card" aria-label={CARD_TITLE}>
+    <section id="cloud-agent-limits" data-settings-anchor="cloud-agent-limits" className="kit-card adecd-card" aria-label={CLOUD_USE_QUESTION}>
       <header className="kit-card-head">
         <Robot size={14} />
-        {CARD_TITLE}
+        {CLOUD_USE_QUESTION}
       </header>
       <div className="kit-card-body adecd-always-block" data-testid="cloud-always-allow-section">
-        <div className="adecd-always-head">
-          <p className="adecd-lead">
-            An agent asks you before it starts a new {BRAND.CLOUD_NAME} computer. If you picked an always-allow option on
-            that card, it's here, and it starts without asking while you have credits.
-          </p>
-          {shown.length > 1 ? (
+        <p className="adecd-always-lead">For Linux computers. Macs and iPhones cost more, so agents ask for those separately.</p>
+        <div className="adecd-always-answer" role="radiogroup" aria-label={CLOUD_USE_QUESTION}>
+          {ANSWERS.map(({ value, label }) => (
             <button
+              key={value}
               type="button"
-              className="kit-btn kit-btn-ghost adecd-always-clear"
-              disabled={busy}
-              data-testid="cloud-always-allow-clear"
-              onClick={() => void save([])}
+              role="radio"
+              aria-checked={answer === value}
+              disabled={busy || !limits}
+              data-testid={`cloud-agent-use-${value}`}
+              onClick={() => { if (limits && answer !== value) void save(withCloudAgentUseAnswer(limits, value, Date.now())); }}
             >
-              Remove all
+              {label}
             </button>
-          ) : null}
+          ))}
         </div>
         {shown.length > 0 ? (
-          <div className="kit-panel adecd-always-rows" role="list" aria-label={CARD_TITLE}>
+          <ul className="adecd-always-rows" aria-label="Always allowed">
             {shown.map((rule) => {
               const desc = describeCloudAlwaysAllowRule(rule);
               return (
-                <div
-                  key={rule.id}
-                  role="listitem"
-                  className="adecd-always-row"
-                  data-testid={`cloud-always-allow-rule-${rule.id}`}
-                >
+                <li key={rule.id} data-testid={`cloud-always-allow-rule-${rule.id}`}>
                   <span className="adecd-always-icon" aria-hidden>{ruleIcon(rule)}</span>
-                  <div className="adecd-always-text">
-                    <span className="adecd-always-title">{desc.title}</span>
-                    <span className="adecd-always-sub">{desc.subtitle}</span>
-                  </div>
-                  <span className="adecd-always-os" data-os={rule.os}>{desc.osLabel}</span>
+                  <b title={desc.title}>{desc.title}</b>
+                  <span>{desc.osLabel}</span>
                   <button
                     type="button"
-                    className="kit-btn kit-btn-ghost adecd-always-remove"
+                    className="kit-btn kit-btn-ghost"
+                    data-size="sm"
                     disabled={busy}
                     aria-label={`Remove ${desc.title} (${desc.osLabel})`}
                     data-testid={`cloud-always-allow-remove-${rule.id}`}
-                    onClick={() => void save(shown.filter((entry) => entry.id !== rule.id))}
+                    onClick={() => void save(without(rule))}
                   >
-                    <Trash size={12} weight="regular" />
                     Remove
                   </button>
-                </div>
+                </li>
               );
             })}
-          </div>
-        ) : rules ? (
-          <p className="adecd-always-empty" data-testid="cloud-always-allow-empty">
-            Nothing here yet. Agents ask you first.
-          </p>
+          </ul>
         ) : null}
         {error ? (
           // A 409 means another device saved first and ADE loaded its list:

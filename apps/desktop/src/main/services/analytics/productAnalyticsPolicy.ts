@@ -511,6 +511,10 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   "cloud_clear_caches",
   "cloud_disk_grow",
   "cloud_default_size",
+  // The person's answer to "Can agents use DAEX Cloud?": completed (yes) |
+  // denied (no) | failed (it couldn't be saved). A few in an account's life.
+  // Never the lane, the task, the reason or the price.
+  "cloud_agent_use",
   // One coarse fact per automatic diagnostic send (feature "issue_report"): whether it went, was refused
   // by the client budget, or failed. Never the failure code that triggered it,
   // never the surface, never the report or its upload reference — those are the

@@ -345,7 +345,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     set_limits: {
       description: "Save the always-allow rules, the whole list. Only the person's own click in DAEX adds one (on an approval card); anyone may take one away.",
-      input: "object { alwaysAllow: array (the rules to keep, as cloud.limits returns them) }",
+      input: "object { alwaysAllow: array (the rules to keep, as cloud.limits returns them), linuxRefusedAt?: number | null (the person's \"no\" to agents on Linux computers; only the person changes it) }",
       example: "daex actions run cloud.set_limits --input-json '{\"alwaysAllow\":[]}'",
     },
     health: {

@@ -5507,7 +5507,15 @@ export type CloudAgentAlwaysAllowRule = {
  * still apply. The route and the `limits` field keep the names installed
  * apps use.
  */
-export type CloudAlwaysAllowValue = { alwaysAllow: CloudAgentAlwaysAllowRule[] };
+export type CloudAlwaysAllowValue = {
+  alwaysAllow: CloudAgentAlwaysAllowRule[];
+  /**
+   * When the person said agents may not use DAEX Cloud's Linux computers
+   * (epoch ms), or null. A Linux rule saved later wins. Left out of an answer:
+   * the server predates the field. Left out of a write: it stays as it is.
+   */
+  linuxRefusedAt?: number | null;
+};
 /** `revision`: what a write names in `ifRevision` (null: none stored yet). */
 export type CloudAlwaysAllowState = { limits: CloudAlwaysAllowValue; revision: string | null; stored: boolean };
 /** Every other stored field stays. `ifRevision` from the last GET (left out: last writer wins). */

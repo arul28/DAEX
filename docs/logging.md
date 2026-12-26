@@ -491,6 +491,13 @@ answer), and `blocked` (agent aimed at another place than the pick, `mode:
 reason. Low per-conversation volume, under the existing `ade_feature_used`
 budget.
 
+**Agents and DAEX Cloud.** `ade_feature_used` with `feature: "connections"`,
+`action: "cloud_agent_use"` (`cloudAgentActions.ts`, from the brain): the
+person's saved answer to "Can agents use DAEX Cloud?", `completed` (yes),
+`denied` (no) or `failed` (not saved). "Only this time" sends nothing. The
+answer is the account's, so a few events in an account's life. Never the lane,
+the task, the agent's reason or the price.
+
 **Live view of an app or a browser tab.** `ade_feature_used` with `feature:
 "work"`, `action: "app_control"` or `"browser_live_view"`, and one of
 `viewed_video`, `viewed_pictures` (this machine had no video encoder) or

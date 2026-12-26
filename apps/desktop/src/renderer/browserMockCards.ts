@@ -1,6 +1,6 @@
 import { ADE_CLOUD_APPROVAL_METADATA_KEY } from "../shared/adeCloud";
 import { AGENT_CARD_METADATA_KEY, attachAgentCard, buildToolApprovalAgentCard, type AgentCardV1 } from "../shared/agentCard";
-import { CLOUD_LANE_APPROVAL_METADATA_KEY } from "../shared/cloudLaneApprovalCard";
+import { CLOUD_LANE_APPROVAL_METADATA_KEY, CLOUD_USE_ONCE, CLOUD_USE_QUESTION, CLOUD_USE_YES } from "../shared/cloudLaneApprovalCard";
 import { COMPOSIO_CONNECT_METADATA_KEY, CONNECTION_APPROVAL_METADATA_KEY } from "../shared/composioConnections";
 import { INTEGRATION_CONNECT_METADATA_KEY } from "../shared/integrationConnect";
 import { MACHINE_REMOVAL_REQUEST_METADATA_KEY } from "../shared/machineRemovalRequest";
@@ -27,6 +27,24 @@ const cloud = (os: string, question: string, specsLine: string, confirmLabel: st
     ],
     ...more,
   } },
+});
+
+/** The account's one question, which leaves the prompt box open. */
+const cloudUse = (more: Record<string, unknown> = {}) => ({
+  ...cloud("linux", CLOUD_USE_QUESTION, "Small, 2 CPU, 4 GB, 10 credits an hour", CLOUD_USE_ONCE, {
+    alwaysAllowOptions: [option(CLOUD_USE_YES, "always_all")],
+    agentUse: {
+      askerChatId: "mock", why: "Your Mac Studio runs four builds, and these tests need Docker.", task: "Checkout tests",
+      creditsLeft: "4,180 credits left", size: "small",
+      sizes: [
+        { id: "small", label: "Small", specs: "2 CPU, 4 GB", rate: "10 credits an hour" },
+        { id: "medium", label: "Medium", specs: "4 CPU, 8 GB", rate: "20 credits an hour" },
+        { id: "large", label: "Large", specs: "8 CPU, 16 GB", rate: "40 credits an hour" },
+      ],
+      ...more,
+    },
+  }),
+  request: { source: "claude", blocking: false, allowsFreeform: false },
 });
 
 /** A cloud lane's delete, as `cloudLaneVerbs.ts` asks it. Raise two or more for the line of waiting cards. */
@@ -229,6 +247,8 @@ const CARDS: Record<string, { metadata?: Record<string, unknown>; questions?: Mo
   allow: { questions: [{ id: "ok", question: "Merge pull request 482 now?", allowsFreeform: false, impact: "All checks passed. It deploys to acme.dev right after.", options: [option("Merge it", "allow"), option("Not yet", "deny")] }] },
   publish: { metadata: { [PROJECT_PUBLISH_METADATA_KEY]: { reason: "So the tests can run on every change.", suggestedName: "launch-site", suggestedOwner: "acme", defaultPrivate: true, githubConnected: true, currentStorageKind: "daex" } } },
   "cloud-linux": cloud("linux", "Start a lane on DAEX Cloud?", "Small computer (2 CPU, 4 GB). Small computers never use your credits.", "Start it", { detailLine: "If this repository's setup needs more than 4 GB, DAEX uses Medium (it uses 1 credit an hour) instead, or a 16 GB computer (it uses more credits) if it needs more than 8 GB." }),
+  "cloud-use": cloudUse(),
+  "cloud-use-helper": cloudUse({ askerName: "Payment tests", why: "It needs Docker, and your Mac Studio is off." }),
   "cloud-mac": cloud("mac", "Start a lane on a DAEX Cloud Mac?", "6 CPU, 8 GB, 20 GB drive · 5 credits a minute · 4 with ads", "Start the Mac"),
   "cloud-iphone": cloud("iphone", "Start the DAEX Cloud iPhone?", "iPhone 17 Pro · 5 credits a minute · 4 with ads", "Start the iPhone", { limitNotice: "DAEX couldn't verify your DAEX Cloud credits right now, so it asked first.", alwaysAllowOptions: [] }),
   "app-connect": { metadata: { [COMPOSIO_CONNECT_METADATA_KEY]: { toolkitSlug: "slack", appName: "Slack", reason: "To post the release notes in #launch.", redirectUrl: "https://example.com/connect", connectionId: "mock" } } },

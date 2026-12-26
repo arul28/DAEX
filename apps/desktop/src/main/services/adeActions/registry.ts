@@ -440,6 +440,7 @@ import {
 import { accountAppConnection, cloudGitPreflight } from "../adeCloud/cloudGitCredential";
 import { approveSignInLink, findHeadlessChromium } from "../../../../../ade-cli/src/services/account/cloudHeadlessApproval";
 import { createCloudMachines } from "../adeCloud/cloudMachines";
+import type { CloudUseHost } from "../chat/agentChatService";
 import { CLOUD_ALWAYS_ALLOW_VAULT_KEY, createCloudAlwaysAllowStore } from "../adeCloud/cloudAlwaysAllow";
 import { createCloudApiClient } from "../../../shared/cloudApiClient";
 import { AccountMachineDirectoryService } from "../../../../../ade-cli/src/services/account/accountMachineDirectoryService";
@@ -6367,6 +6368,22 @@ export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudCha
           },
         }
       : {}),
+    // "Can agents use DAEX Cloud?" (cloudUseQuestion.ts). A chat this brain can't reach rests and can't be told.
+    cloudUse: {
+      rootOf: async (chatSessionId) => {
+        const parent = (await chatHolding(chatSessionId))?.chat.getSessionOrchestrationParentId?.(chatSessionId)?.trim() || null;
+        // Its starter can be on another computer: the question then shows in this chat, and on the Lead's as its mirror.
+        return parent && (await chatHolding(parent))?.sessions?.get(parent) ? parent : chatSessionId;
+      },
+      turnOf: async (chatSessionId) => (await chatHolding(chatSessionId))?.chat.getActiveTurnId?.(chatSessionId) ?? null,
+      canTell: async (chatSessionId) => {
+        const row = (await chatHolding(chatSessionId))?.sessions?.get(chatSessionId);
+        return isChatToolType(row?.toolType);
+      },
+      tell: async (chatSessionId, note) => (await requireChatHolding(chatSessionId, local, runtime.logger)).chat.tellAgentAnswer({ sessionId: chatSessionId, note }),
+      note: async (chatSessionId, note) => (await requireChatHolding(chatSessionId, local, runtime.logger)).chat.queueAgentNote({ sessionId: chatSessionId, note }),
+      closeStale: async (chatSessionId) => (await chatHolding(chatSessionId))?.chat.closeStaleDeviceCards?.(chatSessionId, "cloud"),
+    },
     chatResumedSince: async (chatSessionId: string, askedAt: string | null) => {
       const hostBootMs = Date.now() - Math.floor(process.uptime() * 1000) - 2_000;
       // Running since before the agent asked: not restarted for the change yet. Nor is it known for a card with no
@@ -6410,6 +6427,7 @@ export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudCha
 function buildCloudDomainBundle(runtime: AccountDomainRuntime): {
   service: OpaqueService;
   approvePhoneStart: CloudPhoneStartApprover;
+  cloudUseHost: CloudUseHost;
   status: () => Promise<CloudAccountStatus>;
   runnerStatus: (args?: unknown) => Promise<{ runners: Array<{ os: "linux" | "mac"; state: string }> }>;
 } {
@@ -6463,7 +6481,7 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): {
     changed: () => undefined,
     logger: runtime.logger,
   });
-  const { actions: verbs, approvePhoneStart } = buildCloudAgentActionsBundle({
+  const { actions: verbs, approvePhoneStart, cloudUseHost } = buildCloudAgentActionsBundle({
     accountScope: () => runtime.accountAuthService?.getStatus().userId ?? null,
     machines,
     chatEnded: isCloudRunnerChatEnded,
@@ -6525,6 +6543,7 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): {
       access: async () => ({ enabled: await cloudAccessEnabled(credentials) }),
     },
     approvePhoneStart,
+    cloudUseHost,
     status: verbs.status,
     runnerStatus: verbs.runner_status,
   };
@@ -7161,6 +7180,7 @@ export function deviceWorkFor(runtime: AdeRuntime): DeviceWork {
     return { linux: stateOf("linux"), mac: stateOf("mac") };
   };
   const chatService = runtime.agentChatService ?? null;
+  chatService?.setCloudUseHost?.(cloud.cloudUseHost);
   const cloudApprovals = buildCloudChatApprovals(runtime);
   // Route cards through the cross-project owning-chat locator when available.
   const requestChatInput: CardRequestChatInput | null = cloudApprovals

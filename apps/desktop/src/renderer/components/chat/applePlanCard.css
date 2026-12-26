@@ -122,6 +122,7 @@
 }
 
 .ade-apple-plan-pick-line-item[aria-checked="true"] { font-weight: 600; }
+.ade-apple-plan-pick-line-detail { margin-left: 6px; color: color-mix(in srgb, var(--color-fg) 62%, transparent); font-weight: 400; }
 .ade-apple-plan-pick-line-item svg { flex: none; color: var(--color-accent); }
 
 .ade-apple-plan-checks {

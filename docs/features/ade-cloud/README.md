@@ -431,7 +431,7 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   the plan, disk, 80/95% and out-of-credits banners, computers due for deletion,
   every lane (city or list) with What uses the disk / Change size / Grow disk /
   Keep the lane and free its computer / Delete, plans and billing (Stripe portal), sizes,
-  invites, sign-ins, the always-allowed list, Free up space, saved lane work. Disk and
+  invites, sign-ins, whether agents can use DAEX Cloud, Free up space, saved lane work. Disk and
   "work not on GitHub" come from each computer's idle report, so the dashboard
   wakes nothing.
 - **Web**: the same page; with no computer online it reads `GET /cloud/account`
@@ -2342,7 +2342,7 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
 
 ### Sign-ins in the account vault
 
-- Kind `integration`, scope `all`: `cloud-budget` (always-allow rules),
+- Kind `integration`, scope `all`: `cloud-budget` (always-allow rules and the saved "no"),
   `cloud-key-<provider>` (saved DAEX Cloud keys). Kind `provider_login`:
   `<provider>/<origin>.<slot>` and Claude passes `claude-pass/<12 hex>`. The
   setting `providerLogins.cloud` says which sign-in DAEX Cloud uses per provider.
@@ -2652,12 +2652,38 @@ A chat can keep its agent where it runs while offloading heavy tools (`app-contr
   starts. Credits and the plan's computers are its caps. It is still refused a
   size change and a delete of a computer it didn't make. Agents are told to
   save an automation only when the person asks for one.
-- **Asking first**: every new computer (`lane_launch`), a Mac's `wake` and
+- **One question for Linux** (`cloudUseQuestion.ts`): the first time a chat or
+  scout starts a Linux lane or runner and the account has no answer, one card
+  asks "Can agents use DAEX Cloud?", with the agent's reason (`--why`), the size
+  (the person can change it) and the credits left. It is open in one chat for
+  each root (the Lead, or the chat itself); its other starts join it, and an
+  answer anywhere closes every open card of the account. It never blocks: after
+  20 seconds the start returns "the question is open", nothing has started, and
+  the answer comes to each asker as a steer.
+  - **Yes** is the `all:linux` rule, the same rule as before.
+  - **Only this time** saves nothing: the waiting starts of that root pass for
+    an hour.
+  - **No** saves `linuxRefusedAt` beside the rules and removes the Linux rules,
+    so an app that doesn't know the field reads "no rule" and asks, never
+    "allowed". A Linux rule newer than the no wins. After a no an agent is
+    refused with no card, until the person asks for the cloud in that chat (then
+    the question may show again; their words grant nothing).
+  - Closing the card saves nothing and holds the question for that root for ten
+    minutes, or until the person writes there.
+  - Settings › DAEX Cloud › Can agents use DAEX Cloud? changes the answer. A
+    server that doesn't keep the field answers without it, and the card then
+    says the answer isn't saved.
+  - Not covered: Macs, the iPhone, limit cards, terminal and DAEX MCP callers
+    (a saved no refuses an MCP start) and automations.
+- **What a Lead's computers cost** shows as one chip on its chat's status row
+  (`leads/LeadCloudUseChip.tsx`), from the lists the window already holds. A
+  number the account doesn't know is left out.
+- **Asking first**: a Mac lane (`lane_launch`), a Mac's `wake` and
   `cloud_phone` (once per session start) ask the person through one `approve()`
   gate, in a full-auto chat too (an automation excepted). A Linux computer's `wake` asks in an attended
   chat and goes ahead alone in a full-auto chat or an automation. There are no
   agent limits: credits and the plan's computers are the only caps. When nobody
-  is watching (a chatless caller), DAEX declines with no card. On a cloud approval card (Linux lane, Mac lane, wake, or DAEX Cloud
+  is watching (a chatless caller), DAEX declines with no card. On a cloud approval card (Mac lane, wake, or DAEX Cloud
   iPhone), the one-time start stays the default action beside `Not now`, with
   the three always-allow choices tucked behind one compact menu control: this
   agent (a scout on every machine, or this chat; child chats do not inherit),
@@ -2674,7 +2700,7 @@ A chat can keep its agent where it runs while offloading heavy tools (`app-contr
   when DAEX can't read the credits it asks on a card. The DAEX Cloud iPhone asks
   once when starting a new session and never per tap, screenshot, or follow-up
   action while that session is running. Every cloud approval card links directly
-  to Settings > DAEX Cloud > Always allowed to start (`#cloud-agent-limits` on
+  to Settings > DAEX Cloud > Can agents use DAEX Cloud? (`#cloud-agent-limits` on
   desktop/web, `CloudAlwaysAllowedScreen` on iPhone), where every saved rule can
   be viewed and removed. Older apps that don't know `adeCloudLaneApproval` still
   render the one-time start and Decline via standard question options.

@@ -826,11 +826,11 @@ export function createWebCloudNamespace(
       if (!answer.ok) throw new Error(answer.message);
       return (answer.result as CloudAlwaysAllowState | null)?.limits ?? null;
     },
-    setAgentLimits: async ({ alwaysAllow }) => {
+    setAgentLimits: async (limits) => {
       if (commands.hasAction("cloud.write")) {
-        return await commands.call<CloudAlwaysAllow | null>("cloud.write", { action: "set_limits", args: { alwaysAllow } }, { idempotent: false });
+        return await commands.call<CloudAlwaysAllow | null>("cloud.write", { action: "set_limits", args: limits }, { idempotent: false });
       }
-      const answer = await runAdeCloudAccountCall(webAccountCloudApi(accountClient), { call: "saveLimits", update: { limits: { alwaysAllow } } });
+      const answer = await runAdeCloudAccountCall(webAccountCloudApi(accountClient), { call: "saveLimits", update: { limits } });
       if (!answer.ok) throw new Error(answer.message);
       return (answer.result as CloudAlwaysAllowState | null)?.limits ?? null;
     },

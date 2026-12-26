@@ -481,6 +481,7 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
   const startsCloudLane = CLOUD_LANE_PRIMARIES.has(primary) && command.some((token, index) =>
     isCloudLaneMachineSelector(token.startsWith("--machine=") ? token.slice("--machine=".length) : token === "--machine" ? command[index + 1] : null));
   let cloudNoWait = false;
+  let cloudWhy: string | null = null;
   let codeChosen: string | null = null;
   for (let index = 0; index < command.length; index += 1) {
     const token = command[index]!;
@@ -531,6 +532,8 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
     if (flag === "--os" && CLOUD_LANE_PRIMARIES.has(primary)) { cloudOs = takeValue().toLowerCase(); continue; }
     // The launch is the brain's: answer once it started, for several at once.
     if ((flag === "--no-wait" || flag === "--async") && inline == null && startsCloudLane) { cloudNoWait = true; continue; }
+    // Shown on the card, when the person is asked if agents can use DAEX Cloud.
+    if (flag === "--why" && startsCloudLane) { cloudWhy = takeValue(); continue; }
     if (flag === "--code" && workCopyVerb) {
       const value = takeValue();
       const sync = workCopySyncFromCode(value);
@@ -675,7 +678,7 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
       ...(machineClone ? { cloneDir, cloneDestinations: new Map<string, string>() } : {}),
       ...(machineNoWake ? { machineNoWake: true } : {}),
       // No size stays null: the brain picks the person's saved size for new lanes.
-      ...(cloudLane ? { cloudSize: cloudSizeWord, ...(cloudOs === "mac" ? { cloudOs: "mac" as const } : {}), ...(cloudNoWait ? { cloudNoWait: true } : {}) } : {}),
+      ...(cloudLane ? { cloudSize: cloudSizeWord, ...(cloudOs === "mac" ? { cloudOs: "mac" as const } : {}), ...(cloudNoWait ? { cloudNoWait: true } : {}), ...(cloudWhy ? { cloudWhy } : {}) } : {}),
       ...(primary === "shell" && !usesWorkCopy && terminatorArgs?.length ? { machineShellArgv: terminatorArgs } : {}),
       ...(usesWorkCopy
         ? {
@@ -2980,7 +2983,7 @@ export async function runCloudLaneLaunch(launchArgs: JsonObject, options: Global
       };
       let lastLine = "";
       const { outcome, status, answer } = await followCloudLaneLaunch({
-        start: () => call("lane_launch", { launch, originUrl }).finally(() => {
+        start: () => call("lane_launch", { launch, originUrl, ...(options.cloudWhy ? { why: options.cloudWhy } : {}) }).finally(() => {
           if (approvalHintTimer) {
             clearTimeout(approvalHintTimer);
             approvalHintTimer = null;

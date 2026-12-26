@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AdeCardPayload, AdeCardRead } from "../../../shared/adeCard";
 import type { CloudAccountState, CloudAgentAlwaysAllowRule } from "../../../shared/adeCloud";
 import { CLOUD_LANE_APPROVAL_METADATA_KEY, type CloudLaneApprovalCardMetadata } from "../../../shared/cloudLaneApprovalCard";
@@ -24,11 +24,12 @@ const MAC_OFFER = {
 };
 
 describe("ADE Cloud agent actions: approvals", () => {
+  let accounts = 0;
   function setup(options: {
     level?: PermissionLevel | null;
     automation?: boolean;
     madeBy?: string;
-    answer?: "yes" | "no" | "alternative" | "always_agent" | "always_project" | "always_all";
+    answer?: "yes" | "no" | "never" | "alternative" | "always_agent" | "always_project" | "always_all";
     /** Whether the person clicked the card (`byPerson: true` by default in tests when answering always-allow). */
     byPerson?: boolean;
     /** The account's saved always-allow rules. */
@@ -62,9 +63,13 @@ describe("ADE Cloud agent actions: approvals", () => {
     signedOut?: true;
     /** Attach a real native out-of-chat approval broker (desktop modal + phone push). */
     withExternalApprovals?: boolean;
+    /** The person's saved "no" to agents on Linux computers. */
+    linuxRefusedAt?: number;
     /** Optional hooks invoked before resolving `permissionLevel` / `requestChatInput` (e.g. to advance fake clocks). */
     onPermissionLevel?: () => void;
     onRequestChatInput?: () => void;
+    /** Holds each card open until the test answers it, like a person who is away. */
+    answerLater?: true;
   } = {}) {
     const ran: string[] = [];
     const cards: string[] = [];
@@ -77,6 +82,9 @@ describe("ADE Cloud agent actions: approvals", () => {
     const parentWorkGroupsSet: Array<{ chatSessionId: string; group: SessionWorkGroup }> = [];
     const workGroupPlanCalls: Array<{ chatSessionId: string; originUrl: string | null }> = [];
     let rules: CloudAgentAlwaysAllowRule[] = [...(options.alwaysAllow ?? [])];
+    let linuxRefusedAt: number | null = options.linuxRefusedAt ?? null;
+    // The account's one question is shared by every action bundle of one account in a brain.
+    const accountScope = `account_${(accounts += 1)}`;
     const box = {
       instanceId: "inst_1",
       name: "lane box",
@@ -92,6 +100,8 @@ describe("ADE Cloud agent actions: approvals", () => {
     const accountState = options.macOffered
       ? { hours: { state: "none" }, catalog: { ...cloudCatalog({ pro: false, max: false }), mac: MAC_OFFER } }
       : { hours: { state: options.noCredits ? "zero" : "none" } };
+    const open: Array<{ chatSessionId: string; answer(choice: string | null, byPerson?: boolean): void }> = [];
+    const told: string[] = [];
     const externalApprovals = options.withExternalApprovals ? createCloudExternalApprovalBroker() : null;
     const externalPushes: string[] = [];
     if (externalApprovals) {
@@ -101,6 +111,7 @@ describe("ADE Cloud agent actions: approvals", () => {
       });
     }
     const deps = {
+      accountScope: () => accountScope,
       machines: {
         list: async () => ({ state: "ok", machines: [box], account: options.spendUnreadable ? null : accountState }),
         account: async () => {
@@ -115,14 +126,15 @@ describe("ADE Cloud agent actions: approvals", () => {
         recentInstances: () => [],
       },
       alwaysAllow: {
-        read: async () => ({ alwaysAllow: rules }),
+        read: async () => ({ alwaysAllow: rules, linuxRefusedAt }),
         update: async (build) => {
-          const next = build({ alwaysAllow: rules });
+          const next = build({ alwaysAllow: rules, linuxRefusedAt });
           if (next) {
-            rules = next;
+            rules = next.alwaysAllow;
+            if (next.linuxRefusedAt !== undefined) linuxRefusedAt = next.linuxRefusedAt;
             ran.push("always_allow");
           }
-          return { alwaysAllow: rules };
+          return { alwaysAllow: rules, linuxRefusedAt };
         },
       } satisfies CloudAgentActionDeps["alwaysAllow"],
       laneLaunch: () => ({
@@ -164,11 +176,34 @@ describe("ADE Cloud agent actions: approvals", () => {
         api: () => null,
       },
       approvals: {
-        requestChatInput: async (card: { title: string; body: string; providerMetadata?: Record<string, unknown>; questions?: Array<{ options?: Array<{ label: string; value?: string; recommended?: boolean }> }> }) => {
+        ...(options.answerLater
+          ? {
+              cloudUse: {
+                rootOf: async (id: string) => id,
+                turnOf: async () => "turn_1",
+                canTell: async () => true,
+                tell: async (id: string, note: string) => { told.push(`${id}: ${note}`); },
+                note: async (id: string, note: string) => { told.push(`${id} (later): ${note}`); },
+                closeStale: async () => undefined,
+              },
+            }
+          : {}),
+        requestChatInput: async (card: { chatSessionId: string; signal?: AbortSignal; title: string; body: string; providerMetadata?: Record<string, unknown>; questions?: Array<{ options?: Array<{ label: string; value?: string; recommended?: boolean }> }> }) => {
           options.onRequestChatInput?.();
           cards.push(card.title);
           cardBodies.push(card.body);
           cardRequests.push(card);
+          if (options.answerLater) {
+            return await new Promise((resolve) => {
+              card.signal?.addEventListener("abort", () => resolve({ decision: "cancel", answers: {} }));
+              open.push({
+                chatSessionId: card.chatSessionId,
+                answer: (choice, byPerson = true) => resolve(choice
+                  ? { decision: "accept", answers: { decision: [choice] }, ...(byPerson ? { byPerson } : {}) }
+                  : { decision: "decline", answers: {}, byPerson: true }),
+              });
+            });
+          }
           return {
             decision: "accept",
             answers: { decision: [options.answer ?? "no"] },
@@ -209,6 +244,10 @@ describe("ADE Cloud agent actions: approvals", () => {
       parentWorkGroupsSet,
       workGroupPlanCalls,
       getRules: () => rules,
+      getRefusedAt: () => linuxRefusedAt,
+      cloudUseHost: bundle.cloudUseHost,
+      open,
+      told,
       externalApprovals,
       externalPushes,
     };
@@ -249,6 +288,7 @@ describe("ADE Cloud agent actions: approvals", () => {
     // A new computer is the person's yes too, a full-auto chat's included. An automation never asks: its own computer,
     // its Mac and one more that its chat agent starts all go ahead, because the person saved it.
     ["a full-auto chat asks the person on a card to start a computer", agent, { level: "full-auto" }, "lane_launch", laneLaunchArgs, null, 1],
+    ["the person's yes on that card starts it", agent, { level: "full-auto", answer: "yes" }, "lane_launch", laneLaunchArgs, "lane_launch", 1],
     ["an automation's own computer starts with no card", rule, {}, "lane_launch", mediumLaunchArgs, "lane_launch", 0],
     ["with credits ADE can't read, an automation starts none", rule, { spendUnreadable: true }, "lane_launch", mediumLaunchArgs, null, 0],
     ["an automation's chat agent starts one more with no card", agent, { automation: true }, "lane_launch", laneLaunchArgs, "lane_launch", 0],
@@ -291,7 +331,7 @@ describe("ADE Cloud agent actions: approvals", () => {
     const call = actions.lane_launch!({ ...laneLaunchArgs, approval: agent } as never);
     await (starts ? expect(call).resolves.toBeTruthy() : expect(call).rejects.toThrow(/credits/));
     expect(ran).toEqual(starts ? ["lane_launch"] : []);
-    expect(cardBodies).toEqual(starts ? [expect.stringContaining("new Small computer")] : []);
+    expect(cardBodies).toEqual(starts ? [expect.stringContaining("Small computer")] : []);
   });
 
   // `large` named 4 CPU and 16 GB of either kind before sizes had names of their own. Read as today's Large, an older
@@ -347,24 +387,18 @@ describe("ADE Cloud agent actions: approvals", () => {
     ["the access it names stays", "full-auto", { permissionMode: "plan" }, { permissionMode: "plan", claudePermissionMode: undefined }],
     ["a chat that asks first gives no more than the default", "ask", {}, { permissionMode: undefined, claudePermissionMode: undefined }],
   ] as const)("%s", async (_label, level, named, expected) => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(new Date("2031-03-03T12:00:00Z"));
-    try {
-      const { actions, starts } = setup({ level, answer: "yes" });
-      const launch = {
-        ...laneLaunchArgs.launch,
-        kind: "chat",
-        prompt: "Fix it",
-        chat: { create: { provider: "claude", model: "claude-opus-5-5", ...named }, message: { text: "Fix it" } },
-      };
+    const { actions, starts } = setup({ level, answer: "yes" });
+    const launch = {
+      ...laneLaunchArgs.launch,
+      kind: "chat",
+      prompt: "Fix it",
+      chat: { create: { provider: "claude", model: "claude-opus-5-5", ...named }, message: { text: "Fix it" } },
+    };
 
-      await actions.lane_launch!({ ...laneLaunchArgs, launch, approval: agent } as never);
+    await actions.lane_launch!({ ...laneLaunchArgs, launch, approval: agent } as never);
 
-      const { create } = (starts[0]!.args as unknown as { chat: { create: Record<string, unknown> } }).chat;
-      expect({ permissionMode: create.permissionMode, claudePermissionMode: create.claudePermissionMode }).toEqual(expected);
-    } finally {
-      vi.useRealTimers();
-    }
+    const { create } = (starts[0]!.args as unknown as { chat: { create: Record<string, unknown> } }).chat;
+    expect({ permissionMode: create.permissionMode, claudePermissionMode: create.claudePermissionMode }).toEqual(expected);
   });
 
   it("strips chat.create.lead for non-person callers, preserves it for person callers, and captures requestedAt before pre-start awaits", async () => {
@@ -588,158 +622,125 @@ describe("ADE Cloud agent actions: approvals", () => {
   });
 
   describe("always-allow options on cloud lane approval cards", () => {
-    it("offers one-time start plus 3 always-allow choices, saves chat rule on person click, and skips the card on the next start", async () => {
-      vi.useFakeTimers({ toFake: ["Date"] });
-      vi.setSystemTime(new Date("2031-04-01T12:00:00Z"));
-      try {
-        const { actions, cards, cardRequests, getRules } = setup({ level: "ask", answer: "always_agent", macOffered: true });
+    beforeEach(() => void vi.useFakeTimers({ toFake: ["Date"], now: new Date("2031-04-01T12:00:00Z") }));
+    afterEach(() => void vi.useRealTimers());
 
-        await actions.lane_launch!({ ...laneLaunchArgs, approval: agent } as never);
-        expect(cards).toHaveLength(1);
-        const meta = cardRequests[0]!.providerMetadata?.[CLOUD_LANE_APPROVAL_METADATA_KEY] as CloudLaneApprovalCardMetadata;
-        expect(meta.os).toBe("linux");
-        expect(meta.confirmLabel).toBe("Start it");
-        expect(meta.alwaysAllowOptions.map((o) => o.value)).toEqual(["always_agent", "always_project", "always_all"]);
-        expect(meta.alwaysAllowNote).toContain("Linux lanes only");
-        // Backwards-compatible options stay on questions[0] with one-time yes recommended.
-        expect(cardRequests[0]!.questions?.[0]?.options?.[0]).toMatchObject({ value: "yes", recommended: true });
-        expect(getRules()).toEqual([
-          expect.objectContaining({ id: "chat:linux:chat_1", scope: "chat", os: "linux", target: "chat_1" }),
-        ]);
+    it("offers one-time start plus 3 always-allow choices, on a Mac's card saves chat rule on person click, and skips the card on the next start", async () => {
+      const { actions, cards, cardRequests, getRules } = setup({ level: "ask", answer: "always_agent", macOffered: true });
 
-        // Next start in the same chat goes through with NO card.
-        await actions.lane_launch!({
-          ...laneLaunchArgs,
-          launch: { ...laneLaunchArgs.launch, launchId: "2b7c2f4e-9a51-4d0e-8c1a-3f6b2d9e7a10" },
-          approval: agent,
-        } as never);
-        expect(cards).toHaveLength(1);
+      await actions.lane_launch!({ ...macLaunchArgs, approval: agent } as never);
+      expect(cards).toHaveLength(1);
+      const meta = cardRequests[0]!.providerMetadata?.[CLOUD_LANE_APPROVAL_METADATA_KEY] as CloudLaneApprovalCardMetadata;
+      expect(meta.os).toBe("mac");
+      expect(meta.confirmLabel).toBe("Start the Mac");
+      expect(meta.alwaysAllowOptions.map((o) => o.value)).toEqual(["always_agent", "always_project", "always_all"]);
+      // Backwards-compatible options stay on questions[0] with one-time yes recommended.
+      expect(cardRequests[0]!.questions?.[0]?.options?.[0]).toMatchObject({ value: "yes", recommended: true });
+      expect(getRules()).toEqual([
+        expect.objectContaining({ id: "chat:mac:chat_1", scope: "chat", os: "mac", target: "chat_1" }),
+      ]);
 
-        // A child or other chat does NOT inherit chat_1's "this chat" grant.
-        await expect(actions.lane_launch!({
-          ...laneLaunchArgs,
-          launch: { ...laneLaunchArgs.launch, launchId: "3b7c2f4e-9a51-4d0e-8c1a-3f6b2d9e7a10" },
-          approval: { by: "agent", chatSessionId: "child_chat_2" },
-        } as never)).resolves.toBeTruthy();
-        expect(cards).toHaveLength(2);
-      } finally {
-        vi.useRealTimers();
-      }
+      // Next start in the same chat goes through with NO card.
+      await actions.lane_launch!({
+        ...macLaunchArgs,
+        launch: { ...macLaunchArgs.launch, launchId: "2b7c2f4e-9a51-4d0e-8c1a-3f6b2d9e7a10" },
+        approval: agent,
+      } as never);
+      expect(cards).toHaveLength(1);
+
+      // A child or other chat does NOT inherit chat_1's "this chat" grant.
+      await expect(actions.lane_launch!({
+        ...macLaunchArgs,
+        launch: { ...macLaunchArgs.launch, launchId: "3b7c2f4e-9a51-4d0e-8c1a-3f6b2d9e7a10" },
+        approval: { by: "agent", chatSessionId: "child_chat_2" },
+      } as never)).resolves.toBeTruthy();
+      expect(cards).toHaveLength(2);
     });
 
     it("for a scout, always_agent saves canonical botId so the scout skips the card on another chat/machine", async () => {
-      vi.useFakeTimers({ toFake: ["Date"] });
-      vi.setSystemTime(new Date("2031-04-02T12:00:00Z"));
-      try {
-        const { actions, cards, getRules } = setup({
-          level: "ask",
-          answer: "always_agent",
-          callerIdentity: () => ({ kind: "scout", id: "bot_aaaaaaaaaaaaaaaaaaaaaaaaaa", label: "Ops Scout" }),
-        });
+      const { actions, cards, getRules } = setup({
+        level: "ask",
+        answer: "always_agent",
+        macOffered: true,
+        callerIdentity: () => ({ kind: "scout", id: "bot_aaaaaaaaaaaaaaaaaaaaaaaaaa", label: "Ops Scout" }),
+      });
 
-        await actions.lane_launch!({ ...laneLaunchArgs, approval: { by: "agent", chatSessionId: "scout_chat_mac1" } } as never);
-        expect(cards).toHaveLength(1);
-        expect(getRules()).toEqual([
-          expect.objectContaining({ id: "scout:linux:bot_aaaaaaaaaaaaaaaaaaaaaaaaaa", scope: "scout", os: "linux", label: "Ops Scout" }),
-        ]);
+      await actions.lane_launch!({ ...macLaunchArgs, approval: { by: "agent", chatSessionId: "scout_chat_mac1" } } as never);
+      expect(cards).toHaveLength(1);
+      expect(getRules()).toEqual([
+        expect.objectContaining({ id: "scout:mac:bot_aaaaaaaaaaaaaaaaaaaaaaaaaa", scope: "scout", os: "mac", label: "Ops Scout" }),
+      ]);
 
-        // Same scout on another machine (different chatSessionId, same canonical botId) skips the card.
-        await actions.lane_launch!({
-          ...laneLaunchArgs,
-          launch: { ...laneLaunchArgs.launch, launchId: "4b7c2f4e-9a51-4d0e-8c1a-3f6b2d9e7a10" },
-          approval: { by: "agent", chatSessionId: "scout_chat_mac2" },
-        } as never);
-        expect(cards).toHaveLength(1);
-      } finally {
-        vi.useRealTimers();
-      }
+      // Same scout on another machine (different chatSessionId, same canonical botId) skips the card.
+      await actions.lane_launch!({
+        ...macLaunchArgs,
+        launch: { ...macLaunchArgs.launch, launchId: "4b7c2f4e-9a51-4d0e-8c1a-3f6b2d9e7a10" },
+        approval: { by: "agent", chatSessionId: "scout_chat_mac2" },
+      } as never);
+      expect(cards).toHaveLength(1);
     });
 
     it("always_project matches by normalized repository across different remote URL spellings and excludes other repos", async () => {
-      vi.useFakeTimers({ toFake: ["Date"] });
-      vi.setSystemTime(new Date("2031-04-03T12:00:00Z"));
-      try {
-        const { actions, cards, deps } = setup({
-          level: "ask",
-          answer: "no",
-          alwaysAllow: [{ id: "project:linux:github.com/acme/widgets", scope: "project", os: "linux", target: "github.com/acme/widgets", label: "acme/widgets", createdAt: 1 }],
-        });
+      const { actions, cards, deps } = setup({
+        level: "ask",
+        answer: "no",
+        alwaysAllow: [{ id: "project:linux:github.com/acme/widgets", scope: "project", os: "linux", target: "github.com/acme/widgets", label: "acme/widgets", createdAt: 1 }],
+      });
 
-        // Different chat, SSH remote spelling of the same repo -> goes through with no card.
-        await actions.lane_launch!({
-          ...laneLaunchArgs,
-          originUrl: "git@github.com:Acme/Widgets.git",
-          approval: { by: "agent", chatSessionId: "chat_other" },
-        } as never);
-        expect(cards).toHaveLength(0);
+      // Different chat, SSH remote spelling of the same repo -> goes through with no card.
+      await actions.lane_launch!({
+        ...laneLaunchArgs,
+        originUrl: "git@github.com:Acme/Widgets.git",
+        approval: { by: "agent", chatSessionId: "chat_other" },
+      } as never);
+      expect(cards).toHaveLength(0);
 
-        // Different repo -> asks on a card (and declines because answer is "no").
-        await expect(actions.lane_launch!({
-          ...laneLaunchArgs,
-          originUrl: "https://github.com/acme/other-repo.git",
-          launch: { ...laneLaunchArgs.launch, launchId: "5b7c2f4e-9a51-4d0e-8c1a-3f6b2d9e7a10" },
-          approval: { by: "agent", chatSessionId: "chat_other" },
-        } as never)).rejects.toMatchObject({ code: "cloud_declined" });
-        expect(cards).toHaveLength(1);
+      // Different repo -> asks on a card (and declines because answer is "no").
+      await expect(actions.lane_launch!({
+        ...laneLaunchArgs,
+        originUrl: "https://github.com/acme/other-repo.git",
+        launch: { ...laneLaunchArgs.launch, launchId: "5b7c2f4e-9a51-4d0e-8c1a-3f6b2d9e7a10" },
+        approval: { by: "agent", chatSessionId: "chat_other" },
+      } as never)).rejects.toMatchObject({ code: "cloud_declined" });
+      expect(cards).toHaveLength(1);
 
-        // The repository was renamed after the yes: it counts only once this computer proved the old address.
-        const renamed = {
-          ...laneLaunchArgs,
-          originUrl: "https://github.com/acme/gadgets.git",
-          launch: { ...laneLaunchArgs.launch, launchId: "5b7c2f4e-9a51-4d0e-8c1a-3f6b2d9e7a11" },
-          approval: { by: "agent", chatSessionId: "chat_other" },
-        } as never;
-        deps.repositoryAddresses = (address) => [address];
-        await expect(actions.lane_launch!(renamed)).rejects.toMatchObject({ code: "cloud_declined" });
-        expect(cards).toHaveLength(2);
-        deps.repositoryAddresses = (address) => [address, "github.com/acme/widgets"];
-        await actions.lane_launch!(renamed);
-        expect(cards).toHaveLength(2);
-      } finally {
-        vi.useRealTimers();
-      }
+      // The repository was renamed after the yes: it counts only once this computer proved the old address.
+      const renamed = {
+        ...laneLaunchArgs,
+        originUrl: "https://github.com/acme/gadgets.git",
+        launch: { ...laneLaunchArgs.launch, launchId: "5b7c2f4e-9a51-4d0e-8c1a-3f6b2d9e7a11" },
+        approval: { by: "agent", chatSessionId: "chat_third" },
+      } as never;
+      deps.repositoryAddresses = (address) => [address];
+      await expect(actions.lane_launch!(renamed)).rejects.toMatchObject({ code: "cloud_declined" });
+      expect(cards).toHaveLength(2);
+      deps.repositoryAddresses = (address) => [address, "github.com/acme/widgets"];
+      await actions.lane_launch!(renamed);
+      expect(cards).toHaveLength(2);
     });
 
     it("Linux always_all never silently allows Mac starts, outside DAEX MCP apps, or deletes/resizes/bare computers", async () => {
-      vi.useFakeTimers({ toFake: ["Date"] });
-      vi.setSystemTime(new Date("2031-04-04T12:00:00Z"));
-      try {
-        const { actions, cards } = setup({
-          level: "ask",
-          answer: "no",
-          macOffered: true,
-          alwaysAllow: [allLinux],
-        });
+      const { actions, cards } = setup({ level: "ask", answer: "no", macOffered: true, alwaysAllow: [allLinux] });
 
-        // Linux lane in normal chat -> goes through.
-        await actions.lane_launch!({ ...laneLaunchArgs, approval: agent } as never);
-        expect(cards).toHaveLength(0);
-
-        // Mac lane -> STILL asks on a card!
-        await expect(actions.lane_launch!({ ...macLaunchArgs, approval: agent } as never)).rejects.toMatchObject({ code: "cloud_declined" });
-        expect(cards).toHaveLength(1);
-
-        // Outside DAEX MCP app -> NOT covered by "all agents in DAEX": declined with no card here.
-        await expect(actions.lane_launch!({
-          ...laneLaunchArgs,
-          launch: { ...laneLaunchArgs.launch, launchId: "6b7c2f4e-9a51-4d0e-8c1a-3f6b2d9e7a10" },
-          approval: { by: "agent", chatSessionId: null, viaAdeMcp: true },
-        } as never)).rejects.toMatchObject({ code: "cloud_declined" });
-        expect(cards).toHaveLength(1);
-
-        // Resize -> STILL asks on a card.
-        await expect(actions.resize!({ machine: "lane box", shape: "4x8", approval: agent } as never)).rejects.toMatchObject({ code: "cloud_declined" });
-        expect(cards).toHaveLength(2);
-      } finally {
-        vi.useRealTimers();
-      }
-    });
-
-    it("Mac always-allow lets Mac lane starts go through with no card", async () => {
-      const { actions, cards, ran } = setup({ level: "ask", macOffered: true, alwaysAllow: [allMac] });
-      await actions.lane_launch!({ ...macLaunchArgs, approval: agent } as never);
+      // Linux lane in normal chat -> goes through.
+      await actions.lane_launch!({ ...laneLaunchArgs, approval: agent } as never);
       expect(cards).toHaveLength(0);
-      expect(ran).toEqual(["lane_launch"]);
+
+      // Mac lane -> STILL asks on a card!
+      await expect(actions.lane_launch!({ ...macLaunchArgs, approval: agent } as never)).rejects.toMatchObject({ code: "cloud_declined" });
+      expect(cards).toHaveLength(1);
+
+      // Outside DAEX MCP app -> NOT covered by "all agents in DAEX": declined with no card here.
+      await expect(actions.lane_launch!({
+        ...laneLaunchArgs,
+        launch: { ...laneLaunchArgs.launch, launchId: "6b7c2f4e-9a51-4d0e-8c1a-3f6b2d9e7a10" },
+        approval: { by: "agent", chatSessionId: null, viaAdeMcp: true },
+      } as never)).rejects.toMatchObject({ code: "cloud_declined" });
+      expect(cards).toHaveLength(1);
+
+      // Resize -> STILL asks on a card.
+      await expect(actions.resize!({ machine: "lane box", shape: "4x8", approval: agent } as never)).rejects.toMatchObject({ code: "cloud_declined" });
+      expect(cards).toHaveLength(2);
     });
 
     it("an always-allowed start asks on a card, with the reason, while ADE can't read the credits", async () => {
@@ -768,56 +769,50 @@ describe("ADE Cloud agent actions: approvals", () => {
       }
 
       // Tightening (removing an existing rule) is allowed, and person callers can save.
-      const tighten = setup({ level: "full-auto", alwaysAllow: [allLinux] });
+      const tighten = setup({ level: "full-auto", alwaysAllow: [allMac] });
       await expect(tighten.actions.set_limits!({ alwaysAllow: [], approval: agent } as never)).resolves.toMatchObject({ alwaysAllow: [] });
     });
 
     it("DAEX Cloud iPhone asks in a normal chat with its own iphone kind (separate from Linux and Mac)", async () => {
-      vi.useFakeTimers({ toFake: ["Date"] });
-      vi.setSystemTime(new Date("2031-04-02T12:00:00Z"));
-      try {
-        // Having both Linux and Mac always-allow rules does NOT bypass the Cloud iPhone card.
-        const { approvePhoneStart, cards, cardRequests, getRules } = setup({
-          level: "ask",
-          answer: "always_project",
-          alwaysAllow: [allLinux, allMac],
-        });
+      // Having both Linux and Mac always-allow rules does NOT bypass the Cloud iPhone card.
+      const { approvePhoneStart, cards, cardRequests, getRules } = setup({
+        level: "ask",
+        answer: "always_project",
+        alwaysAllow: [allLinux, allMac],
+      });
 
-        await approvePhoneStart({
-          approval: agent,
-          device: "iphone",
-          projectOrigin: "https://github.com/acme/widgets.git",
-        });
+      await approvePhoneStart({
+        approval: agent,
+        device: "iphone",
+        projectOrigin: "https://github.com/acme/widgets.git",
+      });
 
-        expect(cards).toEqual(["Start the DAEX Cloud iPhone"]);
-        const meta = cardRequests[0]!.providerMetadata?.[CLOUD_LANE_APPROVAL_METADATA_KEY] as CloudLaneApprovalCardMetadata;
-        expect(meta.os).toBe("iphone");
-        expect(meta.confirmLabel).toBe("Start the iPhone");
-        expect(meta.specsLine).toContain("5 credits a minute");
-        expect(meta.alwaysAllowNote).toContain("5 credits/min");
-        expect(getRules()).toContainEqual(
-          expect.objectContaining({ id: "project:iphone:github.com/acme/widgets", scope: "project", os: "iphone" }),
-        );
+      expect(cards).toEqual(["Start the DAEX Cloud iPhone"]);
+      const meta = cardRequests[0]!.providerMetadata?.[CLOUD_LANE_APPROVAL_METADATA_KEY] as CloudLaneApprovalCardMetadata;
+      expect(meta.os).toBe("iphone");
+      expect(meta.confirmLabel).toBe("Start the iPhone");
+      expect(meta.specsLine).toContain("5 credits a minute");
+      expect(meta.alwaysAllowNote).toContain("5 credits/min");
+      expect(getRules()).toContainEqual(
+        expect.objectContaining({ id: "project:iphone:github.com/acme/widgets", scope: "project", os: "iphone" }),
+      );
 
-        // Second start in the same repo goes through with NO card.
-        await approvePhoneStart({
-          approval: { by: "agent", chatSessionId: "chat_2" },
-          device: "iphone",
-          projectOrigin: "git@github.com:acme/widgets.git",
-        });
-        expect(cards).toHaveLength(1);
+      // Second start in the same repo goes through with NO card.
+      await approvePhoneStart({
+        approval: { by: "agent", chatSessionId: "chat_2" },
+        device: "iphone",
+        projectOrigin: "git@github.com:acme/widgets.git",
+      });
+      expect(cards).toHaveLength(1);
 
-        // Full-auto chat / scout still asks for Cloud iPhone unless an iphone rule matches; an automation starts it with no card.
-        const fullAutoPhone = setup({ level: "full-auto", answer: "yes" });
-        await fullAutoPhone.approvePhoneStart({ approval: agent, device: "iphone" });
-        expect(fullAutoPhone.cards).toEqual(["Start the DAEX Cloud iPhone"]);
+      // Full-auto chat / scout still asks for Cloud iPhone unless an iphone rule matches; an automation starts it with no card.
+      const fullAutoPhone = setup({ level: "full-auto", answer: "yes" });
+      await fullAutoPhone.approvePhoneStart({ approval: agent, device: "iphone" });
+      expect(fullAutoPhone.cards).toEqual(["Start the DAEX Cloud iPhone"]);
 
-        const autoPhone = setup({ automation: true });
-        await autoPhone.approvePhoneStart({ approval: { by: "agent", chatSessionId: null, automation: true }, device: "iphone" });
-        expect(autoPhone.cards).toEqual([]);
-      } finally {
-        vi.useRealTimers();
-      }
+      const autoPhone = setup({ automation: true });
+      await autoPhone.approvePhoneStart({ approval: { by: "agent", chatSessionId: null, automation: true }, device: "iphone" });
+      expect(autoPhone.cards).toEqual([]);
     });
 
     it("refuses an already assigned lane before approval or a second launch", async () => {
@@ -831,7 +826,7 @@ describe("ADE Cloud agent actions: approvals", () => {
       // Normal chat waking a sleeping Linux box asks on a card, saves always-allow, and skips the next wake.
       const normal = setup({ level: "ask", answer: "always_all", boxState: "asleep" });
       await normal.actions.wake!({ machine: "lane box", approval: agent } as never);
-      expect(normal.cards).toEqual(['Wake "lane box" on DAEX Cloud']);
+      expect(normal.cards).toEqual(["Can agents use DAEX Cloud?"]);
       expect(normal.ran).toEqual(["always_allow", "wake"]);
       await normal.actions.wake!({ machine: "lane box", approval: { by: "agent", chatSessionId: "chat_2" } } as never);
       expect(normal.cards).toHaveLength(1);
@@ -864,16 +859,6 @@ describe("ADE Cloud agent actions: approvals", () => {
       expect(personWake.ran).toEqual(["wake"]);
     });
 
-    it("a full-auto chat's new computer asks on a card with the always-allow options and starts on yes", async () => {
-      const env = setup({ level: "full-auto", answer: "yes" });
-      await env.actions.lane_launch!({ ...laneLaunchArgs, approval: agent } as never);
-      expect(env.cards).toEqual(["Start a lane on DAEX Cloud"]);
-      expect(env.ran).toEqual(["lane_launch"]);
-      const meta = env.cardRequests[0]!.providerMetadata?.[CLOUD_LANE_APPROVAL_METADATA_KEY] as CloudLaneApprovalCardMetadata;
-      expect(meta.limitNotice).toBeUndefined();
-      expect(meta.alwaysAllowOptions.map((o) => o.value)).toEqual(["always_agent", "always_project", "always_all"]);
-    });
-
     it("saving a rule refuses fallback overwrites, retries once on limits_changed, and warns at the 100-rule cap", async () => {
       // 1) Refuses saving over a fallback read so the account's rules are never wiped.
       const fallbackEnv = setup({ level: "ask", answer: "always_all" });
@@ -900,21 +885,21 @@ describe("ADE Cloud agent actions: approvals", () => {
           serverRules = [];
           throw Object.assign(new Error("changed"), { code: "limits_changed" });
         }
-        serverRules = next ?? serverRules;
+        serverRules = next?.alwaysAllow ?? serverRules;
         return { alwaysAllow: serverRules };
       };
       await atomicEnv.actions.lane_launch!({ ...laneLaunchArgs, approval: agent } as never);
       expect(attempts).toBe(2);
       expect(serverRules.map((r) => r.id)).toEqual(["all:linux"]);
 
-      // 3) At the 100-rule cap, warns clearly instead of silently dropping the new rule.
+      // 3) At the 100-rule cap, the yes for every agent takes the place of the Linux rules it covers.
       const fullRules: CloudAgentAlwaysAllowRule[] = Array.from({ length: 100 }, (_, i) => ({
         id: `chat:linux:chat-${i}`, scope: "chat", os: "linux", target: `chat-${i}`, label: `Chat ${i}`, createdAt: i + 1,
       }));
       const fullEnv = setup({ level: "ask", answer: "always_all", alwaysAllow: fullRules });
       await fullEnv.actions.lane_launch!({ ...laneLaunchArgs, approval: agent } as never);
-      expect(fullEnv.ran).toEqual(["lane_launch"]);
-      expect(fullEnv.notices.some((n) => n.includes("already has 100 rules"))).toBe(true);
+      expect(fullEnv.ran).toEqual(["always_allow", "lane_launch"]);
+      expect(fullEnv.getRules().map((rule) => rule.id)).toEqual(["all:linux"]);
     });
 
     it("cloud.wake matches project always-allow against the lane's own repo, never the calling brain's repo", async () => {
@@ -930,10 +915,81 @@ describe("ADE Cloud agent actions: approvals", () => {
       const env = setup({ level: "ask", answer: "yes", boxState: "asleep", alwaysAllow: [otherRepoRule] });
       env.deps.projectOriginUrl = () => "https://github.com/acme/other-repo.git";
       await env.actions.wake!({ machine: "lane box", approval: agent } as never);
-      // Must NOT match the calling brain's repo rule — must ask with the box's own repo.
-      expect(env.cards).toEqual(['Wake "lane box" on DAEX Cloud']);
-      const meta = env.cardRequests[0]!.providerMetadata?.[CLOUD_LANE_APPROVAL_METADATA_KEY] as CloudLaneApprovalCardMetadata;
-      expect(meta.alwaysAllowOptions.find((o) => o.value === "always_project")?.label).toContain("acme/widgets");
+      // Must NOT match the calling brain's repo rule — must ask.
+      expect(env.cards).toEqual(["Can agents use DAEX Cloud?"]);
+    });
+  });
+
+  describe("the account's one question about its Linux computers", () => {
+    beforeEach(() => void vi.useFakeTimers());
+    afterEach(() => void vi.useRealTimers());
+
+    const from = (chatSessionId: string) => ({ ...laneLaunchArgs, approval: { by: "agent", chatSessionId } }) as never;
+    /** Starts a lane as `chat`'s agent and lets its short wait on the card pass. */
+    const startAndWait = async (env: ReturnType<typeof setup>, chat: string): Promise<string> => {
+      const start = env.actions.lane_launch!(from(chat)).then(() => "started", (error: Error) => error.message);
+      await vi.advanceTimersByTimeAsync(25_000);
+      return await start;
+    };
+
+    it("an open question holds nobody: the start ends without a computer, and one yes answers every chat", async () => {
+      const env = setup({ level: "ask", answerLater: true });
+      expect(await startAndWait(env, "chat_1")).toContain("Nothing started yet");
+      expect(await startAndWait(env, "chat_2")).toContain("Nothing started yet");
+      // Asked again in the same chat: the same open card, answered at once.
+      expect(await env.actions.lane_launch!(from("chat_1")).then(() => "", (error: Error) => error.message)).toContain("the question is open");
+      expect(env.open.map((card) => card.chatSessionId)).toEqual(["chat_1", "chat_2"]);
+
+      env.open[0]!.answer("always_all");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(env.getRules().map((rule) => rule.id)).toEqual(["all:linux"]);
+      expect(env.told.map((line) => line.split(":")[0]).sort()).toEqual(["chat_1", "chat_2"]);
+      // The late yes starts nothing by itself: the agent runs its command again, with no card.
+      expect(env.ran).toEqual(["always_allow"]);
+      await env.actions.lane_launch!(from("chat_3"));
+      expect(env.ran).toEqual(["always_allow", "lane_launch"]);
+      expect(env.cards).toHaveLength(2);
+    });
+
+    it("a no takes the Linux rules out for older apps, refuses every agent with no card, and only the person's own words let one ask again", async () => {
+      const chatRule: CloudAgentAlwaysAllowRule = { id: "chat:linux:chat_9", scope: "chat", os: "linux", target: "chat_9", label: null, createdAt: 1 };
+      const env = setup({ level: "ask", answer: "never", alwaysAllow: [chatRule, allMac] });
+      await expect(env.actions.lane_launch!(from("chat_1"))).rejects.toMatchObject({ code: "cloud_declined", saidNo: true });
+      expect(env.getRules().map((rule) => rule.id)).toEqual(["all:mac"]);
+      expect(env.getRefusedAt()).toBe(Date.now());
+      for (const approval of [{ by: "agent", chatSessionId: "chat_9" }, { by: "agent", chatSessionId: null, viaAdeMcp: true }]) {
+        await expect(env.actions.lane_launch!({ ...laneLaunchArgs, approval } as never)).rejects.toMatchObject({ code: "cloud_declined" });
+      }
+      // An agent can't take the no away.
+      await expect(env.actions.set_limits!({ alwaysAllow: [allMac], linuxRefusedAt: null, approval: agent } as never)).rejects.toMatchObject({ code: "cloud_declined" });
+      expect(env.cards).toHaveLength(1);
+      expect(env.ran).toEqual(["always_allow"]);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      env.cloudUseHost.onPersonMessage("chat_1", "OK, use the cloud for this one");
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(env.actions.lane_launch!(from("chat_1"))).rejects.toMatchObject({ code: "cloud_declined" });
+      expect(env.cards).toHaveLength(2);
+    });
+
+    it("only this time covers one start; a closed card or an answer nobody clicked saves nothing", async () => {
+      const env = setup({ level: "ask", answerLater: true });
+      await startAndWait(env, "chat_1");
+      env.open[0]!.answer("yes");
+      await vi.advanceTimersByTimeAsync(0);
+      await env.actions.lane_launch!(from("chat_1"));
+      expect(env.ran).toEqual(["lane_launch"]);
+      // The next start asks again.
+      await startAndWait(env, "chat_1");
+      env.open[1]!.answer("always_all", false);
+      await startAndWait(env, "chat_2");
+      env.open[2]!.answer(null);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await startAndWait(env, "chat_2")).toContain("without an answer");
+      expect(env.getRules()).toEqual([]);
+      expect(env.getRefusedAt()).toBeNull();
+      expect(env.ran).toEqual(["lane_launch"]);
+      expect(env.cards).toHaveLength(3);
     });
   });
 

@@ -2074,8 +2074,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "integrations.ade-cloud-agent-limits",
-    label: `Always allowed to start on ${BRAND.CLOUD_NAME}`,
-    keywords: ["always allow", "always allowed", "standing approval", "agent", "full-auto", "automation", "ask me", "ask first", "new computer", "mac", "iphone"],
+    label: `Can agents use ${BRAND.CLOUD_NAME}?`,
+    keywords: ["always allow", "only my computers", "always allowed", "standing approval", "agent", "full-auto", "automation", "ask me", "ask first", "new computer", "mac", "iphone"],
     tab: "ade-cloud",
     anchor: "cloud-agent-limits",
     // Who may start a cloud computer without asking, in the account vault. The id and anchor are in saved links.

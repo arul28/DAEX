@@ -3,6 +3,9 @@
  * (`CLOUD_LANE_APPROVAL_METADATA_KEY`): a Linux lane, a Mac lane or the
  * DAEX Cloud iPhone, with what it costs on the tag.
  *
+ * With `agentUse` it is the account's one question instead, "Can agents use
+ * DAEX Cloud?": three answers, and the size it starts at.
+ *
  * The three always-allow choices open inside the card, from the arrow on the
  * main button, so they cover nothing.
  *
@@ -26,17 +29,25 @@ import {
 import type { PendingInputRequest } from "../../../shared/types";
 import {
   CLOUD_LANE_APPROVAL_QUESTION_ID,
+  CLOUD_USE_NO,
+  CLOUD_USE_NO_VALUE,
+  CLOUD_USE_ONCE,
+  CLOUD_USE_SIZE_QUESTION_ID,
+  CLOUD_USE_YES,
   isCloudLaneApprovalAlwaysValue,
   type CloudLaneApprovalAlwaysOptionValue,
   type CloudLaneApprovalCardMetadata,
   type CloudLaneApprovalOptionValue,
+  type CloudUseQuestionDetails,
 } from "../../../shared/cloudLaneApprovalCard";
+import { APPLE_PLAN_CLOSED_ANSWER_KEY, APPLE_PLAN_REPLACED } from "../../../shared/applePlan";
 import { BRAND } from "../../../shared/brand";
 import { ownQuestionValue } from "../../../shared/pendingInputAnswers";
 import { isImeComposing } from "../../lib/imeComposition";
 import { navigateToAppTarget } from "../../lib/openExternal";
 import { useChatPaneScope } from "./agentChatApi";
-import { CardError, CardReceipt, useCardAsker } from "./composerCardParts";
+import { PickMenuButton } from "./ApplePlanCard";
+import { CardError, CardReceipt, cardEscapeHandler, useCardAsker } from "./composerCardParts";
 import { PromptCard, PromptCardFact, PromptCardReceiptMark, usePromptCardAsker } from "./PromptCard";
 import { CloudComputerArt, type PriceTag } from "./promptCardArt";
 
@@ -77,15 +88,7 @@ function subjectFor(os: CloudOs): string {
   return `${BRAND.CLOUD_NAME} lane`;
 }
 
-export function CloudLaneApprovalComposer({
-  request,
-  card,
-  responding,
-  error,
-  onAnswer,
-  onDecline,
-  chatProvider,
-}: {
+type CloudLaneApprovalComposerProps = {
   request: PendingInputRequest;
   card: CloudLaneApprovalCardMetadata;
   responding: boolean;
@@ -93,7 +96,77 @@ export function CloudLaneApprovalComposer({
   onAnswer: (answers: Record<string, string>) => void;
   onDecline: () => void;
   chatProvider?: string | null;
-}) {
+};
+
+const openAlwaysAllowed = () => navigateToAppTarget({ kind: "settings", entryId: "integrations.ade-cloud-agent-limits" });
+
+export function CloudLaneApprovalComposer(props: CloudLaneApprovalComposerProps) {
+  const use = props.card.agentUse;
+  return use ? <CloudUseQuestionComposer {...props} use={use} /> : <CloudLaneStartComposer {...props} />;
+}
+
+/** "Can agents use DAEX Cloud?" Its X closes it without an answer: nothing is saved. */
+function CloudUseQuestionComposer({ request, card, use, responding, error, onAnswer, onDecline, chatProvider }: CloudLaneApprovalComposerProps & { use: CloudUseQuestionDetails }) {
+  const { family } = useCardAsker(request.source, chatProvider);
+  const chatAsker = usePromptCardAsker(family);
+  const asker = use.askerName ? { ...chatAsker, name: use.askerName } : chatAsker;
+  const [sizeId, setSizeId] = useState(use.size ?? null);
+  const size = use.sizes.find((entry) => entry.id === sizeId) ?? null;
+  const choose = (value: CloudLaneApprovalOptionValue) => {
+    if (responding) return;
+    onAnswer({ [CLOUD_LANE_APPROVAL_QUESTION_ID]: value, ...(size ? { [CLOUD_USE_SIZE_QUESTION_ID]: size.id } : {}) });
+  };
+  return (
+    <PromptCard
+      testId="cloud-use-question"
+      label={card.question}
+      asker={asker}
+      question={card.question}
+      art={<CloudComputerArt os="linux" price={cloudPriceTag(size?.rate ?? card.specsLine)} />}
+      sky={SKY.linux}
+      onOpenSettings={openAlwaysAllowed}
+      settingsLabel={`Settings › ${BRAND.CLOUD_NAME}`}
+      onClose={onDecline}
+      closeLabel="Close without an answer"
+      closeTestId="cloud-use-close"
+      closeDisabled={responding}
+      onKeyDown={cardEscapeHandler({ responding, onDecline })}
+    >
+      {use.why || use.task ? (
+        <PromptCardFact testId="cloud-use-why">
+          {use.task ? <b>{use.task}{use.why ? ": " : ""}</b> : null}{use.why}
+        </PromptCardFact>
+      ) : null}
+      <PromptCardFact>
+        They use it when your own computers are busy or off.{use.creditsLeft ? ` You have ${use.creditsLeft}.` : ""}
+      </PromptCardFact>
+      {size ? (
+        <div className="ade-pc-pick">
+          <span>Size</span>
+          {use.sizes.length > 1 ? (
+            <PickMenuButton label="Size" value={size.id} disabled={responding} className="ade-pc-pick-btn" testid="cloud-use-size"
+              choices={use.sizes.map(({ id, label, rate }) => ({ id, label, detail: rate }))} onPick={setSizeId} ariaLabel={`Size: ${size.label}. Change`}>
+              {size.label}
+              <CaretDown size={10} weight="bold" aria-hidden />
+            </PickMenuButton>
+          ) : <b>{size.label}</b>}
+          <span>{[size.specs, size.rate].filter(Boolean).join(", ")}</span>
+        </div>
+      ) : card.specsLine ? <PromptCardFact>{card.specsLine}</PromptCardFact> : null}
+      <div className="ade-pc-actions">
+        <button type="button" className="ade-pc-btn" data-kind="primary" disabled={responding} data-testid="cloud-use-yes" onClick={() => choose("always_all")}>
+          {responding ? <SpinnerGap size={13} weight="bold" className="motion-safe:animate-spin" /> : null}
+          {CLOUD_USE_YES}
+        </button>
+        <button type="button" className="ade-pc-btn" disabled={responding} data-testid="cloud-use-once" onClick={() => choose("yes")}>{CLOUD_USE_ONCE}</button>
+        <button type="button" className="ade-pc-btn" disabled={responding} data-testid="cloud-use-no" onClick={() => choose(CLOUD_USE_NO_VALUE)}>{CLOUD_USE_NO}</button>
+      </div>
+      {error ? <CardError id="cloud-use-error" message={error} /> : null}
+    </PromptCard>
+  );
+}
+
+function CloudLaneStartComposer({ request, card, responding, error, onAnswer, onDecline, chatProvider }: CloudLaneApprovalComposerProps) {
   const { family } = useCardAsker(request.source, chatProvider);
   const asker = usePromptCardAsker(family);
   const isScoutChat = Boolean(useChatPaneScope()?.scoutName);
@@ -162,7 +235,7 @@ export function CloudLaneApprovalComposer({
       data-kind="quiet"
       title={`Settings › ${BRAND.CLOUD_NAME}`}
       data-testid="cloud-lane-approval-settings-link"
-      onClick={() => navigateToAppTarget({ kind: "settings", entryId: "integrations.ade-cloud-agent-limits" })}
+      onClick={openAlwaysAllowed}
     >
       Always allowed
     </button>
@@ -274,6 +347,22 @@ export function CloudLaneApprovalReceipt({
   const subject = subjectFor(card.os);
   const isWake = /^wake\b/i.test(card.confirmLabel);
 
+  const raw = ownQuestionValue(answers, CLOUD_LANE_APPROVAL_QUESTION_ID);
+  const picked = Array.isArray(raw) ? raw[0] : raw;
+  if (card.agentUse) {
+    const elsewhere = ownQuestionValue(answers, APPLE_PLAN_CLOSED_ANSWER_KEY) === APPLE_PLAN_REPLACED;
+    const said = picked === "always_all" ? CLOUD_USE_YES : picked === CLOUD_USE_NO_VALUE ? CLOUD_USE_NO : CLOUD_USE_ONCE;
+    return (
+      <CardReceipt
+        testId="cloud-use-receipt"
+        logo={logo}
+        state={resolution === null ? "open" : resolution === "accepted" && picked !== CLOUD_USE_NO_VALUE ? "done" : "not-done"}
+        name={card.question}
+        {...(resolution === null ? {} : { after: resolution === "accepted" ? said : elsewhere ? "answered somewhere else" : "closed" })}
+      />
+    );
+  }
+
   if (resolution === null) {
     return (
       <CardReceipt
@@ -285,8 +374,6 @@ export function CloudLaneApprovalReceipt({
       />
     );
   }
-  const raw = ownQuestionValue(answers, CLOUD_LANE_APPROVAL_QUESTION_ID);
-  const picked = Array.isArray(raw) ? raw[0] : raw;
   const accepted = resolution === "accepted";
   const verbPast = isWake ? "woke" : "started";
   let after: string;

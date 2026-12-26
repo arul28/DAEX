@@ -302,15 +302,16 @@ function actionLabel(option: ApplePlanCardOption, paid: boolean, intent: string)
 }
 
 /** A text button with a short list under it: one pick, made in a menu. */
-function PickMenuButton<T extends string = string>({ label, value, choices, onPick, disabled, ariaLabel, testid, children }: {
+export function PickMenuButton<T extends string = string>({ label, value, choices, onPick, disabled, ariaLabel, testid, className = "ade-apple-plan-pick-line-btn", children }: {
   /** What the list is of, for a screen reader. */
   label: string;
   value: T | null;
-  choices: readonly { id: T; label: string }[];
+  choices: readonly { id: T; label: string; /** Dim words after it: what it costs. */ detail?: string }[];
   onPick: (id: T) => void;
   disabled: boolean;
   ariaLabel?: string;
   testid?: string;
+  className?: string;
   children: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
@@ -346,7 +347,7 @@ function PickMenuButton<T extends string = string>({ label, value, choices, onPi
   };
   return (
     <>
-      <button ref={anchorRef} type="button" className="ade-apple-plan-pick-line-btn" disabled={disabled}
+      <button ref={anchorRef} type="button" className={className} disabled={disabled}
         aria-label={ariaLabel} data-testid={testid}
         aria-haspopup="menu" aria-expanded={shown} onClick={() => setOpen((was) => !was)}
         onKeyDown={(event) => {
@@ -371,7 +372,7 @@ function PickMenuButton<T extends string = string>({ label, value, choices, onPi
             <button key={choice.id} ref={on || (!picked && index === 0) ? focusRef : undefined} type="button"
               role="menuitemradio" aria-checked={on} tabIndex={-1} className="ade-apple-plan-pick-line-item"
               onClick={() => { onPick(choice.id); close(); }}>
-              <span>{choice.label}</span>
+              <span>{choice.label}{choice.detail ? <span className="ade-apple-plan-pick-line-detail"> {choice.detail}</span> : null}</span>
               {on ? <Check size={13} weight="bold" aria-hidden /> : null}
             </button>
           );

@@ -11,7 +11,7 @@ Only DAEX surfaces stay off the user's screen. Never use MCP computer-use server
 
 - **No desktop attached (Cloud computer / headless Linux):** `daex browser` has no desktop window, so browse via `daex screen open https://… --text` and drive with `daex screen`.
 - **Scouts:** a Scout owns its own screen (`daex screen` without `--lane`). With a desktop attached use `daex browser`; otherwise `daex screen open <url>`. Stop when done.
-- **Wrong OS / missing hardware:** run `daex machines list --projects --text` and `daex devices --text`, ask once naming machine & why (`references/other-machines.md`), or read **daex-cloud** and ask with cost first.
+- **Wrong OS / missing hardware:** run `daex machines list --projects --text` and `daex devices --text`, ask once naming machine & why (`references/other-machines.md`), or read **daex-cloud**.
 
 ## 2. Starting, opening & observing
 

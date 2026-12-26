@@ -409,6 +409,7 @@ import {
 } from "../../../shared/crossMachineMoveLock";
 import { chatIdleStateUnknownHere } from "../../../shared/chatWait";
 import { isUserOnlyConsentCard, USER_ONLY_CONSENT_CARD_REFUSAL } from "../../../shared/types/macDesktop";
+import { isCloudUseQuestionCard } from "../../../shared/cloudLaneApprovalCard";
 import { CONNECT_METHOD_QUESTION_ID, connectMethod, connectProviderSpec, isSelfRunConnectMethod, readIntegrationConnectRequestCard } from "../../../shared/integrationConnect";
 import { readMcpServerRequestCard } from "../../../shared/mcpServerRequest";
 import { personalHostPathContext, validatePersonalAttachmentRoots } from "./personalHostPaths";
@@ -6204,6 +6205,11 @@ function hasOpenQuestion(managed: ManagedChatSession | null | undefined): boolea
  */
 function isDevicePickCard(request: PendingInputRequest | null | undefined): boolean {
   return request?.blocking === false && readApplePlanCard(request)?.where != null;
+}
+
+/** A card that stays open past its turn and a restart: a device card, or "Can agents use DAEX Cloud?". */
+function isStandingCard(request: PendingInputRequest | null | undefined): boolean {
+  return isDevicePickCard(request) || isCloudUseQuestionCard(request);
 }
 
 function hasLiveSteeringInput(managed: ManagedChatSession | null | undefined): boolean {
@@ -14873,6 +14879,14 @@ export type DevicePickHost = {
   personChose(args: ChatSetDeviceSourceArgs): void;
   /** An agent chose a place for a tool: throws when the person's pick is another one. */
   refuseAgainstPick(args: ChatSetDeviceSourceArgs): Promise<void>;
+};
+
+/** Answers "Can agents use DAEX Cloud?" where the chat service can't: after a restart, and when the person writes. */
+export type CloudUseHost = {
+  /** The person wrote in this chat. Never in the way of the message itself. */
+  onPersonMessage(sessionId: string, text: string): void;
+  /** The person answered a card whose asker a restart ended. Throws to keep the card open. */
+  answerAfterRestart(sessionId: string, request: PendingInputRequest, answers: Record<string, string[]> | "no" | "closed", byPerson: boolean): Promise<void>;
 };
 
 /** What a caller hands `requestChatInput` to raise a blocking pending-input card in a chat. */
@@ -29949,7 +29963,7 @@ export function createAgentChatService(args: {
         })(),
         ...((): { openDeviceCards?: PendingInputRequest[] } => {
           const cards = Array.isArray(record.openDeviceCards)
-            ? record.openDeviceCards.map(readPendingInputRequest).filter((request): request is PendingInputRequest => isDevicePickCard(request))
+            ? record.openDeviceCards.map(readPendingInputRequest).filter((request): request is PendingInputRequest => isStandingCard(request))
             : [];
           return cards.length ? { openDeviceCards: cards } : {};
         })(),
@@ -40197,9 +40211,9 @@ export function createAgentChatService(args: {
     }
   };
 
-  /** A device card stays open whatever ends the turn, as long as the chat itself lives. */
+  /** A standing card stays open whatever ends the turn, as long as the chat itself lives. */
   const keepsOpen = (managed: ManagedChatSession, request: PendingInputRequest): boolean =>
-    isDevicePickCard(request) && !managed.deleted && !managed.closed;
+    isStandingCard(request) && !managed.deleted && !managed.closed;
 
   /**
    * Cancels one card in `managed.localPendingInputs`: drops it, answers its
@@ -40222,10 +40236,10 @@ export function createAgentChatService(args: {
   }
 
   /** The chat ends, or goes on in another place: its device cards close. A brain that is only stopping leaves them open. */
-  const closeDeviceCards = (managed: ManagedChatSession, kind?: DevicePickKind, options: { staleOnly?: boolean; replaced?: boolean } = {}): void => {
+  const closeDeviceCards = (managed: ManagedChatSession, kind?: DevicePickKind | "cloud", options: { staleOnly?: boolean; replaced?: boolean } = {}): void => {
     if (serviceDisposed) return;
     for (const [itemId, request] of [...managed.openDeviceCards]) {
-      if (kind && readApplePlanCard(request)?.where?.kind !== kind) continue;
+      if (kind && (kind === "cloud" ? !isCloudUseQuestionCard(request) : readApplePlanCard(request)?.where?.kind !== kind)) continue;
       if (managed.localPendingInputs.has(itemId)) {
         if (!options.staleOnly) cancelLocalPendingInput(managed, itemId, options);
       } else {
@@ -68901,8 +68915,8 @@ export function createAgentChatService(args: {
   ): request is PendingInputRequest => Boolean(
     request
     && typeof request === "object"
-    // A device question lets the child go on, but the person must still answer it.
-    && (request.blocking !== false || isDevicePickCard(request))
+    // A standing question lets the child go on, but the person must still answer it.
+    && (request.blocking !== false || isStandingCard(request))
     && (pendingInputIsAnswerable(request) || request.kind === "approval" || request.kind === "plan_approval"),
   );
 
@@ -103417,17 +103431,19 @@ export function createAgentChatService(args: {
     // A device card outlived the brain that asked. The answer is a pick, not a
     // message: it is saved like any other, and the agent is told.
     const deviceCard = managed.openDeviceCards.get(itemId);
-    if (deviceCard && devicePickHost) {
+    const cardHost = isCloudUseQuestionCard(deviceCard) ? cloudUseHost : devicePickHost;
+    if (deviceCard && cardHost) {
       if (answer?.byPerson === false) throw new Error(USER_ONLY_CONSENT_CARD_REFUSAL);
       // Taken first: the same card answered on a second device finds it gone.
       managed.openDeviceCards.delete(itemId);
       answeringDeviceCardIds.add(itemId);
       const normalizedAnswers = accepted ? normalizePendingInputAnswers(deviceCard, answer?.answers, answer?.responseText) : {};
       try {
-        await devicePickHost.answerAfterRestart(
+        await cardHost.answerAfterRestart(
           sessionId,
           deviceCard,
           accepted ? normalizedAnswers : decision === "decline" ? "no" : "closed",
+          answer?.byPerson === true,
         );
       } catch (error) {
         managed.openDeviceCards.set(itemId, deviceCard);
@@ -103458,7 +103474,7 @@ export function createAgentChatService(args: {
         latestWork: pendingInputIsLatestWork(history.events, itemId),
       }))
       .catch(() => ({ request: null, resolvedAs: null, timedOut: false, latestWork: false }));
-    if (answer?.byPerson === false && (isDevicePickCard(request) || isUserOnlyConsentCard(request?.providerMetadata ?? null))) {
+    if (answer?.byPerson === false && (isStandingCard(request) || isUserOnlyConsentCard(request?.providerMetadata ?? null))) {
       throw new Error(USER_ONLY_CONSENT_CARD_REFUSAL);
     }
     if (resolvedAs === "accepted" || answeringDeviceCardIds.has(itemId)) {
@@ -103497,7 +103513,7 @@ export function createAgentChatService(args: {
       settleDeadPendingInput(managed, itemId, decision, `${BRAND.NAME} restarted before your message was sent to Copilot. Send it again to choose how to continue.`);
       return;
     }
-    if (isDevicePickCard(request)) {
+    if (isStandingCard(request)) {
       // Orphaned or unhosted device card (no openDeviceCards entry or no pick host):
       // close cleanly with a receipt so it cannot stay permanently stuck open.
       managed.openDeviceCards.delete(itemId);
@@ -113933,7 +113949,7 @@ export function createAgentChatService(args: {
         ...(args.deliver ? { deliver: args.deliver } : {}),
         ...(args.decide ? { decide: args.decide } : {}),
       });
-      if (isDevicePickCard(request)) managed.openDeviceCards.set(itemId, request);
+      if (isStandingCard(request)) managed.openDeviceCards.set(itemId, request);
       emitPendingInputRequest(managed, request, ui);
       args.signal?.addEventListener("abort", onAbort, { once: true });
       if (args.timeoutMs && args.timeoutMs > 0) {
@@ -115813,6 +115829,8 @@ ${schedule.prompt}`
 
   /** The brain's keeper of device picks (`services/devicePicks`), set once it is built. */
   let devicePickHost: DevicePickHost | null = null;
+  /** The brain's keeper of "Can agents use DAEX Cloud?" (`services/adeCloud/cloudUseQuestion.ts`), set once it is built. */
+  let cloudUseHost: CloudUseHost | null = null;
 
   const devicePickCall = (args: { sessionId?: string; kind?: DevicePickKind } | null | undefined): { sessionId: string; kind: DevicePickKind; host: DevicePickHost } => {
     const sessionId = args?.sessionId?.trim();
@@ -115826,7 +115844,9 @@ ${schedule.prompt}`
   const notePersonMessage = (managed: ManagedChatSession, text: string): void => {
     const host = devicePickHost;
     const sessionId = managed.session.id;
-    if (!host || !text?.trim()) return;
+    if (!text?.trim()) return;
+    cloudUseHost?.onPersonMessage(sessionId, text);
+    if (!host) return;
     queueMicrotask(() => {
       try {
         const agentSaid = managed.recentConversationEntries.filter((entry) => entry.role === "assistant").at(-1)?.text ?? null;
@@ -115866,7 +115886,7 @@ ${schedule.prompt}`
    * waits on it any more (a restart ended its asker), so a fresh one never
    * sits beside it. A card with a live asker is left alone.
    */
-  const closeStaleDeviceCards = (sessionId: string, kind: DevicePickKind): void =>
+  const closeStaleDeviceCards = (sessionId: string, kind: DevicePickKind | "cloud"): void =>
     closeDeviceCards(ensureManagedSession(sessionId), kind, { staleOnly: true, replaced: true });
 
   /** The chat's open device cards, also the ones a restart left with nobody behind them. */
@@ -116814,6 +116834,9 @@ ${schedule.prompt}`
     },
     setDevicePickHost(host: DevicePickHost | null): void {
       devicePickHost = host;
+    },
+    setCloudUseHost(host: CloudUseHost | null): void {
+      cloudUseHost = host;
     },
     getChatDevicePick,
     setChatDevicePick,

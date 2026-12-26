@@ -130,7 +130,7 @@ function mockBackup(facts: Pick<CloudLaneBackupFacts, "branchRef" | "laneName" |
     restoredByMachineKey: null,
   };
 }
-import { MOCK_LEAD_LANES, mockLeadChats, mockLeadProjects } from "./browserMockCloudLeads";
+import { MOCK_LEAD_LANES, markMockLeadChat, mockLeadChats, mockLeadProjects } from "./browserMockCloudLeads";
 import { CLOUD_PLAN_SEEN_STORAGE_KEY } from "./components/settings/cloudDashboard/cloudPlanMoment";
 
 /** The launch codes, in thousandths. */
@@ -193,6 +193,8 @@ export type LaneSpec = {
   clean?: boolean;
   /** The chat that borrowed it (no lane), and whether it is a Mac. */
   runner?: { chatId: string; mac?: boolean };
+  /** What it used this billing period, in the server's thousandths. Left out: an account that does not know. */
+  usedMilli?: number;
   /** The scout it was made for. */
   botId?: string;
 };
@@ -282,6 +284,7 @@ function machine(spec: LaneSpec, now: number): CloudLaneMachine {
     shapeId: shape.shapeId,
     region: "us-east",
     hoursRate: rateOf(spec.tier),
+    ...(spec.usedMilli == null ? {} : { usedMilli: spec.usedMilli }),
     pastDue: false,
     failure: null,
     machineKey: `mock-${spec.id}`,
@@ -878,7 +881,10 @@ export function applyBrowserMockCloud(ade: any): void {
   const phoneParam = param("mockPhone") === "on";
   const providerParam = param("mockPhoneProvider");
   const scenario: Scenario = SCENARIOS.includes(requested) ? requested : "free";
-  if (scenario === "leads") ade.project.accountList = async () => ({ state: "ready", projects: mockLeadProjects() });
+  if (scenario === "leads") {
+    ade.project.accountList = async () => ({ state: "ready", projects: mockLeadProjects() });
+    markMockLeadChat(ade.sessions);
+  }
   const accessOn = param("mockCloudAccess") !== "off";
   // Read once: the app routes away from the first URL and drops its query.
   const savedParam = param("mockCloudSaved");
@@ -1159,6 +1165,7 @@ export function applyBrowserMockCloud(ade: any): void {
     formerMachineKey: `mk-gone-lane-without-${index}`,
   }));
   // Lane backups at rest (`laneBackups.ts`): the kept lane's saved work, and one from a deleted project's lane.
+  let agentLimits: unknown = null;
   let backups: CloudLaneBackup[] = scenario === "idle" ? [
     mockBackup({ laneId: "lane-without-0", laneName: "onboarding-copy", branchRef: "ade/onboarding-copy", projectKey: "github.com/acme-labs/browser-preview", commits: 2, files: 3, savedAt: now - 3 * DAY }),
     mockBackup({ laneId: "lane-docs-search", laneName: "docs-search", branchRef: "ade/docs-search", projectKey: "github.com/acme/docs", commits: 4, files: 0, savedAt: now - 5 * DAY }),
@@ -1194,14 +1201,17 @@ export function applyBrowserMockCloud(ade: any): void {
       statusListeners.add(cb);
       return () => statusListeners.delete(cb);
     },
-    getAgentLimits: base.getAgentLimits ?? (async () => ({
+    getAgentLimits: base.getAgentLimits ?? (async () => agentLimits ??= {
+      // `?mockAgentUse=yes|no`: the account already answered the question about its Linux computers.
+      linuxRefusedAt: param("mockAgentUse") === "no" ? now : null,
       alwaysAllow: [
+        ...(param("mockAgentUse") === "yes" ? [{ id: "all:linux", scope: "all", os: "linux", target: null, label: null, createdAt: 4 }] : []),
         { id: "project:linux:github.com/acme/web", scope: "project", os: "linux", target: "github.com/acme/web", label: "acme/web", createdAt: 1 },
         { id: "scout:mac:bot_mock", scope: "scout", os: "mac", target: "bot_mock", label: "Release Scout", createdAt: 2 },
         { id: "all:iphone", scope: "all", os: "iphone", target: null, label: null, createdAt: 3 },
       ],
-    })),
-    setAgentLimits: base.setAgentLimits ?? (async (limits: unknown) => limits),
+    }),
+    setAgentLimits: base.setAgentLimits ?? (async (limits: unknown) => agentLimits = limits),
     setSponsoredConsent: async (choice: CloudSponsoredChoice, confirmed?: boolean, noticeSeen?: boolean) => {
       if (!state.sponsored) return null;
       // Pricing v3: the switch and the notice's answers move the account's ads, and every price with them.

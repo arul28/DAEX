@@ -44,9 +44,12 @@ import {
   CLOUD_OUT_OF_HOURS_MESSAGE,
   CLOUD_OUTSIDE_AGENT_FREE_CODE,
   CLOUD_OUTSIDE_AGENT_FREE_MESSAGE,
+  activeCloudAlwaysAllowRules,
+  cloudAgentUseAnswerOf,
   cloudAlwaysAllowIsWidened,
   cloudAlwaysAllowRuleId,
   cloudCatalogOf,
+  cloudHoursLeftMilli,
   cloudHoursRate,
   cloudInstanceType,
   cloudKindLabel,
@@ -58,12 +61,15 @@ import {
   describeCloudAlwaysAllowRule,
   findMatchingCloudAlwaysAllow,
   normalizeCloudAlwaysAllowRules,
+  normalizeCloudLinuxRefusedAt,
   parseCloudAlwaysAllowRulesStrict,
   shortCloudProjectLabel,
+  withCloudAgentUseAnswer,
   type CloudAccountState,
   type CloudAgentAlwaysAllowOs,
   type CloudAgentAlwaysAllowRule,
   type CloudAgentMaker,
+  type CloudAlwaysAllow,
   type CloudCatalog,
   describeCloudHoursUse,
   describeCloudMachineSize,
@@ -80,6 +86,12 @@ import {
 import {
   CLOUD_LANE_APPROVAL_METADATA_KEY,
   CLOUD_LANE_APPROVAL_QUESTION_ID,
+  CLOUD_USE_NO,
+  CLOUD_USE_NO_VALUE,
+  CLOUD_USE_ONCE,
+  CLOUD_USE_QUESTION,
+  CLOUD_USE_SIZE_QUESTION_ID,
+  CLOUD_USE_YES,
   isCloudLaneApprovalAlwaysValue,
   type CloudLaneApprovalAlwaysOption,
   type CloudLaneApprovalCardMetadata,
@@ -99,7 +111,7 @@ import { buildCloudTierRequestActions } from "./cloudTierRequestActions";
 import { buildCloudRunnerActions } from "./cloudRunnerActions";
 import type { CloudLaneLaunchBrainHost } from "./cloudLaneLaunchBrainHost";
 import type { CloudDiskGrowAnswer, CloudDiskGrowHost } from "./cloudDiskGrowHost";
-import { cloudKnownSize, cloudMemoryDownText, cloudNearestTier, cloudOfferedSize, cloudOlderShapeId, cloudSizeFields, cloudSizeIdOf, cloudSizeNoun, cloudSizeOfFields, cloudSizeOfWord, cloudTierRateLabel, isCloudTierId, type CloudSizeId, type CloudTier } from "../../../shared/cloudTiers";
+import { cloudKnownSize, cloudMemoryDownText, cloudNearestTier, cloudOfferedSize, cloudOlderShapeId, cloudSizeFields, cloudSizeIdOf, cloudSizeNoun, cloudSizeOfFields, cloudSizeOfWord, cloudSizeShortLabel, cloudSizeSpecs, cloudTierRateLabel, cloudTiers, isCloudTierId, type CloudSizeId, type CloudTier } from "../../../shared/cloudTiers";
 import { cloudCreditScaleOf, cloudUnitWords, type CloudUnitWords } from "../../../shared/cloudUnitWords";
 import { cloudAdsViewOf, cloudPriceNowText, cloudPricingOf } from "../../../shared/cloudAdPriceWords";
 import { CLOUD_MAC_NAME, cloudMacOfferOf, cloudMacProviderRefusal, cloudMacRateText, cloudResizeRefusal, isCloudMacMachine } from "../../../shared/cloudMac";
@@ -113,7 +125,9 @@ import { buildCloudAccountStatus, type CloudAccountStatus } from "./cloudAccount
 import { captureCloudLaneAnalytics, type CloudLaneAnalyticsCapture } from "./cloudLaneAnalytics";
 import type { createCloudMachines } from "./cloudMachines";
 import { CLOUD_PHONE_MODELS, cloudPhoneDeviceOf, isCloudPhoneProviderChoice, type CloudPhoneDevice, type CloudPhoneProviderChoiceAnswer, CLOUD_PHONE_IDLE_MINUTES } from "../../../shared/cloudPhone";
-import type { CloudAlwaysAllowStore } from "./cloudAlwaysAllow";
+import type { CloudAlwaysAllowChange, CloudAlwaysAllowStore } from "./cloudAlwaysAllow";
+import type { CloudUseHost } from "../chat/agentChatService";
+import { CLOUD_USE_NO_MESSAGE, cloudUseQuestionOf, type CloudUseChats } from "./cloudUseQuestion";
 import type { CloudExternalApprovalRequester } from "./cloudExternalApprovalBroker";
 import {
   isCloudExternalApprovalChoice,
@@ -164,6 +178,9 @@ export type CloudChatApprovals = {
     title: string;
     body: string;
     timeoutMs?: number;
+    /** False: the chat and its agent go on while the card is open. */
+    blocking?: boolean;
+    signal?: AbortSignal;
     allowsFreeform?: boolean;
     providerMetadata?: Record<string, unknown>;
     questions?: Array<{
@@ -227,6 +244,17 @@ export type CloudChatApprovals = {
    * it (by this computer's own clock and transcript).
    */
   chatResumedSince?: (chatSessionId: string, askedAt: string | null) => Promise<boolean>;
+  /** What the account's one question needs from the chats. Unset where the chat service can't: the question then shows in the asking chat and nobody is told later. */
+  cloudUse?: CloudUseChats;
+};
+
+const NO_CLOUD_USE_CHATS: CloudUseChats = {
+  rootOf: async (chatSessionId) => chatSessionId,
+  turnOf: async () => null,
+  canTell: async () => false,
+  tell: async () => undefined,
+  note: async () => undefined,
+  closeStale: async () => undefined,
 };
 
 export type CloudAgentActionDeps = {
@@ -278,6 +306,19 @@ export type CloudAgentActionDeps = {
   /** The title of a chat or CLI session of any open project on this machine; null for one it doesn't hold. Opens no project. */
   chatTitle?: ((chatSessionId: string) => Promise<string | null>) | null;
   logger?: CloudLogger;
+};
+
+/** What a start of a lane computer says on its card. */
+export type CloudLaneStartAsk = {
+  os: CloudAgentAlwaysAllowOs;
+  projectOrigin: string | null;
+  specsLine: string;
+  detailLine?: string | null;
+  macOffered?: boolean;
+  /** For the account's one question: the size it starts at (the person may change it), the lane or task, and the agent's reason. */
+  sizeId?: CloudSizeId | null;
+  task?: string | null;
+  why?: string | null;
 };
 
 /** An approval card that gives up: nobody watching must never hold an agent. */
@@ -487,6 +528,148 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     }
   };
 
+  /** The account's one question about its Linux computers. Read per call: the account can change under a kept bundle. */
+  const cloudUse = () => cloudUseQuestionOf(deps.accountScope?.() ?? "");
+
+  /** Saves a change to the always-allow rules, once more when another device saved first. False when it couldn't. */
+  const saveAlwaysAllow = async (build: (current: CloudAlwaysAllow) => CloudAlwaysAllowChange | null): Promise<boolean> => {
+    const attempt = async (): Promise<void> => {
+      const value = await deps.alwaysAllow.update((current) => {
+        // Never overwrite the account's rules from this computer's own old copy.
+        if (current.fallback === true) throw new Error("Could not read the always-allow rules from your account.");
+        return build(current);
+      });
+      cloudUse().noteAccount(value);
+    };
+    try {
+      await attempt();
+      return true;
+    } catch (error) {
+      if ((error as { code?: unknown } | null)?.code === "limits_changed") {
+        try {
+          await attempt();
+          return true;
+        } catch (retryError) {
+          logger.warn?.("cloud.always_allow_save_retry_failed", { error: getErrorMessage(retryError) });
+          return false;
+        }
+      }
+      logger.warn?.("cloud.always_allow_save_failed", { error: getErrorMessage(error) });
+      return false;
+    }
+  };
+
+  /** Keeps the person's own click on the one question: "Yes, when they need it" or "No, only my computers". */
+  const saveCloudUse = async (answer: "yes" | "no"): Promise<boolean> => {
+    const saved = await saveAlwaysAllow((current) => withCloudAgentUseAnswer(current, answer, Date.now()));
+    captureCloudLaneAnalytics(deps.analytics, "api", "cloud_agent_use", !saved ? "failed" : answer === "yes" ? "completed" : "denied");
+    return saved;
+  };
+
+  /**
+   * Asks the account's one question for this start, or joins the open one.
+   * Resolves with the size the person changed it to (null: as asked); throws
+   * `CloudDeclined` with what the agent does instead: the question is open,
+   * the person said no, or they closed it.
+   */
+  const askCloudUse = async (
+    card: { title: string; confirm: string; laneStart?: CloudLaneStartAsk },
+    asker: { chatSessionId: string; approvals: CloudChatApprovals; caller: CloudCallerIdentity },
+    saved: CloudAlwaysAllow | null,
+    notice: (message: string) => void,
+  ): Promise<CloudSizeId | null> => {
+    const { chatSessionId, approvals, caller } = asker;
+    const laneStart = card.laneStart!;
+    const question = cloudUse();
+    const task = laneStart.task?.trim() || null;
+    const key = `${card.title}\u0000${task ?? ""}`;
+    const pass = question.takePass(chatSessionId, key);
+    if (pass) return cloudSizeIdOf(pass.size);
+    const account = await readAccount();
+    const words = cloudUnitWords(account);
+    const sizes = laneStart.sizeId
+      ? cloudTiers(cloudCatalogOf(account))
+        .filter((size) => size.id === laneStart.sizeId || !cloudLaneStartBlock(account, { newLane: false, sizeId: size.id }))
+        .map((size) => ({ id: size.id, label: cloudSizeShortLabel(size), specs: cloudSizeSpecs(size), rate: words.hourly(size.multiplierMilli / 1000) }))
+      : [];
+    const post = ({ root, signal }: { root: string; signal: AbortSignal }) => approvals.requestChatInput({
+      chatSessionId: root,
+      title: CLOUD_USE_QUESTION,
+      body: laneStart.specsLine,
+      blocking: false,
+      signal,
+      allowsFreeform: false,
+      // Only the person answers: an agent's `chat.respondToInput` is refused.
+      providerMetadata: {
+        [ADE_CLOUD_APPROVAL_METADATA_KEY]: true,
+        [CLOUD_LANE_APPROVAL_METADATA_KEY]: {
+          v: 1,
+          os: "linux",
+          question: CLOUD_USE_QUESTION,
+          specsLine: laneStart.specsLine,
+          confirmLabel: CLOUD_USE_ONCE,
+          alwaysAllowOptions: [{ value: "always_all", label: CLOUD_USE_YES }],
+          alwaysAllowNote: "Covers Linux computers. Macs and iPhones ask on their own.",
+          agentUse: {
+            askerChatId: chatSessionId,
+            ...(root !== chatSessionId ? { askerName: caller.label } : {}),
+            why: laneStart.why?.trim() || null,
+            task,
+            creditsLeft: account ? `${words.milli(cloudHoursLeftMilli(account))} left` : null,
+            sizes,
+            size: laneStart.sizeId ?? null,
+          },
+        } satisfies CloudLaneApprovalCardMetadata,
+      },
+      questions: [
+        {
+          id: CLOUD_LANE_APPROVAL_QUESTION_ID,
+          header: BRAND.CLOUD_NAME,
+          question: CLOUD_USE_QUESTION,
+          impact: laneStart.specsLine,
+          allowsFreeform: false,
+          options: [
+            { label: CLOUD_USE_YES, value: "always_all", recommended: true },
+            { label: CLOUD_USE_ONCE, value: "yes" },
+            { label: CLOUD_USE_NO, value: CLOUD_USE_NO_VALUE },
+          ],
+        },
+        ...(sizes.length > 1
+          ? [{
+              id: CLOUD_USE_SIZE_QUESTION_ID,
+              header: "Size",
+              question: "Size",
+              allowsFreeform: false,
+              options: sizes.map((size) => ({ label: size.label, value: size.id, description: size.rate, recommended: size.id === laneStart.sizeId })),
+            }]
+          : []),
+      ],
+    });
+    let outcome: Awaited<ReturnType<typeof question.ask>>;
+    try {
+      outcome = await pauseAdeToolDeadline(() => question.ask({
+        chatSessionId,
+        key,
+        chats: approvals.cloudUse ?? NO_CLOUD_USE_CHATS,
+        current: saved,
+        read: () => deps.alwaysAllow.read(),
+        save: async (answer) => {
+          const kept = await saveCloudUse(answer);
+          if (!kept) notice(`${BRAND.NAME} couldn't save your answer to your account, so it counts for this start only. You can set it in Settings › ${BRAND.CLOUD_NAME}.`);
+          return kept;
+        },
+        post,
+        size: laneStart.sizeId ?? null,
+        logger,
+      }));
+    } catch (error) {
+      // The chat lives on another DAEX on this computer, or is gone: there is no card to show.
+      throw new CloudDeclined(`${card.title}: ${BRAND.NAME} couldn't ask in this chat (${getErrorMessage(error)}), so nothing was done.`);
+    }
+    if (outcome.state === "go") return cloudSizeIdOf(outcome.size);
+    throw new CloudDeclined(`${card.title}: ${outcome.message}`, { saidNo: outcome.state === "no" });
+  };
+
   /**
    * Asks before spending or deleting. Resolves when it may go ahead, with who
    * makes a new machine and which yes the person picked; throws
@@ -548,13 +731,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
        * account-wide always-allow rules and, when asking on a card, offers
        * one-click always-allow choices beside the one-time start.
        */
-      laneStart?: {
-        os: CloudAgentAlwaysAllowOs;
-        projectOrigin: string | null;
-        specsLine: string;
-        detailLine?: string | null;
-        macOffered?: boolean;
-      };
+      laneStart?: CloudLaneStartAsk;
       /** Cloud lane launch id, surfaced on out-of-chat approval cards when present. */
       launchId?: string | null;
       /**
@@ -566,35 +743,21 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       /** The computer runs already, with the person's yes to it: only where `deviceWork` runs is still theirs to say. */
       running?: boolean;
     },
-  ): Promise<{ maker: CloudAgentMaker | null; choice: "confirm" | "alternative" }> => {
+  ): Promise<{
+    maker: CloudAgentMaker | null;
+    choice: "confirm" | "alternative";
+    /** The person picked another size on the card. */
+    size?: CloudSizeId | null;
+  }> => {
     const noChatToAsk = () => new CloudDeclined(`${card.title} uses credits or deletes something, so it needs your yes, and ${BRAND.NAME} has no chat to ask you in. ${card.personPlace ?? "Run it from a DAEX chat, or do it in DAEX: Settings › DAEX Cloud, the lane's row."}`);
     const saveAlwaysAllowRule = async (rule: CloudAgentAlwaysAllowRule): Promise<"saved" | "full" | "failed"> => {
-      const attempt = async (): Promise<"saved" | "full"> => {
-        let full = false;
-        await deps.alwaysAllow.update((current) => {
-          // Never overwrite the account's rules from this computer's own old copy.
-          if (current.fallback === true) throw new Error("Could not read the always-allow rules from your account.");
-          const existing = normalizeCloudAlwaysAllowRules(current.alwaysAllow);
-          full = existing.length >= CLOUD_ALWAYS_ALLOW_MAX_RULES && !existing.some((entry) => entry.id === rule.id);
-          return full ? null : [...existing, rule];
-        });
-        return full ? "full" : "saved";
-      };
-      try {
-        return await attempt();
-      } catch (error) {
-        const code = (error as { code?: unknown } | null)?.code;
-        if (code === "limits_changed") {
-          try {
-            return await attempt();
-          } catch (retryError) {
-            logger.warn?.("cloud.always_allow_save_retry_failed", { error: getErrorMessage(retryError) });
-            return "failed";
-          }
-        }
-        logger.warn?.("cloud.always_allow_save_failed", { error: getErrorMessage(error) });
-        return "failed";
-      }
+      let full = false;
+      const saved = await saveAlwaysAllow((current) => {
+        const existing = normalizeCloudAlwaysAllowRules(current.alwaysAllow);
+        full = existing.length >= CLOUD_ALWAYS_ALLOW_MAX_RULES && !existing.some((entry) => entry.id === rule.id);
+        return full ? null : { alwaysAllow: [...existing, rule] };
+      });
+      return !saved ? "failed" : full ? "full" : "saved";
     };
     if (approval.by === "person") return { maker: null, choice: "confirm" };
     const chatSessionId = approval.chatSessionId;
@@ -649,7 +812,8 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
           return null;
         })) ?? { kind: "chat", id: chatSessionId, label: null }
       : null;
-    const saved = canUseAlwaysAllow
+    // The person's "no" to agents on Linux computers holds for an outside app too; a rule or this chat's own card never counts for one.
+    const saved = canUseAlwaysAllow || (viaAdeMcp && laneStart?.os === "linux")
       ? await deps.alwaysAllow.read().catch((error: unknown) => {
           logger.warn?.("cloud.always_allow_read_failed", { error: getErrorMessage(error) });
           return null;
@@ -657,8 +821,8 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       : null;
     // A Mac from the terminal always asks. Rules this ADE couldn't read from the account don't count.
     const normalizedProjectOrigin = laneStart?.projectOrigin ? normalizeGitRemoteIdentity(laneStart.projectOrigin) : null;
-    const matchedAlwaysAllow = laneStart && saved && saved.fallback !== true && !(viaCli && card.macStart)
-      ? findMatchingCloudAlwaysAllow(saved.alwaysAllow, {
+    const matchedAlwaysAllow = laneStart && canUseAlwaysAllow && saved && saved.fallback !== true && !(viaCli && card.macStart)
+      ? findMatchingCloudAlwaysAllow(activeCloudAlwaysAllowRules(saved), {
           os: laneStart.os,
           callerKind: callerIdentity?.kind ?? "chat",
           callerId: callerIdentity?.id ?? "",
@@ -666,6 +830,18 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
           ...(normalizedProjectOrigin ? { projectAliases: deps.repositoryAddresses?.(normalizedProjectOrigin) } : {}),
         })
       : null;
+    // An agent's start of a Linux computer: the account's one question covers it (`cloudUseQuestion.ts`).
+    const oneQuestion = laneStart?.os === "linux" && callerIdentity && chatSessionId && approvals ? { chatSessionId, approvals, caller: callerIdentity } : null;
+    const useQuestion = cloudUse();
+    useQuestion.noteAccount(saved);
+    const refusedAt = laneStart?.os === "linux" && !viaCli && !matchedAlwaysAllow ? normalizeCloudLinuxRefusedAt(saved?.linuxRefusedAt) : null;
+    if (refusedAt != null) {
+      // Where the person said this kind of device work runs is their own, narrower answer.
+      const picked = work != null && picks?.resolve({ kind: work.kind, chatSessionId, laneId: null })?.place === work.place;
+      const askedSince = oneQuestion != null
+        && useQuestion.askedForCloudSince(await (oneQuestion.approvals.cloudUse ?? NO_CLOUD_USE_CHATS).rootOf(oneQuestion.chatSessionId), refusedAt);
+      if (!picked && !askedSince) throw new CloudDeclined(`${card.title}: declined. ${CLOUD_USE_NO_MESSAGE}`, { saidNo: true });
+    }
     if (work && picks) {
       await pauseAdeToolDeadline(() => picks.authorize({
         kind: work.kind,
@@ -679,6 +855,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       }));
       if (card.running || !work.asksItself) return { maker, choice: "confirm" };
     }
+    if (oneQuestion && !matchedAlwaysAllow) return { maker, choice: "confirm", size: await askCloudUse(card, oneQuestion, saved, notice) };
     // Agents that act without a card for what doesn't need the person: a
     // full-auto chat, an automation, the terminal CLI, an outside app.
     const actsAlone = externalCaller || automation || level === "full-auto";
@@ -1494,12 +1671,17 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
           specsLine: linuxSpecsLine,
           detailLine: linuxDetailLine,
           macOffered: Boolean(cloudMacOfferOf(account)),
+          // A retry starts again at its own size.
+          ...(saved ? {} : { sizeId: startSize }),
+          task: laneLabel ?? repoLabel,
+          why: text(args, "why"),
         },
         // A Small lane never uses hours: an unattended agent may start one at 0 hours (Pricing v2).
         // A default Small too: it starts Small, and the server moves it up to Medium only with
         // the hours for it (launches.ts `startSizeOf`), so it is not blocked on hours here.
         ...(tier.multiplierMilli === 0 ? { usesHours: false as const } : {}),
       });
+      if (yes.size && yes.size !== startSize) Object.assign(launch, { cloud: { ...cloudSizeFields(yes.size), sizeChoice: "picked" } });
       const started = await startCloudLaunch(yes.maker);
       // The server refused an outside agent (`outside_agent_free_plan`) already: its sentence is the tool's error, word for word.
       const refused = started.status.launch.cloud?.refusal;
@@ -1879,12 +2061,18 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       if (args.alwaysAllow === undefined) throw new AdeExpectedError(`${BRAND.NAME} no longer has agent limits. Update ${BRAND.NAME} on this device.`, "user");
       const rules = parseCloudAlwaysAllowRulesStrict(args.alwaysAllow);
       if (!rules) throw new AdeExpectedError("alwaysAllow must be a valid list of always-allow rules.", "user");
-      return await deps.alwaysAllow.update((current) => {
+      const refusal = args.linuxRefusedAt === undefined ? {} : { linuxRefusedAt: normalizeCloudLinuxRefusedAt(args.linuxRefusedAt) };
+      const value = await deps.alwaysAllow.update((current) => {
         if (approval.by !== "person" && cloudAlwaysAllowIsWidened(current.alwaysAllow, rules)) {
           throw new CloudDeclined(`Only your own click in ${BRAND.NAME} can save an always-allow rule. Choose it on a cloud lane approval card, or manage saved rules in Settings › ${BRAND.CLOUD_NAME}.`);
         }
-        return rules;
+        if (approval.by !== "person" && cloudAgentUseAnswerOf({ ...current, ...refusal, alwaysAllow: rules }) !== cloudAgentUseAnswerOf(current)) {
+          throw new CloudDeclined(`Whether agents can use ${BRAND.CLOUD_NAME} is the person's own answer. They change it in Settings › ${BRAND.CLOUD_NAME}.`);
+        }
+        return { alwaysAllow: rules, ...refusal };
       });
+      cloudUse().noteAccount(value);
+      return value;
     },
   };
   const approvePhoneStart = async (args: {
@@ -1922,7 +2110,28 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     });
   };
 
-  return { actions, approvePhoneStart };
+  /** The one question's other half (`CloudUseHost`): an answer given after a restart, and what the person writes. */
+  const cloudUseHost: CloudUseHost = {
+    onPersonMessage(sessionId, text) {
+      void (deps.approvals?.cloudUse ?? NO_CLOUD_USE_CHATS).rootOf(sessionId)
+        .then((root) => cloudUse().onPersonMessage(root, text))
+        .catch((error: unknown) => logger.warn?.("cloud.use_question_message_failed", { error: getErrorMessage(error) }));
+    },
+    async answerAfterRestart(sessionId, request, answers, byPerson) {
+      await cloudUse().answerAfterRestart({
+        sessionId,
+        request,
+        // An older app's Decline closes the card; only "No, only my computers" is a no.
+        answers: typeof answers === "string" ? null : answers,
+        byPerson,
+        chats: deps.approvals?.cloudUse ?? NO_CLOUD_USE_CHATS,
+        save: saveCloudUse,
+        logger,
+      });
+    },
+  };
+
+  return { actions, approvePhoneStart, cloudUseHost };
 }
 
 export function buildCloudAgentActions(deps: CloudAgentActionDeps) {

@@ -52,6 +52,10 @@ const OLD_APP_FIELDS: Record<string, string | number | boolean | null> = {
   allowMacStart: false,
 };
 
+/** The stored time of the person's "no" to agents on Linux computers, or null (`CloudAlwaysAllowValue.linuxRefusedAt`). */
+const refusedAtOf = (raw: unknown): number | null =>
+  typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0 ? raw : null;
+
 const unavailable = () => fail("unavailable", "DAEX can't reach your account's always-allowed list right now. Try again soon.", 503);
 const changedElsewhere = (state?: CloudAlwaysAllowState | null) => fail(
   "limits_changed",
@@ -85,12 +89,17 @@ function oldAppFieldsOf(raw: Record<string, unknown>): Record<string, unknown> {
 }
 
 function stateOf(stored: VaultRecord | null): CloudAlwaysAllowState | null {
-  if (!stored) return { limits: { ...OLD_APP_FIELDS, alwaysAllow: [] }, revision: null, stored: false };
+  if (!stored) return { limits: { ...OLD_APP_FIELDS, alwaysAllow: [], linuxRefusedAt: null }, revision: null, stored: false };
   const agents = storedAgentsOf(stored.value);
   // Stored but unreadable (a newer DAEX's format): never shown as an empty list.
   if (!agents) return null;
   return {
-    limits: { ...OLD_APP_FIELDS, ...oldAppFieldsOf(agents), alwaysAllow: alwaysAllowRulesOf(agents.alwaysAllow) },
+    limits: {
+      ...OLD_APP_FIELDS,
+      ...oldAppFieldsOf(agents),
+      alwaysAllow: alwaysAllowRulesOf(agents.alwaysAllow),
+      linuxRefusedAt: refusedAtOf(agents.linuxRefusedAt),
+    },
     revision: stored.updatedAt || null,
     stored: true,
   };
@@ -118,6 +127,10 @@ function changesOf(raw: unknown): Record<string, unknown> | string {
     const parsed = parseAlwaysAllowUpdate(input.alwaysAllow);
     if (typeof parsed === "string") return parsed;
     out.alwaysAllow = parsed;
+  }
+  if (input.linuxRefusedAt !== undefined) {
+    if (input.linuxRefusedAt !== null && refusedAtOf(input.linuxRefusedAt) === null) return "linuxRefusedAt must be a time or null.";
+    out.linuxRefusedAt = input.linuxRefusedAt;
   }
   return Object.keys(out).length ? out : "Send the always-allow rules to change.";
 }

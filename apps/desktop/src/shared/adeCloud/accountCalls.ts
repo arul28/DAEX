@@ -54,7 +54,7 @@ import {
   type CloudUpstreamTask,
   CLOUD_SCOUT_TEXT_PHOTO_MAX_BYTES,
 } from "../../../../account-directory/src/cloud/contract";
-import { parseCloudAlwaysAllowRulesStrict } from "../adeCloud";
+import { normalizeCloudLinuxRefusedAt, parseCloudAlwaysAllowRulesStrict } from "../adeCloud";
 import { BRAND } from "../brand";
 import { isBotId } from "../types/bots";
 
@@ -213,7 +213,8 @@ function alwaysAllowUpdate(value: unknown): CloudAlwaysAllowUpdate {
   const alwaysAllow = parseCloudAlwaysAllowRulesStrict(record(given.limits).alwaysAllow);
   if (!alwaysAllow) throw new InvalidCall(`${BRAND.NAME} couldn't read the always-allowed list to save.`);
   const ifRevision = given.ifRevision === null ? null : text(given.ifRevision, 200);
-  return { limits: { alwaysAllow }, ...(given.ifRevision !== undefined ? { ifRevision } : {}) };
+  const refusedAt = record(given.limits).linuxRefusedAt;
+  return { limits: { alwaysAllow, ...(refusedAt !== undefined ? { linuxRefusedAt: normalizeCloudLinuxRefusedAt(refusedAt) } : {}) }, ...(given.ifRevision !== undefined ? { ifRevision } : {}) };
 }
 
 /** A list of model ids for a favorites change; an empty list when none was sent. */

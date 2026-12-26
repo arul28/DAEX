@@ -1,7 +1,8 @@
 /**
  * The account's always-allow rules: which agents may start DAEX Cloud
  * computers without a card. Granted only by a person's own click on a card,
- * and removable in Settings.
+ * and removable in Settings. Beside them sits the person's "no" to agents on
+ * the Linux computers (`linuxRefusedAt`).
  *
  * The vault item, the server route and this computer's copy keep the names
  * they got when they also held agent limits, which DAEX no longer has.
@@ -14,6 +15,7 @@ import { AdeExpectedError } from "../../../shared/expectedError";
 import {
   cloudAlwaysAllowRulesEqual,
   normalizeCloudAlwaysAllowRules,
+  normalizeCloudLinuxRefusedAt,
   type CloudAgentAlwaysAllowRule,
   type CloudAlwaysAllow,
 } from "../../../shared/adeCloud";
@@ -38,6 +40,9 @@ function storedAgentsOf(raw: string | null | undefined): Record<string, unknown>
   }
 }
 
+/** What a save changes. `linuxRefusedAt` left out: it stays as it is. */
+export type CloudAlwaysAllowChange = Pick<CloudAlwaysAllow, "alwaysAllow" | "linuxRefusedAt">;
+
 export type CloudAlwaysAllowStore = {
   read(): Promise<CloudAlwaysAllow>;
   /**
@@ -47,8 +52,22 @@ export type CloudAlwaysAllowStore = {
    * put back. Signed out, only this computer's copy changes. A refusal or a
    * failure throws the sentence, and nothing is saved.
    */
-  update(build: (current: CloudAlwaysAllow) => CloudAgentAlwaysAllowRule[] | null): Promise<CloudAlwaysAllow>;
+  update(build: (current: CloudAlwaysAllow) => CloudAlwaysAllowChange | null): Promise<CloudAlwaysAllow>;
 };
+
+function valueOf(agents: Record<string, unknown> | null | undefined): CloudAlwaysAllowValueRead {
+  return { alwaysAllow: normalizeCloudAlwaysAllowRules(agents?.alwaysAllow), linuxRefusedAt: normalizeCloudLinuxRefusedAt(agents?.linuxRefusedAt) };
+}
+type CloudAlwaysAllowValueRead = { alwaysAllow: CloudAgentAlwaysAllowRule[]; linuxRefusedAt: number | null };
+
+/** What the store holds after `change`, or null when that is what it holds already. */
+function changed(current: CloudAlwaysAllow, change: CloudAlwaysAllowChange | null): CloudAlwaysAllowValueRead | null {
+  if (!change) return null;
+  const before = normalizeCloudLinuxRefusedAt(current.linuxRefusedAt);
+  const linuxRefusedAt = change.linuxRefusedAt === undefined ? before : normalizeCloudLinuxRefusedAt(change.linuxRefusedAt);
+  if (linuxRefusedAt === before && cloudAlwaysAllowRulesEqual(current.alwaysAllow, change.alwaysAllow)) return null;
+  return { alwaysAllow: normalizeCloudAlwaysAllowRules(change.alwaysAllow), linuxRefusedAt };
+}
 
 export function createCloudAlwaysAllowStore(deps: {
   vault: () => CloudVault | null;
@@ -65,13 +84,13 @@ export function createCloudAlwaysAllowStore(deps: {
       return null;
     }
   };
-  /** The stored value with these rules: an older app's own fields beside them stay. */
-  const withRules = (stored: string | null | undefined, rules: CloudAgentAlwaysAllowRule[]): string =>
-    JSON.stringify({ v: 3, agents: { ...storedAgentsOf(stored), alwaysAllow: rules } });
-  const keepHere = (rules: CloudAgentAlwaysAllowRule[]): boolean => {
+  /** The stored value with these rules and answer: an older app's own fields beside them stay. */
+  const withRules = (stored: string | null | undefined, value: CloudAlwaysAllowValueRead): string =>
+    JSON.stringify({ v: 3, agents: { ...storedAgentsOf(stored), alwaysAllow: value.alwaysAllow, linuxRefusedAt: value.linuxRefusedAt } });
+  const keepHere = (value: CloudAlwaysAllowValueRead): boolean => {
     try {
       const store = local();
-      store?.setSync(MACHINE_CREDENTIAL_KEY, withRules(store.getSync(MACHINE_CREDENTIAL_KEY), rules));
+      store?.setSync(MACHINE_CREDENTIAL_KEY, withRules(store.getSync(MACHINE_CREDENTIAL_KEY), value));
       return store != null;
     } catch (error) {
       deps.logger?.warn?.("cloud.always_allow_local_write_failed", { error: getErrorMessage(error) });
@@ -79,10 +98,10 @@ export function createCloudAlwaysAllowStore(deps: {
     }
   };
   /** The account server's answer; this computer keeps a copy for when the account can't answer. */
-  const fromServer = (raw: unknown): CloudAlwaysAllow => {
-    const alwaysAllow = normalizeCloudAlwaysAllowRules(raw);
-    keepHere(alwaysAllow);
-    return { alwaysAllow };
+  const fromServer = (raw: CloudAlwaysAllow): CloudAlwaysAllow => {
+    const value = valueOf(raw);
+    keepHere(value);
+    return value;
   };
   const readVault = async (): Promise<{ ok: boolean; value: string | null }> => {
     const vault = deps.vault();
@@ -96,6 +115,18 @@ export function createCloudAlwaysAllowStore(deps: {
     }
   };
 
+  /**
+   * An account server that predates `linuxRefusedAt` answers without it, but
+   * keeps the stored field: the vault item itself says it. Vault silent too:
+   * this computer's copy, so a "no" is not forgotten.
+   */
+  const withRefusal = async (limits: CloudAlwaysAllow): Promise<CloudAlwaysAllow> => {
+    if (limits.linuxRefusedAt !== undefined) return limits;
+    const got = await readVault();
+    const agents = got.ok ? storedAgentsOf(got.value) : storedAgentsOf(local()?.getSync(MACHINE_CREDENTIAL_KEY));
+    return { ...limits, linuxRefusedAt: valueOf(agents).linuxRefusedAt };
+  };
+
   const read = async (): Promise<CloudAlwaysAllow> => {
     // The account server first, so a change from Settings, another computer,
     // the web or the phone counts at once. Then the synced vault item, then
@@ -104,18 +135,18 @@ export function createCloudAlwaysAllowStore(deps: {
     if (api) {
       try {
         const answer = await api.alwaysAllow();
-        if (answer) return fromServer(answer.limits.alwaysAllow);
+        if (answer) return fromServer(await withRefusal(answer.limits));
       } catch (error) {
         deps.logger?.warn?.("cloud.always_allow_server_read_failed", { error: getErrorMessage(error) });
       }
     }
     const got = await readVault();
     const stored = storedAgentsOf(got.value);
-    if (stored) return { alwaysAllow: normalizeCloudAlwaysAllowRules(stored.alwaysAllow) };
-    const here = normalizeCloudAlwaysAllowRules(storedAgentsOf(local()?.getSync(MACHINE_CREDENTIAL_KEY))?.alwaysAllow);
+    if (stored) return valueOf(stored);
+    const here = valueOf(storedAgentsOf(local()?.getSync(MACHINE_CREDENTIAL_KEY)));
     // The account answered and has nothing saved: these are the rules. Else
     // another computer may have removed one (`fallback`).
-    return got.ok && got.value == null ? { alwaysAllow: here } : { alwaysAllow: here, fallback: true };
+    return got.ok && got.value == null ? here : { ...here, fallback: true };
   };
 
   return {
@@ -126,11 +157,18 @@ export function createCloudAlwaysAllowStore(deps: {
         try {
           const current = await api.alwaysAllow();
           if (current) {
-            const rules = normalizeCloudAlwaysAllowRules(current.limits.alwaysAllow);
-            const next = build({ alwaysAllow: rules });
-            if (!next || cloudAlwaysAllowRulesEqual(rules, next)) return fromServer(rules);
-            const saved = await api.saveAlwaysAllow({ limits: { alwaysAllow: normalizeCloudAlwaysAllowRules(next) }, ifRevision: current.revision });
-            if (saved) return fromServer(saved.limits.alwaysAllow);
+            const knowsRefusal = current.limits.linuxRefusedAt !== undefined;
+            const before = valueOf(await withRefusal(current.limits));
+            const next = changed(before, build(before));
+            if (!next) return fromServer(before);
+            // A server that predates the field drops it from a save without a word: that save goes to the vault item below.
+            if (knowsRefusal || next.linuxRefusedAt === before.linuxRefusedAt) {
+              const saved = await api.saveAlwaysAllow({
+                limits: { alwaysAllow: next.alwaysAllow, ...(knowsRefusal ? { linuxRefusedAt: next.linuxRefusedAt } : {}) },
+                ifRevision: current.revision,
+              });
+              if (saved) return fromServer(await withRefusal(saved.limits));
+            }
           }
         } catch (error) {
           if (error instanceof CloudApiError && error.status >= 400 && error.status < 500 && error.message) {
@@ -141,21 +179,20 @@ export function createCloudAlwaysAllowStore(deps: {
           throw new AdeExpectedError(`${BRAND.NAME} couldn't reach your ${BRAND.NAME} account to save your always-allowed list. Try again.`, "network");
         }
       }
-      // Signed out, or an account server without the route.
+      // Signed out, or an account server without the route or the field.
       const current = await read();
-      const next = build(current);
-      if (!next || cloudAlwaysAllowRulesEqual(current.alwaysAllow, next)) return current;
-      const alwaysAllow = normalizeCloudAlwaysAllowRules(next);
-      const savedHere = keepHere(alwaysAllow);
+      const next = changed(current, build(current));
+      if (!next) return current;
+      const savedHere = keepHere(next);
       const vault = deps.vault();
       const saved = vault
-        ? await vault.set(withRules((await readVault()).value, alwaysAllow)).catch((error: unknown) => {
+        ? await vault.set(withRules((await readVault()).value, next)).catch((error: unknown) => {
           deps.logger?.warn?.("cloud.always_allow_account_write_failed", { error: getErrorMessage(error) });
           return false;
         })
         : false;
       if (!saved && !savedHere) throw new Error(`${BRAND.NAME} couldn't save that to your account or this computer. Try again.`);
-      return { alwaysAllow };
+      return next;
     },
   };
 }

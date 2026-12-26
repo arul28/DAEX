@@ -515,6 +515,7 @@ import { deriveRuntimeState, userMessageVisibleText, type PendingSteerEntry } fr
 export { deriveRuntimeState, type PendingSteerEntry } from "./chatRuntimeState";
 import { AskQuestionComposer } from "./AskQuestionComposer";
 import { ApplePlanComposer } from "./ApplePlanCard";
+import { CloudLaneApprovalComposer } from "./CloudLaneApprovalCard";
 import { PendingInputStack } from "./PendingInputStack";
 import {
   findUserMessageForTurn,
@@ -771,6 +772,7 @@ import {
   useChatLeadStatus,
 } from "../leads/LeadHeaderBadge";
 import { LeadPromotionCard } from "../leads/LeadPromotionCard";
+import { LeadCloudUseChip } from "../leads/LeadCloudUseChip";
 import type { LeadWorkingInfo } from "../leads/LeadWorkingFooter";
 import { OPTIMISTIC_LAUNCH_TTL_MS, setSessionLead, showLaunchedLead } from "../leads/leadApi";
 import { endLeadDraft, launchLeadOf, sendLeadDraft, setLeadDraftMode, type WithLaunchLead } from "../leads/leadDraft";
@@ -29622,6 +29624,7 @@ function AgentChatPaneContent({
         {mcpRefreshChip}
         {pluginErrorsChip}
         {pendingSettingsChip}
+        {chatLead && selectedSessionId ? <LeadCloudUseChip leadChatId={selectedSessionId} /> : null}
         {sessionDelta ? (
           <StatusChip
             tone="neutral"
@@ -29829,6 +29832,17 @@ function AgentChatPaneContent({
               onAnswer={(answers) => { void handleApproval(steeringPendingInput.itemId, "accept", null, answers); }}
               onDecline={() => handleApproval(steeringPendingInput.itemId, "decline")}
               onClose={() => handleApproval(steeringPendingInput.itemId, "cancel")}
+            />
+          ) : steeringNativeCard?.kind === "cloud-lane-approval" ? (
+            <CloudLaneApprovalComposer
+              key={`${composerSessionId}:${steeringPendingInput.itemId}`}
+              request={steeringPendingInput.request}
+              card={steeringNativeCard.card}
+              responding={respondingApprovalIds.has(steeringPendingInput.itemId)}
+              error={pendingInputInlineErrorFor(steeringPendingInput.itemId)}
+              chatProvider={selectedSession?.provider ?? null}
+              onAnswer={(answers) => { void handleApproval(steeringPendingInput.itemId, "accept", null, answers); }}
+              onDecline={() => { void handleApproval(steeringPendingInput.itemId, "cancel"); }}
             />
           ) : <AskQuestionComposer
             key={`${composerSessionId}:${steeringPendingInput.itemId}`}

@@ -70,6 +70,8 @@ const fallbackInFlightByMachines = new WeakMap<object, Map<string, InFlightRunne
 export type CloudRunnerApproveFn = (approval: CloudApproval, card: CloudRunnerCard) => Promise<{
   maker: CloudAgentMaker | null;
   choice: "confirm" | "alternative";
+  /** The person picked another size on the card. */
+  size?: CloudSizeId | null;
 }>;
 
 export type CloudRunnerActionDeps = {
@@ -384,8 +386,10 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       effectiveSize = tier.id;
       card = startLinuxRunnerCard(tier, cardContext);
     }
+    if (card.laneStart?.os === "linux") card.laneStart = { ...card.laneStart, sizeId: effectiveSize ?? null, why: text(args, "why") };
     const yes = await deps.approve(approval, { ...card, launchId, deviceWork: deviceWorkOf(args, os, shape, cloudCatalogOf(account)) });
     if (isChatEnded(chatSessionId)) throw chatEndedError();
+    if (yes.size) effectiveSize = yes.size;
 
     const existedBefore = new Set(before.machines.map((machine) => machine.instanceId));
     const payload: CloudRunnerLaunchRequest = {

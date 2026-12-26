@@ -43,8 +43,8 @@ once they say yes, run it there yourself with `--machine "<name>"`. How:
 and their limits: daex-computer-use `references/other-machines.md`.
 
 If none fits, the lists end with what this account can run on DAEX Cloud
-(Windows, for example, with a free 90-day trial). Read **daex-cloud**, then ask
-the person, with the cost, before you start one.
+(Windows, for example, with a free 90-day trial). Read **daex-cloud**: it says
+how to start one and when the person is asked.
 
 ## Detail files
 

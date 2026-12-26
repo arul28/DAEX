@@ -14,7 +14,6 @@ import {
   describeCloudMachineSize,
   formatCloudHoursRate,
   type CloudAccountState,
-  type CloudAgentAlwaysAllowOs,
   type CloudMachine,
 } from "../../../shared/adeCloud";
 import { cloudAdsViewOf, cloudRateText, cloudTierRatePair } from "../../../shared/cloudAdPriceWords";
@@ -23,7 +22,7 @@ import { borrowedComputerNoun } from "../../../shared/cloudRunnerDeleteWords";
 import { CLOUD_KIND_LABELS, cloudSizeNoun, isCloudTierId, type CloudTier } from "../../../shared/cloudTiers";
 import { cloudUnitWords } from "../../../shared/cloudUnitWords";
 import { BRAND } from "../../../shared/brand";
-import type { CloudDeviceWork } from "./cloudAgentActions";
+import type { CloudDeviceWork, CloudLaneStartAsk } from "./cloudAgentActions";
 
 export const RUNNER_PERSON_PLACE =
   `Run it from a ${BRAND.NAME} chat so ${BRAND.NAME} can ask you, or manage borrowed computers in Settings › ${BRAND.CLOUD_NAME}.`;
@@ -40,13 +39,7 @@ export type CloudRunnerCard = {
   personPlace?: string;
   usesHours?: false;
   macStart?: boolean;
-  laneStart?: {
-    os: CloudAgentAlwaysAllowOs;
-    projectOrigin: string | null;
-    specsLine: string;
-    detailLine?: string | null;
-    macOffered?: boolean;
-  };
+  laneStart?: CloudLaneStartAsk;
   launchId?: string | null;
   deviceWork?: CloudDeviceWork | null;
   running?: boolean;

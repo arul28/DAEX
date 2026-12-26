@@ -696,65 +696,44 @@ html[data-motion="reduced"] .adecd-hero-plan[data-celebrate] { animation: none !
 @container adecd (max-width: 640px) { .adecd-skeleton-plans { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .adecd-pagestate-line { display: inline-flex; align-items: center; gap: 8px; margin: 0; font-size: 12.5px; color: var(--kit-text-2); }
 
-/* Saved always-allow rules for starting DAEX Cloud lanes. */
-.adecd-always-block { display: flex; flex-direction: column; gap: 10px; }
-.adecd-always-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px 16px; }
-.adecd-always-head > p { flex: 1 1 260px; min-width: 0; }
-.adecd-always-clear { font-size: 11.5px; padding: 4px 9px; flex: none; }
-.adecd-always-rows { display: flex; flex-direction: column; }
-.adecd-always-row {
-  display: flex;
-  flex-wrap: wrap;
+/* Can agents use DAEX Cloud?: three radio lines, then one line for each narrower rule. Marks start at the header's icon, words at its title. */
+.adecd-always-block { display: flex; flex-direction: column; }
+.adecd-always-lead { margin: 0; padding-left: 22px; font-size: 12px; line-height: 1.5; color: var(--kit-text-2); }
+.adecd-always-answer { display: flex; flex-direction: column; margin: 6px -8px 0; }
+.adecd-always-answer > button {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr);
   align-items: center;
-  gap: 8px 10px;
-  padding: 9px 12px;
-}
-.adecd-always-row + .adecd-always-row { border-top: 1px solid var(--kit-rule); }
-.adecd-always-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
-  background: color-mix(in srgb, var(--color-fg) 6%, transparent);
+  gap: 8px;
+  min-height: 32px;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: none;
   color: var(--kit-text-2);
-  flex: none;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
 }
-.adecd-always-text { flex: 1 1 180px; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
-.adecd-always-title { font-size: 12.5px; font-weight: 500; color: var(--color-fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.adecd-always-sub { font-size: 11px; color: var(--kit-text-3); }
-.adecd-always-os {
-  flex: none;
-  padding: 2px 8px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 500;
-  background: color-mix(in srgb, #5b9cf6 14%, transparent);
-  color: #60a5fa;
+.adecd-always-answer > button::before {
+  content: "";
+  box-sizing: border-box;
+  width: 14px;
+  height: 14px;
+  border: 1.5px solid color-mix(in srgb, var(--color-fg) 30%, transparent);
+  border-radius: 50%;
 }
-.adecd-always-os[data-os="mac"] {
-  background: color-mix(in srgb, #d97706 16%, transparent);
-  color: #fbbf24;
-}
-.adecd-always-os[data-os="iphone"] {
-  background: color-mix(in srgb, #6366f1 18%, transparent);
-  color: #a5b4fc;
-}
-:root[data-theme="light"] .adecd-always-os[data-os="linux"],
-.light .adecd-always-os[data-os="linux"] {
-  color: #1d4ed8;
-}
-:root[data-theme="light"] .adecd-always-os[data-os="mac"],
-.light .adecd-always-os[data-os="mac"] {
-  color: #92400e;
-}
-:root[data-theme="light"] .adecd-always-os[data-os="iphone"],
-.light .adecd-always-os[data-os="iphone"] {
-  color: #4338ca;
-}
-.adecd-always-remove { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; padding: 4px 8px; flex: none; }
-.adecd-always-empty { margin: 0; font-size: 12px; line-height: 1.5; color: var(--kit-text-3); padding: 10px 12px; border: 1px dashed var(--kit-rule); border-radius: 9px; }
+.adecd-always-answer > button[aria-checked="true"] { color: var(--color-fg); font-weight: 500; }
+.adecd-always-answer > button[aria-checked="true"]::before { border: 4px solid var(--adec-mark); }
+.adecd-always-answer > button:hover:not(:disabled) { background: var(--kit-hover); }
+.adecd-always-answer > button:focus-visible { outline: 2px solid var(--adec-400); outline-offset: -2px; }
+.adecd-always-answer > button:disabled { cursor: default; }
+.adecd-always-rows { margin: 8px 0 -6px; padding: 0; list-style: none; }
+.adecd-always-rows > li { display: grid; grid-template-columns: 14px minmax(0, 1fr) auto auto; align-items: center; gap: 8px; min-height: 36px; border-top: 1px solid var(--kit-rule); font-size: 12.5px; }
+.adecd-always-rows b { overflow: hidden; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.adecd-always-rows li > span { color: var(--kit-text-3); font-size: 11.5px; }
+.adecd-always-rows .kit-btn { margin-right: -8px; color: var(--kit-text-2); }
+.adecd-always-icon { display: inline-flex; }
 
 /* Invite friends. */
 .adecd-invite-body { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 14px 24px; align-items: start; }
