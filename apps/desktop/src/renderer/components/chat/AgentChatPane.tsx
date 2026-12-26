@@ -9557,22 +9557,27 @@ function AgentChatPaneContent({
     change: (pin: OpenProjectBinding) => Promise<unknown>,
   ) => runActionOnChatComputer(rowKey, async ({ livePin, woke, isCurrent, assertCheckCurrent }) => {
     await withChatPin(chatApiPin(livePin, isBoundScopePaneRef.current), async (pin) => {
-      let newest = true;
-      if (woke || summaryNotReadRef.current) {
+      const mustCheck = woke || summaryNotReadRef.current;
+      // The pane's own read can start later and answer first. This answer is
+      // then old and says nothing about the item, so read again (three reads
+      // at most).
+      let newest = !mustCheck;
+      for (let reads = 0; !newest && reads < 3; reads += 1) {
+        // No new read after the computer went away.
+        assertCheckCurrent();
         const read = { ...beginListRead(), away: false };
         const api = isBoundScopePaneRef.current ? agentChatApiRef.current : window.ade.agentChat;
         const live = await api.getSummary({ sessionId }, pin);
         if (!isCurrent()) return;
         if (!live) throw new Error(`${BRAND.NAME} couldn't read this chat from its computer. Try again.`);
         newest = takeSummaryRead(sessionId, read, true);
-        if (newest) {
-          // A list read before this one must not come back from its cache.
-          invalidateAgentChatSessionListCache(live.laneId ? { laneId: live.laneId } : undefined);
-          setSessions((prev) => (prev.some((session) => session.sessionId === sessionId)
-            ? prev.map((session) => (session.sessionId === sessionId ? live : session))
-            : [...prev, live]));
-          noteLiveSummary(live, read);
-        }
+        if (!newest) continue;
+        // A list read before this one must not come back from its cache.
+        invalidateAgentChatSessionListCache(live.laneId ? { laneId: live.laneId } : undefined);
+        setSessions((prev) => (prev.some((session) => session.sessionId === sessionId)
+          ? prev.map((session) => (session.sessionId === sessionId ? live : session))
+          : [...prev, live]));
+        noteLiveSummary(live, read);
         if (!unchanged(live)) {
           setError(CHANGED_WHILE_ASLEEP_MESSAGE);
           return;
