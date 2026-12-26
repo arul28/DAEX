@@ -7223,6 +7223,13 @@ export const CTO_CONTEXT_REFRESHED_STATUS = "cto_context_refreshed";
  */
 export const CLAUDE_ROOT_FULL_ACCESS_NOTICE_STATUS = "claude_root_full_access";
 
+/**
+ * `system_notice.status` of the line that says a Muse chat's switch to Plan or
+ * Read-only waits for the next message. It stays out of the turn's work log,
+ * because the person can still stop the running turn.
+ */
+export const MUSE_ACCESS_NEXT_TURN_NOTICE_STATUS = "muse_access_next_turn";
+
 /** Whether Claude can run with Full access as root on a machine (`chat.getRootFullAccess`). */
 export type AgentChatRootFullAccessState = {
   /** ADE runs as root there, outside a sandbox, so Claude needs the opt-in. */

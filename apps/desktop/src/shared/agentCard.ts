@@ -22,7 +22,7 @@ import { cutTextAtCodePoint } from "./codePointText";
 import { claudeApprovalOptionsOfferSession } from "./claudePermissionDialog";
 import { mcpCatalogueEntry } from "./mcpCatalogue";
 import { readNativeInputCard } from "./nativeInputCards";
-import { readAcpSessionGrantScope, sessionAllowButtonLabel } from "./sessionAllowLabel";
+import { readAcpSessionGrantScope, readSavedProjectRule, sessionAllowButtonLabel } from "./sessionAllowLabel";
 import { cardAskerFamily, providerDisplayName } from "./pendingInputLabels";
 import { redactCommandLine } from "./secretRedaction";
 import { chooseProviderOption, decisionForOptionKind, isModeSwitchOption, requestProviderOptions } from "./providerOptionChooser";
@@ -55,7 +55,8 @@ export type AgentCardBody =
   | {
       kind: "approve";
       subject?: { label: string; verbatim?: string | null } | null;
-      allowForChat?: { label: string; scope: AgentCardAllowScope } | null;
+      /** `savesRule`: the answer outlives the chat (Muse saves a project rule). */
+      allowForChat?: { label: string; scope: AgentCardAllowScope; savesRule?: true } | null;
       /**
        * The provider's other choices. Always an array from a host that knows
        * them (maybe empty); absent from an older host, whose clients keep
@@ -238,7 +239,9 @@ function readBody(value: unknown): AgentCardBody | null {
       return {
         kind: "approve",
         subject: subjectLabel ? { label: subjectLabel, verbatim: readText(subject?.verbatim) } : null,
-        allowForChat: allowLabel && allowScope ? { label: allowLabel, scope: allowScope } : null,
+        allowForChat: allowLabel && allowScope
+          ? { label: allowLabel, scope: allowScope, ...(allow?.savesRule === true ? { savesRule: true as const } : {}) }
+          : null,
         ...(choices ? { choices, choiceQuestionId: readText(record.choiceQuestionId) } : {}),
         ...(record.denyNote === true ? { denyNote: true } : {}),
         ...(record.allow === false ? { allow: false as const } : {}),
@@ -541,6 +544,11 @@ function commandSummaryOf(request: ToolApprovalAgentCardInput["request"], comman
   };
 }
 
+/** Whether one of the provider's own options is an allow it remembers. */
+function offersRememberedAllow(request: Parameters<typeof requestProviderOptions>[0]): boolean {
+  return requestProviderOptions(request).options.some((option) => option.kind === "allow_always");
+}
+
 export type ToolApprovalAgentCardInput = {
   request: Pick<PendingInputRequest, "source" | "title" | "description" | "providerMetadata" | "questions" | "options" | "allowsFreeform">;
   /**
@@ -607,11 +615,12 @@ export function buildToolApprovalAgentCard(input: ToolApprovalAgentCardInput): A
   // The grant code's own words for what it remembers (`sessionAllowButtonLabel`),
   // so the card never claims less than "Allow for this chat" allows.
   const grantLabel = input.allowForChatLabel ?? sessionAllowButtonLabel(input.request);
+  const savesRule = readSavedProjectRule(meta) ? { savesRule: true as const } : {};
   const allowForChat = !input.offersAllowForChat
     ? null
     : command
-      ? { label: grantLabel ?? AGENT_CARD_LABELS.allowCommandForChat, scope: "command" as const }
-      : { label: grantLabel ?? (tool ? AGENT_CARD_LABELS.allowToolForChat(tool) : AGENT_CARD_LABELS.allowServerForChat), scope: "tool" as const };
+      ? { label: grantLabel ?? AGENT_CARD_LABELS.allowCommandForChat, scope: "command" as const, ...savesRule }
+      : { label: grantLabel ?? (tool ? AGENT_CARD_LABELS.allowToolForChat(tool) : AGENT_CARD_LABELS.allowServerForChat), scope: "tool" as const, ...savesRule };
   const agent = input.askerName ?? approvalAgentName(input.request.source);
   const { about, wants, serverName } = approvalSubject(meta, { command, paths, tool, words: input.request.description });
   // The asker's own title can quote what it runs (a Pi extension's confirm sets
@@ -725,7 +734,8 @@ export function deriveAgentCard(request: PendingInputRequest, chatProvider?: str
       // Claude offers the chat-wide answer only when its ask does; Copilot
       // only when it can remember the answer (its `approve-for-session`
       // option); OpenCode and MCP only when the provider honours a scope; an
-      // ACP agent only when it or DAEX remembers the answer; the rest always.
+      // ACP agent only when it or DAEX remembers the answer; Muse only when one
+      // of its choices is remembered; the rest always.
       const copilotSessionOption = request.source === "copilot"
         ? request.questions[0]?.options?.find((option) => option.value === "approve-for-session") ?? null
         : null;
@@ -735,8 +745,10 @@ export function deriveAgentCard(request: PendingInputRequest, chatProvider?: str
           ? copilotSessionOption !== null
           : request.source === "acp"
             ? readAcpSessionGrantScope(meta) !== null
-              || requestProviderOptions(request).options.some((option) => option.kind === "allow_always")
-            : request.source !== "claude" || claudeApprovalOptionsOfferSession(request.questions[0]?.options);
+              || offersRememberedAllow(request)
+            : request.source === "muse"
+              ? offersRememberedAllow(request)
+              : request.source !== "claude" || claudeApprovalOptionsOfferSession(request.questions[0]?.options);
       return buildToolApprovalAgentCard({ request, offersAllowForChat, allowForChatLabel: copilotSessionOption?.label ?? null, askerName: approvalAgentName(cardAskerFamily(request.source, chatProvider)) });
     }
     default:

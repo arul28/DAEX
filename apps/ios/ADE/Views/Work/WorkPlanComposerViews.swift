@@ -1001,7 +1001,7 @@ struct WorkAgentCardStrip: View {
         WorkAgentCardTimeNote(limit: limit, ending: ending)
       }
     }
-    if subagentName != nil, let label = card.allowForChatLabel {
+    if subagentName != nil, !card.allowSavesRule, let label = card.allowForChatLabel {
       Text("\(label) covers this whole chat: the main agent and all its subagents.")
         .font(.caption2)
         .foregroundStyle(ADEColor.textSecondary)
