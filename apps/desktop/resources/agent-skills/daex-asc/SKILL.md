@@ -167,7 +167,7 @@ the Account Holder in App Store Connect on the web.
   widgets and other extensions keep their own IDs. Apple wants an extension's
   ID to start with the app's, so for an app that has them change the IDs in the
   project instead.
-- `daex apple release --machine cloud` builds Xcode and Expo apps on Free &
+- `daex apple release --machine cloud --upload` builds Xcode and Expo apps on Free &
   paid plans (no Mac, GitHub, card or credits; usually under 30 min; monthly
   build limit shared with install links — wait, use a Mac, or Pro/Max at the
   limit). Uses default vault team (enabled for DAEX Cloud, else

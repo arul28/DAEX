@@ -628,17 +628,20 @@ export async function reconcileActiveRevylBuild(
   if (!held) return false;
   const lapseRow = async (cutoff: number): Promise<boolean> => {
     const res = await env.DB.prepare(`update cloud_phone_builds set ended_at = ?, status = 'lapsed',
-        seconds = min(?, max(0, ? - started_at) / 1000)
+        seconds = min(case when seconds > 0 then seconds else ? end, max(0, ? - started_at) / 1000)
       where id = ? and ended_at is null and started_at <= ?`)
       .bind(now, REVYL_BUILD_MAX_SECONDS, now, held.id, cutoff).run();
     return (res.meta?.changes ?? 0) === 1;
   };
-  if (!held.job || held.job === "unknown") {
-    return await lapseRow(now - BUILD_UNKNOWN_HOLD_MS);
-  }
-  if (!UUID.test(held.job)) return false;
   const workspace = await env.DB.prepare("select user_id, external_id, app_id from cloud_phone_revyl where user_id = ?")
     .bind(userId).first<WorkspaceRow>();
+  if (!held.job || held.job === "unknown") {
+    const lapsed = await lapseRow(now - BUILD_UNKNOWN_HOLD_MS);
+    // Its App Store Connect key leaves Revyl now: the build this was asked for may still be refused.
+    if (lapsed && workspace) await dropEndedReleaseSecrets(env, workspace);
+    return lapsed;
+  }
+  if (!UUID.test(held.job)) return false;
   if (!workspace) return false;
   const status = await workspaceJson(env, workspace, "GET", `/apps/remote/${encodeURIComponent(held.job)}/status`);
   if (buildEnded(status)) {
@@ -662,7 +665,7 @@ export async function claimBuild(
 ): Promise<string | null> {
   const userId = workspace.user_id;
   const lapse = (where: string, ...binds: unknown[]) => env.DB.prepare(`update cloud_phone_builds set ended_at = ?, status = 'lapsed',
-      seconds = min(?, max(0, ? - started_at) / 1000)
+      seconds = min(case when seconds > 0 then seconds else ? end, max(0, ? - started_at) / 1000)
     where user_id = ? and ended_at is null and ${where}`).bind(now, REVYL_BUILD_MAX_SECONDS, now, userId, ...binds).run();
   await lapse("job = 'unknown' and started_at <= ?", now - BUILD_UNKNOWN_HOLD_MS);
   await dropEndedReleaseSecrets(env, workspace);
@@ -748,14 +751,18 @@ export async function parseSourceBuild(env: CloudEnv, app: string, args: Record<
   };
 }
 
+/** Revyl's sentence for a refused start, with what it may repeat of the request taken out: quoted words, paths, addresses and ids. */
+const withoutValues = (message: string): string =>
+  message.split("\n")[0]!.replace(/(["'`]).*?(?:\1|$)/g, "…").replace(/\S*[@/\\\d_]\S*/g, "…").slice(0, 200);
+
 /**
  * Starts a claimed build's recipe on Revyl's runner (`POST /apps/remote`,
  * hashed so an unchanged recipe may reuse Revyl's work). An answered start
  * names its job on the claim. `refused`: Revyl refused it, so nothing runs
  * and the caller lets its claim go (`unclaimBuild`). A 5xx or a timeout may
  * hide a build Revyl took: the claim stays `unknown` a while, so a retry
- * can't bill a second one. A build that didn't start goes to Sentry with
- * Revyl's own sentence: it is DAEX's request that was wrong, or Revyl is down.
+ * can't bill a second one. A build that didn't start goes to Sentry: it is
+ * DAEX's request that was wrong, or Revyl is down.
  */
 export async function startOnRunner(
   env: CloudEnv,
@@ -784,7 +791,7 @@ export async function startOnRunner(
     await env.DB.prepare("update cloud_phone_builds set job = ? where id = ? and ended_at is null").bind(buildJob, claim).run();
   } else {
     const { code, message } = revylErrorOf(answer);
-    reportCloudFailure("cloud.phone_build_start_failed", { userId: workspace.user_id, code, step: String(recipe.profile) }, "cloud-builds", { status: answer.status, detail: message.slice(0, 300) });
+    reportCloudFailure("cloud.phone_build_start_failed", { userId: workspace.user_id, code, step: String(recipe.profile) }, "cloud-builds", { status: answer.status, detail: withoutValues(message) });
   }
   return { answer, refused: answer.status >= 300 && answer.status < 500 };
 }

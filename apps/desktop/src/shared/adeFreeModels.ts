@@ -343,7 +343,7 @@ export const ADE_FREE_MODELS_NO_ADS_REFUSAL =
   "We're unable to serve ads on this connection right now, so this model isn't available here. Switch to an OpenCode Zen free model or sign in with a provider you already have.";
 /** `free_models_connect_github`: an unverified account used its smaller daily limit of the models on DAEX's own key. */
 export const ADE_FREE_MODELS_CONNECT_GITHUB_REFUSAL =
-  "You've used the smaller daily limit for this model. It resets at midnight UTC. To raise it, connect a GitHub account at least 30 days old in Settings. You can also add a card in Settings (no charge). Or switch to DeepSeek/GLM or your own provider.";
+  "You've used the smaller daily limit for this model. It resets at midnight UTC. To raise it, connect a GitHub account at least 30 days old in Settings. Or switch to DeepSeek/GLM or your own provider.";
 
 /**
  * The card the host sends for a refusal of one model, for the clients that

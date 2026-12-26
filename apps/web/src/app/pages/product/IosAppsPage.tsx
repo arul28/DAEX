@@ -51,7 +51,7 @@ export function IosAppsPage() {
         lead={
           <>
             <span>Work on Windows, Linux or the web. No Mac, no Xcode, no EAS fees.</span>
-            <span>Preview live on a Cloud iPhone and ship straight to TestFlight, </span>
+            <span>Preview live on a Cloud iPhone with your free credits and ship straight to TestFlight, </span>
             <span>
               <span className="dx-free">completely free</span>. You only pay Apple's $99 a year.
             </span>

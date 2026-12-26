@@ -2975,7 +2975,10 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     openFreeGate();
     await stateOf();
     if (gate === "closed") harness.exec("update cloud_settings set value = 'on' where key = 'free_github_gate'");
-    await connectGithub(OWNER, 77, 10);
+    await connectGithub(OWNER, 77, null);
+    githubUser.push(() => new Response("", { status: 503 }));
+    expect([(await stateOf()).freePlan?.github?.state, included()]).toEqual(["ok", 100_000]);
+    harness.exec("update github_account_ages set github_created_at = ?, next_check_at = null where github_user_id = 77", clock - 10 * DAY);
     expect([(await stateOf()).freePlan?.github?.state, included(), githubClaims()]).toEqual(["ok", 100_000, []]);
     harness.insert("cloud_free_github_claims", { github_user_id: 77, user_id: OTHER, claimed_at: clock });
     expect([(await stateOf()).freePlan?.github?.state, included()]).toEqual(["used", 0]);
@@ -9163,7 +9166,7 @@ describe("ADE Cloud iPhone", () => {
    * Revyl's build calls for a build with no phone: the workspace, its app, the upload link, the start (`start`:
    * Revyl's status for it), and the job's status (`job`). Answers the calls made, as `METHOD path`.
    */
-  function revylBuildNetwork(state: { start: number; job: string; error?: string; durationMs?: number; recipe?: unknown; statusCode?: number; requests?: Array<{ method: string; path: string; query: string; body: unknown }>; secrets?: Map<string, { key: string; value: string }> }): string[] {
+  function revylBuildNetwork(state: { start: number; job: string; error?: string; refusal?: string; durationMs?: number; recipe?: unknown; statusCode?: number; requests?: Array<{ method: string; path: string; query: string; body: unknown }>; secrets?: Map<string, { key: string; value: string }>; secretDelete?: number }): string[] {
     const calls: string[] = [];
     const network = harness.net.fetchStub;
     const reply = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -9190,6 +9193,7 @@ describe("ADE Cloud iPhone", () => {
       }
       if (state.secrets && path === "/variables/org_launch_env" && method === "GET") return reply(200, { message: "ok", result: [...state.secrets].map(([id, { key }]) => ({ id, key, is_secret: true })) });
       if (state.secrets && path.startsWith("/variables/org_launch_env/") && method === "DELETE") {
+        if (state.secretDelete) return reply(state.secretDelete, { message: "try again" });
         return reply(state.secrets.delete(path.slice("/variables/org_launch_env/".length)) ? 200 : 404, { message: "ok" });
       }
       if (path === `/apps/${BUILD_APP}/builds/multipart-upload/start`) {
@@ -9201,7 +9205,7 @@ describe("ADE Cloud iPhone", () => {
         state.recipe = (JSON.parse(String(init?.body ?? "{}")) as { recipe?: unknown }).recipe;
         // Revyl refuses a build that names no artifact (seen 2026-12-26).
         if (!(state.recipe as { artifacts?: unknown[] } | undefined)?.artifacts?.length) return reply(400, { detail: "Sandbox builds require at least one artifact in the request or configuration" });
-        return reply(state.start, state.start < 300 ? { build_job_id: BUILD_JOB } : { detail: "no" });
+        return reply(state.start, state.start < 300 ? { build_job_id: BUILD_JOB } : { detail: state.refusal ?? "no" });
       }
       if (path === `/apps/remote/${BUILD_JOB}/status`) return reply(state.statusCode ?? 200, { status: state.job, duration_ms: state.durationMs ?? null, error: state.error ?? null });
       if (path === `/apps/${BUILD_APP}/builds/upload-session`) return reply(200, { upload_id: BUILD_JOB, upload_url: "https://uploads.example/put", content_type: "application/gzip" });
@@ -9428,15 +9432,67 @@ describe("ADE Cloud iPhone", () => {
     expect(JSON.stringify(sentryCaptureMessageMock.mock.calls)).not.toContain("SecretApp");
   });
 
-  it("a build Revyl refuses to start reaches Sentry with Revyl's sentence", async () => {
+  it("a release whose start was lost gives up its key and counts only its grant, even when the next build is refused", async () => {
+    seedPhoneTester("auto", "on", { free: true });
+    appStoreVault(ASC_KEY);
+    // 180 s of the month's 10,000 are left.
+    for (const seconds of [1800, 1800, 1800, 1800, 1800, 820]) {
+      harness.insert("cloud_phone_builds", { id: crypto.randomUUID(), user_id: OWNER, provider: "revyl", started_at: clock - HOUR, ended_at: clock - MINUTE, seconds });
+    }
+    const secrets = new Map<string, { key: string; value: string }>();
+    revylBuildNetwork({ start: 502, job: "running", secrets });
+    expect((await release()).status).toBe(502);
+    expect(secrets.size).toBe(1);
+    clock += 46 * MINUTE;
+    expect(await errorCode(await release())).toBe("phone_busy");
+    expect(secrets.size).toBe(0);
+    expect(await revylSpentMicros(harness.env, OWNER, PERIOD, clock)).toBe(10_000 * 1_000);
+  });
+
+  it("a release that ends with the app closed gives up its key at the next check, and a failed delete is tried again", async () => {
+    seedPhoneTester("auto", "on", { free: true });
+    appStoreVault(ASC_KEY);
+    const secrets = new Map<string, { key: string; value: string }>();
+    revylBuildNetwork({ start: 200, job: "running", secrets });
+    expect((await release()).status).toBe(200);
+    clock += 10 * MINUTE;
+    await runPhoneChecks(harness.env, clock);
+    // It still runs, so it still needs the key.
+    expect(secrets.size).toBe(1);
+    revylBuildNetwork({ start: 200, job: "success", durationMs: 2 * MINUTE, secrets, secretDelete: 500 });
+    clock += 10 * MINUTE;
+    await runPhoneChecks(harness.env, clock);
+    expect(secrets.size).toBe(1);
+    revylBuildNetwork({ start: 200, job: "success", durationMs: 2 * MINUTE, secrets });
+    clock += 10 * MINUTE;
+    await runPhoneChecks(harness.env, clock);
+    expect(secrets.size).toBe(0);
+    expect(harness.rows("select id from cloud_phone_builds where user_id = ? and secret_ref is not null", OWNER)).toEqual([]);
+  });
+
+  it("a finished build nobody followed doesn't shorten the next one", async () => {
+    seedPhoneTester("auto", "on", { free: true });
+    // 31 minutes left; the first build was granted 30 and ran one.
+    for (const seconds of [1800, 1800, 1800, 1800, 940]) {
+      harness.insert("cloud_phone_builds", { id: crypto.randomUUID(), user_id: OWNER, provider: "revyl", started_at: clock - HOUR, ended_at: clock - MINUTE, seconds });
+    }
+    const requests: Array<{ method: string; path: string; query: string; body: unknown }> = [];
+    revylBuildNetwork({ start: 200, job: "success", durationMs: MINUTE, requests });
+    expect((await installLink()).status).toBe(200);
+    clock += MINUTE;
+    expect((await installLink()).status).toBe(200);
+    expect(requests.filter((r) => r.path === "/apps/remote").map((r) => (r.body as Row).timeout_seconds)).toEqual([1800, 1800]);
+  });
+
+  it("a build Revyl refuses to start reaches Sentry with Revyl's sentence, and nothing it repeats of the project", async () => {
     seedPhoneTester("auto", "on");
-    revylBuildNetwork({ start: 400, job: "running" });
+    revylBuildNetwork({ start: 400, job: "running", refusal: "Builds require one artifact in 'Secret App' for me@x.dev at apps/secret" });
     // Past the hour in which an earlier test's refusal already told Sentry.
     clock += 3 * HOUR;
     sentryCaptureMessageMock.mockClear();
     expect((await installLink()).status).toBe(400);
     expect(sentryCaptureMessageMock.mock.calls).toEqual([["cloud.phone_build_start_failed", expect.objectContaining({
-      tags: expect.objectContaining({ area: "cloud-builds", failure_code: "http_400" }), extra: { status: 400, detail: "no" },
+      tags: expect.objectContaining({ area: "cloud-builds", failure_code: "http_400" }), extra: { status: 400, detail: "Builds require one artifact in … for … at …" },
     })]]);
   });
 

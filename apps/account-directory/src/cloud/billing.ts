@@ -519,9 +519,6 @@ export async function onFreeUnlockCompleted(env: CloudEnv, session: StripeObject
     reportCloudFailure("cloud.free_unlock_no_setup_intent", { userId });
     return false;
   }
-  // GitHub may have verified the account while Checkout was open. Leave
-  // the saved payment method alone and don't spend its one free unlock.
-  if (!await canUnlockFreeWithCard(env, live)) return false;
   const refusedKey = await refusedUnlockKey(textOf(session.id) ?? setupIntentId);
   const refused = await env.DB.prepare("select kind from cloud_owner_alerts where alert_key = ?").bind(refusedKey).first<{ kind: string }>();
   if (refused) {
@@ -541,6 +538,9 @@ export async function onFreeUnlockCompleted(env: CloudEnv, session: StripeObject
     reportCloudFailure("cloud.free_unlock_no_fingerprint", { userId });
     return false;
   }
+  // GitHub may have verified the account while Checkout was open or Stripe
+  // answered. Leave the saved card alone and don't spend its one free unlock.
+  if (!await canUnlockFreeWithCard(env, live)) return false;
   const claim = await claimCardForFreeUnlock(env, userId, fingerprint, { now, waitUntil });
   if (claim !== "claimed") {
     logCloud("cloud.free_unlock_card_refused", { userId, claim, source: "checkout" });

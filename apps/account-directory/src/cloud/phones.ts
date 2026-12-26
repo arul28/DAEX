@@ -93,7 +93,8 @@ import { CLOUD_PLANS } from "./plans";
 import { forgetNomacLabelDetailed, isHashedPhoneLabel, nomac, nomacSignatureValid, nomacTunnel, parsePhoneLabel, phoneLabelFor, resolvedPhoneLabelFor, sessionOf, webhookEndReason, webhookQueueExpiresAt } from "./phoneNomac";
 import { LIVE_STATES, isoMs, sentryCode, type PhoneRead, type PhoneSession, type PhoneWhere } from "./phoneProvider";
 import { findUntrackedRevylSession, forgetRevylAccount, readRevylPhoneDetailed, revylCreateRelay, revylHeartbeatRelay, revylRevokeRelay } from "./phoneRevyl";
-import { REVYL_BUILD_MAX_SECONDS, buildRunning, isRevylBuildAction, reconcileActiveRevylBuild, routeRevylBuild, type RevylBuildEnd } from "./phoneRevylBuild";
+import { REVYL_BUILD_MAX_SECONDS, buildRunning, dropEndedReleaseSecrets, isRevylBuildAction, reconcileActiveRevylBuild, routeRevylBuild, type RevylBuildEnd } from "./phoneRevylBuild";
+import { knownWorkspace } from "./phoneRevylWorkspace";
 import { routeRevylRelease } from "./phoneRevylRelease";
 import { routeRevylBuildDownloadUrl, routeRevylUnsignedIpa } from "./phoneRevylUnsignedIpa";
 import type { RelayEnv } from "./accountVault";
@@ -1381,7 +1382,7 @@ export async function routePhone(request: Request, path: string, env: RelayEnv, 
       ...(context.live ? {} : abilitiesByRequest(env, picked, routesAsFree(context.account))),
       toolchains: await toolchainsOf(env, context, picked, now),
       usageTodayUtc: context.usageTodayUtc,
-      freeSignedRelease: true,
+      ...(PHONE_PROVIDERS.revyl.canStart(env) ? { freeSignedRelease: true as const } : {}),
       ...(chat && CLOUD_PHONE_CHAT_ID_PATTERN.test(chat) ? { chatUse: await chatUseOf(env, userId, chat, context.rows, now) } : {}),
     } satisfies CloudPhoneState);
   }
@@ -2600,13 +2601,10 @@ async function deviceBuildAllowance(
     const perConsumerSeconds = Math.floor((minutesLeft * 60) / concurrentConsumers);
     return { concurrentConsumers, reservedBuildMins, perConsumerSeconds };
   };
-  let budget = await computeBudget();
-  // A missed final poll can tie up the last minutes even after the reservation expires,
-  // when revylSpentMicros still counts the job as running. Check once before refusing.
-  if (budget.perConsumerSeconds < 60) {
-    const freed = await reconcileActiveRevylBuild(env, userId, now, onEnded).catch(() => false);
-    if (freed) budget = await computeBudget();
-  }
+  // A build that ended with nobody following it still holds all it was granted: settled first, so the next one gets
+  // its full time. One database read when no build is open.
+  await reconcileActiveRevylBuild(env, userId, now, onEnded).catch(() => false);
+  const budget = await computeBudget();
   if (budget.perConsumerSeconds < 60) {
     if (budget.reservedBuildMins > 0) return { refusal: buildRunning() };
     logCloud("cloud.phone_revyl_limit", { userId, plan, deviceBuild: true, concurrentConsumers: budget.concurrentConsumers });
@@ -3071,6 +3069,28 @@ async function reconcileStartReservations(env: CloudEnv, now: number): Promise<v
   }
 }
 
+/**
+ * TestFlight builds whose App Store Connect key is still at Revyl: normally
+ * the app that follows a build sees it end and the key goes then, but an app
+ * that closed asks nothing. Here Revyl is asked, so the key leaves (and the
+ * end is reported) within a check of the build's end, and a delete that
+ * failed is tried again. A few accounts a run, picked at random so one that
+ * keeps failing never holds up the rest.
+ */
+async function endUnfollowedReleases(env: CloudEnv, now: number): Promise<void> {
+  const rows = await env.DB.prepare("select user_id from cloud_phone_builds where secret_ref is not null group by user_id order by random() limit 20").all<{ user_id: string }>();
+  for (const { user_id: userId } of rows.results ?? []) {
+    if (isDeletedAccountKey(userId)) continue;
+    try {
+      await reconcileActiveRevylBuild(env, userId, now, (end, job) => captureBuildEnd(env, userId, end, job, now));
+      const workspace = await knownWorkspace(env, userId);
+      if (workspace) await dropEndedReleaseSecrets(env, workspace);
+    } catch (error) {
+      reportCloudFailure("cloud.phone_release_check_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
+    }
+  }
+}
+
 export async function runPhoneChecks(env: CloudEnv, now: number): Promise<void> {
   if (!anyProviderKey(env)) return;
   await reconcileStartReservations(env, now);
@@ -3128,6 +3148,7 @@ export async function runPhoneChecks(env: CloudEnv, now: number): Promise<void> 
     }
   }
 
+  await endUnfollowedReleases(env, now);
   await drainPendingLabelDeletes(env, now);
   await env.DB.prepare("delete from cloud_nomac_deliveries where received_at < ?").bind(now - DELIVERY_KEEP_MS).run();
 }

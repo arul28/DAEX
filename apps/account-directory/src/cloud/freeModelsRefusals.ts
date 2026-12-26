@@ -101,9 +101,9 @@ export const FLEET_DAY_USED_MESSAGE = "DAEX has given out all of today's free us
 /** The same for a viewer in the UK or Australia, where every model runs on that key, so there is no DeepSeek or GLM to switch to. */
 export const FLEET_DAY_USED_ALL_MODELS_MESSAGE = "DAEX has given out all of today's free use of this model. It comes back at midnight UTC. Until then, switch to an OpenCode Zen free model or your own provider.";
 /** `free_models_connect_github` where every model runs on DAEX's own key, so there is no DeepSeek or GLM to switch to. */
-export const CONNECT_GITHUB_ALL_MODELS_MESSAGE = "You've used the smaller daily limit for these models. It resets at midnight UTC. To raise it, connect a GitHub account at least 30 days old in Settings. You can also add a card in Settings (no charge). Or switch to an OpenCode Zen free model or your own provider.";
+export const CONNECT_GITHUB_ALL_MODELS_MESSAGE = "You've used the smaller daily limit for these models. It resets at midnight UTC. To raise it, connect a GitHub account at least 30 days old in Settings. Or switch to an OpenCode Zen free model or your own provider.";
 /** Too many unverified accounts or calls on one network (`unverifiedLimit`). */
-export const NETWORK_LIMIT_MESSAGE = "This network has reached its limit for unverified accounts. To keep using this model, connect a GitHub account at least 30 days old in Settings. You can also add a card in Settings (no charge). Or switch to an OpenCode Zen free model or your own provider.";
+export const NETWORK_LIMIT_MESSAGE = "This network has reached its limit for unverified accounts. To keep using this model, connect a GitHub account at least 30 days old in Settings. Or switch to an OpenCode Zen free model or your own provider.";
 /** The turn's own ad request is still with Gravity: its answer decides a `free_models_no_ads`. */
 export const AD_CHECK_MESSAGE = "Checking for an ad to pay for this model.";
 export const AD_CHECK_WAIT_SECONDS = 3;

@@ -169,7 +169,7 @@ Name an app with `daex expo skills apps/mobile --text` or `--path`.
 
 Run `"$DAEX_CLI_PATH" expo plan ship --ask --text` first; confirm before
 upload. Use `daex apple release` (Mac or `--machine "<Mac>"`) or
-`daex apple release --machine cloud` (Free & paid, no credits, monthly build
+`daex apple release --machine cloud --upload` (Free & paid, no credits, monthly build
 limit; default team enabled for DAEX Cloud). See **daex-asc**.
 
 ## Optional: Expo's hosted services

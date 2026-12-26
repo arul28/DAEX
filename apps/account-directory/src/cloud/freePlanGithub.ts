@@ -586,7 +586,11 @@ async function settle(env: CloudEnv, account: AccountRow, ctx: Ctx): Promise<boo
   // Exempt accounts still claim old enough identities, but keep their credits
   // if a claim isn't possible. An explicit block above or below still wins.
   const exempt = account.free_github_exempt === 1;
-  const unavailable = (reason: "github_used" | "github_checking") => applyHold(env, account, exempt ? null : reason, ctx);
+  const unavailable = async (reason: "github_used" | "github_checking"): Promise<boolean> => {
+    // GitHub not answering takes nothing from an account that was already let in without it.
+    if (reason === "github_checking" && account.unverified_admitted_at != null && account.free_github_hold == null) return false;
+    return applyHold(env, account, exempt ? null : reason, ctx);
+  };
   if (facts.grant_state === "active" && facts.github_user_id != null) {
     if (facts.holder != null && facts.holder !== account.user_id) return unavailable("github_used");
     let createdAt: number | null | "disconnected" = facts.github_created_at;

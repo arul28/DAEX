@@ -53,6 +53,7 @@ import {
 } from "../../../shared/applePlan";
 import { isPlaceholderBundleId, type AscAppRecordLookup, type AscSigningQuestion } from "../appStoreConnect/ascAppRecordLookup";
 import { BRAND } from "../../../shared/brand";
+import { CLOUD_BUILD_CONFIGURATION } from "../../../shared/cloudPhone";
 import { quotePrintedWord } from "../../../shared/shell";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { isPathInside } from "../shared/pathCompare";
@@ -2140,7 +2141,9 @@ export function resolveMobilePlan(input: {
   // Old probes only report Kind B, which cannot establish Free release support.
   const cloudBuilder = (input.eligibility?.capabilities.signedRelease.eligible
     ?? (facts.cloudIphone.planRulesId === "paid" && facts.cloudIphone.kindB === "ok"))
-    && cloudIphoneSupportsAppPlatform(facts.app);
+    && cloudIphoneSupportsAppPlatform(facts.app)
+    // The cloud refuses a configuration name its build command can't carry ("App Store"): a Mac builds it.
+    && (!input.build?.configuration || CLOUD_BUILD_CONFIGURATION.test(input.build.configuration));
   const caveats = [...capsCaveats, "Confirm the app, signing team and TestFlight upload before running release."];
   if (blocked) caveats.unshift("Not while any readiness line is open: nothing uploads until every line is ok.");
   if (releaseBuild.length) {
@@ -2188,7 +2191,13 @@ export function resolveMobilePlan(input: {
       const local = destination.id === "release-local-mac";
       const billedMac = local && cloudMacHost;
       const keyUnavailable = (cloud || billedMac) && keyOff
-        ? { unavailable: "Key unavailable", setup: [
+        ? { unavailable: "Key unavailable", setup: facts.asc.storage === "device" ? [
+          "Your App Store Connect key is only on this computer.",
+          `Sign in to ${BRAND.NAME}.`,
+          "Open Settings › Integrations.",
+          "Reconnect App Store Connect.",
+          "Then ask me again.",
+        ] : [
           `App Store Connect is off for ${BRAND.CLOUD_NAME}.`,
           "Open Settings › Integrations.",
           "Choose App Store Connect › Computers.",

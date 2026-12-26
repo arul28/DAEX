@@ -97,7 +97,7 @@ export async function unverifiedLimit(
   }
   // A fresh network cannot undo a prior restriction or a recent global trip.
   const soft = week > CROWDED_NETWORK_ACCOUNTS || (kind === "cloud_create" && !hard && await tightUnverifiedCreates(env, account.user_id, now));
-  return { soft, refusal: hard ? fail("unverified_ip_rate_limited", "This network has reached its limit for unverified accounts. To continue, connect a GitHub account at least 30 days old in Settings. You can also add a card in Settings (no charge).", 429) : null };
+  return { soft, refusal: hard ? fail("unverified_ip_rate_limited", "This network has reached its limit for unverified accounts. To continue, connect a GitHub account at least 30 days old in Settings.", 429) : null };
 }
 
 /**

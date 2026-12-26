@@ -432,6 +432,9 @@ export function cloudReleaseTeamRefusal(status: unknown, projectKeys: readonly s
     return `${BRAND.NAME} couldn't confirm your App Store Connect connection and teams on this computer, so nothing was uploaded. `
       + `Connect it (${BRAND.CLI} integrations connect appstore), or release on a Mac with --machine "<Mac>".`;
   }
+  if (record.storage === "device") {
+    return `Your App Store Connect key is saved only on this computer, so ${BRAND.CLOUD_NAME} can't use it. Sign in to ${BRAND.NAME}, then reconnect it (${BRAND.CLI} integrations connect appstore). Nothing was uploaded.`;
+  }
   if (!appStoreConnectAllowsCloud(record)) {
     return `Your App Store Connect key isn't available on ${BRAND.CLOUD_NAME}. Check Settings › Integrations › App Store Connect › Computers. Nothing was uploaded.`;
   }
