@@ -176,9 +176,9 @@ old refresh token.
 
 The phone works through its paired computer with the optional
 `cto.startLinearMobileOAuth`, `cto.completeLinearMobileOAuth`,
-`cto.setLinearToken` and `cto.clearLinearToken`. No paired device may send a pasted
-token (`setLinearToken`); the person's own phone or browser may disconnect
-(`controllerAllowed`). Worker-bounce OAuth: the computer makes the PKCE session with the
+`cto.setLinearToken` and `cto.clearLinearToken`. Only the person's own phone or
+browser may save a key or disconnect (`controllerAllowed`), never another desktop
+or a lane-share guest. Worker-bounce OAuth: the computer makes the PKCE session with the
 webhook relay's `/linear/oauth/callback` as redirect; the phone opens it in an
 `ASWebAuthenticationSession`, the relay forwards the code to
 `daex://linear-oauth`, and the computer exchanges and stores it. Verifier and
@@ -212,15 +212,15 @@ redirect address on file with Linear:
   tab from DAEX, so a closed tab waits until Cancel or the 5-minute limit. A
   reload of the DAEX tab ends the sign-in: the return page then says to start
   again.
-- A computer with an older DAEX has no `cto.startLinearWebOAuth`; the click says
-  to update it.
+- A computer with an older DAEX has no `cto.startLinearWebOAuth`, or keeps
+  `cto.setLinearToken` for itself: that choice is dimmed and says to update it.
 - Disconnect sends `cto.clearLinearToken` to the same computer and answers with
   the status as it is then (a token from the environment still connects). It ends
   the sign-ins that wait: this browser drops its own, and the computer refuses each
   one that started before the disconnect (`getDisconnects()`), from any window,
   phone or browser. A sign-in that waits on another computer is not ended.
-- The API key form stays off, because `cto.setLinearToken` is for the computer
-  itself. Adding the agent to a workspace has no worker bounce, so it needs the
+- The API key goes to the same computer (`cto.setLinearToken`), which checks and
+  keeps it; the browser keeps no copy. Adding the agent to a workspace has no worker bounce, so it needs the
   desktop app.
 - Another origin than the two listed ones (a local build) gets no browser sign-in.
 
