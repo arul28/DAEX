@@ -1,5 +1,6 @@
 import type { AgentChatEvent, AgentChatEventMetadata, AgentChatProvider } from "../../../shared/types/chat";
 import { ctoTurnReadsNewMessage } from "./ctoQuietTurn";
+import { commandIsOnlyLeadStatus } from "./readOnlyShellCommand";
 
 /** What a Lead's background wake turn has done so far, for `daex chat no-reply`. */
 export type LeadWakeTurn = {
@@ -51,12 +52,9 @@ function asLeadInternalEvent(event: AgentChatEvent): AgentChatEvent {
 }
 
 /**
- * The Lead's own words to DAEX (the no-reply itself, its status line): their end is no news. Alone in the command, save
- * for a `cd` before and a redirect: what else runs with them ("… no-reply && npm test", "npm test $(… no-reply)") is work.
+ * A command or a helper starts or ends. True when one ended that this turn waited for. The Lead's own words to DAEX (the
+ * no-reply itself, its status line) are none, when they are all the command does.
  */
-const LEAD_HOUSEKEEPING_COMMAND = /^(?!.*(?:\$\(|`|[<>]\())(?:[^;&|\n]*\bcd\s[^;&|\n]*&&)?[^;&|\n]*\bchat\s+(?:no-reply|note)\b(?:[^;&|\n]|>&)*$/i;
-
-/** A command or a helper starts or ends. True when one ended that this turn waited for. */
 function leadWorkEnded(wake: LeadWakeTurn, event: AgentChatEvent): boolean {
   const key = event.type === "command"
     ? event.logicalItemId ?? event.itemId
@@ -65,7 +63,7 @@ function leadWorkEnded(wake: LeadWakeTurn, event: AgentChatEvent): boolean {
       : null;
   if (!key) return false;
   if (event.type === "subagent_started" || (event.type === "command" && event.status === "running")) {
-    if (event.type === "command" && LEAD_HOUSEKEEPING_COMMAND.test(event.command)) {
+    if (event.type === "command" && commandIsOnlyLeadStatus(event.command)) {
       wake.housekeeping.add(key);
       // Its first events may have come without the text.
       wake.runningWork.delete(key);

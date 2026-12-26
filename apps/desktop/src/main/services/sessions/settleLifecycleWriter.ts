@@ -74,7 +74,7 @@ export type SettleLifecycleWriter = {
     sessionIds: readonly string[];
     extraSet?: Partial<Record<SettleExtraColumn, SqlValue>>;
     guard?: string;
-  }) => void;
+  }) => number;
   readRevision: (sessionId: string) => number;
   /** The in-flight settle windows. See `settlingStateRegistry.ts`. */
   settling: SettlingStateRegistry;
@@ -232,6 +232,8 @@ export function createSettleLifecycleWriter(db: AdeDb): SettleLifecycleWriter {
    * ANDed onto the id match; it takes no parameters, and only `settleMany` uses
    * one (its "still unsettled" check, which another ADE process could otherwise
    * invalidate between the select and the update).
+   *
+   * Answers how many rows took the tuple.
    */
   const settling = new SettlingStateRegistry();
 
@@ -300,13 +302,13 @@ export function createSettleLifecycleWriter(db: AdeDb): SettleLifecycleWriter {
     sessionIds: readonly string[];
     extraSet?: Partial<Record<SettleExtraColumn, SqlValue>>;
     guard?: string;
-  }): void => {
+  }): number => {
     const ids = args.sessionIds.map((id) => id.trim()).filter(Boolean);
-    if (!ids.length) return;
+    if (!ids.length) return 0;
 
     const { swallowed, normal } = partitionForSettlingWindow(args.intent, ids);
     writeExtraColumnsOnly(swallowed, args.extraSet);
-    if (!normal.length) return;
+    if (!normal.length) return 0;
 
     const tuple = settleTupleAssignment(args.intent);
     const extraEntries = Object.entries(args.extraSet ?? {}) as Array<[SettleExtraColumn, SqlValue]>;
@@ -332,7 +334,7 @@ export function createSettleLifecycleWriter(db: AdeDb): SettleLifecycleWriter {
     // direction anyway (a spent revision costs a re-taken settle; a missed one
     // accepts a stale decision), and step 2's swallow rule is what keeps a
     // session's own idle output from invalidating its settle.
-    if (changed <= 0) return;
+    if (changed <= 0) return 0;
     // Immediately adjacent, with no `await` between, and `bumpLifecycleRevisions`
     // cannot throw. `AdeDb` exposes no transaction helper and an explicit BEGIN
     // here could nest inside a caller's, so adjacency is what orders them: within
@@ -341,6 +343,7 @@ export function createSettleLifecycleWriter(db: AdeDb): SettleLifecycleWriter {
     // observe the pair mid-flight; that window is microseconds and closing it
     // needs a transaction helper `AdeDb` does not have.
     bumpLifecycleRevisions(normal);
+    return changed;
   };
 
 

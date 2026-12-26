@@ -23,6 +23,7 @@ import {
   stepCtoQuietTurn,
 } from "./ctoQuietTurn";
 import { leadWakeEndsQuiet, newLeadWakeTurn, stepLeadWakeTurn } from "./leadQuietTurn";
+import { commandIsOnlyLeadStatus } from "./readOnlyShellCommand";
 import { assistantReactionPartId, type AgentChatEvent } from "../../../shared/types/chat";
 
 describe("the CTO's untold reactions", () => {
@@ -199,6 +200,37 @@ describe("silent reaction wakes", () => {
 });
 
 describe("a Lead's no-reply", () => {
+  // The end of any other command is news, so a doubt is a "no": news must not stay hidden.
+  it.each([
+    ["daex chat no-reply", true],
+    ["ade chat note 'npm test && done'", true],
+    ['"$DAEX_CLI_PATH" chat note "Tests pass"', true],
+    ['cd "/a b" && "$ADE_CLI_PATH" chat note "Waiting" --session "$DAEX_CHAT_SESSION_ID" && daex chat no-reply', true],
+    ["/bin/bash -lc 'cd repo && daex chat no-reply'", true],
+    ['cd repo && npm test -- -t "chat note"', false],
+    ["npm test -- chat no-reply", false],
+    ["cd repo && ./daex chat note x", false],
+    ["cd repo", false],
+    ["cd a && cd b && daex chat no-reply", false],
+    ["daex chat no-reply && npm test", false],
+    ["npm test; daex chat no-reply", false],
+    ["daex chat no-reply\nnpm test", false],
+    ["npm test || daex chat no-reply", false],
+    ["npm test | daex chat note x", false],
+    ["npm test & daex chat no-reply", false],
+    ["daex chat note x > out.txt", false],
+    ["npm test $(daex chat no-reply)", false],
+    ['daex chat note "$(npm test)"', false],
+    ["daex chat note `npm test`", false],
+    ["CI=1 daex chat no-reply", false],
+    ["daex chat send abc hello", false],
+    ["/bin/bash -lc 'daex chat note a'; npm test 'x'", false],
+    ["/bin/bash -lc 'npm test && daex chat no-reply'", false],
+    ["ssh box 'daex chat no-reply'", false],
+  ])("takes %j for the Lead's own status words only: %s", (text, isStatus) => {
+    expect(commandIsOnlyLeadStatus(text, "linux")).toBe(isStatus);
+  });
+
   it("shows what a Lead writes about news that came after its no-reply, and stays quiet without it", () => {
     const step = (wake: ReturnType<typeof newLeadWakeTurn>, event: Record<string, unknown>) => stepLeadWakeTurn(wake, event as any, "claude") as any;
     const command = (status: string, id = "npm test", text = id) => ({ type: "command", itemId: id, command: text, status, output: "", cwd: "/" });
@@ -222,9 +254,6 @@ describe("a Lead's no-reply", () => {
     expect(endsQuiet()).toBe(false);
 
     // The no-reply in one command with work: the end of that work is news. A lone "." stays hidden, one that opens a word does not get lost.
-    const substituted = newLeadWakeTurn();
-    step(substituted, command("running", "npm test $(daex chat no-reply)"));
-    expect(substituted.runningWork.size).toBe(1);
     const mixed = newLeadWakeTurn();
     step(mixed, command("running", "daex chat no-reply && npm test"));
     mixed.silent = true;
@@ -235,9 +264,9 @@ describe("a Lead's no-reply", () => {
     expect(step(mixed, { type: "text", text: "env is missing", messageId: "b" })).toEqual({ type: "text", text: ".env is missing", messageId: "b" });
     expect(step(mixed, { type: "text", text: "\n\n", messageId: "b" }).metadata?.leadInternal).toBeUndefined();
     const plainQuiet = newLeadWakeTurn();
-    step(plainQuiet, command("running", "cd /x && daex chat no-reply 2>&1"));
+    step(plainQuiet, command("running", "cd /x && daex chat no-reply"));
     plainQuiet.silent = true;
-    step(plainQuiet, command("completed", "cd /x && daex chat no-reply 2>&1"));
+    step(plainQuiet, command("completed", "cd /x && daex chat no-reply"));
     expect(plainQuiet.silent).toBe(true);
 
     // The same with no no-reply at all, unless the person asked to see every wake.

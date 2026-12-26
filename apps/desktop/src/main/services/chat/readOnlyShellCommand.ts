@@ -1143,3 +1143,35 @@ export function shellInvocationIsReadOnly(
   return shellCommandIsReadOnly(script, posix ? "bash" : "powershell", options, platform)
     && (platform !== "win32" || cmdLineIsReadOnly(script, options));
 }
+
+/**
+ * Whether a command, as a provider reports it, is nothing but a Lead's own
+ * `chat no-reply` or `chat note`: an optional `cd <path>` first, then one or
+ * more of them, all joined by `&&`. A shell wrapper (`/bin/zsh -lc '…'`, which
+ * Codex puts around every command) is opened. Any other operator, a
+ * redirection, a substitution, another program or a line that can't be read is
+ * a no.
+ */
+export function commandIsOnlyLeadStatus(command: string, platform: NodeJS.Platform = process.platform): boolean {
+  let script = command;
+  let dialect: ReadOnlyShellDialect = "bash";
+  const run = shellInvocation(command, platform === "win32" ? "powershell" : "bash", platform);
+  if (run) {
+    const flags = run.words.slice(0, -1).map((word) => word.text);
+    const inner = run.words.at(-1);
+    const posix = POSIX_SHELLS.has(run.shell);
+    if (!inner || inner.unsafe || !flags.length || !(posix ? posixShellRunsScript(flags) : powerShellRunsScript(flags))) return false;
+    script = inner.text;
+    dialect = posix ? "bash" : "powershell";
+  }
+  if (/[<>]/.test(script)) return false;
+  const segments = splitCommand(script, dialect) ?? [];
+  if (segments.some((words, index) => words.piped || words.joined !== (index ? "&&" : undefined))) return false;
+  const reports = segments[0]?.[0]?.text === "cd" && segments[0].length === 2 ? segments.slice(1) : segments;
+  return reports.length > 0 && reports.every((words) => {
+    const [cli, group, verb] = words;
+    if (programName(cli) !== "ade") return false;
+    if (cli!.text.startsWith("$") && (dialect === "bash" ? !posixShellRunsCli(cli!) : powerShellMayRunOther(words))) return false;
+    return group?.text === "chat" && (verb?.text === "no-reply" || verb?.text === "note");
+  });
+}

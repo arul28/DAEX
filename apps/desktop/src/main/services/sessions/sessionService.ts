@@ -1850,7 +1850,7 @@ export function createSessionService({
     }
     const hasOutcome = Object.prototype.hasOwnProperty.call(options, "outcome");
     const writeSettle = () => {
-      writeSettleLifecycle({
+      const written = writeSettleLifecycle({
         intent: {
           kind: "settle",
           settledAt: normalizeIsoTimestamp(options.settledAt) ?? new Date().toISOString(),
@@ -1865,7 +1865,7 @@ export function createSessionService({
         guard: SETTLE_GUARD,
         sessionIds: newlySettled,
       });
-      newlySettled = withoutLeads(newlySettled);
+      if (written < newlySettled.length) newlySettled = withoutLeads(newlySettled);
       if (!newlySettled.length) return;
       // The row's settle columns are wiped by the next turn, so this line is the
       // only record of what settled a chat.
@@ -2039,8 +2039,8 @@ export function createSessionService({
           commitGuardResult,
           commitGuard ? revisionBefore : undefined,
         );
-        // Another process made it a Lead since the check: its mark is ignored, and this is no settle.
-        if (leadIdsAmong([id]).size > 0) {
+        // Nothing settled: another process may have made it a Lead since the check.
+        if (!changed.length && leadIdsAmong([id]).size > 0) {
           outcome.aborted.push({ sessionId: id, reason: "lead" });
           return outcome;
         }

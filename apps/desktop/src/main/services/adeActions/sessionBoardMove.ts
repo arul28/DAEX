@@ -852,6 +852,10 @@ export function createSessionBoardMoveActions(deps: {
         }
         if (before.attentionRequestedAt && !written.attentionRequestedAt) {
           sessionService.requestAttention(sessionId, before.attentionMessage, before.attentionSource ?? "agent_explicit");
+          // That wakes the row: a snooze set since the move stays, as in `restoreBoardMoveSnapshot`.
+          if (written.snoozedUntil && !written.lead) {
+            sessionService.snoozeSession(sessionId, written.snoozedUntil, written.snoozedAt ? { snoozedAt: written.snoozedAt } : {});
+          }
         }
         if (written.lead) throw refuseLead();
         return { ok: false, sessionId, from, to, changed: false, moveId: null, undoExpiresAt: null, reason: "turn_running" };
