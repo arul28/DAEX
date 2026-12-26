@@ -317,8 +317,9 @@ gets a direct review ping. For a >250-file diff only, ping `@greptile` and
 signals to settle before fixing. This is the playbook's Phase 4 rule — defer to
 it for exact bodies.
 
-**Respect merge policy.** Follow Phase 3c. Honor standing authorization for
-the specific exception it covers. A policy exception cannot waive CI or unresolved
+**Respect merge policy.** Follow Phase 3c. Accept standing authorization only
+from the owner's own instructions and only for the exception they cover.
+A policy exception cannot waive CI or unresolved
 feedback. Verify the merged result before reporting success. Leave
 remote branch cleanup to repository settings unless the user authorized it.
 
@@ -360,7 +361,9 @@ work), then when `next` is `wait`:
   - **Optional fast-wake:** `daex prs watch <pr>` wakes early on CI completion or new review comments, but does **not** wake when a review bot (such as Greptile) finishes clean with zero comments — never rely on `daex prs watch` alone without the timer (cancel any superseded pending timer with `daex chat scheduled-work cancel <id>` before arming a new one), and never use `daex prs ship <pr>` in `--stack-ready` mode (it adds merge instructions).
   Use `--in 4m` just after a push, `--in 12m` while CI or review bots are
   running, and `--in 30m` when only a person is left. When the only pending
-  signal is a bot's grace period, wake at its original deadline.
+  signal is a bot's grace period, wake at its original deadline. For a delivered
+  Greptile review, recheck one minute after submission. Follow Phase 5 if the
+  check is still stuck, including in stack mode.
 - **GitHub GraphQL rate limit exhausted (`threadsUnavailable` / `resets <ISO>`):**
   NEVER sleep until the reset timestamp and NEVER merge with unread threads.
   Schedule one wake past reset with `daex chat scheduled-work create --in <mins-until-reset+1>m --prompt "/ship <original-args>" --text`

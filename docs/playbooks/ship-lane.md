@@ -1089,9 +1089,8 @@ asking again when it covers the missing code-owner approval on their
 own PR. Verify that they are the sole code owner, cannot approve the
 PR themselves and that all other rules pass. If an up-to-date branch
 is required, verify zero commits behind immediately before merging.
-This exception does
-not authorize a merge on its own. Never override
-failed or missing CI, an out-of-date requirement, unresolved
+This exception does not authorize a merge on its own. Never override
+failed or missing CI, a rule requiring the branch to be up to date, unresolved
 feedback, an active change request or missing proof. Repeat Phase 3c on
 the exact same head and keep `--match-head-commit`. Never arm persistent
 auto-merge or push a locally constructed merge commit.
@@ -1169,6 +1168,13 @@ the loop early. Once CI is registered, allow the active checks and
 reviews to settle. Keep the original 12-minute grace deadline for an
 unobserved bot. If it is the only pending signal, schedule the remaining
 time instead of restarting its grace period at every wake.
+
+If a delivered Greptile review is the only wait, recheck one minute
+after submission so inline comments have time to arrive. If the poll
+still waits on the same check after the normal 12-minute interval, inspect
+the latest check and base policy. If the check is stuck or the policy
+cannot be verified, report `blocked` with the check link, including in
+`--stack-ready` mode. A timer alone can never clear a check.
 
 ---
 
