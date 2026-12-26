@@ -42,7 +42,10 @@ final class ProtocolTests: XCTestCase {
         let lines = [
             #"{"type":"list-devices","id":"1"}"#,
             #"{"type":"capture-start","id":"2","udid":"U","fps":30,"scale":0.5}"#,
+            #"{"type":"capture-start","id":"2b","udid":"U","fps":60,"scale":1,"bitrateKbps":2500,"profile":"remote","codec":"hevc","maxLongEdge":1600}"#,
             #"{"type":"capture-stop","id":"3","udid":"U"}"#,
+            #"{"type":"capture-stop","id":"3b","udid":"U","profile":"remote"}"#,
+            #"{"type":"force-keyframe","id":"3c","udid":"U","profile":"remote"}"#,
             #"{"type":"touch","id":"4","udid":"U","phase":"end","x":1,"y":2}"#,
             #"{"type":"multi-touch","id":"5","udid":"U","phase":"move","x1":1,"y1":2,"x2":3,"y2":4}"#,
             #"{"type":"swipe","id":"18","udid":"U","startX":300,"startY":400,"endX":80,"endY":400,"durationMs":180,"space":"screen","checkEffect":true}"#,
@@ -132,12 +135,15 @@ final class ProtocolTests: XCTestCase {
     /// A remote viewer's cap reaches the encoder only if `capture-start` carries
     /// it; the field is optional so an older caller keeps the helper default.
     func testCaptureStartCarriesAnOptionalBitrateCap() {
-        guard case let .success(.captureStart(_, _, _, _, bitrateKbps)) = parse(
+        guard case let .success(.captureStart(_, _, _, _, bitrateKbps, profile, codec, maxLongEdge)) = parse(
             #"{"type":"capture-start","id":"1","udid":"U","bitrateKbps":2500}"#
         ) else { return XCTFail("Expected success") }
         XCTAssertEqual(bitrateKbps, 2500)
+        XCTAssertEqual(profile, .local)
+        XCTAssertNil(codec)
+        XCTAssertNil(maxLongEdge)
 
-        guard case let .success(.captureStart(_, _, _, _, absent)) = parse(
+        guard case let .success(.captureStart(_, _, _, _, absent, _, _, _)) = parse(
             #"{"type":"capture-start","id":"1","udid":"U"}"#
         ) else { return XCTFail("Expected success") }
         XCTAssertNil(absent)
@@ -145,10 +151,88 @@ final class ProtocolTests: XCTestCase {
 
     /// 0 lifts a running cap once the last remote viewer has left.
     func testCaptureStartAcceptsZeroToRemoveTheCap() {
-        guard case let .success(.captureStart(_, _, _, _, bitrateKbps)) = parse(
+        guard case let .success(.captureStart(_, _, _, _, bitrateKbps, _, _, _)) = parse(
             #"{"type":"capture-start","id":"1","udid":"U","bitrateKbps":0}"#
         ) else { return XCTFail("Expected success") }
         XCTAssertEqual(bitrateKbps, 0)
+    }
+
+    func testCaptureStartAndPostureParseIsolatedProfileAndAtomicOrientation() throws {
+        let remote = try command(
+            #"{"type":"capture-start","id":"r1","udid":"U","fps":60,"scale":0.75,"bitrateKbps":2500,"profile":"remote","codec":"hevc","maxLongEdge":1600}"#
+        )
+        guard case let .captureStart(_, _, fps, scale, bitrateKbps, profile, codec, maxLongEdge) = remote else {
+            return XCTFail("Expected captureStart")
+        }
+        XCTAssertEqual(fps, 60)
+        XCTAssertEqual(scale, 0.75)
+        XCTAssertEqual(bitrateKbps, 2500)
+        XCTAssertEqual(profile, .remote)
+        XCTAssertEqual(codec, "hevc")
+        XCTAssertEqual(maxLongEdge, 1600)
+
+        let idr = try command(#"{"type":"force-keyframe","id":"k1","udid":"U","profile":"remote"}"#)
+        XCTAssertEqual(idr, .forceKeyframe(id: "k1", udid: "U", profile: .remote))
+
+        let posture = try command(#"{"type":"posture","id":"p1","udid":"U","angle":180,"orientationValue":4}"#)
+        XCTAssertEqual(posture, .posture(id: "p1", udid: "U", pose: nil, angle: 180, orientationValue: 4))
+
+        guard case .failure(.invalid) = parse(#"{"type":"posture","id":"p2","udid":"U","angle":180,"orientationValue":9}"#) else {
+            return XCTFail("Out-of-range orientationValue must fail")
+        }
+        guard case .failure(.invalid) = parse(#"{"type":"capture-start","id":"r2","udid":"U","profile":"cloud"}"#) else {
+            return XCTFail("Unknown stream profile must fail")
+        }
+        guard case .failure(.invalid) = parse(#"{"type":"capture-start","id":"r3","udid":"U","codec":"vp9"}"#) else {
+            return XCTFail("Unknown video codec must fail")
+        }
+    }
+
+    func testParsesLiveHingeAndTouchWithoutAnId() throws {
+        let hinge = try command(#"{"type":"hinge-live","udid":"U","angle":124.5,"orientationValue":1,"pose":null}"#)
+        XCTAssertEqual(hinge, .hingeLive(id: "", udid: "U", angle: 124.5, orientationValue: 1, pose: nil))
+        XCTAssertTrue(hinge.isLiveInput)
+        // A pose is its own angle, and a sensor may read past an end.
+        XCTAssertEqual(
+            try command(#"{"type":"hinge-live","id":"h","udid":"U","angle":77,"pose":"book"}"#),
+            .hingeLive(id: "h", udid: "U", angle: 90, orientationValue: nil, pose: "book")
+        )
+        XCTAssertEqual(
+            try command(#"{"type":"hinge-live","udid":"U","angle":181.2}"#),
+            .hingeLive(id: "", udid: "U", angle: 180, orientationValue: nil, pose: nil)
+        )
+        // What DAEX sends for a turn alone.
+        XCTAssertEqual(
+            try command(#"{"type":"hinge-live","udid":"U","orientationValue":3}"#),
+            .hingeLive(id: "", udid: "U", angle: nil, orientationValue: 3, pose: nil)
+        )
+
+        let touch = try command(#"{"type":"touch-live","udid":"U","g":12,"p":"move","scr":3,"s":[[8.5,0.25,0.5],[16,0.25,1.4,0.5,0.75]]}"#)
+        XCTAssertEqual(touch, .touchLive(id: "", udid: "U", batch: LiveTouchBatch(
+            gesture: 12, phase: .move, screenID: 3,
+            samples: [
+                LiveTouchSample(atMs: 8.5, points: [CGPoint(x: 0.25, y: 0.5)]),
+                LiveTouchSample(atMs: 16, points: [CGPoint(x: 0.25, y: 1), CGPoint(x: 0.5, y: 0.75)]),
+            ]
+        )))
+        XCTAssertTrue(touch.isLiveInput)
+        _ = try command(#"{"type":"touch-live","udid":"U","g":12,"p":"cancel","s":[]}"#)
+        XCTAssertFalse(try command(#"{"type":"touch","id":"t","udid":"U","phase":"begin","x":1,"y":2}"#).isLiveInput)
+
+        // Nobody waits for an answer to a line without an id, so a bad one is
+        // dropped; with an id it is refused like any other command.
+        for body in [
+            #""type":"touch-live","udid":"U","g":1,"p":"begin","s":[]"#,
+            #""type":"touch-live","udid":"U","g":1,"p":"move","s":[[1,0.5]]"#,
+            #""type":"touch-live","udid":"U","g":1,"p":"move","s":[[-1,0.5,0.5]]"#,
+            #""type":"touch-live","udid":"U","g":1,"p":"hover","s":[[1,0.5,0.5]]"#,
+            #""type":"hinge-live","udid":"U","angle":90,"pose":"flat""#,
+            #""type":"hinge-live","udid":"U""#,
+            #""type":"hinge-live","udid":"U","angle":"wide","orientationValue":3"#,
+        ] {
+            guard case .failure(.unusable) = parse("{\(body)}") else { return XCTFail("\(body) must be dropped") }
+            guard case .failure(.invalid) = parse("{\(body),\"id\":\"x\"}") else { return XCTFail("\(body) must be refused") }
+        }
     }
 
     func testRejectsAnOutOfRangeBitrateCap() {
@@ -220,6 +304,9 @@ final class ProtocolTests: XCTestCase {
             JSONSerialization.jsonObject(with: Data(encoded.utf8)) as? [String: Any]
         )
         XCTAssertEqual(object["protocol"] as? Int, SimHelperProtocol.version)
+        // ADE sends live input only to a helper that says it takes it.
+        let capabilities = try XCTUnwrap(object["capabilities"] as? [String])
+        XCTAssertTrue(Set(["liveHinge", "liveTouch"]).isSubset(of: capabilities))
     }
 
     func testOkPayloadIsMergedNotNested() throws {

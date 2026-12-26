@@ -22,7 +22,11 @@ The one source of truth for `terminal_sessions` rows. Pure persistence: it
 spawns and streams nothing.
 
 - `mapRow()` normalizes `resumeMetadata` (`{ provider, targetKind, targetId, launch }` plus lineage; legacy `target` accepted) and derives `resumeCommand`.
-- `list` (200 newest by default; `settledLimit` caps settled rows), `get`, `create` (a `running` row), `updateMeta` (recomputes the resume command when its inputs change), `end` (nulls `pty_id`), `deleteSession` (emits `reason: "deleted"`).
+- `list` returns the 200 newest sessions by default. Work pages with `settledLimit` choose unsettled sessions by latest output (or start time if there is no output), then fill remaining space with up to `settledLimit` settled sessions. The combined page still displays newest starts first.
+- A full Work page can leave no room for settled sessions or omit some active sessions. For older rows, clients then request `workPage: {}` with `includeArchived: false` and `excludeSettledSubagents: true`. The host returns up to 200 summaries ordered by `(started_at, id)` descending. Pass the last wire row's `{ startedAt, id }` as `workPage.before`, even when that row was already on screen. The first page ranks activity, so its last row cannot serve as this cursor. Settlement, new output and deletion of the cursor row do not move the boundary.
+- Desktop and web load more as the list approaches the bottom or when the person chooses **Show older sessions**. Smaller projects use the settled cursor when only the settled portion filled. Normal refreshes still request only the first page. There is no cumulative page limit. Mixed history requires an updated host. If an older host repeats a page, clients stop the mixed walk and fall back to a settled cursor when available.
+- On iOS, **Show older sessions** pages the focused project and other selected machines. Remote machines use the existing roster protocol. The phone reads the newest 800 unarchived rows plus the exact IDs retained from older pages in the same project. Loading a page refreshes Work even when the replica already contains every row. Tool marks and turn start times use the same ordering as live roster updates. The shared-lane guest list and the archived list have separate limits.
+- `get`, `create` (a `running` row), `updateMeta` (recomputes the resume command when its inputs change), `end` (nulls `pty_id`), `deleteSession` (emits `reason: "deleted"`).
 - `reattach` resets a row to `running` for a resume, keeping identity, lane, transcript and metadata.
 - `reopen` (from any non-running status) and `repairStaleDetachOnActivity` (from `detached` only, called by the activity writers `setLastOutputPreview` / `touchSessionActivity`). See [Stale-detached repair](README.md#stale-detached-repair).
 - `reconcileStaleRunningSessions` takes live and known owner identities from the machine-local `runtime_processes` table: a crashed local owner's rows detach; an unknown owner (another machine) is kept. Fresh rows get a 2-minute grace (`STALE_RUNNING_SESSION_FRESH_ACTIVITY_GRACE_MS`).
@@ -153,7 +157,7 @@ module per source in `pty/turnSignals/`, all feeding `turnState.ts`) with phase 
 | Claude Code | `UserPromptSubmit` hook | `Stop` / `StopFailure` (background work while `SubagentStart` agents lack a `SubagentStop`) | `PermissionRequest` hook, `Notification` `permission_prompt` / `elicitation_dialog`, `Elicitation` |
 | Codex 0.167+ | OSC `7501;state=working`, or a launch that carries the prompt | `state=done`, or `idle` after working | `state=blocked` (`kind=permission`) |
 | Copilot 1.0.117 | `userPromptSubmitted` hook | `agentStop` (background work while `subagentStart` agents lack a `subagentStop`) | `permissionRequest` hook. Not yet seen live. |
-| Antigravity 1.5.x | OSC `7501;state=working` (DAEX sets `AGY_CLI_OSC7501=on`, since its PTY does not answer agy's `7501;?` probe) | `state=done`, `error` (failure), or `idle` | `state=blocked` (question or approval, not told apart). The words are the OSC 7501 proposal's, not yet seen live from agy; any other word keeps the heuristic. |
+| Antigravity 1.6.4 | OSC `7501;state=working` (DAEX sets `AGY_CLI_OSC7501=on`, since its PTY does not answer agy's `7501;?` probe) | `state=done`, `error` (failure), or `idle` | `state=blocked` with `kind=question`, `kind=permission` or `kind=auth`. `blocked` and `idle` were seen live, `kind=permission` was not; any other word keeps the heuristic. |
 | OpenCode 2.4 | `session.execution.started` for the TUI's session on DAEX's OpenCode server (`openCodeEventTurnSignal`; the listener is the terminal's server lease, so the lease's release on exit drops it) | `execution.succeeded`, `failed` (failure), `interrupted`; after a stream gap one `session.active()` read settles it | `permission.asked` (approval), `form.created` (question); the reply resumes working. A child session's ask is not counted. |
 | Droid 1.23 | OSC `7501;state=working:app=droid`, sent only after the PTY answers its startup `7501;?` probe within 150 ms (`VENDOR_OSC_TURN_CLIS`); no env switch | `state=done`, `error` (failure), `idle` | `state=blocked` with `kind=permission` or `kind=question` |
 | Pi 1.7 | OSC `7501;state=working` (pi-tui program status; DAEX sets `PI_PROGRAM_STATUS=1`) | `state=done`, `error`, `idle` | `state=blocked`: an extension dialog or login (Pi asks no tool approvals) |
@@ -182,10 +186,10 @@ would write itself. A launch carries those settings as data
 metadata); only a session saved with no resume metadata has them read off its
 saved line. No server value reaches the command line.
 
-Cursor's CLI (cursor-agent 2026.11.22 and 2026.12.04 send no OSC 7501), and any other CLI
+Cursor's CLI (cursor-agent 2026.11.22 to 2026.12.23 send no OSC 7501), and any other CLI
 without a row above, use the heuristic row. Cursor's plugin hooks
 (`beforeSubmitPrompt` / `stop` through `--plugin-dir`) are left out on
-purpose: cursor-agent 2026.11.22 and 2026.12.04 have only command and prompt hooks (no HTTP,
+purpose: cursor-agent 2026.11.22 to 2026.12.23 have only command and prompt hooks (no HTTP,
 no `async`), run a command hook through their shell transport (PowerShell on
 Windows) and wait for it, and `beforeSubmitPrompt` gates the prompt. Measured
 on Windows 11 (2026-11-29): bare PowerShell start 215 ms, DAEX's hook command
@@ -226,7 +230,7 @@ callers and never rejects; `classifyProcessRoles` gives each pid one role
 (Electron, `ade-runtime`, `ade-pty-host`, `provider-agent`, `shell`,
 `unknown`); with nothing active it skips `ps`. `ade.app.getResourceUsage`
 caches 900 ms and may reuse the last `ps` for 10–30 s while trees are far
-below pressure lines. Settings › Advanced › Service status asks `fresh: true`.
+below pressure lines. Settings › Repair & reset asks `fresh: true`.
 
 ### Send-or-continue (`sendToSession`)
 

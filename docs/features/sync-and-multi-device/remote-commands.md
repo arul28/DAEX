@@ -137,6 +137,9 @@ namespaces over the wire. Notable rules per family:
   chat service. Only `send` is queueable.
 - **`git.*`** — status, staging, commits, stash, sync, undo/redo, conflicts,
   branches. `git.pull` `mode` is `ff-only` (default), `rebase` or `merge`.
+  Remote stage and unstage batches reject an empty selection or a blank
+  or non-string entry before any file changes. Surrounding spaces in
+  nonblank filenames are significant.
   `git.resetToCommit` records `git_reset_<mode>` for undo.
 - **`files.writeTextAtomic`**, **`terminal.list` / `activeForChat`**,
   **`conflicts.*`**, **`rebase.*`**, **`history.listOperations`**.
@@ -150,10 +153,19 @@ namespaces over the wire. Notable rules per family:
   `setDraft` / `setAutoMerge`, `getMobileSnapshot`.
 - **`cto.*`** — session and identity, home machine, memory, archive, Linear
   reads and the phone's Linear OAuth pair (`startLinearMobileOAuth` /
-  `completeLinearMobileOAuth`). `cto.setLinearToken` / `clearLinearToken` are
-  not viewer-allowed. `cto.getAttention` is strictly read-only (never creates a
-  CTO session). See
+  `completeLinearMobileOAuth`; DAEX Web starts with `startLinearWebOAuth`).
+  `cto.clearLinearToken` is a connection write (below); `cto.setLinearToken` is
+  for this computer only.
+  `cto.getAttention` is strictly read-only (never creates a CTO session). See
   [Linear integration](../linear-integration/README.md#connecting-and-managing-from-mobile).
+- **Connection writes** — `cto.clearLinearToken`, `jira.connect`,
+  `jira.disconnect` and the `appStoreConnect.*` changes are `controllerAllowed`
+  and never queueable: a key must not wait in an outbox, and a late disconnect
+  could remove a newer connection. A desktop, a VPS and a lane-share guest get
+  `forbidden_command` on both ingresses. The brain keeps only a hash of the
+  arguments, in memory, so a Jira token reaches no log, answer or ledger. The
+  other `jira.*` reads are viewer-allowed; Jira issue writes are for this
+  computer only.
 - **`macDesktop.*`** — registered only with the Mac Desktop service
   (`hello_ok.features.macDesktopStream`). `getStatus` is viewer-allowed;
   `start`, `stop`, `takeControl` and input are controller-only. The holder id is
@@ -309,7 +321,13 @@ vault via `PUT /cloud/sign-ins/:id`). DAEX Cloud pins never reach `CommandCaller
   `work.stopRuntime`.
 - **The brain owns the CLI provider list**: a new provider needs
   `cliLaunch.ts` and the `parseCliProvider` allowlist together.
-- **`files.writeTextAtomic` runs no hooks.**
+- **`files.writeTextAtomic` runs no hooks.** Diff saves carry a lane ID,
+  text and the exact relative filename. For diff reads, patches and saves,
+  the web client sends `relPath` instead of `path` for names with outer
+  whitespace or a backslash. Older hosts require `path` and reject the
+  request before opening or writing a different file.
+  Never retry a rejected save with a normalized name. Successful saves
+  update the host search index even without a filesystem watcher.
 - **The phone can edit files** (`mobileReadOnly` gates nothing); external
   desktop file workspaces are never visible to mobile.
 - **Registered does not mean callable**: `requireService` throws on first call.
@@ -324,6 +342,14 @@ Only a paired owner controller gets the `machineDesktop` hello feature.
 On iPhone, tap a connected computer in Machines to choose its desktop.
 Simulators, emulators, App Control and development browser tabs stay with
 their chat.
+
+A browser tab or an App Control app opens as live video
+(`workTools.browserStreamTicket`, `appControl.streamTicket`), with input on the
+same socket after a control grant. See
+[Live video and input](../computer-use/app-control.md#live-video-and-input).
+While the video plays, `workTools.readBrowserTabFrame` with `live: true` reads
+only the tab's metadata and keeps its viewport. The rest of this section is
+the fallback.
 
 The browser viewer sends the timestamp of its last decoded frame as
 `ifNoneMatchCapturedAt` on `workTools.readBrowserTabFrame`. A matching

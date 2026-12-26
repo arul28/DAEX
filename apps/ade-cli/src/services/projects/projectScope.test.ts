@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { markActiveHostProjectOpen } from "./projectCatalog";
+import { normalizeProjectRootPath } from "./projectRoots";
 import { ProjectRegistry } from "./projectRegistry";
 import { FAILED_SCOPE_BACKOFF_MAX_MS, ProjectScopeRegistry, SyncHostRoleBlockedError } from "./projectScope";
 import { PROJECT_OPEN_STRIKES_FILE, ProjectOpenStrikes } from "./projectOpenStrikes";
@@ -36,6 +37,11 @@ function createRegistry() {
   fs.mkdirSync(firstProjectRoot, { recursive: true });
   fs.mkdirSync(secondProjectRoot, { recursive: true });
 
+  // Registration creates project state. Refuse an alias to a real project
+  // before registration, and only ever move the directories we created.
+  for (const dir of [firstProjectRoot, secondProjectRoot]) {
+    expect(normalizeProjectRootPath(dir)).toBe(fs.realpathSync.native(dir));
+  }
   const registry = new ProjectRegistry({
     adeDir: path.join(root, "home"),
     projectsPath: path.join(root, "home", "projects.json"),
@@ -49,6 +55,9 @@ function createRegistry() {
 
   return {
     registry,
+    projectsRoot,
+    firstProjectRoot,
+    secondProjectRoot,
     first: registry.add(firstProjectRoot),
     second: registry.add(secondProjectRoot),
   };
@@ -131,8 +140,7 @@ describe("ProjectScopeRegistry", () => {
   });
 
   it("keeps inactive recent projects cold after starting an explicit system host", async () => {
-    const { registry, first, second } = createRegistry();
-    const projectsRoot = path.dirname(first.rootPath);
+    const { registry, first, second, projectsRoot } = createRegistry();
     const thirdProjectRoot = path.join(projectsRoot, "third");
     const healthProbeRoot = path.join(projectsRoot, "health-probe");
     fs.mkdirSync(thirdProjectRoot, { recursive: true });
@@ -228,7 +236,7 @@ describe("ProjectScopeRegistry", () => {
   });
 
   it("passes over a recent project whose folder is gone or that is refused as too slow, and hosts without one when none is left", async () => {
-    const { registry, first, second } = createRegistry();
+    const { registry, first, second, firstProjectRoot, secondProjectRoot } = createRegistry();
     const file = JSON.parse(fs.readFileSync(registry.path, "utf8")) as {
       projects: Array<{ projectId: string; lastOpenedAt: number; addedAt: number }>;
     };
@@ -239,7 +247,7 @@ describe("ProjectScopeRegistry", () => {
     }));
     fs.writeFileSync(registry.path, JSON.stringify(file, null, 2));
     // The newest project's folder went with a restart (a scratch project in /tmp).
-    fs.rmSync(first.rootPath, { recursive: true, force: true });
+    fs.renameSync(firstProjectRoot, `${firstProjectRoot}-moved`);
     const syncRuntime = {
       enabled: true,
       hostStartupEnabled: true,
@@ -259,7 +267,7 @@ describe("ProjectScopeRegistry", () => {
 
     // With every recent folder gone there is no project to host with: null, so
     // the caller hosts machine-level sync instead of retrying a missing folder.
-    fs.rmSync(second.rootPath, { recursive: true, force: true });
+    fs.renameSync(secondProjectRoot, `${secondProjectRoot}-moved`);
     createAdeRuntimeMock.mockClear();
     const emptyRegistry = new ProjectScopeRegistry(registry, { syncRuntime });
     await expect(emptyRegistry.resolveActiveSyncHost()).resolves.toBeNull();
@@ -433,8 +441,8 @@ describe("ProjectScopeRegistry", () => {
   });
 
   it("coalesces a queued A -> B -> C selection before booting the superseded target", async () => {
-    const { registry, first, second } = createRegistry();
-    const thirdRoot = path.join(path.dirname(first.rootPath), "third-concurrent");
+    const { registry, first, second, projectsRoot } = createRegistry();
+    const thirdRoot = path.join(projectsRoot, "third-concurrent");
     fs.mkdirSync(thirdRoot, { recursive: true });
     const third = registry.add(thirdRoot);
     const thirdRuntime = deferred<any>();
@@ -484,8 +492,8 @@ describe("ProjectScopeRegistry", () => {
   it("does not let a never-resolving obsolete cold boot delay the newest host", async () => {
     vi.useFakeTimers();
     try {
-      const { registry, first, second } = createRegistry();
-      const thirdRoot = path.join(path.dirname(first.rootPath), "third-after-stuck-boot");
+      const { registry, first, second, projectsRoot } = createRegistry();
+      const thirdRoot = path.join(projectsRoot, "third-after-stuck-boot");
       fs.mkdirSync(thirdRoot, { recursive: true });
       const third = registry.add(thirdRoot);
       const stuckSecondRuntime = deferred<any>();
@@ -634,8 +642,8 @@ describe("ProjectScopeRegistry", () => {
   it("times out a stuck activation, rolls back, and releases the mutation tail", async () => {
     vi.useFakeTimers();
     try {
-      const { registry, first, second } = createRegistry();
-      const thirdRoot = path.join(path.dirname(first.rootPath), "third-after-stuck-activation");
+      const { registry, first, second, projectsRoot } = createRegistry();
+      const thirdRoot = path.join(projectsRoot, "third-after-stuck-activation");
       fs.mkdirSync(thirdRoot, { recursive: true });
       const third = registry.add(thirdRoot);
       const stuckActivation = deferred<void>();

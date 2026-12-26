@@ -1,21 +1,19 @@
+import { RANK_TIER_BODY, searchResultTier, titleRankTier } from "../../../shared/searchTitleRank";
+export * from "../../../shared/searchTitleRank";
 import type { SearchMatchRange } from "../../../shared/types/search";
 import type { ParsedSearchQuery } from "./searchQueryParser";
 
 /**
  * Deterministic ranking, exactly specifiable:
- *   exact-title match > title prefix > title substring > FTS5 BM25 body match.
+ *   exact-title match > whole word > title prefix > title substring > FTS5 BM25 body match.
  * Ties break by updatedAt desc, then docId asc. No fuzzy scoring: the same
  * query over the same corpus always produces the same ordering.
  */
 
-export const RANK_TIER_TITLE_EXACT = 5;
-export const RANK_TIER_TITLE_WHOLE_WORD = 4;
-export const RANK_TIER_TITLE_PREFIX = 3;
-export const RANK_TIER_TITLE_SUBSTRING = 2;
-export const RANK_TIER_BODY = 1;
-
 export type RankableCandidate = {
   docId: string;
+  kind?: string;
+  title?: string;
   /**
    * Title used for the ranking tiers. Session/PR/commit/branch docs carry
    * their real title here; message/chunk docs carry "" so they rank body-only
@@ -32,29 +30,22 @@ export function rankQueryText(parsed: ParsedSearchQuery): string {
   return [...parsed.terms, ...parsed.phrases].join(" ").trim().toLowerCase();
 }
 
-const WORD_CHAR = /[\p{L}\p{N}_]/u;
-
-/** Whether `query` occurs in `title` with no letter or digit touching either end. */
-function containsWholeWord(title: string, query: string): boolean {
-  let from = title.indexOf(query);
-  while (from !== -1) {
-    // Two code units are enough to hold the neighbor even when it is a surrogate pair.
-    const before = Array.from(title.slice(Math.max(0, from - 2), from)).at(-1) ?? "";
-    const after = Array.from(title.slice(from + query.length, from + query.length + 2))[0] ?? "";
-    if (!WORD_CHAR.test(before) && !WORD_CHAR.test(after)) return true;
-    from = title.indexOf(query, from + 1);
-  }
-  return false;
+export function matchesAllTerms(haystack: string, parsed: ParsedSearchQuery): boolean {
+  const lower = haystack.toLowerCase();
+  return (
+    parsed.terms.every((term) => lower.includes(term.toLowerCase())) &&
+    parsed.phrases.every((phrase) => lower.includes(phrase.toLowerCase()))
+  );
 }
 
-export function titleRankTier(title: string, normalizedQuery: string): number {
-  if (!normalizedQuery) return RANK_TIER_BODY;
-  const normalizedTitle = title.trim().toLowerCase();
-  if (normalizedTitle === normalizedQuery) return RANK_TIER_TITLE_EXACT;
-  if (containsWholeWord(normalizedTitle, normalizedQuery)) return RANK_TIER_TITLE_WHOLE_WORD;
-  if (normalizedTitle.startsWith(normalizedQuery)) return RANK_TIER_TITLE_PREFIX;
-  if (normalizedTitle.includes(normalizedQuery)) return RANK_TIER_TITLE_SUBSTRING;
-  return RANK_TIER_BODY;
+export function substringRanges(text: string, needle: string): SearchMatchRange[] {
+  if (!needle) return [];
+  const folded = text.toLowerCase();
+  const term = needle.toLowerCase();
+  // Case folding can expand a character. Never apply shifted offsets to the original.
+  if (folded.length !== text.length || term.length !== needle.length) return [];
+  const idx = folded.indexOf(term);
+  return idx >= 0 ? [{ start: idx, end: idx + needle.length }] : [];
 }
 
 export function compareRanked(
@@ -78,12 +69,14 @@ export function rankCandidates<T extends RankableCandidate>(
 ): Array<T & { tier: number }> {
   const normalizedQuery = rankQueryText(parsed);
   return candidates
-    .map((candidate) => ({
-      ...candidate,
-      tier: candidate.rankTitle
-        ? titleRankTier(candidate.rankTitle, normalizedQuery)
-        : RANK_TIER_BODY
-    }))
+    .map((candidate) => {
+      let tier = titleRankTier(candidate.rankTitle, normalizedQuery);
+      if (candidate.kind === "pr" && candidate.title) {
+        // Promote an exact PR number before slicing a project's page.
+        tier = Math.max(tier, searchResultTier({ kind: "pr", title: candidate.title }, normalizedQuery));
+      }
+      return { ...candidate, tier };
+    })
     .sort(compareRanked);
 }
 

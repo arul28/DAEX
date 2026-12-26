@@ -104,7 +104,7 @@ export {
   type ActivityLabelSource,
   type ActivityPhase,
 } from "./activity/labels";
-export { parseToolIdentity, type ToolIdentity } from "./activity/toolIdentity";
+export { parseToolIdentity, type ToolIdentity, type ToolMcpSource } from "./activity/toolIdentity";
 
 export {
   adaptSdkClient,

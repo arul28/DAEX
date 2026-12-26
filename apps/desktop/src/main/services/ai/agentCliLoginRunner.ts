@@ -45,6 +45,7 @@ import {
 } from "../shared/cliLoginPty";
 import { BRAND } from "../../../shared/brand";
 import type { LoginSetAside } from "./agentCliLoginSetAside";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 /** How often the saved login is read while the CLI runs. */
 const VERIFY_POLL_MS = 2_000;
@@ -249,10 +250,6 @@ type LoginRecord = {
   poll: ReturnType<typeof setInterval> | null;
   cleanup: ReturnType<typeof setTimeout> | null;
 };
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function parseKimiRegion(value: unknown): KimiLoginRegion {
   if (value == null || value === "") return "global";

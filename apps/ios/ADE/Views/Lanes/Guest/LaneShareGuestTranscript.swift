@@ -116,7 +116,7 @@ struct LaneShareGuestTranscriptView: View {
       ScrollView {
         LazyVStack(alignment: .leading, spacing: 14) {
           if let notice = store.activeNotice {
-            ADESettingsNotice(message: notice.message, tone: .warn, dismiss: { store.dismissActiveNotice() })
+            ADESettingsNotice(message: StreamerMode.notice(notice.message), tone: .warn, dismiss: { store.dismissActiveNotice() })
           }
           if sessionId == nil {
             emptyChats

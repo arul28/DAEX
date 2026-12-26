@@ -92,7 +92,8 @@ the ring's idle samples: no accessibility walk and no model tokens.
   repeated group that itself repeats or alternates (`(a+)+`, `(a|ab)*`) are
   refused. Each text a check reads is cut to 1,000 characters, and a check's
   matching runs under a 25 ms budget (a `vm` timeout, which stops a runaway
-  backtrack); a pattern that runs past it ends the watch with
+  backtrack), with one second try of 100 ms, because a busy computer uses up
+  the first. A pattern that runs past both ends the watch with
   `pattern_too_slow`.
 - A fire carries which parts matched (`app`, `window_title`, `text`,
   `region`) and the motion summary, never the matched text.

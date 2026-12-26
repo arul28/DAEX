@@ -45,7 +45,8 @@ export function ScopeMenuShell<TMode extends string>({
   menuAriaLabel: string;
   segmentAriaLabel: string;
   modes: readonly ScopeModeOption<TMode>[];
-  activeMode: TMode;
+  /** Null while nothing is chosen yet: no mode is pressed. */
+  activeMode: TMode | null;
   onSelectMode: (mode: TMode) => void;
   inDialog?: boolean;
   children: ReactNode;

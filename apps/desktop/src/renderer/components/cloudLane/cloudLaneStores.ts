@@ -3,6 +3,7 @@ import { cloudLaneJobIsLive, type CloudLaneJobSnapshot, type CloudLaneWithoutCom
 import { savedChatsMachineKey } from "../../../shared/cloudSavedChats";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { useAdeCloudLaneComputers, useAdeCloudLaneForBinding } from "../../state/adeCloudLaneIndex";
+import { registerMovedCloudLaneLookup } from "../../state/cloudSavedChats";
 import { accountReadStamp, accountScopedCopy, isAccountReadCurrent } from "../../state/accountScopedStorage";
 import { cloudLaneLifeAvailable, listCloudLaneJobs, listCloudLanesWithoutComputer } from "./cloudLaneActions";
 
@@ -99,6 +100,34 @@ export function cloudLaneJobsNow(): ReadonlyMap<string, CloudLaneJobSnapshot> {
   return jobs;
 }
 
+/**
+ * The new machine key of a live or recently completed (`<= 2 min`) move job
+ * for a lane or its former computer, or null when none applies.
+ */
+export function movedCloudLaneMachineKeyFor(
+  match: { laneId?: string | null; fromInstanceId?: string | null; machineKey?: string | null },
+  now = Date.now(),
+): string | null {
+  const fromId = match.fromInstanceId?.trim().toLowerCase() ?? "";
+  const oldKey = match.machineKey?.trim().toLowerCase() ?? "";
+  let best: CloudLaneJobSnapshot | null = null;
+  for (const job of jobs.values()) {
+    if (job.kind !== "move" || !job.machineKey) continue;
+    const endedAt = Date.parse(job.endedAt ?? job.updatedAt);
+    const activeOrRecent = cloudLaneJobIsLive(job)
+      || (job.phase === "online" && Number.isFinite(endedAt) && now - endedAt <= FINISHED_JOB_VISIBLE_MS);
+    if (!activeOrRecent) continue;
+    const hitLane = Boolean(match.laneId && job.laneId === match.laneId);
+    const hitFrom = Boolean(fromId && job.fromInstanceId.trim().toLowerCase() === fromId);
+    if (!hitLane && !hitFrom) continue;
+    if (oldKey && job.machineKey.trim().toLowerCase() === oldKey) continue;
+    if (!best || job.updatedAt > best.updatedAt) best = job;
+  }
+  return best?.machineKey ?? null;
+}
+
+registerMovedCloudLaneLookup(movedCloudLaneMachineKeyFor);
+
 function subscribeJobs(listener: () => void): () => void {
   jobListeners.add(listener);
   startJobs();
@@ -158,15 +187,16 @@ export function cloudLaneJobFor(
  * goes to the account's queue while the job holds sends). The chat's own
  * binding finds its lane computer (the one it is on, or the one a move
  * started from); its lane id finds the lane's job while the binding names a
- * computer this window never reached, or one a move replaced.
+ * computer this window never reached, or one a move replaced. A scout's chat
+ * has neither: `instanceId` names its computer.
  */
-export function useChatCloudLaneJob(binding: OpenProjectBinding | null, laneId: string | null): CloudLaneJobSnapshot | null {
+export function useChatCloudLaneJob(binding: OpenProjectBinding | null, laneId: string | null, instanceId: string | null = null): CloudLaneJobSnapshot | null {
   const lane = useAdeCloudLaneForBinding(binding);
   const { computers } = useAdeCloudLaneComputers();
-  const onCloud = lane != null || (laneId != null && (binding?.kind === "remote" || computers.some((computer) => computer.laneId === laneId)));
+  const onCloud = instanceId != null || lane != null || (laneId != null && (binding?.kind === "remote" || computers.some((computer) => computer.laneId === laneId)));
   const all = useCloudLaneJobs(onCloud);
   if (!onCloud) return null;
-  return cloudLaneJobFor(all, { instanceId: lane?.instanceId ?? null, laneId: lane?.laneId ?? laneId });
+  return cloudLaneJobFor(all, { instanceId: instanceId ?? lane?.instanceId ?? null, laneId: lane?.laneId ?? laneId });
 }
 
 // ---------------------------------------------------------------------------

@@ -2,11 +2,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   AgentChatEventHistorySnapshot,
   AgentChatOpenBundleArgs,
+  AgentChatSessionSummary,
   AiSettingsStatus,
   OpenProjectBinding,
 } from "../../../shared/types";
+import type { ChatThreadComment } from "../../../shared/threadComments";
 import { adeCloudBinding } from "../../../shared/adeCloud/binding";
 import {
+  consumePendingOpenBundleSummary,
+  consumePendingOpenBundleThreadComments,
   readChatHistoryWithRemoteOpenBundle,
   resetOpenBundleUnsupportedPinsForTests,
 } from "./remoteChatOpenBundle";
@@ -55,10 +59,12 @@ describe("readChatHistoryWithRemoteOpenBundle", () => {
     invalidateAgentChatSlashCommandsCache();
   });
 
-  it("holds discovery reads until history returns, then fetches each omitted field once", async () => {
+  it("bundles projectConfig, summary, and threadComments in one RTT without stalling omitted discovery reads", async () => {
     const seededStatus = { providers: {} } as unknown as AiSettingsStatus;
     const seededConfig = { baseRef: "main" } as unknown as Awaited<ReturnType<typeof window.ade.projectConfig.get>>;
     const seededSlash = [{ name: "plan", description: "Plan", source: "sdk" as const }];
+    const seededSummary = { sessionId: "sess-1", title: "Cloud chat" } as unknown as AgentChatSessionSummary;
+    const seededComments = [{ id: "c-1", sessionId: "sess-1", body: "Check scene" }] as unknown as ChatThreadComment[];
 
     const aiGetStatus = vi.fn(async () => seededStatus);
     const projectConfigGet = vi.fn(async () => seededConfig);
@@ -76,6 +82,8 @@ describe("readChatHistoryWithRemoteOpenBundle", () => {
       await new Promise<void>((resolve) => { releaseBundle = resolve; });
       return {
         history: HISTORY,
+        ...(args.includeSummary ? { summary: seededSummary } : {}),
+        ...(args.includeThreadComments ? { threadComments: seededComments } : {}),
         ...(args.includeAiStatus ? { aiStatus: seededStatus } : {}),
         ...(args.includeProjectConfig ? { projectConfig: seededConfig } : {}),
         ...(args.includeSlashCommands ? { slashCommands: seededSlash } : {}),
@@ -100,28 +108,77 @@ describe("readChatHistoryWithRemoteOpenBundle", () => {
       { projectRoot: "/repo", sessionId: "sess-1" },
       { pin: REMOTE_PIN },
     );
+    const racingComments = consumePendingOpenBundleThreadComments("sess-1", REMOTE_PIN);
 
-    expect(aiGetStatus).not.toHaveBeenCalled();
+    // Bundled fields wait for openBundle; unbundled slow discovery reads run concurrently.
     expect(projectConfigGet).not.toHaveBeenCalled();
-    expect(slashCommands).not.toHaveBeenCalled();
+    expect(aiGetStatus).toHaveBeenCalledTimes(1);
+    expect(slashCommands).toHaveBeenCalledTimes(1);
     releaseBundle();
 
-    const [history, ai, cfg, slash] = await Promise.all([
+    const [history, ai, cfg, slash, commentsSeed, summarySeed] = await Promise.all([
       bundleCall,
       racingAi,
       racingConfig,
       racingSlash,
+      racingComments,
+      consumePendingOpenBundleSummary("sess-1", REMOTE_PIN),
     ]);
 
     expect(history).toEqual(HISTORY);
     expect(ai).toBe(seededStatus);
     expect(cfg).toBe(seededConfig);
     expect(slash).toEqual(seededSlash);
+    expect(commentsSeed).toEqual({ hit: true, comments: seededComments });
+    expect(summarySeed).toEqual({ hit: true, summary: seededSummary });
     expect(openBundle).toHaveBeenCalledTimes(1);
+    expect(openBundle).toHaveBeenCalledWith(expect.objectContaining({
+      includeLeadingMessage: true,
+      includeSummary: true,
+      includeProjectConfig: true,
+      includeThreadComments: true,
+      includeAiStatus: false,
+      includeSlashCommands: false,
+    }), REMOTE_PIN);
     expect(getEventHistory).not.toHaveBeenCalled();
-    expect(aiGetStatus).toHaveBeenCalledTimes(1);
-    expect(projectConfigGet).toHaveBeenCalledTimes(1);
-    expect(slashCommands).toHaveBeenCalledTimes(1);
+    expect(projectConfigGet).not.toHaveBeenCalled();
+  });
+
+  it("forwards afterOffset and historyGeneration through openBundle on warm delta resume and falls back when threadComments are omitted", async () => {
+    const resumedHistory: AgentChatEventHistorySnapshot = {
+      ...HISTORY,
+      resumedFromOffset: 4096,
+      tailEndOffset: 8192,
+      historyGeneration: 2,
+    };
+    const openBundle = vi.fn(async () => ({
+      history: resumedHistory,
+      // Simulate an older brain that does not return `threadComments`.
+    }));
+    const getEventHistory = vi.fn(async () => HISTORY);
+
+    const bundleCall = readChatHistoryWithRemoteOpenBundle({
+      api: { openBundle, getEventHistory },
+      chatPin: REMOTE_PIN,
+      sessionId: "sess-1",
+      projectRoot: "/repo",
+      maxEvents: 250,
+      maxBytes: 256_000,
+      resumeFrom: { offset: 4096, generation: 2 },
+    });
+    const commentsSeed = await consumePendingOpenBundleThreadComments("sess-1", REMOTE_PIN);
+    const history = await bundleCall;
+
+    expect(history).toEqual(resumedHistory);
+    expect(commentsSeed).toEqual({ hit: false });
+    expect(openBundle).toHaveBeenCalledWith(expect.objectContaining({
+      afterOffset: 4096,
+      historyGeneration: 2,
+      includeLeadingMessage: true,
+      includeSummary: true,
+      includeThreadComments: true,
+    }), REMOTE_PIN);
+    expect(getEventHistory).not.toHaveBeenCalled();
   });
 
   it("falls through to standalone RPCs when openBundle fails or omits a field", async () => {

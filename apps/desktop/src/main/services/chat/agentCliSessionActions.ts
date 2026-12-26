@@ -3,7 +3,7 @@ import type { Logger } from "../logging/logger";
 import type { createPtyService } from "../pty/ptyService";
 import type { createSessionService } from "../sessions/sessionService";
 import { providerFromTool } from "../../utils/terminalSessionSignals";
-import { DEFAULT_AGENT_CHAT_STOP_MODE, parseAgentChatStopMode, stopModeClearsQueue } from "../../../shared/chatStopModes";
+import { DEFAULT_AGENT_CHAT_STOP_MODE, parseAgentChatStopMode, stopModeClearsQueue, type AgentChatStopMode } from "../../../shared/chatStopModes";
 import { isChatToolType } from "../../../shared/sessionSpawnNesting";
 import {
   isTrackedAgentCliToolType,
@@ -87,6 +87,8 @@ export type AgentCliSessionActionDeps = {
   hasQueuedSends: (sessionId: string) => Promise<boolean>;
   /** The durable sends queued for this CLI, so Stop can clear them. */
   cancelQueuedSends: (sessionId: string) => Promise<number>;
+  /** The same once the project's drive answers, before any of them is typed. */
+  cancelQueuedSendsWhenDriveAnswers: (sessionId: string) => void;
   notifyParentOfCliChildSpawn: (terminalSessionId: string, options: { resumed: true }) => void;
   /** The provider account an id or email names, or null when there is none. */
   resolveAccount: (provider: string, requested: string) => { id: string; signedIn: boolean; label: string } | null;
@@ -280,6 +282,17 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
     const result = await pty.interruptAgentCli(sessionId);
     logger.info("agent_chat.cli_interrupt", { sessionId, mode, pressed: result.key, cancelledQueuedCount });
     return { mode, cancelledQueuedCount };
+  };
+
+  /** `interrupt` while the project's drive does not answer, on a terminal that runs here: the key now, the queue when it answers. */
+  const interruptWithoutDrive = async (sessionId: string, mode: AgentChatStopMode): Promise<{ stoppedTurn: boolean }> => {
+    const pty = requirePty();
+    if (!pty.interruptAgentCli) throw new Error(`This ${BRAND.NAME} runtime cannot interrupt a CLI session.`);
+    const pressed = pty.interruptAgentCli(sessionId);
+    if (stopModeClearsQueue(mode)) deps.cancelQueuedSendsWhenDriveAnswers(sessionId);
+    const result = await pressed;
+    logger.info("agent_chat.cli_interrupt", { sessionId, mode, pressed: result.key, withoutDrive: true });
+    return { stoppedTurn: result.interrupted };
   };
 
   const restartNow = async (
@@ -547,6 +560,7 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
     messageSession,
     steer,
     interrupt,
+    interruptWithoutDrive,
     restartSession,
     updateSession,
     switchAccount,

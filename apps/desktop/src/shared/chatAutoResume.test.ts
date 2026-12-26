@@ -195,6 +195,7 @@ describe("restart resume streak and hold", () => {
     ["waits for an open question", { ...base, awaitingUser: true }, "awaiting_user"],
     ["waits at the cap", { ...base, capped: true }, "capped"],
     ["leaves old work alone", { ...base, recent: false }, "stale"],
+    ["waits for the person on a free model", { ...base, freeModel: true }, "free_model"],
     ["leaves an archived chat alone", { ...base, archived: true, awaitingUser: true }, "archived"],
     ["respects the setting before the cap", { ...base, continueEnabled: false, capped: true }, "disabled"],
     ["names an open question before the setting", { ...base, continueEnabled: false, awaitingUser: true }, "awaiting_user"],

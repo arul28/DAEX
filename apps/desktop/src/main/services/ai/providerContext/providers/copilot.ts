@@ -51,6 +51,10 @@ export async function copilotItems(ctx: Ctx, preview: AdeChatContextPreview | nu
     { dir: path.join(home, "skills"), label: "User Copilot skills" },
     { dir: path.join(ctx.home, ".agents", "skills"), label: "User .agents skills" },
   ], { seen: seenSkills }));
+  // Runtime 1.0.129 loads this one after every other skill folder, and only in a folder it trusts.
+  items.push(...await skillItems(ctx, [
+    { dir: path.join(ctx.cwd, ".copilot", "skills"), label: "Project .copilot skills" },
+  ], { seen: seenSkills, detail: "Copilot loads these once it trusts the folder. Names and descriptions; each body loads only when the skill is used." }));
 
   items.push(...await agentItems(ctx, [
     { dir: path.join(root, ".github", "agents"), label: "Repository agents" },

@@ -42,6 +42,8 @@ enum SettingsRoute: String, CaseIterable, Identifiable, Hashable {
 
   // Agents.
   case chat
+  /// Voice calls and dictation (the desktop's Agents › Voice).
+  case voice
   case providers
   case integrations
   /// The account's vault: its logins, codes and secrets, read on this phone
@@ -74,6 +76,7 @@ enum SettingsRoute: String, CaseIterable, Identifiable, Hashable {
     case .account: return "Account"
     case .usage: return "Usage"
     case .chat: return "Chat"
+    case .voice: return "Voice"
     case .providers: return "Providers"
     case .integrations: return "Integrations"
     case .passwords: return "Passwords & Secrets"
@@ -96,6 +99,7 @@ enum SettingsRoute: String, CaseIterable, Identifiable, Hashable {
     case .account: return "person.crop.circle"
     case .usage: return "chart.bar"
     case .chat: return "bubble.left"
+    case .voice: return "waveform"
     case .providers: return "cpu"
     case .integrations: return "square.grid.2x2"
     case .passwords: return "key.fill"
@@ -119,6 +123,7 @@ enum SettingsRoute: String, CaseIterable, Identifiable, Hashable {
     case .account: return .accent
     case .usage: return .green
     case .chat: return .blue
+    case .voice: return .teal
     case .providers: return .violet
     case .integrations: return .orange
     case .passwords: return .amber
@@ -139,7 +144,7 @@ enum SettingsRoute: String, CaseIterable, Identifiable, Hashable {
     switch self {
     case .machines, .adeCloud, .projects, .general: return .connections
     case .account, .usage, .notifications, .appearance: return .you
-    case .chat, .providers, .integrations, .passwords: return .agents
+    case .chat, .voice, .providers, .integrations, .passwords: return .agents
     case .lanes, .sharing, .agents, .deletedArchived: return .projects
     case .advanced: return .diagnostics
     }

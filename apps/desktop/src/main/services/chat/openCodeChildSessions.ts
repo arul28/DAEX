@@ -21,11 +21,15 @@ export type OpenCodeSubagent = {
   turnId: string;
   model: string | null;
   settled: boolean;
+  /** Which run of the child this is: it can be continued after its end. */
+  run: number;
   usage: OpenCodeTurnUsage;
   /** Of the child's reported cost, what a parent turn's total already counts. */
   billedCostUsd: number;
   /** Closing text of the child's latest text part: its result summary. */
   lastText: string | null;
+  /** The input of each tool call that has not ended, by call id. */
+  toolInputs: Map<string, unknown>;
 };
 
 /** A `subagent` call the parent made whose child session has not appeared yet. */
@@ -114,8 +118,10 @@ export function openCodeChildStarted(
     turnId,
     model,
     settled: false,
+    run: 1,
     usage: createOpenCodeTurnUsage(),
     billedCostUsd: 0,
+    toolInputs: new Map(),
     lastText: null,
   });
   return {
@@ -184,6 +190,13 @@ export function mapOpenCodeChildEvent(
     return settled ? [settled] : [];
   };
   switch (event.type) {
+    case "session.tool.called":
+      child.toolInputs.set(event.data.id, event.data.input);
+      return [];
+    case "session.tool.success":
+    case "session.tool.failed":
+      child.toolInputs.delete(event.data.id);
+      return [];
     case "session.text.ended":
       child.lastText = event.data.text;
       return [];
@@ -202,13 +215,16 @@ export function mapOpenCodeChildEvent(
       // A finished child continued by id is running again.
       if (!child.settled) return [];
       child.settled = false;
+      child.run += 1;
+      child.lastText = null;
       return [{
-        type: "subagent_progress",
+        type: "subagent_started",
+        resumed: true,
         taskId: childId,
         parentToolUseId: state.callForChild(childId),
         description: child.description,
-        summary: child.description,
         turnId: child.turnId,
+        ...(child.model ? { model: child.model } : {}),
       }];
     case "session.execution.succeeded":
       return settle("completed", child.lastText?.trim() || child.description);

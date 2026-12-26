@@ -43,6 +43,7 @@ enum LaneShareGuestSheetItem: Identifiable, Equatable {
 /// and the role in its hue, under a whisper of that hue washing down from the
 /// top of the sheet. Request access springs into "Request sent" in place.
 struct LaneShareLinkSheet: View {
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let item: LaneShareGuestSheetItem
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @Environment(\.dismiss) private var dismiss
@@ -301,7 +302,7 @@ struct LaneShareLinkSheet: View {
       }
       .transition(passTransition)
     case .sent(let owner, let lane, let request):
-      sentContent(owner: owner, lane: lane, request: request)
+      sentContent(owner: StreamerMode.participant(owner), lane: lane, request: request)
     case .invite(let entry):
       inviteContent(entry)
     }
@@ -325,7 +326,8 @@ struct LaneShareLinkSheet: View {
   /// The pass: the owner's monogram in a ring of the role's hue, the lane as
   /// the title, whose and where in plain words, the role as a tinted pill and
   /// what it lets you do.
-  private func passCard(owner: String, lane: String, project: String?, role: LaneShareRole?, fallbackTitle: String = "Custom access") -> some View {
+  private func passCard(owner rawOwner: String, lane: String, project: String?, role: LaneShareRole?, fallbackTitle: String = "Custom access") -> some View {
+    let owner = StreamerMode.participant(rawOwner)
     let tint = passTint(role)
     let dark = colorScheme == .dark
     let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
@@ -427,7 +429,7 @@ struct LaneShareLinkSheet: View {
             let capped = LaneShareValidation.truncateUTF16(next)
             if capped != next { note = capped }
           }
-        if let email = AccountService.shared.identity?.email?.nonEmpty {
+        if !streamerMode, let email = AccountService.shared.identity?.email?.nonEmpty {
           Text("Asking as \(email)")
             .font(.system(size: 12))
             .foregroundStyle(ADEColor.textMuted)
@@ -550,8 +552,8 @@ struct LaneShareLinkSheet: View {
   }
 
   private func ownerContent(_ visit: LaneShareLinkVisit) -> some View {
-    let machine = syncService.laneShareLiveMachine(accountMachineKey: visit.ownerMachineKey)
     let laneId = visit.ownerLaneId
+    let machine = syncService.laneShareOwnerCopy(visit)
     return statusCard(
       symbol: "person.crop.circle.badge.checkmark",
       tint: ADEColor.accent,
@@ -569,7 +571,8 @@ struct LaneShareLinkSheet: View {
       }
       .buttonStyle(LaneShareTactileButtonStyle(wide: true))
     }
-    .task(id: "\(visit.ownerLaneId ?? "")|\(machine?.id ?? "")|\(syncService.connectionState == .connected)") {
+    // The phone's own computer has an empty id, so no computer needs a key of its own.
+    .task(id: "\(visit.ownerLaneId ?? "")|\(machine.map { "on:\($0.id)" } ?? "none")") {
       guard let machine, let laneId else { return }
       let sync = syncService
       let request = LaneNavigationRequest(laneId: machine.navigationLaneId(laneId), projectName: visit.projectLabel)
@@ -599,7 +602,7 @@ struct LaneShareLinkSheet: View {
           .tracking(-0.3)
           .foregroundStyle(ADEColor.textPrimary)
           .multilineTextAlignment(.center)
-        Text(message)
+        Text(StreamerMode.notice(message))
           .font(.system(size: 14))
           .foregroundStyle(ADEColor.textSecondary)
           .multilineTextAlignment(.center)

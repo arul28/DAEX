@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { ArrowLeft, HardDrives } from "@phosphor-icons/react";
 import { RemoteSettingsBanner } from "../settings/RemoteContextBadge";
-import { ADE_CLOUD_PLACE_ID, ProvidersPlaceProvider, SettingsMachineScopeProvider, type ProvidersPlace } from "../settings/SettingsMachineScope";
+import { ADE_CLOUD_PLACE_ID, PROVIDER_COMPUTER_PARAM, ProvidersPlaceProvider, openProviderOn, SettingsMachineScopeProvider, type ProvidersPlace } from "../settings/SettingsMachineScope";
 import { useSettingsMachinePage } from "../settings/SettingsMachinesNav";
 import { SettingsMachinesContext, settingsMachineNames, type ProviderPageLink, type SettingsMachinesValue } from "../settings/machines/settingsMachinesContext";
 import { settingsProviderLabel } from "../settings/providers/providerLabels";
@@ -10,7 +10,9 @@ import { BRAND } from "../../../shared/brand";
 import { MachinePicker, reachableMachines } from "../settings/ProvidersMachinePicker";
 import { useProjectMachines, type ProjectMachine } from "../../state/projectMachines";
 import { Banner } from "../ui/notice";
-import { SettingsSidebar } from "../settings/SettingsSidebar";
+import { SettingsHeaderSlotContext } from "../settings/primitives/SettingsHeaderActions";
+import { SettingsSidebar, TAB_TONES } from "../settings/SettingsSidebar";
+import { SettingsSky } from "../settings/art/SettingsSky";
 import { useAdeCloudEnabled } from "../../state/cloudAccess";
 import {
   SETTINGS_ENTRIES,
@@ -30,6 +32,7 @@ import {
   isProjectSettingsTab,
   isThisComputerOnlyTab,
   legacyTabAnchor,
+  settingsEntryById,
   settingsTabForRoute,
 } from "../settings/settingsManifest";
 import { isWebClientMode } from "../../lib/webClientMode";
@@ -39,7 +42,6 @@ import { COLORS, SANS_FONT } from "../lanes/laneDesignTokens";
 import { ProjectSidebarSlot, useHasProjectSidebar } from "./projectSidebar/ProjectSidebarSlot";
 import { lastSettingsRoute, projectRouteKey, rememberSettingsRoute } from "./projectSidebar/settingsReturnRoute";
 import {
-  BOUND_MACHINE_ENTRY_IDS,
   STANDALONE_TAB_IDS,
   TabContent,
   decodeSettingsHash,
@@ -47,7 +49,7 @@ import {
   settingsTabPickerKind,
 } from "../settings/settingsTabContent";
 import { isIntegrationId } from "../settings/integrations/integrationBrand";
-import { keepCardInViewWhileSettling } from "../../lib/settingsAnchorLanding";
+import { SETTINGS_FLASH_MS, keepCardInViewWhileSettling } from "../../lib/settingsAnchorLanding";
 
 /**
  * The settings shell. Tabs, ordering, deep links, and search all resolve
@@ -58,33 +60,27 @@ import { keepCardInViewWhileSettling } from "../../lib/settingsAnchorLanding";
  * rendering every tab at once would make opening settings expensive.
  */
 
-/** Tabs whose content sits in the centred `SettingsColumn`. */
-const CENTERED_COLUMN_TABS: ReadonlySet<SettingsTabId> = new Set<SettingsTabId>([
+/**
+ * Pages of rows keep one reading measure at every window width. The rest use
+ * the wide column: tables, card grids, or a preview beside the choices.
+ */
+const NARROW_TABS: ReadonlySet<SettingsTabId> = new Set<SettingsTabId>([
   "general",
   "machines",
-  "advanced",
-  "appearance",
-  "chat",
+  "notifications",
   "voice",
-  "keyboard",
+  "ade-mcp",
+  "projects",
+  "location",
+  "lanes-git",
+  "sharing",
+  "storage",
+  "browser",
+  "simulators",
   "apple",
   "android",
-  "notifications",
-  "stats",
-  "sharing",
-  "projects",
-  "passwords",
-  "browser",
-  "ade-mcp",
-  "ade-cloud",
-  "agents",
-  "lanes-git",
-  "deleted",
-  "storage",
-  "location",
-  "integrations",
+  "advanced",
 ]);
-
 
 /** Whether anything on this tab needs a machine to write to. */
 function tabHasMachineSettings(tab: SettingsTabId): boolean {
@@ -111,33 +107,8 @@ function WebNoMachineNotice() {
   );
 }
 
-/**
- * One-shot highlight for the card a search or deep link just landed on.
- *
- * Static, so it lives at module scope rather than being rebuilt per render.
- */
-const FLASH_STYLES = (
-  <style>{`
-    @keyframes ade-settings-flash {
-      0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--color-accent) 55%, transparent); }
-      100% { box-shadow: 0 0 0 10px transparent; }
-    }
-    .ade-settings-flash {
-      animation: ade-settings-flash 1.2s ease-out;
-    }
-    @media (prefers-reduced-motion: reduce) {
-      .ade-settings-flash {
-        animation: none;
-        outline: 2px solid var(--color-accent);
-        outline-offset: 2px;
-      }
-    }
-  `}</style>
-);
-
-
 /** The params of one provider's page (`ProviderPageLink`, and the Custom providers link). */
-const PROVIDER_PAGE_PARAMS = ["provider", "harnesses", "from", "add", "account"] as const;
+const PROVIDER_PAGE_PARAMS = ["provider", "harnesses", "from", "add", "account", "back", PROVIDER_COMPUTER_PARAM] as const;
 
 export function SettingsPage({
   active = true,
@@ -158,16 +129,8 @@ export function SettingsPage({
   const machinesEnabled = !isWebClientMode();
   // Machine-level settings are for the person's own computers; ADE Cloud has its own place.
   const { machines, thisMachineDeviceName, settled: machinesSettled, listed: machinesListed } = useProjectMachines(active && machinesEnabled, { ownOnly: true });
-  // With no `?machine=`, a link to a setting about the tab's own machine
-  // (GitHub, Linear, link opening) lands on that machine; anything else lands
-  // on This computer. For a tab open on this computer the two agree.
   const linkedEntryId = location.hash ? resolveSettingsHash(decodeSettingsHash(location.hash))?.id ?? null : null;
-  const defaultMachineId = linkedEntryId && BOUND_MACHINE_ENTRY_IDS.has(linkedEntryId)
-    ? (machines.find((machine) => machine.isActiveBinding)?.machineId ?? THIS_MACHINE_ID)
-    : THIS_MACHINE_ID;
-  const selectedMachine: ProjectMachine | null = machinesEnabled
-    ? (machines.find((machine) => machine.machineId === (machineParam ?? defaultMachineId)) ?? machines[0] ?? null)
-    : null;
+  const linkedToMachinePage = !machineParam && linkedEntryId != null && settingsEntryById(linkedEntryId)?.onMachinePage === true;
   // Machine-scoped settings write to the machine the active project tab is
   // bound to, so on web they exist only while one is open. The manifest is what
   // nav, search and the palette all consult, and it has no store of its own —
@@ -231,11 +194,17 @@ export function SettingsPage({
   // asked to show. Without this the URL lands on the named tab and the scroll
   // effect below silently no-ops, which is exactly how the GitHub App banner
   // used to dump people on General.
+  const decodedHash = location.hash ? decodeSettingsHash(location.hash) : "";
+  // `?tab=machines&machine=<id>#memory` targets that computer's own memory panel,
+  // not this computer's Repair & reset page (where bare `#memory` lives).
+  const machineMemoryLink = resolveSettingsTab(tabParam) === "machines"
+    && Boolean(machineParam)
+    && decodedHash === "memory";
   const hashEntryTab = useMemo(() => {
-    if (!location.hash) return null;
-    return resolveSettingsHash(decodeSettingsHash(location.hash))?.tab ?? null;
-  }, [location.hash]);
-  const requestedTab = hashEntryTab ?? resolveSettingsTab(tabParam);
+    if (!decodedHash) return null;
+    return resolveSettingsHash(decodedHash)?.tab ?? null;
+  }, [decodedHash]);
+  const requestedTab = machineMemoryLink ? "machines" : (hashEntryTab ?? resolveSettingsTab(tabParam));
   const resolvedTab = requestedTab && tabs.some((tab) => tab.id === requestedTab)
     ? requestedTab
     : requestedTab
@@ -256,12 +225,21 @@ export function SettingsPage({
   // The machine the open page is about. Providers and Machines follow
   // `?machine=`; This computer's own pages (General, Appearance, Browser,
   // Apple devices, Advanced) are always This computer, whatever it says.
+  const openProvider = searchParams.get("provider")?.trim() || providerIdFromHash(location.hash);
+  // One provider's page is about every computer, and its scope is This
+  // computer's: a `?machine=` on it (an older link) is the computer its
+  // Details show, rewritten to `?on=` below, never the page's own machine.
+  // DAEX Cloud's page of a provider is a page of its own.
+  const pageMachineParam = section === "agents" && openProvider && machineParam !== ADE_CLOUD_PLACE_ID ? null : machineParam;
+  const selectedMachine: ProjectMachine | null = machinesEnabled
+    ? (machines.find((machine) => machine.machineId === (pageMachineParam ?? THIS_MACHINE_ID)) ?? machines[0] ?? null)
+    : null;
   const thisMachine = machines.find((machine) => machine.machineId === THIS_MACHINE_ID) ?? null;
   const pageMachine: ProjectMachine | null = isThisComputerOnlyTab(section)
     ? (thisMachine ?? selectedMachine)
     : selectedMachine;
   const contentRef = useRef<HTMLDivElement | null>(null);
-  const openProvider = searchParams.get("provider")?.trim() || providerIdFromHash(location.hash);
+  const [headerSlot, setHeaderSlot] = useState<HTMLElement | null>(null);
 
   // Opening bare `/settings` restores the last Settings page + sub-page the
   // person visited, unless a deeplink or caller asked for a specific target.
@@ -316,6 +294,15 @@ export function SettingsPage({
     );
   }, [active, location.hash, location.pathname, navigate, resolvedTab, searchParams, tabParam]);
 
+  // A card on a computer's own page, linked without a computer (`#keep-awake`): this one.
+  useEffect(() => {
+    if (!active || !linkedToMachinePage || section !== "machines") return;
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.set("tab", "machines");
+    nextParams.set("machine", THIS_MACHINE_ID);
+    navigate({ pathname: location.pathname, search: `?${nextParams.toString()}`, hash: location.hash }, { replace: true });
+  }, [active, linkedToMachinePage, location.hash, location.pathname, navigate, searchParams, section]);
+
   // ADE Cloud was an Integrations page (`?integration=cloud`); it is its own tab now. Kept for old links from outside the app.
   useEffect(() => {
     if (!active) return;
@@ -362,17 +349,27 @@ export function SettingsPage({
     // A provider's page belongs to the link that opened it.
     for (const name of PROVIDER_PAGE_PARAMS) nextParams.delete(name);
     if (page?.provider) nextParams.set("provider", page.provider);
-    if (page?.from) nextParams.set("from", page.from);
     if (page?.addAccount) nextParams.set("add", "1");
+    if (page?.back) nextParams.set("back", page.back);
     // So does one integration's page; a setting on one opens it by its hash.
     nextParams.delete("integration");
     nextParams.delete("mcpServer");
     // The machine travels with Machines pages only. Account and Project pages
     // have no machine, and a stale one in the URL would mislead the next link.
     // Appearance describes this computer's own screen, so it never carries one.
-    const targetMachine = isMachineSelectableSettingsTab(next)
+    let targetMachine = isMachineSelectableSettingsTab(next)
       ? (machineId === undefined ? nextParams.get("machine") : machineId)
       : null;
+    // One provider's page is every computer's: the machine is the one its
+    // Details show, and Back returns to what opened it. DAEX Cloud's page of
+    // a provider keeps its machine.
+    if (next === "agents" && page?.provider && machineId !== ADE_CLOUD_PLACE_ID) {
+      if (machineId) openProviderOn(nextParams, machineId, page.from ?? "machine");
+      else if (page.from) nextParams.set("from", page.from);
+      targetMachine = null;
+    } else if (page?.from) {
+      nextParams.set("from", page.from);
+    }
     // On Machines and Providers, This computer's own page needs its id;
     // elsewhere it is the default and stays out of the URL.
     // ADE Cloud is a place of Providers only, not a machine of any other page.
@@ -393,7 +390,8 @@ export function SettingsPage({
   useEffect(() => {
     if (!active || !location.hash) return;
     const entry = resolveSettingsHash(decodeSettingsHash(location.hash));
-    if (!entry || entry.tab !== section) return;
+    const entryMatchesSection = entry != null && (entry.tab === section || (machineMemoryLink && section === "machines"));
+    if (!entry || !entryMatchesSection) return;
     // A provider's page is the whole view: it opens at the top (the effect
     // below), not scrolled to its own anchor under the title.
     if (openProvider && entry.anchor === `ai-provider-${openProvider}`) return;
@@ -412,9 +410,10 @@ export function SettingsPage({
       // Scrolling to a card is not the same as pointing at it. On a page of
       // near-identical rows the user still has to find which one the search
       // meant, and on a short page nothing scrolls at all, so the result looks
-      // like it did nothing. One flash answers both.
+      // like it did nothing. The highlight answers both, and it stays long
+      // enough to be found after the scroll.
       card.classList.add("ade-settings-flash");
-      flashTimer = setTimeout(() => card.classList.remove("ade-settings-flash"), 1_200);
+      flashTimer = setTimeout(() => card.classList.remove("ade-settings-flash"), SETTINGS_FLASH_MS);
       // A link to one lane's row (`?lane=`) scrolls to the row instead (the DAEX Cloud page).
       if (!linksLaneRow) stopSettling = keepCardInViewWhileSettling(card, contentRef.current);
     };
@@ -441,24 +440,26 @@ export function SettingsPage({
       window.cancelAnimationFrame(frame);
       stopWaiting();
       if (flashTimer) clearTimeout(flashTimer);
+      document.querySelectorAll(".ade-settings-flash").forEach((card) => card.classList.remove("ade-settings-flash"));
       stopSettling?.();
     };
-  }, [active, section, location.hash, location.key, openProvider, linksLaneRow]);
+  }, [active, section, location.hash, location.key, openProvider, linksLaneRow, machineMemoryLink]);
 
   // A new tab, or a provider's page (on any machine or on ADE Cloud), opens at
   // the top, not wherever the last view was scrolled — unless the URL hash
   // targets a specific section on this tab (which scrolls directly there).
   useEffect(() => {
     const hashEntry = location.hash ? resolveSettingsHash(decodeSettingsHash(location.hash)) : null;
-    if (hashEntry && hashEntry.tab === section) return;
+    if (hashEntry && (hashEntry.tab === section || (machineMemoryLink && section === "machines"))) return;
     contentRef.current?.scrollTo({ top: 0 });
-  }, [section, openProvider, location.hash]);
+  }, [section, openProvider, location.hash, machineMemoryLink]);
 
   // Providers with no machine is about every computer; `?machine=` is one
   // computer's own tools, and `?machine=ade-cloud` is ADE Cloud's. A machine
-  // this window doesn't know is never shown as another one.
-  const adeCloudPlace = section === "agents" && machinesEnabled && cloudEnabled && machineParam === ADE_CLOUD_PLACE_ID;
-  const machineNamed = machineParam != null && machines.some((machine) => machine.machineId === machineParam);
+  // this window doesn't know is never shown as another one. One provider's
+  // page is about every computer whatever `?machine=` says (`pageMachineParam`).
+  const adeCloudPlace = section === "agents" && machinesEnabled && cloudEnabled && pageMachineParam === ADE_CLOUD_PLACE_ID;
+  const machineNamed = pageMachineParam != null && machines.some((machine) => machine.machineId === pageMachineParam);
   const oneMachine = machines.every((machine) => machine.isThisMachine);
   const providersPlace: ProvidersPlace = section !== "agents" || !machinesEnabled
     ? "only"
@@ -469,7 +470,24 @@ export function SettingsPage({
   // and for the first list, so "one computer" is never a guess.
   const machinePending = section === "agents" && machinesEnabled && !adeCloudPlace
     && ((oneMachine && !machinesListed)
-      || (!machinesSettled && machineParam != null && machineParam !== ADE_CLOUD_PLACE_ID && !machineNamed));
+      || (!machinesSettled && pageMachineParam != null && pageMachineParam !== ADE_CLOUD_PLACE_ID && !machineNamed));
+
+  // An older link to one computer's page of a provider (`?machine=Y&provider=X`,
+  // from other screens and saved routes) opens the provider's one page with Y
+  // picked, and Back goes where that computer's page went back to. DAEX
+  // Cloud's page of a provider stays its own. A link that names This computer
+  // with no other computer to go back from (the top bar's, the chat's) goes
+  // back to the Providers list.
+  useEffect(() => {
+    if (!active || section !== "agents" || !openProvider || !machineParam || machineParam === ADE_CLOUD_PLACE_ID) return;
+    // "One computer" before the first list is a guess: Back would lose the computer's page.
+    if (machinesEnabled && oneMachine && !machinesListed) return;
+    const next = new URLSearchParams(searchParams);
+    const from = next.get("from");
+    const backToMachine = from !== "provider" && (!oneMachine || machineParam !== THIS_MACHINE_ID);
+    openProviderOn(next, next.get(PROVIDER_COMPUTER_PARAM) ?? machineParam, from === "tools" ? "tools" : backToMachine ? "machine" : null);
+    navigate({ pathname: location.pathname, search: `?${next.toString()}`, hash: location.hash }, { replace: true });
+  }, [active, location.hash, location.pathname, machineParam, machinesEnabled, machinesListed, navigate, oneMachine, openProvider, searchParams, section]);
 
   const hasProjectSidebar = useHasProjectSidebar();
 
@@ -495,35 +513,61 @@ export function SettingsPage({
   // One machine's page on Machines is a sub-view too: Back returns to the list.
   const machineDetailOpen = section === "machines" && machineNamed;
   const subViewOpen = Boolean(openProvider)
+    || activeTab.parent != null
     || searchParams.get("harnesses") === "1"
     || machineDetailOpen
     || providersPlace === "computer"
     || providersPlace === "ade-cloud";
   const closeSubView = () => {
+    if (activeTab.parent && !openProvider) {
+      navigateToTab(activeTab.parent);
+      return;
+    }
     const next = new URLSearchParams(searchParams);
     for (const name of PROVIDER_PAGE_PARAMS) next.delete(name);
     if (section === "machines") next.delete("machine");
-    // One computer's AI tools, and DAEX Cloud's, go back to what opened them:
-    // that provider's page, the list of tools, or (a computer) its page.
     const from = searchParams.get("from");
-    if ((providersPlace === "computer" || providersPlace === "ade-cloud") && openProvider && from === "provider") {
-      next.set("provider", openProvider);
+    const picked = searchParams.get(PROVIDER_COMPUTER_PARAM);
+    if (providersPlace === "ade-cloud" && openProvider) {
+      // DAEX Cloud's page of a provider: back to the provider's own page that
+      // opened it, else to DAEX Cloud's list.
+      if (from === "provider") {
+        // Exactly the page that opened it: its computer, and where its own Back goes.
+        const back = searchParams.get("back");
+        if (back) {
+          navigate({ pathname: location.pathname, search: `?${back}`, hash: "" }, { replace: true });
+          return;
+        }
+        next.set("provider", openProvider);
+        next.delete("machine");
+      }
+    } else if (section === "agents" && openProvider) {
+      // One provider's page goes back to what opened it: a computer's list of
+      // AI tools, a computer's page, or the Providers list.
       next.delete("machine");
-    } else if (providersPlace === "computer" && (!openProvider || from !== "tools")) {
+      if (from === "tools" && picked) {
+        next.set("machine", picked);
+      } else if (from === "machine" && picked) {
+        next.set("tab", "machines");
+        next.set("machine", picked);
+        setSection("machines");
+      }
+    } else if (providersPlace === "computer") {
+      // One computer's AI tools go back to that computer's page.
       next.set("tab", "machines");
       setSection("machines");
-    } else if (providersPlace === "ade-cloud" && !openProvider) {
+    } else if (providersPlace === "ade-cloud") {
       next.delete("machine");
     }
     const search = next.toString();
     navigate({ pathname: location.pathname, search: search ? `?${search}` : "", hash: "" }, { replace: true });
   };
-  // Android and Apple devices name their machine in the title.
+  // The simulator pages name their machine in the title.
   // How the tab reaches a machine (`settingsTabPickerKind`).
   const titlePickerKind = settingsTabPickerKind(section);
-  const titlePicker = (section === "android" || section === "apple") && machinesEnabled && !standalone
+  const titlePicker = (section === "simulators" || section === "android" || section === "apple") && machinesEnabled && !standalone
     && reachableMachines(machines, titlePickerKind).length > 1;
-  // General and Machines list the machines this page already reads.
+  // The pages about computers use the machines this page already reads.
   const machinesValue = useMemo<SettingsMachinesValue>(() => ({
     machines,
     thisMachineName: thisMachineDeviceName,
@@ -544,9 +588,7 @@ export function SettingsPage({
       onOpen={navigateToTab}
     />
   );
-  // Pages of one family share a sidebar row; the title line switches between them.
-  const family = activeTab.family ? tabs.filter((tab) => tab.family === activeTab.family) : [];
-  const pageTitle = activeTab.family ?? activeTab.label;
+  const pageTitle = activeTab.label;
 
   return (
     <div style={{ display: "flex", height: "100%", overflow: "hidden" }}>
@@ -568,11 +610,12 @@ export function SettingsPage({
         </div>
       )}
 
-      <div ref={contentRef} style={{ flex: 1, overflow: "auto", background: COLORS.pageBg, padding: 24 }}>
+      {/* scrollPaddingTop: a setting that search opens stops below the heading of its group, not against the top bar. */}
+      <div ref={contentRef} style={{ position: "relative", isolation: "isolate", flex: 1, overflow: "auto", scrollPaddingTop: 88, background: COLORS.pageBg, padding: 24 }}>
+        <SettingsSky tone={TAB_TONES[section]} />
         {/* The remote banner contrasts a remote machine against this desktop.
             A browser has no "this one", and every section already states its
             own scope, so web gets the per-section lines instead. */}
-        {FLASH_STYLES}
         {/* Computer pages name their own machine below; the remote banner is
             for You and Project pages, which follow the tab's binding. Account-
             only pages follow no binding, so they get none; nor do pages whose
@@ -582,10 +625,14 @@ export function SettingsPage({
           : <RemoteSettingsBanner />}
         {webMachineSectionsHidden && tabHasMachineSettings(section) ? <WebNoMachineNotice /> : null}
 
-        {/* Pages built on the centred settings column get a page wrapper of the
-            same measure, so the title and search line up with the content. */}
-        <div className={CENTERED_COLUMN_TABS.has(section) ? "ade-settings-page--column" : undefined}>
-        <header className="ade-settings-page-header" style={{ marginBottom: 20 }} data-ph-unmask="">
+        <div className="ade-settings-page--column" data-measure={NARROW_TABS.has(section) ? "narrow" : undefined}>
+        {/* The top page's banner is its title; screen readers still get one.
+            Standalone Settings keeps the Back button visible so the user is never trapped. */}
+        <header
+          className={section === "general" && !(standalone && onClose) ? "sr-only" : "ade-settings-page-header"}
+          style={{ marginBottom: section === "general" ? 12 : 20 }}
+          data-ph-unmask=""
+        >
           {/* One fixed title row on every page: back, title and what the page
               switches between share a 32px line, so the title sits at the same
               height whichever page is open. Its one-line description goes under it. */}
@@ -600,7 +647,7 @@ export function SettingsPage({
               minHeight: 32,
             }}
           >
-            <div style={{ display: "flex", alignItems: "center", gap: 4, minWidth: 0 }}>
+            <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 4, rowGap: 6, minWidth: 0, maxWidth: "100%" }}>
               {/* Standalone Settings has no project to return to but the
                   new-project screen, so it carries its own Back. */}
               {standalone && onClose ? (
@@ -608,9 +655,10 @@ export function SettingsPage({
                   type="button"
                   aria-label="Back to new project"
                   onClick={onClose}
-                  style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 28, height: 28, border: "none", background: "transparent", color: COLORS.textMuted, cursor: "pointer", flexShrink: 0, marginLeft: -6 }}
+                  style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 6, height: 28, padding: section === "general" ? "0 8px 0 4px" : 0, width: section === "general" ? "auto" : 28, border: "none", background: "transparent", color: COLORS.textMuted, cursor: "pointer", flexShrink: 0, marginLeft: -6, fontSize: 13, fontWeight: 500 }}
                 >
-                  <ArrowLeft size={18} weight="bold" />
+                  <ArrowLeft size={16} weight="bold" />
+                  {section === "general" ? <span>Back</span> : null}
                 </button>
               ) : null}
               {subViewOpen ? (
@@ -623,8 +671,10 @@ export function SettingsPage({
                   <ArrowLeft size={18} weight="bold" />
                 </button>
               ) : null}
-              <h1 className="ade-settings-page-title">
-                {providersPlace === "computer" && pageMachine
+              <h1 className={section === "general" ? "sr-only" : "ade-settings-page-title"}>
+                {machineDetailOpen && pageMachine
+                  ? <span data-ph-mask="">{machinesValue.machineNames.get(pageMachine.machineId) ?? pageMachine.machineName}</span>
+                  : providersPlace === "computer" && pageMachine
                   ? (
                     <>
                       {(openProvider ? settingsProviderLabel(openProvider) : null) ?? "AI tools"} on{" "}
@@ -635,7 +685,7 @@ export function SettingsPage({
                     : titlePicker ? `${pageTitle} on` : pageTitle}
               </h1>
               {titlePicker ? (
-                <span style={{ marginLeft: 8 }} data-ph-mask="">
+                <span style={{ marginLeft: 4, minWidth: 0, maxWidth: "100%" }} data-ph-mask="">
                   <MachinePicker
                     variant="title"
                     kind={titlePickerKind}
@@ -648,15 +698,8 @@ export function SettingsPage({
               ) : null}
             </div>
 
-            {family.length > 1 ? (
-              <div className="kit-seg" data-case="sentence" role="group" aria-label={pageTitle}>
-                {family.map((tab) => (
-                  <button key={tab.id} type="button" aria-pressed={tab.id === section} onClick={() => navigateToTab(tab.id)}>
-                    {tab.label}
-                  </button>
-                ))}
-              </div>
-            ) : null}
+            {/* A page's own controls (a scope switch, a check button) sit here. */}
+            <div ref={setHeaderSlot} className="ade-settings-page-actions" />
           </div>
           {/* No scope badge. The sidebar already files each page under where
               it saves; the description is the page's one hint. */}
@@ -667,6 +710,7 @@ export function SettingsPage({
           ) : null}
         </header>
 
+        <SettingsHeaderSlotContext.Provider value={headerSlot}>
         <SettingsMachinesContext.Provider value={machinesValue}>
         <div style={{ display: "flex", flexDirection: "column", gap: 32 }}>
           {pageScope ? (
@@ -688,6 +732,7 @@ export function SettingsPage({
           )}
         </div>
         </SettingsMachinesContext.Provider>
+        </SettingsHeaderSlotContext.Provider>
         </div>
       </div>
     </div>

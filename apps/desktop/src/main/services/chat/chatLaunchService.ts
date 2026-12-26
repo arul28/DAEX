@@ -59,7 +59,14 @@ import { createQueuedMessageDelivery, type QueuedDeliveryState } from "./chatLau
 import { cloudLaneRestoreInstalled, prepareCloudLaneBranch, restoreCloudLaneWork } from "../lanes/cloudLaneRestoreHook";
 import { createLaneSetupTranscriptCard, type LaneSetupCardState } from "./chatLaunchTranscriptCard";
 import { isDiskFullText, isLaneSetupOutOfMemoryText, LANE_SETUP_NO_ROOM_TO_SAVE_ERROR } from "../../../shared/types/storage";
-import { CLOUD_LAUNCH_ENV, CLOUD_SNAPSHOT_ENV, cloudAutoSizeSentence } from "../../../../../account-directory/src/cloud/contract";
+import {
+  CLOUD_AUTO_SIZE_STEPS,
+  CLOUD_LAUNCH_ENV,
+  CLOUD_SNAPSHOT_ENV,
+  cloudAutoSizeSentence,
+  cloudAutoSizeStepTo,
+  type CloudAutoSizeStep,
+} from "../../../../../account-directory/src/cloud/contract";
 import type {
   BackgroundSetupAnalyticsValue,
   CloudSnapshotAnalyticsValue,
@@ -100,6 +107,8 @@ type LaneServiceLike = {
     },
     options?: LaneCreateRuntimeOptions,
   ) => Promise<LaneSummary>;
+  /** Lists lanes in the project (used when launching into the primary checkout). */
+  list?: (args?: { includeArchived?: boolean; includeStatus?: boolean }) => Promise<LaneSummary[]>;
   /** The project's new-lane defaults, plus its default and primary branches. */
   getNewLaneDefaults?: () => NewLaneDefaultsSnapshot;
   /** Catches the main checkout's branch up with HEAD (`laneService.syncPrimaryLaneBranch`). */
@@ -180,6 +189,9 @@ export type ChatLaunchEnvironmentRoom =
   | { state: "growing"; detail: string; ready: Promise<boolean> }
   | { state: "refused"; error: string };
 
+/** The move a room mark (or a host) names; one that names none is an older brain's, which knew only Small to Medium. */
+const memoryStep = (to: string | undefined): CloudAutoSizeStep => cloudAutoSizeStepTo(to) ?? CLOUD_AUTO_SIZE_STEPS[0]!;
+
 /**
  * A host that can make room on its disk for a lane's setup (an ADE Cloud
  * computer grows its disk: `cloudDiskGrow.ts`). Every call is per launch.
@@ -206,11 +218,12 @@ export type ChatLaunchEnvironmentDisk = {
   /**
    * The run was stopped by the memory guard (`error`, its sentence). A host
    * that can move the computer up a size (an ADE Cloud launch whose size was
-   * ADE's default, on a Small: `cloudSetupUpsize.ts`) says whether it will,
-   * once per launch; otherwise the sentence the stage fails with. Unset: the
-   * stage fails with the guard's sentence.
+   * ADE's default: `cloudSetupUpsize.ts`) says whether it will, and to which
+   * step's size (`CloudAutoSizeStep.to`; none: Medium), each step once per launch; otherwise
+   * the sentence the stage fails with. Unset: the stage fails with the
+   * guard's sentence.
    */
-  outOfMemory?(args: { launchId: string; error: string }): { upsize: true } | { upsize: false; error: string };
+  outOfMemory?(args: { launchId: string; error: string }): { upsize: true; to?: string } | { upsize: false; error: string };
   /** Moves the computer up, once the launch's mark is on disk, as `makeRoom` grows its disk (a resize restarts the computer too). */
   moreMemory?(args: { launchId: string; laneId: string; signal: AbortSignal; onAsking?: (detail: string) => void }): Promise<ChatLaunchEnvironmentRoom | null>;
 };
@@ -243,7 +256,7 @@ export type ChatLaunchServiceDeps = {
    * `background: "detach"` settles once the blocking steps ran; background
    * steps go on and report through `onEnvironmentEvent`.
    */
-  runEnvironment: (args: { laneId: string; templateId: string | null; background?: "await" | "detach" }) => Promise<LaneEnvInitProgress>;
+  runEnvironment: (args: { laneId: string; templateId: string | null; background?: "await" | "detach"; signal?: AbortSignal }) => Promise<LaneEnvInitProgress>;
   onEnvironmentEvent: (listener: (event: LaneEnvInitEvent) => void) => () => void;
   /** Stop a lane's in-flight environment setup and kill its running commands (Cancel). */
   abortEnvironment?: (args: { laneId: string; worktreePath: string | null }) => void;
@@ -285,6 +298,8 @@ type LaunchRuntime = LaneSetupCardState & QueuedDeliveryState & {
   /** The in-flight environment setup, reused when the pipeline re-enters. */
   environment: Promise<EnvironmentOutcome> | null;
   startNow: (() => void) | null;
+  /** A DAEX Cloud start (`holdFirstMessage`): settles once the server answered that the agent starts. */
+  serverAnswered: (() => Promise<void>) | null;
   /** A disk grow is in flight for this launch's setup (its restart may come any moment): Start now waits. */
   growInFlight: boolean;
   /**
@@ -307,6 +322,8 @@ class LaunchCancelledError extends Error {
 
 const MAX_QUEUED_MESSAGES = 10;
 const CANCEL_PIPELINE_WAIT_MS = 15_000;
+/** A DAEX Cloud start's first message waits at most this long for the server's answer. */
+const FIRST_MESSAGE_HOLD_MS = 3_000;
 /** How long a setup stopped by a signal waits for the brain's own shutdown before it fails as itself. */
 const SIGNAL_STOP_SHUTDOWN_WAIT_MS = 10_000;
 
@@ -452,6 +469,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     deliveryAttempts: 0,
     deliveryTimer: null,
     startNow: null,
+    serverAnswered: null,
     growInFlight: false,
     backgroundSetup: null,
     backgroundFailure: null,
@@ -873,7 +891,15 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     let lane: LaneSummary;
     let branchNote: string | null = null;
     let mainNotes: Promise<string[]> = Promise.resolve([]);
-    if (config?.mode === "existing") {
+    if (config?.mode === "primary") {
+      record.hotSpare = "off";
+      if (!deps.laneService.list) throw new Error("This runtime cannot resolve the primary checkout lane.");
+      const lanes = await deps.laneService.list({ includeArchived: false, includeStatus: false });
+      const primaryLane = lanes.find((entry) => entry.laneType === "primary");
+      if (!primaryLane) throw new Error("Primary checkout lane was not found for this project.");
+      record.snapshot.laneId = primaryLane.id;
+      lane = primaryLane;
+    } else if (config?.mode === "existing") {
       record.hotSpare = "off";
       if (!config.branchRef) throw new Error("Importing a branch needs a branch ref.");
       if (!deps.laneService.importBranch) throw new Error("This runtime cannot import an existing branch.");
@@ -1000,11 +1026,14 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
 
   const runEnvironmentOnce = async (record: LaunchRecord): Promise<EnvironmentOutcome | SetupShort> => {
     const laneId = record.snapshot.laneId;
-    const resumes = record.roomMark?.resumes ?? 0;
+    const mark = record.roomMark ?? null;
+    const resumes = mark?.kind === "memory" ? 0 : mark?.resumes ?? 0;
+    // Kept from here on, also through a later run after the disk grew: the person sees why the computer is bigger.
+    const step = mark?.kind === "memory" && !mark.checking ? memoryStep(mark.to) : null;
     setStage(record, "environment", "running", {
-      // Kept once setup is done: the person sees why the computer is bigger.
-      detail: record.roomMark?.kind === "memory"
-        ? cloudAutoSizeSentence("setup_memory")
+      ...(step ? { autoSize: { why: "setup_memory" as const, to: step.to } } : {}),
+      detail: step
+        ? cloudAutoSizeSentence("setup_memory", step)
         : resumes > 0
           ? `${record.snapshot.templateName ?? "Setup"}: running again after the disk grew (restart ${resumes})`
           : record.snapshot.templateName,
@@ -1031,7 +1060,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     try {
       // A lane launch starts no agent, so nothing could go on early.
       const detach = record.snapshot.kind !== "lane";
-      let progress = await deps.runEnvironment({ laneId, templateId: record.templateId, ...(detach ? { background: "detach" as const } : {}) });
+      let progress = await deps.runEnvironment({ laneId, templateId: record.templateId, signal: runtime.abort.signal, ...(detach ? { background: "detach" as const } : {}) });
       if (record.snapshot.phase === "cancelled") return "failed";
       if (progress.overallStatus === "running" && progress.backgroundStatus === "running") {
         progress = await runBackgroundSetup(record, progress, ended);
@@ -1177,11 +1206,13 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     if (!host || record.startNowRequested) return full.error;
     const launchId = record.snapshot.launchId;
     const memory = full.short === "memory";
+    let step: CloudAutoSizeStep | null = null;
     if (memory) {
       // A host that can't move the computer up (not ADE Cloud, an older brain): the guard's sentence.
       if (!host.outOfMemory || !host.moreMemory) return full.error;
       const verdict = host.outOfMemory({ launchId, error: full.error });
       if (!verdict.upsize) return verdict.error;
+      step = memoryStep(verdict.to);
     } else {
       const verdict = host.diskFull({ launchId, error: full.error });
       if (!verdict.grow) return verdict.error;
@@ -1191,10 +1222,10 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     // A new grow, a new mark: its own clock and restart count (a regrow during a
     // rerun never spends the last grow's resumes; the grow cap bounds the grows).
     const previousMark = record.roomMark ?? null;
-    record.roomMark = { at: nowIso(), resumes: 0, ...(memory ? { kind: "memory" as const } : {}) };
+    record.roomMark = { at: nowIso(), resumes: 0, ...(step ? { kind: "memory" as const, to: step.to, checking: true as const } : {}) };
     setStage(record, "environment", "running", {
-      // Not "moving" yet: the server may keep the size (it was picked, the agent limits), and says so.
-      detail: memory ? cloudAutoSizeSentence("checking") : "The disk filled up during setup. Making room…",
+      // Not "moving" yet: the server may keep the size (it was picked), and says so.
+      detail: step ? cloudAutoSizeSentence("checking", step) : "The disk filled up during setup. Making room…",
       steps: full.steps,
     });
     if (!store.persist(record)) {
@@ -1204,6 +1235,10 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     }
     publish(record, { persist: false });
     runtime.growInFlight = true;
+    /** The move is asked for: a restart from here on is most likely its own. Written down by the publish that follows. */
+    const moveAsked = (): void => {
+      if (record.roomMark) delete record.roomMark.checking;
+    };
     let room: ChatLaunchEnvironmentRoom | null = null;
     try {
       room = await (memory ? host.moreMemory! : host.makeRoom)({
@@ -1215,12 +1250,14 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
           const stage = stageOf(record, "environment");
           if (!stage || stage.status !== "running") return;
           stage.detail = detail;
+          moveAsked();
           publish(record);
         },
       });
       if (room?.state === "growing") {
         const stage = stageOf(record, "environment");
         if (stage) stage.detail = room.detail;
+        moveAsked();
         publish(record);
         logger.info("chat_launch.environment_making_room", { launchId, kind: memory ? "memory" : "disk" });
         if (await room.ready.catch(() => false)) return true;
@@ -1449,6 +1486,13 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     setStage(record, "agent", "running");
     publish(record, { persist: false });
     const sessionId = record.snapshot.launchId;
+    // Asked while the chat is made. A cancel ends the wait at once.
+    const { serverAnswered, abort } = runtimeFor(sessionId);
+    const answered = serverAnswered && !record.messageSent && Promise.race([
+      serverAnswered(),
+      delay(FIRST_MESSAGE_HOLD_MS),
+      new Promise((resolve) => abort.signal.addEventListener("abort", resolve, { once: true })),
+    ]);
     const resumingSession = record.snapshot.sessionCreated;
     if (!record.snapshot.sessionCreated) {
       await deps.agentChatService.createSession({
@@ -1468,6 +1512,10 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       const landed = await openingMessageLanded(sessionId);
       assertActive(record);
       if (landed) record.messageSent = true;
+    }
+    if (answered) {
+      await answered;
+      assertActive(record);
     }
     if (!record.messageSent) {
       transcriptCard.arm(record);
@@ -1684,7 +1732,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
    * expected (the lane is still being made) and the pass after the pipeline
    * settles tries again, so only a final failure is an error.
    */
-  const cleanupCancelled = async (record: LaunchRecord, opts: { final: boolean }): Promise<string[]> => {
+  const cleanupCancelled = async (record: LaunchRecord, opts: { final: boolean; keepLane: boolean }): Promise<string[]> => {
     const failures: string[] = [];
     // Closed kinds for the log: the failure text holds paths and branch names.
     const failureKinds: string[] = [];
@@ -1698,7 +1746,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       if (!expectedErrorKind(error)) unexpectedFailure = true;
     };
     const sessionId = record.snapshot.sessionId;
-    if (record.snapshot.sessionCreated && sessionId) {
+    if (record.snapshot.sessionCreated && sessionId && !opts.keepLane) {
       try {
         await deps.agentChatService.deleteSession({ sessionId });
         record.snapshot.sessionCreated = false;
@@ -1708,7 +1756,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     }
     // A lane whose create inserted its row but never returned (restart
     // mid-checkout) is this launch's too, even though laneCreated is false.
-    if (record.snapshot.laneCreated || findInterruptedLane(record)) {
+    if (record.snapshot.laneCreated ? !opts.keepLane : findInterruptedLane(record)) {
       // An existing-branch lane adopted a branch the user already had.
       // Deleting the lane row is this launch's to do; deleting that branch
       // (local or remote) is not — the manual delete defaults to keeping it.
@@ -1735,7 +1783,8 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     return failures;
   };
 
-  const cancel = async (args: ChatLaunchIdArgs): Promise<ChatLaunchSnapshot | null> => {
+  /** `keepLane`: the person cancelled the launch elsewhere (DAEX Cloud). Only the start stops; a finished lane and its chat stay. */
+  const cancel = async (args: ChatLaunchIdArgs, { keepLane = false }: { keepLane?: boolean } = {}): Promise<ChatLaunchSnapshot | null> => {
     const launchId = requireLaunchId(args?.launchId);
     const record = records.get(launchId);
     if (!record) return null;
@@ -1751,7 +1800,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     // Nothing to resume after a restart (the publish below writes it down).
     record.roomMark = null;
     // Messages queued for a chat that will never exist have nowhere to go.
-    record.snapshot.queuedMessages = [];
+    if (!keepLane) record.snapshot.queuedMessages = [];
     runtime.abort.abort();
     runtime.startNow?.();
     if (runtime.deliveryTimer) clearTimeout(runtime.deliveryTimer);
@@ -1776,7 +1825,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     if (pipeline) {
       await Promise.race([pipeline.then(() => { pipelineSettled = true; }), delay(CANCEL_PIPELINE_WAIT_MS)]);
     }
-    const failures = await cleanupCancelled(record, { final: pipelineSettled });
+    const failures = await cleanupCancelled(record, { final: pipelineSettled, keepLane });
     record.snapshot.error = failures.length ? `Cleanup incomplete — ${failures.join("; ")}` : null;
     record.snapshot.endedAt = nowIso();
     publish(record);
@@ -1793,7 +1842,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
           }
           return;
         }
-        const late = await cleanupCancelled(record, { final: true });
+        const late = await cleanupCancelled(record, { final: true, keepLane });
         record.snapshot.error = late.length ? `Cleanup incomplete — ${late.join("; ")}` : null;
         publish(record);
       }).catch((error: unknown) => {
@@ -1811,6 +1860,11 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     }
     logger.info("chat_launch.cancelled", { launchId });
     return cloneSnapshot(record.snapshot);
+  };
+
+  /** A DAEX Cloud start: no first message before `serverAnswered` settles, so a cancel the computer hasn't heard of yet stops it. */
+  const holdFirstMessage = (launchId: string, serverAnswered: () => Promise<void>): void => {
+    if (records.has(launchId)) runtimeFor(launchId).serverAnswered = serverAnswered;
   };
 
   const retry = async (args: ChatLaunchIdArgs): Promise<ChatLaunchSnapshot | null> => {
@@ -2055,6 +2109,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     get,
     list,
     cancel,
+    holdFirstMessage,
     retry,
     startNow,
     queueMessage,

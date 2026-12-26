@@ -1,3 +1,4 @@
+import type { ToolApprovalDecision, ToolApprovalRequest } from "@cursor/sdk";
 import { isSandboxUnsupportedFailureText, type ChatErrorPresentation } from "../../../shared/chatErrorPresentation";
 import { isCursorSdkInlineMcpBlockedText } from "./cursorSdkInlineMcpPolicy";
 
@@ -114,6 +115,8 @@ export type CursorSdkModelParameterValue = {
 export type CursorSdkHookDecision =
   | {
       permission: "allow";
+      /** Cursor runs the call with this input: for a shell call, its `command` and `cwd`. */
+      updated_input?: Record<string, unknown>;
     }
   | {
       permission: "deny";
@@ -158,6 +161,15 @@ export type CursorSdkMcpElicitationRequest = {
  */
 export type CursorSdkMcpElicitationAction = "accept" | "decline" | "cancel";
 
+/**
+ * A call Cursor's own check stopped, on a run in Agent mode (`local.onToolApproval`).
+ * The worker forwards the SDK's request with its own `id`.
+ */
+export type CursorSdkToolApprovalRequest = ToolApprovalRequest & { id: string };
+
+/** `rejected` carries a `reason` that the agent reads. Cursor has no "always allow". */
+export type CursorSdkToolApprovalDecision = ToolApprovalDecision;
+
 export type CursorSdkWorkerInit = {
   sessionId: string;
   laneRoot: string;
@@ -172,6 +184,8 @@ export type CursorSdkWorkerInit = {
   agentId?: string | null;
   agentName?: string | null;
   policy: CursorSdkPermissionPolicy;
+  /** The chat has a host permission policy, which only the host can read, so the host decides every MCP call. */
+  hasHostPermissionPolicy?: boolean;
   /**
    * Inline MCP servers (the CTO lease, caller-injected servers). The worker
    * sends them with each local send, never on the agent: Cursor checks an
@@ -587,7 +601,8 @@ export type CursorSdkWorkerRequest =
       payload: { apiKey?: string | null; agentId: string; runId?: string | null };
     }
   | { type: "hook_response"; requestId: string; payload: CursorSdkHookDecision }
-  | { type: "mcp_elicitation_response"; requestId: string; payload: { action: CursorSdkMcpElicitationAction } };
+  | { type: "mcp_elicitation_response"; requestId: string; payload: { action: CursorSdkMcpElicitationAction } }
+  | { type: "tool_approval_response"; requestId: string; payload: CursorSdkToolApprovalDecision };
 
 export type CursorSdkRuntime = "local" | "cloud";
 
@@ -668,6 +683,10 @@ export type CursorSdkWorkerResponse =
    * DAEX retires the card.
    */
   | { type: "mcp_elicitation_abandoned"; requestId: string }
+  /** Cursor's own question about a call; answered with `tool_approval_response`. */
+  | { type: "tool_approval_request"; requestId: string; request: CursorSdkToolApprovalRequest }
+  /** As `mcp_elicitation_abandoned`: the SDK already has its answer (rejected), so DAEX retires the card. */
+  | { type: "tool_approval_abandoned"; requestId: string }
   /**
    * The local agent's transport retry changed state (`local.onConnectionStateChange`,
    * @cursor/sdk 1.4.2+). `reconnecting` comes after the SDK's stall detector

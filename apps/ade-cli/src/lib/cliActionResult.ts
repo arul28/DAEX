@@ -22,6 +22,57 @@ export class CliToolError extends Error {
   }
 }
 
+/** The headline of a command that failed on the brain for a reason the brain did not word for people; the reason is `details.cause`. */
+export const commandFailedMessage = (label: string): string => `Failed while running ${label}.`;
+export const COMMAND_FAILED_NEXT_ACTION =
+  `Run daex doctor --json to inspect local project readiness, or start ${BRAND.NAME} desktop and retry with --socket.`;
+
+/** Formats safe human-readable recovery fields from error `details` for `--text` mode without internal `frames`. */
+export function formatTextErrorRecoveryLines(errorMessage: string, details: unknown): string[] {
+  if (!isActionRecord(details)) return [];
+  const lines: string[] = [];
+  const seen = new Set<string>([errorMessage.trim()]);
+  const pushLine = (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    if (errorMessage.includes(trimmed)) return;
+    seen.add(trimmed);
+    lines.push(trimmed);
+  };
+  if (typeof details.cause === "string" && details.cause.trim()) {
+    pushLine(details.cause);
+  }
+  if (typeof details.hint === "string" && details.hint.trim()) {
+    pushLine(details.hint);
+  }
+  if (typeof details.nextAction === "string" && details.nextAction.trim()) {
+    pushLine(details.nextAction);
+  }
+  const sessionId = typeof details.sessionId === "string" ? details.sessionId.trim()
+    : typeof details.chatSessionId === "string" ? details.chatSessionId.trim() : "";
+  if (sessionId && !lines.some((line) => line.includes(sessionId))) {
+    pushLine(`Session ID: ${sessionId}`);
+  }
+  if (Array.isArray(details.availableLanes) && details.availableLanes.length > 0) {
+    const laneNames = details.availableLanes
+      .map((item) => {
+        if (typeof item === "string") return item.trim();
+        if (isActionRecord(item)) {
+          const id = typeof item.id === "string" ? item.id.trim() : "";
+          const name = typeof item.name === "string" ? item.name.trim() : "";
+          if (name && id && name !== id) return `${name} (${id})`;
+          return name || id;
+        }
+        return "";
+      })
+      .filter(Boolean);
+    if (laneNames.length > 0) {
+      pushLine(`Available lanes: ${laneNames.join(", ")}`);
+    }
+  }
+  return lines;
+}
+
 export function unwrapToolResult(result: unknown): unknown {
   if (!isActionRecord(result)) return result;
   if (result.isError === true) {

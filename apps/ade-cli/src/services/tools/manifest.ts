@@ -355,7 +355,32 @@ function parseDecompress(raw: unknown, label: string, context: PinContext): Tool
   });
 }
 
-function parseNpmTreePackages(raw: unknown, label: string, context: PinContext): NpmTreePackage[] {
+const validatedTargetPins = new WeakSet<ToolTargetPin>();
+
+function validateTargetPinUrls(pin: ToolTargetPin, toolName: string, target: string): void {
+  if (validatedTargetPins.has(pin)) return;
+  const label = `${toolName}.targets.${target}`;
+  const context: PinContext = { tool: toolName, packageName: pin.package, version: pin.version };
+  const vendorHosts = VENDOR_DOWNLOAD_HOSTS[toolName] ?? [];
+  if (pin.format === "file" || pin.format === "archive") {
+    requirePinnedUrl(pin.url, `${label}.url`, vendorHosts, context);
+  } else if (pin.format === "npm-tree") {
+    for (let index = 0; index < pin.packages.length; index += 1) {
+      const pkg = pin.packages[index]!;
+      requirePinnedUrl(pkg.tarball, `${label}.packages[${index}].tarball`, NPM_REGISTRY_HOSTS, context);
+    }
+  } else {
+    requirePinnedUrl(pin.tarball, `${label}.tarball`, NPM_REGISTRY_HOSTS, context);
+  }
+  validatedTargetPins.add(pin);
+}
+
+function parseNpmTreePackages(
+  raw: unknown,
+  label: string,
+  context: PinContext,
+  deferUrlValidation: boolean,
+): NpmTreePackage[] {
   if (!Array.isArray(raw) || raw.length === 0) throw manifestError(`${label} must be a non-empty array.`, context);
   const seen = new Set<string>();
   return raw.map((rawPackage, index) => {
@@ -369,14 +394,21 @@ function parseNpmTreePackages(raw: unknown, label: string, context: PinContext):
     seen.add(treePath);
     return {
       path: treePath,
-      tarball: requirePinnedUrl(rawPackage.tarball, `${packageLabel}.tarball`, NPM_REGISTRY_HOSTS, context),
+      tarball: deferUrlValidation
+        ? requireString(rawPackage.tarball, `${packageLabel}.tarball`)
+        : requirePinnedUrl(rawPackage.tarball, `${packageLabel}.tarball`, NPM_REGISTRY_HOSTS, context),
       integrity: requireIntegrity(rawPackage.integrity, `${packageLabel}.integrity`, context),
       size: requirePositiveInteger(rawPackage.size, `${packageLabel}.size`, context),
     };
   });
 }
 
-function parseTargetPin(raw: unknown, toolName: string, target: string): ToolTargetPin {
+function parseTargetPin(
+  raw: unknown,
+  toolName: string,
+  target: string,
+  deferUrlValidation: boolean,
+): ToolTargetPin {
   if (!isRecord(raw)) {
     throw manifestError(`${toolName}.targets.${target} must be an object.`, { tool: toolName });
   }
@@ -388,17 +420,19 @@ function parseTargetPin(raw: unknown, toolName: string, target: string): ToolTar
   // Absent means npm-tarball: every pin written before other formats existed.
   const format = raw.format ?? "npm-tarball";
   const vendorHosts = VENDOR_DOWNLOAD_HOSTS[toolName] ?? [];
+  let pin: ToolTargetPin;
   if (format === "file") {
-    return {
+    pin = {
       format: "file",
       package: packageName,
       version,
-      url: requirePinnedUrl(raw.url, `${label}.url`, vendorHosts, context),
+      url: deferUrlValidation
+        ? requireString(raw.url, `${label}.url`)
+        : requirePinnedUrl(raw.url, `${label}.url`, vendorHosts, context),
       sha256: requireSha256(raw.sha256, `${label}.sha256`, context),
       size: requirePositiveInteger(raw.size, `${label}.size`, context),
     };
-  }
-  if (format === "archive") {
+  } else if (format === "archive") {
     const archive = raw.archive;
     if (archive !== "tar.gz" && archive !== "tar.xz" && archive !== "zip") {
       throw manifestError(`${label}.archive must be "tar.gz", "tar.xz" or "zip".`, context);
@@ -413,42 +447,48 @@ function parseTargetPin(raw: unknown, toolName: string, target: string): ToolTar
       throw manifestError(`${label}.stripComponents must be an integer from 0 to ${MAX_STRIP_COMPONENTS}.`, context);
     }
     const decompress = parseDecompress(raw.decompress, `${label}.decompress`, context);
-    return {
+    pin = {
       format: "archive",
       package: packageName,
       version,
-      url: requirePinnedUrl(raw.url, `${label}.url`, vendorHosts, context),
+      url: deferUrlValidation
+        ? requireString(raw.url, `${label}.url`)
+        : requirePinnedUrl(raw.url, `${label}.url`, vendorHosts, context),
       archive,
       stripComponents,
       sha256: requireSha256(raw.sha256, `${label}.sha256`, context),
       size: requirePositiveInteger(raw.size, `${label}.size`, context),
       ...(decompress ? { decompress } : {}),
     };
-  }
-  if (format === "npm-tree") {
-    return {
+  } else if (format === "npm-tree") {
+    pin = {
       format: "npm-tree",
       package: packageName,
       version,
-      packages: parseNpmTreePackages(raw.packages, `${label}.packages`, context),
+      packages: parseNpmTreePackages(raw.packages, `${label}.packages`, context, deferUrlValidation),
       unpackedSize: requirePositiveInteger(raw.unpackedSize, `${label}.unpackedSize`, context),
     };
+  } else {
+    if (format !== "npm-tarball") {
+      throw manifestError(`${label}.format must be "npm-tarball", "file", "archive" or "npm-tree".`, context);
+    }
+    const decompress = parseDecompress(raw.decompress, `${label}.decompress`, context);
+    pin = {
+      format: "npm-tarball",
+      package: packageName,
+      version,
+      tarball: deferUrlValidation
+        ? requireString(raw.tarball, `${label}.tarball`)
+        : requirePinnedUrl(raw.tarball, `${label}.tarball`, NPM_REGISTRY_HOSTS, context),
+      integrity: requireIntegrity(raw.integrity, `${label}.integrity`, context),
+      ...(decompress ? { decompress } : {}),
+    };
   }
-  if (format !== "npm-tarball") {
-    throw manifestError(`${label}.format must be "npm-tarball", "file", "archive" or "npm-tree".`, context);
-  }
-  const decompress = parseDecompress(raw.decompress, `${label}.decompress`, context);
-  return {
-    format: "npm-tarball",
-    package: packageName,
-    version,
-    tarball: requirePinnedUrl(raw.tarball, `${label}.tarball`, NPM_REGISTRY_HOSTS, context),
-    integrity: requireIntegrity(raw.integrity, `${label}.integrity`, context),
-    ...(decompress ? { decompress } : {}),
-  };
+  if (!deferUrlValidation) validatedTargetPins.add(pin);
+  return pin;
 }
 
-export function parseToolsManifest(raw: unknown): ToolsManifest {
+function parseToolsManifestInternal(raw: unknown, deferUrlValidation: boolean): ToolsManifest {
   if (!isRecord(raw)) {
     throw manifestError("expected an object.");
   }
@@ -492,7 +532,7 @@ export function parseToolsManifest(raw: unknown): ToolsManifest {
           { tool: name },
         );
       }
-      targets[target] = parseTargetPin(rawPin, name, target);
+      targets[target] = parseTargetPin(rawPin, name, target, deferUrlValidation);
     }
     if (Object.keys(targets).length === 0) {
       throw manifestError(`${name} pins no targets.`, { tool: name });
@@ -525,6 +565,10 @@ export function parseToolsManifest(raw: unknown): ToolsManifest {
   return { schemaVersion: TOOLS_MANIFEST_SCHEMA_VERSION, generatedFrom, tools };
 }
 
+export function parseToolsManifest(raw: unknown): ToolsManifest {
+  return parseToolsManifestInternal(raw, false);
+}
+
 // tsup defines this in the bundled CLI. Source runs use the JSON directly.
 declare const __ADE_TOOL_PINS_GZIP__: string | undefined;
 let cachedManifest: ToolsManifest | null = null;
@@ -535,7 +579,9 @@ export function loadToolsManifest(): ToolsManifest {
     const data = typeof __ADE_TOOL_PINS_GZIP__ === "string"
       ? JSON.parse(gunzipSync(Buffer.from(__ADE_TOOL_PINS_GZIP__, "base64")).toString("utf8"))
       : generatedManifest;
-    cachedManifest = parseToolsManifest(data);
+    // Validate URLs lazily per requested tool/target in `findToolTargetPin`
+    // instead of running 640+ synchronous `new URL()` parses on cold load.
+    cachedManifest = parseToolsManifestInternal(data, true);
   }
   return cachedManifest;
 }
@@ -562,6 +608,7 @@ export function findToolTargetPin(manifest: ToolsManifest, name: string, target:
       target,
     });
   }
+  validateTargetPinUrls(targetPin, name, target);
   return targetPin;
 }
 

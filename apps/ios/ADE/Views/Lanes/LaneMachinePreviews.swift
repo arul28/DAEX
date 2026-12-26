@@ -143,9 +143,7 @@ struct LanesStatePreviewHost: View {
       isPinned: false,
       isOpen: false,
       transitionNamespace: nil,
-      isSelectedTransitionSource: false,
       onContextMenu: { _ in AnyView(EmptyView()) },
-      onSelectLane: { _ in },
       onOpen: {}
     )
     .adeFlatRow(insets: EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
@@ -319,9 +317,7 @@ struct LanesAcrossMachinesPreviewHost: View {
                     isPinned: false,
                     isOpen: snapshot.lane.id == "s-sync",
                     transitionNamespace: nil,
-                    isSelectedTransitionSource: false,
                     onContextMenu: { _ in AnyView(EmptyView()) },
-                    onSelectLane: { _ in },
                     onOpen: {}
                   )
                 }

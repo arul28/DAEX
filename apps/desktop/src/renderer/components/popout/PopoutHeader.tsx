@@ -1,3 +1,4 @@
+import { useStreamerMode, streamerTitle } from "../../lib/streamerMode";
 import { useEffect, type ReactNode } from "react";
 import { ArrowLineDownLeft, Minus, X } from "@phosphor-icons/react";
 import { POPOUT_COPY } from "../../../shared/popout";
@@ -19,9 +20,10 @@ export function PopoutHeader({ frame, title, status, leading, bar, children }: {
   children?: ReactNode;
 }) {
   // The taskbar and the window list name it after its chat.
+  const streamerMode = useStreamerMode();
   useEffect(() => {
-    document.title = title;
-  }, [title]);
+    document.title = streamerTitle(title, streamerMode);
+  }, [title, streamerMode]);
   if (frame.size === "bar") return <PopoutBar frame={frame} title={title} status={status} {...bar} />;
   return (
     <>

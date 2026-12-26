@@ -1,6 +1,9 @@
+import { isParentVisibleTranscriptEnvelope } from "../../../../desktop/src/shared/chatTranscript";
+import type { ChatThreadComment } from "../../../../desktop/src/shared/threadComments";
 import { SYNC_ADOPTION_HANDOFF, SYNC_RPC_PROJECT_LIST } from "../../../../desktop/src/shared/types/sync";
 import type { LaneShareEvent } from "../../../../desktop/src/shared/types/laneShare";
 import type { SessionToolUseRecord } from "../../../../desktop/src/main/services/sessions/sessionToolUseRecord";
+import { COPY_ACTIONS } from "../../../../desktop/src/shared/projectCopyPlan";
 import { cloudFreezeRefusal } from "../power/cloudDeleteFreeze";
 import { REMOTE_PROJECT_ICON_UPLOAD_MAX_BYTES } from "../../../../desktop/src/shared/projectIcons";
 import { readRecentHostStall } from "../runtime/hostStallRecord";
@@ -169,6 +172,7 @@ import type {
   SyncTerminalHistoryResponsePayload,
 } from "../../../../desktop/src/shared/types";
 import {
+  CRSQL_EXPORT_VERSION_GROUP_TOO_LARGE_CODE,
   SYNC_APPLICATION_COMPRESSION_THRESHOLD_BYTES,
   SYNC_COMPACT_INVALIDATION_V1_CAPABILITY,
   SYNC_INVALIDATION_BATCH_MAX_ENVELOPE_BYTES,
@@ -226,6 +230,7 @@ import {
   chatSubscribeUnavailableSnapshot,
   compactChatEventEnvelopeForMobileSync,
   compactChatEventEnvelopeForSync,
+  peerKeepsPinnedEventsApart,
   prepareChatSnapshotEventsForPeer,
   readStoredToolResultResponse,
 } from "./syncChatWire";
@@ -235,7 +240,10 @@ import { reportHelloRejected, reportPeerAccepted } from "./syncHelloTelemetry";
 import type { AccountAuthService } from "../account/accountAuthService";
 import type { AccountSettingsStore } from "../account/accountSettingsStore";
 import type { AccountAttestationConfig } from "../account/sharedAccountAuthService";
-import { verifyClerkAccountAttestation } from "../account/accountAttestationVerifier";
+import {
+  prewarmClerkAccountAttestationJwks,
+  verifyClerkAccountAttestation,
+} from "../account/accountAttestationVerifier";
 import type { createAgentChatService } from "../../../../desktop/src/main/services/chat/agentChatService";
 import type { createCursorCloudFleetService } from "../../../../desktop/src/main/services/chat/cursorCloudFleetService";
 import type { CloudAgentsService } from "../../../../desktop/src/main/services/chat/cloudAgentsService";
@@ -283,7 +291,7 @@ export {
   visibleFileWorkspacesForPeer,
 };
 import type { DeviceRegistryService } from "./deviceRegistryService";
-import { createSyncPairingStore, isValidDpopPublicKey, type SyncPairingRecord } from "./syncPairingStore";
+import { commitPeerPairing, createSyncPairingStore, isValidDpopPublicKey, type SyncPairingCommitState, type SyncPairingRecord } from "./syncPairingStore";
 import { MACHINE_UPDATE_AND_RESTART_ACTION } from "./machineUpdateRemoteCommands";
 import {
   createPairFailureTracker,
@@ -296,6 +304,7 @@ import {
 import {
   createSyncDpopNonceCache,
   evaluatePairedHelloDpop,
+  syncDpopFailureCode,
   syncDpopFailureMessage,
 } from "./syncDpop";
 import {
@@ -317,6 +326,7 @@ import {
 import {
   createSyncPairedChannelService,
   isPairedRuntimeEnvelopeType,
+  type SyncPairedChannelService,
 } from "./syncPairedChannelService";
 import type { SyncPinStore } from "./syncPinStore";
 import type { SyncRuntimeNameStore } from "./syncRuntimeNameStore";
@@ -379,6 +389,8 @@ import {
   createSyncRemoteCommandService,
   evaluateRemoteCommandPolicy,
   isInteractiveControllerPeer,
+  isLiveSessionCommand,
+  ShowConnection,
   remoteCommandArgsFingerprint,
   stableJsonKey,
   type SyncBrowserTabControl,
@@ -386,7 +398,7 @@ import {
 } from "./syncRemoteCommandService";
 import type { WorkToolsStateService } from "../workTools/workToolsStateService";
 import type { createMacDesktopService } from "../../../../desktop/src/main/services/macDesktop/macDesktopService";
-import { isBotScreenStreamAction } from "./botRemoteCommands";
+import { botActionNeedsConnection, isBotScreenStreamAction } from "./botRemoteCommands";
 import { MACHINE_DESKTOP_PROTOCOL_VERSION, isMachineDesktopSyncAction } from "../../../../desktop/src/shared/types/machineDesktop";
 import { isMachineDesktopStreamAction, machineDesktopCallerRefusal } from "../machineDesktop/machineDesktopRemoteCommands";
 import { getProcessMachineDesktopHost } from "../machineDesktop/machineDesktopProcessHost";
@@ -398,6 +410,7 @@ import {
 import { APP_CONTROL_SYNC_CONNECTION_ACTIONS } from "./appControlSyncStream";
 import type { AppControlSyncStream, AppControlSyncStreamSink } from "./appControlSyncStream";
 import type { AppleDeviceRemoteService, AppleStreamTicketIssuer } from "./appleRemoteCommands";
+import type { SurfaceStreamService } from "../surfaceStream/surfaceStreamService";
 import type { AndroidDeviceRemoteService } from "./androidRemoteCommands";
 import { prepareProductAnalyticsRemoteCommand } from "./productAnalyticsRemoteCommand";
 import type { WebhookRemoteSource } from "./webhookRemoteCommands";
@@ -409,6 +422,10 @@ import {
   buildChangesetBatchPayload,
   DEFAULT_MAX_CHANGESET_BATCH_BYTES,
   DEFAULT_MAX_CHANGESET_BATCH_ROWS,
+  makeChangesetBatchId,
+  MAX_CHANGESET_STEP_BYTES,
+  selectLargeStepPart,
+  startsWithLargeChangesetStep,
 } from "./changesetPump";
 import {
   MOBILE_REPLICA_RESEED_MAX_BYTES,
@@ -451,6 +468,7 @@ import {
   type AttachmentUploadRegistry,
 } from "./attachmentUploadService";
 import { tryRouteAppleStreamSocket } from "./appleStreamListenerRoute";
+import { isCodedError } from "../../../../desktop/src/shared/codedError";
 import { MAX_CHAT_ATTACHMENT_BYTES } from "../../../../desktop/src/shared/chatAttachmentLimits";
 import { readInstalledDesktopAppVersion } from "../../../../desktop/src/main/services/native/nativeHelperPaths";
 import { hostUpdateFacts, readMachineUpdateBlock } from "../../lib/hostUpdateFacts";
@@ -628,6 +646,7 @@ const HOST_AUTHORITATIVE_COLUMNS_BY_TABLE = new Map<string, ReadonlySet<string>>
     "settle_source",
     "activity_status_json",
     "activity_status_changed_at",
+    "lead_json",
   ])],
   // A lane's emoji lives in `icon`, and its summary sends only the five
   // legacy icons there. A phone build that predates emoji upserts NULL from
@@ -795,8 +814,6 @@ const SYNC_HOST_CHAT_QUIET_FULL_BATCH_MS = 5_000;
 // Ack window for peers that declare it: batches in flight at once, and the
 // socket buffer past which no more are added. One batch per round trip left a
 // 3G link (400 ms RTT) mostly idle during a cold catch-up.
-/** How long a "too large" reseed result is reused before a new build is tried. */
-const MOBILE_REPLICA_RESEED_TOO_LARGE_REUSE_MS = 30 * 60 * 1000;
 const CHANGESET_ACK_WINDOW_MAX_BATCHES = 8;
 const CHANGESET_ACK_WINDOW_MAX_BUFFERED_BYTES = 1024 * 1024;
 const CHANGESET_ACK_WINDOW_OPEN_AFTER_HELLO_MS = 3_000;
@@ -809,6 +826,10 @@ const SYNC_HOST_FIRST_CHAT_PAGE_HOLD_MAX_MS = 8_000;
 // window grows by one second per 256 KiB of change JSON, so the batch is not
 // resent while it is still arriving.
 const CHANGESET_ACK_TIMEOUT_BYTES_PER_EXTRA_SECOND = 256 * 1024;
+/** How much of a large step is read, and held, at once (about 2.5 MB of chat rows). */
+const LARGE_CHANGESET_STEP_PAGE_ROWS = 10_000;
+/** The smallest part of a large step after failed deliveries. */
+const MIN_LARGE_CHANGESET_STEP_PART_BYTES = 64 * 1024;
 const SYNC_HOST_AUTH_TIMEOUT_MS = 15_000;
 const MAX_CHANGESET_SEND_ATTEMPTS = 6;
 const MIN_RECOVERY_CHANGESET_BATCH_ROWS = 16;
@@ -987,6 +1008,14 @@ const CONCURRENT_READ_COMMAND_ACTIONS: ReadonlySet<string> = new Set([
   // under ASC_READ_ONLY=1); as barriers they held a phone's chat behind them.
   "appStoreConnect.appStatus",
   "appStoreConnect.activity",
+  // Opening a chat reads its history and the lists its first screen needs.
+  "chat.openBundle",
+  // A provider can take many seconds to answer. The catalog can also start the
+  // download of an agent's missing tool; a repeat joins it, so it is safe to retry.
+  "chat.models",
+  "chat.modelCatalog",
+  "personalChats.models",
+  "personalChats.modelCatalog",
 ]);
 
 /**
@@ -1017,10 +1046,34 @@ const DETACHED_COMMAND_ACTIONS: ReadonlySet<string> = new Set([
   "machineDesktop.setup",
 ]);
 
+/**
+ * Envelopes that change nothing but this peer's own subscription, so they run
+ * as reads. A chat_unsubscribe, a roster_unsubscribe or any write after one
+ * still waits for it. {@link readChainKey} keeps those that share state in order.
+ */
+const CONCURRENT_READ_ENVELOPE_TYPES: ReadonlySet<string> = new Set<SyncEnvelope["type"]>([
+  "chat_subscribe",
+  "chat_history",
+  "chat_tool_result",
+  "roster_subscribe",
+  "roster_chats_request",
+  "terminal_history",
+]);
+
+/**
+ * Reads with the same key still run one after the other. A page or a tool
+ * result of a chat needs the subscription that the open before it makes, and
+ * two opens of one chat save and restore it. The roster feed has one position.
+ */
+function readChainKey(envelope: ParsedSyncEnvelope): string | null {
+  if (envelope.type === "roster_subscribe" || envelope.type === "roster_chats_request") return "roster";
+  if (envelope.type !== "chat_subscribe" && envelope.type !== "chat_history" && envelope.type !== "chat_tool_result") return null;
+  const sessionId = toOptionalString((envelope.payload as { sessionId?: unknown } | null)?.sessionId);
+  return sessionId ? `chat:${sessionId}` : null;
+}
+
 export function isConcurrentReadEnvelope(envelope: ParsedSyncEnvelope): boolean {
-  // Opening a chat reads its transcript and records the subscription on this
-  // peer only. A chat_unsubscribe or any command after it still waits for it.
-  if (envelope.type === "chat_subscribe") return true;
+  if (CONCURRENT_READ_ENVELOPE_TYPES.has(envelope.type)) return true;
   if (envelope.type === "file_request") {
     const action = toOptionalString((envelope.payload as Partial<SyncFileRequest> | null)?.action);
     return action !== null && CONCURRENT_READ_FILE_ACTIONS.has(action);
@@ -1030,6 +1083,28 @@ export function isConcurrentReadEnvelope(envelope: ParsedSyncEnvelope): boolean 
     return action !== null && (isConcurrentReadCommandAction(action) || CONCURRENT_READ_COMMAND_ACTIONS.has(action));
   }
   return false;
+}
+
+const LIVE_VOICE_CALL_METHODS: ReadonlySet<string> = new Set([
+  "syncGeminiVoiceState",
+  "executeGeminiVoiceTool",
+  "stopGeminiVoice",
+  "getCodexRealtimeState",
+  "stopCodexRealtime",
+]);
+
+/**
+ * A running voice call's heartbeat, lookup or hang-up, also as a scout's
+ * `bots.call`. These skip the peer's queue: behind a slow write (a commit with
+ * hooks) the heartbeat came too late, and the brain ended a healthy call. Order
+ * does not matter to them: each names its call by token, and captions carry a seq.
+ */
+export function isLiveVoiceCallEnvelope(envelope: ParsedSyncEnvelope): boolean {
+  if (envelope.type !== "command") return false;
+  const payload = envelope.payload as Partial<SyncCommandPayload> | null;
+  const action = toOptionalString(payload?.action);
+  const method = action === "bots.call" ? toOptionalString(payload?.args?.method) : action;
+  return method != null && LIVE_VOICE_CALL_METHODS.has(method.slice(method.lastIndexOf(".") + 1));
 }
 
 function acquirePeerReadSlot(peer: PeerState): Promise<void> {
@@ -1072,7 +1147,7 @@ type ChatScopeRequest = Pick<
   "chatScope" | "projectId" | "projectRootPath"
 >;
 
-type PeerState = {
+type PeerState = SyncPairingCommitState & {
   ws: WebSocket;
   /** Still parked while chat subscriptions restore. Carry through a second host swap. */
   pendingHandoffFrames?: SyncPeerHandoffSnapshot["bufferedMessages"];
@@ -1081,6 +1156,7 @@ type PeerState = {
    * not per device: a reconnect is a new connection and must not inherit the
    * previous socket's viewers.
    */
+  showConnection: ShowConnection;
   macDesktopConnectionId: string;
   /** O(1) per-peer routing for opt-in `macDesktop.streamAck` frames across all projects. */
   macDesktopStreamAckHandlers: Map<string, (ackId: number) => boolean>;
@@ -1095,16 +1171,17 @@ type PeerState = {
   authKind: SyncHostAuthKind;
   pairedDeviceId: string | null;
   pairingRecord: SyncPairingRecord | null;
-  /** Commit negotiation belongs to the socket that requested this re-pair. */
-  pairingCommitOfferedForDeviceId: string | null;
-  /** Set only after this socket authenticates with that staged replacement. */
-  pendingPairingCommitDeviceId: string | null;
-  /** Binds a later commit to the exact rotation this socket authenticated. */
-  pendingPairingCommitSecret: string | null;
   connectedAt: string;
   lastSeenAt: string;
   lastAppliedAt: string | null;
   lastKnownServerDbVersion: number;
+  /**
+   * The newest position the peer itself has. The cursor above also moves over
+   * steps that hold nothing for the peer, and nobody tells the peer. The next
+   * batch starts here (`changesetBatchStart`): after a batch that failed, a
+   * phone refuses every batch that starts after its own position.
+   */
+  peerDbVersion: number;
   latencyMs: number | null;
   awaitingHeartbeatAt: string | null;
   missedHeartbeatCount: number;
@@ -1145,6 +1222,15 @@ type PeerState = {
   subagentProgressCoalescers: Map<string, SubagentProgressCoalescer>;
   chatSubscriptionBindings: Map<string, ChatSubscriptionBinding>;
   chatTranscriptOffsets: Map<string, number>;
+  /**
+   * Project-scope sessions that need a disk catch-up read before the live
+   * flushed-offset fast path can skip `readChatTranscriptEventsSince` (set on
+   * subscribe, backpressure skip, or hydration overlap). Each entry records
+   * the `queuedSeq` barrier that must have flushed before disk catch-up can
+   * clear it, plus a monotonic `dirtyGen` to detect concurrent re-dirtying
+   * across async file reads.
+   */
+  chatLiveStreamDirty: Map<string, { untilFlushSeq: number; dirtyGen: number }>;
   // Progress while scanning one JSONL record that exceeded a normal bounded
   // transcript-delta read. The durable offset above still advances only after
   // a complete newline boundary is found and a deliverable record is parsed.
@@ -1165,10 +1251,12 @@ type PeerState = {
    * declared the ack window. Never non-empty without a pending batch.
    */
   changesetBatchesInFlight: PendingChangesetBatch[];
+  /** The step too large for one batch that this peer is receiving in parts. */
+  largeChangesetStep: LargeChangesetStep | null;
   /** Request id of the hello this socket sent with its upgrade request. */
   upgradeHelloRequestId: string | null;
-  /** The last chat_subscribe scheduled per chat, so opens of one chat stay in order. */
-  chatSubscribeChains: Map<string, Promise<void>>;
+  /** The last read scheduled per {@link readChainKey}, so reads that share state stay in order. */
+  readChains: Map<string, Promise<void>>;
   /** When this peer was last sent a chat_subscribe snapshot (a first page). */
   lastChatSnapshotSentAtMs: number | null;
   /** Changeset batches sent to this socket. */
@@ -1215,6 +1303,32 @@ type PendingChangesetBatch = {
   retryNotBeforeMs: number;
   /** How long to wait for this batch's ack before a resend. */
   ackTimeoutMs: number;
+  /** For a part of a large step: how many of the step's changes it carries. */
+  largeStepRows?: number;
+};
+
+/**
+ * One sync step (db_version) that goes to a peer in parts, because it is too
+ * large for one envelope. Every part but the last names the peer's old cursor
+ * as its end, so the cursor moves with the last part only: a connection lost
+ * in between starts the step again, and a change applied twice changes
+ * nothing. One part is in flight at a time, so the last one goes out only
+ * after the peer applied all the others.
+ */
+type LargeChangesetStep = {
+  /** The peer's cursor while the step is on its way. */
+  fromDbVersion: number;
+  /** Where to start reading; past the cursor when the steps between hold nothing for the peer. */
+  readFromDbVersion: number;
+  /** The step's version; null until its first page is read. */
+  dbVersion: number | null;
+  /** Changes read and not yet acknowledged, whole rows only. The rest stays in the database. */
+  changes: CrsqlChangeRow[];
+  /** The last row read. */
+  readThrough: { dbVersion: number; table: string; pk: CrsqlChangeRow["pk"] } | null;
+  readAll: boolean;
+  partsSent: number;
+  startedAtMs: number;
 };
 
 type CachedMobileCommandWaiter = {
@@ -1267,7 +1381,19 @@ function addMobileCommandWaiter(record: CachedMobileCommand, peer: PeerState, re
   record.waiters.push({ peer, requestId });
 }
 
+export function canManageSyncHost(peer: Pick<PeerState, "authKind" | "pairingRecord">): boolean {
+  return isRecordBackedSyncAuthKind(peer.authKind)
+    && (isRuntimeHostPairingRecord(peer.pairingRecord) || isSyncHostRecoveryPairingRecord(peer.pairingRecord));
+}
+
+export function copyCommandDescriptors() {
+  return COPY_ACTIONS.map((action) => ({
+    action, scope: "runtime" as const, policy: { viewerAllowed: false, controllerAllowed: true, queueable: false },
+  }));
+}
+
 export type SyncProjectCatalogProvider = {
+  copyCommand?: (action: string, args: Record<string, unknown>) => Promise<unknown>;
   listProjects: () => Promise<SyncProjectCatalogPayload>;
   prepareProjectConnection: (args: SyncProjectSwitchRequestPayload) => Promise<SyncProjectSwitchResultPayload>;
   completeProjectConnection?: (
@@ -1339,7 +1465,7 @@ type SyncHostServiceArgs = {
   cloudAgentsService?: CloudAgentsService | null;
   personalChatScope?: Pick<
     PersonalChatScopeContract,
-    "call" | "streamEvents" | "transcriptPath" | "isTurnActive"
+    "call" | "streamEvents" | "transcriptPath" | "isTurnActive" | "answerCloudTierRequest"
   >;
   aiIntegrationService?: ReturnType<typeof createAiIntegrationService> | null;
   jevService?: Pick<JevService, "decide" | "status"> | null;
@@ -1398,6 +1524,8 @@ type SyncHostServiceArgs = {
   getAppleRemoteBitrateKbpsCap?: () => number | null;
   androidDeviceService?: AndroidDeviceRemoteService | null;
   androidStreamRelay?: AppleStreamTicketIssuer | null;
+  /** Live video of App Control apps and browser tabs. */
+  surfaceStreams?: SurfaceStreamService | null;
   linearCredentialService?: ReturnType<typeof createLinearCredentialService> | null;
   getLinearIssueTracker?: () => ReturnType<typeof createLinearIssueTracker> | null;
   projectConfigService?: ReturnType<typeof createProjectConfigService>;
@@ -2231,6 +2359,10 @@ export function buildSyncHostHelloOkPayload(args: {
       // connection: the project host answers and closes it before arbitration,
       // and the projectless brain has no arbitration to replace it with.
       connectionProbe: true as const,
+      // Both sync host and brain actions handler decode inbound ADE1 binary
+      // frames (`parseSyncEnvelopeFrame`), so desktop clients may send
+      // compressed outbound envelopes without base64 JSON expansion.
+      binaryEnvelopes: true as const,
     },
   };
   const maxBytes = args.maxProjectCatalogEnvelopeBytes ?? MAX_PROJECT_CATALOG_ENVELOPE_BYTES;
@@ -2486,8 +2618,12 @@ export type ChatEventReplayBufferEntry = {
 export type ChatEventReplayBuffer = {
   /** Highest seq assigned for this session (0 when no events recorded yet). */
   latestSeq: number;
-  /** Oldest-first ring buffer of recently broadcast events. */
+  /** Oldest-first view of recently broadcast events (backed by an O(1) ring). */
   entries: ChatEventReplayBufferEntry[];
+  /** Circular ring backing store (O(1) push/evict, O(log N) resume slice). */
+  _ring: Array<ChatEventReplayBufferEntry | undefined>;
+  _head: number;
+  _count: number;
   totalBytes: number;
   /** Delivery-key → assigned seq, so live + transcript-pump duplicates share one seq. */
   seqByKey: Map<string, number>;
@@ -2496,6 +2632,84 @@ export type ChatEventReplayBuffer = {
 };
 
 const MOBILE_PROGRESS_REPAIR_MAX_AGENTS = 256;
+
+function jsonEscapedStringLength(str: string): number {
+  let len = str.length + 2;
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i);
+    if (
+      code === 0x22 // "
+      || code === 0x5c // \
+      || code === 0x08 // \b
+      || code === 0x0c // \f
+      || code === 0x0a // \n
+      || code === 0x0d // \r
+      || code === 0x09 // \t
+    ) {
+      len += 1;
+    } else if (code < 0x20) {
+      len += 5; // \u00XX
+    } else if (code >= 0xd800 && code <= 0xdfff) {
+      if (code <= 0xdbff && i + 1 < str.length) {
+        const next = str.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          i += 1;
+          continue;
+        }
+      }
+      len += 5; // lone surrogate -> \uXXXX
+    }
+  }
+  return len;
+}
+
+/**
+ * Allocation-free upper-bound estimator for `JSON.stringify(value).length`.
+ * Guaranteed never to undercount strings (exact JSON escape length), numbers
+ * (24-char IEEE-754 ceiling), or keys; returns `null` for deep nesting
+ * (`depth >= 6`) or custom `toJSON()` objects so callers fall back to exact
+ * `JSON.stringify(value).length`.
+ */
+function estimateJsonValueBytes(value: unknown, depth = 0): number | null {
+  if (value === null || value === undefined) return 4;
+  if (typeof value === "string") return jsonEscapedStringLength(value);
+  if (typeof value === "number") return Number.isFinite(value) ? 24 : 4;
+  if (typeof value === "boolean") return value ? 4 : 5;
+  if (depth >= 6) return null;
+  if (typeof value === "object") {
+    if (typeof (value as { toJSON?: unknown }).toJSON === "function") return null;
+    if (Array.isArray(value)) {
+      let total = 2;
+      for (let i = 0; i < value.length; i += 1) {
+        const child = estimateJsonValueBytes(value[i], depth + 1);
+        if (child === null) return null;
+        total += child + 1;
+      }
+      return total;
+    }
+    let total = 2;
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (entry === undefined) continue;
+      const child = estimateJsonValueBytes(entry, depth + 1);
+      if (child === null) return null;
+      total += jsonEscapedStringLength(key) + 2 + child;
+    }
+    return total;
+  }
+  return null;
+}
+
+function replayBufferRingAt(buffer: ChatEventReplayBuffer, logicalIndex: number): ChatEventReplayBufferEntry {
+  return buffer._ring[(buffer._head + logicalIndex) % buffer._ring.length]!;
+}
+
+function replayBufferSnapshotEntries(buffer: ChatEventReplayBuffer): ChatEventReplayBufferEntry[] {
+  const out = new Array<ChatEventReplayBufferEntry>(buffer._count);
+  for (let i = 0; i < buffer._count; i += 1) {
+    out[i] = replayBufferRingAt(buffer, i);
+  }
+  return out;
+}
 
 function rememberMobileProgressRepair(
   buffer: ChatEventReplayBuffer,
@@ -2518,13 +2732,22 @@ export function createChatEventReplayBuffer(initialSequence = 0): ChatEventRepla
     && initialSequence > 0
     ? Math.floor(initialSequence)
     : 0;
-  return {
+  const buffer: ChatEventReplayBuffer = {
     latestSeq,
     entries: [],
+    _ring: [],
+    _head: 0,
+    _count: 0,
     totalBytes: 0,
     seqByKey: new Map(),
     mobileProgressRepairByAgent: new Map(),
   };
+  Object.defineProperty(buffer, "entries", {
+    enumerable: true,
+    configurable: true,
+    get: () => replayBufferSnapshotEntries(buffer),
+  });
+  return buffer;
 }
 
 function lifecycleAgentKey(event: AgentChatEventEnvelope["event"]): string | null {
@@ -2586,19 +2809,51 @@ export function recordChatEventInReplayBuffer(
     const agentKey = lifecycleAgentKey(event.event);
     if (agentKey) buffer.mobileProgressRepairByAgent.delete(agentKey);
   }
-  let bytes = 512;
-  try {
-    bytes = JSON.stringify(syncEvent).length;
-  } catch {
-    // keep the conservative default
-  }
-  buffer.entries.push({ seq, bytes, event: syncEvent });
-  buffer.totalBytes += bytes;
-  while (
-    buffer.entries.length > 0
-    && (buffer.entries.length > CHAT_EVENT_REPLAY_MAX_EVENTS || buffer.totalBytes > CHAT_EVENT_REPLAY_MAX_BYTES)
+  // Fast allocation-free byte estimate; verify exact JSON length when deep
+  // (depth >= 6) or near the byte cap so steady-state streaming never allocates
+  // JSON strings while deep MCP payloads never exceed CHAT_EVENT_REPLAY_MAX_BYTES.
+  const estimatedBytes = estimateJsonValueBytes(syncEvent);
+  let bytes = estimatedBytes ?? CHAT_EVENT_REPLAY_MAX_BYTES;
+  if (
+    estimatedBytes === null
+    || bytes > CHAT_EVENT_REPLAY_MAX_BYTES / 4
+    || buffer.totalBytes + bytes > CHAT_EVENT_REPLAY_MAX_BYTES
   ) {
-    const removed = buffer.entries.shift()!;
+    try {
+      bytes = JSON.stringify(syncEvent).length;
+    } catch {
+      // keep the conservative fallback
+    }
+  }
+  const entry: ChatEventReplayBufferEntry = { seq, bytes, event: syncEvent };
+  if (buffer._count === buffer._ring.length) {
+    const nextCap = buffer._ring.length === 0
+      ? Math.min(CHAT_EVENT_REPLAY_MAX_EVENTS, 64)
+      : Math.min(CHAT_EVENT_REPLAY_MAX_EVENTS, buffer._ring.length * 2);
+    if (nextCap > buffer._ring.length) {
+      const grown = new Array<ChatEventReplayBufferEntry | undefined>(nextCap);
+      for (let i = 0; i < buffer._count; i += 1) {
+        grown[i] = replayBufferRingAt(buffer, i);
+      }
+      buffer._ring = grown;
+      buffer._head = 0;
+    }
+  }
+  if (buffer._count >= CHAT_EVENT_REPLAY_MAX_EVENTS && buffer._count > 0) {
+    const evicted = buffer._ring[buffer._head]!;
+    buffer._ring[buffer._head] = undefined;
+    buffer._head = (buffer._head + 1) % buffer._ring.length;
+    buffer._count -= 1;
+    buffer.totalBytes -= evicted.bytes;
+  }
+  buffer._ring[(buffer._head + buffer._count) % buffer._ring.length] = entry;
+  buffer._count += 1;
+  buffer.totalBytes += bytes;
+  while (buffer._count > 0 && buffer.totalBytes > CHAT_EVENT_REPLAY_MAX_BYTES) {
+    const removed = buffer._ring[buffer._head]!;
+    buffer._ring[buffer._head] = undefined;
+    buffer._head = (buffer._head + 1) % buffer._ring.length;
+    buffer._count -= 1;
     buffer.totalBytes -= removed.bytes;
   }
   return seq;
@@ -2631,17 +2886,34 @@ export function planChatEventResume(
     // Client is already current; nothing to replay and no snapshot needed.
     return { mode: "replay", entries: [] };
   }
-  const oldestBuffered = buffer.entries[0]?.seq;
+  const oldestBuffered = buffer._count > 0 ? replayBufferRingAt(buffer, 0).seq : undefined;
   if (oldestBuffered == null || oldestBuffered > sinceSeq + 1) {
     // Gap not coverable: events between sinceSeq and the buffer were evicted.
     return { mode: "snapshot" };
   }
-  return { mode: "replay", entries: buffer.entries.filter((entry) => entry.seq > sinceSeq) };
+  // Binary search for the first entry with seq > sinceSeq.
+  let lo = 0;
+  let hi = buffer._count;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (replayBufferRingAt(buffer, mid).seq > sinceSeq) hi = mid;
+    else lo = mid + 1;
+  }
+  const replayed: ChatEventReplayBufferEntry[] = [];
+  for (let i = lo; i < buffer._count; i += 1) {
+    replayed.push(replayBufferRingAt(buffer, i));
+  }
+  return { mode: "replay", entries: replayed };
 }
 
 export function createSyncHostService(args: SyncHostServiceArgs) {
   const verifyAccountAttestation = args.verifyAccountAttestation
     ?? verifyClerkAccountAttestation;
+  // Warm Clerk's JWKS eagerly at startup so the first incoming relay `hello`
+  // after boot or cloud wake does not pay a synchronous JWKS HTTPS fetch.
+  if (!args.verifyAccountAttestation && process.env.VITEST !== "true") {
+    void prewarmClerkAccountAttestationJwks(args.getAccountAttestationConfig?.());
+  }
   // Per-peer delivered-changeset watermark bookkeeping. Declared here so the
   // peer close handler and the handoff adoption path — both of which can run
   // before the helpers further down are reached — never touch a TDZ binding.
@@ -2730,6 +3002,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     getAppleRemoteBitrateKbpsCap: args.getAppleRemoteBitrateKbpsCap,
     androidDeviceService: args.androidDeviceService,
     androidStreamRelay: args.androidStreamRelay,
+    surfaceStreams: args.surfaceStreams,
     linearCredentialService: args.linearCredentialService,
     getLinearIssueTracker: args.getLinearIssueTracker,
     projectConfigService: args.projectConfigService,
@@ -3063,12 +3336,38 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       if (accountLeaseCheckInFlight === check) accountLeaseCheckInFlight = null;
     }
   };
+  const hasUnexpiredAccountLease = (
+    status: ReturnType<typeof readExplicitAccountStatus>,
+  ): boolean =>
+    status.userId != null
+    && !status.retained
+    && status.expiresAtMs != null
+    && Number.isFinite(status.expiresAtMs)
+    && status.expiresAtMs > Date.now();
+  const resolveAccountLeaseForHello = async (): Promise<string | null> => {
+    const initialStatus = readExplicitAccountStatus();
+    applyAccountLeaseFromStatus(initialStatus);
+    const userId = initialStatus.userId;
+    if (!userId || !args.accountAuthService) return null;
+    if (initialStatus.retained) return userId;
+    if (hasUnexpiredAccountLease(initialStatus)) {
+      if (accountLeaseContinuityUserId !== userId) {
+        seedAccountContinuity(userId, initialStatus.expiresAtMs);
+      }
+      if (initialStatus.expiresAtMs! - Date.now() <= 2 * 60_000) {
+        void refreshAccountLease().catch(() => undefined);
+      }
+      return userId;
+    }
+    return await refreshAccountLease();
+  };
   const captureAccountAuthorization = async (): Promise<{
     userId: string;
     generation: number;
   } | null> => {
-    const userId = await refreshAccountLease();
-    return userId ? { userId, generation: accountLeaseGeneration } : null;
+    const userId = await resolveAccountLeaseForHello();
+    if (!userId) return null;
+    return { userId, generation: accountLeaseGeneration };
   };
 
   const installRelayAuthorization = (
@@ -3564,6 +3863,8 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
   let disposed = false;
   /** The scouts host's event subscription (`ensureBotsEvents`); declared early: a handoff adopts peers during construction. */
   let stopBotsEvents: (() => void) | null = null;
+  /** Declared early for the same reason: a handoff sends envelopes during construction before `pairedChannelService` is initialized. */
+  let pairedChannelServiceRef: SyncPairedChannelService<WebSocket> | null = null;
   let startupError: Error | null = null;
   // Timer ticks that touch the project database (the local device row is a
   // CRR write) must never throw out of the timer: an uncaught error there
@@ -3621,8 +3922,6 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
   // cache is capped at 10k rows / 4 MiB and therefore cannot grow with the
   // database; an oversized replica falls back to incremental replay.
   let mobileReplicaReseedCache: MobileReplicaReseedCache | null = null;
-  /** When the cached reseed was found too large (see MOBILE_REPLICA_RESEED_TOO_LARGE_REUSE_MS). */
-  let mobileReplicaReseedTooLargeAtMs: number | null = null;
   let mobileReplicaReseedAdvancedPollGeneration = -1;
   // A build step reads off the event loop, so a later poll can arrive while it runs; two steps on one
   // cache would scan the same window twice.
@@ -3714,21 +4013,21 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
           peer.pendingTerminalOwnershipChanges = Math.max(0, peer.pendingTerminalOwnershipChanges - 1);
         }
       });
+    if (peer.authenticated && isLiveVoiceCallEnvelope(envelope)) {
+      void runEnvelope();
+      return;
+    }
     const previousWork = peer.messageQueue.catch(() => {});
     let scheduled: Promise<void>;
     if (isConcurrentReadEnvelope(envelope)) {
-      // Two opens of the same chat save and restore that chat's subscription
-      // state, so they still run one after the other.
-      const chatSessionId = envelope.type === "chat_subscribe"
-        ? toOptionalString((envelope.payload as SyncChatSubscribePayload | null)?.sessionId)
-        : null;
-      const previousSameChat = chatSessionId
-        ? peer.chatSubscribeChains.get(chatSessionId)?.catch(() => {}) ?? Promise.resolve()
+      const chainKey = readChainKey(envelope);
+      const previousInChain = chainKey
+        ? peer.readChains.get(chainKey)?.catch(() => {}) ?? Promise.resolve()
         : Promise.resolve();
       // Wait for the preceding write barrier BEFORE taking a read slot: a
       // read that held a slot while waiting on a write could starve an
       // earlier read the write is itself waiting on.
-      scheduled = Promise.all([peer.writeQueue.catch(() => {}), previousSameChat]).then(async () => {
+      scheduled = Promise.all([peer.writeQueue.catch(() => {}), previousInChain]).then(async () => {
         await acquirePeerReadSlot(peer);
         try {
           await runEnvelope();
@@ -3736,10 +4035,10 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
           releasePeerReadSlot(peer);
         }
       });
-      if (chatSessionId) {
-        peer.chatSubscribeChains.set(chatSessionId, scheduled);
+      if (chainKey) {
+        peer.readChains.set(chainKey, scheduled);
         void scheduled.finally(() => {
-          if (peer.chatSubscribeChains.get(chatSessionId) === scheduled) peer.chatSubscribeChains.delete(chatSessionId);
+          if (peer.readChains.get(chainKey) === scheduled) peer.readChains.delete(chainKey);
         });
       }
     } else {
@@ -4126,6 +4425,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
   }
 
   function releaseScreenStreams(peer: PeerState): void {
+    peer.showConnection.dispose();
     // Every Mac Desktop viewer this socket owned is gone. The release stops
     // the encoder when the set empties, same as a closing chat.
     peer.macDesktopStreamAckHandlers.clear();
@@ -4163,6 +4463,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     const peer: PeerState = {
       ws,
       pendingHandoffFrames: pending?.messages,
+      showConnection: new ShowConnection(),
       macDesktopConnectionId: desktopStreams?.connectionId ?? randomUUID(),
       macDesktopStreamAckHandlers: desktopStreams?.ackHandlers ?? new Map(),
       appControlStreamAckHandlers: desktopStreams?.appControlAckHandlers ?? new Map(),
@@ -4183,6 +4484,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       framesReceived: 0,
       lastAppliedAt: null,
       lastKnownServerDbVersion: 0,
+      peerDbVersion: 0,
       latencyMs: null,
       awaitingHeartbeatAt: null,
       missedHeartbeatCount: 0,
@@ -4207,14 +4509,16 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       subagentProgressCoalescers: new Map(),
       chatSubscriptionBindings: new Map(),
       chatTranscriptOffsets: new Map(),
+      chatLiveStreamDirty: new Map(),
       chatTranscriptScanOffsets: new Map(),
       chatEventIdsSent: new Map(),
       resolvedChatTranscriptPaths: new Map(),
       projectChatTranscriptPaths: new Map(),
       pendingChangesetBatch: null,
       changesetBatchesInFlight: [],
+      largeChangesetStep: null,
       upgradeHelloRequestId: null,
-      chatSubscribeChains: new Map(),
+      readChains: new Map(),
       lastChatSnapshotSentAtMs: null,
       changesetBatchesSent: 0,
       helloAcceptedAtMs: 0,
@@ -4426,7 +4730,9 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       projectSwitchInPlaceEnabled: Boolean(sharedListener) && !guestsOnly && isReplicaSyncPeer(input.peer),
       remoteCommandSupportedActions: remoteCommandService.getSupportedActions(),
       remoteCommandDescriptors: remoteCommandService.getDescriptors(),
-      localCommandDescriptors: localPresenceCommandDescriptors,
+      localCommandDescriptors: args.projectCatalogProvider?.copyCommand && canManageSyncHost(peer)
+        ? [...localPresenceCommandDescriptors, ...copyCommandDescriptors()]
+        : localPresenceCommandDescriptors,
       compressionThresholdBytes,
       maxProjectCatalogEnvelopeBytes,
       cloudRelayWssUrl: args.getCloudRelayWssUrl?.() ?? null,
@@ -4587,20 +4893,25 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         terminalInputDedupeLedger.restore(snapshot.terminalInputDedupe ?? []);
         peer.connectedAt = snapshot.connectedAt;
         const serverDbSiteId = args.db.sync.getSiteId();
-        // Only replica peers are handed off (the depositing host closes roster
-        // sockets), so this cursor always belongs to a replica.
-        peer.lastKnownServerDbVersion = adoptedSyncHostCursorForPeer({
+        const resolvedCursor = {
           peer: snapshot.metadata,
           serverDbSiteId,
           serverDbVersion: args.db.sync.getDbVersion(),
+          hostWatermark: readPeerDeliveredWatermark(snapshot.metadata?.deviceId, serverDbSiteId),
+        };
+        // Only replica peers are handed off (the depositing host closes roster
+        // sockets), so this cursor always belongs to a replica.
+        peer.lastKnownServerDbVersion = adoptedSyncHostCursorForPeer({
+          ...resolvedCursor,
           snapshotServerDbSiteId: snapshot.serverDbSiteId,
           snapshotLastKnownServerDbVersion: snapshot.lastKnownServerDbVersion,
-          hostWatermark: readPeerDeliveredWatermark(snapshot.metadata?.deviceId, serverDbSiteId),
           // Adoption inherits a cursor the depositing owner already resolved;
           // log a clamp but do not seed a row from it, because the deposited
           // value can legitimately be ahead of anything recorded here.
           onCursorResolved: (info) => logPeerCursorRewound(snapshot.metadata?.deviceId ?? null, info),
         });
+        // The deposited cursor can be past steps the peer never heard of: its own hello is what it had for sure.
+        peer.peerDbVersion = Math.min(peer.lastKnownServerDbVersion, initialSyncHostCursorForPeer(resolvedCursor));
         // First, and with no await since the peer was registered: everything
         // below, and every batch from the pump, is about this host's database.
         if (supportsProjectSwitchInPlace(peer) && !sendProjectHostChanged(peer)) {
@@ -5495,6 +5806,12 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
   function send<TPayload>(target: WebSocket | PeerState, type: SyncEnvelope["type"], payload: TPayload, requestId?: string | null): boolean {
     const ws = target instanceof WebSocket ? target : target.ws;
     if (ws.readyState !== WebSocket.OPEN) return false;
+    // Preserve strict wire ordering: flush any same-tick coalesced `rpc_data`
+    // bytes on this peer before sending a non-`rpc_data` envelope.
+    if (type !== "rpc_data") {
+      pairedChannelServiceRef?.flushPendingPeerWrites(ws);
+      if (ws.readyState !== WebSocket.OPEN) return false;
+    }
     const guestPayload = laneShareGuestOutboundPayload(ws, type, payload);
     if (!guestPayload) return false;
     payload = guestPayload.payload;
@@ -5522,6 +5839,10 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
   ): boolean {
     const ws = peer.ws;
     if (ws.readyState !== WebSocket.OPEN) return false;
+    if (type !== "rpc_data") {
+      pairedChannelServiceRef?.flushPendingPeerWrites(ws);
+      if (ws.readyState !== WebSocket.OPEN) return false;
+    }
     const guestPayload = laneShareGuestOutboundPayload(ws, type, payload);
     if (!guestPayload) return false;
     payload = guestPayload.payload;
@@ -5621,6 +5942,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       return peer ? sendRequired(peer, type, payload) : false;
     },
   });
+  pairedChannelServiceRef = pairedChannelService;
 
   function shouldDeferBackgroundChangesForChat(peer: PeerState): boolean {
     return shouldDeferSyncHostBackgroundChangesForChat({
@@ -5635,8 +5957,16 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     payload: TPayload,
     requestId?: string | null,
   ): Promise<void> {
-    if (ws.readyState === WebSocket.CLOSING || ws.readyState === WebSocket.CLOSED) {
+    const isClosingOrClosed = (): boolean =>
+      ws.readyState === WebSocket.CLOSING || ws.readyState === WebSocket.CLOSED;
+    if (isClosingOrClosed()) {
       return Promise.reject(new Error("Cannot send on closed WebSocket."));
+    }
+    if (type !== "rpc_data") {
+      pairedChannelServiceRef?.flushPendingPeerWrites(ws);
+      if (isClosingOrClosed()) {
+        return Promise.reject(new Error("Cannot send on closed WebSocket."));
+      }
     }
     const guestPayload = laneShareGuestOutboundPayload(ws, type, payload);
     if (!guestPayload) {
@@ -5759,6 +6089,11 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     return isRuntimeOnlySyncPeer(peer);
   }
 
+  /** A compact browser gets the names of the changed tables only, so no step is too large for it. */
+  function peerReceivesChangesetRows(peer: PeerState): boolean {
+    return !isCompactInvalidationBrowserPeer(peer.metadata);
+  }
+
   /** Every outbound `changeset_batch` names the database its versions count in. */
   function sendChangesetEnvelope(peer: PeerState, payload: SyncChangesetBatchPayload): boolean {
     return send(peer, "changeset_batch", {
@@ -5815,6 +6150,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       changes,
       maxRows: options.maxRows ?? maxChangesetBatchRows,
       maxBytes: options.maxBytes ?? maxChangesetBatchBytes,
+      maxStepBytes: peerReceivesChangesetRows(peer) ? MAX_CHANGESET_STEP_BYTES : undefined,
     });
     return payload ? sendChangesetBatchPayload(peer, payload) : null;
   }
@@ -5827,26 +6163,16 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     const cachedTargetLag = mobileReplicaReseedCache
       ? targetDbVersion - mobileReplicaReseedCache.targetDbVersion
       : 0;
-    // A compacted state over the cap stays over it for a long while (it only
-    // grows with the project), so a "too large" result is reused for a time
-    // instead of being rebuilt over several polls for every cold phone. Once
-    // the database has moved past the gap, it is rebuilt as before: later
-    // changes can make the state small enough.
-    if (
-      mobileReplicaReseedCache?.status === "too_large"
-      && mobileReplicaReseedTooLargeAtMs != null
-      && Date.now() - mobileReplicaReseedTooLargeAtMs < MOBILE_REPLICA_RESEED_TOO_LARGE_REUSE_MS
-      && cachedTargetLag <= SYNC_HOST_MOBILE_REPLICA_RESEED_GAP
-    ) {
-      return mobileReplicaReseedCache;
-    }
+    // A compacted state over the cap stays over it (it grows with the
+    // project), and a far-behind phone gets nothing while a build runs (9 s on
+    // a large project). So "too large" holds until this host starts again.
+    if (mobileReplicaReseedCache?.status === "too_large") return mobileReplicaReseedCache;
     if (
       !mobileReplicaReseedCache
       || mobileReplicaReseedCache.targetDbVersion <= peerDbVersion
       || cachedTargetLag > SYNC_HOST_MOBILE_REPLICA_RESEED_GAP
     ) {
       mobileReplicaReseedCache = createMobileReplicaReseedCache(targetDbVersion);
-      mobileReplicaReseedTooLargeAtMs = null;
       args.logger.info("sync_host.mobile_replica_reseed_started", {
         targetDbVersion,
         maxRows: MOBILE_REPLICA_RESEED_MAX_ROWS,
@@ -5882,7 +6208,6 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       mobileReplicaReseedStepInFlight = false;
     }
     if (advancedCache.status === "too_large") {
-      mobileReplicaReseedTooLargeAtMs = Date.now();
       args.logger.info("sync_host.mobile_replica_reseed_skipped", {
         targetDbVersion: advancedCache.targetDbVersion,
         scanFromDbVersion: advancedCache.scanFromDbVersion,
@@ -5912,7 +6237,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     const payload = buildMobileReplicaReseedPayload({
       cache,
       deviceId,
-      fromDbVersion: peer.lastKnownServerDbVersion,
+      fromDbVersion: changesetBatchStart(peer),
     });
     if (!payload) {
       return { status: "too_large" };
@@ -6920,12 +7245,71 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
 
       const startOffset = peer.chatTranscriptOffsets.get(sessionId) ?? 0;
       const scanOffset = peer.chatTranscriptScanOffsets.get(sessionId) ?? null;
+      const isLiveProjectSubscription = peer.chatSubscriptionBindings.get(sessionId)?.scope === "project";
+      const liveSubscriptionUnchanged = (): boolean =>
+        peer.subscribedChatSessionIds.has(sessionId)
+        && !peer.hydratingChatSessionIds.has(sessionId)
+        && peer.chatSubscriptionBindings.get(sessionId)?.scope === "project"
+        && (peer.chatTranscriptOffsets.get(sessionId) ?? 0) === startOffset;
+      // For self-owned live `"project"` chats where every live event since
+      // subscribe was delivered via `broadcastChatEvent` and all prior pending
+      // writes have flushed & been caught up to EOF, skip opening/parsing the
+      // JSONL file when `stat.size` lies within the contiguous byte range
+      // exclusively appended by this process's `agentChatService`.
+      if (isLiveProjectSubscription && scanOffset == null && !peer.chatLiveStreamDirty.has(sessionId)) {
+        const knownLiveState = args.agentChatService?.getKnownLiveTranscriptFlushState?.(transcriptPath) ?? null;
+        if (knownLiveState?.range) {
+          const stat = await fs.promises.stat(transcriptPath).catch(() => null);
+          // Re-verify subscription, hydration, dirty, scan, and offset state
+          // after awaiting `stat` so concurrent unsubscribes/re-subscribes or
+          // live backpressure drops can never be clobbered.
+          if (
+            !liveSubscriptionUnchanged()
+            || peer.chatLiveStreamDirty.has(sessionId)
+            || (peer.chatTranscriptScanOffsets.get(sessionId) ?? null) !== null
+          ) {
+            continue;
+          }
+          const freshRange = args.agentChatService?.getKnownLiveTranscriptFlushState?.(transcriptPath)?.range ?? null;
+          if (stat) {
+            if (stat.size < startOffset) {
+              peer.chatTranscriptOffsets.set(sessionId, stat.size);
+              continue;
+            }
+            if (stat.size === startOffset) continue;
+            if (freshRange && startOffset >= freshRange.startOffset && stat.size <= freshRange.endOffset) {
+              peer.chatTranscriptOffsets.set(sessionId, stat.size);
+              continue;
+            }
+          }
+        }
+      }
+      const dirtyBeforeRead = isLiveProjectSubscription
+        ? peer.chatLiveStreamDirty.get(sessionId) ?? null
+        : null;
+      // Snapshot `flushedSeq` BEFORE opening the file so clearing dirty proves
+      // that every write up through `untilFlushSeq` was already durable on disk
+      // prior to `fh.stat()` inside `readChatTranscriptEventsSince`.
+      const flushedSeqBeforeRead = isLiveProjectSubscription
+        ? (args.agentChatService?.getKnownLiveTranscriptFlushState?.(transcriptPath)?.flushedSeq ?? 0)
+        : 0;
       const {
         events,
         nextOffset,
         nextScanOffset,
         droppedOversizedRecordBytes,
+        reachedEof,
+        readFailed,
       } = await readChatTranscriptEventsSince(transcriptPath, startOffset, scanOffset);
+      // Guard against concurrent unsubscribe, re-subscribe, or hydration reset
+      // while the transcript read was in flight.
+      if (
+        !peer.subscribedChatSessionIds.has(sessionId)
+        || peer.hydratingChatSessionIds.has(sessionId)
+        || (peer.chatTranscriptOffsets.get(sessionId) ?? 0) !== startOffset
+      ) {
+        continue;
+      }
       if (droppedOversizedRecordBytes != null) {
         args.logger.warn("sync_host.chat_transcript_record_too_large", {
           peerDeviceId: peer.metadata?.deviceId ?? null,
@@ -6936,6 +7320,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       }
       let allEventsDelivered = true;
       for (const event of events) {
+        if (event.sessionId !== sessionId || !isParentVisibleTranscriptEnvelope(event)) continue;
         const seq = recordChatEventSeq(event);
         if (sendChatEvent(peer, event, seq) === "failed") {
           allEventsDelivered = false;
@@ -6948,10 +7333,39 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       }
       if (nextScanOffset == null) {
         peer.chatTranscriptScanOffsets.delete(sessionId);
+        if (
+          isLiveProjectSubscription
+          && dirtyBeforeRead !== null
+          && !readFailed
+          && reachedEof
+          && flushedSeqBeforeRead >= dirtyBeforeRead.untilFlushSeq
+          && peer.chatSubscriptionBindings.get(sessionId)?.scope === "project"
+          && peer.chatLiveStreamDirty.get(sessionId)?.dirtyGen === dirtyBeforeRead.dirtyGen
+        ) {
+          peer.chatLiveStreamDirty.delete(sessionId);
+        }
       } else {
         peer.chatTranscriptScanOffsets.set(sessionId, nextScanOffset);
       }
     }
+  }
+
+  let nextChatLiveStreamDirtyGen = 0;
+
+  function markChatLiveStreamDirty(
+    peer: PeerState,
+    sessionId: string,
+    transcriptPathHint?: string | null,
+  ): void {
+    const transcriptPath = transcriptPathHint ?? projectChatTranscriptPathFor(peer, sessionId);
+    const queuedSeq = transcriptPath
+      ? (args.agentChatService?.getKnownLiveTranscriptFlushState?.(transcriptPath)?.queuedSeq ?? 0)
+      : 0;
+    const prev = peer.chatLiveStreamDirty.get(sessionId);
+    peer.chatLiveStreamDirty.set(sessionId, {
+      untilFlushSeq: Math.max(prev?.untilFlushSeq ?? 0, queuedSeq),
+      dirtyGen: ++nextChatLiveStreamDirtyGen,
+    });
   }
 
   function broadcastChatEvent(event: AgentChatEventEnvelope): void {
@@ -6961,26 +7375,209 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     if (isClaudePluginUiOnlyMetaEvent(event.event)) return;
     // A shell password prompt is live state for the person's window, answered
     // by the chat's pin. It never enters the replay buffer a phone reads.
-    if (isCopilotShellAuthOnlyMetaEvent(event.event)) return;
+    if (!isParentVisibleTranscriptEnvelope(event) || isCopilotShellAuthOnlyMetaEvent(event.event)) return;
     // Record unconditionally (even with no subscribed peers) so the replay
     // buffer can cover events that happened while a phone was disconnected.
     const seq = recordChatEventSeq(event);
     for (const peer of peers) {
       if (!peer.authenticated || peer.ws.readyState !== WebSocket.OPEN) continue;
-      if (isPeerBackpressured(peer)) continue;
       if (!peer.subscribedChatSessionIds.has(event.sessionId)) continue;
-      if (peer.hydratingChatSessionIds.has(event.sessionId)) continue;
       // Personal and foreign-project subscriptions get events from their
       // resolved transcript paths — never the active project's live broadcast,
       // even when a local session shares the session id.
       if (peer.chatSubscriptionBindings.get(event.sessionId)?.scope !== "project") continue;
-      sendChatEvent(peer, event, seq);
+      if (isPeerBackpressured(peer) || peer.hydratingChatSessionIds.has(event.sessionId)) {
+        markChatLiveStreamDirty(peer, event.sessionId);
+        continue;
+      }
+      if (sendChatEvent(peer, event, seq) === "failed") {
+        markChatLiveStreamDirty(peer, event.sessionId);
+      }
     }
     // A chat lifecycle event for the host project updates its roster status
     // live (other booted scopes are covered by the safety poll + live overlay).
     // Per-token streaming deltas and comment-list updates change nothing on the
     // roster.
     if (shouldMarkRosterDirtyForChatEvent(event.event)) markRosterDirty();
+  }
+
+  // Deduplicate concurrent in-flight off-thread CRR exports across multiple
+  // replica peers polling the exact same `(currentDbVersion, fromDbVersion,
+  // throughDbVersion, maxRows)` window. Deleting each entry on `.finally()`
+  // ensures out-of-order generations never thrash, ack-pumped exports at a
+  // newer `currentDbVersion` never read stale snapshots, and no rows stay
+  // pinned in memory at idle.
+  const inFlightExportCache = new Map<string, Promise<CrsqlChangeRow[]>>();
+
+  function exportChangesDeduplicated(
+    currentDbVersion: number,
+    fromDbVersion: number,
+    throughDbVersion: number,
+    maxRows: number,
+    rejectOversizedVersionGroup: boolean,
+  ): Promise<CrsqlChangeRow[]> {
+    const cacheKey = `${currentDbVersion}:${fromDbVersion}:${throughDbVersion}:${maxRows}:${rejectOversizedVersionGroup}`;
+    const existing = inFlightExportCache.get(cacheKey);
+    if (existing) return existing;
+    const exportFn = args.db.sync.exportChangesSinceOffThread ?? args.db.sync.exportChangesSince;
+    const promise = Promise.resolve()
+      .then(() => exportFn(fromDbVersion, { maxRows, throughDbVersion, rejectOversizedVersionGroup }))
+      .finally(() => {
+        if (inFlightExportCache.get(cacheKey) === promise) {
+          inFlightExportCache.delete(cacheKey);
+        }
+      });
+    inFlightExportCache.set(cacheKey, promise);
+    return promise;
+  }
+
+  /** What of an export goes to this peer. */
+  function changesForPeer(peer: PeerState, exported: CrsqlChangeRow[]): CrsqlChangeRow[] {
+    const mobilePeer = isMobileChangesetPeer(peer);
+    return exported
+      .filter((change: CrsqlChangeRow) => change.site_id !== peer.metadata?.siteId)
+      .filter((change: CrsqlChangeRow) => !isHostAuthoritativeTable(change))
+      .filter((change: CrsqlChangeRow) => !mobilePeer || !MOBILE_CHANGESET_EXCLUDED_TABLES.has(change.table));
+  }
+
+  /** Whether a peer's pump must stop after an awaited read: the peer moved on, or is gone. */
+  function changesetPumpIsStale(peer: PeerState, fromDbVersion: number): boolean {
+    return disposed
+      || peer.ws.readyState !== WebSocket.OPEN
+      || !peer.authenticated
+      || peer.pendingChangesetBatch != null
+      || peer.lastKnownServerDbVersion !== fromDbVersion;
+  }
+
+  /** The position the peer's next batch starts after: its own, when the cursor moved on without it. */
+  function changesetBatchStart(peer: PeerState): number {
+    return Math.min(peer.peerDbVersion, peer.lastKnownServerDbVersion);
+  }
+
+  /** The peer has everything up to `throughDbVersion`. */
+  function advancePeerCursor(peer: PeerState, throughDbVersion: number): void {
+    peer.lastKnownServerDbVersion = Math.max(peer.lastKnownServerDbVersion, throughDbVersion);
+    peer.peerDbVersion = Math.max(peer.peerDbVersion, throughDbVersion);
+    notePeerDeliveredWatermark(peer);
+  }
+
+  /** Nothing up to `throughDbVersion` is for this peer: move its cursor without a batch. */
+  function advancePeerWithoutBatch(peer: PeerState, throughDbVersion: number, nowMs: number): void {
+    const previousDbVersion = peer.lastKnownServerDbVersion;
+    peer.lastKnownServerDbVersion = throughDbVersion;
+    notePeerDeliveredWatermark(peer);
+    args.logger.debug("sync_host.changeset_advanced_without_send", {
+      peerDeviceId: peer.metadata?.deviceId ?? null,
+      fromDbVersion: previousDbVersion,
+      toDbVersion: throughDbVersion,
+      reason: "peer_owned_changes_only",
+    });
+    finishChangesetPriorityDeferral(peer, "no_changes", nowMs);
+  }
+
+  /**
+   * Send the next part of the first step after `readFromDbVersion` (see {@link LargeChangesetStep}).
+   * Steps between the peer's cursor and that one hold nothing for the peer. The parts still start at
+   * the peer's own position (`changesetBatchStart`).
+   */
+  async function pumpLargeChangesetStep(
+    peer: PeerState,
+    scanThroughDbVersion: number,
+    chatFirst: boolean,
+    nowMs: number,
+    readFromDbVersion = peer.lastKnownServerDbVersion,
+  ): Promise<void> {
+    const fromDbVersion = peer.lastKnownServerDbVersion;
+    const exportFn = args.db.sync.exportChangesSinceOffThread ?? args.db.sync.exportChangesSince;
+    const step: LargeChangesetStep = peer.largeChangesetStep ??= {
+      fromDbVersion,
+      readFromDbVersion,
+      dbVersion: null,
+      changes: [],
+      readThrough: null,
+      readAll: false,
+      partsSent: 0,
+      startedAtMs: nowMs,
+    };
+    const maxPartBytes = Math.max(
+      MIN_LARGE_CHANGESET_STEP_PART_BYTES,
+      Math.floor((chatFirst ? DEFAULT_MAX_CHANGESET_BATCH_BYTES : MAX_CHANGESET_STEP_BYTES) / 2 ** peer.changesetRecoveryLevel),
+    );
+    let part = selectLargeStepPart(step.changes, maxPartBytes);
+    // Read on until more is there than this part takes, or the step ends: only
+    // then is it known whether this part is the last.
+    while (!step.readAll && part.rows === step.changes.length) {
+      const page = await exportFn(step.readFromDbVersion, {
+        throughDbVersion: scanThroughDbVersion,
+        versionGroupPage: { maxRows: LARGE_CHANGESET_STEP_PAGE_ROWS, after: step.readThrough ?? undefined },
+      });
+      if (peer.largeChangesetStep !== step || changesetPumpIsStale(peer, fromDbVersion)) return;
+      const last = page.at(-1);
+      if (last) {
+        step.dbVersion = Number(last.db_version);
+        step.readThrough = { dbVersion: step.dbVersion, table: last.table, pk: last.pk };
+        step.changes = step.changes.concat(changesForPeer(peer, page));
+      } else {
+        step.readAll = true;
+      }
+      part = selectLargeStepPart(step.changes, maxPartBytes);
+    }
+    const stepDbVersion = step.dbVersion ?? scanThroughDbVersion;
+    const batchStart = changesetBatchStart(peer);
+    if (part.rows === 0) {
+      peer.largeChangesetStep = null;
+      advancePeerWithoutBatch(peer, stepDbVersion, nowMs);
+      return;
+    }
+    const toDbVersion = part.rows === step.changes.length ? stepDbVersion : batchStart;
+    const pending = sendChangesetBatchPayload(peer, {
+      batchId: makeChangesetBatchId({
+        deviceId: peer.metadata?.deviceId ?? peer.pairedDeviceId ?? "peer",
+        fromDbVersion: batchStart,
+        toDbVersion,
+      }),
+      reason: "broadcast",
+      fromDbVersion: batchStart,
+      toDbVersion,
+      changes: step.changes.slice(0, part.rows),
+    }, part.bytes);
+    if (!pending) return;
+    peer.changesetRecoveryNotBeforeMs = 0;
+    pending.largeStepRows = part.rows;
+    if (step.partsSent === 0 && toDbVersion === batchStart) {
+      args.logger.info("sync_host.large_changeset_step_started", {
+        peerDeviceId: peer.metadata?.deviceId ?? null,
+        fromDbVersion,
+        toDbVersion: stepDbVersion,
+      });
+    }
+    if (peerSupportsChangesetAck(peer)) {
+      peer.pendingChangesetBatch = pending;
+      peer.changesetBatchesInFlight = [];
+    } else {
+      finishLargeChangesetStepPart(peer, pending);
+      advancePeerCursor(peer, toDbVersion);
+    }
+    finishChangesetPriorityDeferral(peer, "batch_admitted", nowMs);
+    lastBroadcastAt = nowIso();
+  }
+
+  /** The peer has this part: drop its changes, and the step with the last one. */
+  function finishLargeChangesetStepPart(peer: PeerState, batch: PendingChangesetBatch): void {
+    const step = peer.largeChangesetStep;
+    if (!step || !batch.largeStepRows) return;
+    step.changes = step.changes.slice(batch.largeStepRows);
+    step.partsSent += 1;
+    if (batch.toDbVersion === batch.fromDbVersion) return;
+    peer.largeChangesetStep = null;
+    if (step.partsSent === 1) return;
+    args.logger.info("sync_host.large_changeset_step_delivered", {
+      peerDeviceId: peer.metadata?.deviceId ?? null,
+      fromDbVersion: batch.fromDbVersion,
+      toDbVersion: batch.toDbVersion,
+      parts: step.partsSent,
+      durationMs: Date.now() - step.startedAtMs,
+    });
   }
 
   async function pumpChanges(peer: PeerState, pollGeneration: number): Promise<void> {
@@ -7166,52 +7763,54 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         peer.lastKnownServerDbVersion + SYNC_EXPORT_VERSION_WINDOW,
         currentDbVersion,
       );
+      if (peer.largeChangesetStep?.fromDbVersion !== peer.lastKnownServerDbVersion) {
+        peer.largeChangesetStep = null;
+      }
+      if (peer.largeChangesetStep) {
+        await pumpLargeChangesetStep(peer, scanThroughDbVersion, chatLimits != null, nowMs);
+        return;
+      }
       // Read off the event loop: a recovery batch is up to 4x maxRows rows, and
       // reading one on this thread held it for 75-150 ms on a real project.
+      // Deduplicate identical windows across replica peers in the same poll generation.
       const exportFromDbVersion = peer.lastKnownServerDbVersion;
-      const exported = await (args.db.sync.exportChangesSinceOffThread ?? args.db.sync.exportChangesSince)(
+      const exported = await exportChangesDeduplicated(
+        currentDbVersion,
         exportFromDbVersion,
-        { maxRows: batchLimits.maxRows * 4, throughDbVersion: scanThroughDbVersion },
-      );
+        scanThroughDbVersion,
+        batchLimits.maxRows * 4,
+        peerReceivesChangesetRows(peer),
+      ).catch((error: unknown) => {
+        if (isCodedError(error, CRSQL_EXPORT_VERSION_GROUP_TOO_LARGE_CODE)) return null;
+        throw error;
+      });
       // The peer may have moved on while the read ran (a batch admitted, its
       // cursor reset by a reconnect, the socket gone). The next poll exports
       // again from wherever it is now.
-      if (
-        disposed
-        || peer.ws.readyState !== WebSocket.OPEN
-        || !peer.authenticated
-        || peer.pendingChangesetBatch
-        || peer.lastKnownServerDbVersion !== exportFromDbVersion
-      ) {
+      if (changesetPumpIsStale(peer, exportFromDbVersion)) return;
+      if (!exported) {
+        await pumpLargeChangesetStep(peer, scanThroughDbVersion, chatLimits != null, nowMs);
         return;
       }
       const exportedThroughDbVersion = exported.length > 0
         ? Number(exported[exported.length - 1].db_version)
         : scanThroughDbVersion;
-      const mobilePeer = isMobileChangesetPeer(peer);
-      const changes = exported
-        .filter((change: CrsqlChangeRow) => change.site_id !== peer.metadata?.siteId)
-        .filter((change: CrsqlChangeRow) => !isHostAuthoritativeTable(change))
-        .filter((change: CrsqlChangeRow) => !mobilePeer || !MOBILE_CHANGESET_EXCLUDED_TABLES.has(change.table));
+      const changes = changesForPeer(peer, exported);
       if (changes.length === 0) {
-        const previousDbVersion = peer.lastKnownServerDbVersion;
         // Only advance through what was actually scanned — with a bounded
         // export, versions past the truncation point have not been seen.
-        peer.lastKnownServerDbVersion = exportedThroughDbVersion;
-        notePeerDeliveredWatermark(peer);
-        args.logger.debug("sync_host.changeset_advanced_without_send", {
-          peerDeviceId: peer.metadata?.deviceId ?? null,
-          fromDbVersion: previousDbVersion,
-          toDbVersion: exportedThroughDbVersion,
-          reason: "peer_owned_changes_only",
-        });
-        finishChangesetPriorityDeferral(peer, "no_changes", nowMs);
+        advancePeerWithoutBatch(peer, exportedThroughDbVersion, nowMs);
+        return;
+      }
+      if (peerReceivesChangesetRows(peer) && startsWithLargeChangesetStep(changes)) {
+        const beforeStep = Number(changes[0].db_version) - 1;
+        await pumpLargeChangesetStep(peer, scanThroughDbVersion, chatLimits != null, nowMs, beforeStep);
         return;
       }
       const pending = sendNextChangesetBatch(
         peer,
         "broadcast",
-        peer.lastKnownServerDbVersion,
+        changesetBatchStart(peer),
         exportedThroughDbVersion,
         changes,
         batchLimits,
@@ -7221,10 +7820,9 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         if (peerSupportsChangesetAck(peer) && !isCompactInvalidationBrowserPeer(peer.metadata)) {
           peer.pendingChangesetBatch = pending;
           peer.changesetBatchesInFlight = [];
-          await fillChangesetAckWindow(peer, currentDbVersion, nowMs);
+          await fillChangesetAckWindow(peer, currentDbVersion, nowMs, pollGeneration);
         } else {
-          peer.lastKnownServerDbVersion = Math.max(peer.lastKnownServerDbVersion, pending.toDbVersion);
-          notePeerDeliveredWatermark(peer);
+          advancePeerCursor(peer, pending.toDbVersion);
         }
         finishChangesetPriorityDeferral(peer, "batch_admitted", nowMs);
         lastBroadcastAt = nowIso();
@@ -7243,9 +7841,13 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
    * version window with nothing to send stops the fill; the normal path
    * crosses it once the window has drained.
    */
-  async function fillChangesetAckWindow(peer: PeerState, currentDbVersion: number, nowMs: number): Promise<void> {
-    if (!peerAcceptsChangesetAckWindow(peer)) return;
-    const mobilePeer = isMobileChangesetPeer(peer);
+  async function fillChangesetAckWindow(
+    peer: PeerState,
+    currentDbVersion: number,
+    nowMs: number,
+    pollGeneration = pollPumpGeneration,
+  ): Promise<void> {
+    if (!peerAcceptsChangesetAckWindow(peer) || peer.largeChangesetStep) return;
     // One export reads up to four batches' rows; what a batch leaves over is
     // the start of the next one, so the window does not re-read it.
     let leftover: { changes: CrsqlChangeRow[]; throughDbVersion: number } | null = null;
@@ -7274,11 +7876,19 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         exportedThroughDbVersion = leftover.throughDbVersion;
       } else {
         const scanThroughDbVersion = Math.min(sendFrom + SYNC_EXPORT_VERSION_WINDOW, currentDbVersion);
-        // Off the event loop, like the pump's own export.
-        const exported = await (args.db.sync.exportChangesSinceOffThread ?? args.db.sync.exportChangesSince)(
+        // Off the event loop, like the pump's own export; deduplicated within this poll generation.
+        const exported = await exportChangesDeduplicated(
+          currentDbVersion,
           sendFrom,
-          { maxRows: limits.maxRows * 4, throughDbVersion: scanThroughDbVersion },
-        );
+          scanThroughDbVersion,
+          limits.maxRows * 4,
+          peerReceivesChangesetRows(peer),
+        ).catch((error: unknown) => {
+          if (isCodedError(error, CRSQL_EXPORT_VERSION_GROUP_TOO_LARGE_CODE)) return null;
+          throw error;
+        });
+        // A large step goes out in parts, one at a time, once the window has drained.
+        if (!exported) return;
         // The window may have moved while the read ran (an ack, a resend, a
         // reconnect, the socket gone): stop, and the next pump fills again.
         const windowTail = peer.changesetBatchesInFlight.at(-1) ?? peer.pendingChangesetBatch;
@@ -7294,10 +7904,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         exportedThroughDbVersion = exported.length > 0
           ? Number(exported[exported.length - 1].db_version)
           : scanThroughDbVersion;
-        changes = exported
-          .filter((change: CrsqlChangeRow) => change.site_id !== peer.metadata?.siteId)
-          .filter((change: CrsqlChangeRow) => !isHostAuthoritativeTable(change))
-          .filter((change: CrsqlChangeRow) => !mobilePeer || !MOBILE_CHANGESET_EXCLUDED_TABLES.has(change.table));
+        changes = changesForPeer(peer, exported);
       }
       if (changes.length === 0) return;
       const pending = sendNextChangesetBatch(peer, "broadcast", sendFrom, exportedThroughDbVersion, changes, limits);
@@ -7528,8 +8135,8 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     }
     if (payload.toDbVersion < pending.toDbVersion) return;
     const recoveryLevel = peer.changesetRecoveryLevel;
-    peer.lastKnownServerDbVersion = Math.max(peer.lastKnownServerDbVersion, pending.toDbVersion);
-    notePeerDeliveredWatermark(peer);
+    finishLargeChangesetStepPart(peer, pending);
+    advancePeerCursor(peer, pending.toDbVersion);
     // The next batch in the window becomes the pending one; its ack window
     // starts now, since the client applies batches one after another.
     const promoted = peer.changesetBatchesInFlight.shift() ?? null;
@@ -7670,7 +8277,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     const commandScopeKey = matchesHostProject
       ? hostProjectId ?? args.projectRoot
       : requestedProjectId ?? hostProjectId ?? args.projectRoot;
-    const commandCacheKey = mobileCommandCacheKey(commandScopeKey, peer, commandId);
+    const commandCacheKey = isLiveSessionCommand(payload.action, payload.args) ? null : mobileCommandCacheKey(commandScopeKey, peer, commandId);
     const commandArgsFingerprint = remoteCommandArgsFingerprint(payload.args ?? {});
     pruneMobileCommandResultCache();
 
@@ -7713,6 +8320,15 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       mobileCommandResultCache.set(commandCacheKey, record);
       return record;
     };
+    const copyAction = COPY_ACTIONS.some((name) => name === payload.action);
+    const copyCommand = copyAction ? args.projectCatalogProvider?.copyCommand : undefined;
+    // A fresh connection must still have the grant before replaying a cached result.
+    if (copyAction && !canManageSyncHost(peer)) {
+      const message = "Connect as the owner of this computer.";
+      sendRequired(peer, "command_ack", { commandId, accepted: false, status: "rejected", message }, requestId);
+      sendRequired(peer, "command_result", { commandId, ok: false, error: { code: "forbidden_command", message } }, requestId);
+      return;
+    }
     const existingCommand = commandCacheKey ? mobileCommandResultCache.get(commandCacheKey) : null;
     if (existingCommand) {
       if (existingCommand.action !== payload.action || existingCommand.argsFingerprint !== commandArgsFingerprint) {
@@ -7767,7 +8383,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       Boolean(args.remoteCommandExecutor)
       && Boolean(requestedProjectId)
       && !matchesHostProject;
-    if (requestedProjectId && hostProjectId && !matchesHostProject && !shouldRouteToProject) {
+    if (!copyAction && requestedProjectId && hostProjectId && !matchesHostProject && !shouldRouteToProject) {
       reject(`This ${BRAND.NAME} machine is hosting a different project. Select the project again and retry.`, "project_not_open");
       return;
     }
@@ -7812,7 +8428,14 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       });
       return;
     }
-    const policyRejection = evaluateRemoteCommandPolicy({
+    if (copyAction) {
+      if (!copyCommand) return reject("Unsupported remote command.");
+      if (payload.action === "projects.ensureCopy" || payload.action === "projects.executeCopy") {
+        const frozen = cloudFreezeRefusal();
+        if (frozen) return reject(frozen.message, frozen.code ?? "computer_deleting");
+      }
+    }
+    const policyRejection = copyCommand ? null : evaluateRemoteCommandPolicy({
       action: payload.action,
       descriptor,
       peer,
@@ -7853,6 +8476,10 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         const rawCommandArgs = payload.args && typeof payload.args === "object" && !Array.isArray(payload.args)
           ? payload.args as Record<string, unknown>
           : {};
+        if (copyCommand) {
+          answer({ commandId, ok: true, result: await copyCommand(payload.action, rawCommandArgs) });
+          return;
+        }
         const canonicalProjectId = matchesHostProject
           ? hostProjectId
           : requestedProjectId;
@@ -7888,7 +8515,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         const machineDesktopAction = isMachineDesktopSyncAction(payload.action);
         const machineDesktopStream = isMachineDesktopStreamAction(payload.action);
         const macDesktopConnectionId =
-          peer.authenticated && (payload.action.startsWith("macDesktop.") || botScreenStream || machineDesktopAction)
+          peer.authenticated && (payload.action.startsWith("macDesktop.") || botActionNeedsConnection(payload.action) || machineDesktopAction)
             ? peer.macDesktopConnectionId
             : undefined;
         const macDesktopStreamSink: MacDesktopSyncStreamSink | undefined =
@@ -7944,12 +8571,21 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         // Noted before it runs: a DAEX Cloud computer's idle sleep looks for
         // work once more after its freeze (`cloudKeepAwake.ts`), and a command
         // that came before the freeze must be in what it reads.
-        args.onRemoteUse?.({ action: payload.action, args: payload.args });
+        args.onRemoteUse?.({ action: payload.action, args: isLiveSessionCommand(payload.action) ? {} : payload.args });
         try {
           created = preparedAnalytics.captureDisabled
             ? { accepted: false, reason: "disabled" }
             : await executor.execute(routedPayload, {
                 signal,
+                attachmentOwner: JSON.stringify([commandScopeKey, peer.pairedDeviceId ?? peer.metadata?.deviceId, peer.pairingRecord?.accountOwnerUserId]),
+                ...(canonicalProjectId && peer.authenticated && isInteractiveControllerPeer(peer) && payload.action.startsWith("workTools.")
+                  ? { showSink: {
+                      projectId: canonicalProjectId,
+                      connection: peer.showConnection,
+                      send: (event) => !disposed && peers.has(peer) && peer.authenticated && isInteractiveControllerPeer(peer)
+                        && send(peer, "work_tool_show_request", event),
+                    } }
+                  : {}),
                 ...(macDesktopConnectionId ? { connectionId: macDesktopConnectionId } : {}),
                 ...(macDesktopStreamSink ? { macDesktopStream: macDesktopStreamSink } : {}),
                 ...(appControlStreamSink ? { appControlStream: appControlStreamSink } : {}),
@@ -8930,7 +9566,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
           }
           const pairingAccountOwner = toOptionalString(authenticatedPairingRecord.accountOwnerUserId);
           if (pairingAccountOwner) {
-            const currentOwner = await refreshAccountLease();
+            const currentOwner = await resolveAccountLeaseForHello();
             if (!isPeerLifecycleCurrent(peer, lifecycleGeneration)) return true;
             if (currentOwner !== pairingAccountOwner) {
               // A LAN client rejected here sees only "authentication"; the
@@ -8962,7 +9598,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
               deviceId: pairedAuth.deviceId,
               reason: dpopFailure,
             });
-            return authFail(syncDpopFailureMessage(dpopFailure));
+            return authFail(syncDpopFailureMessage(dpopFailure), syncDpopFailureCode(dpopFailure));
           }
           // evaluatePairedHelloDpop may TOFU-pin the first DPoP key for a
           // legacy keyless record. Reload it before installing Relay refresh;
@@ -9144,6 +9780,8 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       const ownSiteId = args.db.sync.getSiteId();
       const serverDbVersion = args.db.sync.getDbVersion();
       const rosterPeer = !isReplicaSyncPeer(hello.peer);
+      // A replica that was reset can come back with the same cursor: a step it has a part of starts again.
+      peer.largeChangesetStep = null;
       // A roster socket neither reads nor seeds the device's delivered-cursor
       // row: that row is the device's full replica's, and the phone's
       // replica for this machine may connect here later on its own socket.
@@ -9156,6 +9794,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
           hostWatermark: readPeerDeliveredWatermark(hello.peer.deviceId, ownSiteId),
           onCursorResolved: (info) => notePeerCursorResolved(hello.peer.deviceId ?? null, info),
         });
+      peer.peerDbVersion = peer.lastKnownServerDbVersion;
       // The device row carries the replica's claimed dbVersion; a roster
       // hello's value is not that, and writing it is replicated state churn.
       if (!rosterPeer) {
@@ -9261,37 +9900,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     if (envelope.type === "pairing_commit") {
       const payload = safeObjectValue(envelope.payload);
       const deviceId = toOptionalString(payload?.deviceId);
-      if (!deviceId || peer.pendingPairingCommitDeviceId !== deviceId) {
-        send(peer.ws, "pairing_commit_result", {
-          ok: false,
-          error: {
-            code: "no_pending_rotation",
-            message: "This connection has no staged pairing to commit.",
-          },
-        }, envelope.requestId);
-        return;
-      }
-      const authenticatedSecret = peer.pendingPairingCommitSecret;
-      const committed = authenticatedSecret
-        ? pairingStore.commitPendingRotation(deviceId, authenticatedSecret)
-        : null;
-      if (!committed) {
-        peer.pendingPairingCommitDeviceId = null;
-        peer.pendingPairingCommitSecret = null;
-        send(peer.ws, "pairing_commit_result", {
-          ok: false,
-          error: {
-            code: "pairing_commit_failed",
-            message: "The staged pairing expired. Pair this device again.",
-          },
-        }, envelope.requestId);
-        return;
-      }
-      peer.pairingRecord = committed;
-      peer.pendingPairingCommitDeviceId = null;
-      peer.pendingPairingCommitSecret = null;
-      peer.pairingCommitOfferedForDeviceId = null;
-      send(peer.ws, "pairing_commit_result", { ok: true }, envelope.requestId);
+      send(peer.ws, "pairing_commit_result", commitPeerPairing(pairingStore, peer, deviceId), envelope.requestId);
       return;
     }
 
@@ -9775,6 +10384,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
           projectTranscriptPath: peer.projectChatTranscriptPaths.get(sessionId),
           offset: peer.chatTranscriptOffsets.get(sessionId),
           scanOffset: peer.chatTranscriptScanOffsets.get(sessionId),
+          liveStreamDirty: peer.chatLiveStreamDirty.get(sessionId),
           sentIds: peer.chatEventIdsSent.get(sessionId),
         };
         let hydrationSucceeded = false;
@@ -9866,7 +10476,10 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         // a terminal chat_event could overtake a stale `turnActive: true`.
         // Foreign quick-looks have no live agent chat service here, so they
         // derive turn state from the streamed status events instead.
-        const resolveLiveStatusFields = async (): Promise<{ turnActive?: boolean }> => {
+        const resolveLiveStatusFields = async (): Promise<{
+          turnActive?: boolean;
+          threadComments?: ChatThreadComment[];
+        }> => {
           if (personalChatRequested) {
             const turnActive = await runWithAbortSignal(
               () => args.personalChatScope?.isTurnActive?.(sessionId).catch(() => false) ?? false,
@@ -9881,9 +10494,26 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
             signal,
             "Sync operation aborted.",
           );
-          return liveSummary
-            ? { turnActive: liveSummary.status === "active" && liveSummary.silentTurn !== true }
-            : {};
+          // Last, right before the send: a comment changed while this chat
+          // hydrates is not sent on its own, so only this list carries it.
+          const threadComments = await runWithAbortSignal(
+            async () => args.agentChatService?.listThreadComments?.({ sessionId }),
+            signal,
+            "Sync operation aborted.",
+          ).catch((error: unknown) => {
+            signal?.throwIfAborted();
+            args.logger.warn("sync_host.chat_subscribe_comments_failed", {
+              sessionId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+            return undefined;
+          });
+          return {
+            ...(liveSummary
+              ? { turnActive: liveSummary.status === "active" && liveSummary.silentTurn !== true }
+              : {}),
+            ...(Array.isArray(threadComments) ? { threadComments } : {}),
+          };
         };
         // Replay buffers hold the ACTIVE project's live events — a foreign
         // quick-look whose session id collides with a local session must never
@@ -9936,12 +10566,50 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
             // captured before the read, and delivery keys dedupe the overlap.
             peer.chatTranscriptOffsets.set(sessionId, hydrationStartOffset);
             peer.chatTranscriptScanOffsets.delete(sessionId);
+            markChatLiveStreamDirty(peer, sessionId, transcriptPath);
             // Anything the live coalescer holds for this session is on disk
             // and inside this resume, which supersedes it.
             discardChatEventCoalescer(peer, sessionId);
             const replayEvents = peerWantsSlimChat(peer)
               ? foldSubagentProgressForSnapshot(resumeRead.events).events
               : resumeRead.events;
+            // Pre-window open cards live in memory on iOS (not persisted in its
+            // ChatLogStore, which avoids leaving a sequence hole). Re-send any
+            // still-unresolved cards at or before `sinceSequence` on sequence
+            // resume so reopening from cached rows never drops the card.
+            let resumePinnedEvents: AgentChatEventEnvelope[] = [];
+            let resumePinnedAuthoritative = false;
+            if (chatLogV2Requested && peerKeepsPinnedEventsApart(peer.metadata?.capabilities) && args.agentChatService?.listUnresolvedPendingInputEnvelopes) {
+              try {
+                const unresolvedResult = await runWithAbortSignal(
+                  () => args.agentChatService!.listUnresolvedPendingInputEnvelopes(sessionId, { signal }),
+                  signal,
+                  "Sync operation aborted.",
+                );
+                if (unresolvedResult.complete) {
+                  const preSince = unresolvedResult.envelopes.filter((event) =>
+                    isParentVisibleTranscriptEnvelope(event)
+                    && (typeof event.sequence !== "number" || event.sequence <= sinceSequence),
+                  );
+                  if (preSince.length > 0) {
+                    resumePinnedEvents = prepareChatSnapshotEventsForPeer({
+                      events: [],
+                      pinnedEvents: preSince,
+                      capabilities: peer.metadata?.capabilities,
+                      sessionId,
+                      logger: args.logger,
+                    }).pinnedEvents;
+                  }
+                  resumePinnedAuthoritative = true;
+                }
+              } catch (error) {
+                signal?.throwIfAborted();
+                args.logger.warn("sync_host.chat_sequence_resume_pinned_failed", {
+                  sessionId,
+                  error: error instanceof Error ? error.message : String(error),
+                });
+              }
+            }
             const resumeAck: SyncChatSubscribeSnapshotPayload = {
               sessionId,
               capturedAt: nowIso(),
@@ -9951,10 +10619,16 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
               resumeKind: "sequence",
               historyGeneration: chatLogState.historyGeneration,
               maxSequence: Math.max(chatLogState.maxSequence, resumeRead.maxSequence),
+              // Always include `pinnedEvents` (even empty) on an authoritative
+              // chatLogV2 sequence resume so clients replace stale in-memory
+              // pinned cards (e.g. answered while offline or mirrored child
+              // cards with fresh timestamps).
+              ...(resumePinnedAuthoritative ? { pinnedEvents: resumePinnedEvents } : {}),
               ...(await resolveLiveStatusFields()),
             };
             sendRequired(peer, "chat_subscribe", resumeAck, envelope.requestId);
             hydrationSucceeded = true;
+            for (const event of resumePinnedEvents) markChatEventSent(peer, event);
             // Required sends: a durable log must never be left with a silent
             // hole. If the socket cannot take a row it is closed, and the
             // client resumes again from its last row on reconnect.
@@ -9992,6 +10666,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
           // ordinary chat_event envelopes (in order, after the ack).
           peer.chatTranscriptOffsets.set(sessionId, hydrationStartOffset);
           peer.chatTranscriptScanOffsets.delete(sessionId);
+          markChatLiveStreamDirty(peer, sessionId, transcriptPath);
           const resumeSinceSeq = typeof payload?.sinceSeq === "number" ? payload.sinceSeq : null;
           const resumeAck: SyncChatSubscribeSnapshotPayload = {
             sessionId,
@@ -10050,6 +10725,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
             sessionId,
             maxBytes,
             chatLogV2: chatLogV2Requested,
+            omitOlderPinnedEvents: !peerKeepsPinnedEventsApart(peer.metadata?.capabilities),
             ...(signal ? { signal } : {}),
             logger: args.logger,
             logPrefix: "sync_host",
@@ -10067,7 +10743,13 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
               maxEvents: CHAT_EVENT_REPLAY_MAX_EVENTS,
               maxBytes,
               ...(signal ? { signal } : {}),
-              ...(chatLogV2Requested ? { turnBoundaryAligned: true, separatePinnedEvents: true } : {}),
+              ...(chatLogV2Requested
+                ? {
+                    turnBoundaryAligned: true,
+                    separatePinnedEvents: true,
+                    omitOlderPendingInputs: !peerKeepsPinnedEventsApart(peer.metadata?.capabilities),
+                  }
+                : {}),
               })
             : null;
           events = history?.events ?? [];
@@ -10080,8 +10762,8 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
             ?? (history?.truncated === true && tailStartOffset > 0);
         }
         const prepared = prepareChatSnapshotEventsForPeer({
-          events,
-          pinnedEvents,
+          events: events.filter(isParentVisibleTranscriptEnvelope),
+          pinnedEvents: pinnedEvents.filter(isParentVisibleTranscriptEnvelope),
           capabilities: peer.metadata?.capabilities,
           sessionId,
           logger: args.logger,
@@ -10096,6 +10778,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         }
         peer.chatTranscriptOffsets.set(sessionId, hydrationStartOffset);
         peer.chatTranscriptScanOffsets.delete(sessionId);
+        markChatLiveStreamDirty(peer, sessionId, transcriptPath);
         const snapshot: SyncChatSubscribeSnapshotPayload = {
           sessionId,
           capturedAt: nowIso(),
@@ -10166,6 +10849,18 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
             } else {
               peer.chatTranscriptScanOffsets.delete(sessionId);
             }
+            if (priorSubscription.subscribed && priorSubscription.binding?.scope === "project") {
+              markChatLiveStreamDirty(peer, sessionId, priorSubscription.projectTranscriptPath);
+              const currentDirty = peer.chatLiveStreamDirty.get(sessionId);
+              if (currentDirty && priorSubscription.liveStreamDirty) {
+                currentDirty.untilFlushSeq = Math.max(
+                  currentDirty.untilFlushSeq,
+                  priorSubscription.liveStreamDirty.untilFlushSeq,
+                );
+              }
+            } else {
+              peer.chatLiveStreamDirty.delete(sessionId);
+            }
             if (priorSubscription.sentIds !== undefined) {
               peer.chatEventIdsSent.set(sessionId, priorSubscription.sentIds);
             } else {
@@ -10195,6 +10890,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
           peer.chatSubscriptionBindings.delete(sessionId);
           peer.chatTranscriptOffsets.delete(sessionId);
           peer.chatTranscriptScanOffsets.delete(sessionId);
+          peer.chatLiveStreamDirty.delete(sessionId);
           peer.chatEventIdsSent.delete(sessionId);
           peer.resolvedChatTranscriptPaths.delete(sessionId);
           peer.projectChatTranscriptPaths.delete(sessionId);
@@ -10635,6 +11331,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       if (ownsMacDesktopSyncStream) macDesktopSyncStream?.dispose();
       localActiveLaneIds = new Set<string>();
       lanePresenceByLaneId.clear();
+      inFlightExportCache.clear();
       dropInFlightCommandRecordsForProject();
       chatEventSubscription?.();
       sessionChangeSubscription?.();
@@ -10689,6 +11386,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
           peer.relayAuthorization?.dispose();
           peer.relayAuthorization = null;
           peer.envelopeChunks.reset();
+          peer.showConnection.dispose();
           detachSocketForHandoff(peer.ws);
           // For a parked socket the next host has no close handler yet.
           // Adoption removes this temporary listener before registering its own.

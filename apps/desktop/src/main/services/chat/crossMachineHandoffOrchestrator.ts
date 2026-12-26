@@ -59,7 +59,7 @@ import {
   resolvePermissionLevel,
   type PermissionLevel,
 } from "../../../shared/permissionLadder";
-import { isRemoteRuntimeConnectionError, isRuntimeTransportTimeoutError } from "../../../shared/runtimeErrors";
+import { isRemoteRuntimeConnectionError, isRuntimeTransportTimeoutError, errorMessage } from "../../../shared/runtimeErrors";
 import type {
   AgentChatCrossMachineDestinationPreflightResult,
   AgentChatCrossMachineBatchMoveArgs,
@@ -376,10 +376,6 @@ const IDLE_POLL_MS = 250;
 /** After the person denies an agent's move, the agent may not ask again for this long. */
 const AGENT_ASK_AFTER_DECLINE_MS = 2 * 60_000;
 
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 function isDefinitiveCrossMachineReturnRefusal(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   return isCodedError(error, CROSS_MACHINE_RETURN_REFUSED_CODE)
@@ -658,7 +654,7 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
     try {
       machines = await listMachineOptions(inspection.originUrl);
     } catch (error) {
-      deps.logger.warn("agent_chat.cross_machine_handoff_machines_failed", { error: errorText(error) });
+      deps.logger.warn("agent_chat.cross_machine_handoff_machines_failed", { error: errorMessage(error) });
     }
     return {
       machines,
@@ -954,16 +950,30 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
    * filters out host-authored deliveries), with its message id and steer id.
    * New instructions win; a delivery update of a known message (either id)
    * is not new.
+   *
+   * `owed`: the chat's drive does not answer. The part in memory runs now; the
+   * part that reads the drive runs through `owed.run`, after the message is
+   * written, so the caller says whether the chat already showed the message.
    */
   const onUserMessage = (
     sessionId: string,
     ids: { messageId?: string | null; steerId?: string | null },
+    owed?: { run: (work: () => void) => void; alreadyShown: boolean },
   ): void => {
     const isNew = (known: Set<string>) =>
       !((ids.messageId && known.has(ids.messageId)) || (ids.steerId && known.has(ids.steerId)));
     for (const watch of startsInFlight.get(sessionId) ?? []) {
       if (isNew(watch.before)) watch.newMessage = true;
     }
+    if (owed) owed.run(() => cancelMoveForMessage(sessionId, isNew, owed.alreadyShown));
+    else cancelMoveForMessage(sessionId, isNew);
+  };
+
+  const cancelMoveForMessage = (
+    sessionId: string,
+    isNew: (known: Set<string>) => boolean,
+    alreadyShown?: boolean,
+  ): void => {
     const persisted = deps.readPersisted(sessionId);
     if (persisted?.record.state !== "pending" && persisted?.record.state !== "awaiting_approval") return;
     // After a restart the snapshot is gone. The caller runs this BEFORE the
@@ -971,10 +981,11 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
     // message from a delivery update of one that predates the request.
     let known = knownUserMessages.get(sessionId);
     if (!known) {
-      known = new Set(deps.listUserMessageIds(sessionId));
-      knownUserMessages.set(sessionId, known);
+      if (alreadyShown) return;
+      known = alreadyShown === undefined ? new Set(deps.listUserMessageIds(sessionId)) : new Set<string>();
+      if (alreadyShown === undefined) knownUserMessages.set(sessionId, known);
     }
-    if ((ids.messageId && known.has(ids.messageId)) || (ids.steerId && known.has(ids.steerId))) return;
+    if (!isNew(known)) return;
     end(sessionId, persisted, "cancelled", "You sent a new message, so the chat stayed here.");
   };
 
@@ -1118,7 +1129,7 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
           if (isCrossMachineSourceStaleError(error)) throw new StaleCapsuleError(persisted.record.targetMachineName, true);
           // The check itself failed (git, the lane): nothing is known about the
           // chat, so nothing is resent. Keep the capsule for a retry.
-          throw new UncheckedCapsuleError(errorText(error));
+          throw new UncheckedCapsuleError(errorMessage(error));
         }
       }
       if (prepared) {
@@ -1222,7 +1233,7 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
             returnRefused: {
               handoffId: persisted.record.handoffId,
               machineKey: persisted.record.targetMachineKey,
-              reason: errorText(error),
+              reason: errorMessage(error),
               at: now(),
             },
           });
@@ -1232,7 +1243,7 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
             "failed",
             // The destination's refusal says what happens next (a retry or a
             // new move starts it there as a new chat).
-            errorText(error),
+            errorMessage(error),
             { acceptanceStarted: false },
           );
           return;
@@ -1286,7 +1297,7 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
         deps.logger.warn("agent_chat.cross_machine_handoff_mark_failed", {
           sessionId,
           handoffId: persisted.record.handoffId,
-          error: errorText(markError),
+          error: errorMessage(markError),
         });
       }
       persisted = write(sessionId, persisted, {
@@ -1349,7 +1360,7 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
         );
         return;
       }
-      end(sessionId, current, "failed", errorText(error), { acceptanceStarted });
+      end(sessionId, current, "failed", errorMessage(error), { acceptanceStarted });
     }
   };
 
@@ -1431,7 +1442,7 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
       // The check itself failed: whether the capsule still matches is
       // unknown, so neither resend it nor prepare a new one. Nothing changes.
       if (checkError) {
-        throw new Error(`Couldn't check the chat before retrying: ${errorText(checkError)}`);
+        throw new Error(`Couldn't check the chat before retrying: ${errorMessage(checkError)}`);
       }
       if (stale) {
         throw new StaleCapsuleError(persisted.record.targetMachineName, persisted.record.state === "unknown");

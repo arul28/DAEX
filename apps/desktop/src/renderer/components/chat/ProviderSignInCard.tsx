@@ -20,9 +20,14 @@
  * The body uses the parts of the Settings sign-in sheet (`signInSheetParts`):
  * the account note, the three steps, the code with "Open sign-in page", the
  * paste box, and the end states. There is no popup in a chat.
+ *
+ * The layout (`providerSignInCard.css`): the banner holds only the logo, the
+ * title, the quiet line under it (the computer, the account) and the close
+ * button. The footer holds "Open settings" on the left and the one main
+ * button on the right.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { SpinnerGap } from "@phosphor-icons/react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowSquareOut, SpinnerGap, X } from "@phosphor-icons/react";
 import type { KimiLoginRegion, OpenProjectBinding } from "../../../shared/types";
 import { isAntigravitySignInRunning } from "../../../shared/types/config";
 import { isUnsupportedAdeActionError } from "../../../shared/codedError";
@@ -52,7 +57,7 @@ import {
   type SignInStage,
 } from "../settings/providers/signInSheetParts";
 import { CHAT_AUTH_RECOVERED_EVENT } from "./AgentCliAuthCard";
-import { CardBannerButtons, CardError, CardReceipt, cardEscapeHandler } from "./composerCardParts";
+import { CardReceipt, cardEscapeHandler } from "./composerCardParts";
 import { ProviderCardFrame } from "./providerCardFrame";
 import "./providerSignInCard.css";
 import { BRAND } from "../../../shared/brand";
@@ -640,7 +645,15 @@ export function ProviderSignInComposer({
   useEnterOpensSignInPage(rootRef, flow.phase === "waiting" ? flow.url : null, flow.deviceCode, openExternalUrl);
 
   const onKeyDown = cardEscapeHandler({ signingIn, cancelSignIn: cancel, responding: false, onDecline: onDismiss });
+  // Not now stops a running sign-in first, so one that finishes later saves
+  // nothing for a card the person closed.
+  const close = () => {
+    if (signingIn) cancel();
+    onDismiss();
+  };
   const host = linkHost(flow.url);
+  const brandId = spec.brandId ?? need.provider;
+  const neutralBrand = providerBrand(brandId).neutral ? "true" : undefined;
   const target = need.reason === "failed-turn" ? need.signInTarget?.trim() || null : null;
   // "Again" only where a sign-in is known to have expired (a named target).
   // A failed turn is also what a computer that was never signed in reports.
@@ -691,7 +704,7 @@ export function ProviderSignInComposer({
   return (
     <ProviderCardFrame
       rootRef={rootRef}
-      brandId={spec.brandId ?? need.provider}
+      brandId={brandId}
       heading={heading}
       turn={stage === "done"}
       testId="provider-sign-in-composer"
@@ -700,15 +713,20 @@ export function ProviderSignInComposer({
       onKeyDown={onKeyDown}
       tools={(
         <>
-          <span className="ade-icc-chip" title={`This chat runs on ${where}`}>on {where}</span>
-          {accountEmail ? <span className="ade-icc-chip" title="The account this chat runs as">{accountEmail}</span> : null}
-          <CardBannerButtons
-            onOpenSettings={onOpenSettings}
-            onDecline={onDismiss}
-            signingIn={signingIn}
-            cancelSignIn={cancel}
-            testIdPrefix="provider-sign-in"
-          />
+          <span className="ade-psc-place">
+            <span title={`This chat runs on ${where}`}>on {where}</span>
+            {accountEmail ? <span title="The account this chat runs as">{accountEmail}</span> : null}
+          </span>
+          <button
+            type="button"
+            className="ade-icc-close"
+            title="Not now (Esc)"
+            aria-label="Not now"
+            data-testid="provider-sign-in-decline"
+            onClick={close}
+          >
+            <X size={12} weight="bold" />
+          </button>
         </>
       )}
     >
@@ -747,66 +765,92 @@ export function ProviderSignInComposer({
 
         {stage === "done" ? <SignInSuccess account={signedInAs} providerLabel={spec.label} /> : null}
         {stage === "mismatch" && expectedAccount && signedInAs ? (
-          <SignInMismatch
-            expected={expectedAccount}
-            actual={signedInAs}
-            onKeep={() => onSignedInRef.current()}
-            onTryAgain={begin}
-          />
+          <SignInMismatch plain expected={expectedAccount} actual={signedInAs} />
         ) : null}
         {stage === "failed" ? (
-          <SignInFailure title={failureTitle} detail={failureDetail} report={report} tone={failureDetail ? "crit" : "neutral"} />
+          <SignInFailure plain title={failureTitle} detail={failureDetail} report={report} tone={failureDetail ? "crit" : "neutral"} />
+        ) : null}
+
+        {submitError && signingIn ? <SignInFailure plain title={submitError} report={null} /> : null}
+
+        {need.provider === "kimi" && (stage === "form" || stage === "failed") ? (
+          <span className="ade-icc-tabs ade-psc-tabs" role="tablist" aria-label="Kimi account region">
+            {KIMI_REGIONS.map((entry) => (
+              <button
+                key={entry.id}
+                type="button"
+                role="tab"
+                aria-selected={entry.id === region}
+                className="ade-icc-tab"
+                onClick={() => setRegion(entry.id)}
+              >
+                {entry.label}
+              </button>
+            ))}
+          </span>
         ) : null}
 
         {stage === "form" || stage === "failed" ? (
-          <div className="ade-sis-start-row">
-              {need.provider === "kimi" ? (
-                <span className="ade-icc-tabs" role="tablist" aria-label="Kimi account region">
-                  {KIMI_REGIONS.map((entry) => (
-                    <button
-                      key={entry.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={entry.id === region}
-                      className="ade-icc-tab"
-                      onClick={() => setRegion(entry.id)}
-                    >
-                      {entry.label}
-                    </button>
-                  ))}
-                </span>
-              ) : null}
+          <div className="ade-psc-footer">
+            {/* A provider set up in Settings has that as its main button. */}
+            {spec.kind !== "settings" ? (
               <button
                 type="button"
-                className="ade-icc-primary ade-icc-primary-brand"
-                autoFocus
-                data-testid="provider-sign-in-start"
-                onClick={begin}
+                className="ade-psc-ghost"
+                data-edge="start"
+                data-testid="provider-sign-in-settings"
+                onClick={onOpenSettings}
               >
-                <span className="ade-icc-primary-mark" aria-hidden>{brandMark(need.provider, 14)}</span>
+                Open settings
+                <ArrowSquareOut size={12} aria-hidden />
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="ade-icc-primary ade-icc-primary-brand ade-psc-primary"
+              data-neutral={neutralBrand}
+              autoFocus
+              data-testid="provider-sign-in-start"
+              onClick={begin}
+            >
+              <span className="ade-psc-primary-label">
                 {spec.kind === "settings"
                   ? target ? `Open ${spec.label}'s settings` : `Set up ${spec.label} on ${where}`
                   : stage === "failed" ? "Try again" : startLabel}
-              </button>
+              </span>
+            </button>
+          </div>
+        ) : stage === "mismatch" ? (
+          <div className="ade-psc-footer">
+            <button type="button" className="ade-psc-ghost" data-edge="start" onClick={() => onSignedInRef.current()}>
+              <span>Keep {signedInAs}</span>
+            </button>
+            <button
+              type="button"
+              className="ade-icc-primary ade-icc-primary-brand ade-psc-primary"
+              data-neutral={neutralBrand}
+              onClick={begin}
+            >
+              Try again
+            </button>
           </div>
         ) : signingIn ? (
-          // The sheet's footer: what ADE waits for on the left, Cancel on the right.
-          <div className="ade-sis-status-row">
-              <span className="ade-sis-footer-status" role="status">
-                <SpinnerGap size={13} weight="bold" className="motion-safe:animate-spin" />
-                {reconnecting
-                  ? `Reconnecting to ${where}…`
-                  : stage === "starting"
-                    ? "Starting the sign-in…"
-                    : stage === "verifying"
-                      ? "Checking the sign-in…"
-                      : host ? `Waiting for ${host}…` : "Waiting for the browser…"}
-              </span>
-              <button type="button" className="ade-icc-link ade-icc-link-dim" onClick={cancel}>Cancel</button>
+          // What the card waits for on the left, Cancel on the right.
+          <div className="ade-psc-footer">
+            <span className="ade-sis-footer-status" role="status">
+              <SpinnerGap size={13} weight="bold" className="motion-safe:animate-spin" />
+              {reconnecting
+                ? `Reconnecting to ${where}\u2026`
+                : stage === "starting"
+                  ? "Starting the sign-in\u2026"
+                  : stage === "verifying"
+                    ? "Checking the sign-in\u2026"
+                    : host ? `Waiting for ${host}\u2026` : "Waiting for the browser\u2026"}
+            </span>
+            <button type="button" className="ade-psc-ghost" data-edge="end" onClick={cancel}>Cancel</button>
           </div>
         ) : null}
       </div>
-      {submitError && signingIn ? <CardError id="provider-sign-in-error" message={submitError} /> : null}
     </ProviderCardFrame>
   );
 }
@@ -828,7 +872,7 @@ export function ProviderSignInReceipt({
   machineName: string;
   sessionId: string | null;
   /** The provider's own words, folded away. */
-  details?: ReactNode;
+  details?: string;
 }) {
   const [recovered, setRecovered] = useState(false);
   useEffect(() => {
@@ -844,7 +888,8 @@ export function ProviderSignInReceipt({
   const where = signInMachineWords(machineName === THIS_MACHINE_NAME, machineName);
   const logo = (
     <span className="ade-icc-receipt-logo" style={brand.banner} data-light={brand.lightBanner ? "true" : undefined} aria-hidden>
-      <span style={{ color: brand.logo.kind === "solid" ? brand.logo.face : brand.logo.color }}>{brandMark(provider, 11)}</span>
+      {/* Its own box: an inline one adds the line's height and pushes the mark off centre. */}
+      <span style={{ display: "grid", color: brand.logo.kind === "solid" ? brand.logo.face : brand.logo.color }}>{brandMark(provider, 11)}</span>
     </span>
   );
   return (
@@ -854,7 +899,7 @@ export function ProviderSignInReceipt({
       state={recovered ? "done" : "not-done"}
       name={SPECS[provider]?.label ?? displayName}
       after={recovered ? `signed in on ${where}` : `isn't signed in on ${where}`}
-      sub={details}
+      details={details}
     />
   );
 }

@@ -391,7 +391,7 @@ export function LaneShareGuestView({
   const paused = guestState?.state === "paused";
   const canStartChat = Boolean(rights?.run.startChats) && connected && !paused;
   const canStartCli = Boolean(rights?.run.startCliSessions) && connected && !paused;
-  // The host's capability, not the viewer's OS. The note names neither the OS nor the machine ("Hide my machines").
+  // The host's capability, not the viewer's OS. The note names neither the OS nor the machine ("Hide my computers").
   const cliTypingAvailable = laneShareGuestCliTyping(guestState).available;
   const canTypeCli = Boolean(rights?.run.typeInCliSessions) && cliTypingAvailable && !paused;
   const typingUnavailableNote = cliTypingAvailable ? null : "CLI input isn't supported on the host computer.";

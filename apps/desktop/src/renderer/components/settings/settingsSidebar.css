@@ -68,9 +68,10 @@
 .ade-settings-nav-search > input:focus-visible {
   flex: 1;
   min-width: 0;
-  border: none;
+  /* The box around it shows the focus; the global ring on inputs draws a second one. */
+  border: none !important;
   outline: none;
-  box-shadow: none;
+  box-shadow: none !important;
   background: transparent;
   font: inherit;
   font-size: 12.5px;
@@ -164,6 +165,13 @@
   margin: 8px;
   font-size: 12.5px;
 }
+
+.ade-settings-nav-row.ade-settings-nav-me { height: 46px; padding: 0 8px; margin-bottom: 4px; }
+.ade-settings-nav-me-text { display: flex; flex-direction: column; min-width: 0; }
+.ade-settings-nav-me-text > b,
+.ade-settings-nav-me-text > small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ade-settings-nav-me-text > b { font-size: 13px; font-weight: 550; line-height: 17px; color: var(--color-fg); }
+.ade-settings-nav-me-text > small { font-size: 11px; line-height: 15px; }
 
 @media (pointer: coarse) {
   .ade-settings-nav-row { height: 40px; }

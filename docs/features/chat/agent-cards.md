@@ -23,6 +23,74 @@ DAEX's own cards (secret, connect, mcp-server, machine-removal, login,
 connection-approval, composio-connect, cloud-lane-approval) stay in
 `shared/nativeInputCards.ts`. agentCard covers provider-raised cards.
 
+## How a card looks
+
+A card that asks for something sits at the prompt box, is solid, and takes its
+colors from the theme. On top of its words it has a window onto the DAEX sky
+with the thing it is about. A question's card is the sky as a whole, the same
+in light and dark: who asks, the question and what it is about in white words,
+the answers white paper under them.
+
+- **Desktop:** `PromptCard.tsx` is the frame and `promptCardArt.tsx` the
+  drawings. Inside `ChatComposerShell` the prompt box itself becomes the card,
+  so there is never a box in a box; elsewhere (`CliAgentPane`) it draws its own
+  edge. In a narrow pane the window becomes a strip on top. Every card in the
+  prompt box uses it, and so does the Take over card in the transcript
+  (`ade-pc-inline`: no float, no entrance).
+- **iPhone:** `WorkPromptCard.swift` holds both. The window is a strip on top.
+  Used by questions, DAEX Cloud computers, `daex apple plan` and the Take over
+  card. The picture never costs an answer its place: it is left out when the
+  card would have to scroll, while the person types, and at accessibility text
+  sizes.
+- **A drawing says something true:** the price, the app, who asks, whose turn it
+  is. No price in the card's words, no price tag.
+- **Real marks only.** An app, a computer's maker or a service wears its own
+  logo, from the assets already in the app; with none, the object stays plain.
+- **Every approval has its picture**, the owner's decision of 2026-12-26: a
+  command, a file or a tool looks like the other cards. See
+  [What an approval is about](#what-an-approval-is-about). Plans and settings
+  have none.
+- **Every option stays.** A new look never drops a control. Where the host
+  recommends Deny (the action deletes), the filled button is never the one that
+  allows it.
+
+### What an approval is about
+
+`shared/approvalAbout.ts` reads one kind from what the request already carries
+(the command, the paths, the tool's name, the provider's own kind, the MCP
+server), and with it the card's title and its drawing. It is the only place
+that does: a provider's new card gets both with no work there. It is shown
+only; nothing is allowed, denied or remembered from it.
+
+| `about.kind` | Title after the agent's name | Drawing |
+| --- | --- | --- |
+| `command` | wants to run a command | A terminal with the program's name |
+| `delete` | wants to delete a file, or wants to run a command that deletes files | A page over a bin |
+| `edit` | wants to change a file (or `3 files`, or to move one) | A page with a pencil |
+| `read` | wants to read a file | A page |
+| `folder` | wants to look in a folder, search your files, work in another folder | A folder |
+| `web` | wants to open a web page, search the web, use the internet | A browser on the site |
+| `app` | wants to use `<tool>` in `<server>` | A slip with the app's icon |
+| `screen` | wants to control your computer | The two pointers of the hand-off card |
+| `agent` | wants to use `<tool>`, wants more access, needs your OK | The agent's mark |
+
+- `about.label` is the one word on the drawing: the program, the file's name,
+  the site.
+- **The asker's own title** (a Pi extension's confirm) is never lost. It is the
+  title when the request says nothing else, and else a line over the request's
+  words. DAEX's own empty titles ("Copilot shell permission") are dropped.
+- **Color:** Allow and the light in the sky are the asking agent's, as on a
+  question. A scout keeps DAEX's.
+- **A delete is not a toy.** The sky is the plain night, the drawing hangs
+  straight, the card carries the red **Delete** chip on desktop, and Allow is
+  red, as on an app's delete card. A command counts when it runs `rm`, `del`,
+  `Remove-Item`, `find … -delete`, `git clean` and the like, also inside
+  `bash -lc "…"`. The list is not complete, so a command without the red is
+  not promised to be safe: the full command stays on the card.
+- **Room:** the words come first. In a pane of 480 px or less the picture goes
+  away. On the iPhone the title stands on the strip itself, and the strip goes
+  away at accessibility text sizes and while the person types a reason.
+
 ## Data: `providerMetadata.agentCard`
 
 `apps/desktop/src/shared/agentCard.ts` holds the type, the reader and the
@@ -42,7 +110,9 @@ type AgentCardBody =
       choices?: Array<{ label: string; value: string; decision: "accept" | "accept_for_session" | "decline" }>;
       choiceQuestionId?: string | null; // where a choice's value goes back
       denyNote?: boolean;               // Deny can carry a typed reason
-      allow?: false }                   // no option fits a plain Allow: none is drawn
+      allow?: false;                    // no option fits a plain Allow: none is drawn
+      summary?: { label: string; text: string; note?: string | null } | null; // what the command does
+      about?: { kind: ApprovalAboutKind; label?: string | null } } // the drawing
   | { kind: "answer" }     // fields = request.questions (unchanged)
   | { kind: "link"; url: string; host: string; openable: boolean; retriesOnAccept: boolean }
   | { kind: "plan"; handoffSupported: boolean }
@@ -63,8 +133,8 @@ type AgentCardBody =
     `link` for a URL elicitation, `answer` for a form, `approve` for an
     approval riding the elicitation method (Codex's MCP tool approval).
   - `buildPlanApprovalRequest`: the one plan card for Claude (ExitPlanMode),
-    Codex (plan item and plan text) and Copilot (exit plan mode). Every
-    provider reads `plan_decision: approve | reject` (`planAnswerApproves`).
+    Codex (plan item and plan text), Copilot (exit plan mode) and Qwen
+    (`AcpDialect.ownPlanMode`). Every provider reads `plan_decision: approve | reject` (`planAnswerApproves`).
   - `buildToolApprovalAgentCard`: `approve` with the subject (the exact
     command, the file, or the tool), `allowForChat` only when the provider
     can honour a chat-wide answer for this ask, and `approveChoicesFor`: the
@@ -77,13 +147,27 @@ type AgentCardBody =
     `allowForChat`: desktop and the iPhone strip draw only the choices and
     Deny, so no Allow goes out as a cancel. A host that knows the choices
     always sends `choices`, even empty; its absence marks an older host.
+    `providerMetadata.subjectText` replaces a file or tool subject's text: Cursor's
+    own question puts the path with its diff there, or the tool's arguments.
+    `approvalPlainWords` puts the same subject after Cursor's reason where no card
+    is drawn: a text message, `daex chat pending` and inbox, a parent agent.
+    `summary` says what a command does in the provider's own words: Copilot's
+    `commandSummary` of a long command, or the `description` an agent sent
+    with its command (Claude, Copilot's `intention`, and ACP agents that send
+    one, such as Qwen). Its `label` says whose words they are, and its `note`
+    keeps the request's other words, such as why it asks. It is shown only and
+    never decides anything. Codex sends no description; its `reason` stays the
+    card's prose. `about` and the headline come from
+    [`approvalAbout.ts`](#what-an-approval-is-about); a host too old to send
+    `about` gets both read by the client on desktop, and the agent's mark on
+    the iPhone.
   - `deriveAgentCard`: applied once in `emitPendingInputRequest`, so every
     provider-raised card carries a descriptor even when no specific builder
     ran.
 
 ## Clients: which card draws what
 
-- **Desktop** (`AgentCardComposer.tsx` on the frame in `composerCardParts.tsx`):
+- **Desktop** (`AgentCardComposer.tsx` on the frame in `PromptCard.tsx`):
   every provider's tool, command and file approval (`approve`), every MCP
   sign-in link (`link`), and an ask whose fields did not parse (`answer`,
   with only Not now). The old generic approval block is gone.
@@ -92,7 +176,10 @@ type AgentCardBody =
     elicitation URL included), so every card still gets the frame.
   - The approve body shows the provider's words, then the exact subject,
     masked, with every character a screen would not draw named
-    (`ApprovalText`); both scroll. The provider's own `choices` are extra
+    (`ApprovalText`); both scroll. With a `summary` it shows, in this order:
+    the label, the summary in normal text, the `note`, then "Full command" and
+    the command box, always. The iPhone strip draws the same. Both name any
+    part of a command they leave out (over about 100,000 characters). The provider's own `choices` are extra
     buttons (ACP's "Reject always", Copilot's whole-site "Allow
     `*.example.com` for this chat", Droid's and Muse's own), and
     "Add a reason to Deny" opens a field when `denyNote` is set. An old
@@ -102,8 +189,16 @@ type AgentCardBody =
     a second card that takes focus while a click is on its way is never the
     one answered.
   - Questions (`AskQuestionComposer`) keep their editor and pages and wear
-    the frame's header: the provider, the subagent and the MCP server, then
-    the headline. Every ACP agent's question arrives here: an
+    the same card: who asks, with the subagent and the MCP server as chips,
+    then the question. An agent's card wears its own color, from
+    `shared/providerColors.ts` (`agentCardColors`; iPhone
+    `WorkAgentCardColor`): the clouds, the picks and the main button. A scout's
+    keeps DAEX's, with an amber button. The answers show
+    what they are about; see [Answers](composer-and-ui.md#what-an-answer-shows).
+    Several questions are named tabs (numbers past five) with **Back** and
+    **Next**; Next never needs an answer, and the last page asks for the
+    skipped ones.
+    A headline that only says who asks is not shown. Every ACP agent's question arrives here: an
     `elicitation/create` form (Devin, Antigravity), or Grok's own
     `_x.ai/ask_user_question`, which the host turns into the same form
     (`grokAskUserQuestion.ts`). A server named like the asker is not repeated. Their decline says **Not now**; Esc in a field only leaves
@@ -111,8 +206,8 @@ type AgentCardBody =
   - The plan card (`ChatProposedPlanCard`) is the `plan` body: **Implement**,
     **Keep planning**, **Implement in a new chat** when offered, and Copy
     plan; the plan scrolls in place.
-  - DAEX's secret card uses the same `ade-icc` frame as the other native
-    cards and shows its own error (`cardShowsOwnError`).
+  - DAEX's secret card is a `PromptCard` like the other native cards and
+    shows its own error (`cardShowsOwnError`).
 - **Transcript:** one row per card (`AgentCardReceipt` in
   `CardAnswerReceipt.tsx`), in the line look of `CardReceipt`: the asker's
   logo, the headline, and the live state. Approvals, plans and open
@@ -143,9 +238,12 @@ type AgentCardBody =
 - accept = the primary button. decline = **Not now** or **Deny**. cancel = the
   card closed without an answer (timeout, turn end, crash, Stop).
 - **"Allow for this chat" is only offered in modes that ask** (full access
-  shows no approve card).
+  shows no approve card, except for control of the computer).
   - Shell and command tools: the scope is **the exact command**.
   - Other tools: the tool, labelled honestly, "Allow `<tool>` for this chat".
+  - Control of the computer (Devin's `computer` tool): the tool, labelled
+    "Allow for this chat", under the title "Devin wants to control your
+    computer". It asks in every mode, full access too.
   - The grant semantics belong to the session-grant code; the card only draws
     `allowForChat.label`.
 
@@ -270,7 +368,7 @@ tools pane when the chat is on Work, otherwise in the system browser.
   use the same hidden message.
 - **A turn that waited on the person is not "Interrupted".** Restart recovery
   closes it as `completed` with `done.waitedOnPerson` and writes no restart
-  notice (only a line for background jobs the restart stopped). That end
+  notice (only a line for background jobs the restart cut off). That end
   finishes no work (`doneFinishedWork`): no chime, no report to a parent chat,
   no snoozed-row wake, no side-chat forward, no scout reply, no next-step
   suggestion. The chat stays "Needs you" across any number of restarts:
@@ -293,7 +391,10 @@ text and share its width. It draws two things:
 
 - **The quiet card** (`turn_health`): Restart / Keep waiting for every
   provider, plus Codex's Send nudge and Retry same server. The quiet watch
-  (`chatQuietTurn.ts`) posts it.
+  (`chatQuietTurn.ts`) posts it. It says how long nothing came ("Quiet for
+  6 min"), or, when the provider's own log shows it, "Stopped responding.
+  Antigravity is retrying" (`providerRetry`; "Could not answer." when the
+  request failed instead of going silent).
 - **Resume** (`turn_resumable`, ADE-350): a local Cursor turn that stopped,
   failed or lost its worker after Cursor started its run. Not offered after an
   auth or usage-limit failure.
@@ -382,12 +483,14 @@ Rules:
 | `allowToolForChat` | Allow `<tool>` for this chat |
 | `allowServerForChat` | Allow for this chat |
 | `allowServerAlways` | Always allow |
+| `commandSummary` | `<Agent>`'s summary |
+| `commandDescription` | `<Agent>`'s description |
 | `submit` | Send |
 | `planImplement` | Implement |
 | `planKeepPlanning` | Keep planning |
 | `planHeadline` | Plan ready for review |
 | `answerHeadline` | `<asker>` needs your input |
-| `approveHeadline` | Allow `<subject>`? |
+| `approveHeadline` | `<Agent>` wants to run a command, and the others in [the table above](#what-an-approval-is-about); `<Agent>` needs your OK when nothing says what |
 | `sending` | Sending… |
 | `restarting` | Restarting… |
 | `receiptWaiting` | Waiting on you |

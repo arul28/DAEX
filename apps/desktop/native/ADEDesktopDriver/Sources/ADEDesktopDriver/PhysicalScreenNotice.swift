@@ -1,20 +1,26 @@
-/// The sharing notice: a small panel on every real display for as long as this
-/// Mac's own screen is shared, with the one button that ends it.
+/// The sharing notice: a visible native menu bar item (`NSStatusItem`) for as
+/// long as this Mac's own screen is shared, with a menu showing the current
+/// sharing status and the "Stop sharing" action.
 ///
-/// It is not optional. The mode refuses to share when the notice cannot show,
-/// and ends the session when it is no longer on screen.
+/// It is not optional and never uses a floating overlay window that could
+/// intercept clicks over the workspace. The mode refuses to share when the
+/// status item cannot be shown, and ends the session if it disappears.
 
 import AppKit
 import Foundation
 
-final class PhysicalScreenNotice: NSObject {
-    private final class NoticePanel: NSPanel {
-        override var canBecomeKey: Bool { false }
-        override var canBecomeMain: Bool { false }
-    }
+final class PhysicalScreenNotice: NSObject, NSMenuDelegate {
+    private(set) var menuOpen = false
 
-    private var panels: [NSPanel] = []
-    private var screenFrames: [CGRect] = []
+    func menuWillOpen(_ menu: NSMenu) { menuOpen = true }
+    func menuDidClose(_ menu: NSMenu) { menuOpen = false }
+
+    private static let maxMenuStatusLength = 120
+
+    private var statusItem: NSStatusItem?
+    private var menu: NSMenu?
+    private var statusMenuItem: NSMenuItem?
+    private var stopMenuItem: NSMenuItem?
     private var text = ""
     private let onStop: () -> Void
 
@@ -22,89 +28,153 @@ final class PhysicalScreenNotice: NSObject {
         self.onStop = onStop
     }
 
+    deinit {
+        if Thread.isMainThread { close() }
+    }
+
     /// Displays a person can look at: never a lane's virtual display.
-    static func realScreens() -> [NSScreen] {
+    static func realScreens(fitted: CGDirectDisplayID? = nil) -> [NSScreen] {
         NSScreen.screens.filter { screen in
             guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return false }
-            return !VirtualDisplayIdentity.isADEDisplay(number.uint32Value)
+            return number.uint32Value == fitted || !VirtualDisplayIdentity.isADEDisplay(number.uint32Value)
         }
     }
 
-    /// Shows or updates the notice. False when no display can carry it.
+    /// Shows or updates the native menu bar notice. Fails closed (returns false)
+    /// when no real display or visible status item is available.
     @discardableResult
-    func show(_ message: String) -> Bool {
-        let screens = Self.realScreens()
-        let frames = screens.map(\.frame)
-        if message != text || frames != screenFrames || panels.isEmpty {
+    func show(_ message: String, fit: PhysicalScreenFit.Route? = nil) -> Bool {
+        if let fit, !fit.valid || !PhysicalScreenFit.screenPresent(fit.source) {
             close()
-            text = message
-            screenFrames = frames
-            panels = screens.map { makePanel(on: $0, message: message) }
+            return false
         }
-        for panel in panels { panel.orderFrontRegardless() }
-        return isShowing
+        guard !Self.realScreens(fitted: fit?.source).isEmpty,
+              NSStatusBar.system.thickness > 0
+        else {
+            close()
+            return false
+        }
+        if statusItem == nil {
+            guard installStatusItem(message: message) else {
+                close()
+                return false
+            }
+        } else {
+            updateStatusItem(message: message)
+        }
+        guard isShowing else {
+            close()
+            return false
+        }
+        return true
     }
 
-    var isShowing: Bool { !panels.isEmpty && panels.allSatisfy(\.isVisible) }
+    var isShowing: Bool {
+        guard NSStatusBar.system.thickness > 0,
+              let item = statusItem,
+              item.isVisible,
+              let button = item.button,
+              !button.isHidden,
+              button.alphaValue > 0,
+              button.window != nil,
+              let menu,
+              item.menu === menu,
+              let stopMenuItem,
+              stopMenuItem.menu === menu,
+              stopMenuItem.isEnabled,
+              stopMenuItem.target === self
+        else { return false }
+        return true
+    }
 
     func close() {
-        for panel in panels { panel.close() }
-        panels = []
+        if let statusItem {
+            statusItem.menu = nil
+            NSStatusBar.system.removeStatusItem(statusItem)
+        }
+        statusItem = nil
+        menuOpen = false
+        menu = nil
+        statusMenuItem = nil
+        stopMenuItem = nil
+        text = ""
     }
 
     @objc private func stopPressed() { onStop() }
 
-    private func makePanel(on screen: NSScreen, message: String) -> NSPanel {
-        let dot = NSTextField(labelWithString: "●")
-        dot.textColor = .systemRed
-        dot.setAccessibilityElement(false)
-        let label = NSTextField(labelWithString: message)
-        label.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .medium)
-        label.lineBreakMode = .byTruncatingTail
-        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let stop = NSButton(title: "Stop sharing", target: self, action: #selector(stopPressed))
-        stop.bezelStyle = .rounded
-        stop.setContentCompressionResistancePriority(.required, for: .horizontal)
+    private func installStatusItem(message: String) -> Bool {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        // Not removable by Cmd-drag; sharing ends if the indicator goes away.
+        item.behavior = []
+        item.autosaveName = nil
+        item.isVisible = true
 
-        let row = NSStackView(views: [dot, label, stop])
-        row.orientation = .horizontal
-        row.spacing = 8
-        row.edgeInsets = NSEdgeInsets(top: 8, left: 14, bottom: 8, right: 10)
+        guard let button = item.button else {
+            NSStatusBar.system.removeStatusItem(item)
+            return false
+        }
 
-        let size = NSSize(
-            width: min(row.fittingSize.width, screen.visibleFrame.width * 0.8),
-            height: max(40, row.fittingSize.height)
-        )
-        let background = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
-        background.material = .hudWindow
-        background.state = .active
-        background.wantsLayer = true
-        background.layer?.cornerRadius = 12
-        background.layer?.masksToBounds = true
-        row.frame = background.bounds
-        row.autoresizingMask = [.width, .height]
-        background.addSubview(row)
+        button.image = Self.makeStatusImage()
+        button.imagePosition = .imageLeading
+        button.title = "DAEX"
+        button.toolTip = message
+        button.setAccessibilityLabel(message)
 
-        let origin = NSPoint(
-            x: screen.visibleFrame.midX - size.width / 2,
-            y: screen.visibleFrame.maxY - size.height - 8
-        )
-        let panel = NoticePanel(
-            contentRect: NSRect(origin: origin, size: size),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.title = "DAEX screen sharing"
-        panel.contentView = background
-        panel.isReleasedWhenClosed = false
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.hidesOnDeactivate = false
-        panel.isMovableByWindowBackground = true
-        panel.level = .statusBar
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        return panel
+        let menu = NSMenu(title: "DAEX screen sharing")
+        menu.autoenablesItems = false
+        menu.delegate = self
+
+        let statusRow = NSMenuItem(title: Self.menuStatusTitle(message), action: nil, keyEquivalent: "")
+        statusRow.isEnabled = false
+        menu.addItem(statusRow)
+        menu.addItem(.separator())
+
+        let stopRow = NSMenuItem(title: "Stop sharing", action: #selector(stopPressed), keyEquivalent: "")
+        stopRow.target = self
+        stopRow.isEnabled = true
+        menu.addItem(stopRow)
+
+        item.menu = menu
+        button.layoutSubtreeIfNeeded()
+        button.window?.layoutIfNeeded()
+
+        self.statusItem = item
+        self.menu = menu
+        self.statusMenuItem = statusRow
+        self.stopMenuItem = stopRow
+        self.text = message
+        return true
+    }
+
+    private func updateStatusItem(message: String) {
+        let menuTitle = Self.menuStatusTitle(message)
+        guard message != text || statusMenuItem?.title != menuTitle else { return }
+        text = message
+        statusMenuItem?.title = menuTitle
+        statusItem?.button?.toolTip = message
+        statusItem?.button?.setAccessibilityLabel(message)
+    }
+
+    private static func menuStatusTitle(_ message: String) -> String {
+        guard message.count > maxMenuStatusLength else { return message }
+        return String(message.prefix(maxMenuStatusLength - 1)) + "…"
+    }
+
+    private static func makeStatusImage() -> NSImage {
+        if let symbol = NSImage(systemSymbolName: "record.circle.fill", accessibilityDescription: "DAEX screen sharing") {
+            let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+                .applying(NSImage.SymbolConfiguration(hierarchicalColor: .systemRed))
+            if let configured = symbol.withSymbolConfiguration(config) {
+                configured.isTemplate = false
+                return configured
+            }
+        }
+        let image = NSImage(size: NSSize(width: 12, height: 12), flipped: false) { rect in
+            NSColor.systemRed.setFill()
+            NSBezierPath(ovalIn: rect.insetBy(dx: 2, dy: 2)).fill()
+            return true
+        }
+        image.isTemplate = false
+        return image
     }
 }

@@ -1067,6 +1067,46 @@ describe("createAgentChatService", () => {
       }
     });
 
+    it("keeps a recoverable chat's last lines when the disk outlasts the delete's wait", async () => {
+      const db = await openFreshKvDb(path.join(tmpRoot, "late-write.db"), { debug() {}, info() {}, warn() {}, error() {} } as never);
+      let diskAnswers = (): void => {};
+      const diskStalled = new Promise<void>((resolve) => { diskAnswers = resolve; });
+      const originalAppend = fs.promises.appendFile.bind(fs.promises);
+      const append = vi.spyOn(fs.promises, "appendFile");
+      try {
+        // Recently deleted lists only a chat whose agent session has a real id.
+        mockState.codexResponseOverrides.set("thread/start", () => ({ thread: { id: "0199a5f2-1c3d-7e4f-8a5b-6c7d8e9f0a1b" } }));
+        const events: AgentChatEventEnvelope[] = [];
+        const { service, sessionService } = createService({ db, onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+        const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+        const transcriptPath = path.join(tmpRoot, ".ade", "transcripts", "chat", `${session.id}.jsonl`);
+        const keptPath = path.join(tmpRoot, ".ade", "cache", "deleted-chats", session.id, "transcript.jsonl");
+        append.mockImplementation(async (candidate, data, options) => {
+          if (path.resolve(String(candidate)) === path.resolve(transcriptPath)) await diskStalled;
+          return await originalAppend(candidate, data, options);
+        });
+        await service.sendMessage({ sessionId: session.id, text: "The last thing I asked." }, { awaitDispatch: true });
+        await waitForEvent(events, (event): event is AgentChatEventEnvelope =>
+          event.event.type === "status" && event.event.turnStatus === "started" && event.event.turnId === "turn-1");
+
+        vi.useFakeTimers();
+        const deleted = service.deleteSession({ sessionId: session.id });
+        await vi.advanceTimersByTimeAsync(120_000);
+        await expect(deleted).resolves.toEqual({ recoverable: true });
+        expect(sessionService.get(session.id)).toBeNull();
+        vi.useRealTimers();
+
+        diskAnswers();
+        await vi.waitFor(() => expect(fs.readFileSync(keptPath, "utf8")).toContain("The last thing I asked."));
+        expect(fs.existsSync(transcriptPath)).toBe(false);
+      } finally {
+        vi.useRealTimers();
+        diskAnswers();
+        append.mockRestore();
+        db.close();
+      }
+    });
+
     it("keeps a deleted subagent chat in Recently deleted while still hiding side chats and internal cleanups", async () => {
       const db = await openFreshKvDb(path.join(tmpRoot, "subagent-deleted.db"), { debug() {}, info() {}, warn() {}, error() {} } as never);
       try {

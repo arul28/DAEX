@@ -526,7 +526,7 @@ struct AccountMachineWipe: Codable, Equatable, Identifiable, Hashable {
         ? "Signed out and wiped \(ago(confirmedAt))"
         : "Signed out and wiped \(ago(confirmedAt)) · not removed: \(left.joined(separator: "; "))"
     }
-    if state == "delivered", let deliveredAt { return "Signed out · wiping since \(ago(deliveredAt)), waiting for its receipt" }
+    if state == "delivered", let deliveredAt { return "Signed out · wiping since \(ago(deliveredAt))" }
     return "Signed out \(ago(requestedAt)) · wipe waits until it is online"
   }
 }
@@ -632,8 +632,9 @@ struct AccountMachineList: Equatable {
 
 /// "Remove from account" signs a computer out of DAEX; "Forget" only hides it
 /// from the machine list. The copy for both, mirroring the desktop's helpers in
-/// apps/desktop/src/shared/accountDirectory.ts (change both together). Names
-/// come from the row; a missing name reads "this computer".
+/// apps/desktop/src/shared/accountDirectory.ts (change both together). The
+/// unpair copy is phone-only: desktop has no unpair. Names come from the row;
+/// a missing name reads "this computer".
 enum AccountMachineActionCopy {
   static let removeMenuLabel = "Remove from account…"
   static let forgetMenuLabel = "Forget…"
@@ -643,17 +644,14 @@ enum AccountMachineActionCopy {
   }
 
   /// One short line saying what happens when a computer is removed.
-  static func removeConfirmBody(_ name: String?, online _: Bool) -> String {
-    "Removes \(subject(name)) from your \(Brand.name) account on every device, signs it out, and clears your account data there — your repos and local logins stay."
+  static let removeConfirmBody = "Signs it out, clears your account data there, and takes it off every device. Your repos and local logins stay."
+
+  /// "Unpair from this phone…": only this phone's own pairing goes.
+  static func unpairConfirmTitle(_ name: String?) -> String {
+    "Unpair \(subject(name)) from this phone?"
   }
 
-  static func localRemoveConfirmTitle(_ name: String?) -> String {
-    "Remove \(subject(name))?"
-  }
-
-  static func localRemoveConfirmBody(_ name: String?) -> String {
-    "Removes \(subject(name)) from your list of computers here — nothing on that server is deleted."
-  }
+  static let unpairConfirmBody = "Nothing on that computer is deleted."
 
   static let removeConfirmLabel = "Remove and sign out"
 
@@ -661,9 +659,7 @@ enum AccountMachineActionCopy {
     "Forget \(subject(name))?"
   }
 
-  static func forgetConfirmBody(_ name: String?) -> String {
-    "\(capitalized(subject(name))) leaves your machine list on every device. It stays signed in to \(Brand.name). To see it again, choose Show again under Forgotten computers, or reconnect it from that computer."
-  }
+  static let forgetConfirmBody = "It leaves your list on every device but stays signed in. Show it again under Forgotten computers."
 
   static let forgetConfirmLabel = "Forget"
 

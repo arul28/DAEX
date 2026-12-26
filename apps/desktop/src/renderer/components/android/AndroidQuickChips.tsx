@@ -94,6 +94,7 @@ export function AndroidQuickChips({
   pinRef,
   visible,
   onOpenTools,
+  onDeviceInput,
 }: {
   laneId: string;
   pinRef: MutableRefObject<OpenProjectBinding | null>;
@@ -101,8 +102,10 @@ export function AndroidQuickChips({
   visible: boolean;
   /** Opens the Tools drawer at its Emulator group. */
   onOpenTools: () => void;
+  /** A chip's change reached the emulator (`noteDeviceInput`, from the pane's body: the menus are portals). */
+  onDeviceInput?: (() => void) | undefined;
 }) {
-  const actions = useAndroidDrawerActions({ laneId, pinRef, visible });
+  const actions = useAndroidDrawerActions({ laneId, pinRef, visible, onDeviceInput });
   const settings = actions.settings;
   const disabled = actions.disabled;
   // The emulator cannot report a location it was given; the chip shows the last one it took.

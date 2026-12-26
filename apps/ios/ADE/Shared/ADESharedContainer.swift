@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 public struct ADEAccountDeviceOwnershipState: Codable, Equatable {
     public let ownershipEpoch: Int
@@ -79,7 +80,7 @@ public enum ADESharedContainer {
         guard let data = defaults.data(forKey: pushPreferencesKey) else {
             return false
         }
-        return (try? JSONDecoder().decode(SharedPushPrivacyPreferences.self, from: data).hideDetails) ?? false
+        return (try? plainJSONDecoder.decode(SharedPushPrivacyPreferences.self, from: data).hideDetails) ?? false
     }
 
     /// Decodes the most recent snapshot, if any.
@@ -96,11 +97,9 @@ public enum ADESharedContainer {
     /// succeeded — callers can gate a `WidgetCenter.reloadAllTimelines` on it.
     @discardableResult
     public static func writeWorkspaceSnapshot(_ snapshot: WorkspaceSnapshot) -> Bool {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(snapshot) else { return false }
+        guard let data = try? iso8601JSONEncoder.encode(snapshot) else { return false }
+        workspaceSnapshotMemo.store(data: data, value: snapshot)
         defaults.set(data, forKey: workspaceSnapshotKey)
-        defaults.synchronize()
         return true
     }
 
@@ -133,14 +132,54 @@ public enum ADESharedContainer {
         _ snapshot: AccountAttentionSnapshot,
         fetchedAt: Date = Date()
     ) -> Bool {
+        writeAttentionSnapshot(snapshot, fetchedAt: fetchedAt, clears: attentionSnapshotClears.withLock { $0 })
+    }
+
+    /// `writeAttentionSnapshot` on a background queue: the account poll writes
+    /// the whole snapshot every 20 seconds. Returns after the write, so a widget
+    /// reload that follows reads it. False also when the snapshot was cleared
+    /// (a sign-out) while the write waited; it is dropped then.
+    public static func storeAttentionSnapshot(
+        _ snapshot: AccountAttentionSnapshot,
+        fetchedAt: Date = Date()
+    ) async -> Bool {
+        let clears = attentionSnapshotClears.withLock { $0 }
+        return await withCheckedContinuation { continuation in
+            attentionSnapshotQueue.async {
+                continuation.resume(returning: writeAttentionSnapshot(snapshot, fetchedAt: fetchedAt, clears: clears))
+            }
+        }
+    }
+
+    private static let attentionSnapshotQueue = DispatchQueue(
+        label: "com.ade.shared.attention-snapshot", qos: .userInitiated
+    )
+    /// How often the snapshot was cleared. Held during a write and a clear.
+    private static let attentionSnapshotClears = OSAllocatedUnfairLock(initialState: 0)
+
+    private static func writeAttentionSnapshot(
+        _ snapshot: AccountAttentionSnapshot,
+        fetchedAt: Date,
+        clears: Int
+    ) -> Bool {
         guard snapshot.contractVersion == ADEAttentionContractVersion else { return false }
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(snapshot) else { return false }
-        defaults.set(data, forKey: attentionSnapshotKey)
-        defaults.set(fetchedAt.timeIntervalSince1970, forKey: attentionSnapshotFetchedAtKey)
-        defaults.synchronize()
-        return true
+        guard let data = try? iso8601JSONEncoder.encode(snapshot) else { return false }
+        return attentionSnapshotClears.withLock { current in
+            guard current == clears else { return false }
+            attentionSnapshotMemo.store(data: data, value: snapshot)
+            defaults.set(data, forKey: attentionSnapshotKey)
+            defaults.set(fetchedAt.timeIntervalSince1970, forKey: attentionSnapshotFetchedAtKey)
+            return true
+        }
+    }
+
+    /// Decodes both snapshots off the main thread, so the first screen's reads
+    /// find them decoded.
+    public static func preloadSnapshots() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = readWorkspaceSnapshot()
+            _ = readAttentionSnapshot()
+        }
     }
 
     /// When this device last wrote a snapshot, or `nil` if it never has (or
@@ -153,8 +192,11 @@ public enum ADESharedContainer {
     }
 
     public static func clearAttentionSnapshot() {
-        defaults.removeObject(forKey: attentionSnapshotKey)
-        defaults.removeObject(forKey: attentionSnapshotFetchedAtKey)
+        attentionSnapshotClears.withLock { clears in
+            clears += 1
+            defaults.removeObject(forKey: attentionSnapshotKey)
+            defaults.removeObject(forKey: attentionSnapshotFetchedAtKey)
+        }
         defaults.synchronize()
     }
 
@@ -163,7 +205,7 @@ public enum ADESharedContainer {
     /// app wakes and ends the ActivityKit instance.
     public static func readAccountDeviceOwnershipState() -> ADEAccountDeviceOwnershipState? {
         guard let data = defaults.data(forKey: accountDeviceOwnershipStateKey),
-              let state = try? JSONDecoder().decode(
+              let state = try? plainJSONDecoder.decode(
                   ADEAccountDeviceOwnershipState.self,
                   from: data
               ),
@@ -173,6 +215,13 @@ public enum ADESharedContainer {
         }
         return state
     }
+
+    private static let plainJSONDecoder = LockedJSONDecoder()
+    private static let iso8601JSONEncoder: LockedJSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        return LockedJSONEncoder(encoder)
+    }()
 
     /// Relay timestamps include fractional seconds while Swift-written widget
     /// snapshots historically did not. Accept both shapes (and unix seconds)
@@ -292,5 +341,42 @@ private final class DecodedBlobMemo<Value>: @unchecked Sendable {
         value = decoded
         lock.unlock()
         return decoded
+    }
+
+    func store(data: Data, value: Value) {
+        lock.lock()
+        self.data = data
+        self.value = value
+        lock.unlock()
+    }
+}
+
+private final class LockedJSONDecoder: @unchecked Sendable {
+    private let lock = NSLock()
+    private let decoder: JSONDecoder
+
+    init(_ decoder: JSONDecoder = JSONDecoder()) {
+        self.decoder = decoder
+    }
+
+    func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return try decoder.decode(type, from: data)
+    }
+}
+
+private final class LockedJSONEncoder: @unchecked Sendable {
+    private let lock = NSLock()
+    private let encoder: JSONEncoder
+
+    init(_ encoder: JSONEncoder) {
+        self.encoder = encoder
+    }
+
+    func encode<T: Encodable>(_ value: T) throws -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return try encoder.encode(value)
     }
 }

@@ -11,7 +11,6 @@ const FREE_MODELS = [
   { id: "x-openai", name: "GPT-6" },
   { id: "deepseek", name: "DeepSeek" },
   { id: "x-zhipu-color", name: "GLM" },
-  { id: "muse", name: "Muse" },
 ];
 
 /** What costs nothing on any plan, as `/pricing`'s selling section: your own computers, then AI, Free Models and sleep. */
@@ -68,7 +67,7 @@ export function FreeForever({ view }: { view: PricingView }) {
             ))}
           </div>
           <h3>Free Models</h3>
-          <p>No key, fresh every day. US and Canada.</p>
+          <p>No key, fresh every day. US, Canada, UK &amp; Australia.</p>
         </li>
         <li className="dx-glide">
           <div className="free-forever-art free-forever-sleep">

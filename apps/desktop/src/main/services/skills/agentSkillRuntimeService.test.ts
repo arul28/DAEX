@@ -12,6 +12,7 @@ import {
   codexSkillsListParams,
   existingAgentSkillRoots,
   withoutAgentSkills,
+  withoutAgentSkillsAsync,
 } from "./agentSkillRuntimeService";
 
 const temporaryRoots: string[] = [];
@@ -149,7 +150,7 @@ describe("withholding skills from a root", () => {
     return root;
   }
 
-  it("serves a private mirror under the ADE home without the withheld skills, and leaves clean roots alone", () => {
+  it("serves a private mirror under the ADE home without the withheld skills, and leaves clean roots alone", async () => {
     const adeHome = temporaryRoot();
     const previousHome = process.env.ADE_HOME;
     process.env.ADE_HOME = adeHome;
@@ -167,6 +168,13 @@ describe("withholding skills from a root", () => {
       expect(untouched).toBe(clean);
       // The source root is never edited.
       expect(fs.existsSync(path.join(root, "ade-lanes-git", "SKILL.md"))).toBe(true);
+
+      // Editing a skill file in place produces a new content-addressed mirror on refresh.
+      const skillFile = path.join(root, "ade-browser", "SKILL.md");
+      fs.writeFileSync(skillFile, "# ade-browser updated content\n");
+      const [refreshed] = await withoutAgentSkillsAsync([root], ["ade-lanes-git", "ade-pr-workflows"]);
+      expect(refreshed).not.toBe(mirror);
+      expect(fs.readFileSync(path.join(refreshed!, "ade-browser", "SKILL.md"), "utf8")).toContain("updated content");
     } finally {
       if (previousHome === undefined) delete process.env.ADE_HOME;
       else process.env.ADE_HOME = previousHome;

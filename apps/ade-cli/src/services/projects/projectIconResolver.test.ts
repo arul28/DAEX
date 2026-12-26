@@ -7,6 +7,7 @@ import {
   REMOTE_ICON_MAX_DATA_URL_BYTES,
   resolveRemoteProjectIcon,
 } from "./projectIconResolver";
+import { openLocalProjectHome } from "./projectRegistry";
 import { createTestDirectoryLink, removeTestTree } from "../../test/filesystem";
 
 const tempRoots = new Set<string>();
@@ -24,6 +25,8 @@ function makeTempRoot(prefix = "ade-project-icon-"): string {
   tempRoots.add(root);
   return root;
 }
+
+const settingsFile = (root: string): string => path.join(openLocalProjectHome(root, null), "local.yaml");
 
 function writeFileEnsuringDir(filePath: string, data: Buffer | string): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -82,13 +85,15 @@ describe("resolveRemoteProjectIcon", () => {
     expect(decodeDataUrl(icon.dataUrl as string).bytes.toString("utf8")).toBe("<svg/>");
   });
 
-  it("honors an explicit project.iconPath override in .ade/local.yaml", () => {
+  it("honors an explicit project.iconPath override, but not one in the project folder", () => {
     const root = makeTempRoot();
     // A conventional candidate exists, but the override must win.
     writeFileEnsuringDir(path.join(root, "logo.png"), Buffer.from([1]));
     writeFileEnsuringDir(path.join(root, "brand", "custom-icon.png"), Buffer.from([9, 9, 9]));
+    writeFileEnsuringDir(path.join(root, ".ade", "local.yaml"), "version: 1\nproject:\n  iconPath: brand/custom-icon.png\n");
+    expect(resolveRemoteProjectIcon(root).sourcePath).toBe(path.join(root, "logo.png"));
     writeFileEnsuringDir(
-      path.join(root, ".ade", "local.yaml"),
+      settingsFile(root),
       "version: 1\nproject:\n  iconPath: brand/custom-icon.png\n",
     );
 
@@ -102,7 +107,7 @@ describe("resolveRemoteProjectIcon", () => {
     const root = makeTempRoot();
     writeFileEnsuringDir(path.join(root, "logo.png"), Buffer.from([1, 2, 3]));
     writeFileEnsuringDir(
-      path.join(root, ".ade", "local.yaml"),
+      settingsFile(root),
       "version: 1\nproject:\n  iconPath: null\n",
     );
 
@@ -133,7 +138,7 @@ describe("resolveRemoteProjectIcon", () => {
     fs.writeFileSync(outside, Buffer.from([0xde, 0xad]));
     tempRoots.add(outside); // ensure cleanup
     writeFileEnsuringDir(
-      path.join(root, ".ade", "local.yaml"),
+      settingsFile(root),
       `version: 1\nproject:\n  iconPath: ../${path.basename(outside)}\n`,
     );
 

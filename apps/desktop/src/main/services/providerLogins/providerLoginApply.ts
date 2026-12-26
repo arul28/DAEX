@@ -47,7 +47,7 @@ import type { ProviderLoginProvider } from "../../../shared/types/providerLogins
 import { writeFileAtomic } from "../state/durableFile";
 import { captureError } from "../../../shared/sentry/capture";
 import { isRecord } from "../shared/utils";
-import { readOpenCodeCarryMark, readOpenCodeCredentialValue, type OpenCodeCarryCredential } from "../opencode/openCodeCredentials";
+import { isDetachedOpenCodeCredential, readOpenCodeCarryMark, readOpenCodeCredentialValue, type OpenCodeCarryCredential } from "../opencode/openCodeCredentials";
 import {
   OPENCODE_DB_REL,
   accessOnlyFile,
@@ -197,12 +197,18 @@ function writePrivateFileAtomic(target: string, data: Buffer, mode = 0o600): voi
   }
 }
 
-function readBytes(file: string): Buffer | null {
+function readBytesChecked(file: string): Buffer | "missing" | "unreadable" {
   try {
     return fs.readFileSync(file);
-  } catch {
-    return null;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    return code === "ENOENT" || code === "ENOTDIR" ? "missing" : "unreadable";
   }
+}
+
+function readBytes(file: string): Buffer | null {
+  const result = readBytesChecked(file);
+  return Buffer.isBuffer(result) ? result : null;
 }
 
 /** Remove a file only while it is still the one ADE wrote. */
@@ -214,12 +220,52 @@ function removeIfOurs(file: AppliedFile): "removed" | "changed" | "gone" {
   return "removed";
 }
 
-/** Every file of an applied entry is still the one ADE wrote, or gone. */
-function appliedFilesUnchanged(entry: AppliedEntry): boolean {
-  return entry.files.every((file) => {
-    const current = readBytes(file.abs);
-    return !current || shortHash(current) === file.hash;
-  });
+export type AppliedEntryState = "present" | "missing" | "changed" | "unreadable";
+
+/** True when an applied entry wrote files or store entries on disk (not an own-login or memory-only marker). */
+export function hasAppliedTargets(entry: AppliedEntry): boolean {
+  return entry.files.length > 0 || Boolean(entry.pi || entry.qwen || entry.openCode);
+}
+
+/**
+ * Current on-disk state of what apply wrote for `entry`:
+ * - "present": every written part still exists with the exact hash ADE wrote.
+ * - "missing": at least one written part is gone and none changed (signed out / removed).
+ * - "changed": at least one written part was replaced or modified locally.
+ * - "unreadable": a file or store could not be read right now (lock, permissions).
+ * Antigravity's settings fields are left out: Antigravity rewrites them itself.
+ */
+export function appliedEntryState(entry: AppliedEntry): AppliedEntryState {
+  let missing = false;
+  for (const file of entry.files) {
+    const current = readBytesChecked(file.abs);
+    if (current === "unreadable") return "unreadable";
+    if (current === "missing") missing = true;
+    else if (shortHash(current) !== file.hash) return "changed";
+  }
+  if (entry.pi) {
+    const current = readJsonObject(entry.pi.authPath);
+    if (current === "unreadable") return "unreadable";
+    if (current === "missing" || !(entry.pi.slot in current)) missing = true;
+    else if (shortHash(JSON.stringify(current[entry.pi.slot])) !== entry.pi.entryHash) return "changed";
+  }
+  if (entry.qwen) {
+    const current = readJsonObject(entry.qwen.path);
+    if (current === "unreadable") return "unreadable";
+    if (current === "missing") missing = true;
+    else if (qwenPartHash(qwenPartOf(current, entry.qwen.envKeys)) !== entry.qwen.partHash) return "changed";
+  }
+  if (entry.openCode) {
+    const current = readOpenCodeCredentialValue(entry.openCode.dbPath, entry.openCode.id);
+    if (current === "unreadable") return "unreadable";
+    if (current && !openCodeRowIsDaexs(current, entry.openCode)) return "changed";
+    // A sign-in made here after apply is another row, and OpenCode uses it: the copy is no longer the one in use.
+    const inUse = readOpenCodeCarryMark(entry.openCode.dbPath);
+    if (inUse === "unreadable") return "unreadable";
+    if (inUse && inUse.id !== entry.openCode.id) return "changed";
+    if (!current || isDetachedOpenCodeCredential(current) || !inUse) missing = true;
+  }
+  return missing ? "missing" : "present";
 }
 
 /**
@@ -230,26 +276,8 @@ function appliedFilesUnchanged(entry: AppliedEntry): boolean {
  * out: Antigravity rewrites them itself.
  */
 export function appliedEntryUnchanged(entry: AppliedEntry): boolean {
-  if (!appliedFilesUnchanged(entry)) return false;
-  if (entry.pi) {
-    const current = readJsonObject(entry.pi.authPath);
-    if (current === "unreadable") return false;
-    if (current !== "missing" && entry.pi.slot in current && shortHash(JSON.stringify(current[entry.pi.slot])) !== entry.pi.entryHash) return false;
-  }
-  if (entry.qwen) {
-    const current = readJsonObject(entry.qwen.path);
-    if (current === "unreadable") return false;
-    if (current !== "missing" && qwenPartHash(qwenPartOf(current, entry.qwen.envKeys)) !== entry.qwen.partHash) return false;
-  }
-  if (entry.openCode) {
-    const current = readOpenCodeCredentialValue(entry.openCode.dbPath, entry.openCode.id);
-    if (current === "unreadable") return false;
-    if (current && shortHash(JSON.stringify(current)) !== entry.openCode.valueHash) return false;
-    // A sign-in made here after apply is another row, and OpenCode uses it: the copy is no longer the one in use.
-    const inUse = readOpenCodeCarryMark(entry.openCode.dbPath);
-    if (inUse === "unreadable" || (inUse && inUse.id !== entry.openCode.id)) return false;
-  }
-  return true;
+  const state = appliedEntryState(entry);
+  return state === "present" || state === "missing";
 }
 
 // ── OpenCode's store (written through OpenCode's own server) ─────────
@@ -316,8 +344,8 @@ async function withPiAuthLock<T>(authPath: string, fn: () => T): Promise<T> {
 }
 
 function readJsonObject(file: string): Record<string, unknown> | "missing" | "unreadable" {
-  const raw = readBytes(file);
-  if (!raw) return "missing";
+  const raw = readBytesChecked(file);
+  if (raw === "missing" || raw === "unreadable") return raw;
   try {
     const parsed = JSON.parse(raw.toString("utf8")) as unknown;
     return isRecord(parsed) ? parsed : "unreadable";
@@ -423,6 +451,11 @@ function openCodeLoginHashes(row: OpenCodeCarryCredential, ctx: CarryContext): s
 
 type OpenCodeAppliedRow = { dbPath: string; id: string; valueHash: string };
 
+/** Still what apply wrote, or a removal of DAEX's own that stopped halfway. Anything else is the person's. */
+function openCodeRowIsDaexs(value: Record<string, unknown>, row: OpenCodeAppliedRow): boolean {
+  return isDetachedOpenCodeCredential(value) || shortHash(JSON.stringify(value)) === row.valueHash;
+}
+
 /**
  * Take ADE's own earlier OpenCode rows out: a row that is gone or that
  * someone changed is left alone. Answers the rows a failure kept, to try again.
@@ -431,7 +464,7 @@ async function removeOpenCodeRows(rows: readonly OpenCodeAppliedRow[]): Promise<
   const left: OpenCodeAppliedRow[] = [];
   for (const row of rows) {
     const current = readOpenCodeCredentialValue(row.dbPath, row.id);
-    if (current === null || (current !== "unreadable" && shortHash(JSON.stringify(current)) !== row.valueHash)) continue;
+    if (current === null || (current !== "unreadable" && !openCodeRowIsDaexs(current, row))) continue;
     try {
       if (current === "unreadable") throw Object.assign(new Error("OpenCode's store is busy."), { code: "EBUSY" });
       if (!openCodeWriter) throw Object.assign(new Error("OpenCode is not available here."), { code: "ENOWRITER" });
@@ -977,7 +1010,7 @@ export async function removeApplied(entry: AppliedEntry): Promise<{ kept: number
   if (entry.openCode) {
     const current = readOpenCodeCredentialValue(entry.openCode.dbPath, entry.openCode.id);
     if (current === "unreadable") throw Object.assign(new Error("OpenCode's store is busy."), { code: "EBUSY" });
-    if (current && shortHash(JSON.stringify(current)) !== entry.openCode.valueHash) {
+    if (current && !openCodeRowIsDaexs(current, entry.openCode)) {
       // Changed since apply wrote it (the person renewed or replaced it there): it stays.
       kept += 1;
     } else if (current) {

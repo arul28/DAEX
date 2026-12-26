@@ -9,19 +9,27 @@
 //     "id":"<id>","app":"<AppUserModelId>","title":"...","artist":"...","album":"...",
 //     "status":"playing|paused|stopped|changing|closed|opened","positionMs":0,"durationMs":0,
 //     "updatedAtMs":0,"canPlay":true,"canPause":true,"canNext":true,"canPrevious":true,
+//     "canSeek":true,"canShuffle":true,"canRepeat":true,
+//     "shuffle":true|false|null,"repeat":"none|track|list"|null,
 //     "artwork":"data:image/...;base64,..."|null,
 //     "icon":"data:image/png;base64,..."|null,"name":"Spotify"|null}, ...]}
+//   {"type":"result","ok":true}   one for every command, in the order they came
 //   {"type":"error","message":"..."}
 // Every session the OS lists is sent, not only the one Windows calls current,
 // so ADE can skip its own and offer a switcher. "artwork" is present only when
 // it changed for that session since the last line (null when the new track has
 // none); "icon" and "name" (the app's shell icon and display name) only on the
-// first line that carries that session. A reader keeps what it saw before.
-// stdin: one command per line: `play|pause|toggle|next|previous [<id>]` | quit.
-// Without an id a command goes to the session Windows calls current.
+// first line that carries that session. A reader keeps what it saw before, and
+// runs the position forward itself: a line for the clock alone comes only when
+// the player jumped.
+// stdin: one command per line, `<command> [<id>]` or `quit`. The commands:
+// play, pause, toggle, next, previous, seek:<ms>, shuffle:on|off and
+// repeat:none|track|list. Without an id a command goes to the session Windows
+// calls current.
 //
 // The process exits when stdin closes, so it never outlives ADE. It only runs
-// while a Now Playing widget is on screen; ADE starts and stops it.
+// while a Now Playing widget is on screen or the Music tab follows the Spotify
+// app; ADE starts and stops it.
 
 #include <windows.h>
 #include <wincrypt.h>
@@ -34,6 +42,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -44,6 +53,7 @@
 
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Media.h>
 #include <winrt/Windows.Media.Control.h>
 #include <winrt/Windows.Storage.Streams.h>
 
@@ -130,6 +140,26 @@ const char* StatusName(GlobalSystemMediaTransportControlsSessionPlaybackStatus s
     default: return "closed";
   }
 }
+
+const char* RepeatName(winrt::Windows::Media::MediaPlaybackAutoRepeatMode mode) {
+  switch (mode) {
+    case winrt::Windows::Media::MediaPlaybackAutoRepeatMode::Track: return "track";
+    case winrt::Windows::Media::MediaPlaybackAutoRepeatMode::List: return "list";
+    default: return "none";
+  }
+}
+
+const char* Bool(bool value) { return value ? "true" : "false"; }
+
+long long NowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+// A position this close to where the last one runs to is the same clock.
+constexpr long long kSameClockMs = 1500;
+
+// How long a burst of changes is gathered before it is read.
+constexpr int kGatherMs = 40;
 
 long long ToMs(TimeSpan span) {
   return std::chrono::duration_cast<std::chrono::milliseconds>(span).count();
@@ -298,6 +328,10 @@ struct Tracked {
   std::string artwork;
   std::string sentArtworkKey = "\x01";  // never equal to a real key at first
   bool iconSent = false;
+  // The clock as it was last written: its song, status, position and moment.
+  std::string clockKey;
+  long long positionMs = 0;
+  long long updatedAtMs = 0;
 };
 
 struct Tracker {
@@ -376,19 +410,41 @@ struct Tracker {
           entry.artworkKey = key;
           entry.artwork = ReadArtwork(props.Thumbnail());
         }
+        const std::string status = StatusName(playback.PlaybackStatus());
+        const long long durationMs = ToMs(timeline.EndTime() - timeline.StartTime());
+        long long positionMs = ToMs(timeline.Position() - timeline.StartTime());
+        // Some players never say when they read their position: that is now.
+        long long updatedAtMs = ToUnixMs(timeline.LastUpdatedTime());
+        if (updatedAtMs <= 0) updatedAtMs = NowMs();
+        const std::string clockKey = key + "\x1f" + status + "\x1f" + std::to_string(durationMs);
+        const long long expected = entry.positionMs + (status == "playing" ? updatedAtMs - entry.updatedAtMs : 0);
+        if (clockKey == entry.clockKey && std::llabs(expected - positionMs) < kSameClockMs) {
+          positionMs = entry.positionMs;
+          updatedAtMs = entry.updatedAtMs;
+        }
+        entry.clockKey = clockKey;
+        entry.positionMs = positionMs;
+        entry.updatedAtMs = updatedAtMs;
+        const auto shuffle = playback.IsShuffleActive();
+        const auto repeat = playback.AutoRepeatMode();
         std::string line = "{\"id\":" + Json(id);
         line += ",\"app\":" + Json(Utf8(aumidWide));
         line += ",\"title\":" + Json(title);
         line += ",\"artist\":" + Json(artist);
         line += ",\"album\":" + Json(album);
-        line += ",\"status\":" + Json(StatusName(playback.PlaybackStatus()));
-        line += ",\"positionMs\":" + std::to_string(ToMs(timeline.Position() - timeline.StartTime()));
-        line += ",\"durationMs\":" + std::to_string(ToMs(timeline.EndTime() - timeline.StartTime()));
-        line += ",\"updatedAtMs\":" + std::to_string(ToUnixMs(timeline.LastUpdatedTime()));
-        line += std::string(",\"canPlay\":") + (controls.IsPlayEnabled() ? "true" : "false");
-        line += std::string(",\"canPause\":") + (controls.IsPauseEnabled() ? "true" : "false");
-        line += std::string(",\"canNext\":") + (controls.IsNextEnabled() ? "true" : "false");
-        line += std::string(",\"canPrevious\":") + (controls.IsPreviousEnabled() ? "true" : "false");
+        line += ",\"status\":" + Json(status);
+        line += ",\"positionMs\":" + std::to_string(positionMs);
+        line += ",\"durationMs\":" + std::to_string(durationMs);
+        line += ",\"updatedAtMs\":" + std::to_string(updatedAtMs);
+        line += std::string(",\"canPlay\":") + Bool(controls.IsPlayEnabled());
+        line += std::string(",\"canPause\":") + Bool(controls.IsPauseEnabled());
+        line += std::string(",\"canNext\":") + Bool(controls.IsNextEnabled());
+        line += std::string(",\"canPrevious\":") + Bool(controls.IsPreviousEnabled());
+        line += std::string(",\"canSeek\":") + Bool(controls.IsPlaybackPositionEnabled());
+        line += std::string(",\"canShuffle\":") + Bool(controls.IsShuffleEnabled());
+        line += std::string(",\"canRepeat\":") + Bool(controls.IsRepeatEnabled());
+        line += std::string(",\"shuffle\":") + (shuffle ? Bool(shuffle.Value()) : "null");
+        line += ",\"repeat\":" + (repeat ? Json(RepeatName(repeat.Value())) : std::string("null"));
         signature += line + "|" + key + "\n";
         std::string extra;
         if (entry.sentArtworkKey != entry.artworkKey) {
@@ -417,27 +473,50 @@ struct Tracker {
     Emit("{\"type\":\"sessions\",\"current\":" + (current.empty() ? std::string("null") : Json(current)) + ",\"sessions\":[" + body + "]}");
   }
 
+  bool Run(const GlobalSystemMediaTransportControlsSession& target, const std::string& command) {
+    if (command == "play") return target.TryPlayAsync().get();
+    if (command == "pause") return target.TryPauseAsync().get();
+    if (command == "toggle") return target.TryTogglePlayPauseAsync().get();
+    if (command == "next") return target.TrySkipNextAsync().get();
+    if (command == "previous") return target.TrySkipPreviousAsync().get();
+    const auto colon = command.find(':');
+    if (colon == std::string::npos) return false;
+    const std::string verb = command.substr(0, colon);
+    const std::string value = command.substr(colon + 1);
+    if (verb == "seek") {
+      // Ticks of 100 ns, from the start of the player's timeline.
+      const long long ms = std::strtoll(value.c_str(), nullptr, 10);
+      return target.TryChangePlaybackPositionAsync(target.GetTimelineProperties().StartTime().count() + ms * 10000).get();
+    }
+    if (verb == "shuffle") return target.TryChangeShuffleActiveAsync(value == "on").get();
+    if (verb == "repeat") {
+      using winrt::Windows::Media::MediaPlaybackAutoRepeatMode;
+      const auto mode = value == "track" ? MediaPlaybackAutoRepeatMode::Track
+        : value == "list" ? MediaPlaybackAutoRepeatMode::List
+        : MediaPlaybackAutoRepeatMode::None;
+      return target.TryChangeAutoRepeatModeAsync(mode).get();
+    }
+    return false;
+  }
+
   void Command(const std::string& input) {
     const auto space = input.find(' ');
     const std::string command = input.substr(0, space);
     const std::string id = space == std::string::npos ? std::string() : input.substr(space + 1);
-    GlobalSystemMediaTransportControlsSession target{nullptr};
-    if (id.empty()) {
-      target = manager.GetCurrentSession();
-    } else {
-      const auto found = tracked.find(id);
-      if (found != tracked.end()) target = found->second.session;
-    }
-    if (!target) return;
+    bool ok = false;
     try {
-      if (command == "play") target.TryPlayAsync().get();
-      else if (command == "pause") target.TryPauseAsync().get();
-      else if (command == "toggle") target.TryTogglePlayPauseAsync().get();
-      else if (command == "next") target.TrySkipNextAsync().get();
-      else if (command == "previous") target.TrySkipPreviousAsync().get();
+      GlobalSystemMediaTransportControlsSession target{nullptr};
+      if (id.empty()) {
+        target = manager.GetCurrentSession();
+      } else {
+        const auto found = tracked.find(id);
+        if (found != tracked.end()) target = found->second.session;
+      }
+      ok = target && Run(target, command);
     } catch (const hresult_error& error) {
       Emit("{\"type\":\"error\",\"message\":" + Json(Utf8(error.message())) + "}");
     }
+    Emit(std::string("{\"type\":\"result\",\"ok\":") + Bool(ok) + "}");
     Signal();
   }
 };
@@ -499,6 +578,10 @@ int main() {
       pending.swap(g_commands);
     }
     for (const auto& command : pending) tracker.Command(command);
+    // A player changes song, state and clock one after the other: one line for
+    // all three, not a new song at the old song's position. What comes in from
+    // here on wakes the loop again.
+    std::this_thread::sleep_for(std::chrono::milliseconds(kGatherMs));
     tracker.Publish();
   }
   input.detach();

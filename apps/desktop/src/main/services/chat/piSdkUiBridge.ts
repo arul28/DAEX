@@ -12,7 +12,9 @@
  */
 import { waitingOnYouDescription } from "../../../shared/types/chat";
 import { QUESTION_UNANSWERED_MODEL_MESSAGE, withTypedReplyNote } from "../../../shared/pendingInputAnswers";
+import { OPTION_PREVIEW_TOOL_DESCRIPTION } from "../../../shared/questionOptions";
 import { PI_APPROVAL_ALLOW, PI_APPROVAL_ALLOW_SESSION } from "./piSdkEventMapper";
+import { shellCommandIsReadOnly, shellCommandIsReadOnlyInShell, type ReadOnlyShellOptions } from "./readOnlyShellCommand";
 import { toolSessionApprovalKey } from "./sessionApprovalGrants";
 import { PI_SHELL_TOOLS } from "../../../shared/piTools";
 import {
@@ -501,6 +503,8 @@ export const PI_ASK_USER_PARAMETERS = {
         properties: {
           label: { type: "string", description: "Short choice text shown to the user." },
           description: { type: "string", description: "What picking this choice means." },
+          recommended: { type: "boolean", description: "True on the one choice you would make." },
+          preview: { type: "string", description: OPTION_PREVIEW_TOOL_DESCRIPTION },
         },
         required: ["label"],
       },
@@ -532,6 +536,8 @@ export function piAskUserRequestFromArgs(args: unknown): PiSdkUiRequestPayload {
       value: String(index),
       label,
       ...(trimmed(entry.description) ? { description: trimmed(entry.description) } : {}),
+      ...(entry.recommended === true ? { recommended: true } : {}),
+      ...(trimmed(entry.preview) ? { preview: String(entry.preview) } : {}),
     }];
   });
   return {
@@ -658,6 +664,29 @@ export function withPiApproval(
       if (!await gate.check(definition.name, params, signal)) {
         // Pi marks a tool call failed only when execute throws.
         throw new Error(`The user denied this ${definition.name} call. Ask before trying it again, or take a different approach.`);
+      }
+      return definition.execute(toolCallId, params, signal, onUpdate, ctx);
+    },
+  };
+}
+
+/**
+ * A shell for a read-only (plan or side chat) session: a command that only
+ * reads runs, any other is refused without a card. `bash` runs through the
+ * shell that the user's Pi settings name, which can be PowerShell or `cmd.exe`.
+ * A side chat's `folder` also refuses the chat's own status (`refuseOwnStatus`).
+ */
+export function withPiReadOnlyShell(definition: PiToolDefinitionLike, shellPath: string | null, folder: ReadOnlyShellOptions): PiToolDefinitionLike {
+  const reads = (command: unknown): boolean => definition.name === "powershell"
+    ? shellCommandIsReadOnly(command, "powershell", folder)
+    : shellCommandIsReadOnlyInShell(command, shellPath, process.platform, folder);
+  return {
+    ...definition,
+    execute: async (toolCallId, params, signal, onUpdate, ctx) => {
+      const command = (params && typeof params === "object" ? (params as Record<string, unknown>).command : undefined);
+      if (!reads(command)) {
+        // Pi marks a tool call failed only when execute throws.
+        throw new Error("This chat is read-only (plan mode): only commands that read can run. Present the plan before making changes.");
       }
       return definition.execute(toolCallId, params, signal, onUpdate, ctx);
     },

@@ -42,6 +42,8 @@ struct WorkChatStartRequest {
   /// The CLI's launch profile (`workCliProviderForStart`); nil for a chat.
   var cliProvider: String?
   var namingSurface: WorkAutoLaneNamingSurface
+  /// Set when the chat starts as a Lead.
+  var lead: SessionLeadConfig? = nil
 }
 
 /// The machine and project every call of a start goes to, captured at Send.

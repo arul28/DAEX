@@ -84,7 +84,7 @@ export type BrowserOverflowMenuProps = {
   recordingFps: BuiltInBrowserRecordingFps;
   setRecordingFps: (fps: BuiltInBrowserRecordingFps) => void;
   linkMode: BrowserLinkOpenMode;
-  onLinkModeChange: (mode: BrowserLinkOpenMode) => void;
+  onLinkModeChange?: (mode: BrowserLinkOpenMode) => void;
   onToggleProfile: () => void;
   onOpenLoginImport: () => void;
   currentUrl: string;
@@ -362,45 +362,49 @@ export function BrowserOverflowMenu({
             ))}
           </DropdownMenu.RadioGroup>
 
-          {/*
-            "Links open in:" is a standing preference; "Open this page in
-            system browser" is a thing you do once. They used to sit next
-            to each other reading as two spellings of the same row, so the
-            preference keeps the heading and the action moves to the end.
-          */}
-          <DropdownMenu.Separator className={MENU_SEPARATOR_CLASS} />
-          <DropdownMenu.Label className={MENU_LABEL_CLASS}>Links open in</DropdownMenu.Label>
-          <DropdownMenu.RadioGroup
-            value={linkMode}
-            onValueChange={(value) => onLinkModeChange(value === "external" ? "external" : "in-app")}
-          >
-            <DropdownMenu.RadioItem value="in-app" className={MENU_ITEM_CLASS}>
-              <Check
-                size={11}
-                weight="bold"
-                aria-hidden="true"
-                className={cn(
-                  "shrink-0 text-[var(--color-accent)]",
-                  linkMode === "in-app" ? "opacity-100" : "opacity-0",
-                )}
-              />
-              <span className="min-w-0 flex-1 truncate">In {BRAND.NAME}</span>
-            </DropdownMenu.RadioItem>
-            <DropdownMenu.RadioItem value="external" className={MENU_ITEM_CLASS}>
-              <Check
-                size={11}
-                weight="bold"
-                aria-hidden="true"
-                className={cn(
-                  "shrink-0 text-[var(--color-accent)]",
-                  linkMode === "external" ? "opacity-100" : "opacity-0",
-                )}
-              />
-              {/* "In system browser", to pair with "In ADE" above it and to
-                  match the same choice in Settings → Browser → Open links. */}
-              <span className="min-w-0 flex-1 truncate">In system browser</span>
-            </DropdownMenu.RadioItem>
-          </DropdownMenu.RadioGroup>
+          {onLinkModeChange ? (
+            <>
+              {/*
+                "Links open in:" is a standing preference; "Open this page in
+                system browser" is a thing you do once. They used to sit next
+                to each other reading as two spellings of the same row, so the
+                preference keeps the heading and the action moves to the end.
+              */}
+              <DropdownMenu.Separator className={MENU_SEPARATOR_CLASS} />
+              <DropdownMenu.Label className={MENU_LABEL_CLASS}>Links open in</DropdownMenu.Label>
+              <DropdownMenu.RadioGroup
+                value={linkMode}
+                onValueChange={(value) => onLinkModeChange(value === "external" ? "external" : "in-app")}
+              >
+                <DropdownMenu.RadioItem value="in-app" className={MENU_ITEM_CLASS}>
+                  <Check
+                    size={11}
+                    weight="bold"
+                    aria-hidden="true"
+                    className={cn(
+                      "shrink-0 text-[var(--color-accent)]",
+                      linkMode === "in-app" ? "opacity-100" : "opacity-0",
+                    )}
+                  />
+                  <span className="min-w-0 flex-1 truncate">In {BRAND.NAME}</span>
+                </DropdownMenu.RadioItem>
+                <DropdownMenu.RadioItem value="external" className={MENU_ITEM_CLASS}>
+                  <Check
+                    size={11}
+                    weight="bold"
+                    aria-hidden="true"
+                    className={cn(
+                      "shrink-0 text-[var(--color-accent)]",
+                      linkMode === "external" ? "opacity-100" : "opacity-0",
+                    )}
+                  />
+                  {/* "In system browser", to pair with "In ADE" above it and to
+                      match the same choice in Settings → Browser → Open links. */}
+                  <span className="min-w-0 flex-1 truncate">In system browser</span>
+                </DropdownMenu.RadioItem>
+              </DropdownMenu.RadioGroup>
+            </>
+          ) : null}
 
           {agentAccess ? (
             <>

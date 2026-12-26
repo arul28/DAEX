@@ -20,14 +20,17 @@ import type { HarnessPreset } from "../harnessPresets";
 import type { CodexVoicePreferences } from "../codexVoice";
 import type { ModelManifest } from "../modelManifest";
 import type { OpenCodeFastRoutes } from "../modelRegistry";
+import type { T3Model } from "../t3Model";
 import type { AdeCardPayload } from "../adeCard";
 import type { ChatErrorPresentation } from "../chatErrorPresentation";
 import type { ChatThreadComment, ChatThreadCommentSelection } from "../threadComments";
 import type { ClaudePromptCache } from "../claudePromptCache";
+import type { ClaudePluginLoadError } from "../claudeAgentSdkFields";
 import type { ClaudePluginUiSnapshot } from "../claudePluginUi";
 import type { CopilotShellAuthPrompt } from "../copilotShellAuth";
 import type { PrWatchArmedBy, PrWatchMode, PrWatchState, SessionActivePrWatch } from "../prWatch";
 import type { SessionWorkGroup } from "../workGroups";
+import type { SessionLeadConfig } from "../lead";
 import type { AgentChatFallbackChain, AgentChatFallbackChainState, AgentChatPortableFallbackPlace } from "../chatFallbackChain";
 import type { ModelId, UpdateChatContinueHold } from "./core";
 import type { CtoCapabilityMode, CtoTidySummary } from "./cto";
@@ -39,6 +42,7 @@ import type { SessionBackgroundWork } from "../sessionCanonicalState";
 import type { RuntimeProcessSummary, SessionActivityReport } from "./sessions";
 import type { SubagentCapability } from "../subagentCapabilities";
 import type { ChatGoal } from "../chatGoals";
+import type { PermissionLevel } from "../permissionLadder";
 import { providerDisplayLabel } from "../pendingInputLabels";
 import {
   PROFILE_PROVIDER_IDS,
@@ -614,6 +618,8 @@ export type AgentChatSpawnKind = (typeof AGENT_CHAT_SPAWN_KIND_VALUES)[number];
 export type AgentChatSpawnCompletion = {
   /** A child explicitly left routine progress in a chat parent's transcript. */
   quietProgress?: true;
+  /** The child asked to wake its Lead now (`daex chat note --alert-parent`), so this is never folded as routine progress. */
+  alertParent?: boolean;
   childSessionId: string;
   childTitle: string;
   spawnKind: AgentChatSpawnKind;
@@ -821,11 +827,18 @@ export type AgentChatHostContinuationMetadata = {
     | "cto_reaction_action"
     /** Silent background wake triggered after the person reacts to a scout message. */
     | "cto_reaction_wake"
+    /** A person took a tool over or gave it back mid-turn. The hold's card shows it, so clients draw nothing. */
+    | "tool_hold"
+    /** One of this chat's one-time event waits ended (`eventWaitId`). */
+    | "event_wait"
     /**
      * An automation step's message for a chat that moved to another machine,
      * passed on to it there by the copy it left (`passMessageToMovedChat`).
      */
-    | "automation_message";
+    | "automation_message"
+    /** A usage limit or a failure ended the turn; the chat goes on by itself on another account or model. */
+    | "usage_limit_move";
+  eventWaitId?: string;
   /**
    * The ADE row's one line for `reason` (`HOST_CONTINUATION_REASON_LABEL`),
    * stamped by the host so clients need no table of their own. Older hosts
@@ -864,7 +877,10 @@ export const HOST_CONTINUATION_REASON_LABEL: Readonly<Record<AgentChatHostContin
   cto_child_report: "A chat it started reported back",
   cto_review: "Reviewed a correction",
   card_answer: "Told the agent the answer to its request",
+  tool_hold: "Told the agent who has the tool",
+  event_wait: "An event it was waiting for arrived",
   automation_message: "An automation sent this",
+  usage_limit_move: "Continuing on another account or model",
 };
 
 /** The line for a reason, or null for a reason this build does not know. */
@@ -922,6 +938,13 @@ export type AgentChatVoiceEndReason =
   | "ceiling_timeout"
   | "system_sleep"
   | "error";
+
+/**
+ * Why the brain ended a call the client did not end itself: another window or
+ * device took the chat's call over (`replaced`), or the brain has no record of
+ * the call, usually because it restarted (`unknown_session`).
+ */
+export type AgentChatVoiceEndCause = AgentChatVoiceEndReason | "replaced" | "unknown_session";
 
 export type AgentChatVoiceSession = {
   durationMs: number;
@@ -1154,6 +1177,7 @@ export type AgentChatCopyTempAttachmentArgs = {
  * - `copy` — same machine. Send the path, the brain copies the file.
  * - `upload` — paired host advertising the streamed HTTP route. Send the path,
  *   the main process streams the bytes.
+ * - `chunked` — a browser File sliced over the command channel.
  * - `base64` — everything else: a host predating the upload route, a
  *   relay-routed socket, or a client with no real path for the file (clipboard
  *   paste, hosted web). Read the bytes and use `saveTempAttachment`, which
@@ -1164,7 +1188,7 @@ export type AgentChatCopyTempAttachmentArgs = {
  * would let a user stage a file the chosen transport then rejects halfway.
  */
 export type ChatAttachmentStagingMode = {
-  mode: "copy" | "upload" | "base64";
+  mode: "copy" | "upload" | "chunked" | "base64";
   maxBytes: number;
 };
 
@@ -1736,6 +1760,8 @@ export type AgentChatEventMetadata = Record<string, unknown> & {
   plainPrompt?: true;
   /** Identifies the outside app that sent this person-side message through ADE MCP. */
   remoteMcp?: { connectionId: string; label: string };
+  /** The person sent this from Messages on their phone (`botTexting.ts`). Their own words, like a typed message. */
+  phoneText?: { id: string };
   /**
    * A chat that sent this message on the person's behalf, when it is not the
    * person: the CTO messaging or steering a chat (`AgentChatSentByMetadata`).
@@ -1759,6 +1785,10 @@ export type AgentChatEventMetadata = Record<string, unknown> & {
    * rather than assigning new work, so it never reassigns ownership of a
    * spawned child's current mission. */
   hostContinuation?: AgentChatHostContinuationMetadata;
+  /** Set by the host when a DAEX Lead runs a background/relayed wake in quiet intercom mode. */
+  leadInternal?: boolean;
+  /** Set by the host when a DAEX Lead publishes an explicit user-facing update (`chat.leadUpdate`). */
+  leadUserUpdate?: boolean;
   /** Marks a request the user spoke in a Codex voice conversation. */
   voiceInput?: { realtimeSessionId: string };
   /** Marks a message a side chat sent to its main chat because the user asked it to. */
@@ -1795,6 +1825,11 @@ export type AgentChatEventMetadata = Record<string, unknown> & {
    * a DAEX row and do not clear attention, while this is the person's answer.
    */
   pendingInputAnswer?: { itemId: string };
+  /**
+   * Set only by the host on a wake that otherwise reads as the person's message
+   * (one they queued for later): a question a restart left open stays open.
+   */
+  leavesQuestionsOpen?: true;
   /**
    * Set only by the host: a person's message the CTO got while a turn was
    * running. The model was told to answer it now with `replyNow` if it asks
@@ -1954,6 +1989,12 @@ export type ContextCompactFailReason = "interrupted" | "timed_out" | "teardown" 
 /** What a `generated_media` event made. `model` is a 3D model (GLB, glTF, FBX, USDZ). */
 export type GeneratedMediaKind = "image" | "video" | "model";
 
+/**
+ * A provider's own record that it is retrying the model request: `silent` when
+ * the model stopped sending, `error` when the request failed.
+ */
+export type AgentChatProviderRetry = { attempt: number; cause: "silent" | "error" };
+
 export type AgentChatEvent =
   | {
       type: "user_message";
@@ -2069,6 +2110,7 @@ export type AgentChatEvent =
       userReaction?: ChatReactionEmoji;
       /** Renderer-folded: the person's active reactions on specific parts of this CTO message. */
       partReactions?: ChatAssistantPartReaction[];
+      metadata?: AgentChatEventMetadata | null | undefined;
     }
   | {
       type: "tool_call";
@@ -2081,11 +2123,14 @@ export type AgentChatEvent =
        */
       toolKind?: AcpToolKind;
       mcp?: AgentChatMcpToolSource;
+      /** The assistant message this call is part of. Only Claude says; absent means unknown. */
+      messageId?: string;
       itemId: string;
       logicalItemId?: string;
       parentItemId?: string;
       turnId?: string;
       runtime?: AgentChatRuntime;
+      metadata?: AgentChatEventMetadata | null | undefined;
     }
   | {
       type: "tool_result";
@@ -2107,6 +2152,11 @@ export type AgentChatEvent =
       parentItemId?: string;
       turnId?: string;
       status?: "running" | "completed" | "failed" | "interrupted";
+      /**
+       * `result` says how far a tool that still runs is ("Exported 120 of
+       * 400"); it is not the tool's result. Sent live only, never stored.
+       */
+      progress?: true;
       structured?: unknown;
       toolResultMeta?: unknown;
       /** Web results/pages this tool returned (provider web tools). Bounded by the adapter. */
@@ -2130,6 +2180,7 @@ export type AgentChatEvent =
       /** Grep or Glob hit its time limit, so more matches may exist. */
       searchTimedOut?: boolean;
       runtime?: AgentChatRuntime;
+      metadata?: AgentChatEventMetadata | null | undefined;
     }
   | {
       type: "file_change";
@@ -2188,6 +2239,7 @@ export type AgentChatEvent =
       itemId?: string;
       summaryIndex?: number;
       runtime?: AgentChatRuntime;
+      metadata?: AgentChatEventMetadata | null | undefined;
     }
   | {
       type: "approval_request";
@@ -2242,6 +2294,16 @@ export type AgentChatEvent =
        * `resume_turn`). It sends no prompt, so it has no user message of its own.
        */
       resumedFromTurnId?: string;
+      /**
+       * On `started` only: the `itemId` of every pending-input card still open
+       * on the host when this turn started (e.g. an open DAEX
+       * `requestChatInput` when a Claude idle turn or scheduled wake began, or
+       * a card a restart left open); `[]` when none was. History retention,
+       * restart load, and client sweeps close only the cards it leaves out.
+       * Absent: an older version wrote the start, and it proves nothing about
+       * earlier cards (`applyPendingInputEvent`).
+       */
+      openPendingInputItemIds?: string[];
     }
   | {
       type: "delegation_state";
@@ -2378,6 +2440,12 @@ export type AgentChatEvent =
        * was the hidden review turn. The completion chime stays silent for it.
        */
       quiet?: true;
+      /**
+       * On a `quiet` end of a Lead's turn that posted an update to the person
+       * (`leadUserUpdate`): the rest of the turn stays hidden, and the end is
+       * still news.
+       */
+      leadUpdated?: true;
       /**
        * Stamped by the brain when the chat is a subagent another chat spawned
        * (`spawnKind: "subagent"`). The completion chime skips it unless the
@@ -2520,6 +2588,13 @@ export type AgentChatEvent =
       parentToolUseId?: string | null;
       description?: string;
       summary: string;
+      /**
+       * True when a persistent worker (e.g. Antigravity `/swarm`, Claude team
+       * teammate) has finished its current assignment and parked idle waiting
+       * for future messages. Surfaces show it as standing by (no ticking clock,
+       * excluded from active `running` counts).
+       */
+      standby?: boolean;
       usage?: AgentChatSubagentUsage;
       lastToolName?: string;
       taskType?: "subagent" | "background" | "local_workflow" | "cron" | "other";
@@ -3046,6 +3121,8 @@ export type AgentChatEvent =
       recoveryCount: number;
       supportedActions: AgentChatTurnRecoveryAction[];
       automaticRecoveryAttempted: boolean;
+      /** Absent when nothing shows a retry. DAEX itself retries nothing. */
+      providerRetry?: AgentChatProviderRetry;
       /** Owning child chat when this health event is mirrored into a parent. */
       sourceSessionId?: string;
       /**
@@ -3073,6 +3150,8 @@ export type AgentChatEvent =
     }
   | {
       type: "codex_turn_recovery";
+      sourceSessionId?: string;
+      provider?: string;
       turnId: string;
       action: "restart_resume_thread";
       state: "recovering" | "recovered" | "failed";
@@ -3082,11 +3161,13 @@ export type AgentChatEvent =
     }
   | {
       type: "turn_recovery";
+      sourceSessionId?: string;
       provider: string;
       turnId: string;
       action: AgentChatTurnRecoveryAction;
       state: "recovering" | "recovered" | "failed";
       message: string;
+      /** Automatic recovered wait receipts close a notice without a user action. */
       automatic: boolean;
       at: string;
       recoveryCount: number;
@@ -3141,6 +3222,8 @@ export type AgentChatEvent =
       claudeTag?: string | null;
       /** What Claude mods draw for this chat right now, whole. Never stored. */
       claudePluginUi?: ClaudePluginUiSnapshot;
+      /** The plugins Claude left out of this chat, whole; empty when all loaded. Never stored. */
+      claudePluginErrors?: ClaudePluginLoadError[];
       /**
        * The shell password prompts open on this chat right now (what asked,
        * never an answer), whole. Never stored or sent to sync clients.
@@ -3149,11 +3232,18 @@ export type AgentChatEvent =
       /** Signals that persisted envelope history changed and open views must refetch. */
       historyInvalidated?: boolean;
       /**
+       * Kept first messages of a scout that the person took back (`clientSendId`s).
+       * Only inside one window: a history read never takes a shown row away.
+       */
+      takenBackMessageIds?: string[];
+      /**
        * The chat's new `historyGeneration`, sent alongside `historyInvalidated`
        * when an in-place rewrite bumped it. A client holding a cache for an
        * older generation must drop it.
        */
       historyGeneration?: number;
+      /** One of this chat's event waits changed, so its list must re-read. Not chat activity. */
+      eventWaitsChanged?: true;
       /** A PR watch on this chat started or stopped, so its row must re-read. Not chat activity. */
       prWatchChanged?: true;
       /**
@@ -3167,6 +3257,8 @@ export type AgentChatEvent =
       modelId?: ModelId | null;
       presetId?: string | null;
       reasoningEffort?: string | null;
+      /** Sent with the five above (`AgentChatSession.fellBackToModelId`); null when none. */
+      fellBackToModelId?: string | null;
       // Permission/interaction mode fields — emitted when a client (e.g. iOS)
       // changes the mode via updateSession so other renderers patch their
       // composer state without waiting for a turn-lifecycle event. All optional
@@ -3333,6 +3425,8 @@ export type AgentChatEventEnvelope = {
     role?: "user" | "orchestrator" | "worker" | "agent" | null;
     targetKind?: string | null;
     sourceSessionId?: string | null;
+    /** T3 Code import, first row only: the thread's catalog-matched model and effort. */
+    t3Model?: T3Model;
     /** Source-side sequence and handoff id make imported transcript appends retry-safe. */
     sourceSequence?: number;
     crossMachineHandoffId?: string;
@@ -3491,6 +3585,8 @@ export type AgentChatEventHistoryPageArgs = {
   maxBytes?: number;
   aroundSequence?: number;
   afterOffset?: number;
+  /** Per-pane viewer scope so rapid switching supersedes stale `.gz` inflations without cancelling sibling panes or CLI reads. */
+  supersessionScope?: string;
 };
 
 /**
@@ -3737,6 +3833,8 @@ export type PendingInputQuestion = {
   isSecret?: boolean;
   defaultAssumption?: string | null;
   impact?: string | null;
+  /** An example answer the agent gave, for the empty field. */
+  placeholder?: string | null;
 };
 
 export type PendingInputRequest = {
@@ -3838,6 +3936,12 @@ export type AgentChatSession = PersonalAttachmentRootsField & {
   modelId?: ModelId;
   /** Completed model/provider transitions, oldest first. */
   modelHandoffHistory?: AgentChatModelHandoff[];
+  /**
+   * The model Claude moved this chat to when the one asked for was not
+   * available or refused. While the chat is still on it, clients hide the
+   * newer-version offer: it would name the model that just failed.
+   */
+  fellBackToModelId?: string | null;
   sessionProfile?: AgentChatSessionProfile;
   goal?: string | null;
   reasoningEffort?: string | null;
@@ -3985,6 +4089,8 @@ export type AgentChatSession = PersonalAttachmentRootsField & {
   chatGoal?: ChatGoal | null;
   codexTokenUsage?: CodexThreadTokenUsage | null;
   protocolCapabilities?: string[];
+  /** Plugins the running Claude left out. Live only: each turn's `init` names them again. */
+  claudePluginErrors?: ClaudePluginLoadError[];
   runtimeMode?: AgentChatRuntimeMode;
   status: AgentChatSessionStatus;
   /** Start of the currently active provider turn; live-only and cleared when idle. */
@@ -4063,8 +4169,9 @@ export type AgentChatRuntimeOwnerRef = {
 
 /**
  * Another machine this chat ran commands on (`ade shell start --machine`):
- * the project there and the shells it started. Live only, kept by the chat's
- * own brain; a restart forgets it.
+ * the project there and the shells it started. Kept by the chat's own brain
+ * and saved with the chat, so a restart still knows it; an agent CLI in a
+ * terminal has no saved chat, and its record is live only.
  */
 export type AgentChatRemoteWorkUse = {
   machineKey: string;
@@ -4110,6 +4217,12 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
   modelId?: ModelId;
   /** Completed model/provider transitions, oldest first. */
   modelHandoffHistory?: AgentChatModelHandoff[];
+  /**
+   * The model Claude moved this chat to when the one asked for was not
+   * available or refused. While the chat is still on it, clients hide the
+   * newer-version offer: it would name the model that just failed.
+   */
+  fellBackToModelId?: string | null;
   /** This chat's latest move to another machine, if any. */
   crossMachineHandoff?: AgentChatCrossMachineHandoffRecord | null;
   /** A batch move waiting for the person to approve it in this caller chat. */
@@ -4254,9 +4367,13 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
   chatGoal?: ChatGoal | null;
   codexTokenUsage?: CodexThreadTokenUsage | null;
   protocolCapabilities?: string[];
+  /** Plugins the running Claude left out. Live only: each turn's `init` names them again. */
+  claudePluginErrors?: ClaudePluginLoadError[];
   status: AgentChatSessionStatus;
   /** Start of the currently active provider turn; null when no turn is running. */
   currentTurnStartedAt?: string | null;
+  /** Live runtime identity for quiet cards whose start is outside the loaded window. */
+  currentTurnId?: string | null;
   /** Other machines this chat ran commands on; see `AgentChatRemoteWorkUse`. */
   remoteWork?: AgentChatRemoteWorkUse[] | null;
   /** The tools this chat uses now (`shared/sessionToolUse.ts`); the header's marks. Absent when none. */
@@ -4533,6 +4650,10 @@ export type AgentChatSubagentSnapshot = {
    * authority for `ade chat status`.
    */
   blockedReason?: string | null;
+  /** Running, but parked: it waits for a message and does nothing. */
+  standby?: boolean;
+  /** The other machine a spawned chat runs on. */
+  childMachineName?: string | null;
   turnId?: string;
   startTimestamp?: string;
   endTimestamp?: string;
@@ -5330,6 +5451,11 @@ export type AgentChatCreateArgs = PersonalAttachmentRootsField & {
   /** Optional workstream group to join on creation. */
   workGroup?: SessionWorkGroup | null;
   /**
+   * Create the chat as a DAEX Lead. The host saves this before the first turn
+   * runs, so that turn already has the Lead's instructions and quiet wakes.
+   */
+  lead?: SessionLeadConfig | null;
+  /**
    * `--no-parent`: the calling agent asked for a separate top-level chat, so
    * its chat is not recorded as the launcher. Only removes a link; the link
    * itself still comes only from the RPC-stamped `runtimeActor`.
@@ -5450,6 +5576,10 @@ export type AgentChatImportExternalSessionArgs = {
   sourceModel?: string | null;
   /** The thinking level the source session ran with; kept when the model is. */
   sourceReasoningEffort?: string | null;
+  /** The permission mode the source session last ran in, kept by the chat. */
+  sourcePermissionMode?: AgentChatPermissionMode | null;
+  /** The access of the agent that imports: the chat gets no more. The runtime sets it, never a caller. */
+  permissionCeiling?: PermissionLevel | null;
   /**
    * The provider account the imported ADE chat should run on, when the user
    * picked one. Omitted keeps the chat on ADE's default account for the
@@ -5462,6 +5592,10 @@ export type AgentChatImportExternalSessionArgs = {
    * instead of being looked up under `~/.claude` / `~/.codex`.
    */
   configHome?: string | null;
+  /** Original start timestamp (epoch ms or ISO string) of the external session, when known. */
+  sourceCreatedAt?: number | string | null;
+  /** Last activity timestamp (epoch ms or ISO string) of the external session, when known. */
+  sourceLastActivityAt?: number | string | null;
 };
 
 export type AgentChatImportExternalSessionResult = {
@@ -5784,6 +5918,8 @@ export type AgentChatReplayForkDisclosure = {
   truncated: boolean;
   truncatedTurnCount: number;
   keptTurnCount: number;
+  /** The newest turn alone was over the provider's limit, so only its start and its end were sent. */
+  newestTurnShortened?: true;
 };
 
 export type AgentChatCrossMachineTargetConfig = {
@@ -5837,6 +5973,8 @@ export type AgentChatCrossMachineHandoffCapsule = {
     spawnKind?: AgentChatSpawnKind;
     /** Preserve explicit takeover when the parent link moves. */
     reportingTakenOver?: true;
+    /** The Workstream Group the chat is filed in; null when it is in none. Absent on older sources. */
+    workGroup?: SessionWorkGroup | null;
   };
   /** Original source lane identity. Optional for compatibility with v1 peers. */
   sourceLane?: {
@@ -6186,6 +6324,10 @@ export type AgentChatCrossMachineBatchSourceChangedResult = {
   changed: boolean;
   /** What changed, for logs. */
   reason?: string | null;
+  /** The work is not on the moved lanes: another lane, the computer's main folder or another project has work that isn't on GitHub. */
+  elsewhere?: boolean;
+  /** The answer covers everything on the computer. Older builds read the moved lanes only and do not send it, so their "not changed" allows no delete. */
+  wholeComputer?: boolean;
 };
 export type AgentChatResolveCrossMachineBatchMoveApprovalArgs = { batchId: string; approve: boolean };
 
@@ -7171,6 +7313,14 @@ export const CHAT_REACTION_EMOJIS: readonly ChatReactionEmoji[] = [
 export const CTO_REACTION_EMOJIS = ["👍", "👀", "✅", "🎉", "❤️", "😂", "😢"] as const;
 export type CtoReactionEmoji = (typeof CTO_REACTION_EMOJIS)[number];
 
+/**
+ * 👀 promises an answer, so the turn goes on: what the look finds may follow
+ * in words. Every other reaction is the whole answer.
+ */
+export function ctoReactionEndsTurn(emoji: CtoReactionEmoji): boolean {
+  return emoji !== "👀";
+}
+
 export const CTO_REACTION_MEANINGS = Object.fromEntries(
   CTO_REACTION_EMOJIS.map((emoji) => [emoji, CHAT_REACTION_MEANINGS[emoji]]),
 ) as Readonly<Record<CtoReactionEmoji, string>>;
@@ -7375,12 +7525,26 @@ export type AgentChatSteerArgs = {
   includeGuestComments?: ChatThreadCommentSelection[];
   /** See `AgentChatSendArgs.excludeThreadCommentClientIds`. */
   excludeThreadCommentClientIds?: string[];
+  /**
+   * As `AgentChatSendArgs.clientSendId`. The first row the steer writes
+   * carries it, so the client that sent it knows its own message before the
+   * call answers with the steer id. An older host ignores it.
+   */
+  clientSendId?: string;
+  /** As `AgentChatSendArgs.clientSubmittedAtMs`; the host's `agent_chat.steer_timing` line reads it. */
+  clientSubmittedAtMs?: number;
 };
 
 export type AgentChatSteerResult = {
   steerId: string;
   queued: boolean;
   reason?: "queue_full";
+  /**
+   * False: the chat keeps no row for this message (a command that ran, a
+   * repeat the agent ignored), so a client must not wait for one. Set only
+   * for a steer with a `clientSendId`; absent from an older host.
+   */
+  recorded?: boolean;
 };
 
 /** A chat setting whose change is held while background work runs. */
@@ -7990,6 +8154,8 @@ export function isUnsupportedAgentChatRecoveryActionError(error: unknown): boole
 }
 
 export type AgentChatRecoverTurnArgs = {
+  /** Refuse an old card after a provider switch. */
+  provider?: string;
   sessionId: string;
   turnId: string;
   action: AgentChatTurnRecoveryAction;
@@ -8084,6 +8250,8 @@ export type AgentChatCodexRealtimeStartArgs = {
   existingCall?: { callId: string };
   /** The user's voice settings; the brain normalizes whatever arrives. */
   preferences?: CodexVoicePreferences | null;
+  /** The backend that was tried first and could not start. */
+  fallbackFrom?: "daex" | "codex" | null;
 };
 
 export type AgentChatCodexRealtimeStartResult = {
@@ -8092,12 +8260,16 @@ export type AgentChatCodexRealtimeStartResult = {
   sdp: string;
   /** Names this voice session; later reads and stops carry it. */
   token: string;
+  /** See `AgentChatGeminiVoiceStartResult.limitMs`. */
+  limitMs?: number;
 };
 
 export type AgentChatCodexRealtimeStopArgs = {
   sessionId: string;
   /** When set, stop only if this session is still the chat's current one. */
   token?: string;
+  endReason?: AgentChatVoiceEndReason;
+  error?: string | null;
 };
 
 export type AgentChatCodexRealtimeStateArgs = {
@@ -8121,6 +8293,8 @@ export type AgentChatCodexRealtimeState = {
   captions: AgentChatCodexRealtimeCaption[];
   handoffs: number;
   error: string | null;
+  /** Set when `status` is `ended`. Older brains omit it. */
+  endCause?: AgentChatVoiceEndCause;
 };
 
 /** Safe, reversible UI navigation directives Gemini Voice may return to the Desktop renderer. */
@@ -8149,6 +8323,8 @@ export type AgentChatGeminiVoiceStartArgs = {
   fallbackFrom?: "daex" | "codex" | null;
   /** Open inspectable surfaces reported by the renderer for this lane. */
   openSurfaces?: VoiceSurfaceKind[];
+  /** The caller's IANA time zone. A cloud computer's own clock is on UTC. */
+  timeZone?: string;
 };
 
 export type AgentChatGeminiVoiceStartResult = {
@@ -8159,6 +8335,12 @@ export type AgentChatGeminiVoiceStartResult = {
   language: string;
   isScout: boolean;
   working: boolean;
+  /**
+   * Set by a brain that has the voice announce the call's last minute and ends
+   * the call at this length (`endCause: "ceiling_timeout"`). Older brains omit
+   * it, so the client does both itself.
+   */
+  limitMs?: number;
 };
 
 export type AgentChatGeminiVoiceToolArgs = {
@@ -8199,7 +8381,10 @@ export type AgentChatGeminiVoiceSyncArgs = {
   transcriptLines?: AgentChatGeminiVoiceTranscriptLine[];
   /** Highest outbound input sequence accepted by the renderer's active transport. */
   ackOutboundSeq?: number;
-  /** True when user spoke since last sync (resets narration barge-in timer). */
+  /**
+   * Set when the user spoke since the last sync (resets the narration barge-in
+   * timer): their words, or `VOICE_USER_ACTIVITY_MARK` when there are none yet.
+   */
   userSpokeText?: string;
   /** True when model spoke audio since last sync. */
   modelSpoke?: boolean;
@@ -8220,6 +8405,8 @@ export type AgentChatGeminiVoiceSyncResult = {
   handoffs: number;
   pendingInputs: AgentChatGeminiVoiceOutboundInput[];
   error: string | null;
+  /** Set when `status` is `ended`. Older brains omit it. */
+  endCause?: AgentChatVoiceEndCause;
 };
 
 export type AgentChatGeminiVoiceStopArgs = {
@@ -8231,6 +8418,8 @@ export type AgentChatGeminiVoiceStopArgs = {
 };
 
 export type DaexVoiceStatusResult = {
+  /** The status could not be read, so the plan fields say nothing. */
+  unknown?: boolean;
   signedIn: boolean;
   eligible: boolean;
   planId: "free" | "plus" | "pro" | "max";
@@ -8262,7 +8451,7 @@ export type DaexVoiceMintSessionResult =
   }
   | {
     ok: false;
-    code: "requires_paid_plan" | "safety_cap" | "not_configured" | "signed_out" | "upstream_failed" | "bad_request";
+    code: "requires_paid_plan" | "safety_cap" | "not_configured" | "signed_out" | "upstream_failed" | "bad_request" | "byo_key_rejected";
     message: string;
     planId?: "free" | "plus" | "pro" | "max";
   };
@@ -8285,9 +8474,17 @@ export type DaexVoiceUsageReportArgs = {
   cachedInputTokens: number;
   outputAudioTokens: number;
   outputTextTokens: number;
+  /** Google searches the voice ran. Billed by Google per search. */
+  groundedSearches?: number;
   provider?: string;
   sessionId?: string;
 };
+
+/** Why the app hangs up a window's call from outside it. `switched`: a call in another window took over. */
+export type VoiceHangUpReason = "suspend" | "lock-screen" | "signed-out" | "switched";
+
+/** A window's live or connecting call, as the question before a second call names it. */
+export type VoiceWindowCall = { sessionId: string; who: string; live?: boolean };
 
 export type DaexVoiceSampleResult = {
   audioBase64: string;
@@ -8379,6 +8576,15 @@ export type AgentChatDisposeArgs = {
 
 export type AgentChatDeleteArgs = {
   sessionId: string;
+  /** Leave the chat's subagents alone: a Lead whose threads stay, or a chat that goes on as a scout's. */
+  keepSubagents?: boolean;
+  /** Leave the DAEX Cloud computers it borrowed alone: the chat goes on as another one (it became a scout's chat). */
+  keepCloudRunners?: boolean;
+  /**
+   * Delete only while the chat is this parent's subagent: sent by the machine
+   * that deleted the parent, and checked where the chat lives.
+   */
+  onlyIfSubagentOf?: string;
 };
 
 /** A chat's (or a tracked CLI's) name, lane, and the chat that started it: what a deleted chat leaves behind. */
@@ -8425,6 +8631,11 @@ export type AgentChatSetParentArgs = {
    * parent is gone. Never taken from the caller.
    */
   actingAgentSessionId?: string;
+  /**
+   * Host-only internal flag used when graduating a project Lead to a bots-scope
+   * Scout so live project children can be re-parented across scopes immediately.
+   */
+  allowExternalParent?: boolean;
 };
 
 export type AgentChatDismissSubagentTakeoverPromptArgs = {
@@ -8803,6 +9014,8 @@ export type ChatEventsResult = {
  */
 export type AgentChatOpenBundleArgs = {
   sessionId: string;
+  /** Let the opening window include earlier fragments of the first visible reply. */
+  includeLeadingMessage?: boolean;
   laneId?: string;
   maxEvents?: number;
   maxBytes?: number;
@@ -8813,7 +9026,10 @@ export type AgentChatOpenBundleArgs = {
   includeAiStatus?: boolean;
   includeProjectConfig?: boolean;
   includeSlashCommands?: boolean;
+  includeThreadComments?: boolean;
   provider?: AgentChatProvider;
+  /** Per-pane viewer scope so rapid switching supersedes stale `.gz` inflations without cancelling sibling panes or CLI reads. */
+  supersessionScope?: string;
 };
 
 export type AgentChatOpenBundleResult = {
@@ -8823,4 +9039,12 @@ export type AgentChatOpenBundleResult = {
   aiStatus?: AiSettingsStatus;
   projectConfig?: ProjectConfigSnapshot;
   slashCommands?: AgentChatSlashCommand[];
+  threadComments?: ChatThreadComment[];
+};
+
+export type { GenerateLeadAvatarArgs, SetSessionLeadArgs } from "../lead";
+
+export type PostLeadUserUpdateArgs = {
+  sessionId: string;
+  text: string;
 };

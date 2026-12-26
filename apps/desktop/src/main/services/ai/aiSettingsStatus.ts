@@ -17,8 +17,9 @@ type AiSettingsStatusSource = {
   getDailyBudgetLimit(feature: AiFeatureKey): number | null;
 };
 
+/** The project database closed under the caller: ours says "Database closed", SQLite "database is not open". */
 export function isDatabaseClosedError(error: unknown): boolean {
-  return error instanceof Error && /database closed/i.test(error.message);
+  return error instanceof Error && /database (?:closed|(?:connection )?is not open)/i.test(error.message);
 }
 
 export function getUnavailableAiStatus(): AiSettingsStatus {

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { summarizeBrainStallProfile } from "./brainStallProfiler";
 import {
   BRAIN_LOOP_WATCHDOG_BREADCRUMB_FILE,
   BRAIN_LOOP_WATCHDOG_LAST_WEDGE_FILE,
@@ -538,6 +539,7 @@ describe("brainLoopWatchdog", () => {
     try {
       const recovered = recoverBrainLoopWatchdogBreadcrumb({ runtimeDir, warn: vi.fn() });
       expect(recovered?.freezeCause ?? null).toBe(recovers ? "memory" : null);
+      expect(recovered?.pid ?? null).toBe(recovers ? breadcrumb.pid : null);
       expect(fs.existsSync(breadcrumbPath)).toBe(!recovers);
       expect(readBrainLoopWatchdogLastWedge(runtimeDir)?.lastCommand ?? null).toBe(recovers ? "projects.open" : null);
     } finally {
@@ -753,5 +755,148 @@ describe("brainLoopWatchdog", () => {
     } finally {
       fs.rmSync(runtimeDir, { recursive: true, force: true });
     }
+  });
+
+  it("attributes Node ESM/CJS module-loader stalls to module-load with a bounded, privacy-safe fingerprint", () => {
+    const buildProfile = (frames: Array<{ functionName: string; url: string }>) => {
+      const ordered = [...frames].reverse();
+      const nodes: Array<{ id: number; callFrame: { functionName: string; url: string; lineNumber: number; columnNumber: number }; children?: number[] }> = [
+        { id: 1, callFrame: { functionName: "(root)", url: "", lineNumber: 0, columnNumber: 0 }, children: [2] },
+      ];
+      ordered.forEach((frame, index) => {
+        const id = index + 2;
+        const isLeaf = index === ordered.length - 1;
+        nodes.push({
+          id,
+          callFrame: { functionName: frame.functionName, url: frame.url, lineNumber: 1, columnNumber: 1 },
+          ...(isLeaf ? {} : { children: [id + 1] }),
+        });
+      });
+      const leafId = nodes.length;
+      return {
+        nodes,
+        samples: Array.from({ length: 500 }, () => leafId),
+        timeDeltas: Array.from({ length: 500 }, () => 5_000),
+      };
+    };
+
+    const esm = summarizeBrainStallProfile(buildProfile([
+      { functionName: "internalModuleStat", url: "node:internal/fs/utils" },
+      { functionName: "defaultResolve", url: "node:internal/modules/esm/resolve" },
+      { functionName: "finalizeResolution", url: "node:internal/modules/esm/resolve" },
+      { functionName: "loadJose", url: "file:///Users/secret/app/dist/lazy-chunk.cjs" },
+    ]));
+    expect(esm?.cause).toBe("module-load");
+    expect(esm?.fingerprint).toEqual(["brain-stall", "module-load", "loadJose"]);
+    expect(esm?.fingerprint.join("|")).not.toContain("/Users/secret");
+
+    const pkg = summarizeBrainStallProfile(buildProfile([
+      { functionName: "Module._load", url: "node:internal/modules/cjs/loader" },
+      { functionName: "init", url: "file:///Users/secret/node_modules/@modelcontextprotocol/sdk/dist/index.js" },
+      { functionName: "connectMcp", url: "file:///Users/secret/app/dist/bootstrap.cjs" },
+    ]));
+    expect(pkg?.cause).toBe("module-load");
+    expect(pkg?.fingerprint).toEqual(["brain-stall", "module-load", "@modelcontextprotocol/sdk"]);
+  });
+
+  it("filters >1 s JS-leaf OS/VM pauses across multiple runs without masking real JS or native stalls", () => {
+    const baseNodes = [
+      { id: 1, callFrame: { functionName: "(root)", url: "", lineNumber: 0, columnNumber: 0 }, children: [2, 3, 4, 5, 6, 7] },
+      { id: 2, callFrame: { functionName: "(idle)", url: "", lineNumber: 0, columnNumber: 0 } },
+      { id: 3, callFrame: { functionName: "innocentA", url: "file:///app/dist/cli.cjs", lineNumber: 10, columnNumber: 1 } },
+      { id: 4, callFrame: { functionName: "innocentB", url: "file:///app/dist/cli.cjs", lineNumber: 20, columnNumber: 1 } },
+      { id: 5, callFrame: { functionName: "realSpinLoop", url: "file:///app/dist/cli.cjs", lineNumber: 30, columnNumber: 1 } },
+      { id: 6, callFrame: { functionName: "readFileSync", url: "node:fs", lineNumber: 40, columnNumber: 1 } },
+      { id: 7, callFrame: { functionName: "(program)", url: "", lineNumber: 0, columnNumber: 0 } },
+    ];
+
+    // Two >1 s VM pauses on different JS frames (neither alone is >90% of total) -> os-pause.
+    const multiPause = summarizeBrainStallProfile({
+      nodes: baseNodes,
+      samples: [2, 3, 3, 2, 4, 4, 2],
+      timeDeltas: [2_000, 2_000, 3_000_000, 2_000, 2_000, 3_500_000, 2_000],
+    });
+    expect(multiPause?.cause).toBe("os-pause");
+    expect(multiPause?.fingerprint).toEqual(["brain-stall", "os-pause"]);
+    expect(multiPause?.culprit).toBeNull();
+    expect(multiPause?.osPauseMs).toBe(6_500);
+
+    // One 4 s VM pause on innocentA + a real 2.5 s tight JS loop in realSpinLoop -> blames realSpinLoop with active durations.
+    const mixedSamples = [2, 3, 3, 2, ...Array.from({ length: 1_251 }, () => 5), 2];
+    const mixedDeltas = [2_000, 2_000, 4_000_000, 2_000, ...Array.from({ length: 1_251 }, () => 2_000), 2_000];
+    const mixed = summarizeBrainStallProfile({
+      nodes: baseNodes,
+      samples: mixedSamples,
+      timeDeltas: mixedDeltas,
+    });
+    expect(mixed?.cause).toBe("ade-code");
+    expect(mixed?.anchor).toBe("realSpinLoop");
+    expect(mixed?.fingerprint).toEqual(["brain-stall", "ade-code", "realSpinLoop"]);
+    expect(mixed?.longestRunMs).toBe(2_500);
+    expect(mixed?.runs).toBe(1);
+    expect(mixed?.singleGap).toBe(false);
+    expect(mixed?.osPauseMs).toBe(4_000);
+
+    // A 4 s pure OS-pause run must NOT mask a separate 1.5 s real JS stall (which is below the 2 s near-miss bar).
+    const pausePlusSubNearMiss = summarizeBrainStallProfile({
+      nodes: baseNodes,
+      samples: [2, 3, 3, 2, ...Array.from({ length: 751 }, () => 5), 2],
+      timeDeltas: [2_000, 2_000, 4_000_000, 2_000, ...Array.from({ length: 751 }, () => 2_000), 2_000],
+    });
+    expect(pausePlusSubNearMiss?.cause).toBe("ade-code");
+    expect(pausePlusSubNearMiss?.anchor).toBe("realSpinLoop");
+    expect(pausePlusSubNearMiss?.longestRunMs).toBe(1_500);
+    expect(pausePlusSubNearMiss?.runs).toBe(1);
+    expect(pausePlusSubNearMiss?.singleGap).toBe(false);
+
+    // An OS pause inside the same run as a 2.5 s JS stall must not mark the JS stall as singleGap,
+    // and a huge trailing idle exit delta must never leak into the preceding busy run.
+    const sameRunPauseAndIdleExit = summarizeBrainStallProfile({
+      nodes: baseNodes,
+      samples: [2, 3, 3, ...Array.from({ length: 1_251 }, () => 5), 2],
+      timeDeltas: [2_000, 2_000, 4_000_000, ...Array.from({ length: 1_251 }, () => 2_000), 5_000_000],
+    });
+    expect(sameRunPauseAndIdleExit?.cause).toBe("ade-code");
+    expect(sameRunPauseAndIdleExit?.anchor).toBe("realSpinLoop");
+    expect(sameRunPauseAndIdleExit?.singleGap).toBe(false);
+    expect(sameRunPauseAndIdleExit?.longestRunMs).toBe(2_502);
+    expect(sameRunPauseAndIdleExit?.osPauseMs).toBe(4_000);
+
+    // A single 3 s blocking node:fs readFileSync sample is NOT an OS pause -> stays file-system and marks singleGap.
+    const nativeBlock = summarizeBrainStallProfile({
+      nodes: baseNodes,
+      samples: [2, 6, 6, 2],
+      timeDeltas: [2_000, 2_000, 3_000_000, 2_000],
+    });
+    expect(nativeBlock?.cause).toBe("file-system");
+    expect(nativeBlock?.singleGap).toBe(true);
+    expect(nativeBlock?.fingerprint).toEqual(["brain-stall", "file-system"]);
+
+    // A 3 s (program) gap plus 10 ms of JS must classify as unknown instead of blaming the tiny helper.
+    const programGap = summarizeBrainStallProfile({
+      nodes: baseNodes,
+      samples: [2, 7, 7, 3, 3, 3, 3, 3, 2],
+      timeDeltas: [2_000, 2_000, 3_000_000, 2_000, 2_000, 2_000, 2_000, 2_000, 2_000],
+    });
+    expect(programGap?.cause).toBe("unknown");
+    expect(programGap?.culprit).toBeNull();
+
+    // A real 1.99 s JS stall with 20 ms of (program) keeps its JS culprit instead of collapsing to unknown.
+    const jsPlusProgram = summarizeBrainStallProfile({
+      nodes: baseNodes,
+      samples: [2, ...Array.from({ length: 995 }, () => 5), ...Array.from({ length: 10 }, () => 7), 2],
+      timeDeltas: [2_000, ...Array.from({ length: 995 }, () => 2_000), ...Array.from({ length: 10 }, () => 2_000), 2_000],
+    });
+    expect(jsPlusProgram?.cause).toBe("ade-code");
+    expect(jsPlusProgram?.anchor).toBe("realSpinLoop");
+
+    // A 1.5 s OS pause plus a separate 3 s (program) freeze keeps the 3 s non-pause longestRunMs.
+    const pausePlusProgram = summarizeBrainStallProfile({
+      nodes: baseNodes,
+      samples: [2, 3, 3, 2, 7, 7, 2],
+      timeDeltas: [2_000, 2_000, 1_500_000, 2_000, 2_000, 3_000_000, 2_000],
+    });
+    expect(pausePlusProgram?.cause).toBe("unknown");
+    expect(pausePlusProgram?.longestRunMs).toBeGreaterThanOrEqual(3_000);
   });
 });

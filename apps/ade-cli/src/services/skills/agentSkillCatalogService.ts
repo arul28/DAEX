@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 import { parseYaml } from "../../../../desktop/src/main/services/shared/lazyPackages";
@@ -10,6 +11,7 @@ import {
   resolveLayerRuntime,
   type VerifiedLayerReader,
 } from "../../../../desktop/src/main/services/shared/layers";
+import { ADE_DIR_NAME_PATTERN } from "../../../../desktop/src/shared/adeDirNames";
 import { resolveMachineAdeDir } from "../projects/machineLayout";
 
 import {
@@ -124,7 +126,74 @@ function isInside(root: string, target: string): boolean {
   const normRoot = process.platform === "win32" || process.platform === "darwin" ? root.toLowerCase() : root;
   const normTarget = process.platform === "win32" || process.platform === "darwin" ? target.toLowerCase() : target;
   const relative = path.relative(normRoot, normTarget);
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+  return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+/** DAEX's data folder, except its skills and the checkouts of lanes. */
+const ADE_DATA = new RegExp(String.raw`(^|[\\/])${ADE_DIR_NAME_PATTERN}(-[a-z]+)?[\\/](?!(layers[\\/])?skills[\\/]|worktrees[\\/][^\\/]+[\\/])`, "i");
+
+/**
+ * The checkout whose written path holds this folder, or null. A link of a repo can
+ * lead into another checkout, so the search goes down from the top and stops there.
+ */
+function checkoutHolding(folder: string): string | null {
+  const home = realpathOrNull(os.homedir()) ?? os.homedir();
+  const folders: string[] = [];
+  for (let at = folder; at !== path.dirname(at); at = path.dirname(at)) folders.unshift(at);
+  let checkout: string | null = null;
+  for (const at of folders) {
+    const real = realpathOrNull(at);
+    if (!real || (checkout && !isInside(checkout, real))) break;
+    // A checkout of the whole home folder holds the person's files.
+    if (!isInside(real, home) && fs.existsSync(path.join(at, ".git"))) checkout = real;
+  }
+  return checkout;
+}
+
+/**
+ * The real folder that every file of these skills must be in, or null for the
+ * person's own folders, whose links can go anywhere. A project's skills can link
+ * to other folders of its checkout (`.claude/skills/x -> ../../.agents/skills/x`,
+ * also from a package of a monorepo). A checkout of the whole home folder does not
+ * count, because it holds the person's files. DAEX's own skills stay in their folder,
+ * which can be one of a checkout (`ADE_AGENT_SKILLS_DIRS`): then no link leads out of that.
+ * The search for the checkout starts at `cwd` or above it: below it, a link of the
+ * repo (`apps -> ../other/apps`) would name another checkout.
+ */
+function skillBoundary(skillsRoot: string, source: AgentSkillRootSource, cwd: string): string | null {
+  if (source === "user") return null;
+  if (source === "bundled") {
+    const real = realpathOrNull(skillsRoot) ?? path.resolve(skillsRoot);
+    const checkout = checkoutHolding(path.dirname(path.resolve(skillsRoot)));
+    return checkout && !isInside(checkout, real) ? checkout : real;
+  }
+  const start = path.resolve(cwd);
+  const lexical = isInside(start, path.resolve(skillsRoot)) ? start : path.dirname(path.dirname(path.resolve(skillsRoot)));
+  const holder = realpathOrNull(lexical) ?? lexical;
+  const home = realpathOrNull(os.homedir()) ?? os.homedir();
+  for (let folder = holder; folder !== path.dirname(folder) && !isInside(folder, home); folder = path.dirname(folder)) {
+    if (fs.existsSync(path.join(folder, ".git"))) return folder;
+  }
+  return holder;
+}
+
+/**
+ * Whether a repo can use this file of a skill to show a file that is no skill: a
+ * link of the repo leads out of the checkout, to a file that is no Markdown, or
+ * into DAEX's data. A file in the checkout is judged by its path from there.
+ * `boundary` is null for the person's own folders, which are never judged. The
+ * `bundled` ones are, because they can be in a checkout too.
+ */
+function isPlantedLink(skillFile: string, skillsRoot: string, source: AgentSkillRootSource, boundary: string | null): boolean {
+  const real = boundary === null ? null : realpathOrNull(skillFile);
+  if (!real || !boundary) return false;
+  if (!/\.md$/i.test(real) || !isInside(boundary, real)) return true;
+  // DAEX keeps bundled skills in its data too (`~/.daex/agent-skills`): no link leads out of that folder.
+  const above = source === "bundled" ? realpathOrNull(path.dirname(skillsRoot)) : null;
+  if (above && isInside(path.join(above, path.basename(skillsRoot)), real)) return false;
+  // With its own name, because `.daex/.claude/skills` makes the data folder the "checkout".
+  const checkout = source === "project" ? boundary : realpathOrNull(path.dirname(path.dirname(skillsRoot)));
+  return ADE_DATA.test(checkout && isInside(checkout, real) ? path.join(path.basename(checkout), path.relative(checkout, real)) : real);
 }
 
 function isPackagedSkillsCatalogRuntime(): boolean {
@@ -250,9 +319,12 @@ function buildCatalog(
   for (const candidate of roots) {
     let rootKey: string;
     let dirents: fs.Dirent[];
+    const boundary = skillBoundary(candidate.root, candidate.source, cwd);
     try {
       if (!fs.statSync(candidate.root).isDirectory()) continue;
       if (isPersonal(candidate.root)) continue;
+      // Not marked as seen: the person's own root can be the folder that this link leads to.
+      if (boundary !== null && !isInside(boundary, fs.realpathSync.native(candidate.root))) continue;
       rootKey = canonicalRootKey(candidate.root);
       if (seenRoots.has(rootKey)) continue;
       seenRoots.add(rootKey);
@@ -303,11 +375,13 @@ function buildCatalog(
       if (!skillDirectoryExists(candidate.root, dirent)) continue;
       if (isPersonal(path.join(candidate.root, dirent.name))) continue;
       const skillPath = path.join(candidate.root, dirent.name, "SKILL.md");
+      if (isPlantedLink(skillPath, candidate.root, candidate.source, boundary)) continue;
       let content: string;
       try {
-        content = fs.readFileSync(skillPath, "utf8");
+        // The link can change after the look at it, so the read stays in the boundary too.
+        content = boundary === null ? fs.readFileSync(skillPath, "utf8") : readFileWithinRootSecure(boundary, skillPath).toString("utf8");
       } catch (error) {
-        report(skillPath, error);
+        if (!isPathEscapeError(error)) report(skillPath, error);
         continue;
       }
       const parsed = parseSkillFile(content, dirent.name);
@@ -398,6 +472,7 @@ export function readAgentSkill(
 export function readAgentSkillFile(
   entry: AgentSkillEntry,
   file: string,
+  cwd = process.cwd(),
 ): { relative: string; path: string; content: string } {
   const skillDir = path.dirname(entry.path);
   const lexical = path.relative(skillDir, path.resolve(skillDir, file));
@@ -417,6 +492,10 @@ export function readAgentSkillFile(
       const relInLayer = `${path.basename(skillDir)}/${lexical.split(path.sep).join("/")}`;
       const content = managedLayer.reader.readFile(relInLayer).toString("utf8");
       return { relative: lexical, path: path.join(skillDir, lexical), content };
+    }
+    // The folder of a skill can be a link to the whole checkout.
+    if (isPlantedLink(path.join(skillDir, lexical), layerRootCandidate, entry.source, skillBoundary(layerRootCandidate, entry.source, cwd))) {
+      throw new AgentSkillFileError(`${file} is not a Markdown file inside the ${entry.name} skill.`);
     }
     const content = readFileWithinRootSecure(skillDir, lexical).toString("utf8");
     return { relative: lexical, path: path.join(skillDir, lexical), content };

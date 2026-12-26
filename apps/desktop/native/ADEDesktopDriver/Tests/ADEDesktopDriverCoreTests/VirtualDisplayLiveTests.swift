@@ -34,8 +34,8 @@ final class VirtualDisplayLiveTests: XCTestCase {
         // display would outlive `destroy` for the length of the test and the
         // assertion below would fail for a reason that never happens in
         // production.
-        let displayId: CGDirectDisplayID = autoreleasepool { () -> CGDirectDisplayID in
-            let handle = host.create(
+        let displayId: CGDirectDisplayID = try autoreleasepool { () -> CGDirectDisplayID in
+            let handle = try host.create(
                 laneId: laneId,
                 name: "\(VirtualDisplayIdentity.namePrefix)live test",
                 width: 1280,
@@ -86,8 +86,8 @@ final class VirtualDisplayLiveTests: XCTestCase {
         let host = VirtualDisplayHost(log: { _ in })
         let laneId = "live-test-\(UUID().uuidString.prefix(8))"
         defer { host.destroy(laneId: laneId) }
-        let first = host.create(laneId: laneId, name: "ADE · idempotent", width: 1280, height: 800, scale: 1)
-        let second = host.create(laneId: laneId, name: "ADE · idempotent", width: 1920, height: 1080, scale: 2)
+        let first = try host.create(laneId: laneId, name: "ADE · idempotent", width: 1280, height: 800, scale: 1)
+        let second = try host.create(laneId: laneId, name: "ADE · idempotent", width: 1920, height: 1080, scale: 2)
         XCTAssertEqual(first.displayId, second.displayId)
         XCTAssertEqual(host.all().filter { $0.laneId == laneId }.count, 1)
     }
@@ -95,7 +95,7 @@ final class VirtualDisplayLiveTests: XCTestCase {
     /// Runs everywhere, and touches nothing: a DAEX Cloud Mac lane binds to the
     /// Mac's own primary display. It must never create a display, the private
     /// fence must not claim it, and letting go of it must never tear it down.
-    func testPrimaryDisplayLaneBindsToTheMainDisplayAndNeverDestroysIt() {
+    func testPrimaryDisplayLaneBindsToTheMainDisplayAndNeverDestroysIt() throws {
         let host = VirtualDisplayHost(log: { _ in })
         let laneId = "primary-test-\(UUID().uuidString.prefix(8))"
         func activeDisplays() -> [CGDirectDisplayID] {
@@ -106,7 +106,7 @@ final class VirtualDisplayLiveTests: XCTestCase {
         }
         let before = activeDisplays()
 
-        let handle = host.create(
+        let handle = try host.create(
             laneId: laneId,
             name: "\(VirtualDisplayIdentity.namePrefix)primary",
             width: 1440,
@@ -124,7 +124,7 @@ final class VirtualDisplayLiveTests: XCTestCase {
         // The pointer fence only guards displays the lane owns.
         XCTAssertNil(host.laneId(forDisplayId: handle.displayId))
         // Idempotent like any other lane, and the reply names the same display.
-        XCTAssertEqual(host.create(laneId: laneId, name: "x", width: 1, height: 1, scale: 1).displayId, handle.displayId)
+        XCTAssertEqual(try host.create(laneId: laneId, name: "x", width: 1, height: 1, scale: 1).displayId, handle.displayId)
 
         XCTAssertTrue(host.destroy(laneId: laneId))
         XCTAssertNil(host.handle(forLane: laneId))
@@ -133,7 +133,7 @@ final class VirtualDisplayLiveTests: XCTestCase {
 
     /// Runs everywhere: the fallback must be honest even on a Mac where the
     /// private API works.
-    func testFallbackReportsOffscreenRegionRatherThanPretending() {
+    func testFallbackReportsOffscreenRegionRatherThanPretending() throws {
         let placement = Geometry.offscreenPlacement(
             mainVisibleFrame: CGDisplayBounds(CGMainDisplayID()),
             width: 1280,
@@ -164,7 +164,7 @@ final class VirtualDisplayLiveTests: XCTestCase {
         )
 
         let laneId = "live-record-\(UUID().uuidString.prefix(8))"
-        let handle = host.create(
+        let handle = try host.create(
             laneId: laneId,
             name: "\(VirtualDisplayIdentity.namePrefix)live record",
             width: 640,

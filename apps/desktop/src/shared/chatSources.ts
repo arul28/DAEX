@@ -26,6 +26,7 @@ import type {
   ChatSourceRefKind,
 } from "./types";
 import { cutTextAtCodePoint } from "./codePointText";
+import { agentChatLiveAppendOf } from "./chatHistoryMerge";
 
 export type ChatSourceKind = ChatSourceRefKind | "tool";
 
@@ -450,11 +451,62 @@ function pushUnique<T>(list: T[], value: T): void {
   if (!list.includes(value)) list.push(value);
 }
 
+type CachedChatSourcesEntry = {
+  provider: string | null;
+  result: ChatSources;
+  textMayChange: boolean;
+};
+
+const chatSourcesCacheByEvents = new WeakMap<
+  readonly AgentChatEventEnvelope[],
+  CachedChatSourcesEntry
+>();
+
+function eventMayAffectChatSources(
+  event: AgentChatEvent,
+  textMayChange: boolean,
+): boolean {
+  switch (event.type) {
+    case "user_message":
+      return Boolean(event.attachments?.length || event.contextAttachments?.length);
+    case "web_search":
+    case "sources":
+    case "tool_call":
+    case "tool_result":
+      return true;
+    case "text":
+      return textMayChange && Boolean(event.text);
+    default:
+      return false;
+  }
+}
+
 export function deriveChatSources(
   events: readonly AgentChatEventEnvelope[],
   options: { provider?: string | null } = {},
 ): ChatSources {
   const provider = options.provider ?? null;
+  const directCached = chatSourcesCacheByEvents.get(events);
+  if (directCached && directCached.provider === provider) {
+    return directCached.result;
+  }
+  const liveAppend = agentChatLiveAppendOf(events);
+  if (liveAppend && liveAppend.replacedIndexes.length === 0) {
+    const baseCached = chatSourcesCacheByEvents.get(liveAppend.base);
+    if (baseCached && baseCached.provider === provider) {
+      let mayChange = false;
+      for (let i = liveAppend.appendedFrom; i < events.length; i += 1) {
+        if (eventMayAffectChatSources(events[i]!.event, baseCached.textMayChange)) {
+          mayChange = true;
+          break;
+        }
+      }
+      if (!mayChange) {
+        chatSourcesCacheByEvents.set(events, baseCached);
+        return baseCached.result;
+      }
+    }
+  }
   const byKey = new Map<string, ChatSource>();
   const turnCounted = new Map<string, Set<string>>();
   const mcpByItemId = new Map<string, AgentChatMcpToolSource>();
@@ -544,6 +596,7 @@ export function deriveChatSources(
   // Assistant prose, one entry per message: fragments of a message join in
   // order, so a URL streamed across two fragments is whole again.
   const assistantProse = new Map<string, string[]>();
+  let newestProse: string[] = [];
 
   for (const envelope of events) {
     const event = envelope.event;
@@ -553,9 +606,9 @@ export function deriveChatSources(
       if (!event.text) continue;
       const messageKey = text(event.messageId)
         ?? `${text(event.turnId) ?? ""}:${text(event.itemId) ?? ""}`;
-      const fragments = assistantProse.get(messageKey);
-      if (fragments) fragments.push(event.text);
-      else assistantProse.set(messageKey, [event.text]);
+      newestProse = assistantProse.get(messageKey) ?? [];
+      if (newestProse.length === 0) assistantProse.set(messageKey, newestProse);
+      newestProse.push(event.text);
       continue;
     }
 
@@ -711,7 +764,13 @@ export function deriveChatSources(
     }
     if (list.length) byTurn.set(turnId, list);
   }
-  return { sources, cited, web, files, apps, total: sources.length, byTurn };
+  const result: ChatSources = { sources, cited, web, files, apps, total: sources.length, byTurn };
+  // More text can cite a source that is not cited yet. While the newest message
+  // ends inside a link, it can also take a mark back: `/foo` may become `/foobar`.
+  const textMayChange = byKey.size > 0
+    && (sources.some((source) => source.url && !source.cited) || /https?:\/\//i.test(newestProse.join("").split(/\s/).at(-1)!));
+  chatSourcesCacheByEvents.set(events, { provider, result, textMayChange });
+  return result;
 }
 
 /** Which Sources section a source belongs to. Cited always comes first. */

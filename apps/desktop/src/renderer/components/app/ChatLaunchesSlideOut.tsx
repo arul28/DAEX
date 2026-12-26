@@ -13,6 +13,8 @@ import {
 } from "../../state/chatLaunchStore";
 import { selectSlideOutLaunches, useChatLaunchSlideOutVisible } from "./chatLaunchSlideOutVisibility";
 export { selectSlideOutLaunches, useChatLaunchSlideOutVisible };
+import { cloudAccountNow } from "../../state/cloudAccountStore";
+import { upstreamChatRouteOf } from "../../../shared/upstreamRoutes";
 import { STANDARD_EASE } from "../../lib/motion";
 import { cn } from "../ui/cn";
 import { cancelChatLaunch } from "../chat/launch/chatLaunchActions";
@@ -103,7 +105,7 @@ const LaunchRow = React.memo(function LaunchRow({ launch }: { launch: ChatLaunch
   const open = canOpen
     ? () => {
         const params = new URLSearchParams({ laneId: launch.laneId, sessionId: launch.sessionId ?? "" });
-        navigate(`/work?${params.toString()}`);
+        navigate(upstreamChatRouteOf(cloudAccountNow()?.upstream, launch) ?? `/work?${params.toString()}`);
       }
     : null;
   // A lane launch (`ade lanes create --machine cloud`) starts nothing in its lane.

@@ -26,17 +26,21 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 
 import { isRecord, stringOrNull } from "../../../shared/agentObservationNormalizers";
+import { AdeExpectedError } from "../../../shared/expectedError";
 import type {
   AppControlAgentPressArgs,
+  AppControlAgentScrollArgs,
   AppControlAgentTypeArgs,
   AppControlConsoleDiagnostic,
   AppControlDiagnostics,
   AppControlNetworkDiagnostic,
   AppControlSession,
 } from "../../../shared/types";
+import { APP_CONTROL_SCROLL_MAX_PX } from "../../../shared/types/appControl";
 import {
   USER_BROWSER_ATTACHED_PREFIX,
   USER_BROWSER_DETACHED_PREFIX,
+  USER_BROWSER_PRIVATE_SCREEN,
   userBrowserTargetLabel,
 } from "../../../shared/userBrowserLabels";
 import { createAppControlAgentActions, type AppControlAgentActions } from "../appControl/appControlAgentActions";
@@ -45,6 +49,13 @@ import {
   MAX_APP_CONTROL_NETWORK_DIAGNOSTICS,
 } from "../appControl/appControlObservations";
 import type { Logger } from "../logging/logger";
+import {
+  fillNewLogin,
+  fillSavedLogin,
+  type PasswordFillAccess,
+  type PasswordFillPage,
+  type PasswordFillResult,
+} from "../passwords/passwordPageFill";
 import {
   BUILT_IN_BROWSER_ACKNOWLEDGE_REMOTE_REQUEST_METHOD,
   BUILT_IN_BROWSER_REPLY_REMOTE_CALL_METHOD,
@@ -64,6 +75,12 @@ import {
   type DiscoveredUserBrowser,
   type UserBrowserId,
 } from "./userBrowserDiscovery";
+import {
+  createUserBrowserRecordingController,
+  type UserBrowserRecordingDeps,
+  type UserBrowserRecordingTarget,
+} from "./userBrowserRecording";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 export { UserBrowserAttachError };
 
@@ -167,11 +184,24 @@ export type UserBrowserAttachServiceDeps = {
    */
   laneScreenHeldBy?: ((laneId: string) => string | null) | null;
   /**
+   * Saved logins, for the Chromium on a lane's or a scout's own screen. Never
+   * used for the user's own browser. Null when this computer has none.
+   */
+  passwords?: PasswordFillAccess | null;
+  /**
    * The lane whose screen uses this profile directory, or null. A chat that
    * attaches to a lane screen's Chromium by its directory gets the same
    * takeover check as the brain's own attach; callers cannot set the lane.
    */
   laneScreenOfProfile?: ((userDataDir: string) => string | null) | null;
+  /** Desktop Chromium demo engine when attached; falls back to ffmpeg otherwise. */
+  getChromiumDemoEngine?: UserBrowserRecordingDeps["getChromiumDemoEngine"];
+  /** Why the desktop Chromium demo engine is unavailable, if known. */
+  getChromiumUnavailableReason?: UserBrowserRecordingDeps["getChromiumUnavailableReason"];
+  /** Proof ingestion hook for auto-stopped captioned recordings. */
+  ingestArtifacts?: UserBrowserRecordingDeps["ingestArtifacts"];
+  /** Resolves a chat's lane id when filing proof for an auto-stopped recording. */
+  resolveChatLaneId?: UserBrowserRecordingDeps["resolveChatLaneId"];
 };
 
 /** Commands that only read the page; every other routed one changes it. */
@@ -187,10 +217,6 @@ const READ_ONLY_METHODS = new Set<string>([
 
 const ATTACH_CANCELLED_MESSAGE =
   "This attach was cancelled: the chat detached (or attached again) while it waited. This chat stays on DAEX's browser.";
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 /** Schemes an agent may navigate the user's tab to. Never the browser's own settings pages. */
 function navigableUrl(raw: string): string {
@@ -252,8 +278,6 @@ const METHOD_COMMAND_WORDS: Record<string, string> = {
   drag: "drag",
   selectOption: "select-option",
   uploadFile: "upload",
-  startRecording: "record start",
-  stopRecording: "record stop",
   startInspect: "inspect-start",
   stopInspect: "inspect-stop",
   selectPoint: "select",
@@ -265,6 +289,14 @@ export type UserBrowserAttachService = ReturnType<typeof createUserBrowserAttach
 
 export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDeps) {
   const attachments = new Map<string, Attachment>();
+  const recordingController = createUserBrowserRecordingController({
+    projectRoot: deps.projectRoot,
+    logger: deps.logger,
+    getChromiumDemoEngine: deps.getChromiumDemoEngine ?? null,
+    getChromiumUnavailableReason: deps.getChromiumUnavailableReason ?? null,
+    ingestArtifacts: deps.ingestArtifacts ?? null,
+    resolveChatLaneId: deps.resolveChatLaneId ?? null,
+  });
 
   const machine = async (): Promise<string> => {
     try {
@@ -286,6 +318,7 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
   };
 
   const closeAttachment = async (attachment: Attachment): Promise<void> => {
+    recordingController.abortForChat(attachment.chatSessionId);
     if (attachment.idleTimer) clearTimeout(attachment.idleTimer);
     attachment.idleTimer = null;
     try {
@@ -497,7 +530,10 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
     superseded: () => boolean,
     signal: AbortSignal,
   ): Promise<UserBrowserAttachResult> => {
-    const host = await machine();
+    const userDataDir = stringOrNull(input.userDataDir);
+    const laneScreenLaneId = stringOrNull(input.laneScreenLaneId)
+      ?? (userDataDir ? deps.laneScreenOfProfile?.(userDataDir) ?? null : null);
+    const host = laneScreenLaneId ? USER_BROWSER_PRIVATE_SCREEN : await machine();
     const requestedRaw = stringOrNull(input.browser)?.toLowerCase() ?? null;
     if (requestedRaw && !isUserBrowserId(requestedRaw)) {
       throw new UserBrowserAttachError(
@@ -505,7 +541,6 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
       );
     }
     const requested = requestedRaw as UserBrowserId | null;
-    const userDataDir = stringOrNull(input.userDataDir);
     const candidates = discoverUserBrowsers({ browser: requested, userDataDir });
     const debuggable = candidates.filter((entry) => entry.debugging);
     if (!debuggable.length) {
@@ -564,8 +599,7 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
       const attachedAt = nowIso();
       const sessionId = `user-browser-${randomUUID()}`;
       const attachment: Attachment = {
-        laneScreenLaneId: stringOrNull(input.laneScreenLaneId)
-          ?? (userDataDir ? deps.laneScreenOfProfile?.(userDataDir) ?? null : null),
+        laneScreenLaneId,
         chatSessionId,
         browser: chosen.id,
         browserLabel: chosen.label,
@@ -799,34 +833,75 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
   };
 
   /**
-   * The viewport in CSS pixels: the layout metrics, else the page's own
-   * `innerWidth` / `innerHeight`. Never 0×0 — a wheel at the origin scrolls
-   * whatever sits in the corner, not the page.
+   * The top frame for a saved login's fill. The world belongs to the page that
+   * is open now: after a navigation each call fails, so a login never goes
+   * into the page that came after it.
    */
-  const viewportSize = async (attachment: Attachment): Promise<{ width: number; height: number }> => {
-    const positive = (value: unknown): number | null =>
-      typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
-    await ensurePageEnabled(attachment);
-    const metrics = await attachment.page.send<{ cssVisualViewport?: { clientWidth?: number; clientHeight?: number } }>(
-      "Page.getLayoutMetrics",
-    ).catch(() => null);
-    let width = positive(metrics?.cssVisualViewport?.clientWidth);
-    let height = positive(metrics?.cssVisualViewport?.clientHeight);
-    if (width == null || height == null) {
-      const evaluated = await attachment.page.send<{ result?: { value?: unknown } }>("Runtime.evaluate", {
-        expression: "({ width: window.innerWidth, height: window.innerHeight })",
+  const passwordFillPage = async (channel: Pick<CdpCommandChannel, "send">): Promise<PasswordFillPage> => {
+    const tree = await channel.send<{ frameTree?: { frame?: { id?: string } } }>("Page.getFrameTree");
+    const frameId = stringOrNull(tree.frameTree?.frame?.id);
+    const world = frameId
+      ? await channel.send<{ executionContextId?: number }>("Page.createIsolatedWorld", { frameId, worldName: "daex-passwords" })
+      : null;
+    const contextId = world?.executionContextId;
+    if (typeof contextId !== "number") throw new UserBrowserAttachError("DAEX could not read the sign-in page. Reload it and try again.");
+    const evaluate = async (code: string): Promise<unknown> => {
+      const reply = await channel.send<{ result?: { value?: unknown }; exceptionDetails?: unknown }>("Runtime.evaluate", {
+        expression: code,
+        contextId,
         returnByValue: true,
-      }).catch(() => null);
-      const value = isRecord(evaluated?.result?.value) ? evaluated.result.value : {};
-      width = positive(value.width);
-      height = positive(value.height);
-    }
-    if (width == null || height == null) {
+        awaitPromise: true,
+        silent: true,
+      });
+      if (reply.exceptionDetails) throw new UserBrowserAttachError("DAEX could not read the sign-in page. Reload it and try again.");
+      return reply.result?.value ?? null;
+    };
+    const hasKeyboard = async (selector: string, select: boolean): Promise<void> => {
+      const focused = await evaluate(`(() => {
+        const field = document.querySelector(${JSON.stringify(selector)});
+        if (!field) return false;
+        if (${select}) { field.scrollIntoView({ block: "center" }); field.focus(); field.select(); }
+        return document.activeElement === field;
+      })()`);
+      if (focused !== true) throw new UserBrowserAttachError("The sign-in field did not take the keyboard, so DAEX stopped. Observe the page and try again.");
+    };
+    return {
+      url: async () => String(await evaluate("location.href") ?? ""),
+      evaluate,
+      type: async (selector, text, options) => {
+        await hasKeyboard(selector, true);
+        // The field's old text is selected: a delete, or the new text, replaces it.
+        const key = { key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 };
+        await channel.send("Input.dispatchKeyEvent", { type: "keyDown", ...key, commands: ["deleteBackward"] });
+        await channel.send("Input.dispatchKeyEvent", { type: "keyUp", ...key });
+        if (!text) return;
+        await hasKeyboard(selector, false);
+        for (const piece of options?.perCharacter ? [...text] : [text]) {
+          await channel.send("Input.insertText", { text: piece });
+          // A row of one-digit boxes moves the focus after each digit.
+          if (options?.perCharacter) await new Promise((resolve) => setTimeout(resolve, 15));
+        }
+      },
+    };
+  };
+
+  /** `signin` / `signup` in the Chromium on a lane's or a scout's own screen. */
+  const passwordStep = async (attachment: Attachment, action: "signin" | "signup", args: Record<string, unknown>) => {
+    if (!attachment.laneScreenLaneId) {
       throw new UserBrowserAttachError(
-        "Could not read the tab's viewport size to scroll at its center. Pass --x and --y to scroll at a point.",
+        "Saved logins are never typed into the user's own browser. Ask the user to sign in there, or run `daex browser detach` and sign in in DAEX's browser.",
       );
     }
-    return { width, height };
+    const passwords = deps.passwords;
+    if (!passwords) throw new AdeExpectedError("Passwords & Secrets isn't available on this computer.", "user");
+    let signin: PasswordFillResult | null = null;
+    const result = await attachment.actions.agentStep(action, args, async (channel) => {
+      const page = await passwordFillPage(channel);
+      signin = action === "signin"
+        ? await fillSavedLogin(page, passwords, args)
+        : await fillNewLogin(page, passwords, args, (event, data) => deps.logger.warn(event, data));
+    });
+    return { ...result, tabId: attachment.targetId, signin };
   };
 
   const pseudoSession = (attachment: Attachment) => ({
@@ -872,13 +947,15 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
       return attachment.actions.agentFill(typeof args.value === "string" ? args : { ...rest, value });
     },
     clear: (attachment, args) => attachment.actions.agentClear(args),
+    signin: (attachment, args) => passwordStep(attachment, "signin", args),
+    signup: (attachment, args) => passwordStep(attachment, "signup", args),
     dispatchKey: (attachment, args) => attachment.actions.agentPress(args as AppControlAgentPressArgs),
-    scroll: async (attachment, args) => {
-      if (args.x == null || args.y == null) {
-        // No point given: wheel at the middle of the viewport, as a person would.
-        const { width, height } = await viewportSize(attachment);
-        return await attachment.actions.agentScroll({ ...args, x: width / 2, y: height / 2, coordinateSpace: "viewport" });
-      }
+    scroll: async (attachment, input) => {
+      // `browser scroll --down 999999` means "to the bottom", so a long one is cut to the engine's limit, not refused.
+      const within = (px: unknown): number | null =>
+        typeof px === "number" ? Math.max(-APP_CONTROL_SCROLL_MAX_PX, Math.min(APP_CONTROL_SCROLL_MAX_PX, px)) : null;
+      const args: AppControlAgentScrollArgs = { ...input, deltaX: within(input.deltaX), deltaY: within(input.deltaY) };
+      // With no point the engine turns the wheel at the middle of the view, and it refuses half a point.
       return await attachment.actions.agentScroll({ coordinateSpace: "viewport", ...args });
     },
     wait: (attachment, args) => attachment.actions.agentWait(args),
@@ -929,6 +1006,33 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
     listSessions: async (attachment) => ({ sessions: [pseudoSession(attachment)] }),
     // The attachment is the session; `detach` ends it.
     endSession: async (attachment) => ({ session: { ...pseudoSession(attachment), endedAt: null } }),
+    startRecording: async (attachment, args, input) => {
+      const target: UserBrowserRecordingTarget = {
+        chatSessionId: attachment.chatSessionId,
+        targetId: attachment.targetId,
+        url: attachment.url,
+        title: attachment.title,
+        laneScreenLaneId: attachment.laneScreenLaneId,
+        page: attachment.page,
+        ensurePageEnabled: () => ensurePageEnabled(attachment),
+      };
+      return await recordingController.startRecording(target, {
+        ...args,
+        laneId: stringOrNull(input.laneId),
+      });
+    },
+    stopRecording: async (attachment, args) => {
+      const target: UserBrowserRecordingTarget = {
+        chatSessionId: attachment.chatSessionId,
+        targetId: attachment.targetId,
+        url: attachment.url,
+        title: attachment.title,
+        laneScreenLaneId: attachment.laneScreenLaneId,
+        page: attachment.page,
+        ensurePageEnabled: () => ensurePageEnabled(attachment),
+      };
+      return await recordingController.stopRecording(target, args);
+    },
   };
 
   /**
@@ -947,6 +1051,11 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
     }
     const attachment = requireAttachment(chatSessionId);
     const target = targetLabelFor(attachment);
+    if (attachment.laneScreenLaneId && (method === "startHandoff" || method === "waitForHandoff")) {
+      throw new UserBrowserAttachError(
+        "This browser is on your own screen. Hand the screen to the person instead: `daex screen handoff --reason \"<what they must do>\"`.",
+      );
+    }
     const handler = Object.hasOwn(ROUTED_HANDLERS, method) ? ROUTED_HANDLERS[method] : null;
     if (!handler) {
       const word = METHOD_COMMAND_WORDS[method] ?? method;
@@ -959,11 +1068,14 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
       if (held) throw new UserBrowserAttachError(held);
     }
     try {
+      recordingController.noteAction(attachment.chatSessionId, method);
       const result = await handler(attachment, engineArgs(record), record);
       rememberPage(attachment, result);
       return isRecord(result) ? { ...result, userBrowserTarget: target } : result;
     } catch (error) {
       if (attachment.lostReason) requireAttachment(chatSessionId);
+      // Passwords' own answer to the agent: it already names the site.
+      if (error instanceof AdeExpectedError) throw error;
       const message = errorMessage(error).replace(/App Control /g, "");
       throw new UserBrowserAttachError(`${message} (in ${target})`);
     }
@@ -973,6 +1085,7 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
     // An attach still waiting on the browser's prompt sees itself superseded
     // and closes its connection instead of storing it on a disposed service.
     disposed = true;
+    recordingController.dispose();
     for (const chatSessionId of [...pendingAttaches.keys()]) cancelPendingAttach(chatSessionId);
     for (const attachment of attachments.values()) void closeAttachment(attachment);
     attachments.clear();

@@ -2,10 +2,12 @@ name: Deploy Web Surfaces
 
 # Merged = deployed for the web tier. The desktop/iOS release workflow never
 # touches these seven surfaces (hosted web client on Cloudflare Pages + six
-# Workers), which let production drift silently in the past. Push-to-main
-# deploys exactly the surfaces whose code changed; workflow_dispatch deploys
-# everything (manual full reconcile). Secrets are never exposed to fork PRs
-# because this only runs on push to main and manual dispatch.
+# Workers), which let production drift silently in the past. Push-to-main diffs
+# from the last verified successful deploy on main (failing open to all seven
+# surfaces if any intervening run failed, was cancelled mid-run, cancelled a
+# manual reconcile, or cannot be verified); workflow_dispatch deploys everything
+# (manual full reconcile). Secrets are never exposed to fork PRs because this
+# only runs on push to main and manual dispatch.
 #
 # Every Worker or Pages deploy that is safe to repeat runs through
 # scripts/ci/retry-cloudflare.sh (its header says when it retries). A D1
@@ -18,26 +20,55 @@ on:
     branches: [main]
     paths:
       - "apps/web/**"
+      - "scripts/posthog/publicPostHogToken.ts"
+      - "apps/desktop/package.json"
       - "apps/desktop/src/renderer/**"
       - "apps/desktop/src/shared/**"
+      # Desktop and CLI service files that a surface below bundles.
+      - "apps/ade-cli/src/services/builtInBrowser/desktopBridgeMethods.ts"
+      - "apps/desktop/src/main/services/adeActions/actionPolicy.ts"
+      - "apps/desktop/src/main/services/analytics/surveyAnalyticsPolicy.ts"
+      - "apps/desktop/src/main/services/automations/linearAutomationDispatch.ts"
+      - "apps/desktop/src/main/services/bots/botCallRouter.ts"
+      - "apps/desktop/src/main/services/bots/botRegistryWrites.ts"
+      - "apps/desktop/src/main/services/cto/linearAppClient.ts"
+      - "apps/desktop/src/main/services/git/gitTimeouts.ts"
+      - "apps/desktop/src/main/services/github/adeReleaseFeed.ts"
+      - "apps/desktop/src/main/services/github/githubApiVersion.ts"
+      - "apps/desktop/src/main/services/lanes/laneActionTimeouts.ts"
+      - "apps/desktop/src/main/services/usage/localDay.ts"
+      # The web client's build: its dependencies, Vite, the styles, the scene bundle.
+      - "apps/desktop/package-lock.json"
       - "apps/desktop/vite.webclient.config.ts"
       - "apps/desktop/vite.*.ts"
       - "apps/desktop/vite.*.mjs"
+      - "apps/desktop/postcss.config.cjs"
+      - "apps/desktop/tailwind.config.cjs"
+      - "apps/desktop/tailwind.gate.config.cjs"
+      - "apps/desktop/scripts/sceneThreeBundle.mjs"
       - "apps/account-directory/**"
       - "apps/webhook-relay/**"
       - "apps/tunnel-relay/**"
       - "apps/push-relay/**"
       - "apps/password-key-service/**"
+      # Code the Workers share.
+      - "apps/worker-common/**"
       # The Workers' one workspace lockfile (root package.json "workspaces").
       - "package-lock.json"
       - ".github/workflows/deploy-web.yml"
+      - "scripts/ci/resolve-deploy-web-base.mjs"
   workflow_dispatch:
 
 permissions:
   contents: read
+  # To read earlier runs of this workflow, so that concurrency-cancelled or
+  # failed pushes are never skipped and a stale rerun never deploys.
+  actions: read
 
 concurrency:
-  group: deploy-web
+  # Non-main manual dispatches get their own noop group so they can never
+  # displace a pending main deploy from the `deploy-web` queue.
+  group: ${{ github.ref == 'refs/heads/main' && 'deploy-web' || format('deploy-web-noop-{0}', github.run_id) }}
   cancel-in-progress: false
 
 env:
@@ -46,15 +77,17 @@ env:
 
 jobs:
   changes:
+    # Never deploy production surfaces from a manual dispatch on another branch.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
-      website: ${{ steps.filter.outputs.website }}
-      webclient: ${{ steps.filter.outputs.webclient }}
-      account-directory: ${{ steps.filter.outputs.account-directory }}
-      webhook-relay: ${{ steps.filter.outputs.webhook-relay }}
-      tunnel-relay: ${{ steps.filter.outputs.tunnel-relay }}
-      push-relay: ${{ steps.filter.outputs.push-relay }}
-      password-key-service: ${{ steps.filter.outputs.password-key-service }}
+      website: ${{ steps.base.outputs.deploy_all != 'false' || steps.base.outputs.sha == '' || steps.filter.outputs.website == 'true' }}
+      webclient: ${{ steps.base.outputs.deploy_all != 'false' || steps.base.outputs.sha == '' || steps.filter.outputs.webclient == 'true' }}
+      account-directory: ${{ steps.base.outputs.deploy_all != 'false' || steps.base.outputs.sha == '' || steps.filter.outputs.account-directory == 'true' }}
+      webhook-relay: ${{ steps.base.outputs.deploy_all != 'false' || steps.base.outputs.sha == '' || steps.filter.outputs.webhook-relay == 'true' }}
+      tunnel-relay: ${{ steps.base.outputs.deploy_all != 'false' || steps.base.outputs.sha == '' || steps.filter.outputs.tunnel-relay == 'true' }}
+      push-relay: ${{ steps.base.outputs.deploy_all != 'false' || steps.base.outputs.sha == '' || steps.filter.outputs.push-relay == 'true' }}
+      password-key-service: ${{ steps.base.outputs.deploy_all != 'false' || steps.base.outputs.sha == '' || steps.filter.outputs.password-key-service == 'true' }}
       # The Sentry release every deploy in this run reports under.
       sentry-release: ${{ steps.release.outputs.release }}
       sentry-version: ${{ steps.release.outputs.version }}
@@ -66,6 +99,9 @@ jobs:
           # are fetched just for the checked-out tree.
           fetch-depth: 0
           filter: blob:none
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
       - name: Resolve Sentry release
         id: release
         # apps/desktop/package.json's version is never bumped; releases are v*
@@ -77,35 +113,104 @@ jobs:
           [ -n "$version" ] || version="$(node -p "require('./apps/desktop/package.json').version")"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "release=ade@$version" >> "$GITHUB_OUTPUT"
+      - name: Resolve diff base from last successful deploy
+        id: base
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/ci/resolve-deploy-web-base.mjs
       - uses: dorny/paths-filter@v4
         id: filter
+        if: github.event_name != 'workflow_dispatch' && steps.base.outputs.deploy_all == 'false' && steps.base.outputs.sha != ''
         with:
+          base: ${{ steps.base.outputs.sha }}
+          ref: ${{ github.sha }}
+          # A surface's filter lists every file it bundles, and `on.push.paths`
+          # covers every filter. check-repo-invariants.mjs compares both with
+          # imports of each entry point, including the website Vite config.
+          # Add lockfiles and build inputs outside those imports by hand.
           filters: |
-            # The site and its worker import shared code from both apps (plans, plan cards, promo codes,
-            # the free-model list, Gravity attribution, legal links, …) and those import further files,
-            # so any change there redeploys it rather than leave a stale copy live.
+            # The site and its worker share only a subset of the desktop and
+            # directory sources. The repo gate follows transitive imports and
+            # fails on missing paths. Vite's token check is a build input.
             website:
               - "apps/web/**"
-              - "apps/account-directory/src/**"
-              - "apps/desktop/src/shared/**"
+              - "scripts/posthog/publicPostHogToken.ts"
+              # Vite resolves shared modules using each package's metadata.
+              - "apps/account-directory/package.json"
+              - "apps/desktop/package.json"
+              - "apps/account-directory/src/cloud/billingPaths.ts"
+              - "apps/account-directory/src/cloud/contract.ts"
+              - "apps/account-directory/src/cloud/errorCodes.ts"
+              - "apps/account-directory/src/cloud/inviteCode.ts"
+              - "apps/account-directory/src/cloud/plans.ts"
+              - "apps/account-directory/src/cloud/pricingHeader.ts"
+              - "apps/account-directory/src/cloud/upstreamRules.ts"
+              - "apps/desktop/src/shared/TitleWithCode.tsx"
+              - "apps/desktop/src/shared/adeFreeModels.ts"
+              - "apps/desktop/src/shared/brand.ts"
+              - "apps/desktop/src/shared/brandNames.ts"
+              - "apps/desktop/src/shared/expectedError.ts"
+              - "apps/desktop/src/shared/formatting.ts"
+              - "apps/desktop/src/shared/githubAvatar.ts"
+              - "apps/desktop/src/shared/gravityAttribution.ts"
+              - "apps/desktop/src/shared/lead.ts"
+              - "apps/desktop/src/shared/leadAvatarCatalog.ts"
+              - "apps/desktop/src/shared/planCards/**"
+              - "apps/desktop/src/shared/promoReward.ts"
+              - "apps/desktop/src/shared/updateTrack.ts"
+              - "apps/desktop/src/shared/updateVersions.ts"
+              - "apps/desktop/src/shared/upstreamJoin/**"
+              - "apps/desktop/src/shared/upstreamMark.ts"
+              - "apps/desktop/src/shared/workGroups.ts"
+              - "apps/desktop/src/shared/workSort.ts"
               - "package-lock.json"
             webclient:
               - "apps/desktop/src/renderer/**"
               - "apps/desktop/src/shared/**"
+              - "apps/account-directory/src/**"
+              - "apps/ade-cli/src/services/builtInBrowser/desktopBridgeMethods.ts"
+              - "apps/desktop/src/main/services/adeActions/actionPolicy.ts"
+              - "apps/desktop/src/main/services/bots/botCallRouter.ts"
+              - "apps/desktop/src/main/services/bots/botRegistryWrites.ts"
+              - "apps/desktop/src/main/services/git/gitTimeouts.ts"
+              - "apps/desktop/src/main/services/lanes/laneActionTimeouts.ts"
+              - "apps/desktop/src/main/services/usage/localDay.ts"
+              - "apps/desktop/package-lock.json"
               - "apps/desktop/vite.webclient.config.ts"
               - "apps/desktop/vite.*.ts"
               - "apps/desktop/vite.*.mjs"
+              - "apps/desktop/postcss.config.cjs"
+              - "apps/desktop/tailwind.config.cjs"
+              - "apps/desktop/tailwind.gate.config.cjs"
+              - "apps/desktop/scripts/sceneThreeBundle.mjs"
             account-directory:
               - "apps/account-directory/**"
+              - "apps/worker-common/**"
+              - "apps/desktop/src/shared/**"
+              - "apps/desktop/src/main/services/analytics/surveyAnalyticsPolicy.ts"
+              - "apps/desktop/src/main/services/cto/linearAppClient.ts"
+              - "apps/desktop/src/main/services/github/adeReleaseFeed.ts"
+              - "apps/desktop/src/main/services/github/githubApiVersion.ts"
+              - "apps/desktop/src/main/services/usage/localDay.ts"
               - "package-lock.json"
             webhook-relay:
               - "apps/webhook-relay/**"
+              - "apps/worker-common/**"
+              - "apps/desktop/src/shared/automationWebhooks.ts"
+              - "apps/desktop/src/shared/brand.ts"
+              - "apps/desktop/src/shared/chatEventWait.ts"
+              - "apps/desktop/src/shared/guards.ts"
+              - "apps/desktop/src/shared/linearWebSignIn.ts"
+              - "apps/desktop/src/shared/routineEventFilter.ts"
+              - "apps/desktop/src/main/services/automations/linearAutomationDispatch.ts"
               - "package-lock.json"
             tunnel-relay:
               - "apps/tunnel-relay/**"
+              - "apps/worker-common/**"
               - "package-lock.json"
             push-relay:
               - "apps/push-relay/**"
+              - "apps/worker-common/**"
               - "apps/account-directory/src/whereScope.ts"
               - "package-lock.json"
             password-key-service:
@@ -121,6 +226,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+      - uses: ./.github/actions/stop-stale-deploy
       # Wrangler is pinned at the root. The public site has its own lockfile.
       - name: Restore workers node_modules cache
         id: cache_workers
@@ -176,6 +282,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+      - uses: ./.github/actions/stop-stale-deploy
       # The node_modules ci.yml's install job caches for this lockfile pair.
       # Restore only; a miss installs them here.
       - name: Restore core node_modules cache
@@ -225,13 +332,21 @@ jobs:
           echo "::error::deployed bundle did not propagate (built=$built live=$live)"; exit 1
 
   account-directory:
-    needs: [changes, website, password-key-service, push-relay]
+    needs: [changes, website, password-key-service, push-relay, webhook-relay]
     # Its emails show images on daex.dev, and a missing one is cached there as
     # a 404, so the website goes first (a failed one does not hold this back).
     # The directory calls the push relay, so the relay it expects goes live first.
     # A relay deploy with nothing to do does not hold it back; one skipped because
     # the key service failed does.
-    if: ${{ !cancelled() && needs.password-key-service.result != 'failure' && needs.push-relay.result != 'failure' && (needs.changes.outputs.account-directory == 'true' || github.event_name == 'workflow_dispatch') }}
+    # The directory must have PR numbers and Linear issue IDs from the relay
+    # before it acknowledges support for one-shot wake filters.
+    if: >-
+      ${{ !cancelled() && needs.changes.result == 'success' &&
+          needs.password-key-service.result != 'failure' &&
+          needs.push-relay.result != 'failure' &&
+          (needs.webhook-relay.result == 'success' ||
+           (needs.changes.outputs.webhook-relay == 'false' && github.event_name != 'workflow_dispatch')) &&
+          (needs.changes.outputs.account-directory == 'true' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     env:
       SENTRY_RELEASE: ${{ needs.changes.outputs.sentry-release }}
@@ -240,6 +355,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+      - uses: ./.github/actions/stop-stale-deploy
       # The Workers are one npm workspace; restore from ci.yml's cache when warm.
       - name: Restore workers node_modules cache
         id: cache_workers
@@ -288,6 +404,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+      - uses: ./.github/actions/stop-stale-deploy
       - name: Restore workers node_modules cache
         id: cache_workers
         uses: actions/cache/restore@v6
@@ -333,6 +450,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+      - uses: ./.github/actions/stop-stale-deploy
       - name: Restore workers node_modules cache
         id: cache_workers
         uses: actions/cache/restore@v6
@@ -401,6 +519,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+      - uses: ./.github/actions/stop-stale-deploy
       - name: Restore workers node_modules cache
         id: cache_workers
         uses: actions/cache/restore@v6
@@ -421,7 +540,7 @@ jobs:
     needs: [changes, password-key-service]
     # Runs after the key service when both changed; still runs when that job
     # was skipped, never after it failed.
-    if: ${{ !cancelled() && needs.password-key-service.result != 'failure' && (needs.changes.outputs.push-relay == 'true' || github.event_name == 'workflow_dispatch') }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.password-key-service.result != 'failure' && (needs.changes.outputs.push-relay == 'true' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     env:
       SENTRY_RELEASE: ${{ needs.changes.outputs.sentry-release }}
@@ -430,6 +549,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+      - uses: ./.github/actions/stop-stale-deploy
       - name: Restore workers node_modules cache
         id: cache_workers
         uses: actions/cache/restore@v6
@@ -454,7 +574,7 @@ jobs:
           CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
           CLERK_PUBLISHABLE_KEY: ${{ secrets.CLERK_PUBLISHABLE_KEY }}
           ADE_PUSH_RELAY_SECONDARY_SMOKE_USER_ID: ${{ secrets.ADE_PUSH_RELAY_SECONDARY_SMOKE_USER_ID }}
-          # Public project token for PostHog Logs (src/posthogLogs.ts);
+          # Public project token for PostHog Logs (apps/worker-common/src/posthogLogs.ts);
           # scripts/wrangler-deploy.mjs passes it to wrangler.
           POSTHOG_LOGS_TOKEN: ${{ secrets.ADE_POSTHOG_PROJECT_TOKEN }}
         run: cd apps/push-relay && npm run deploy:ci

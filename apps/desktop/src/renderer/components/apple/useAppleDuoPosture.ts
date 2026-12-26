@@ -8,7 +8,8 @@ import {
   type AppleDevicePosture,
   type OpenProjectBinding,
 } from "../../../shared/types";
-import { appleDuoPanelOrientation } from "../../../shared/appleOrientation";
+import { appleDuoPanelOrientation, appleDuoScreenId, isAppleDeviceOrientation } from "../../../shared/appleOrientation";
+import type { VideoFrameMeta } from "../device/videoRecordParser";
 import { appleDuoSameHinge } from "./appleDuo";
 
 /** How long ADE's own fold may sweep before the simulator's reports count again. */
@@ -23,9 +24,25 @@ function logReadFailure(cause: unknown): void {
 }
 
 /** The Duo's inner panel is the one showing (false for every rigid device). */
-export function appleDuoInnerPanelLive(posture: AppleDevicePosture | null | undefined): boolean {
+function appleDuoInnerPanelLive(posture: AppleDevicePosture | null | undefined): boolean {
   return Boolean(posture?.supported && posture.activeScreenId === APPLE_DUO_INNER_SCREEN_ID);
 }
+
+/** The panel on screen: the frame says it first, and the posture for a host that does not stamp frames. */
+export function appleDuoScreenOn(
+  posture: AppleDevicePosture | null | undefined,
+  frame: VideoFrameMeta | null | undefined,
+): number | null {
+  return frame?.screenId ?? posture?.activeScreenId ?? null;
+}
+
+/** The orientation that a frame stamped with this many clockwise quarter turns is drawn in. */
+const FRAME_TURN_ORIENTATION: Record<VideoFrameMeta["quarterTurns"], AppleDeviceOrientation> = {
+  0: "portrait",
+  1: "landscape-left",
+  2: "portrait-upside-down",
+  3: "landscape-right",
+};
 
 /**
  * How a stage should draw the stream for a device held at `orientation`, given
@@ -33,11 +50,20 @@ export function appleDuoInnerPanelLive(posture: AppleDevicePosture | null | unde
  * framebuffer, for either panel and whatever the app on it decided; that is
  * drawn as reported; without the report, the inner panel is drawn a quarter
  * turn on (`appleDuoPanelOrientation`).
+ *
+ * The frame's own stamp wins over all of that: the posture arrives beside the
+ * video, before or after the frames of the panel it is about, and drawn from it
+ * a fold showed a few frames on their side. Only for a phone that folds: the
+ * helper stamps a rigid one as upright however it is held.
  */
 export function appleDuoDisplayOrientation(
   orientation: AppleDeviceOrientation,
   posture: AppleDevicePosture | null | undefined,
+  frame?: VideoFrameMeta | null,
 ): AppleDeviceOrientation {
+  if (frame && (posture?.supported || frame.screenId === APPLE_DUO_INNER_SCREEN_ID)) {
+    return FRAME_TURN_ORIENTATION[frame.quarterTurns];
+  }
   if (posture?.supported && posture.displayOrientation) return posture.displayOrientation;
   return appleDuoPanelOrientation(orientation, appleDuoInnerPanelLive(posture));
 }
@@ -91,6 +117,17 @@ export function useAppleDuoPosture({
     if (next.angle !== null) onAngleRef.current?.(next.angle);
   }, []);
 
+  /** A hinge angle the simulator reported by itself. */
+  const followAngle = useCallback((angle: number | null) => {
+    if (angle === null) return;
+    const fold = foldTargetRef.current;
+    if (fold) {
+      if (Date.now() < fold.until && !appleDuoSameHinge(angle, fold.angle)) return;
+      foldTargetRef.current = null;
+    }
+    onAngleRef.current?.(angle);
+  }, []);
+
   useEffect(() => {
     if (!enabled || !deviceUdid) {
       setPosture(null);
@@ -115,21 +152,14 @@ export function useAppleDuoPosture({
     const unsubscribe = window.ade.iosSimulator.onEvent((event) => {
       if (event.type !== "apple.device.posture" || event.udid !== deviceUdid) return;
       setPosture(event.posture);
-      const angle = event.posture.angle;
-      if (angle === null) return;
-      const fold = foldTargetRef.current;
-      if (fold) {
-        if (Date.now() < fold.until && !appleDuoSameHinge(angle, fold.angle)) return;
-        foldTargetRef.current = null;
-      }
-      onAngleRef.current?.(angle);
+      followAngle(event.posture.angle);
     }, runtimePinRef.current);
     return () => {
       cancelled = true;
       if (retry) clearTimeout(retry);
       unsubscribe?.();
     };
-  }, [enabled, deviceUdid, pinKey, runtimePinRef, showRead]);
+  }, [enabled, deviceUdid, followAngle, pinKey, runtimePinRef, showRead]);
 
   /** Fold the real simulator to a preset or an angle; its own posture settles the view. */
   const sendPosture = useCallback((target: { pose?: AppleDevicePose; angle?: number }) => {
@@ -170,5 +200,28 @@ export function useAppleDuoPosture({
   /** A posture read elsewhere (a rotate's answer), shown until the next event. */
   const showPosture = useCallback((next: AppleDevicePosture) => setPosture(next), []);
 
-  return { posture, sendPosture, sendAngleSoon, showPosture };
+  const enabledRef = useRef(enabled);
+  enabledRef.current = enabled;
+  /**
+   * The posture as the relay notes it on the video's socket. The web client
+   * hears no simulator events, so this is how a fold made elsewhere reaches it.
+   */
+  const showNote = useCallback((note: Record<string, unknown>) => {
+    if (note.t !== "posture" || !enabledRef.current) return;
+    const angle = typeof note.angle === "number" ? note.angle : null;
+    setPosture((current) => ({
+      // How the phone is held is not in the note.
+      orientation: current?.orientation ?? null,
+      supported: true,
+      angle,
+      tableMode: typeof note.tableMode === "boolean" ? note.tableMode : null,
+      activeScreenId: appleDuoScreenId(note.screen),
+      displayOrientation: typeof note.displayOrientation === "string" && isAppleDeviceOrientation(note.displayOrientation)
+        ? note.displayOrientation
+        : null,
+    }));
+    followAngle(angle);
+  }, [followAngle]);
+
+  return { posture, sendPosture, sendAngleSoon, showPosture, showNote };
 }

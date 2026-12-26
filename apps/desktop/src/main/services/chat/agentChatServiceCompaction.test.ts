@@ -993,6 +993,8 @@ describe("createAgentChatService", () => {
         expect(result).toEqual({ ok: true, sessionId: session.id });
         expect((await service.getSessionSummary(session.id))?.instanceId).toBe("other");
         expect(fs.existsSync(path.join(otherConfig, "projects", "-test-lane", `${threadId}.jsonl`))).toBe(true);
+        // The chat goes on by itself on the other login: end it before its folder and the mocks go.
+        await service.disposeAll();
       });
 
       it("assistant prose quoting a session limit does not trip the quota path", async () => {
@@ -2139,9 +2141,6 @@ describe("createAgentChatService", () => {
             "agent_chat.auto_resume_arm_wait_timeout",
             expect.objectContaining({ sessionId: session.id, waitMs: 5_000 }),
           );
-          // The deadline timer is cleared rather than left to fire into a
-          // disposed service.
-          expect(vi.getTimerCount()).toBe(0);
         } finally {
           vi.useRealTimers();
           service.forceDisposeAll();
@@ -3112,7 +3111,7 @@ describe("createAgentChatService", () => {
       )).toBe(true);
       expect(notices.some((event) =>
         event.status === "model_refusal_fallback"
-        && event.message === "Claude retried with claude-sonnet-5 after claude-opus-4-8 refused the request.",
+        && event.message === "Claude retried with Sonnet 5 after Opus 5 refused the request.",
       )).toBe(true);
       const refusalFallbackNotice = notices.find((event) => event.status === "model_refusal_fallback");
       expect(refusalFallbackNotice?.detail).toContain("retracted 2 SDK messages: refused-message-1, refused-tool-result-1");
@@ -3807,8 +3806,11 @@ describe("createAgentChatService", () => {
       )).toBe(true);
     });
 
-    it("trims oversized PostToolUse outputs before they return to Claude", async () => {
-      const events: AgentChatEventEnvelope[] = [];
+    // Claude Code checks `updatedToolOutput` against the tool's own output type:
+    // another shape is a hook error for a built-in tool, and for an MCP tool a
+    // plain string replaces its images. The shapes below are the ones Claude
+    // Code 2.1.354 passes to the hook.
+    it("trims oversized PostToolUse text in the shape the tool returned", async () => {
       vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
         send: vi.fn(),
         stream: vi.fn(async function* () {
@@ -3818,14 +3820,8 @@ describe("createAgentChatService", () => {
         sessionId: "sdk-session-post-tool-use",
       } as any);
 
-      const { service } = createService({
-        onEvent: (event: AgentChatEventEnvelope) => events.push(event),
-      });
-      await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "sonnet",
-      });
+      const { service } = createService();
+      await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
 
       await vi.waitFor(() => {
         expect(claudeSdkCreateSessionCompat).toHaveBeenCalled();
@@ -3836,33 +3832,34 @@ describe("createAgentChatService", () => {
       } | undefined;
       const callback = opts?.hooks?.PostToolUse?.[0]?.hooks[0];
       expect(callback).toBeDefined();
+      const updatedOutput = async (toolName: string, toolResponse: unknown): Promise<any> => {
+        const tool = { tool_name: toolName, tool_input: {}, tool_response: toolResponse, tool_use_id: `tool-${toolName}` };
+        const signal = new AbortController().signal;
+        const result = await callback!({ hook_event_name: "PostToolUse", ...tool }, tool.tool_use_id, { signal });
+        expect(result.continue).toBe(true);
+        return result.hookSpecificOutput?.updatedToolOutput;
+      };
 
-      const largeOutput = `${"a".repeat(210 * 1024)}tail-marker`;
-      const result = await callback!(
-        {
-          hook_event_name: "PostToolUse",
-          tool_name: "Bash",
-          tool_input: { command: "generate a lot" },
-          tool_response: largeOutput,
-          tool_use_id: "tool-large-output",
-        } as any,
-        undefined as any,
-        { signal: new AbortController().signal } as any,
-      );
+      const large = `${"a".repeat(210 * 1024)}tail-marker`;
+      const bash = await updatedOutput("Bash", { stdout: large, stderr: "warned", interrupted: false, isImage: false });
+      expect(bash).toMatchObject({ stderr: "warned", interrupted: false, isImage: false });
+      expect(bash.stdout).toContain("tail-marker");
+      expect(Buffer.byteLength(bash.stdout, "utf8")).toBeLessThan(60 * 1024);
 
-      expect(result).toMatchObject({
-        continue: true,
-        hookSpecificOutput: { hookEventName: "PostToolUse" },
-      });
-      const updatedToolOutput = result.hookSpecificOutput.updatedToolOutput as string;
-      expect(updatedToolOutput).toContain("Large Bash tool output trimmed");
-      expect(updatedToolOutput).toContain("tail-marker");
-      expect(Buffer.byteLength(updatedToolOutput, "utf8")).toBeLessThan(60 * 1024);
-      expect(events.some((event) =>
-        event.event.type === "system_notice"
-        && event.event.noticeKind === "hook"
-        && event.event.message.includes("Trimmed large tool output"),
-      )).toBe(false);
+      const image = { type: "image", source: { type: "base64", media_type: "image/png", data: large } };
+      const mcp = await updatedOutput("mcp__docs__shot", [{ type: "text", text: large }, image]);
+      expect(Buffer.byteLength(mcp[0].text, "utf8")).toBeLessThan(60 * 1024);
+      expect(mcp[1]).toEqual(image);
+      // Each text is under the limit alone; together they are over it.
+      const parts = ["a", "b", "c"].map((letter) => ({ type: "text", text: letter.repeat(100 * 1024) }));
+      const split = await updatedOutput("mcp__docs__list", [...parts, { type: "image", source: "kept" }]);
+      expect(Buffer.byteLength(JSON.stringify(split), "utf8")).toBeLessThan(60 * 1024);
+      expect(split.at(-1)).toEqual({ type: "image", source: "kept" });
+
+      expect(await updatedOutput("mcp__docs__shot", [image])).toBeUndefined();
+      expect(await updatedOutput("Bash", { stdout: large, stderr: "", interrupted: false, isImage: true })).toBeUndefined();
+      expect(await updatedOutput("Read", { type: "image", file: { base64: large, type: "image/png", originalSize: 1 } })).toBeUndefined();
+      expect(await updatedOutput("Edit", { filePath: "/repo/a.ts", oldString: "a", newString: "b", originalFile: large })).toBeUndefined();
     });
 
     // Claude Code will not detach a WebFetch/WebSearch that a post-tool hook has

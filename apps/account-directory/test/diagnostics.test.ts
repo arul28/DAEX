@@ -11,13 +11,13 @@ import {
   type DiagnosticsEnv,
 } from "../src/diagnostics";
 import worker from "../src/index";
-import { FakeD1Database } from "./fakeD1";
+import { DirectoryD1 } from "./directoryD1";
 import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "./jwks";
 
 const UPLOAD_URL = "https://directory.test/diagnostics/upload";
 
 /**
- * Fake R2, in the same spirit as the fake D1 in `./fakeD1`: enough of
+ * Fake R2: enough of
  * the real surface to hold the contract (prefix listing, custom metadata,
  * stored bytes) and nothing else, so a test failure points at the route rather
  * than at the fake.
@@ -82,9 +82,9 @@ class FakeR2Bucket {
  */
 function makeEnv(
   overrides: Partial<DiagnosticsEnv> = {},
-): DiagnosticsEnv & { DIAGNOSTICS: FakeR2Bucket; DB: FakeD1Database } {
+): DiagnosticsEnv & { DIAGNOSTICS: FakeR2Bucket; DB: DirectoryD1 } {
   return {
-    DB: new FakeD1Database(),
+    DB: new DirectoryD1(),
     CLERK_JWKS_URL: jwksEndpoint(),
     CLERK_ISSUER: ISSUER,
     CLERK_OAUTH_CLIENT_ID: OAUTH_CLIENT_ID,
@@ -94,11 +94,11 @@ function makeEnv(
     // its own tests with a faked fetch.
     MODEL_REGISTRY_REFRESH: "0",
     ...overrides,
-  } as unknown as DiagnosticsEnv & { DIAGNOSTICS: FakeR2Bucket; DB: FakeD1Database };
+  } as unknown as DiagnosticsEnv & { DIAGNOSTICS: FakeR2Bucket; DB: DirectoryD1 };
 }
 
 /** How much of today's fleet budget the route has claimed. */
-function spentBudget(env: { DB: FakeD1Database }, dayKey = FIXED_DAY_KEY): number {
+function spentBudget(env: { DB: DirectoryD1 }, dayKey = FIXED_DAY_KEY): number {
   return env.DB.diagnosticsUploadDays.get(dayKey) ?? 0;
 }
 
@@ -928,8 +928,8 @@ describe("diagnostics upload route", () => {
 });
 
 describe("diagnostics budget sweep", () => {
-  function seedDays(env: { DB: FakeD1Database }, days: Record<string, number>): void {
-    for (const [day, count] of Object.entries(days)) env.DB.diagnosticsUploadDays.set(day, count);
+  function seedDays(env: { DB: DirectoryD1 }, days: Record<string, number>): void {
+    for (const [day, count] of Object.entries(days)) env.DB.insert("diagnostics_upload_days", { day, count });
   }
 
   function dayOffset(days: number): string {

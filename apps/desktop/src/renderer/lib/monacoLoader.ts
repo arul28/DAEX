@@ -1,13 +1,23 @@
 import type * as Monaco from "monaco-editor";
+import { captureError } from "../../shared/sentry/capture";
 import { isInParkedSurface, observeSurfaceUnparked } from "./parkedSurface";
+import { retryableLoad } from "./retryableLoad";
+import { attachWorkerErrorHandlers } from "./workerErrors";
 
-/**
- * Lazy Monaco loader with worker wiring, shared by the v2 code editor and any
- * other Monaco surface. Mirrors the proven worker setup used elsewhere in the
- * app so language services (TS/JS) and the editor worker resolve correctly under
- * Vite + Electron CSP (workers are `'self'` / blob).
- */
-let monacoInit: Promise<typeof Monaco> | null = null;
+const reportedMonacoWorkerErrors = new Set<string>();
+
+function attachMonacoWorkerErrorHandlers(worker: Worker, label: string): Worker {
+  return attachWorkerErrorHandlers(worker, `Monaco ${label} worker`, (error) => {
+    if (reportedMonacoWorkerErrors.has(label)) return;
+    reportedMonacoWorkerErrors.add(label);
+    captureError(error, {
+      fingerprint: ["monaco", "worker_error", label],
+      tags: { area: "monaco", worker_label: label },
+      level: "warning",
+      handled: true,
+    });
+  });
+}
 
 /**
  * The worker for each Monaco language label. CSS, JSON and HTML run their
@@ -16,43 +26,53 @@ let monacoInit: Promise<typeof Monaco> | null = null;
  * imported only when a model of that language first needs it.
  */
 async function createMonacoWorker(label: string): Promise<Worker> {
+  let worker: Worker;
   switch (label) {
     case "typescript":
     case "javascript":
-      return new (await import("monaco-editor/esm/vs/language/typescript/ts.worker?worker")).default();
+      worker = new (await import("monaco-editor/esm/vs/language/typescript/ts.worker?worker")).default();
+      break;
     case "css":
     case "scss":
     case "less":
-      return new (await import("monaco-editor/esm/vs/language/css/css.worker?worker")).default();
+      worker = new (await import("monaco-editor/esm/vs/language/css/css.worker?worker")).default();
+      break;
     case "json":
-      return new (await import("monaco-editor/esm/vs/language/json/json.worker?worker")).default();
+      worker = new (await import("monaco-editor/esm/vs/language/json/json.worker?worker")).default();
+      break;
     case "html":
     case "handlebars":
     case "razor":
-      return new (await import("monaco-editor/esm/vs/language/html/html.worker?worker")).default();
+      worker = new (await import("monaco-editor/esm/vs/language/html/html.worker?worker")).default();
+      break;
     default:
-      return new (await import("monaco-editor/esm/vs/editor/editor.worker?worker")).default();
+      worker = new (await import("monaco-editor/esm/vs/editor/editor.worker?worker")).default();
+      break;
   }
+  return attachMonacoWorkerErrorHandlers(worker, label);
 }
 
-export async function loadMonaco(): Promise<typeof Monaco> {
-  if (!monacoInit) {
-    monacoInit = (async () => {
-      const globalAny = globalThis as typeof globalThis & {
-        MonacoEnvironment?: { getWorker?: (workerId: string, label: string) => Promise<Worker> | Worker };
-      };
-      const existing = globalAny.MonacoEnvironment;
-      globalAny.MonacoEnvironment = {
-        ...existing,
-        getWorker: existing?.getWorker ?? ((_workerId: string, label: string) => createMonacoWorker(label)),
-      };
-      const monaco = await import("monaco-editor");
-      defineAdeThemes(monaco);
-      return monaco;
-    })();
-  }
-  return monacoInit;
-}
+/**
+ * Lazy Monaco loader with worker wiring, shared by the v2 code editor and any
+ * other Monaco surface. Mirrors the proven worker setup used elsewhere in the
+ * app so language services (TS/JS) and the editor worker resolve correctly under
+ * Vite + Electron CSP (workers are `'self'` / blob). A failed chunk load is not
+ * kept: the next editor tries again rather than every editor staying blank
+ * until a restart.
+ */
+export const loadMonaco = retryableLoad(async (): Promise<typeof Monaco> => {
+  const globalAny = globalThis as typeof globalThis & {
+    MonacoEnvironment?: { getWorker?: (workerId: string, label: string) => Promise<Worker> | Worker };
+  };
+  const existing = globalAny.MonacoEnvironment;
+  globalAny.MonacoEnvironment = {
+    ...existing,
+    getWorker: existing?.getWorker ?? ((_workerId: string, label: string) => createMonacoWorker(label)),
+  };
+  const monaco = await import("monaco-editor");
+  defineAdeThemes(monaco);
+  return monaco;
+}).get;
 
 /**
  * The editor's surface, in the app's own colour rather than Monaco's.

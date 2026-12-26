@@ -38,6 +38,19 @@ export function foldsCase(platform: ContainmentPlatform): boolean {
 }
 
 /**
+ * `value` without Windows' extended-length prefix: `\\?\C:\x` is `C:\x`,
+ * and `\\?\UNC\server\share` is `\\server\share`, with either separator. By
+ * shape alone: a caller that holds a POSIX path (where `\\?\` is a legal name)
+ * uses `stripExtendedLengthPrefix`, which asks for the platform. Any other
+ * device path (`\\?\Volume{…}`) has no plain spelling and stays as it is.
+ */
+export function withoutExtendedLengthPrefix(value: string): string {
+  return value
+    .replace(/^[\\/]{2}\?[\\/]UNC[\\/]/i, "\\\\")
+    .replace(/^[\\/]{2}\?[\\/](?=[A-Za-z]:)/, "");
+}
+
+/**
  * The path rules a path's own spelling implies, for a path that may belong to
  * another machine: `win32` for a drive letter (`C:`, `C:\x`, `C:/x`) or a UNC
  * root (`\\server\share`, `//server/share`), `posix` for anything else. Only

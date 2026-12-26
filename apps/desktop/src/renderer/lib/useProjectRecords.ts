@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useAccountProjectList } from "../state/accountProjectListStore";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { logRendererDebugEvent } from "./debugLog";
 import { isAdeAvailable } from "./adeAvailability";
 
@@ -8,6 +9,9 @@ import {
   PROJECT_RECORD_ICON_KEY,
   PROJECT_RECORD_NAME_KEY,
 } from "../../shared/projectRecord";
+import { isAdeCloudBinding } from "../../shared/adeCloud/binding";
+import { basenameCrossPlatform } from "../../shared/pathDisplay";
+import type { OpenProjectBinding } from "../../shared/types";
 import type { ProjectDisplayNames } from "../../shared/types/projectDisplayName";
 
 /** Window event a display-name change fires, so every surface that shows names reads them again. */
@@ -15,6 +19,18 @@ export const PROJECT_DISPLAY_NAME_CHANGED_EVENT = "ade:project-display-name-chan
 
 export function announceProjectDisplayNameChanged(): void {
   window.dispatchEvent(new Event(PROJECT_DISPLAY_NAME_CHANGED_EVENT));
+}
+
+/**
+ * What a project shows once its display name is removed: its folder's name, or
+ * the repository's for a DAEX Cloud tab, whose `rootPath` names no folder.
+ */
+export function unnamedProjectName(
+  rootPath: string | null | undefined,
+  binding: OpenProjectBinding | null | undefined,
+): string | null {
+  const from = isAdeCloudBinding(binding) ? binding.gitOriginUrl?.replace(/\.git$/u, "") : rootPath;
+  return basenameCrossPlatform(from ?? "") || null;
 }
 
 export type ProjectRecordNames = {
@@ -74,7 +90,15 @@ export function useProjectRecords(
   onIconChanged: ((scope: string) => void) | null,
   roots: readonly string[] = [],
 ): ProjectRecordNames {
-  const scopesKey = [...new Set(scopes)].sort().join("\n");
+  const { projects } = useAccountProjectList();
+  const linked = useMemo(() => {
+    const result = new Map<string, typeof projects[number]>();
+    for (const project of projects) {
+      for (const key of [project.id, project.repoKey, ...project.aliases]) result.set(key, project);
+    }
+    return result;
+  }, [projects]);
+  const scopesKey = [...new Set(scopes)].filter((scope) => !linked.has(scope)).sort().join("\n");
   const rootsKey = [...new Set(roots)].sort().join("\n");
   const [names, setNames] = useState<ProjectRecordNames>(EMPTY);
   const onIconChangedRef = useRef(onIconChanged);
@@ -171,5 +195,18 @@ export function useProjectRecords(
     };
   }, [scopesKey, rootsKey, watchIcons]);
 
-  return names;
+  return useMemo(() => {
+    if (!linked.size) return names;
+    const byScope = new Map(names.byScope);
+    const iconsByScope = new Map(names.iconsByScope);
+    const clearedIcons = new Set(names.clearedIcons);
+    for (const [scope, project] of linked) {
+      byScope.set(scope, project.displayName ?? project.name);
+      if (project.iconDataUrl) iconsByScope.set(scope, project.iconDataUrl);
+      else iconsByScope.delete(scope);
+      if (project.iconSource === "none") clearedIcons.add(scope);
+      else clearedIcons.delete(scope);
+    }
+    return { ...names, byScope, iconsByScope, clearedIcons };
+  }, [names, linked]);
 }

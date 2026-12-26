@@ -12,6 +12,7 @@ import {
   Bell,
   BellSlash,
   GearSix,
+  ChatCircle,
   Check,
   CheckCircle,
   ClockCountdown,
@@ -27,17 +28,24 @@ import {
   Prohibit,
   PushPin,
   PushPinSlash,
+  Plus,
+  Robot,
+  SlidersHorizontal,
   Sparkle,
   SquaresFour,
   Stack,
   Stop,
-  Plus,
+  SunHorizon,
+  UserCircleMinus,
   X,
   Tag,
+  TerminalWindow,
   TextT,
   Trash,
   ArrowClockwise,
   ArrowSquareOut,
+  Eye,
+  EyeSlash,
 } from "@phosphor-icons/react";
 import { navigateToSpawnedChat } from "../chat/spawnNavigation";
 import { usePopoutAction } from "../popout/popoutChats";
@@ -56,6 +64,7 @@ import { isTrackedAgentCliToolType } from "../../../shared/types/sessions";
 import { sessionStatusChangeModel, type SessionStatusOption } from "../../lib/sessionStatusChange";
 import { useClampedFixedPosition } from "../../hooks/useClampedFixedPosition";
 import { cursorOwnsSessionName, isChatToolType, primarySessionLabel } from "../../lib/sessions";
+import { isLiveChatToolType } from "../../../shared/sessionSpawnNesting";
 import { sessionCanonicalUiState, sessionIsMidFlight } from "../../lib/terminalAttention";
 import { useSessionMetadataGenerating } from "../../state/sessionMetadataGeneratingStore";
 import { useChatLaunchRowState } from "../../state/chatLaunchStore";
@@ -81,13 +90,16 @@ import {
   MenuSeparator,
   MenuSubmenu,
 } from "../ui/MenuSubmenu";
+import { resolveOpenInTarget } from "../../../shared/editorTargets";
+import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
+import { useRemoteTargetState } from "../../state/projectMachines";
+import { OpenInSubmenu } from "../ui/OpenInSubmenu";
 import { LaneActionsSubmenu } from "./LaneActionsSubmenu";
+import { useCloudLaneMenu } from "../cloudLane/useCloudLaneMenu";
 import { WorkGroupGlyph } from "./WorkGroupUi";
 import { sameWorkGroup, type SessionWorkGroup } from "../../../shared/workGroups";
 import { useSessionNotificationMute } from "../activity/useSessionNotificationMute";
 import { WorkManageLaneDialogHost } from "./WorkManageLaneDialogHost";
-import { OpenInSubmenu } from "../ui/OpenInSubmenu";
-import type { OpenInTarget } from "../../../shared/editorTargets";
 import {
   automationRulesReadable,
   removeAutomationRules,
@@ -95,7 +107,9 @@ import {
   restartAgentSession,
   archiveAgentCliSession,
   handoffAgentCliSession,
+  runOnAwakeComputer,
   setChatSpawnKind,
+  settleSession,
   snoozeSessionForDuration,
   unsettleSession,
   wakeSessionNow,
@@ -111,6 +125,12 @@ import { CrossMachineMoveSubmenu } from "./CrossMachineMoveSubmenu";
 import { FallbackChainEditor } from "../chat/fallbackChain/FallbackChainEditor";
 import { fallbackChainUnsupportedReason } from "../../../shared/chatFallbackChain";
 import { isImeComposing } from "../../lib/imeComposition";
+import { usePageKeydown } from "../app/usePageKeydown";
+import {
+  setLeadBackgroundActivityShown,
+  useEffectiveSessionLead,
+  useLeadBackgroundActivityShown,
+} from "../leads/leadApi";
 
 const SESSION_METADATA_GENERATION_ACTIONS: ReadonlyArray<{
   label: string;
@@ -132,60 +152,38 @@ const SESSION_METADATA_GENERATION_ACTIONS: ReadonlyArray<{
   },
 ];
 
-/**
- * Carried only by a row whose lane renders WITHOUT a divider (the singleton
- * form). That row is the lane's only visible surface, so right-clicking it is
- * the only gesture left that could reach lane management — without this the
- * whole lane menu (rename, pin, colour, manage, delete) is unreachable for a
- * one-chat lane.
- *
- * The lane's actions render as a hover submenu built from the SAME item
- * definitions and the SAME action wiring the lane divider's own menu uses
- * (`buildLaneMenuGroups` + `useLaneMenuActions`), so the two surfaces cannot
- * drift. A foreign singleton passes its lane + binding in; `open` survives as
- * the escape hatch only when that lane still cannot be resolved.
- */
+/** Every resolved session lane shares the divider's menu and action wiring. */
 export type SessionContextMenuLaneActions = {
-  laneId: string;
-  laneName: string;
-  /** Opens the real lane context menu, anchored where the session menu opened. */
-  open: (position: { x: number; y: number }) => void;
-  /**
-   * The lane this row stands for. Required for a foreign singleton: that lane
-   * is not in the local store, and without it the submenu used to collapse to
-   * "Open lane menu…".
-   */
-  lane?: LaneSummary | null;
-  binding?: OpenProjectBinding | null;
-  machineId?: string | null;
+  lane: LaneSummary;
   onToggleWorkPin?: (laneId: string) => void;
   workPinnedLaneIds?: string[];
-  workPinLaneId?: string;
 };
 
-export type SessionContextMenuOpenIn = OpenInTarget;
-
-export type SessionContextMenuState = {
-  session: TerminalSessionSummary;
+export type SessionContextMenuExtras = {
   binding?: OpenProjectBinding | null;
   machineName?: string | null;
   /** Owning foreign machine slot id when opened from another machine's slice. */
   machineId?: string | null;
-  openIn?: SessionContextMenuOpenIn | null;
   laneType?: LaneType | null;
+  fallbackWorktreePath?: string | null;
   /** Why the board files this row under Waiting, when the opening surface knows it. */
   waitingReason?: WorkBoardWaitingReason | null;
   /**
-   * Present when the row's machine cannot take live mutations right now
-   * (asleep, reconnecting, unavailable, or deleting its lane). The menu still
-   * opens with safe local actions (Copy session ID, Copy deep link, Pin, Open in web).
+   * Present when nothing can change the row right now (its machine is
+   * reconnecting or unavailable, or its lane is being deleted). The menu still
+   * opens with safe local actions (Copy session ID, Copy deep link, Open in web).
+   * A resting DAEX Cloud computer is not one: its rows have their own full menu.
    */
   readOnlyReason?: string | null;
-  /** Present only for a singleton lane's card (see the type above). */
+  /** Absent for an archived, missing or unroutable lane. */
   laneActions?: SessionContextMenuLaneActions | null;
+};
+
+export type SessionContextMenuState = (SessionContextMenuExtras & {
+  session: TerminalSessionSummary;
   x: number;
   y: number;
-} | null;
+}) | null;
 
 type SessionContextMenuProps = {
   menu: SessionContextMenuState;
@@ -285,6 +283,21 @@ type SessionContextMenuProps = {
   /** Session ids currently in any work grid (drives the "Remove from grid" item). */
   gridSessionIds?: string[];
   onRemoveFromGrid?: (session: TerminalSessionSummary) => void;
+  /** Lead actions: promote normal live chats, or customize/demote/save-as-scout/delete Leads. */
+  onPromoteToLead?: (session: TerminalSessionSummary, binding?: OpenProjectBinding | null) => void;
+  onCustomizeLead?: (
+    session: TerminalSessionSummary,
+    anchor: { x: number; y: number },
+    binding?: OpenProjectBinding | null,
+  ) => void;
+  onDemoteFromLead?: (session: TerminalSessionSummary, binding?: OpenProjectBinding | null) => void;
+  onSaveLeadAsScout?: (
+    session: TerminalSessionSummary,
+    binding?: OpenProjectBinding | null,
+    machineName?: string | null,
+    machineId?: string | null,
+  ) => void;
+  onDeleteLead?: (session: TerminalSessionSummary, binding?: OpenProjectBinding | null) => void;
 };
 
 /**
@@ -377,6 +390,11 @@ function SessionContextMenuPanel({
   pinnedSessionIds,
   gridSessionIds,
   onRemoveFromGrid,
+  onPromoteToLead,
+  onCustomizeLead,
+  onDemoteFromLead,
+  onSaveLeadAsScout,
+  onDeleteLead,
   onManageLane,
   onOpenAutoHandoff,
   onOpenFallbackChain,
@@ -414,17 +432,34 @@ function SessionContextMenuPanel({
     session,
     binding = null,
     laneActions = null,
-    openIn = null,
     laneType = null,
-    readOnlyReason = null,
+    machineId,
     x,
     y,
   } = menu;
   const notificationMute = useSessionNotificationMute(session.id);
+  const cloud = useCloudLaneMenu({ laneId: session.laneId, laneName: session.laneName, pin: binding, onClose });
+  // Header and grid rows can outlive their union slice. Check the session's
+  // own connection even then. Resting Cloud actions run on the account.
+  const remote = binding?.kind === "remote" && !isAdeCloudBinding(binding) ? binding : null;
+  const targetState = useRemoteTargetState(remote?.targetId ?? null);
+  const readOnlyReason = menu.readOnlyReason ?? (
+    remote && targetState === "offline" && !cloud?.rest
+      ? `${remote.runtimeName || "The machine"} is unavailable`
+      : null
+  );
   const { ref: menuRef, position: clampedPosition } = useClampedFixedPosition(
     { x, y },
-    `${renaming || tagging}:${notificationMute.available}`,
+    `${renaming}:${notificationMute.available}:${readOnlyReason ?? ""}:${cloud?.rest ?? ""}:${cloud?.wake?.key ?? ""}`,
   );
+
+  // Nested panels consume Escape first. Once back on a session row it
+  // dismisses the outer menu and the surface restores the previous focus.
+  usePageKeydown((event) => {
+    if (event.key !== "Escape" || event.defaultPrevented || isImeComposing(event)) return;
+    event.preventDefault();
+    onClose();
+  });
 
   // Reset inline edit state when the target menu changes.
   useEffect(() => {
@@ -442,9 +477,26 @@ function SessionContextMenuPanel({
     }
   }, [renaming, tagging]);
 
-  const menuPosition = clampedPosition ?? { left: x, top: y };
+  // Measure at the menu's natural width even at the right edge. The viewport
+  // portal keeps tall lane submenus above the Work title bar.
+  const surfaceProps = {
+    menuRef,
+    role: "menu" as const,
+    label: "Session actions",
+    left: clampedPosition?.left ?? x,
+    top: clampedPosition?.top ?? y,
+    positioned: Boolean(clampedPosition),
+    onClose,
+    portal: true,
+    className: "w-max min-w-[180px] max-w-[calc(100vw_/_var(--ade-web-zoom-factor,1)_-_16px)] max-h-[calc(100vh_/_var(--ade-web-zoom-factor,1)_-_16px)] overflow-y-auto",
+  };
   const isRunning = session.status === "running";
   const isChat = isChatToolType(session.toolType);
+  // A T3 Code copy archives and deletes like a chat, but no agent runs behind it.
+  const isLiveChat = isLiveChatToolType(session.toolType);
+  const effectiveLead = useEffectiveSessionLead(session.id, session.lead);
+  const isLead = isLiveChat && Boolean(effectiveLead);
+  const leadBackgroundShown = useLeadBackgroundActivityShown(isLead ? session.id : null);
   const parentName = parentSessionTitle?.trim() || "the chat that started it";
   // An agent CLI (Claude Code, Codex, …) hands off, archives and deletes like a chat.
   const isAgentCli = !isChat && Boolean(session.tracked) && isTrackedAgentCliToolType(session.toolType ?? null);
@@ -453,6 +505,7 @@ function SessionContextMenuPanel({
   const isRegeneratingMetadata = Boolean(useSessionMetadataGenerating(session.id));
   const launchRow = useChatLaunchRowState(session.id);
   const launchPending = Boolean(launchRow?.pending);
+  const atRest = Boolean(cloud?.rest);
   // The chat's own machine, as with the fallback chain.
   const popoutAction = usePopoutAction(useMemo(
     () => (isChat && !launchPending && binding && session.laneId
@@ -463,9 +516,9 @@ function SessionContextMenuPanel({
   useEffect(() => {
     // Bail before the await when there is no automations surface at all, so a
     // window without it never schedules a state write it cannot answer.
-    // A chat still being set up or on a read-only/unavailable machine has no
-    // live rules read yet, and its menu shows only safe local actions.
-    if (!isChat || launchPending || Boolean(readOnlyReason) || !automationRulesReadable()) {
+    // A chat still being set up or on a machine that is not awake has no live
+    // rules to read, and its menu does not offer them.
+    if (!isLiveChat || launchPending || Boolean(readOnlyReason) || atRest || !automationRulesReadable()) {
       setScopedHandoffRules(null);
       return undefined;
     }
@@ -479,7 +532,7 @@ function SessionContextMenuPanel({
       setScopedHandoffRules(rules);
     });
     return () => { cancelled = true; };
-  }, [binding, isChat, launchPending, readOnlyReason, session.id]);
+  }, [atRest, binding, isLiveChat, launchPending, readOnlyReason, session.id]);
   const canonicalPhase = sessionCanonicalUiState(session).phase;
   const isActivelyRunning = sessionIsMidFlight(session);
   // Snooze is a visibility overlay, so it is read from the shared snooze
@@ -545,6 +598,27 @@ function SessionContextMenuPanel({
     </div>
   );
 
+  const tagInput = (
+    <div className="px-3 py-1.5">
+      <input
+        ref={inputRef}
+        type="text"
+        aria-label="Set Claude session tag"
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
+        onKeyDown={(e) => {
+          if (isImeComposing(e)) return;
+          if (e.key === "Enter") { e.preventDefault(); commitTag(); }
+          if (e.key === "Escape") { e.preventDefault(); finalizedRef.current = true; onClose(); }
+        }}
+        onBlur={commitTag}
+        className="w-full rounded border border-border/30 bg-transparent px-2 py-1 text-xs text-[--color-fg] outline-none focus:border-[--color-accent]"
+        placeholder="Tag (empty clears)..."
+        maxLength={48}
+      />
+    </div>
+  );
+
   /**
    * The status entries, rendered from the shared model so the menu, the board
    * and the tests agree on what a row can become:
@@ -567,6 +641,40 @@ function SessionContextMenuPanel({
   const statusDisabledItemClass =
     "flex w-full cursor-not-allowed items-center gap-2 rounded px-3 py-1.5 text-left text-xs text-muted-fg/45";
   const reportBackBlocked = isAdeFreeModelId(session.modelId) || isAdeFreeModelId(session.model);
+  /** The presets, or Wake now when the row is snoozed. */
+  const snoozeItems = isSnoozed ? (
+      <button
+        role="menuitem"
+        type="button"
+        className={MENU_ITEM_CLASS}
+        onClick={() => { void wakeSessionNow(session, binding); onClose(); }}
+      >
+        <MenuRowIcon icon={Alarm} />
+        Wake now
+        {snoozeWake ? (
+          <span className="ml-auto shrink-0 text-[10px] text-muted-fg/50">{snoozeWake}</span>
+        ) : null}
+      </button>
+    ) : (
+      <>
+        {snoozePresets.map((preset) => (
+          <button
+            role="menuitem"
+            key={preset.key}
+            type="button"
+            className={MENU_ITEM_CLASS}
+            data-testid={`session-menu-status-snooze-${preset.key}`}
+            onClick={() => chooseSnooze(preset.key)}
+          >
+            <MenuRowIcon icon={ClockCountdown} />
+            {preset.label}
+            <span className="ml-auto shrink-0 pl-4 text-[10px] text-muted-fg/50">
+              {preset.whenLabel}
+            </span>
+          </button>
+        ))}
+      </>
+    );
   const statusMenuContent = (
     <>
       {statusModel.options
@@ -579,6 +687,7 @@ function SessionContextMenuPanel({
           const enabled = option.enabled && !current;
           return (
             <button
+              role="menuitem"
               key={option.target}
               type="button"
               data-testid={`session-menu-status-${option.target}`}
@@ -609,6 +718,7 @@ function SessionContextMenuPanel({
       {isSettled ? (
         <>
           <button
+            role="menuitem"
             type="button"
             className={MENU_ITEM_CLASS}
             onClick={() => {
@@ -624,6 +734,7 @@ function SessionContextMenuPanel({
           </button>
           {isDeclaredSettled ? (
             <button
+              role="menuitem"
               type="button"
               className={MENU_ITEM_CLASS}
               title="Pin this session active so a clean exit cannot re-settle it"
@@ -638,37 +749,7 @@ function SessionContextMenuPanel({
 
       <MenuSeparator />
       <MenuSectionLabel>Snooze</MenuSectionLabel>
-      {isSnoozed ? (
-        <button
-          type="button"
-          className={MENU_ITEM_CLASS}
-          onClick={() => { void wakeSessionNow(session, binding); onClose(); }}
-        >
-          <MenuRowIcon icon={Alarm} />
-          Wake now
-          {snoozeWake ? (
-            <span className="ml-auto shrink-0 text-[10px] text-muted-fg/50">{snoozeWake}</span>
-          ) : null}
-        </button>
-      ) : (
-        <>
-          {snoozePresets.map((preset) => (
-            <button
-              key={preset.key}
-              type="button"
-              className={MENU_ITEM_CLASS}
-              data-testid={`session-menu-status-snooze-${preset.key}`}
-              onClick={() => chooseSnooze(preset.key)}
-            >
-              <MenuRowIcon icon={ClockCountdown} />
-              {preset.label}
-              <span className="ml-auto shrink-0 pl-4 text-[10px] text-muted-fg/50">
-                {preset.whenLabel}
-              </span>
-            </button>
-          ))}
-        </>
-      )}
+      {snoozeItems}
     </>
   );
 
@@ -682,57 +763,76 @@ function SessionContextMenuPanel({
     const fields = isPrimaryLane && action.primaryFields ? action.primaryFields : action.fields;
     return canRename || !fields.includes("title");
   });
-  const showNameStatusSubmenu = !tagging && isChat && Boolean(onRegenerateMetadata) && metadataActions.length > 0;
+  const offersTag = canSetTag && Boolean(onSetChatTag);
+  const offersMetadata = Boolean(onRegenerateMetadata) && metadataActions.length > 0;
+  const showNameStatusSubmenu = isLiveChat && (offersMetadata || offersTag);
   const renderNameStatusContent = (): ReactNode => {
+    // The inline fields replace the rows inside the open submenu, so the menu
+    // itself never changes size under the pointer.
     if (renaming) return renameInput;
-    const regenerateMetadata = onRegenerateMetadata;
-    if (!regenerateMetadata) return null;
-
+    if (tagging) return tagInput;
     return (
       <>
-        {canRename ? (
+        {canRename ? renameItem : null}
+        {offersTag ? (
+          <button
+            role="menuitem"
+            type="button"
+            className={MENU_ITEM_CLASS}
+            onClick={() => {
+              finalizedRef.current = false;
+              setDraft(session.claudeTag ?? "");
+              setTagging(true);
+            }}
+          >
+            <MenuRowIcon icon={Tag} />
+            Set tag
+          </button>
+        ) : null}
+        {offersMetadata && onRegenerateMetadata ? (
           <>
-            <button
-              type="button"
-              className={MENU_ITEM_CLASS}
-              onClick={() => {
-                finalizedRef.current = false;
-                setDraft(session.title);
-                setRenaming(true);
-              }}
-            >
-              <MenuRowIcon icon={PencilSimple} />
-              Rename
-            </button>
-            <MenuSeparator />
+            {canRename || offersTag ? <MenuSeparator /> : null}
+            {metadataActions.map((action) => {
+              const label = isPrimaryLane && action.primaryLabel ? action.primaryLabel : action.label;
+              const fields = isPrimaryLane && action.primaryFields ? action.primaryFields : action.fields;
+              const disabled = isRegeneratingMetadata || (action.laneNameOnly === true && isPrimaryLane);
+              return (
+                <button
+                  role="menuitem"
+                  key={action.label}
+                  type="button"
+                  className={`${MENU_ITEM_CLASS}${action.laneNameOnly ? " disabled:cursor-not-allowed disabled:text-muted-fg/45" : ""}${action.emphasis ? " font-medium" : ""}`}
+                  disabled={disabled}
+                  title={action.laneNameOnly && isPrimaryLane ? "The main checkout keeps its name" : undefined}
+                  onClick={() => { onRegenerateMetadata(session, fields, binding); onClose(); }}
+                >
+                  <MenuRowIcon icon={Sparkle} />
+                  {isRegeneratingMetadata ? "Generating…" : label}
+                </button>
+              );
+            })}
           </>
         ) : null}
-        {metadataActions.map((action) => {
-          const label = isPrimaryLane && action.primaryLabel ? action.primaryLabel : action.label;
-          const fields = isPrimaryLane && action.primaryFields ? action.primaryFields : action.fields;
-          const disabled = isRegeneratingMetadata || (action.laneNameOnly === true && isPrimaryLane);
-          return (
-            <button
-              key={action.label}
-              type="button"
-              className={`${MENU_ITEM_CLASS}${action.laneNameOnly ? " disabled:cursor-not-allowed disabled:text-muted-fg/45" : ""}${action.emphasis ? " font-medium" : ""}`}
-              disabled={disabled}
-              title={action.laneNameOnly && isPrimaryLane ? "The primary lane keeps its name" : undefined}
-              onClick={() => { regenerateMetadata(session, fields, binding); onClose(); }}
-            >
-              <MenuRowIcon icon={Sparkle} />
-              {isRegeneratingMetadata ? "Generating…" : label}
-            </button>
-          );
-        })}
       </>
     );
   };
 
+  const renameItem = (
+    <button
+      role="menuitem"
+      type="button"
+      className={MENU_ITEM_CLASS}
+      onClick={() => { finalizedRef.current = false; setDraft(session.title); setRenaming(true); }}
+    >
+      <MenuRowIcon icon={PencilSimple} />
+      Rename
+    </button>
+  );
   const renderIdentityContent = (): ReactNode => {
     if (showNameStatusSubmenu) {
       return (
         <MenuSubmenu
+          role="menuitem"
           label={canRename ? "Name & status" : "Status"}
           icon={<MenuRowIcon icon={TextT} />}
           className={MENU_ITEM_CLASS}
@@ -743,19 +843,7 @@ function SessionContextMenuPanel({
         </MenuSubmenu>
       );
     }
-    if (canRename && !renaming && !tagging) {
-      return (
-        <button
-          type="button"
-          className={MENU_ITEM_CLASS}
-          onClick={() => { setDraft(session.title); setRenaming(true); }}
-        >
-          <MenuRowIcon icon={PencilSimple} />
-          Rename
-        </button>
-      );
-    }
-    return null;
+    return renaming ? renameInput : canRename ? renameItem : null;
   };
 
   // A chat whose lane is still being set up does not exist on any machine
@@ -768,6 +856,7 @@ function SessionContextMenuPanel({
     <>
       {onTogglePinned ? (
         <button
+          role="menuitem"
           type="button"
           className={MENU_ITEM_CLASS}
           title={pinned ? SESSION_UNPIN_TOOLTIP : SESSION_PIN_TOOLTIP}
@@ -779,6 +868,7 @@ function SessionContextMenuPanel({
       ) : null}
       {onRemoveFromGrid && (gridSessionIds ?? []).includes(session.id) ? (
         <button
+          role="menuitem"
           type="button"
           className={MENU_ITEM_CLASS}
           onClick={() => { onRemoveFromGrid(session); onClose(); }}
@@ -800,17 +890,11 @@ function SessionContextMenuPanel({
       onClose();
     };
     return (
-      <ContextMenuSurface
-        menuRef={menuRef}
-        left={menuPosition.left}
-        top={menuPosition.top}
-        positioned={Boolean(clampedPosition)}
-        onClose={onClose}
-        className="min-w-[180px]"
-      >
+      <ContextMenuSurface {...surfaceProps}>
         <MenuSectionLabel>{launchRow.failed ? "Setup failed" : "Setting up the lane"}</MenuSectionLabel>
         {launchRow.failed ? (
           <button
+            role="menuitem"
             type="button"
             data-testid="session-menu-launch-retry"
             className={MENU_ITEM_CLASS}
@@ -821,6 +905,7 @@ function SessionContextMenuPanel({
           </button>
         ) : null}
         <button
+          role="menuitem"
           type="button"
           data-testid="session-menu-launch-cancel"
           className={DESTRUCTIVE_ITEM_CLASS}
@@ -833,6 +918,7 @@ function SessionContextMenuPanel({
         <MenuSeparator />
         {pinAndGridItems}
         <button
+          role="menuitem"
           type="button"
           className={MENU_ITEM_CLASS}
           onClick={() => { onCopySessionId(session.id); onClose(); }}
@@ -844,23 +930,223 @@ function SessionContextMenuPanel({
     );
   }
 
+  // Rows the live menu and the resting one share.
+  const muteItem = notificationMute.available ? (
+    <button
+      role="menuitem"
+      type="button"
+      className={MENU_ITEM_CLASS}
+      data-testid="session-menu-mute-notifications"
+      title="Applies on every device"
+      onClick={() => { notificationMute.toggle(); onClose(); }}
+    >
+      <MenuRowIcon icon={notificationMute.muted ? Bell : BellSlash} />
+      {notificationMute.muted ? "Unmute notifications" : "Mute notifications"}
+    </button>
+  ) : null;
+  const openParentItem = session.orchestrationParentSessionId && session.parentIdentityKey !== "cto" ? (
+    <button
+      role="menuitem"
+      type="button"
+      className={MENU_ITEM_CLASS}
+      data-testid="session-menu-open-parent"
+      onClick={() => { navigateToSpawnedChat(session.orchestrationParentSessionId, null, binding); onClose(); }}
+    >
+      <MenuRowIcon icon={ArrowSquareOut} />
+      <span className="min-w-0 truncate">Open {parentName}</span>
+    </button>
+  ) : null;
+  const goToLaneItem = (
+    <button
+      role="menuitem"
+      type="button"
+      className={MENU_ITEM_CLASS}
+      onClick={() => { onGoToLane(session, binding); onClose(); }}
+    >
+      <MenuRowIcon icon={GitBranch} />
+      Go to lane
+    </button>
+  );
+  // Resting Cloud rows already show Go to lane above the submenu.
+  const renderLaneActions = (leadingRows?: ReactNode): ReactNode => laneActions && binding ? (
+    <LaneActionsSubmenu
+      {...laneActions}
+      binding={binding}
+      machineId={machineId}
+      onClose={onClose}
+      onManageLane={onManageLane}
+      triggerClassName={MENU_ITEM_CLASS}
+      leadingRows={leadingRows}
+    />
+  ) : null;
+  const openInWebItem = onOpenSessionInWeb ? (
+    <button
+      role="menuitem"
+      type="button"
+      className={MENU_ITEM_CLASS}
+      onClick={() => { onOpenSessionInWeb(session, binding); onClose(); }}
+    >
+      <MenuRowIcon icon={Globe} />
+      Open in web
+    </button>
+  ) : null;
+  const copyItems = (
+    <MenuSubmenu role="menuitem" label="Copy" icon={<MenuRowIcon icon={Copy} />} className={MENU_ITEM_CLASS}>
+      <button
+        role="menuitem"
+        type="button"
+        className={MENU_ITEM_CLASS}
+        onClick={() => { onCopySessionId(session.id); onClose(); }}
+      >
+        <MenuRowIcon icon={Hash} />
+        Session ID
+      </button>
+      {onCopySessionDeepLink ? (
+        <button
+          role="menuitem"
+          type="button"
+          className={MENU_ITEM_CLASS}
+          onClick={() => { onCopySessionDeepLink(session, binding); onClose(); }}
+        >
+          <MenuRowIcon icon={Link} />
+          Session deep link
+        </button>
+      ) : null}
+    </MenuSubmenu>
+  );
+  const restartItem = (
+    <button
+      role="menuitem"
+      type="button"
+      data-testid="session-menu-restart-agent"
+      className={MENU_ITEM_CLASS}
+      title="Fresh provider process, same conversation: picks up new skills, plugins, and MCP servers"
+      onClick={() => { void restartAgentSession(session, binding); onClose(); }}
+    >
+      <MenuRowIcon icon={ArrowClockwise} />
+      Restart agent session
+    </button>
+  );
+  const deleteItem = (
+    <button
+      role="menuitem"
+      type="button"
+      data-testid={isLead ? "session-menu-delete-lead" : undefined}
+      className={DESTRUCTIVE_ITEM_CLASS}
+      disabled={deletingSessionId === session.id}
+      onClick={() => {
+        if (isLead && onDeleteLead) {
+          onDeleteLead(session, binding);
+        } else {
+          (isChat ? onDeleteChat : onDeleteSession)(session, binding);
+        }
+        onClose();
+      }}
+    >
+      <MenuRowIcon icon={Trash} danger />
+      {deletingLabel ?? (isLead ? "Delete Lead…" : isChat ? "Delete chat" : "Delete session")}
+    </button>
+  );
+  const cliHandoffItems = (
+    <>
+      <button
+        role="menuitem"
+        type="button"
+        data-testid="session-menu-cli-fork"
+        className={MENU_ITEM_CLASS}
+        title="A new chat that carries this CLI's conversation"
+        onClick={() => { void handoffAgentCliSession(session, "fork", binding); onClose(); }}
+      >
+        <MenuRowIcon icon={GitFork} />
+        Fork into a chat
+      </button>
+      <button
+        role="menuitem"
+        type="button"
+        data-testid="session-menu-cli-brief"
+        className={MENU_ITEM_CLASS}
+        title="A new chat that starts from a short brief of this CLI's work"
+        onClick={() => { void handoffAgentCliSession(session, "brief", binding); onClose(); }}
+      >
+        <MenuRowIcon icon={ArrowBendUpRight} />
+        Hand off with a brief
+      </button>
+    </>
+  );
+
+  const workGroupItem = onAssignWorkGroup || onCreateWorkGroupForSession ? (
+    <MenuSubmenu
+      role="menuitem"
+      label="Workstream group"
+      hint={session.workGroup?.name}
+      icon={<MenuRowIcon icon={Stack} />}
+      className={MENU_ITEM_CLASS}
+      data-testid="session-menu-work-group"
+    >
+      {workGroups.map((group) => {
+        const inGroup = sameWorkGroup(session.workGroup, group);
+        return (
+          <button
+            role="menuitem"
+            key={group.id}
+            type="button"
+            className={MENU_ITEM_CLASS}
+            onClick={() => {
+              onAssignWorkGroup?.(session, inGroup ? null : group, binding);
+              onClose();
+            }}
+          >
+            <WorkGroupGlyph icon={group.icon} color={group.color} size={13} />
+            <span className="min-w-0 flex-1 truncate">{group.name}</span>
+            {inGroup ? <Check size={11} weight="bold" className="ml-auto shrink-0 text-[var(--color-accent)]" /> : null}
+          </button>
+        );
+      })}
+      {workGroups.length > 0 ? <MenuSeparator /> : null}
+      {onCreateWorkGroupForSession ? (
+        <button
+          role="menuitem"
+          type="button"
+          className={MENU_ITEM_CLASS}
+          data-testid="session-menu-work-group-new"
+          onClick={() => {
+            onCreateWorkGroupForSession(session, binding);
+            onClose();
+          }}
+        >
+          <MenuRowIcon icon={Plus} />
+          New group…
+        </button>
+      ) : null}
+      {session.workGroup && onAssignWorkGroup ? (
+        <button
+          role="menuitem"
+          type="button"
+          className={MENU_ITEM_CLASS}
+          data-testid="session-menu-work-group-remove"
+          onClick={() => {
+            onAssignWorkGroup(session, null, binding);
+            onClose();
+          }}
+        >
+          <MenuRowIcon icon={X} />
+          Remove from group
+        </button>
+      ) : null}
+    </MenuSubmenu>
+  ) : null;
+
   if (readOnlyReason) {
     // Pin writes to the owning runtime (`sessions.updateMeta`), so omit it while
     // the computer is asleep/offline/reconnecting; keep only local/read-only actions.
     const inGrid = Boolean(onRemoveFromGrid && (gridSessionIds ?? []).includes(session.id));
     const hasTopItems = inGrid || Boolean(onOpenSessionInWeb);
     return (
-      <ContextMenuSurface
-        menuRef={menuRef}
-        left={menuPosition.left}
-        top={menuPosition.top}
-        positioned={Boolean(clampedPosition)}
-        onClose={onClose}
-        className="min-w-[180px]"
-      >
+      <ContextMenuSurface {...surfaceProps}>
         <MenuSectionLabel>{readOnlyReason}</MenuSectionLabel>
         {inGrid && onRemoveFromGrid ? (
           <button
+            role="menuitem"
             type="button"
             className={MENU_ITEM_CLASS}
             onClick={() => { onRemoveFromGrid(session); onClose(); }}
@@ -869,18 +1155,10 @@ function SessionContextMenuPanel({
             Remove from grid
           </button>
         ) : null}
-        {onOpenSessionInWeb ? (
-          <button
-            type="button"
-            className={MENU_ITEM_CLASS}
-            onClick={() => { onOpenSessionInWeb(session, binding); onClose(); }}
-          >
-            <MenuRowIcon icon={Globe} />
-            Open in web
-          </button>
-        ) : null}
+        {openInWebItem}
         {hasTopItems ? <MenuSeparator /> : null}
         <button
+          role="menuitem"
           type="button"
           data-testid="session-menu-copy-id"
           className={MENU_ITEM_CLASS}
@@ -891,6 +1169,7 @@ function SessionContextMenuPanel({
         </button>
         {onCopySessionDeepLink ? (
           <button
+            role="menuitem"
             type="button"
             data-testid="session-menu-copy-deep-link"
             className={MENU_ITEM_CLASS}
@@ -904,499 +1183,491 @@ function SessionContextMenuPanel({
     );
   }
 
-  return (
-    <ContextMenuSurface
-      menuRef={menuRef}
-      left={menuPosition.left}
-      top={menuPosition.top}
-      positioned={Boolean(clampedPosition)}
-      onClose={onClose}
-      className="min-w-[180px]"
-    >
-        {/* ── Identity: what this row is called and where it sits. Unlabelled;
-            it is the first block under the cursor and needs no signpost. ── */}
-        {renaming && !showNameStatusSubmenu ? renameInput : null}
-        {tagging && (
-          <div className="px-3 py-1.5">
-            <input
-              ref={inputRef}
-              type="text"
-              aria-label="Set Claude session tag"
-              value={draft}
-              onChange={(e) => setDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (isImeComposing(e)) return;
-                if (e.key === "Enter") { e.preventDefault(); commitTag(); }
-                if (e.key === "Escape") { e.preventDefault(); finalizedRef.current = true; onClose(); }
-              }}
-              onBlur={commitTag}
-              className="w-full rounded border border-border/30 bg-transparent px-2 py-1 text-xs text-[--color-fg] outline-none focus:border-[--color-accent]"
-              placeholder="Tag (empty clears)..."
-              maxLength={48}
-            />
-          </div>
+  // Its DAEX Cloud computer is asleep or was deleted. The account takes these
+  // changes and the computer makes them at its next wake; Hand off and Restart
+  // wake it first. What only a live agent can do is left out.
+  if (cloud?.rest) {
+    return (
+      <ContextMenuSurface {...surfaceProps}>
+        <MenuSectionLabel>{cloud.label}</MenuSectionLabel>
+        {/* What a Lead is lives on its computer, so these wait for a wake. */}
+        {isLead && cloud.rest === "asleep" ? ([
+          { key: "customize", label: "Customize Lead…", icon: SlidersHorizontal },
+          { key: "save-as-scout", label: "Save as Scout…", icon: Robot },
+          { key: "demote", label: "Demote to chat", icon: UserCircleMinus },
+        ]).map((item) => (
+          <button
+            role="menuitem"
+            key={item.key}
+            type="button"
+            className={statusDisabledItemClass}
+            disabled
+            data-testid={`session-menu-rest-lead-${item.key}`}
+          >
+            <MenuRowIcon icon={item.icon} />
+            {item.label}
+            <span className="ml-auto shrink-0 pl-4 text-[10px] text-muted-fg/50">Wake to change</span>
+          </button>
+        )) : null}
+        {cloud.wake ? (
+          <button type="button" role="menuitem" className={MENU_ITEM_CLASS} data-testid="session-menu-cloud-wake" onClick={cloud.wake.onSelect}>
+            <MenuRowIcon icon={SunHorizon} />
+            {cloud.wake.label}
+          </button>
+        ) : null}
+        {isSettled ? (
+          <button type="button" role="menuitem" className={MENU_ITEM_CLASS} onClick={() => { void unsettleSession(session, binding); onClose(); }}>
+            <MenuRowIcon icon={ArrowCounterClockwise} />
+            Unsettle
+          </button>
+        ) : (
+          <button type="button" role="menuitem" className={MENU_ITEM_CLASS} onClick={() => { void settleSession(session, binding); onClose(); }}>
+            <MenuRowIcon icon={CheckCircle} />
+            Settle
+          </button>
         )}
-        {renderIdentityContent()}
-        {/* Tag writes need a live Claude SDK runtime (updateSession throws for
-            ended sessions), so only offer the item while the session runs. */}
-        {/* Every chat row uses the same items in the same ORDER. An item that
-            does not apply right now is left out (a column of disabled rows only
-            made the menu taller), but nothing ever moves. */}
-        {!renaming && !tagging && canSetTag && onSetChatTag ? (
-          <button
-            type="button"
-            className={MENU_ITEM_CLASS}
-            onClick={() => {
-              finalizedRef.current = false;
-              setDraft(session.claudeTag ?? "");
-              setTagging(true);
-            }}
-          >
-            <MenuRowIcon icon={Tag} />
-            Set tag
-          </button>
-        ) : null}
-        {pinAndGridItems}
-        {notificationMute.available ? (
-          <button
-            type="button"
-            className={MENU_ITEM_CLASS}
-            data-testid="session-menu-mute-notifications"
-            title="Applies on every device"
-            onClick={() => { notificationMute.toggle(); onClose(); }}
-          >
-            <MenuRowIcon icon={notificationMute.muted ? Bell : BellSlash} />
-            {notificationMute.muted ? "Unmute notifications" : "Mute notifications"}
-          </button>
-        ) : null}
-        {notificationMute.available ? (
-          <button
-            type="button"
-            className={MENU_ITEM_CLASS}
-            title="What each event does, per project, computer and phone"
-            onClick={() => {
-              onClose();
-              navigateToAppTarget({ kind: "settings", tab: "notifications", entryId: "notifications.events" });
-            }}
-          >
-            <MenuRowIcon icon={GearSix} />
-            Notification settings…
-          </button>
-        ) : null}
-
-        {/* ── Lifecycle — every action that changes where the sidebar files this
-            row: stop (runtime) and one status submenu (snooze/wake, settle and
-            the board columns). Keep it exhaustive: a row that reaches the end of
-            this block with nothing rendered is a row the user cannot un-hide. ── */}
-        <MenuSeparator />
-        <MenuSectionLabel>Lifecycle</MenuSectionLabel>
-        {canStopRuntime ? (
-          <button
-            type="button"
-            className={MENU_ITEM_CLASS}
-            onClick={() => {
-              onStopRuntime({ ptyId: session.ptyId!, sessionId: session.id }, binding);
-              onClose();
-            }}
-          >
-            <MenuRowIcon icon={Stop} />
-            Stop runtime
-          </button>
-        ) : null}
-
         <MenuSubmenu
-          label="Change status"
-          hint={statusModel.currentLabel}
-          icon={<MenuRowIcon icon={SquaresFour} />}
+          role="menuitem"
+          label="Snooze"
+          icon={<MenuRowIcon icon={ClockCountdown} />}
           className={MENU_ITEM_CLASS}
-          data-testid="session-menu-change-status"
-          // Presets resolve against the wall clock at the moment the submenu
-          // opens, NOT from the static vocabulary. The static list would offer
-          // "This evening" at 11pm, which silently resolves to TOMORROW evening
-          // — a menu that quietly does something other than what it says. The
-          // hover popover resolve the same way.
           onOpen={() => setSnoozePresets(resolveSnoozePresets())}
         >
-          {statusMenuContent}
+          {snoozeItems}
         </MenuSubmenu>
-
-        {onAssignWorkGroup || onCreateWorkGroupForSession ? (
-          <MenuSubmenu
-            label="Workstream group"
-            hint={session.workGroup?.name}
-            icon={<MenuRowIcon icon={Stack} />}
-            className={MENU_ITEM_CLASS}
-            data-testid="session-menu-work-group"
-          >
-            {workGroups.map((group) => {
-              const inGroup = sameWorkGroup(session.workGroup, group);
-              return (
+        {workGroupItem}
+        {renaming ? renameInput : canRename ? renameItem : null}
+        {pinAndGridItems}
+        {muteItem}
+        {cloud.rest === "asleep" && (isLiveChat || isAgentCli) ? (
+          <MenuSubmenu role="menuitem" label="Hand off" icon={<MenuRowIcon icon={ArrowBendUpRight} />} className={MENU_ITEM_CLASS}>
+            {isAgentCli ? cliHandoffItems : (
+              <>
                 <button
-                  key={group.id}
+                  role="menuitem"
                   type="button"
                   className={MENU_ITEM_CLASS}
                   onClick={() => {
-                    onAssignWorkGroup?.(session, inGroup ? null : group, binding);
+                    void runOnAwakeComputer("Hand off", session.id, binding, (pin) => onOpenChatHandoff(session, "local", pin));
                     onClose();
                   }}
                 >
-                  <WorkGroupGlyph icon={group.icon} color={group.color} size={13} />
-                  <span className="min-w-0 flex-1 truncate">{group.name}</span>
-                  {inGroup ? <Check size={11} weight="bold" className="ml-auto shrink-0 text-[var(--color-accent)]" /> : null}
+                  <MenuRowIcon icon={GitFork} />
+                  Local handoff…
                 </button>
-              );
-            })}
-            {workGroups.length > 0 ? <MenuSeparator /> : null}
-            {onCreateWorkGroupForSession ? (
-              <button
-                type="button"
-                className={MENU_ITEM_CLASS}
-                data-testid="session-menu-work-group-new"
-                onClick={() => {
-                  onCreateWorkGroupForSession(session, binding);
-                  onClose();
-                }}
-              >
-                <MenuRowIcon icon={Plus} />
-                New group…
-              </button>
-            ) : null}
-            {session.workGroup && onAssignWorkGroup ? (
-              <button
-                type="button"
-                className={MENU_ITEM_CLASS}
-                data-testid="session-menu-work-group-remove"
-                onClick={() => {
-                  onAssignWorkGroup(session, null, binding);
-                  onClose();
-                }}
-              >
-                <MenuRowIcon icon={X} />
-                Remove from group
-              </button>
-            ) : null}
+                <CrossMachineMoveSubmenu
+                  session={session}
+                  binding={binding}
+                  busy={false}
+                  onClose={onClose}
+                  onOpenFullSetup={(machine) => {
+                    void runOnAwakeComputer("Hand off", session.id, binding, (pin) => onOpenChatHandoff(session, "remote", pin, { machine }));
+                  }}
+                />
+              </>
+            )}
           </MenuSubmenu>
         ) : null}
+        <MenuSeparator />
+        {openParentItem}
+        {goToLaneItem}
+        {renderLaneActions()}
+        {openInWebItem}
+        {copyItems}
+        <MenuSeparator />
+        {cloud.rest === "asleep" && isLiveChat ? restartItem : null}
+        {deleteItem}
+      </ContextMenuSurface>
+    );
+  }
 
-        {/* Handoff. One submenu, the same three destinations the Chat actions →
-            Handoff tab offers: a fresh chat here, one of your other machines, or
-            a rule that fires on limit/failure/end. Auto handoff used to be a
-            bare row here; folding it in keeps "where should this chat go" in a
-            single place instead of split across the menu. */}
-        {isChat ? (
-          <MenuSubmenu
-            label="Hand off"
-            icon={<MenuRowIcon icon={ArrowBendUpRight} />}
+  const notificationsItem = notificationMute.available ? (
+    <MenuSubmenu
+      role="menuitem"
+      label="Notifications"
+      hint={notificationMute.muted ? "Muted" : undefined}
+      icon={<MenuRowIcon icon={notificationMute.muted ? BellSlash : Bell} />}
+      className={MENU_ITEM_CLASS}
+      data-testid="session-menu-notifications"
+    >
+      {muteItem}
+      <button
+        role="menuitem"
+        type="button"
+        className={MENU_ITEM_CLASS}
+        title="What each event does, per project, computer and phone"
+        onClick={() => {
+          onClose();
+          navigateToAppTarget({ kind: "settings", tab: "notifications", entryId: "notifications.events" });
+        }}
+      >
+        <MenuRowIcon icon={GearSix} />
+        Notification settings…
+      </button>
+    </MenuSubmenu>
+  ) : null;
+  const changeStatusItem = (
+    <MenuSubmenu
+      role="menuitem"
+      label="Change status"
+      hint={statusModel.currentLabel}
+      icon={<MenuRowIcon icon={SquaresFour} />}
+      className={MENU_ITEM_CLASS}
+      data-testid="session-menu-change-status"
+      // Presets resolve against the wall clock at the moment the submenu
+      // opens, NOT from the static vocabulary. The static list would offer
+      // "This evening" at 11pm, which silently resolves to TOMORROW evening
+      // — a menu that quietly does something other than what it says. The
+      // hover popover resolve the same way.
+      onOpen={() => setSnoozePresets(resolveSnoozePresets())}
+    >
+      {statusMenuContent}
+    </MenuSubmenu>
+  );
+  /** Lane actions are used often: one top-level row, on every kind of session. */
+  const fallbackOpenIn = binding && menu.fallbackWorktreePath
+    ? resolveOpenInTarget({ worktreePath: menu.fallbackWorktreePath, binding })
+    : null;
+  const laneItem = renderLaneActions(goToLaneItem) ?? (
+    <MenuSubmenu
+      role="menuitem"
+      label="Lane"
+      icon={<MenuRowIcon icon={GitBranch} />}
+      className={MENU_ITEM_CLASS}
+      data-testid="session-menu-lane"
+    >
+      {goToLaneItem}
+      {fallbackOpenIn ? (
+        <OpenInSubmenu {...fallbackOpenIn} pin={binding} onClose={onClose} className={MENU_ITEM_CLASS} />
+      ) : null}
+    </MenuSubmenu>
+  );
+  /**
+   * What you do with the session itself. Hand off is a labelled section, not a
+   * submenu: "Another machine" already opens its own panel, and a third level
+   * would run off a narrow window.
+   */
+  const sessionItem = (
+    <MenuSubmenu
+      role="menuitem"
+      label="Session"
+      icon={<MenuRowIcon icon={isChat ? ChatCircle : TerminalWindow} />}
+      className={MENU_ITEM_CLASS}
+      data-testid="session-menu-session"
+    >
+      {/* A fresh chat here, one of your other machines, or a rule that fires
+          on limit/failure/end: the destinations of Chat actions → Handoff. */}
+      {isLiveChat ? (
+        <div role="group" aria-label="Hand off" data-testid="session-menu-handoff">
+          <MenuSectionLabel>Hand off</MenuSectionLabel>
+          <button
+            role="menuitem"
+            type="button"
+            data-testid="session-menu-handoff-local"
             className={MENU_ITEM_CLASS}
-            data-testid="session-menu-handoff"
+            onClick={() => {
+              onOpenChatHandoff(session, "local", binding);
+              onClose();
+            }}
           >
+            <MenuRowIcon icon={GitFork} />
+            Local handoff…
+          </button>
+          <CrossMachineMoveSubmenu
+            session={session}
+            binding={binding}
+            busy={isActivelyRunning}
+            onClose={onClose}
+            onOpenFullSetup={(machine) => onOpenChatHandoff(session, "remote", binding, { machine })}
+          />
+          <button
+            role="menuitem"
+            type="button"
+            data-testid="session-menu-auto-handoff"
+            className={MENU_ITEM_CLASS}
+            disabled={scopedHandoffRules === null}
+            onClick={() => {
+              if (scopedHandoffRules === null) return;
+              onOpenAutoHandoff({ session, binding, existingRules: scopedHandoffRules });
+              onClose();
+            }}
+          >
+            <MenuRowIcon icon={ArrowsLeftRight} />
+            {scopedHandoffRules?.length ? "Edit auto handoff…" : "Auto handoff…"}
+          </button>
+          {scopedHandoffRules?.length ? (
             <button
+              role="menuitem"
               type="button"
-              data-testid="session-menu-handoff-local"
+              data-testid="session-menu-remove-auto-handoff"
               className={MENU_ITEM_CLASS}
               onClick={() => {
-                onOpenChatHandoff(session, "local", binding);
+                void removeAutomationRules(scopedHandoffRules.map((rule) => rule.id), binding);
                 onClose();
               }}
             >
-              <MenuRowIcon icon={GitFork} />
-              Local handoff…
-            </button>
-            <CrossMachineMoveSubmenu
-              session={session}
-              binding={binding}
-              busy={isActivelyRunning}
-              onClose={onClose}
-              onOpenFullSetup={(machine) => onOpenChatHandoff(session, "remote", binding, { machine })}
-            />
-            <MenuSeparator />
-            <button
-              type="button"
-              data-testid="session-menu-auto-handoff"
-              className={MENU_ITEM_CLASS}
-              disabled={scopedHandoffRules === null}
-              onClick={() => {
-                if (scopedHandoffRules === null) return;
-                onOpenAutoHandoff({ session, binding, existingRules: scopedHandoffRules });
-                onClose();
-              }}
-            >
-              <MenuRowIcon icon={ArrowsLeftRight} />
-              {scopedHandoffRules?.length ? "Edit auto handoff…" : "Auto handoff…"}
-            </button>
-            {scopedHandoffRules?.length ? (
-              <button
-                type="button"
-                data-testid="session-menu-remove-auto-handoff"
-                className={MENU_ITEM_CLASS}
-                onClick={() => {
-                  void removeAutomationRules(scopedHandoffRules.map((rule) => rule.id), binding);
-                  onClose();
-                }}
-              >
-                <MenuRowIcon icon={Prohibit} />
-                Remove auto handoff
-              </button>
-            ) : null}
-          </MenuSubmenu>
-        ) : null}
-        {/* Chats only: a provider CLI or a shell has no chain, nor does a
-            chat the host's rule refuses (the CTO, a subagent, a side chat).
-            The editor reads and writes on the row's own machine (`binding`). */}
-        {isChat && !launchPending && !fallbackChainUnsupportedReason(session) && binding ? (
-          <button
-            type="button"
-            data-testid="session-menu-fallback-chain"
-            className={MENU_ITEM_CLASS}
-            onClick={() => {
-              onOpenFallbackChain({ session, binding });
-              onClose();
-            }}
-          >
-            <MenuRowIcon icon={LinkSimple} />
-            Fallback chain…
-          </button>
-        ) : null}
-        {popoutAction ? (
-          <button
-            type="button"
-            data-testid="session-menu-pop-out"
-            className={MENU_ITEM_CLASS}
-            onClick={() => {
-              popoutAction.run();
-              onClose();
-            }}
-          >
-            <MenuRowIcon icon={ArrowUpRight} />
-            {popoutAction.label}
-          </button>
-        ) : null}
-
-        {/* An agent CLI hands off into a new chat on its own model, or moves
-            to another machine as a CLI (its conversation file travels for
-            Claude Code and Codex; other agents start fresh with a brief).
-            `binding` is the row's own machine, so the move starts there. */}
-        {isAgentCli ? (
-          <MenuSubmenu
-            label="Hand off"
-            icon={<MenuRowIcon icon={ArrowBendUpRight} />}
-            className={MENU_ITEM_CLASS}
-            data-testid="session-menu-cli-handoff"
-          >
-            <button
-              type="button"
-              data-testid="session-menu-cli-fork"
-              className={MENU_ITEM_CLASS}
-              title="A new chat that carries this CLI's conversation"
-              onClick={() => { void handoffAgentCliSession(session, "fork", binding); onClose(); }}
-            >
-              <MenuRowIcon icon={GitFork} />
-              Fork into a chat
-            </button>
-            <button
-              type="button"
-              data-testid="session-menu-cli-brief"
-              className={MENU_ITEM_CLASS}
-              title="A new chat that starts from a short brief of this CLI's work"
-              onClick={() => { void handoffAgentCliSession(session, "brief", binding); onClose(); }}
-            >
-              <MenuRowIcon icon={ArrowBendUpRight} />
-              Hand off with a brief
-            </button>
-            <CrossMachineMoveSubmenu
-              session={session}
-              binding={binding}
-              busy={isActivelyRunning}
-              onClose={onClose}
-              onOpenFullSetup={() => undefined}
-              cli
-            />
-          </MenuSubmenu>
-        ) : null}
-
-        {/* A chat started by another chat either reports back to it or not.
-            The stored kinds stay `subagent` / `peer`; the menu says what they do. */}
-        {isChat && session.orchestrationParentSessionId && session.spawnKind === "subagent" ? (
-          <button
-            type="button"
-            className={MENU_ITEM_CLASS}
-            data-testid="session-menu-stop-reports"
-            onClick={() => { void setChatSpawnKind(session, "peer", binding, parentName); onClose(); }}
-          >
-            <MenuRowIcon icon={ArrowDown} />
-            <span className="min-w-0 truncate">Stop reports to {parentName}</span>
-          </button>
-        ) : null}
-        {/* A free model runs only in a chat of its own, so that chat cannot
-            report back: the item stays, dimmed, with the reason. */}
-        {isChat && session.orchestrationParentSessionId && session.spawnKind === "peer" ? (
-          <button
-            type="button"
-            className={reportBackBlocked ? statusDisabledItemClass : MENU_ITEM_CLASS}
-            data-testid="session-menu-report-back"
-            disabled={reportBackBlocked}
-            title={reportBackBlocked ? ADE_FREE_MODELS_REPORTING_CHANGE_MESSAGE : undefined}
-            onClick={() => {
-              if (reportBackBlocked) return;
-              void setChatSpawnKind(session, "subagent", binding, parentName);
-              onClose();
-            }}
-          >
-            <MenuRowIcon icon={ArrowUp} />
-            <span className="min-w-0 truncate">Report back to {parentName}</span>
-            {reportBackBlocked ? (
-              <span className="ml-auto shrink-0 pl-4 text-[10px] text-muted-fg/50">{ADE_FREE_MODELS_REPORTING_CHANGE_SHORT}</span>
-            ) : null}
-          </button>
-        ) : null}
-
-        {/* ── Go to: the surfaces outside this menu that show the same session. ── */}
-        <MenuSeparator />
-        <MenuSectionLabel>Go to</MenuSectionLabel>
-        {session.orchestrationParentSessionId && session.parentIdentityKey !== "cto" ? (
-          <button
-            type="button"
-            className={MENU_ITEM_CLASS}
-            data-testid="session-menu-open-parent"
-            onClick={() => { navigateToSpawnedChat(session.orchestrationParentSessionId, null, binding); onClose(); }}
-          >
-            <MenuRowIcon icon={ArrowSquareOut} />
-            <span className="min-w-0 truncate">Open {parentName}</span>
-          </button>
-        ) : null}
-        <button
-          type="button"
-          className={MENU_ITEM_CLASS}
-          onClick={() => { onGoToLane(session, binding); onClose(); }}
-        >
-          <MenuRowIcon icon={GitBranch} />
-          Go to lane
-        </button>
-        {/* Lane section — only on a singleton row, which has no lane divider to
-            right-click. Appended to THIS menu rather than bound to a second
-            gesture on some sub-region of the card: a hidden gesture nobody can
-            discover is the same as no gesture at all. */}
-        {laneActions ? (
-          <LaneActionsSubmenu
-            laneId={laneActions.laneId}
-            laneName={laneActions.laneName}
-            lane={laneActions.lane}
-            binding={laneActions.binding}
-            machineId={laneActions.machineId}
-            onToggleWorkPin={laneActions.onToggleWorkPin}
-            workPinnedLaneIds={laneActions.workPinnedLaneIds}
-            workPinLaneId={laneActions.workPinLaneId}
-            onClose={onClose}
-            onManageLane={onManageLane}
-            onFallbackOpen={laneActions.open}
-            anchor={{ x, y }}
-            triggerClassName={MENU_ITEM_CLASS}
-          />
-        ) : null}
-
-        {openIn ? (
-          <OpenInSubmenu
-            rootPath={openIn.rootPath}
-            remote={openIn.remote}
-            onClose={onClose}
-            className={MENU_ITEM_CLASS}
-          />
-        ) : null}
-
-        {onOpenSessionInWeb ? (
-          <button
-            type="button"
-            className={MENU_ITEM_CLASS}
-            onClick={() => { onOpenSessionInWeb(session, binding); onClose(); }}
-          >
-            <MenuRowIcon icon={Globe} />
-            Open in web
-          </button>
-        ) : null}
-
-        <MenuSeparator />
-        {/* ── Copy: near-identical clipboard rows, collapsed behind one. ── */}
-        <MenuSubmenu label="Copy" icon={<MenuRowIcon icon={Copy} />} className={MENU_ITEM_CLASS}>
-          <button
-            type="button"
-            className={MENU_ITEM_CLASS}
-            onClick={() => { onCopySessionId(session.id); onClose(); }}
-          >
-            <MenuRowIcon icon={Hash} />
-            Session ID
-          </button>
-          {onCopySessionDeepLink ? (
-            <button
-              type="button"
-              className={MENU_ITEM_CLASS}
-              onClick={() => { onCopySessionDeepLink(session, binding); onClose(); }}
-            >
-              <MenuRowIcon icon={Link} />
-              Session deep link
+              <MenuRowIcon icon={Prohibit} />
+              Remove auto handoff
             </button>
           ) : null}
-        </MenuSubmenu>
+        </div>
+      ) : null}
+      {/* An agent CLI hands off into a new chat on its own model, or moves
+          to another machine as a CLI (its conversation file travels for
+          Claude Code and Codex; other agents start fresh with a brief).
+          `binding` is the row's own machine, so the move starts there. */}
+      {isAgentCli ? (
+        <div role="group" aria-label="Hand off" data-testid="session-menu-cli-handoff">
+          <MenuSectionLabel>Hand off</MenuSectionLabel>
+          {cliHandoffItems}
+          <CrossMachineMoveSubmenu
+            session={session}
+            binding={binding}
+            busy={isActivelyRunning}
+            onClose={onClose}
+            onOpenFullSetup={() => undefined}
+            cli
+          />
+        </div>
+      ) : null}
+      {isLiveChat || isAgentCli ? <MenuSeparator /> : null}
+      {/* Chats only: a provider CLI or a shell has no chain, nor does a
+          chat the host's rule refuses (the CTO, a subagent, a side chat).
+          The editor reads and writes on the row's own machine (`binding`). */}
+      {isLiveChat && !launchPending && !fallbackChainUnsupportedReason(session) && binding ? (
+        <button
+          role="menuitem"
+          type="button"
+          data-testid="session-menu-fallback-chain"
+          className={MENU_ITEM_CLASS}
+          onClick={() => {
+            onOpenFallbackChain({ session, binding });
+            onClose();
+          }}
+        >
+          <MenuRowIcon icon={LinkSimple} />
+          Fallback chain…
+        </button>
+      ) : null}
+      {openParentItem}
+      {/* A chat started by another chat either reports back to it or not.
+          The stored kinds stay `subagent` / `peer`; the menu says what they do. */}
+      {isChat && session.orchestrationParentSessionId && session.spawnKind === "subagent" ? (
+        <button
+          role="menuitem"
+          type="button"
+          className={MENU_ITEM_CLASS}
+          data-testid="session-menu-stop-reports"
+          title="It stops reporting there and goes back to the normal Work sidebar."
+          onClick={() => { void setChatSpawnKind(session, "peer", binding, parentName); onClose(); }}
+        >
+          <MenuRowIcon icon={ArrowDown} />
+          <span className="min-w-0 truncate">Release from {parentName}</span>
+        </button>
+      ) : null}
+      {/* A free model runs only in a chat of its own, so that chat cannot
+          report back: the item stays, dimmed, with the reason. */}
+      {isChat && session.orchestrationParentSessionId && session.spawnKind === "peer" ? (
+        <button
+          role="menuitem"
+          type="button"
+          className={reportBackBlocked ? statusDisabledItemClass : MENU_ITEM_CLASS}
+          data-testid="session-menu-report-back"
+          disabled={reportBackBlocked}
+          title={reportBackBlocked ? ADE_FREE_MODELS_REPORTING_CHANGE_MESSAGE : undefined}
+          onClick={() => {
+            if (reportBackBlocked) return;
+            void setChatSpawnKind(session, "subagent", binding, parentName);
+            onClose();
+          }}
+        >
+          <MenuRowIcon icon={ArrowUp} />
+          <span className="min-w-0 truncate">Report back to {parentName}</span>
+          {reportBackBlocked ? (
+            <span className="ml-auto shrink-0 pl-4 text-[10px] text-muted-fg/50">{ADE_FREE_MODELS_REPORTING_CHANGE_SHORT}</span>
+          ) : null}
+        </button>
+      ) : null}
+      {popoutAction ? (
+        <button
+          role="menuitem"
+          type="button"
+          data-testid="session-menu-pop-out"
+          className={MENU_ITEM_CLASS}
+          onClick={() => {
+            popoutAction.run();
+            onClose();
+          }}
+        >
+          <MenuRowIcon icon={ArrowUpRight} />
+          {popoutAction.label}
+        </button>
+      ) : null}
+      {openInWebItem}
+      {copyItems}
+      {isAgentCli || isLiveChat ? <MenuSeparator /> : null}
+      {isAgentCli ? (
+        <button
+          role="menuitem"
+          type="button"
+          data-testid="session-menu-cli-archive"
+          className={MENU_ITEM_CLASS}
+          title="Hide it from Work. At its prompt it stops and resumes later; mid-turn it finishes first."
+          onClick={() => { void archiveAgentCliSession(session, binding); onClose(); }}
+        >
+          <MenuRowIcon icon={Archive} />
+          Archive
+        </button>
+      ) : null}
+      {isLiveChat ? restartItem : null}
+    </MenuSubmenu>
+  );
 
-        {/* ── Disruptive and destructive, last and fenced off. Restarting the
-            agent process sits here, not among the everyday lifecycle rows. ── */}
-        {canStopRuntime || isChat || (!isRunning && !isChat) ? <MenuSeparator /> : null}
-        {isAgentCli ? (
-          <button
-            type="button"
-            data-testid="session-menu-cli-archive"
+  // The live menu: about ten rows to scan, each opening one focused submenu.
+  // An item that does not apply is left out, but nothing ever moves. A row must
+  // always be able to reach "Change status", the way back from a snooze or settle.
+  return (
+    <ContextMenuSurface {...surfaceProps}>
+      {isLead && onCustomizeLead ? (
+        <button
+          role="menuitem"
+          type="button"
+          className={MENU_ITEM_CLASS}
+          data-testid="session-menu-customize-lead"
+          onClick={() => {
+            onCustomizeLead(session, { x, y }, binding);
+            onClose();
+          }}
+        >
+          <MenuRowIcon icon={SlidersHorizontal} />
+          Customize Lead…
+        </button>
+      ) : null}
+      {renderIdentityContent()}
+      {pinAndGridItems}
+      {isLiveChat && !isLead && onPromoteToLead ? (
+        <button
+          role="menuitem"
+          type="button"
+          className={MENU_ITEM_CLASS}
+          data-testid="session-menu-promote-lead"
+          title="Group spawned threads cleanly under this chat and track multi-agent work from one place."
+          onClick={() => {
+            onPromoteToLead(session, binding);
+            onClose();
+          }}
+        >
+          <MenuRowIcon icon={Sparkle} />
+          Promote to Lead
+        </button>
+      ) : null}
+      <MenuSeparator />
+      {isLead ? (
+        <>
+          <MenuSubmenu
+            role="menuitem"
+            label="Lead"
+            icon={<MenuRowIcon icon={Robot} />}
             className={MENU_ITEM_CLASS}
-            title="Hide it from Work. At its prompt it stops and resumes later; mid-turn it finishes first."
-            onClick={() => { void archiveAgentCliSession(session, binding); onClose(); }}
+            data-testid="session-menu-lead"
           >
-            <MenuRowIcon icon={Archive} />
-            Archive
-          </button>
-        ) : null}
-        {isChat ? (
-          <button
-            type="button"
-            data-testid="session-menu-restart-agent"
+            <button
+              type="button"
+              className={MENU_ITEM_CLASS}
+              role="menuitemcheckbox"
+              aria-checked={leadBackgroundShown}
+              data-testid="session-menu-lead-background"
+              title="Show what the Lead does by itself between your messages: reports from its threads and quiet turns."
+              onClick={() => {
+                setLeadBackgroundActivityShown(session.id, !leadBackgroundShown);
+                onClose();
+              }}
+            >
+              <MenuRowIcon icon={leadBackgroundShown ? EyeSlash : Eye} />
+              {leadBackgroundShown ? "Hide background activity" : "Show background activity"}
+            </button>
+            {onSaveLeadAsScout ? (
+              <button
+                role="menuitem"
+                type="button"
+                className={MENU_ITEM_CLASS}
+                data-testid="session-menu-save-lead-as-scout"
+                onClick={() => {
+                  onSaveLeadAsScout(session, binding, menu.machineName ?? null, menu.machineId ?? null);
+                  onClose();
+                }}
+              >
+                <MenuRowIcon icon={Robot} />
+                Save as Scout…
+              </button>
+            ) : null}
+            {onDemoteFromLead ? (
+              <button
+                role="menuitem"
+                type="button"
+                className={MENU_ITEM_CLASS}
+                data-testid="session-menu-demote-lead"
+                title="Convert back to a regular Work chat and return its managed threads to Work"
+                onClick={() => {
+                  onDemoteFromLead(session, binding);
+                  onClose();
+                }}
+              >
+                <MenuRowIcon icon={UserCircleMinus} />
+                Demote to chat
+              </button>
+            ) : null}
+          </MenuSubmenu>
+          {laneItem}
+          <MenuSubmenu
+            role="menuitem"
+            label="Organize"
+            icon={<MenuRowIcon icon={SquaresFour} />}
             className={MENU_ITEM_CLASS}
-            title="Fresh provider process, same conversation: picks up new skills, plugins, and MCP servers"
-            onClick={() => { void restartAgentSession(session, binding); onClose(); }}
+            data-testid="session-menu-organize"
           >
-            <MenuRowIcon icon={ArrowClockwise} />
-            Restart agent session
-          </button>
-        ) : null}
-        {canStopRuntime ? (
-          <button
-            type="button"
-            className={DESTRUCTIVE_ITEM_CLASS}
-            disabled={deletingSessionId === session.id}
-            onClick={() => { onStopAndDelete(session, binding); onClose(); }}
-          >
-            <MenuRowIcon icon={Trash} danger />
-            {deletingLabel ?? "Stop & delete"}
-          </button>
-        ) : null}
-        {isChat ? (
-          <button
-            type="button"
-            className={DESTRUCTIVE_ITEM_CLASS}
-            disabled={deletingSessionId === session.id}
-            onClick={() => { onDeleteChat(session, binding); onClose(); }}
-          >
-            <MenuRowIcon icon={Trash} danger />
-            {deletingLabel ?? "Delete chat"}
-          </button>
-        ) : null}
-        {!isRunning && !isChat ? (
-          <button
-            type="button"
-            className={DESTRUCTIVE_ITEM_CLASS}
-            disabled={deletingSessionId === session.id}
-            onClick={() => { onDeleteSession(session, binding); onClose(); }}
-          >
-            <MenuRowIcon icon={Trash} danger />
-            {deletingLabel ?? "Delete session"}
-          </button>
-        ) : null}
+            {changeStatusItem}
+            {workGroupItem}
+            {notificationsItem}
+          </MenuSubmenu>
+        </>
+      ) : (
+        <>
+          {changeStatusItem}
+          {workGroupItem}
+          {laneItem}
+          {notificationsItem}
+        </>
+      )}
+      {sessionItem}
+      <MenuSeparator />
+      {canStopRuntime ? (
+        <button
+          role="menuitem"
+          type="button"
+          className={MENU_ITEM_CLASS}
+          onClick={() => {
+            onStopRuntime({ ptyId: session.ptyId!, sessionId: session.id }, binding);
+            onClose();
+          }}
+        >
+          <MenuRowIcon icon={Stop} />
+          Stop runtime
+        </button>
+      ) : null}
+      {canStopRuntime ? (
+        <button
+          role="menuitem"
+          type="button"
+          className={DESTRUCTIVE_ITEM_CLASS}
+          disabled={deletingSessionId === session.id}
+          onClick={() => { onStopAndDelete(session, binding); onClose(); }}
+        >
+          <MenuRowIcon icon={Trash} danger />
+          {deletingLabel ?? "Stop & delete"}
+        </button>
+      ) : null}
+      {isChat || !isRunning ? deleteItem : null}
     </ContextMenuSurface>
   );
 }

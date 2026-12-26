@@ -90,14 +90,15 @@ function ChecksNote({ note }: { note: PrHeaderChecksNote }) {
 
 export type PrDetailHeaderProps = {
   pr: PrWithConflicts;
-  /** The route has coordinates but GitHub has not resolved the row yet. */
-  provisional: boolean;
+  showRepository: boolean;
+  readOnly: boolean;
   activeTab: DetailTab;
   onSelectTab: (tab: DetailTab) => void;
   filesCount: number;
   /** The code / tests / docs / generated split of the files the pane holds. */
   changeSummary?: PrChangeKindSummary | null;
   checksNote: PrHeaderChecksNote;
+  showOwnApproval: boolean;
   author: PrUser | null;
   lane: LaneSummary | null;
   linkedChats: AgentChatSessionSummary[];
@@ -126,12 +127,14 @@ export type PrDetailHeaderProps = {
  */
 export const PrDetailHeader = React.memo(function PrDetailHeader({
   pr,
-  provisional,
+  showRepository,
+  readOnly,
   activeTab,
   onSelectTab,
   filesCount,
   changeSummary = null,
   checksNote,
+  showOwnApproval,
   author,
   lane,
   linkedChats,
@@ -169,17 +172,10 @@ export const PrDetailHeader = React.memo(function PrDetailHeader({
     else if (runtimePin) void window.ade.prs.openInGitHub(pr.id, runtimePin);
   };
 
-  const badge = provisional
-    ? {
-      label: "Resolving",
-      color: COLORS.textMuted,
-      bg: `color-mix(in srgb, ${COLORS.textMuted} 9%, transparent)`,
-      border: `color-mix(in srgb, ${COLORS.textMuted} 19%, transparent)`,
-    }
-    : getPrStateBadge(pr.state);
+  const badge = getPrStateBadge(pr.state);
   const shownChats = linkedChats.slice(0, MAX_CHAT_CHIPS);
   const hiddenChats = linkedChats.length - shownChats.length;
-  const showOpenAsLane = !pr.laneId && unmappedAffordance?.canCreateLane && !isTerminalPrState(pr.state);
+  const showOpenAsLane = !readOnly && !pr.laneId && unmappedAffordance?.canCreateLane && !isTerminalPrState(pr.state);
   const refreshing = Boolean(actions.refreshing);
   const showSwitcher = Boolean(switcher && switcher.prs.length > 1);
 
@@ -191,14 +187,17 @@ export const PrDetailHeader = React.memo(function PrDetailHeader({
     >
       <div className="ade-pr-detail-header-card">
         {/* Row 1 — number, author, age, state · Open as lane */}
-        <div className="ade-pr-detail-header-meta">
+        <div className="ade-pr-detail-header-meta" data-own-approval={showOwnApproval || undefined}>
           <SmartTooltip content={{ label: "Open on GitHub", description: pr.githubUrl }}>
             <button
               type="button"
               onClick={openOnGitHub}
-              className="ade-pr-detail-header-number"
+              className="ade-pr-detail-header-number max-w-full"
               style={{ fontFamily: MONO_FONT, fontSize: 12.5, fontWeight: 600, color: COLORS.accent }}
             >
+              {showRepository ? (
+                <span className="min-w-0 break-all">{pr.repoOwner}/{pr.repoName}</span>
+              ) : null}
               #{pr.githubPrNumber}
               <ArrowSquareOut size={11} />
             </button>
@@ -208,18 +207,20 @@ export const PrDetailHeader = React.memo(function PrDetailHeader({
             <span className="ade-pr-detail-header-author">
               <span aria-hidden style={{ color: COLORS.textDim }}>·</span>
               <PrUserAvatar user={author} size={16} />
-              <span style={{ color: COLORS.textSecondary, fontWeight: 500 }}>{author.login}</span>
+              <span className="truncate" title={author.login} style={{ color: COLORS.textSecondary, fontWeight: 500 }}>
+                {author.login}
+              </span>
             </span>
           ) : null}
           {pr.createdAt ? (
-            <span style={{ color: COLORS.textMuted }} title={new Date(pr.createdAt).toLocaleString()}>
+            <span className="ade-pr-detail-header-age" style={{ color: COLORS.textMuted }} title={new Date(pr.createdAt).toLocaleString()}>
               <span aria-hidden style={{ color: COLORS.textDim, marginRight: 6 }}>·</span>
               opened {relativeWhen(pr.createdAt)}
             </span>
           ) : null}
           {/* Only when it says something the "opened" time does not. */}
           {pr.createdAt && pr.updatedAt && relativeWhen(pr.updatedAt) !== relativeWhen(pr.createdAt) ? (
-            <span style={{ color: COLORS.textMuted }} title={new Date(pr.updatedAt).toLocaleString()} data-testid="pr-header-updated">
+            <span className="ade-pr-detail-header-age" style={{ color: COLORS.textMuted }} title={new Date(pr.updatedAt).toLocaleString()} data-testid="pr-header-updated">
               <span aria-hidden style={{ color: COLORS.textDim, marginRight: 6 }}>·</span>
               updated {relativeWhen(pr.updatedAt)}
             </span>
@@ -227,7 +228,15 @@ export const PrDetailHeader = React.memo(function PrDetailHeader({
           <span className="ade-pr-detail-header-badge" style={{ flexShrink: 0 }}>
             <InlinePrBadge {...badge} />
           </span>
-          <span style={{ flex: 1 }} />
+          {showOwnApproval ? (
+            <span className="ade-pr-detail-header-review" role="status">
+              <Check size={13} weight="bold" color={COLORS.checkPass} aria-hidden />
+              <span style={{ color: COLORS.textSecondary }}>You approved</span>
+              <span aria-hidden style={{ color: COLORS.textDim }}>·</span>
+              <span style={{ color: COLORS.warning }}>More review needed</span>
+            </span>
+          ) : null}
+          <span style={{ marginLeft: "auto" }} />
           {showSwitcher && switcher ? <PrSwitcherStepper switcher={switcher} /> : null}
           {showOpenAsLane ? (
             <SmartTooltip content={{ label: "Open as lane", description: "Check this pull request's branch out into a local lane so you can run and edit it here." }}>
@@ -244,7 +253,7 @@ export const PrDetailHeader = React.memo(function PrDetailHeader({
         </div>
 
         {/* Row 2 — title */}
-        {editingTitle ? (
+        {editingTitle && !readOnly ? (
           <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
             <input
               value={titleDraft}
@@ -268,11 +277,13 @@ export const PrDetailHeader = React.memo(function PrDetailHeader({
         ) : (
           <div className="ade-pr-detail-header-identity">
             <h2 className="ade-pr-detail-header-title" title={pr.title}>{pr.title}</h2>
-            <SmartTooltip content={{ label: "Edit title", description: "Rename this pull request on GitHub." }}>
-              <button type="button" className="ade-pr-detail-header-edit" onClick={onStartTitleEdit} aria-label="Edit title">
-                <PencilSimple size={13} />
-              </button>
-            </SmartTooltip>
+            {!readOnly ? (
+              <SmartTooltip content={{ label: "Edit title", description: "Rename this pull request on GitHub." }}>
+                <button type="button" className="ade-pr-detail-header-edit" onClick={onStartTitleEdit} aria-label="Edit title">
+                  <PencilSimple size={13} />
+                </button>
+              </SmartTooltip>
+            ) : null}
           </div>
         )}
 
@@ -378,7 +389,7 @@ export const PrDetailHeader = React.memo(function PrDetailHeader({
               </button>
             </SmartTooltip>
           ) : null}
-          {pr.state === "draft" ? (
+          {!readOnly && pr.state === "draft" ? (
             <button
               type="button"
               onClick={onReadyForReview}
@@ -390,7 +401,11 @@ export const PrDetailHeader = React.memo(function PrDetailHeader({
               Ready for review
             </button>
           ) : null}
-          <PrActionsDropdown {...actions} />
+          {readOnly ? (
+            <SmartTooltip content={{ label: "Read only", description: "Open this repository as a project or use GitHub to make changes." }}>
+              <span className="text-xs text-muted-fg">Read only</span>
+            </SmartTooltip>
+          ) : <PrActionsDropdown {...actions} />}
         </div>
       </div>
     </div>

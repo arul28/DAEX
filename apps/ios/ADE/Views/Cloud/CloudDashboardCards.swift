@@ -3,7 +3,7 @@ import UIKit
 
 // The ADE Cloud page's cards (`CloudDashboardScreen`), top to bottom: the
 // hero (your plan) with the ads switch and the notices, lanes and computers,
-// sizes and prices, invite friends, sign-ins and what agents may do. No other
+// sizes and prices, invite friends, sign-ins and the always-allowed list. No other
 // plan is shown: one can't be bought or changed here (App Store 3.1.1). A wide
 // page puts the money (credits, invites) left and the computers right. The
 // switches are `CloudAdsCards.swift`, the sign-ins card
@@ -17,6 +17,9 @@ struct CloudDashboardScreen: View {
   var onClose: (() -> Void)?
   /// True on a phone: a row pushes the computer. False in the book layout: a row selects it.
   var pushes: Bool
+  /// Opens a row's computer in the sheet's own stack. Nil where the page is
+  /// itself pushed (Settings): a row there is a plain link.
+  var onOpenComputer: ((String) -> Void)?
   /// "You're on Plus", once per account, plan and period (`CloudPlanSeenStore`).
   @State private var moment: CloudPlanMoment?
   /// The account server's own read wins for a tester's provider pick: a save lands there first.
@@ -41,9 +44,9 @@ struct CloudDashboardScreen: View {
   @ViewBuilder private var computersRegion: some View {
     // A move of a computer to the other kind, while it runs (and its reason once it failed).
     ForEach(store.shownMoves) { move in
-      CloudMoveCard(store: store, move: move)
+      CloudMoveCard(store: store, move: move, onOpenKept: onOpenComputer, linksKept: onOpenComputer == nil)
     }
-    CloudLanesCard(store: store, pushes: pushes)
+    CloudLanesCard(store: store, pushes: pushes, onOpenComputer: onOpenComputer)
     CloudSavedLaneWorkCard(store: store)
     if let account = store.account, account.catalog != nil {
       CloudSizesCard(account: account, tiers: store.tiers)
@@ -63,7 +66,7 @@ struct CloudDashboardScreen: View {
     }
   }
 
-  /// The rest that is about the computers: sign-ins, what agents may do, the testers' iPhone pick.
+  /// The rest that is about the computers: sign-ins, what agents may always start, the testers' iPhone pick.
   @ViewBuilder private var machinesRest: some View {
     if store.isDirect {
       // No computer answers for the account: show GitHub and the account's ADE Cloud provider sign-ins directly.
@@ -124,6 +127,7 @@ struct CloudDashboardScreen: View {
         .padding(.top, 8)
         .padding(.bottom, 36)
       }
+      .scrollIndicators(.hidden)
       .onAppear { scrollIfRequested(proxy) }
       .onChange(of: store.syncService.settingsRequestedAnchor) { _, _ in scrollIfRequested(proxy) }
       .onChange(of: store.phase) { _, _ in scrollIfRequested(proxy) }
@@ -147,8 +151,8 @@ struct CloudDashboardScreen: View {
   }
 
   private func scrollIfRequested(_ proxy: ScrollViewProxy) {
-    guard let target = store.syncService.settingsRequestedAnchor, target == "cloud-sign-ins" else { return }
-    // Keep the scroll request until the sign-ins card actually renders (not while
+    guard let target = store.syncService.settingsRequestedAnchor, ["cloud-sign-ins", CloudAlwaysAllowedRows.anchor].contains(target) else { return }
+    // Keep the scroll request until its card actually renders (not while
     // loading empty or showing an error banner before a retry succeeds).
     if case .loading = store.phase, store.machines.isEmpty, store.account == nil { return }
     if case .failed = store.phase { return }
@@ -280,7 +284,7 @@ struct CloudHero: View {
           if waiting.leftMilli > 0 {
             waitingBalance(waiting.leftMilli, words: words)
           } else {
-            Text("Free \(words.unit) with GitHub")
+            Text("Verify your account for free \(words.unit)")
               .font(.system(size: 13))
               .foregroundStyle(CloudBrandColor.skyText2)
           }
@@ -466,11 +470,30 @@ struct CloudHero: View {
       )
       // Keep the zero-balance explanation and the safety of running work together.
       let held = account.freeRulesApply && (account.freePlan?.state == "refused" || cloudFreeGithubLine(account) != nil)
+      let githubHoldState = account.freeRulesApply ? account.freePlan?.github?.state : nil
+      let canSwitchGithub = githubHoldState == "too_new" || githubHoldState == "used"
       ForEach(notes.filter { $0.tone == .warn }, id: \.self) { note in
         Text(account.outOfHours && !held ? "\(note.text) Running work is saved before computers stop." : note.text)
           .font(.system(size: 12))
           .foregroundStyle(Color(red: 0.988, green: 0.827, blue: 0.302))
           .fixedSize(horizontal: false, vertical: true)
+      }
+      if canSwitchGithub && github.state != .signedOut && github.state != .unsupported {
+        Button(github.connecting ? "Switching…" : "Switch GitHub account") {
+          Task { @MainActor in
+            await github.switchAccount(forCloudLaunch: true)
+            await store.refresh()
+          }
+        }
+        .buttonStyle(ADEKitButtonStyle())
+        .disabled(github.connecting)
+        .accessibilityIdentifier("Cloud.Hero.SwitchGitHub")
+        if let problem = github.problem {
+          Text(problem)
+            .font(.footnote)
+            .foregroundStyle(CloudBrandColor.skyText2)
+            .fixedSize(horizontal: false, vertical: true)
+        }
       }
       // Bonus credits: a plain line, never a pill.
       let facts = notes.filter { $0.tone != .warn }
@@ -568,10 +591,12 @@ struct CloudNotices: View {
           ADESettingsNotice(message: cloudTimedWakesCancelledSentence(wakes, resetsAt: account.billing?.periodEnd, words: CloudBalanceWords(account)), tone: .warn)
         }
         ForEach(account.dueForDeletion, id: \.instanceId) { entry in
-          if let held = CloudIdleHeldWords(entry, now: store.now.timeIntervalSince1970 * 1000) {
+          let now = store.now.timeIntervalSince1970 * 1000
+          if let held = CloudIdleHeldWords(entry, now: now) {
             CloudIdleHeldCard(store: store, instanceId: entry.instanceId, words: held)
-          } else {
-            ADESettingsNotice(message: cloudIdleCleanupMessage(entry, now: store.now.timeIntervalSince1970 * 1000), tone: .warn)
+          } else if let words = CloudIdleDeletingWords(entry, now: now) {
+            // One computer: its list is open. Several: each opens its own.
+            CloudIdleDeletingCard(store: store, instanceId: entry.instanceId, words: words, factsOpen: account.dueForDeletion.count == 1)
           }
         }
       }
@@ -579,6 +604,102 @@ struct CloudNotices: View {
         ADESettingsNotice(message: error, tone: .crit, dismiss: { store.actionError = nil })
       }
     }
+  }
+}
+
+/// "pricing-page's computer is deleted in 1 day" (desktop
+/// `CloudIdleDeletingBanner`): why in one line, Keep it, and what is kept and
+/// what isn't as a list. Amber is only the time left and the mark's dot.
+struct CloudIdleDeletingCard: View {
+  @ObservedObject var store: CloudPaneStore
+  let instanceId: String
+  let words: CloudIdleDeletingWords
+  /// The list open from the start.
+  var factsOpen = false
+  @State private var showsFacts = false
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+  private var factsShown: Bool { factsOpen || showsFacts }
+
+  var body: some View {
+    let machine = store.canManage ? store.machine(instanceId) : nil
+    HStack(alignment: .top, spacing: 12) {
+      if !dynamicTypeSize.isAccessibilitySize {
+        ADEKitMarkWell(dot: .warn) { CloudLogo(size: 15) }
+      }
+      VStack(alignment: .leading, spacing: 0) {
+        Text("\(words.subject) is deleted \(Text(words.time).foregroundStyle(ADEColor.warningText))")
+          .font(.subheadline.weight(.semibold))
+          .foregroundStyle(ADEColor.textPrimary)
+          .fixedSize(horizontal: false, vertical: true)
+        Text(machine == nil ? "\(words.why) \(words.keepHint)" : words.why)
+          .font(.footnote)
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+          .padding(.top, 3)
+        if factsShown {
+          VStack(alignment: .leading, spacing: 8) {
+            fact("checkmark", ADEColor.success, "Kept", [words.kept])
+            if !words.lost.isEmpty { fact("xmark", ADEColor.warningText, "Not kept", words.lost) }
+          }
+          .padding(.top, 12)
+          .transition(.opacity)
+        }
+        if machine != nil || !factsOpen {
+          HStack(spacing: 14) {
+            if let machine {
+              Button("Keep it") { ADEHaptics.light(); Task { await store.keep(machine) } }
+                .buttonStyle(ADEKitButtonStyle(prominent: true, adaptive: dynamicTypeSize.isAccessibilitySize))
+                .disabled(store.busy.contains(instanceId))
+            }
+            if !factsOpen {
+              Button {
+                withAnimation(.easeOut(duration: 0.18)) { showsFacts.toggle() }
+              } label: {
+                HStack(spacing: 4) {
+                  Text("What's kept?")
+                  Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .rotationEffect(.degrees(factsShown ? 180 : 0))
+                }
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(ADEColor.textSecondary)
+                .frame(minHeight: 36)
+                .contentShape(Rectangle().inset(by: -4))
+              }
+              .buttonStyle(.plain)
+              .accessibilityValue(factsShown ? "Open" : "Closed")
+            }
+          }
+          .padding(.top, 11)
+        }
+      }
+    }
+    .adeKitCard()
+    .accessibilityElement(children: .contain)
+    .accessibilityIdentifier("Cloud.IdleDeleting.\(instanceId)")
+  }
+
+  private func fact(_ symbol: String, _ tint: Color, _ label: String, _ lines: [String]) -> some View {
+    HStack(alignment: .firstTextBaseline, spacing: 7) {
+      Image(systemName: symbol)
+        .font(.system(size: 10, weight: .bold))
+        .foregroundStyle(tint)
+        .frame(width: 12)
+        .accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: 2) {
+        Text(label)
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(ADEColor.textPrimary)
+        ForEach(lines, id: \.self) { line in
+          Text(line)
+            .font(.footnote)
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+    }
+    .accessibilityElement(children: .combine)
   }
 }
 
@@ -683,6 +804,7 @@ struct CloudIdleHeldCard: View {
 struct CloudLanesCard: View {
   @ObservedObject var store: CloudPaneStore
   var pushes: Bool
+  var onOpenComputer: ((String) -> Void)?
   /// The lanes ADE kept without a computer, every project's: they list under the computers.
   @ObservedObject private var cloudStore = AccountCloudStore.shared
 
@@ -751,25 +873,25 @@ struct CloudLanesCard: View {
   private func row(_ machine: CloudPhoneMachine) -> some View {
     let rowView = CloudMachineRow(
       machine: machine,
-      tier: cloudPhoneTier(of: machine, in: store.tiers),
+      tier: cloudPhoneTier(of: machine, in: store.allSizes),
       words: CloudBalanceWords(store.account),
       idle: store.account?.dueForDeletion.first { $0.instanceId == machine.instanceId },
       now: store.now,
-      busy: store.busy.contains(machine.instanceId)
+      busy: store.busy.contains(machine.instanceId),
+      title: store.displayName(for: machine)
     )
-    if pushes {
-      // A link that carries its page, not a value: Settings' stack keeps a
-      // `[String]` path, which can't hold a machine, so a value link there
-      // did nothing.
-      NavigationLink { CloudMachineScreen(store: store, instanceId: machine.instanceId) } label: { rowView }
-        .buttonStyle(ADEKitRowButtonStyle())
-    } else {
+    if let onOpenComputer {
       Button {
-        ADEHaptics.light()
-        store.selectedId = machine.instanceId
+        if !pushes { ADEHaptics.light() }
+        onOpenComputer(machine.instanceId)
       } label: { rowView }
         .buttonStyle(ADEKitRowButtonStyle())
-        .background(store.selected?.instanceId == machine.instanceId ? ADEColor.accent.opacity(0.12) : Color.clear)
+        .background(!pushes && store.selected?.instanceId == machine.instanceId ? ADEColor.accent.opacity(0.12) : Color.clear)
+    } else {
+      // A link that carries its page, not a value: Settings' stack keeps a
+      // `[String]` path of its own pages, so a value link there did nothing.
+      NavigationLink { CloudMachineScreen(store: store, instanceId: machine.instanceId) } label: { rowView }
+        .buttonStyle(ADEKitRowButtonStyle())
     }
   }
 }
@@ -781,6 +903,8 @@ struct CloudMachineRow: View {
   var idle: CloudPhoneAccount.IdleCleanup? = nil
   let now: Date
   var busy = false
+  /// Optional resolved display title (e.g. borrowing chat's title for a borrowed computer).
+  var title: String? = nil
   /// The phone's own read carries what each computer costs now (Pricing v3).
   @ObservedObject private var accountStore = AccountCloudStore.shared
 
@@ -788,11 +912,11 @@ struct CloudMachineRow: View {
   /// under Pricing v3; today's line otherwise (asleep: the state word says it).
   private var line: String {
     let base = cloudMachineLine(machine, tier: tier, now: now, words: words)
-    guard machine.isAwake, let adWords = CloudAdPriceWords(accountStore.account),
+    guard machine.isAwake, let adWords = CloudAdPriceWords(accountStore.account, for: machine),
           let listed = adWords.pricing.computer(machine.instanceId) else { return base }
     // The server lists a Mac's price per hour; a Mac is priced by the minute ("Mac · 4/min with ads").
     let price = CloudShownPrice(computer: listed, mac: machine.isMac)
-    let label = machine.isMac ? "Mac" : tier?.label ?? machine.size ?? ""
+    let label = machine.isMac ? "Mac" : tier?.shortLabel ?? machine.size ?? ""
     let parts = [label, adWords.compactPriceNow(price), adWords.shortReason(price)].compactMap { $0 }.filter { !$0.isEmpty }
     return parts.joined(separator: " · ")
   }
@@ -811,16 +935,20 @@ struct CloudMachineRow: View {
         .frame(width: 28, height: 28)
         .background(ADEKit.track, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
       VStack(alignment: .leading, spacing: 3) {
+        let mark = cloudMachineMark(machine, idle: idle, now: now)
+        let shownLine = (machine.isBorrowed && mark?.text != "Borrowed")
+          ? (line.isEmpty ? "Borrowed" : "Borrowed · \(line)")
+          : line
         HStack(spacing: 6) {
-          Text(machine.displayName)
+          Text(title ?? machine.displayName)
             .font(.system(size: 15, weight: .medium))
             .foregroundStyle(ADEColor.textPrimary)
             .lineLimit(1)
-          if let mark = cloudMachineMark(machine, idle: idle, now: now) {
+          if let mark {
             ADEKitTag(text: mark.text, tone: mark.tone)
           }
         }
-        Text(line)
+        Text(shownLine)
           .font(.system(size: 12.5))
           .foregroundStyle(ADEColor.textSecondary)
           .lineLimit(1)
@@ -857,7 +985,7 @@ struct CloudMachineRow: View {
 
 // MARK: Sizes
 
-/// The four sizes (`CloudSizeCards.tsx`), one row each, read at a glance:
+/// The offered sizes (`CloudSizeCards.tsx`), one row each, read at a glance:
 /// the hours left as time on that size (big; "Unlimited" on Small, which
 /// never uses hours unless the catalog rates it), CPU · memory, and "Full computer" where it is one.
 /// Never a multiplier and never disk. The desktop screen every size has is
@@ -1009,7 +1137,8 @@ struct CloudSizesCard: View {
         .background(CloudBrandColor.violet.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
       VStack(alignment: .leading, spacing: 3) {
         // The name never breaks; the tag goes under it when it doesn't fit beside it.
-        let name = Text(tier.label)
+        // A size with no name of its own goes by its shape: several would all read "Standard".
+        let name = Text(tier.tierName ?? facts(tier))
           .font(.system(size: 15, weight: .semibold))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(1).fixedSize()
@@ -1021,9 +1150,11 @@ struct CloudSizesCard: View {
         } else {
           name
         }
-        Text(facts(tier))
-          .font(.system(size: 12.5))
-          .foregroundStyle(ADEColor.textSecondary)
+        if tier.isTier || !tier.full {
+          Text(tier.isTier ? facts(tier) : "Standard computer")
+            .font(.system(size: 12.5))
+            .foregroundStyle(ADEColor.textSecondary)
+        }
         // Pricing v3: both prices ("8 credits an hour with ads · 10 with no ads").
         Text(CloudAdPriceWords(account).map { $0.rate(tier.ratePair) } ?? words.uses(tier))
           .font(.system(size: 12))
@@ -1459,7 +1590,6 @@ struct CloudAccountCode: View {
 
 struct CloudReadingRow: View {
   let title: String
-  var showsChevron = false
 
   var body: some View {
     HStack(spacing: 9) {
@@ -1469,7 +1599,6 @@ struct CloudReadingRow: View {
         .foregroundStyle(ADEColor.textSecondary)
         .fixedSize(horizontal: false, vertical: true)
       Spacer(minLength: 0)
-      if showsChevron { ADESettingsChevron() }
     }
     .padding(.horizontal, ADEKit.inset)
     .padding(.vertical, 10)
@@ -1478,27 +1607,22 @@ struct CloudReadingRow: View {
   }
 }
 
+/// What agents may start without asking, listed in place: no page behind it.
 struct CloudAgentsCard: View {
   @ObservedObject var store: CloudPaneStore
 
   var body: some View {
-    ADEKitCard(title: "What agents may do", symbol: "shield.lefthalf.filled", flush: true) {
-      NavigationLink {
-        CloudLimitsScreen(store: store)
-      } label: {
-        if let limits = store.limits {
-          ADESettingsRow(
-            title: cloudLimitsPresetName(limits),
-            hint: cloudLimitsSummary(limits, words: CloudBalanceWords(store.account))
-          ) { ADESettingsChevron() }
-        } else if let error = store.limitsError {
-          ADESettingsRow(title: "Agent limits", hint: error) { ADESettingsChevron() }
-        } else {
-          CloudReadingRow(title: "Reading agent limits…", showsChevron: true)
-        }
-      }
-      .buttonStyle(ADEKitRowButtonStyle())
+    let count = store.alwaysAllow?.count ?? 0
+    ADEKitCard(
+      title: "Always allowed",
+      symbol: "shield.lefthalf.filled",
+      count: count > 0 ? "\(count)" : nil,
+      hint: count > 0 ? "These start without asking you." : nil,
+      flush: true
+    ) {
+      CloudAlwaysAllowedRows(store: store, folds: true)
     }
+    .id(CloudAlwaysAllowedRows.anchor)
   }
 }
 

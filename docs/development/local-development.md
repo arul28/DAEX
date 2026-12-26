@@ -64,6 +64,19 @@ install only the Workers, run `npm ci` at the repo root.
 fetch it through `apps/desktop/scripts/ensure-electron.cjs` and fail with the
 download's exit code if they cannot.
 
+On glibc Linux x64, `setup` then runs `scripts/slim-dev-node-modules.mjs`. It
+removes the OpenCode and Copilot builds this computer cannot be using (musl, and
+no-AVX2) and hard-links the remaining agent CLI binaries between `apps/desktop`
+and `apps/ade-cli`, about 3.2 GB in all. The lockfiles do not change. The next
+`npm ci` or `npm install` in an app puts its packages back, so run the script
+again after it. It does nothing in CI, in release builds, on other systems, or
+with `DAEX_KEEP_ALL_AGENT_BINARIES=1`.
+
+A lane template that runs `npm ci` can run the script as its last command. Do
+not add it to a template that copies `node_modules` from another checkout: DAEX
+records those copies for its spare lanes as it makes them, before the setup
+commands, and a later change makes it discard them.
+
 Use Node 24 (the version in `.nvmrc`). CI and release builds use it too. The
 `daex` CLI itself runs on Node 22.13 or newer; before 24.14 it ignores
 `HTTPS_PROXY` (a brain says so once at start). See
@@ -160,8 +173,13 @@ Rules (`AGENTS.md` and the context skill link here):
   `NO_DEVTOOLS=1` itself.
 - **Stop what you started, brain included.** Stop the dev app's process group
   (the pid `dev-detached.mjs` printed), then confirm its brain exited:
-  `pgrep -fl "<your socket>"`. A full desktop typecheck takes an 8 GB heap; do
-  not run two at once.
+  `pgrep -fl "<your socket>"`.
+- **Run typechecks one at a time on memory-constrained machines.** Every app,
+  Worker and package uses native TypeScript 7. The runner sets Go's soft memory
+  limit from RAM and swap. Set `GOMEMLIMIT` to override it. The compiler can
+  exceed that target if the project needs more memory. Each `tsconfig.json`
+  reuses its own `.tsbuildinfo` file in `.ade/cache/`. For a full check, run
+  `npm run typecheck -- --incremental false` in the app directory.
 
 Run from a lane worktree under `.ade/worktrees/`, these commands run that
 lane's code but open the primary checkout's project data by default
@@ -174,6 +192,7 @@ npm run dev:desktop          # refresh the shared dev runtime, then launch deskt
 npm run dev:desktop:attach   # desktop only; fails if the dev runtime is not running or its build differs
 npm run dev:desktop:clean    # like dev:desktop, after clearing the Vite cache
 npm run dev:desktop -- --first-run  # walk setup as a brand-new user (below)
+npm run dev:desktop -- --harness    # signed out on scratch folders, for a test (below)
 npm run dev:runtime          # runtime only, in the foreground
 npm run dev:all              # start the shared dev runtime, then dev:desktop:attach
 npm run dev:stop             # stop the dev runtime (same as npm stop)
@@ -241,6 +260,63 @@ Never copy `~/.ade/secrets` into it: a copied session shares a refresh token,
 and whichever rotates it first signs the other out. The launcher refuses to
 reset the home while a brain listens on its socket.
 
+### Drive the app from a test (`--harness`)
+
+```bash
+npm run dev:desktop -- --harness                          # Home, on fresh scratch folders
+npm run dev:desktop -- --harness --project-root /tmp/app  # a throwaway project
+npm run dev:desktop -- --harness --harness-root /tmp/h    # keep the folders for a later run
+```
+
+`--harness` opens the app past the sign-in screen for a test or an agent to
+drive. It does not sign in: the account reads signed out, so sync, Cloud and the
+Lead refuse as they do for anyone signed out. The computer's own agent and
+GitHub CLI sign-ins still work, as in `--first-run`.
+
+- Its DAEX home, app data, agent tools, compile cache (`NODE_COMPILE_CACHE` too)
+  and empty project are in a new temp folder, which goes when the app closes or
+  you stop it, and stays, with its path printed, when the launch fails.
+- Ctrl+C, SIGTERM or a closed terminal ends the app and what it started, then the
+  brain, then the folder. A second signal does it at once.
+- It has its own brain and socket, with sync off, and refuses `--attach`. It
+  neither uses nor stops a brain already on its socket, or one that takes the
+  socket while the CLI builds: the launch fails instead.
+- It drops the shell's `DAEX_*` variables, and every `ADE_*` one that is not
+  about how the app is built, watched or drawn. It keeps `ADE_APP_CONTROL_*`,
+  `ADE_VITE_*`, `ADE_ELECTRON_REMOTE_DEBUGGING_PORT`, `ADE_DEV_NO_WATCH`,
+  `ADE_DEV_FAKE_MEDIA`, `ADE_DEV_RUNTIME_IDLE_EXIT_MS`,
+  `ADE_DISABLE_HARDWARE_ACCEL`, `ADE_CLI_VERSION` and `ADE_LOG_LEVEL`, and
+  `ADE_OPEN_DEVTOOLS` is read before the rest go.
+- It refuses any folder that is, holds or links into `~/.ade*`, `~/.daex*`,
+  Electron's app data folder, DAEX's folder in the user's cache folder or the DAEX
+  checkout. It refuses a `--socket` file in one of the first four, and an installed
+  DAEX's named pipe on Windows, however it is spelled. It refuses a project when
+  DAEX has a database for it, for a folder above it, or for the checkout its Git
+  worktree belongs to, and when Git cannot say which that is.
+- A `--project-root` inside `--harness-root` is made if it is not there, and can be
+  opened again. One outside has to exist. The last one named can be opened again
+  with the same `--harness-root`, as long as its database is the very file a
+  harness made there. One that DAEX itself made since is refused.
+- Its CDP port is, in this order, `ADE_APP_CONTROL_CDP_PORT`,
+  `ADE_APP_CONTROL_REMOTE_DEBUGGING_PORT`, then `--remote-debugging-port` or
+  `ADE_ELECTRON_REMOTE_DEBUGGING_PORT` (the flag wins). A port named there and
+  already in use fails the launch. With none, it takes a free one from 9222 up when
+  Electron starts, looking from a place its folder decides, so two harnesses
+  started together do not want the same one. It prints the one it uses.
+- No setup, tour, tip, survey or "What's new" opens by itself, and it closes
+  without asking. Unsaved edits or a lane being deleted keep it open instead; the
+  log says so (`desktop.dev_harness.*`).
+
+`apps/desktop/src/main/harnessIsolation.ts` owns these refusals. The launcher
+(`scripts/dev-harness.mjs`), the boot shim and `main.ts` each ask it, so an app
+started without the launcher needs `ADE_HOME`, `ADE_DESKTOP_USER_DATA_PATH`,
+`ADE_TOOLS_ROOT` and `ADE_COMPILE_CACHE_DIR` set to scratch folders. No shipped
+build has the mode: `__ADE_DEV_HARNESS__` is false in every build but the dev
+launcher's. `check-repo-invariants.mjs` checks that the source uses it only in
+forms the bundler drops, and `validate-packaged-tree.mjs` looks for what would be
+left of it in each pull request's build, in the update layers before they are
+signed, and in each release package.
+
 ### Browser preview of the renderer
 
 ```bash
@@ -267,7 +343,7 @@ The auto-started runtime is detached, so its output goes to an append-only log
 (`0600`, truncated past about 20 MB, best effort):
 
 ```text
-~/.ade/runtime/dev-runtime.out.log
+~/.ade/runtime/dev-runtime.out.log      # $ADE_HOME/runtime/ on a home of its own
 ```
 
 The launcher strips the detached runtime's environment: caller and run identity
@@ -295,9 +371,19 @@ npm run dev:desktop -- --socket /tmp/my-ade-dev.sock
 ADE_DEV_RUNTIME_SOCKET_PATH=/tmp/my-ade-dev.sock npm run dev:runtime
 ```
 
+A dev app signs in to the production service, like the installed app. For the
+development service, set `CLERK_ISSUER`, `CLERK_OAUTH_CLIENT_ID` and
+`CLERK_JWKS_URL` (`<issuer>/.well-known/jwks.json`) in the environment of the
+command that starts it; the values are `DEVELOPMENT_ADE_CLERK_*` in
+`apps/desktop/src/shared/accountDirectory.ts`, and the account server follows
+from the issuer. Do this only in a [dev test
+machine](#test-what-other-machines-call-into-a-dev-test-machine): the dev app
+shares `~/.ade`, so it would replace the installed app's sign-in.
+
 The launchers set the built-in browser's bridge endpoint
 (`ADE_DESKTOP_BRIDGE_SOCKET_PATH`) themselves, next to the runtime socket:
-`/tmp/my-ade-dev-bridge.sock`, or `<pipe>-bridge` on Windows
+`/tmp/my-ade-dev-bridge.sock`, or `<pipe>-bridge` on Windows, or a local
+socket named after the address of a `tcp://` runtime
 (`devDesktopBridgeSocketPath` in `scripts/dev-shared.mjs`). The dev brain and
 the dev desktop get the same one, and a value you set by hand is replaced.
 
@@ -362,7 +448,10 @@ official darwin-x64 Node (`node scripts/release-tools/officialNodeBinary.mjs
 Everything above applies, with these differences. See also
 [windows-support.md](./windows-support.md).
 
-**Endpoints are named pipes.** Pass a pipe name to `--socket`:
+**Endpoints are named pipes.** Pass a pipe name to `--socket`, or a Unix-style
+path: `/tmp/ade-runtime-<lane>.sock` becomes the same per-user pipe in every dev
+command and shell (`resolveDevSocketPath`), so the commands above work as
+written:
 
 ```powershell
 node scripts/dev-detached.mjs "$wt\perf\dev.log" npm run dev:desktop -- `
@@ -376,9 +465,9 @@ their command under `scripts/dev-console-host.mjs`, which gives it a hidden
 console (otherwise every `cmd.exe`, `git` and probe under it flashes a terminal
 window). Stop the whole tree with `taskkill /T /F /PID <pid>`.
 
-**Launch from PowerShell, not Git Bash.** MSYS rewrites POSIX-looking paths, so
-`\\.\pipe\ade-runtime-dev-x` reaches Node as `C:\pipe\ade-runtime-dev-x` and the
-runtime exits. `MSYS_NO_PATHCONV=1` also works.
+**Git Bash rewrites POSIX-looking paths.** The dev launchers repair the pipe names
+it mangles (`C:\pipe\x`, `C:/Program Files/Git/pipe/x`). Other commands, such as
+`daex --socket`, do not: run those from PowerShell, or set `MSYS_NO_PATHCONV=1`.
 
 **Do not set `ADE_HOME`.** Your account lives in `~/.ade`; a private home gives
 you a dev app on a sign-in page with no projects. The launcher refuses an
@@ -545,7 +634,7 @@ apps/desktop/release-alpha/ADE-Alpha-local.zip
 ```
 
 Beta is not a local build; it is an update track of the normal install
-(Settings > About > Updates), built by `.github/workflows/beta.yml`. To build one
+(Settings > Updates, on the first page), built by `.github/workflows/beta.yml`. To build one
 branch once: `gh workflow run beta.yml -f preview_ref=<branch>`. See
 [Update tracks](../features/onboarding-and-settings/desktop-auto-update.md#update-tracks-stable-and-beta).
 

@@ -29,6 +29,7 @@ import type {
 import type { AdeDb } from "../state/kvDb";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import type { Logger } from "../logging/logger";
+import { createChatEventWaitRegistry } from "../chat/chatEventWaitRegistry";
 import {
   createCustomWebhookService,
   type CustomWebhookService,
@@ -199,6 +200,7 @@ describe("customWebhookService", () => {
     fetchImpl?: typeof fetch;
     accountToken?: string | null;
     listUnstartedEventKeys?: () => string[];
+    receiveWait?: CustomWebhookServiceDeps["receiveWait"];
   } = {}): { service: CustomWebhookService; dispatch: ReturnType<typeof vi.fn> } {
     const dispatch = options.dispatch ?? vi.fn(async () => null);
     const service = createCustomWebhookService({
@@ -212,6 +214,7 @@ describe("customWebhookService", () => {
       getGatewayPublicUrl: () => null,
       dispatch,
       fetchImpl: options.fetchImpl,
+      receiveWait: options.receiveWait,
       ...(options.listUnstartedEventKeys ? { listUnstartedEventKeys: options.listUnstartedEventKeys } : {}),
     });
     activeService = service;
@@ -813,5 +816,129 @@ describe("customWebhookService", () => {
     expect(acked).not.toContain("evt-60");
     expect(acked).not.toContain("evt-61");
     expect(service.listDeliveries({ hookId: HOOK_OK, limit: 50 }).some((row) => row.outcome === "rate_limited")).toBe(false);
+  });
+
+  describe("one-use chat callbacks", () => {
+    /** The real wait registry in front of the real service; only the relay is a fixture. */
+    function setupWaits(rules: AutomationRule[] = []) {
+      const relayCalls: string[] = [];
+      let holdRelay: Promise<void> | null = null;
+      const fetchImpl = vi.fn(async (input: string | URL, init?: RequestInit) => {
+        if (String(input).includes("/hooks/register")) {
+          relayCalls.push(init?.method ?? "GET");
+          await holdRelay;
+          return jsonResponse({ ok: true });
+        }
+        return jsonResponse({ events: [], hasMore: false });
+      }) as unknown as typeof fetch;
+      const deliver = vi.fn(async () => "delivered" as const);
+      const waits = createChatEventWaitRegistry({ db, projectId: PROJECT_ID, logger: makeLogger(), changed() {}, deliver });
+      const start = () => setupService({
+        rules, fetchImpl, accountToken: "account-token", readSecret: defaultReadSecret,
+        receiveWait: (hookId, at) => waits.signal({ event: "webhook", hookId, at }),
+      });
+      const { service, dispatch } = start();
+      waits.start(service);
+      return {
+        service, dispatch, waits, deliver, relayCalls, start,
+        hold() {
+          let release = () => {};
+          holdRelay = new Promise<void>((resolve) => { release = resolve; });
+          return release;
+        },
+      };
+    }
+    const callback = (hookId: string, extra: Partial<WebhookIncomingRequest> = {}): WebhookIncomingRequest => ({
+      hookId, method: "POST", headers: { "content-type": "application/json" }, query: { key: "private-query" },
+      rawBody: Buffer.from(githubBody, "utf8"), via: "relay", ...extra,
+    });
+    const storedDeliveries = () => db.all("select id from automation_webhook_deliveries");
+
+    it("wakes once despite relay clock skew, then keeps no trace of the URL or a retry while the relay is slow", async () => {
+      const t = setupWaits();
+      const wait = await t.waits.arm({ sessionId: "chat", event: "webhook" }, {});
+      const release = t.hold();
+      const receivedAt = new Date(Date.now() - 10 * 60_000).toISOString();
+      expect((await t.service.receive(callback(wait.hookId!, { receivedAt }))).outcome).toBe("ran");
+      // The relay has not answered the removal yet: a retry and a restart both land here.
+      expect((await t.service.receive(callback(wait.hookId!))).outcome).toBe("not_found");
+      expect(storedDeliveries()).toEqual([]);
+      t.service.stop();
+      expect(t.start().service.listHookIds()).toEqual([]);
+      release();
+      await vi.waitFor(() => expect(t.deliver).toHaveBeenCalledTimes(1));
+      expect(t.relayCalls).toEqual(["POST", "DELETE"]);
+      expect(t.dispatch).not.toHaveBeenCalled();
+      t.waits.dispose();
+    });
+
+    it("retries an unsuccessful relay removal on restart without restoring the callback", async () => {
+      const methods: string[] = [];
+      const fetchImpl = (async (url: unknown, init?: RequestInit) => {
+        if (!String(url).includes("/hooks/register")) return jsonResponse({ events: [] });
+        methods.push(init?.method ?? "GET");
+        return new Response("{}", { status: methods.length <= 2 ? 503 : 200 });
+      }) as typeof fetch;
+      const start = () => setupService({ accountToken: "test", fetchImpl }).service;
+      seedHook("wh-delete", "secret", new Date().toISOString());
+      const first = start();
+      // A failed startup refresh does not prove the public URL is gone.
+      first.start();
+      await vi.waitFor(() => expect(db.get<{ relay_error: string }>("select relay_error from automation_webhook_hooks")?.relay_error).toBeTruthy());
+      await first.retireEndpoint("wh-delete");
+      expect(first.listHookIds()).toEqual([]);
+      first.stop();
+      const second = start();
+      second.start();
+      await vi.waitFor(() => expect(methods).toEqual(["POST", "DELETE", "DELETE"]));
+      expect((await second.receive(callback("wh-delete"))).outcome).toBe("not_found");
+      expect(db.all("select hook_id from automation_webhook_hooks")).toEqual([]);
+    });
+
+    it("leaves a callback for the relay to retry during shutdown without recording its contents", async () => {
+      const t = setupWaits();
+      const wait = await t.waits.arm({ sessionId: "chat", event: "webhook" }, {});
+      t.waits.dispose();
+      await expect(t.service.receive(callback(wait.hookId!))).rejects.toThrow();
+      expect(storedDeliveries()).toEqual([]);
+      t.service.stop();
+    });
+
+    it("leaves a URL that a signed, filtered rule also uses to that rule when the wait is cancelled", async () => {
+      const rules: AutomationRule[] = [];
+      const t = setupWaits(rules);
+      const wait = await t.waits.arm({ sessionId: "chat", event: "webhook" }, {});
+      const hookId = wait.hookId!;
+      rules.push(makeRule({
+        hookId, signature: githubSignatureConfig, filters: [{ path: "body.action", op: "equals", value: "opened" }],
+      }));
+      const signed = (body: string) => callback(hookId, {
+        rawBody: Buffer.from(body, "utf8"),
+        headers: { "content-type": "application/json", [SIGNATURE_HEADER]: `sha256=${hmacHex(GITHUB_SECRET, body)}` },
+      });
+      expect((await t.service.receive(callback(hookId))).outcome).toBe("missing_signature");
+      expect((await t.service.receive(signed(JSON.stringify({ action: "closed" })))).outcome).toBe("filtered");
+      expect(t.waits.list()[0]?.status).toBe("waiting");
+      t.waits.cancel({ sessionId: "chat", id: wait.id });
+      expect(await t.service.retireEndpoint(hookId)).toBe(false);
+      expect((await t.service.receive(signed(githubBody))).outcome).toBe("ran");
+      expect(t.dispatch).toHaveBeenCalledTimes(1);
+      expect(t.deliver).not.toHaveBeenCalled();
+      expect(t.relayCalls).toEqual(["POST"]);
+      t.waits.dispose();
+    });
+
+    it("removes the relay's copy again when a wait is cancelled while its URL is being registered", async () => {
+      const t = setupWaits();
+      const wait = await t.waits.arm({ sessionId: "chat", event: "webhook" }, {});
+      const release = t.hold();
+      t.service.start(); // Refreshes every registration, this one included.
+      await vi.waitFor(() => expect(t.relayCalls).toEqual(["POST", "POST"]));
+      t.waits.cancel({ sessionId: "chat", id: wait.id });
+      await vi.waitFor(() => expect(t.relayCalls).toEqual(["POST", "POST", "DELETE"]));
+      release();
+      await vi.waitFor(() => expect(t.relayCalls).toEqual(["POST", "POST", "DELETE", "DELETE"]));
+      t.waits.dispose();
+    });
   });
 });

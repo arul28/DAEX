@@ -266,11 +266,13 @@ export type BuiltInBrowserDesktopBridgeClient = {
    * `viewport`: lay the page out at the viewer's size while it watches (an older desktop ignores it).
    * `ifNoneMatchCapturedAt`: optional conditional-poll token; when it matches the newest frame,
    * the desktop omits `frame` and replies with `unchanged: true` plus fresh tab metadata.
+   * `live`: the viewer has the tab as live video (`live_video.*`), so no `frame` at all.
    */
   captureTabFrameForRuntime: (input: {
     tabId: string;
     maxWidth: number | null;
     viewport?: BuiltInBrowserRemoteViewport | null;
+    live?: boolean;
     ifNoneMatchCapturedAt?: string | null;
   }) => Promise<BuiltInBrowserRemoteTabFrame | null>;
   sendTabInputForRuntime: (input: { tabId: string; event: BuiltInBrowserRemoteInputEvent }) => Promise<{ ok: boolean }>;

@@ -1,19 +1,17 @@
 import type { OpenProjectBinding } from "../../shared/types";
-import { pinKey } from "../state/pinKey";
 
 /**
- * A clicked `localhost` link waiting for the Browser pane to mount.
+ * A clicked link waiting for the Work Browser pane to come on screen.
  *
- * On a remote machine's chat, `localhost:4180` means that machine's port, so
- * the pane opens the link: it asks for the tunnel, keeps the address the user
- * clicked in the URL bar, and remembers which tab shows the other machine.
- * Clicking the link reveals the pane, but the pane is not mounted at that
- * moment (Git or another tool was showing). So the link waits here, and the
- * pane takes it when it mounts.
+ * Only the pane knows which tabs it shows: a chat on another machine or in
+ * another copy of the project has its own tabs. The pane also keeps the clicked
+ * address of a remote machine's `localhost` in the URL bar. A click brings the
+ * pane on screen, but the pane is not there at that moment (Git or another tool
+ * was showing, or another page). So the link waits here, and the pane takes it
+ * when it shows.
  *
- * Every hold has a fallback. If no pane takes the link in time, it opens through
- * the plain browser call, which still tunnels the URL to that machine. Only
- * the URL bar shows the tunnel address instead of the one that was clicked.
+ * Every hold has a fallback. If no pane takes the link in time, the opener
+ * makes the tab itself, in the tabs of the project the link came from.
  */
 
 export type PendingBrowserLinkOpen = {
@@ -22,48 +20,44 @@ export type PendingBrowserLinkOpen = {
   runtimePin: OpenProjectBinding | null;
 };
 
-type Held = PendingBrowserLinkOpen & {
-  id: number;
-  fallback: ReturnType<typeof setTimeout>;
+/** `projectKey`: the project tab on screen at the click. Another project's pane leaves the link alone. */
+type HeldBrowserLinkOpen = PendingBrowserLinkOpen & { projectKey: string | null };
+
+type Held = {
+  link: HeldBrowserLinkOpen;
+  fallback: () => void;
+  timer: ReturnType<typeof setTimeout>;
 };
 
 /** Long enough for the Work pane to switch tools and mount the browser. */
 const FALLBACK_MS = 3_000;
 const HOLD_CAP = 8;
 
-let nextId = 1;
 let holds: Held[] = [];
 
-export function holdBrowserLinkOpen(
-  link: PendingBrowserLinkOpen,
-  fallback: (link: PendingBrowserLinkOpen) => void,
-): void {
-  const id = nextId++;
-  const timer = setTimeout(() => {
-    const index = holds.findIndex((held) => held.id === id);
-    if (index < 0) return;
-    const [held] = holds.splice(index, 1);
-    fallback({ url: held!.url, runtimePin: held!.runtimePin });
-  }, FALLBACK_MS);
-  holds.push({ ...link, id, fallback: timer });
-  while (holds.length > HOLD_CAP) {
-    const dropped = holds.shift();
-    if (dropped) clearTimeout(dropped.fallback);
-  }
+export function holdBrowserLinkOpen(link: HeldBrowserLinkOpen, fallback: () => void): void {
+  const held: Held = { link, fallback, timer: setTimeout(() => openWithoutPane(held), FALLBACK_MS) };
+  holds.push(held);
+  // Past the cap the oldest link stops waiting. It still opens.
+  if (holds.length > HOLD_CAP) openWithoutPane(holds[0]!);
 }
 
-/**
- * Take every link held for a pane on `paneBinding`. A link held with no pin
- * belongs to whichever pane runs on the window's machine, so any pane can
- * take it.
- */
-export function takeHeldBrowserLinkOpens(paneBinding: OpenProjectBinding | null): PendingBrowserLinkOpen[] {
-  const key = pinKey(paneBinding);
+function openWithoutPane(held: Held): void {
+  clearTimeout(held.timer);
+  holds = holds.filter((other) => other !== held);
+  held.fallback();
+}
+
+/** Take every held link of the pane's project that the pane says it can open. */
+export function takeHeldBrowserLinkOpens(
+  projectKey: string | null,
+  canOpen: (link: PendingBrowserLinkOpen) => boolean,
+): PendingBrowserLinkOpen[] {
   const taken: PendingBrowserLinkOpen[] = [];
   holds = holds.filter((held) => {
-    if (held.runtimePin && pinKey(held.runtimePin) !== key) return true;
-    clearTimeout(held.fallback);
-    taken.push({ url: held.url, runtimePin: held.runtimePin });
+    if (held.link.projectKey !== projectKey || !canOpen(held.link)) return true;
+    clearTimeout(held.timer);
+    taken.push(held.link);
     return false;
   });
   return taken;

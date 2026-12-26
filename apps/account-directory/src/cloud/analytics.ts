@@ -1,6 +1,8 @@
 import { accountDistinctId, uuidFromSeed } from "../sinkUtils";
 import type { CloudFreeModelsErrorCode, CloudPlanId, CloudTierId } from "./contract";
+import { isDeletedAccountKey } from "./deletedAccount";
 import type { GithubAppClientKind, GithubAppClientReturnStatus, GithubAppConnectMode, GithubAppSetupAction } from "../githubApp/contract";
+import { readClerkUser } from "./email";
 import { logCloud, type CloudEnv } from "./store";
 
 /**
@@ -10,8 +12,11 @@ import { logCloud, type CloudEnv } from "./store";
  * so it records them, not the apps.
  *
  * Closed names and values only: no instance id, name, size in numbers, price,
- * message or Stripe id. The distinct id is the same account hash the apps
- * identify with. The uuid comes from the account, the action, a key and a
+ * message or Stripe id. A disk's size and what a day cost DAEX go as closed
+ * buckets (`cloudDiskBucket`, `cloudCostBucket`); the owner's exact numbers are
+ * in `cloud_account_days` (`costReport.ts`). The distinct id is the same account hash the apps
+ * identify with, and `is_internal` marks DAEX's own accounts
+ * (`sendAccountEvent`). The uuid comes from the account, the action, a key and a
  * time bucket, so a retry or a repeat inside the bucket stays one event.
  */
 
@@ -28,6 +33,8 @@ export type CloudRefusal =
   /** An outside agent (ADE MCP) starting ADE Cloud work on the free plan (`outside_agent_free_plan`). */
   | "outside_agent_free"
   | "tier_limit"
+  /** Past the disk a Free account's computers may hold together (`FREE_PLAN_DISK_GB`). */
+  | "plan_disk"
   | "owner_limit"
   | "over_plan_limits";
 
@@ -41,7 +48,7 @@ export type CloudActionEvent = {
   comp?: boolean;
   /** Explicit person-property update (`cloud_comp`) on comp transitions (gift granted, revoked, expired, or replaced by Stripe). */
   setCompPerson?: boolean;
-  /** The computer's size in the main list; `other` for the other four. */
+  /** The computer's size in the main list; `other` for a size with no tier. */
   tier?: CloudTierId | "other" | null;
   refusal?: CloudRefusal;
   /** What was refused. */
@@ -59,8 +66,8 @@ const CAPTURE_TIMEOUT_MS = 2_000;
 const HOUR_MS = 60 * 60_000;
 const MINUTE_MS = 60_000;
 
-/** What a capture reads: PostHog's token and host. */
-type AnalyticsEnv = Pick<CloudEnv, "POSTHOG_PROJECT_TOKEN" | "POSTHOG_HOST">;
+/** What a capture reads: PostHog's token and host, and Clerk's key for `is_internal`. */
+type AnalyticsEnv = Pick<CloudEnv, "POSTHOG_PROJECT_TOKEN" | "POSTHOG_HOST" | "CLERK_SECRET_KEY">;
 
 /** One event to PostHog's capture API; nothing without a token. Throws when PostHog can't be reached. */
 export async function sendAnalyticsEvent(env: AnalyticsEnv, body: Record<string, unknown>): Promise<void> {
@@ -76,12 +83,68 @@ export async function sendAnalyticsEvent(env: AnalyticsEnv, body: Record<string,
   if (!response.ok) logCloud("cloud.analytics_capture_failed", { status: response.status });
 }
 
+/** The distinct id for an owner-wide event that belongs to no account (a cap threshold). */
+const SERVER_DISTINCT_ID = "ade-cloud-server";
+
+const INTERNAL_KEPT_MS = 10 * MINUTE_MS;
+const INTERNAL_KEYS_MAX = 1_000;
+/**
+ * Answers this isolate keeps (no answer: a minute), so a client that retries in a loop costs Clerk one read.
+ * Settled answers only: a request never waits on I/O another request started, so overlapping events each read.
+ */
+const internalAccounts = new Map<string, { internal: boolean | null; until: number }>();
+
+function keptInternal(userId: string): { internal: boolean | null } | undefined {
+  const kept = internalAccounts.get(userId);
+  return kept && kept.until > Date.now() ? kept : undefined;
+}
+
+/** Whether the account is DAEX's own (`hasInternalFlag`), or null when Clerk gave no answer. */
+async function isInternalAccount(env: AnalyticsEnv, userId: string): Promise<boolean | null> {
+  const kept = keptInternal(userId);
+  if (kept) return kept.internal;
+  const user = await readClerkUser(env, userId).catch(() => null);
+  // A read with no answer never takes back what an overlapping one learned.
+  const internal = user ? user.internal : keptInternal(userId)?.internal ?? null;
+  if (internal === null) logCloud("cloud.analytics_internal_unread");
+  if (internalAccounts.size >= INTERNAL_KEYS_MAX) internalAccounts.clear();
+  internalAccounts.set(userId, { internal, until: Date.now() + (internal === null ? MINUTE_MS : INTERNAL_KEPT_MS) });
+  return internal;
+}
+
+/**
+ * One event on an account's distinct id, or on the server's (`userId` null).
+ * Adds `is_internal`, which the dashboards filter on, by the rule the sign-up
+ * uses. An event about the server, or with no answer from Clerk, goes without it.
+ */
+async function sendAccountEvent(
+  env: AnalyticsEnv,
+  userId: string | null,
+  event: { event: string; uuid: string; timestamp: string; properties: Record<string, unknown> },
+): Promise<void> {
+  const internal = userId ? await isInternalAccount(env, userId) : null;
+  await sendAnalyticsEvent(env, {
+    ...event,
+    distinct_id: userId ? await accountDistinctId(userId) : SERVER_DISTINCT_ID,
+    properties: { ...event.properties, ...(internal === null ? {} : { is_internal: internal }) },
+  });
+}
+
+/**
+ * The runtime's own `waitUntil`, from the Worker's entry (`index.ts`): a caller far from the request often has none,
+ * and an event nobody holds is cut off with the invocation. Unset in a benchmark, where nothing cuts it off.
+ */
+let runtimeWaitUntil: CloudWaitUntil;
+export function holdAnalyticsWith(waitUntil: NonNullable<CloudWaitUntil>): void {
+  runtimeWaitUntil = waitUntil;
+}
+
 function hold(waitUntil: CloudWaitUntil, work: Promise<void>): void {
   // Analytics never fails a request or a tick.
   const quiet = work.catch((error: unknown) => {
     logCloud("cloud.analytics_capture_failed", { message: error instanceof Error ? error.name : "unknown" });
   });
-  if (waitUntil) waitUntil(quiet);
+  (waitUntil ?? runtimeWaitUntil)?.(quiet);
 }
 
 /**
@@ -95,9 +158,8 @@ export function captureCloudAction(env: CloudEnv, waitUntil: CloudWaitUntil, use
   const bucket = Math.floor(now / bucketMs) * bucketMs;
   const seedKey = event.action === "refused" ? `${event.refusal}` : key;
   hold(waitUntil, (async () => {
-    await sendAnalyticsEvent(env, {
+    await sendAccountEvent(env, userId, {
       event: "ade_cloud_action",
-      distinct_id: await accountDistinctId(userId),
       uuid: await uuidFromSeed(`ade-cloud-action-v1:${userId}:${event.action}:${seedKey}:${bucket}`),
       timestamp: new Date(bucket).toISOString(),
       properties: {
@@ -150,16 +212,40 @@ export function cloudActionTracker(args: {
 /** Counts a day's power changes can reach; more reads as this many. */
 const DAY_COUNT_CAP = 1000;
 
-export type CloudDayCounts = { wakes: number; sleeps: number; stops: number; starts: number; computers: number };
+/** A disk's size, in the steps the idle cleanup treats alike (`CLOUD_IDLE_DISK_DAYS`; disks are multiples of 4 GB). */
+export type CloudDiskBucket = "none" | "0-20" | "24-40" | "44+";
+export const cloudDiskBucket = (gb: number): CloudDiskBucket => (gb > 40 ? "44+" : gb > 20 ? "24-40" : gb > 0 ? "0-20" : "none");
 
-/** One `ade_cloud_day` per account and UTC day, from the daily run: how often its computers woke and slept. */
+/** What a day cost DAEX, in dollars. */
+export type CloudCostBucket = "0" | "under_0.01" | "0.01-0.10" | "0.10-1" | "1+";
+export const cloudCostBucket = (micros: number): CloudCostBucket =>
+  (micros <= 0 ? "0" : micros < 10_000 ? "under_0.01" : micros < 100_000 ? "0.01-0.10" : micros < 1_000_000 ? "0.10-1" : "1+");
+
+/** The part of a day's cost that was the biggest. */
+type CloudCostDriver = "compute" | "disk" | "snapshots" | "phone" | "none";
+
+/** What the day's report found for the account (`cloud_account_days`); absent when the report didn't run. */
+export type CloudDayCost = { computeMicros: number; diskMicros: number; snapshotMicros: number; phoneMicros: number; unknownSnapshots: number; containers: number; vms: number };
+
+export type CloudDayCounts = { wakes: number; sleeps: number; stops: number; starts: number; computers: number; largestDiskGb: number; cost: CloudDayCost | null };
+
+function costDriverOf(cost: CloudDayCost): CloudCostDriver {
+  const parts: Array<[CloudCostDriver, number]> = [["compute", cost.computeMicros], ["disk", cost.diskMicros], ["snapshots", cost.snapshotMicros], ["phone", cost.phoneMicros]];
+  const [driver, micros] = parts.reduce((most, part) => (part[1] > most[1] ? part : most));
+  return micros > 0 ? driver : "none";
+}
+
+/**
+ * One `ade_cloud_day` per account and UTC day, from the daily run: how often
+ * its computers woke and slept, and what the day cost by kind. An account
+ * whose computers slept all day has one too: its disks cost all the same.
+ */
 export function captureCloudDay(env: CloudEnv, waitUntil: CloudWaitUntil, userId: string, day: string, plan: CloudPlanId, counts: CloudDayCounts, comp = false): void {
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   const cap = (value: number) => Math.min(DAY_COUNT_CAP, Math.max(0, Math.floor(value)));
   hold(waitUntil, (async () => {
-    await sendAnalyticsEvent(env, {
+    await sendAccountEvent(env, userId, {
       event: "ade_cloud_day",
-      distinct_id: await accountDistinctId(userId),
       uuid: await uuidFromSeed(`ade-cloud-day-v1:${userId}:${day}`),
       timestamp: `${day}T12:00:00.000Z`,
       properties: {
@@ -171,6 +257,17 @@ export function captureCloudDay(env: CloudEnv, waitUntil: CloudWaitUntil, userId
         stops: cap(counts.stops),
         starts: cap(counts.starts),
         computers: cap(counts.computers),
+        largest_disk: cloudDiskBucket(counts.largestDiskGb),
+        ...(counts.cost ? {
+          containers: cap(counts.cost.containers),
+          full_computers: cap(counts.cost.vms),
+          compute_cost: cloudCostBucket(counts.cost.computeMicros),
+          disk_cost: cloudCostBucket(counts.cost.diskMicros),
+          snapshot_cost: cloudCostBucket(counts.cost.snapshotMicros),
+          phone_cost: cloudCostBucket(counts.cost.phoneMicros),
+          cost_driver: costDriverOf(counts.cost),
+          unsized_snapshots: cap(counts.cost.unknownSnapshots),
+        } : {}),
         $geoip_disable: true,
       },
     });
@@ -201,9 +298,8 @@ export function captureCloudReferral(env: CloudEnv, waitUntil: CloudWaitUntil, u
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   const bucket = Math.floor(now / HOUR_MS) * HOUR_MS;
   hold(waitUntil, (async () => {
-    await sendAnalyticsEvent(env, {
+    await sendAccountEvent(env, userId, {
       event: "ade_cloud_referral",
-      distinct_id: await accountDistinctId(userId),
       uuid: await uuidFromSeed(`ade-cloud-referral-v1:${userId}:${event.step}:${event.result ?? ""}:${event.reason ?? ""}:${key}:${bucket}`),
       timestamp: new Date(now).toISOString(),
       properties: {
@@ -236,9 +332,8 @@ export function captureCloudPromo(env: CloudEnv, waitUntil: CloudWaitUntil, user
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   const bucket = event.step === "refused" ? Math.floor(now / HOUR_MS) * HOUR_MS : 0;
   hold(waitUntil, (async () => {
-    await sendAnalyticsEvent(env, {
+    await sendAccountEvent(env, userId, {
       event: "ade_cloud_promo_code",
-      distinct_id: await accountDistinctId(userId),
       uuid: await uuidFromSeed(`ade-cloud-promo-v1:${userId}:${event.step}:${event.code ?? ""}:${event.reason ?? ""}:${bucket}`),
       timestamp: new Date(now).toISOString(),
       properties: {
@@ -291,9 +386,8 @@ export function captureCloudFreePlan(env: CloudEnv, waitUntil: CloudWaitUntil, u
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   const day = Math.floor(now / (24 * HOUR_MS)) * 24 * HOUR_MS;
   hold(waitUntil, (async () => {
-    await sendAnalyticsEvent(env, {
+    await sendAccountEvent(env, userId, {
       event: "ade_cloud_free_plan",
-      distinct_id: await accountDistinctId(userId),
       uuid: await uuidFromSeed(`ade-cloud-free-plan-v1:${userId}:${step}:${day}`),
       timestamp: new Date(now).toISOString(),
       properties: {
@@ -338,9 +432,8 @@ export function captureGithubAppConnect(
 ): void {
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   hold(waitUntil, (async () => {
-    await sendAnalyticsEvent(env, {
+    await sendAccountEvent(env, userId, {
       event: "ade_github_app_connect",
-      distinct_id: await accountDistinctId(userId),
       uuid: await uuidFromSeed(`ade-github-app-connect-v1:${userId}:${event.step}:${signInId}`),
       timestamp: new Date(now).toISOString(),
       properties: {
@@ -383,9 +476,8 @@ export function captureCloudSignInStep(
 ): void {
   if (!waitUntil || !env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   hold(waitUntil, (async () => {
-    await sendAnalyticsEvent(env, {
+    await sendAccountEvent(env, userId, {
       event: "ade_cloud_sign_in_step",
-      distinct_id: await accountDistinctId(userId),
       uuid: await uuidFromSeed(`ade-cloud-sign-in-step-v1:${userId}:${event.step}:${key}:${event.step === "code_sent" || event.step === "code_refused" ? now : ""}`),
       timestamp: new Date(now).toISOString(),
       properties: {
@@ -421,6 +513,8 @@ export type CloudIdleCleanupEvent = {
   reason?: string;
   /** `kept`: how. */
   how?: "button" | "used" | "hours_back" | "scheduled";
+  /** `warned` and `deleted`: the computer's disk, which sets how many days it had. */
+  disk?: CloudDiskBucket;
 };
 
 /** One `ade_cloud_idle_cleanup` per account, step, computer (hashed into the uuid, never sent) and hour. */
@@ -428,9 +522,8 @@ export function captureCloudIdleCleanup(env: CloudEnv, waitUntil: CloudWaitUntil
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   const bucket = Math.floor(now / HOUR_MS) * HOUR_MS;
   hold(waitUntil, (async () => {
-    await sendAnalyticsEvent(env, {
+    await sendAccountEvent(env, userId, {
       event: "ade_cloud_idle_cleanup",
-      distinct_id: await accountDistinctId(userId),
       uuid: await uuidFromSeed(`ade-cloud-idle-cleanup-v1:${userId}:${event.step}:${key}:${bucket}`),
       timestamp: new Date(now).toISOString(),
       properties: {
@@ -440,6 +533,7 @@ export function captureCloudIdleCleanup(env: CloudEnv, waitUntil: CloudWaitUntil
         ...(event.comp ? { comp: true } : {}),
         ...(event.reason ? { reason: event.reason } : {}),
         ...(event.how ? { how: event.how } : {}),
+        ...(event.disk ? { disk: event.disk } : {}),
         $geoip_disable: true,
       },
     });
@@ -466,22 +560,44 @@ export type CloudSafetyStep =
   | "first_chat"
   | "free_cap_50" | "free_cap_80" | "free_cap_100" | "free_cap_refused"
   | "blocked" | "unblocked" | "card_reused" | "blocked_returned"
-  | "rate_limited" | "creates_paused" | "signup_burst" | "small_cloud_look" | "ad_cloud_request" | "ad_cloud_network";
+  | "rate_limited" | "creates_paused" | "signup_burst" | "small_cloud_look" | "ad_cloud_request" | "ad_cloud_network"
+  | "unverified_backstop_warn" | "unverified_backstop_tripped"
+  | "free_github_gate_admitted" | "unverified_ip_rate_limited";
 
-/** The distinct id for an owner-wide event that belongs to no account (a cap threshold). */
-const SERVER_DISTINCT_ID = "ade-cloud-server";
+export type CloudSafetyExtra = {
+  spendMicros?: number;
+  activeAccountCount?: number;
+  operation?: "hosted_create" | "cloud_create" | "free_model_turn";
+};
 
 /** One `ade_cloud_safety` per account (or the server), step, `key` (hashed into the uuid, never sent) and hour. */
-export function captureCloudSafety(env: AnalyticsEnv, waitUntil: CloudWaitUntil, userId: string | null, step: CloudSafetyStep, key: string, now: number): void {
+export function captureCloudSafety(
+  env: AnalyticsEnv,
+  waitUntil: CloudWaitUntil,
+  userId: string | null,
+  step: CloudSafetyStep,
+  key: string,
+  now: number,
+  extra?: CloudSafetyExtra,
+): void {
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   const bucket = Math.floor(now / HOUR_MS) * HOUR_MS;
+  // A deleted account's key is no person: its event counts for nobody.
+  const person = userId && isDeletedAccountKey(userId) ? null : userId;
   hold(waitUntil, (async () => {
-    await sendAnalyticsEvent(env, {
+    await sendAccountEvent(env, person, {
       event: "ade_cloud_safety",
-      distinct_id: userId ? await accountDistinctId(userId) : SERVER_DISTINCT_ID,
       uuid: await uuidFromSeed(`ade-cloud-safety-v1:${userId ?? SERVER_DISTINCT_ID}:${step}:${key}:${bucket}`),
       timestamp: new Date(now).toISOString(),
-      properties: { client: "account", step, ...(userId ? {} : { $process_person_profile: false }), $geoip_disable: true },
+      properties: {
+        client: "account",
+        step,
+        ...(extra?.spendMicros != null && Number.isFinite(extra.spendMicros) ? { spend_micros: Math.max(0, Math.round(extra.spendMicros)) } : {}),
+        ...(extra?.activeAccountCount != null && Number.isFinite(extra.activeAccountCount) ? { active_account_count: Math.max(0, Math.round(extra.activeAccountCount)) } : {}),
+        ...(extra?.operation ? { operation: extra.operation } : {}),
+        ...(person ? {} : { $process_person_profile: false }),
+        $geoip_disable: true,
+      },
     });
   })());
 }
@@ -515,9 +631,8 @@ export function captureCloudPhone(env: CloudEnv, waitUntil: CloudWaitUntil, user
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   const bucket = event.step === "refused" ? Math.floor(now / HOUR_MS) * HOUR_MS : 0;
   hold(waitUntil, (async () => {
-    await sendAnalyticsEvent(env, {
+    await sendAccountEvent(env, userId, {
       event: "ade_cloud_phone",
-      distinct_id: await accountDistinctId(userId),
       uuid: await uuidFromSeed(`ade-cloud-phone-v1:${userId}:${event.step}:${key}:${bucket}`),
       timestamp: new Date(now).toISOString(),
       properties: {
@@ -538,6 +653,51 @@ export function captureCloudPhone(env: CloudEnv, waitUntil: CloudWaitUntil, user
   })());
 }
 
+/* ---- Texting a scout (`scoutTexts.ts`) ---- */
+
+export type ScoutTextsEvent = {
+  /**
+   * `active_day`: a day with at least one text. `offline`: a text nobody's computer picked up.
+   * `missed`: a day an account wasn't offered it because every seat was taken. `seats` (low, full): the seats run out.
+   */
+  step: "set_up" | "on" | "active_day" | "offline" | "warned" | "off" | "missed" | "seats";
+  reason?: string;
+};
+
+/** One `ade_scout_texts` per account, step and key. Never a number, a name or a word of a text. */
+export function captureScoutTexts(env: CloudEnv, waitUntil: CloudWaitUntil, userId: string, event: ScoutTextsEvent, key: string, now: number): void {
+  if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
+  hold(waitUntil, (async () => {
+    await sendAccountEvent(env, userId, {
+      event: "ade_scout_texts",
+      uuid: await uuidFromSeed(`ade-scout-texts-v1:${userId}:${event.step}:${event.reason ?? ""}:${key}`),
+      timestamp: new Date(now).toISOString(),
+      properties: { client: "account", step: event.step, ...(event.reason ? { reason: event.reason } : {}), $geoip_disable: true },
+    });
+  })());
+}
+
+/* ---- DAEX Upstream (`upstream.ts`) ---- */
+
+/** `github_connected`: the person connected GitHub for the pull requests, before or in a task. */
+export type UpstreamTaskStep = "github_connected" | "started" | "pull_open" | "merged" | "closed";
+
+/**
+ * One `ade_upstream_task` per task and step, however often it is read. `launchId` (for `github_connected`, the
+ * sign-in's id) is hashed into the uuid and never sent, like the project and the issue.
+ */
+export function captureUpstreamTask(env: AnalyticsEnv, waitUntil: CloudWaitUntil, userId: string, step: UpstreamTaskStep, launchId: string, now: number): void {
+  if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
+  hold(waitUntil, (async () => {
+    await sendAccountEvent(env, userId, {
+      event: "ade_upstream_task",
+      uuid: await uuidFromSeed(`ade-upstream-task-v1:${userId}:${launchId}:${step}`),
+      timestamp: new Date(now).toISOString(),
+      properties: { client: "account", step, $geoip_disable: true },
+    });
+  })());
+}
+
 /* ---- DAEX Free Models refusals (`freeModels.ts`) ---- */
 
 /** The refusal's closed code: what the call's answer says in `error.code`. */
@@ -549,10 +709,14 @@ export type FreeModelsRefusalCode = CloudFreeModelsErrorCode | "provider_rate_li
  * - `paused` / `slowed`: no card asked for in too long (`free_models_no_cards`, a 403 or the 429 OpenCode waits out);
  * - `account_minute` / `global_minute`: the account's minute, or every account's minute together (429s);
  * - `daily`: the account's daily bar is used up (`free_models_limit`, a 403);
- * - `gravity_daily`: the account's day at Gravity is used up, for a person whose yes names only Gravity (a 403);
+ * - `unverified_daily`: the own-key day of an account with neither GitHub nor a card is used up (`free_models_connect_github`);
+ * - `fleet_daily`: every account's day on DAEX's own key is used up (`free_models_limit`, a 403), or held by running calls (a 429);
+ * - `no_ads`: the account's network gets no ads, so an own-key model waits for one (`free_models_no_ads`);
+ * - `network`: too many accounts, or attempts an hour, with neither GitHub nor a card on one network (`free_models_connect_github`);
+ * - `gravity_daily`: the account's day at Gravity is used up, and DAEX's own key may not take its calls there or has no room for them (a 403);
  * - `upstream`: Gravity or the paid fallback refused or failed (with `upstream`).
  */
-export type FreeModelsRefusalScope = "gate" | "paused" | "slowed" | "account_minute" | "global_minute" | "daily" | "gravity_daily" | "upstream";
+export type FreeModelsRefusalScope = "gate" | "paused" | "slowed" | "account_minute" | "global_minute" | "daily" | "unverified_daily" | "fleet_daily" | "no_ads" | "network" | "gravity_daily" | "upstream";
 
 export type FreeModelsRefusalEvent = {
   code: FreeModelsRefusalCode;
@@ -598,9 +762,8 @@ export function captureFreeModelsRefusal(
       returning count
     `).bind(day, userId, freeModelsRefusalKind(event.code, event.scope)).first<{ count: number }>();
     if (!env.POSTHOG_PROJECT_TOKEN?.trim() || (counted?.count ?? Infinity) > FREE_MODELS_REFUSAL_EVENTS_PER_DAY) return;
-    await sendAnalyticsEvent(env, {
+    await sendAccountEvent(env, userId, {
       event: "ade_free_models_refused",
-      distinct_id: await accountDistinctId(userId),
       uuid: await uuidFromSeed(`ade-free-models-refused-v1:${userId}:${event.code}:${event.scope}:${minute}`),
       timestamp: new Date(now).toISOString(),
       properties: {
@@ -628,9 +791,8 @@ export type FreeModelsBarEvent = { percent: 50 | 80 | 100; day: string; plan?: C
 export function captureFreeModelsBar(env: AnalyticsEnv, waitUntil: CloudWaitUntil, userId: string, event: FreeModelsBarEvent, now: number): void {
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   hold(waitUntil, (async () => {
-    await sendAnalyticsEvent(env, {
+    await sendAccountEvent(env, userId, {
       event: "ade_free_models_bar",
-      distinct_id: await accountDistinctId(userId),
       uuid: await uuidFromSeed(`ade-free-models-bar-v1:${userId}:${event.day}:${event.percent}`),
       timestamp: new Date(now).toISOString(),
       properties: {
@@ -660,6 +822,7 @@ export type UpdateControlAction =
   | "rollout_resumed"
   | "layer_offer_set"
   | "layer_offer_cleared"
+  | "layer_rollout_percent_set"
   | "auto_brake_triggered"
   | "auto_promoted"
   | "cloud_returned_to_stable"
@@ -696,9 +859,8 @@ export function captureUpdateControl(
   const bucketMs = event.action === "cloud_return_held" ? HOUR_MS : MINUTE_MS;
   const bucket = Math.floor(now / bucketMs) * bucketMs;
   hold(waitUntil, (async () => {
-    await sendAnalyticsEvent(env, {
+    await sendAccountEvent(env, userId, {
       event: "ade_update_control",
-      distinct_id: userId ? await accountDistinctId(userId) : SERVER_DISTINCT_ID,
       uuid: await uuidFromSeed(`ade-update-control-v1:${userId ?? SERVER_DISTINCT_ID}:${event.action}:${key}:${bucket}`),
       timestamp: new Date(now).toISOString(),
       properties: {
@@ -752,9 +914,8 @@ export function captureJevBonus(env: AnalyticsEnv, waitUntil: CloudWaitUntil, us
     return;
   }
   hold(waitUntil, (async () => {
-    await sendAnalyticsEvent(env, {
+    await sendAccountEvent(env, userId, {
       event: "ade_jev_bonus",
-      distinct_id: await accountDistinctId(userId),
       uuid: refusalKey ? await uuidFromSeed(`ade-jev-bonus-v1:${refusalKey}`) : crypto.randomUUID(),
       timestamp: new Date(now).toISOString(),
       properties: {
@@ -795,8 +956,9 @@ export type DaexVoiceAnalyticsEvent = {
 
 /**
  * One `ade_daex_voice` event per session start/refusal (rate-limited to one per
- * account, route, reason, and hour) or settled usage report. Closed fields
- * only: never transcripts, prompts, keys, or interaction IDs.
+ * account, route, reason, and hour), settled usage report, or failed web
+ * connect (`webrtc`, refusals only). Closed fields only: never transcripts,
+ * prompts, keys, or interaction IDs.
  */
 export function captureDaexVoice(
   env: AnalyticsEnv,
@@ -820,9 +982,8 @@ export function captureDaexVoice(
       ? `ade-daex-voice-v1:${userId}:${event.seedKey}`
       : null;
   hold(waitUntil, (async () => {
-    await sendAnalyticsEvent(env, {
+    await sendAccountEvent(env, userId, {
       event: "ade_daex_voice",
-      distinct_id: await accountDistinctId(userId),
       uuid: dedupeSeed ? await uuidFromSeed(dedupeSeed) : crypto.randomUUID(),
       timestamp: new Date(now).toISOString(),
       properties: {
@@ -836,6 +997,71 @@ export function captureDaexVoice(
         ...(event.durationSeconds != null ? { duration_seconds: event.durationSeconds } : {}),
         ...(event.estimatedCostMicros != null ? { estimated_cost_micros: event.estimatedCostMicros } : {}),
         latency_ms: event.latencyMs,
+        $geoip_disable: true,
+      },
+    });
+  })());
+}
+
+/* ---- Hosted Artifacts & Publish Move (`artifacts/*.ts`) ---- */
+
+export type ArtifactsAnalyticsAction =
+  | "repo_created"
+  | "repo_quota_exceeded"
+  | "repo_daily_limit"
+  | "proxy_push_limit"
+  | "proxy_upstream_error"
+  | "storage_approaching_limit"
+  | "storage_cap_hit"
+  | "publish_started"
+  | "publish_frozen"
+  | "publish_switched"
+  | "publish_aborted"
+  | "publish_conflict";
+
+export type ArtifactsAnalyticsEvent = {
+  action: ArtifactsAnalyticsAction;
+  httpStatus?: number;
+  percentUsed?: 80 | 100;
+  storageKind?: "daex" | "local";
+  reason?: string;
+};
+
+/**
+ * One `ade_artifacts` server event per account, action, hashed private key, and
+ * dedupe window (daily for storage thresholds, hourly for rejections/errors,
+ * per minute for repo create & publish transitions). Closed enums and numeric
+ * status/threshold only: never tokens, repo names, owners, slugs, or paths.
+ */
+export function captureArtifactsEvent(
+  env: AnalyticsEnv,
+  waitUntil: CloudWaitUntil,
+  userId: string,
+  event: ArtifactsAnalyticsEvent,
+  key: string,
+  now: number,
+): void {
+  if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
+  const isDaily = event.action === "storage_approaching_limit" || event.action === "storage_cap_hit";
+  const isMinute = event.action === "repo_created"
+    || event.action === "publish_started"
+    || event.action === "publish_frozen"
+    || event.action === "publish_switched"
+    || event.action === "publish_aborted";
+  const bucketMs = isDaily ? 24 * HOUR_MS : isMinute ? MINUTE_MS : HOUR_MS;
+  const bucket = Math.floor(now / bucketMs) * bucketMs;
+  hold(waitUntil, (async () => {
+    await sendAccountEvent(env, userId, {
+      event: "ade_artifacts",
+      uuid: await uuidFromSeed(`ade-artifacts-v1:${userId}:${event.action}:${event.reason ?? ""}:${key}:${bucket}`),
+      timestamp: new Date(now).toISOString(),
+      properties: {
+        client: "account",
+        action: event.action,
+        ...(event.httpStatus != null ? { http_status: event.httpStatus } : {}),
+        ...(event.percentUsed != null ? { percent_used: event.percentUsed } : {}),
+        ...(event.storageKind ? { storage_kind: event.storageKind } : {}),
+        ...(event.reason ? { reason: event.reason } : {}),
         $geoip_disable: true,
       },
     });

@@ -82,4 +82,70 @@ describe("approveSignInLink", () => {
     expect(result).toBe("closed");
     expect(requested.some((url) => url.startsWith("https://evil.example"))).toBe(false);
   });
+
+  it.each([
+    {
+      name: "recovers from a transient 522 on /oauth/authorize preserving Clerk session cookies",
+      authorizeFailures: 1,
+      dropCallbackBody: false,
+      expectedResult: "signed_in" as const,
+      expectedAuthorizeCalls: 2,
+    },
+    {
+      name: "returns timed_out rather than closed when /oauth/authorize persistently returns 522",
+      authorizeFailures: 3,
+      dropCallbackBody: false,
+      expectedResult: "timed_out" as const,
+      expectedAuthorizeCalls: 3,
+    },
+    {
+      name: "returns timed_out when a 200 /device/callback response drops mid-body",
+      authorizeFailures: 0,
+      dropCallbackBody: true,
+      expectedResult: "timed_out" as const,
+      expectedAuthorizeCalls: 1,
+    },
+  ])("$name", async ({ authorizeFailures, dropCallbackBody, expectedResult, expectedAuthorizeCalls }) => {
+    let authorizeCalls = 0;
+    const seenCookies: string[] = [];
+    vi.stubGlobal("fetch", async (input: string | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (url.origin === good.clerk && url.pathname === "/v1/client/sign_ins") {
+        return new Response(JSON.stringify({ response: { status: "complete" } }), {
+          status: 200,
+          headers: [["content-type", "application/json"], ["set-cookie", "__client=session; Path=/"]],
+        });
+      }
+      if (url.origin === good.clerk && url.pathname === "/oauth/authorize") {
+        authorizeCalls += 1;
+        seenCookies.push(String((init?.headers as Record<string, string> | undefined)?.cookie ?? ""));
+        if (authorizeCalls <= authorizeFailures) return new Response("origin timeout", { status: 522 });
+        return new Response(null, { status: 302, headers: { location: `${good.callback}?code=code&state=state` } });
+      }
+      if (`${url.origin}${url.pathname}` === good.callback) {
+        if (dropCallbackBody) {
+          return {
+            status: 200,
+            ok: true,
+            headers: new Headers(),
+            text: async () => { throw new Error("socket closed"); },
+          } as unknown as Response;
+        }
+        return new Response("<html><head><title>You're signed in</title></head></html>", { status: 200 });
+      }
+      return new Response("unexpected", { status: 500 });
+    });
+
+    const result = await approveSignInLink({
+      url: signInLink(good),
+      signal: new AbortController().signal,
+      binary: null,
+      trust: () => PROD,
+      sleep: async () => undefined,
+    });
+
+    expect(result).toBe(expectedResult);
+    expect(authorizeCalls).toBe(expectedAuthorizeCalls);
+    expect(seenCookies).toEqual(Array(expectedAuthorizeCalls).fill("__client=session"));
+  });
 });

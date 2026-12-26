@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
+import { readAppleDeviceMarkerAsync } from "../../../../desktop/src/main/services/ios/appleDeviceMarker";
 import { appleDeviceDataRoot, parseSimctlDevices } from "../../../../desktop/src/main/services/ios/appleSimulatorCatalog";
 import {
   appleDeviceFiles,
@@ -139,7 +140,8 @@ export function createSimulatorMemoryReclaimer(deps: {
 }): SimulatorMemoryReclaimer {
   const platform = deps.platform ?? process.platform;
   const env = deps.env ?? process.env;
-  const files = () => appleDeviceFiles(deps.deviceDataRoot ?? appleDeviceDataRoot());
+  const deviceDataRoot = () => deps.deviceDataRoot ?? appleDeviceDataRoot();
+  const files = () => appleDeviceFiles(deviceDataRoot());
   const run = deps.run ?? defaultRun;
   const barePowerOff = bareSimulatorPowerOff(run);
   let state: SimulatorReclaimState = INITIAL_SIMULATOR_RECLAIM_STATE;
@@ -233,17 +235,26 @@ export function createSimulatorMemoryReclaimer(deps: {
     let devices = 0;
     let terminals = 0;
     let chats = 0;
+    const root = deviceDataRoot();
+    const deviceFiles = files();
     const at = new Date(sample.nowMs).toISOString();
     for (const listed of booted) {
       const entry = lanes.get(listed.udid);
-      // Only a lane has someone to tell; a device outside every lane is
-      // judged by the strict rule at the shutdown step.
-      if (!entry) continue;
-      const text = simulatorMemoryWarningText({ machineName, deviceName: entry.name || listed.name });
-      if (files().writeMemoryWarning(listed.udid, { at, text })) devices += 1;
-      const told = tellLanes(entry, text);
-      terminals += told.terminals;
-      chats += told.chats;
+      // Warn any lane device, plus ADE-marked simulators whose project scope is
+      // not currently open (their warning file still surfaces on next use).
+      // Devices kept by the user (`keptAt`) and truly foreign devices stay
+      // untouched until the strict foreign shutdown threshold.
+      if (!entry) {
+        const marker = await readAppleDeviceMarkerAsync(root, listed.udid);
+        if (!marker || marker.keptAt) continue;
+      }
+      const text = simulatorMemoryWarningText({ machineName, deviceName: entry?.name || listed.name });
+      if (deviceFiles.writeMemoryWarning(listed.udid, { at, text })) devices += 1;
+      if (entry) {
+        const told = tellLanes(entry, text);
+        terminals += told.terminals;
+        chats += told.chats;
+      }
     }
     // Counts only: an info line stays on this machine.
     deps.logger.info("ios_simulator.memory_warning_sent", {
@@ -272,7 +283,7 @@ export function createSimulatorMemoryReclaimer(deps: {
 
   /** What a shutdown decision reads: the process list, the shown device and the lanes. */
   const readReclaimFacts = async () => {
-    const psOutput = await run("ps", ["-axo", "command="], { timeoutMs: 10_000 })
+    const psOutput = await run("ps", ["-axo", "pid=,ppid=,command="], { timeoutMs: 10_000 })
       .then((result) => result.stdout)
       .catch(() => null);
     const shownUdid = psOutput !== null && simulatorAppRunning(psOutput) ? await simulatorAppDeviceUdid() : null;
@@ -323,6 +334,8 @@ export function createSimulatorMemoryReclaimer(deps: {
     let failed = 0;
     let alreadyOff = 0;
     const inUse: Partial<Record<InUseReason, number>> = {};
+    const root = deviceDataRoot();
+    const deviceFiles = files();
     for (const listed of booted) {
       // Each shutdown after the first, and any decision on old facts, reads them again.
       if (attemptsSinceRead > 0 || Date.now() - current.readAtMs > RECLAIM_FACTS_MAX_AGE_MS) {
@@ -330,13 +343,20 @@ export function createSimulatorMemoryReclaimer(deps: {
         attemptsSinceRead = 0;
       }
       const entry = current.lanes.get(listed.udid);
+      const marker = entry ? null : await readAppleDeviceMarkerAsync(root, listed.udid);
+      const adeOwned = entry ? entry.adeOwned : (marker !== null && !marker.keptAt);
       const verdict = classifySimulatorForMemoryReclaim({
         ...listed,
-        adeOwned: entry?.adeOwned ?? false,
+        adeOwned,
         busyHere: entry?.busyHere ?? false,
-        lastAdeActivityMs: files().lastActivityMs(listed.udid),
-        lastInstallChangeMs: files().lastInstallChangeMs(listed.udid),
-      }, { nowMs, psOutput: current.psOutput, simulatorAppDeviceUdid: current.shownUdid });
+        lastAdeActivityMs: deviceFiles.lastActivityMs(listed.udid),
+        lastInstallChangeMs: deviceFiles.lastInstallChangeMs(listed.udid),
+      }, {
+        nowMs,
+        psOutput: current.psOutput,
+        simulatorAppDeviceUdid: current.shownUdid,
+        severity: sample.breach?.severity,
+      });
       if (!verdict.idle) {
         inUse[verdict.reason] = (inUse[verdict.reason] ?? 0) + 1;
         continue;

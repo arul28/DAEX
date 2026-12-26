@@ -74,6 +74,13 @@ export type MachineConnectOptions = {
    * is true or `connect` is false.
    */
   forceWakeCheck?: boolean;
+  /**
+   * True: tear down any existing socket to this computer and open a fresh one
+   * even if `isConnected` still reports true (for example right after an
+   * in-place resize rebooted the container). Ignored when `background` is true
+   * or `connect` is false.
+   */
+  forceReconnect?: boolean;
 };
 
 /** Machine keys compare without case or surrounding space. */

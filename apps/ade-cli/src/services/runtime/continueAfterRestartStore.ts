@@ -3,10 +3,9 @@ import path from "node:path";
 
 import { YAML } from "../../../../desktop/src/main/services/shared/lazyPackages";
 
-import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
 import { captureError } from "../../../../desktop/src/shared/sentry/capture";
 import { resolveMachineAdeDir, resolveMachineAdeLayout } from "../projects/machineLayout";
-import { ProjectRegistry } from "../projects/projectRegistry";
+import { openLocalProjectHome, ProjectRegistry } from "../projects/projectRegistry";
 import { writeJsonAtomic } from "./atomicJson";
 
 /**
@@ -15,9 +14,8 @@ import { writeJsonAtomic } from "./atomicJson";
  *
  * Each machine's brain decides its own resumes after a restart (an update, a
  * crash, a reboot), so the choice belongs to the machine, not to a project or
- * the account. It used to live in each project's `.ade/local.yaml`
- * (`ai.chat.continueAfterRestart`); older builds still read it there, and this
- * file never touches it.
+ * the account. It used to live in each project's `local.yaml`
+ * (`ai.chat.continueAfterRestart`); this file never touches it there.
  *
  * Migration, once, when the file does not exist yet: off when any project on
  * this machine had turned it off explicitly (someone chose that on purpose),
@@ -61,10 +59,10 @@ export function writeSavedContinueAfterRestart(
   return record;
 }
 
-/** True when this project's `.ade/local.yaml` turned the old per-project setting off. */
+/** True when this project's `local.yaml` turned the old per-project setting off. */
 function projectTurnedItOff(rootPath: string): boolean {
   try {
-    const parsed = YAML.parse(fs.readFileSync(resolveAdeLayout(rootPath).localConfigPath, "utf8")) as unknown;
+    const parsed = YAML.parse(fs.readFileSync(path.join(openLocalProjectHome(rootPath, null), "local.yaml"), "utf8")) as unknown;
     const chat = (parsed as { ai?: { chat?: { continueAfterRestart?: unknown } } } | null)?.ai?.chat;
     return chat?.continueAfterRestart === false;
   } catch {

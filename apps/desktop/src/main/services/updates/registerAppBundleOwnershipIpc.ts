@@ -3,6 +3,7 @@ import { IPC } from "../../../shared/ipc";
 import type { AppBundleOwnershipStatus } from "../../../shared/types/appBundleOwnership";
 import { isTrustedAdeRendererSenderOrWarn } from "../ipc/trustedRendererSender";
 import { createAppBundleOwnershipService } from "./appBundleOwnership";
+import { shellAppVersion } from "./effectiveAppVersion";
 import type { ProductAnalyticsService } from "../analytics/productAnalyticsService";
 import { BRAND } from "../../../shared/brand";
 
@@ -28,7 +29,8 @@ export function registerAppBundleOwnershipIpc(
 ): void {
   const service = createAppBundleOwnershipService({
     isPackaged: app.isPackaged,
-    appVersion: app.getVersion(),
+    // The bundle on disk changes only with a full install, so the shell's version keys the dismissal.
+    appVersion: shellAppVersion(app.getVersion()),
   });
   const logger = args.logger ?? { warn: () => {} };
   let lastLoggedState: string | null = null;

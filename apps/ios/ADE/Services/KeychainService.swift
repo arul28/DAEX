@@ -267,7 +267,8 @@ final class KeychainService {
     clearString(account: tokenAccount(for: hostKey))
   }
 
-  func saveDeviceId(_ deviceId: String) {
+  @discardableResult
+  func saveDeviceId(_ deviceId: String) -> Bool {
     saveString(deviceId, account: deviceIdAccount)
   }
 

@@ -1,9 +1,10 @@
 import { type CallerTokenEnv } from "../callerToken";
 import { fail } from "../cloud/http";
 import { type CloudEmailEnv } from "../cloud/email";
-import { boundedDisplayText } from "../displayText";
+import { boundedDisplayText } from "../../../worker-common/src/displayText";
 import { logLaneShare } from "../logging";
-import { readBoundedBody, sha256Hex, utcDayKey } from "../sinkUtils";
+import { readBoundedBody, utcDayKey } from "../sinkUtils";
+import { sha256Hex } from "../../../worker-common/src/crypto";
 import {
   clerkAccount,
   normalizeEmail,

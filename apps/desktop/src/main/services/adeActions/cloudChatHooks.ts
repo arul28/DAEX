@@ -2,15 +2,25 @@ import type { createAgentChatService } from "../chat/agentChatService";
 import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
 import { captureError } from "../../../shared/sentry/capture";
 import type { CloudPhoneService } from "../adeCloud/cloudPhoneService";
+import type { DevicePickService } from "../devicePicks/devicePickService";
+import type { SessionWorkGroup } from "../../../shared/workGroups";
 
 // The Brain registers cross-project chat lookup and tracks phone ownership
 // before the first action. Keep those hooks independent of the action graph.
 export type CloudCardChatService = ReturnType<typeof createAgentChatService>;
+export type CloudCardSessionService = {
+  get(sessionId: string): { title?: string | null; workGroup?: SessionWorkGroup | null } | null | undefined;
+  setWorkGroup(sessionId: string, group: SessionWorkGroup | null): unknown;
+  isManuallyUngrouped?(sessionId: string): boolean;
+};
 export type CloudCardChatTarget = {
   chat: CloudCardChatService;
+  sessions?: CloudCardSessionService | null;
   projectRoot?: string | null;
   projectScoutId?: string | null;
   projectId?: string | null;
+  /** The device picks of the project that holds the chat. */
+  devicePicks?: (() => DevicePickService) | null;
 };
 
 /**

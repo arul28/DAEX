@@ -9,6 +9,53 @@ let cloudServerLog = Logger(subsystem: "com.ade.ios", category: "cloud")
 // ADE Cloud access, the hours and the limits are the account's, so every machine answers
 // the same. The phone is the person's own client, so nothing raises a card.
 
+/// The rows of the cloud computers this phone holds no link to, kept until what
+/// they are built from changes. The fleet asks for them each time any computer
+/// changes, several times a second while chats run.
+@MainActor
+final class CloudSavedRosters {
+  struct Inputs: Equatable {
+    var chats: [CloudSavedChatRow] = []
+    var instances: [CloudServerInstance] = []
+    var overviews: [String: CloudProjectOverview] = [:]
+    var scoutChatIds: Set<String> = []
+  }
+
+  private(set) var inputs = Inputs()
+  /// Every computer with a saved chat or a lane, sorted.
+  private(set) var machineKeys: [String] = []
+  private(set) var chatsByMachine: [String: [CloudSavedChatRow]] = [:]
+  private(set) var computers: [String: CloudServerInstance] = [:]
+  /// Those of `computers` made for one lane.
+  private(set) var laneComputers: [String: CloudServerInstance] = [:]
+  /// Lowercased, as the two reads can differ in case.
+  private(set) var cloudKeys: Set<String> = []
+  private(set) var sessionsByMachine: [String: [CloudSessionRow]] = [:]
+  /// Filled as each computer is asked for.
+  var projectsByMachine: [String: [RemoteRosterProject]] = [:]
+
+  func update(_ next: Inputs) {
+    let changed = next != inputs
+    // Kept also when equal: comparing a value with its own copy is free.
+    inputs = next
+    guard changed else { return }
+    chatsByMachine = Dictionary(grouping: next.chats, by: \.machineKey)
+    computers = [:]
+    laneComputers = [:]
+    cloudKeys = []
+    for computer in next.instances {
+      guard let key = computer.machineKey else { continue }
+      cloudKeys.insert(key.lowercased())
+      if computers[key] == nil { computers[key] = computer }
+      if computer.laneId != nil, computer.projectOrigin != nil { laneComputers[key] = computer }
+    }
+    sessionsByMachine = Dictionary(grouping: next.overviews.values.flatMap(\.sessions)) { $0.machineKey.lowercased() }
+      .mapValues { $0.sorted { $0.updatedAt > $1.updatedAt } }
+    machineKeys = Set(chatsByMachine.keys).union(laneComputers.keys).sorted()
+    projectsByMachine = [:]
+  }
+}
+
 /// What a computer's own read (`GET /cloud/instances/:id`) said of it.
 enum CloudInstanceOwnRead: Equatable {
   /// Its answer; `deleted` is gone.
@@ -47,10 +94,36 @@ func cloudInstancesAfterList(
     switch outcomes[index] ?? .unknown {
     case .found(let fresh): if !fresh.isGone { kept.append(fresh) }
     case .gone: continue
-    case .unknown: kept.append(old)
+    // A sleep the computer announced can be called off: its word goes back
+    // on (`markAnnouncedCloudRests`) only while the announcement stands.
+    case .unknown: kept.append(old.asAccountSaid())
     }
   }
   return kept
+}
+
+/// A computer that said itself that it goes to sleep, as the account reads it
+/// once that sleep is done (seconds later), or as it runs when the sleep was
+/// called off. A start sent before that does nothing, and the sleep then wins.
+/// Ends early when the computer is back on its link (`isBack`). Nil when it is gone.
+@MainActor
+func cloudInstanceAfterAnnouncedSleep(
+  _ announced: CloudServerInstance,
+  pause: () async -> Void,
+  isBack: () -> Bool,
+  ownRead: (String) async -> CloudInstanceOwnRead
+) async -> CloudServerInstance? {
+  var box = announced
+  for _ in 0..<15 where box.isAwake || box.isStopping {
+    await pause()
+    if isBack() { break }
+    switch await ownRead(box.id) {
+    case .found(let fresh): box = fresh
+    case .gone: return nil
+    case .unknown: continue
+    }
+  }
+  return box.isGone ? nil : box
 }
 
 struct CloudPhoneSleep: Decodable, Equatable {
@@ -150,15 +223,27 @@ struct CloudPhoneMachine: Decodable, Identifiable, Equatable, Hashable {
   let unsupported: [String]
   /// The server can't wake or send to it now (`statusReason` `computer_unavailable`): its sentence.
   let unavailable: String?
+  /// It lost its DAEX sign-in, so nothing reaches it until it signs in again (`CloudMachine.signedOut`).
+  let signedOut: Bool
   /// What it used this billing period (`usedMilli`), in thousandths of a credit. Nil from an older server.
   let usedMilli: Int?
   /// True while the computer is updating its image (including on wake).
   let updating: Bool
+  /// The chat borrowing this computer as a runner (`runnerChatId`); nil for any other.
+  let runnerChatId: String?
+  /// The project origin the runner was started for (`runnerProjectOrigin`); nil otherwise.
+  let runnerProjectOrigin: String?
+  /// The cloud computers the borrowing chat itself lives on (`runnerChatInstanceIds`): empty on a person's own machine, nil when the server didn't say.
+  let runnerChatInstanceIds: [String]?
+  /// The scout this computer was made for (`CloudMachine.botId`): it goes with that scout, never on its own. Nil for any other, and from an older machine.
+  let botId: String?
+  /// The chat that borrowed it runs on a cloud computer itself, so no ad pays for this one.
+  var borrowedByCloudChat: Bool { runnerChatInstanceIds?.isEmpty == false }
 
   private enum CodingKeys: String, CodingKey {
     case instanceId, name, machineKey, state, type, size, shape, shapeId, hoursRate, sleep, pastDue
     case resources, lane, lastActiveAtMs, createdAtMs, diskUsage, laneWork, diskFull
-    case os, mac, unsupported, unavailable, usedMilli, updating
+    case os, mac, unsupported, unavailable, signedOut, usedMilli, updating, runnerChatId, runnerProjectOrigin, runnerChatInstanceIds, botId
   }
 
   init(from decoder: Decoder) throws {
@@ -186,22 +271,39 @@ struct CloudPhoneMachine: Decodable, Identifiable, Equatable, Hashable {
     mac = os == "mac" ? c.lenient(CloudMacState.self, forKey: .mac) : nil
     unsupported = c.lenient([String].self, forKey: .unsupported) ?? []
     unavailable = c.lenient(String.self, forKey: .unavailable).flatMap { nonEmptyTrimmed($0) }
+    signedOut = c.lenient(Bool.self, forKey: .signedOut) ?? false
     usedMilli = c.lenient(Int.self, forKey: .usedMilli)
     updating = c.lenient(Bool.self, forKey: .updating) ?? false
+    runnerChatId = c.lenient(String.self, forKey: .runnerChatId).flatMap { nonEmptyTrimmed($0) }
+    runnerProjectOrigin = c.lenient(String.self, forKey: .runnerProjectOrigin).flatMap { nonEmptyTrimmed($0)?.lowercased() }
+    runnerChatInstanceIds = c.lenient([String].self, forKey: .runnerChatInstanceIds)
+    botId = c.lenient(String.self, forKey: .botId).flatMap { nonEmptyTrimmed($0) }
   }
 
   var id: String { instanceId }
   /// A DAEX Cloud Mac: its words say start and stop, never wake and sleep.
   var isMac: Bool { os == "mac" }
+  /// True when a chat borrowed this computer as a runner (`runnerChatId`).
+  var isBorrowed: Bool { runnerChatId != nil }
   /// Where the Mac is, from the server's `mac` state; nil on Linux.
   var macPhase: CloudMacPhase? { isMac ? CloudMacPhase(mac, state: state) : nil }
   /// Whether the server lets this computer take `action` (the client never decides it).
   func allows(_ action: String) -> Bool { !unsupported.contains(action) }
   var displayName: String {
     if let laneName = lane?.laneName, !laneName.isEmpty { return laneName }
+    if isBorrowed { return isMac ? "Borrowed Mac" : "Borrowed computer" }
     // The name DAEX gives a computer with no lane, under either product name, is no name.
     if let name, !name.isEmpty, name != "\(Brand.cloudName) computer", name != "\(Brand.formerName) Cloud computer" { return name }
     return "Computer \(instanceId.prefix(6))"
+  }
+  /// Display title for the cloud dashboard and detail page: for a borrowed computer,
+  /// uses the borrowing chat's title when known, else "Borrowed Mac" / "Borrowed computer".
+  func displayName(chatTitle: String?) -> String {
+    if isBorrowed {
+      if let title = nonEmptyTrimmed(chatTitle) { return title }
+      return isMac ? "Borrowed Mac" : "Borrowed computer"
+    }
+    return displayName
   }
   var isVM: Bool { type == "vm" }
   var isAwake: Bool { state == "running" }
@@ -209,10 +311,11 @@ struct CloudPhoneMachine: Decodable, Identifiable, Equatable, Hashable {
   var isMoving: Bool { state == "starting" || state == "stopping" || state == "deleting" }
   /// A computer the account pays for that holds no lane (made before lanes
   /// had their own computer). Only the full list says; the summary has no lanes.
-  var noLane: Bool { lane == nil && resources != nil }
+  var noLane: Bool { lane == nil && runnerChatId == nil && resources != nil }
 
   var stateLabel: String {
     if unavailable != nil, !isAwake { return CloudMacWords.unavailableLabel }
+    if signedOut { return CloudMacWords.signedOutLabel }
     if let macPhase { return macPhase.label }
     if updating && !isAwake { return "Updating" }
     switch state {
@@ -229,7 +332,10 @@ struct CloudPhoneMachine: Decodable, Identifiable, Equatable, Hashable {
       && lhs.resources == rhs.resources && lhs.lane == rhs.lane && lhs.lastActiveAtMs == rhs.lastActiveAtMs
       && lhs.diskUsage == rhs.diskUsage && lhs.laneWork == rhs.laneWork
       && lhs.os == rhs.os && lhs.mac == rhs.mac && lhs.unsupported == rhs.unsupported && lhs.unavailable == rhs.unavailable
+      && lhs.signedOut == rhs.signedOut
       && lhs.usedMilli == rhs.usedMilli && lhs.updating == rhs.updating
+      && lhs.runnerChatId == rhs.runnerChatId && lhs.runnerProjectOrigin == rhs.runnerProjectOrigin
+      && lhs.runnerChatInstanceIds == rhs.runnerChatInstanceIds && lhs.botId == rhs.botId
   }
 
   func hash(into hasher: inout Hasher) { hasher.combine(instanceId) }
@@ -485,8 +591,7 @@ struct CloudPhoneAccount: Decodable, Equatable {
   }
 
   /// A computer the idle cleanup warned about, or kept because its work
-  /// couldn't be saved (`CloudIdleCleanupEntry`). The phone shows the warning
-  /// and how to keep it; "Keep it" is on the computer's page.
+  /// couldn't be saved (`CloudIdleCleanupEntry`).
   struct IdleCleanup: Decodable, Equatable {
     struct IgnoredFiles: Decodable, Equatable {
       let paths: [String]
@@ -510,11 +615,22 @@ struct CloudPhoneAccount: Decodable, Equatable {
     let laneName: String?
     let branch: String?
     let idleDays: Int?
+    /// The plan's usual days, where a big disk made this computer's fewer.
+    let usualDays: Int?
+    /// The big disk's size: what it holds outside the lane's folder isn't saved.
+    let bigDiskGb: Double?
+    /// A timer woke it or will, and on the plan that isn't use. An older server leaves it out.
+    let timersDontCount: Bool?
+    /// A scout's own computer: what the scout is lives in the account. An older server leaves it out.
+    struct Scout: Decodable, Equatable {
+      let name: String?
+    }
+    let scout: Scout?
     let ignoredFiles: IgnoredFiles?
     let held: Held?
 
     private enum CodingKeys: String, CodingKey {
-      case instanceId, name, deletesAt, laneName, branch, idleDays, ignoredFiles, held
+      case instanceId, name, deletesAt, laneName, branch, idleDays, usualDays, bigDiskGb, timersDontCount, scout, ignoredFiles, held
     }
 
     init(from decoder: Decoder) throws {
@@ -525,6 +641,10 @@ struct CloudPhoneAccount: Decodable, Equatable {
       laneName = c.lenient(String.self, forKey: .laneName)
       branch = c.lenient(String.self, forKey: .branch)
       idleDays = c.lenient(Int.self, forKey: .idleDays)
+      usualDays = c.lenient(Int.self, forKey: .usualDays)
+      bigDiskGb = c.lenient(Double.self, forKey: .bigDiskGb)
+      timersDontCount = c.lenient(Bool.self, forKey: .timersDontCount)
+      scout = c.lenient(Scout.self, forKey: .scout)
       ignoredFiles = c.lenient(IgnoredFiles.self, forKey: .ignoredFiles)
       held = c.lenient(Held.self, forKey: .held)
     }
@@ -558,6 +678,13 @@ struct CloudPhoneAccount: Decodable, Equatable {
       let max: PlanFacts?
     }
     struct Size: Decodable, Equatable {
+      /// The size's own id (`c-4x16`), as a request's `shapeId` names it. Nil from an older server.
+      let id: String?
+      /// Whether an app lists it for a new computer or a change. Nil from an
+      /// older server: the rows with a `tier` are the ones to list.
+      let offered: Bool?
+      /// Only for computers that already run at it.
+      let legacy: Bool?
       let type: String
       let cpu: Int
       let memoryGb: Double
@@ -616,6 +743,7 @@ struct CloudPhoneAccount: Decodable, Equatable {
   let catalog: Catalog?
   let earnedHours: EarnedHours?
   let freePlan: FreePlan?
+  let freeGithubGate: String?
   let planCleanup: PlanCleanup?
   let planCleanupDone: PlanCleanupDone?
   let timedWakesCancelled: TimedWakesCancelled?
@@ -647,7 +775,7 @@ struct CloudPhoneAccount: Decodable, Equatable {
 
   private enum CodingKeys: String, CodingKey {
     case plan, rules, planId, hours, extraHours, disk, computers, recentUse, billing, catalog
-    case earnedHours, freePlan, planCleanup, planCleanupDone, timedWakesCancelled, dueForDeletion, referral, phone, credits, sponsored, freeModels, pricing, sponsoredCards
+    case earnedHours, freePlan, freeGithubGate, planCleanup, planCleanupDone, timedWakesCancelled, dueForDeletion, referral, phone, credits, sponsored, freeModels, pricing, sponsoredCards
   }
 
   init(from decoder: Decoder) throws {
@@ -664,6 +792,7 @@ struct CloudPhoneAccount: Decodable, Equatable {
     catalog = c.lenient(Catalog.self, forKey: .catalog)
     earnedHours = c.lenient(EarnedHours.self, forKey: .earnedHours)
     freePlan = c.lenient(FreePlan.self, forKey: .freePlan)
+    freeGithubGate = c.lenient(String.self, forKey: .freeGithubGate)
     planCleanup = c.lenient(PlanCleanup.self, forKey: .planCleanup)
     planCleanupDone = c.lenient(PlanCleanupDone.self, forKey: .planCleanupDone)
     timedWakesCancelled = c.lenient(TimedWakesCancelled.self, forKey: .timedWakesCancelled)
@@ -794,44 +923,17 @@ struct CloudPhoneList: Decodable {
   let account: CloudPhoneAccount?
 }
 
-struct CloudPhoneLimits: Decodable, Equatable {
-  let unattendedSpend: Bool
-  let machinesPerDay: Int
-  let maxShape: String
-  let preset: String
-  /// Older apps' limit on paid extra disk (no longer sold since Pricing v2), in cents a month. Kept as saved; never a limit.
-  let extraDiskMonthCents: Int?
-  /// "May they start a Mac?" (`CloudAgentLimits.allowMacStart`); nil from an older computer or server, read as no.
-  var allowMacStart: Bool? = nil
-  /// Saved always-allow rules (`CloudAgentLimits.alwaysAllow`); nil from an older computer or server, read as empty.
-  var alwaysAllow: [CloudAgentAlwaysAllowRule]? = nil
-}
+/// The account's saved always-allow rules, as a connected computer answers them
+/// (`cloud.read limits`; the name dates from when agent limits sat beside them).
+struct CloudAlwaysAllowed: Decodable, Equatable {
+  let alwaysAllow: [CloudAgentAlwaysAllowRule]
 
-/// A make, copy or move the phone started in the background (`make_status`).
-struct CloudPhoneMakeJob: Decodable, Equatable {
-  let requestId: String
-  let kind: String
-  let stage: String
-  let message: String
-  let instanceId: String?
-  /// While the new machine waits for the person: the sign-in link to approve.
-  let approvalUrl: String?
-  let done: Bool
-  let error: String?
+  private enum CodingKeys: String, CodingKey { case alwaysAllow }
 
-  /// The approval as the phone's own sign-in sheet takes it: the custom-scheme
-  /// form, which works whatever host the account service answers from.
-  var approvalRequest: DeviceSignInRequest? {
-    guard let raw = approvalUrl,
-          let components = URLComponents(string: raw),
-          let code = components.queryItems?.first(where: { $0.name == "user_code" })?.value,
-          let url = URL(string: "ade://device?user_code=\(code)") else { return nil }
-    return DeviceSignInRequest(url: url)
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    alwaysAllow = (try? c.decodeIfPresent([CloudAgentAlwaysAllowRule].self, forKey: .alwaysAllow)) ?? []
   }
-}
-
-struct CloudPhoneMakeStarted: Decodable {
-  let requestId: String
 }
 
 /// Any answer: the write's own result isn't read, only that it worked.
@@ -862,45 +964,117 @@ extension SyncService {
   /// change ended (`cloud.tier_request_answer`), on the CHAT's own machine:
   /// that machine marks the card answered for every surface and tells the
   /// agent. Routed by the chat (`chatCommandScope`), never the focused machine.
-  func answerCloudTierRequest(chatSessionId: String, requestId: String, answer: String, outcome: String? = nil, error: String? = nil) async throws {
+  /// `moved`: the chat went with its computer to a new one, and hears it there.
+  func answerCloudTierRequest(
+    chatSessionId: String,
+    requestId: String,
+    answer: String,
+    end: CloudTierRequestEnd? = nil,
+    moved: CloudTierRequestMovedChat? = nil
+  ) async throws {
     var args: [String: Any] = ["chatSessionId": chatSessionId, "requestId": requestId, "answer": answer]
-    if let outcome { args["outcome"] = outcome }
-    if let error, !error.isEmpty { args["error"] = error }
-    let scope = chatCommandScope(for: chatSessionId)
+    if let end { args.merge(end.fields) { _, field in field } }
+    let movedFleetKey: String?
+    if let moved {
+      movedFleetKey = try await connectMovedChatComputer(moved)
+    } else {
+      movedFleetKey = nil
+      try await wakeCloudComputerForChat(sessionId: chatSessionId)
+    }
+    if let botId = botChatId(for: chatSessionId) {
+      let seatProjectId = botTierRequestScopeProjectId(for: botId)
+      let homeFleetKey = movedFleetKey
+        ?? BotsStore.shared.bot(botId).flatMap { botHomeView($0).fleetKey }
+        ?? remoteChatMachineKey(sessionId: chatSessionId)
+      // A scout with a project's CTO seat keeps its chat in that project; any other has no project,
+      // so its home takes the answer as one of the scout's own commands.
+      let ownScope = seatProjectId == Self.botsScopeProjectId
+      let projectId = ownScope ? "" : seatProjectId
+      let targetProjectId: String?
+      if let homeFleetKey, homeFleetKey != focusedMachineKey {
+        targetProjectId = syncFleetMarkedProjectId(machineKey: homeFleetKey, projectId: projectId)
+      } else {
+        targetProjectId = nonEmptyTrimmed(projectId)
+      }
+      _ = try await sendDecodableCommand(
+        action: ownScope ? "bots.toolCall" : "cloud.write",
+        args: ownScope
+          ? ["botId": botId, "action": "cloud.answerTierRequest", "args": args]
+          : ["action": "tier_request_answer", "args": args],
+        timeoutNanoseconds: 30 * 1_000_000_000,
+        targetProjectId: targetProjectId,
+        targetProjectRootPath: nil,
+        fallbackToActiveProjectScope: false,
+        keepsProjectForRuntimeAction: true,
+        as: CloudPhoneAck.self
+      )
+      return
+    }
+    let scope: (projectId: String?, rootPath: String?)
+    if let moved, let movedFleetKey {
+      scope = (syncFleetMarkedProjectId(machineKey: movedFleetKey, projectId: moved.projectId), nonEmptyTrimmed(moved.rootPath))
+    } else {
+      scope = chatCommandScope(for: chatSessionId)
+    }
     _ = try await sendDecodableCommand(
       action: "cloud.write",
       args: ["action": "tier_request_answer", "args": args],
       timeoutNanoseconds: 30 * 1_000_000_000,
       targetProjectId: scope.projectId,
       targetProjectRootPath: scope.rootPath,
+      // A moved personal chat has no project: never the one open here.
+      fallbackToActiveProjectScope: moved == nil,
       // `cloud.write` is machine-wide, but the card is read from the chat's project there.
       keepsProjectForRuntimeAction: true,
       as: CloudPhoneAck.self
     )
   }
 
-  /// The asking chat as a move's record keeps it (`requestedByChatPin`): a
-  /// saved-chat pin that names the chat's ADE Cloud computer by its account
-  /// key (`cloud-saved:<key>`), as the desktop and ADE Web read it. Whoever
+  /// The fleet key of the new computer a chat moved to, connected (paired and woken when needed).
+  private func connectMovedChatComputer(_ moved: CloudTierRequestMovedChat) async throws -> String {
+    guard let machineKey = moved.machineKey(in: cloudServerInstances) else {
+      throw NSError(domain: "ADE", code: 47, userInfo: [NSLocalizedDescriptionKey: "The new computer isn't connected yet."])
+    }
+    let fleetKey = cloudFleetKey(accountMachineKey: machineKey)
+    let connected = fleetKey == focusedMachineKey ? connectionState == .connected : machineFleet?.hasLink(fleetKey) == true
+    if connected { return fleetKey }
+    guard await wakeCloudComputer(fleetKey: fleetKey, reason: .userCommand) else {
+      throw NSError(domain: "ADE", code: 47, userInfo: [
+        NSLocalizedDescriptionKey: cloudWakeFailure(fleetKey: fleetKey) ?? "The new computer isn't connected yet.",
+      ])
+    }
+    return fleetKey
+  }
+
+  /// The asking chat on its ADE Cloud computer; nil for a chat on none. Its
+  /// `pin` is how a move's record keeps it (`requestedByChatPin`): a
+  /// saved-chat pin that names that computer by its account key
+  /// (`cloud-saved:<key>`), as the desktop and ADE Web read it. Whoever
   /// follows the move there tells the chat on the new computer, after the
-  /// phone closes too. Nil for a chat on no ADE Cloud computer or with no project.
-  func cloudTierRequestChatPin(sessionId: String) -> [String: String]? {
+  /// phone closes too. No pin for a chat with no project.
+  func cloudTierRequestChat(sessionId: String) -> CloudTierRequestChat? {
     guard let key = chatThreadKey(for: sessionId), isCloudFleetKey(key.machineKey),
           let accountKey = cloudAccountMachineKey(fleetKey: key.machineKey).flatMap({ nonEmptyTrimmed($0) }) else { return nil }
+    let botId = botChatId(for: sessionId)
     let projectId: String
-    let rootPath: String?
-    switch key.scope {
-    case .crossProject(let id, let root):
-      projectId = id
-      rootPath = root
-    case .project(let id):
-      projectId = id
-      rootPath = activeProjectRootPath
-    case .personal:
-      return nil
+    let rootPath: String
+    if let botId {
+      projectId = botTierRequestScopeProjectId(for: botId)
+      rootPath = ""
+    } else {
+      switch key.scope {
+      case .crossProject(let id, let root): (projectId, rootPath) = (id, root)
+      case .project(let id): (projectId, rootPath) = (id, activeProjectRootPath ?? "")
+      case .personal: (projectId, rootPath) = ("", "")
+      }
     }
-    guard let projectId = nonEmptyTrimmed(projectId), let rootPath = rootPath.flatMap({ nonEmptyTrimmed($0) }) else { return nil }
-    return ["kind": "remote", "targetId": "cloud-saved:\(accountKey)", "projectId": projectId, "rootPath": rootPath]
+    let named = botId != nil || (nonEmptyTrimmed(projectId) != nil && nonEmptyTrimmed(rootPath) != nil)
+    return CloudTierRequestChat(
+      machineKey: accountKey,
+      projectId: projectId,
+      rootPath: rootPath,
+      pin: named ? ["kind": "remote", "targetId": "cloud-saved:\(accountKey)", "projectId": projectId, "rootPath": rootPath] : nil
+    )
   }
 
   /// Whether the account pays for ADE Cloud, or nil while that can't be read
@@ -928,6 +1102,7 @@ extension SyncService {
     let enabled = access?.enabled ?? false
     guard isAttached, activeHostProfile?.hostIdentity == host else { return }
     cloudAvailable = enabled
+    if let access { CloudAccessMemory.note(access.enabled) }
     // Which computers are ADE Cloud ones: their work always lists. A clear
     // "no access" empties the list; no answer keeps the saved one.
     if enabled {
@@ -941,18 +1116,22 @@ extension SyncService {
   }
 
   /// Wakes the cloud box behind an account machine before the phone dials
-  /// it, through the machine the phone is on now, else through another
-  /// connected machine that can send cloud commands, else through the
-  /// account server itself. `name` is the computer's name for the failure
-  /// message.
+  /// it. The phone asks the account server itself. Only when it cannot reach
+  /// the server does it ask a connected computer to: each one of those that
+  /// does not answer costs up to two minutes. `name` is the computer's name
+  /// for the failure message. A computer that lost its DAEX sign-in is refused, awake or not:
+  /// nothing reaches it before "Sign in again".
   func wakeCloudMachineIfNeeded(machineKey: String?, name: String, reason: CloudWakeReason) async -> CloudWakeResult {
     guard let machineKey = syncNonEmpty(machineKey) else { return .skipped }
     cloudServerLog.notice("ADE_SYNC_TRACE cloud_wake request reason=\(reason.rawValue, privacy: .public) machine=\(machineKey.prefix(8), privacy: .public)")
+    let direct = await wakeCloudMachineThroughServer(machineKey: machineKey, name: name, reason: reason, waitsForSleep: true)
+    guard case .unreachable(let message) = direct else { return direct }
     // Each way is tried in turn: a computer that could not send it (an
     // older one, one whose own server call failed) leaves it to the next.
     if cloudSupported, connectionState == .connected,
        let list = try? await cloudRead("list", as: CloudPhoneList.self),
        let box = list.machines.first(where: { $0.machineKey == machineKey }) {
+      if box.signedOut { return .failed(CloudMacWords.signedOutConnect) }
       if box.isAwake { return .started }
       if (try? await cloudWrite("wake", args: ["machine": box.instanceId], as: CloudPhoneAck.self)) != nil {
         noteCloudWakeRequested(accountMachineKey: machineKey)
@@ -962,7 +1141,7 @@ extension SyncService {
     if let fleet = machineFleet,
        let connection = fleet.liveMachineKeys.lazy
          .compactMap({ fleet.connection(for: $0) })
-         .first(where: { $0.supportsAction("cloud.read") && $0.supportsAction("cloud.write") }),
+         .first(where: { $0.isLive && $0.supportsAction("cloud.read") && $0.supportsAction("cloud.write") }),
        let raw = try? await connection.sendCommand(
          action: "cloud.read",
          args: ["action": "list", "args": [String: Any]()],
@@ -971,6 +1150,7 @@ extension SyncService {
        ),
        let list = machineConnectionDecode(raw, as: CloudPhoneList.self),
        let box = list.machines.first(where: { $0.machineKey == machineKey }) {
+      if box.signedOut { return .failed(CloudMacWords.signedOutConnect) }
       if box.isAwake { return .started }
       if (try? await connection.sendCommand(
         action: "cloud.write",
@@ -983,8 +1163,55 @@ extension SyncService {
         return .started
       }
     }
-    // No connected computer sent it: the phone asks the account server.
-    return await wakeCloudMachineThroughServer(machineKey: machineKey, name: name, reason: reason)
+    return .failed(message)
+  }
+
+  /// A computer's own word over its link that it goes to sleep (`cloud_rest`),
+  /// or its hello that it is up. The account's list says the same only a few
+  /// seconds later. Without this mark the phone dialed the sleeping computer
+  /// over and over and said it could not be reached.
+  func noteCloudRestAnnounced(fleetKey: String, goingAway: SyncHostLiveGoingAway?) {
+    guard isCloudFleetKey(fleetKey),
+          let accountKey = cloudAccountMachineKey(fleetKey: fleetKey)?.lowercased() else { return }
+    guard goingAway?.reason == .cloudRest else {
+      // It answered, so a mark from before is over. A dropped link says nothing.
+      if cloudRestAnnouncedAt.removeValue(forKey: accountKey) != nil { refreshCloudServerIfStale(force: true) }
+      return
+    }
+    guard cloudRestAnnouncedAt[accountKey] == nil else { return }
+    let announcedAt = Date()
+    cloudRestAnnouncedAt[accountKey] = announcedAt
+    markAnnouncedCloudRests(newList: false)
+    machineFleet?.cloudServerChanged()
+    objectWillChange.send()
+    // The announcement is good for a minute (a sleep can be called off). Then
+    // the account's list decides, and a computer that stayed up is dialed.
+    // A list that can't be read decides nothing: the mark stays another minute.
+    Task { @MainActor [weak self] in
+      while true {
+        try? await Task.sleep(for: .seconds(syncHostGoingAwayExpirySeconds))
+        guard let self, self.cloudRestAnnouncedAt[accountKey] == announcedAt else { return }
+        self.cloudRestAnnouncedAt[accountKey] = nil
+        await self.refreshCloudServerInstances()
+        guard self.cloudServerLastReadFailed else { break }
+        guard self.cloudRestAnnouncedAt[accountKey] == nil else { return }
+        self.cloudRestAnnouncedAt[accountKey] = announcedAt
+      }
+      if self?.focusedMachineKey == fleetKey { self?.focusedMachineMayAnswer() }
+    }
+  }
+
+  /// Computers that announced their sleep read `stopping` while the account's
+  /// list still says running. Once the list says so itself, the mark is done:
+  /// a later "running" there is a real wake. `newList` is false for the list
+  /// from before the announcement, which ends no mark.
+  func markAnnouncedCloudRests(newList: Bool = true) {
+    let next = cloudServerInstances.map { box in
+      guard let key = box.machineKey?.lowercased(), cloudRestAnnouncedAt[key] != nil else { return box }
+      if newList, box.status != "running", !box.saidItRests { cloudRestAnnouncedAt[key] = nil }
+      return box.goingToSleep()
+    }
+    if next != cloudServerInstances { cloudServerInstances = next }
   }
 
   /// Single wake chokepoint for a DAEX Cloud computer on this phone. Every
@@ -1024,11 +1251,12 @@ extension SyncService {
     guard isCloudFleetKey(fleetKey),
           !wakingCloudMachineKeys.contains(fleetKey),
           !(fleetKey == focusedMachineKey && connectionState == .connected),
-          machineFleet?.isLive(fleetKey) != true
+          machineFleet?.hasLink(fleetKey) != true
     else { return false }
     if let instance = cloudServerInstance(fleetKey: fleetKey) {
       return instance.isResting || instance.isGone
     }
+    if let key = cloudAccountMachineKey(fleetKey: fleetKey)?.lowercased(), cloudRestAnnouncedAt[key] != nil { return true }
     return cloudServerReadFinished && !cloudServerLastReadFailed
   }
 
@@ -1038,11 +1266,12 @@ extension SyncService {
     let key = accountMachineKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     guard !key.isEmpty else { return false }
     let fleetKey = cloudFleetKey(accountMachineKey: key)
-    if (fleetKey == focusedMachineKey && connectionState == .connected) || machineFleet?.isLive(fleetKey) == true { return false }
+    if (fleetKey == focusedMachineKey && connectionState == .connected) || machineFleet?.hasLink(fleetKey) == true { return false }
     if wakingCloudMachineKeys.contains(fleetKey) { return false }
     if let instance = cloudServerInstances.first(where: { $0.machineKey?.lowercased() == key }) {
       return instance.isResting || instance.isGone
     }
+    if cloudRestAnnouncedAt[key] != nil { return true }
     if cloudSavedChats.contains(where: { $0.machineKey.lowercased() == key && $0.computer?.isDeleted == true }) {
       return true
     }
@@ -1083,6 +1312,8 @@ enum CloudWakeResult: Equatable {
   case started
   /// It cannot wake now; the message says why, in words for the person.
   case failed(String)
+  /// The phone could not ask the account server at all; the message says so.
+  case unreachable(String)
   /// Not a cloud computer, or the account changed meanwhile: nothing to say.
   case skipped
 }
@@ -1159,9 +1390,16 @@ extension SyncService {
     cloudJoinedKeysAsked = []
     cloudServerReadFinished = false
     cloudServerLastReadFailed = false
+    cloudComputersKnown = false
     cloudServerInstances = []
+    unlistedBorrowers = [:]
+    unlistedBorrowersAsked = []
     cloudSavedChats = []
     cloudDeletedLaneTicks = [:]
+    cloudSavedChatChanges = []
+    accountSessionEdits = AccountSessionEdits()
+    sessionEditOrder.forget()
+    cloudDeletesWaiting = [:]
     // The last account's chat launches from this phone go too.
     AccountCloudLaunchStore.shared.reset()
     // And its ADE Cloud account state, held messages and saved transcripts.
@@ -1249,6 +1487,11 @@ extension SyncService {
   /// its computer is deleted or not connected (ADE-325), without waking it.
   /// Returns `true` when handled via the account server.
   func settleSavedCloudChatIfApplicable(sessionId: String, settled: Bool) async throws -> Bool {
+    // A saved CLI or shell settles as an edit: `/settle` takes chats only.
+    if cloudSessionCopyRef(rowId: sessionId) != nil {
+      return try await editSavedCloudSession(sessionId, .settled(settled))
+    }
+    if remoteChatConnection(for: sessionId)?.isLive == true { return false }
     guard let index = cloudSavedChats.firstIndex(where: { $0.chatId == sessionId }) else { return false }
     let row = cloudSavedChats[index]
     let machineKey = row.machineKey
@@ -1261,12 +1504,15 @@ extension SyncService {
       && focusedAccountKey?.lowercased() == machineKey.lowercased()
       && connectionState == .connected
     if hasLiveHost { return false }
+    let owner = AccountService.shared.currentPairingAuthorization
+    let number = sessionEditOrder.take()
     guard let client = await cloudServerClient() else { return false }
     let result = try await client.settleSavedChats(machineKey: machineKey, chatIds: [sessionId], settled: settled)
+    try requireStillSignedIn(as: owner)
     if result.chatIds.contains(sessionId) {
-      for i in cloudSavedChats.indices where cloudSavedChats[i].chatId == sessionId && cloudSavedChats[i].machineKey.lowercased() == machineKey.lowercased() {
-        cloudSavedChats[i].settledAt = result.settledAt
-      }
+      guard sessionEditOrder.shows(number, .settledAt, for: sessionId) else { return true }
+      showOnSavedCloudChat(CloudSavedChatChange(machineKey: machineKey, chatId: sessionId, edit: .settled(settled), settledAt: result.settledAt))
+      showAccountEdit(.settled(settled), for: sessionId, on: machineKey)
       objectWillChange.send()
       resolveCloudMachineKeys()
       return true
@@ -1274,7 +1520,155 @@ extension SyncService {
     // The account named no change: already in the asked-for state, or the row
     // moved. Only an already-asked-for row is handled here; otherwise the live
     // command gets its chance rather than reporting a settle that never landed.
-    return settled ? row.settledAt != nil : row.settledAt == nil
+    let already = settled ? row.settledAt != nil : row.settledAt == nil
+    if already, sessionEditOrder.shows(number, .settledAt, for: sessionId) {
+      showAccountEdit(.settled(settled), for: sessionId, on: machineKey)
+    }
+    return already
+  }
+
+  /// The saved session a Work row names while its DAEX Cloud computer has no
+  /// live link to this phone (asleep, stopped or deleted). Nil for any other row.
+  func savedCloudSession(_ rowId: String) -> (accountKey: String, sessionId: String)? {
+    if let copy = cloudSessionCopyRef(rowId: rowId) { return (copy.machineKey, copy.sessionId) }
+    guard let key = chatThreadKey(for: rowId),
+          let accountKey = savedCloudChatAccountKey(forThreadKey: key) else { return nil }
+    return (accountKey, key.sessionId)
+  }
+
+  /// Why a Work row's own computer can't take a change now; nil when it can.
+  /// Prefer `cloudSessionRest(for:)` when a `TerminalSessionSummary` is on hand
+  /// so unrouted cross-machine rows resolve against their own machine rather
+  /// than falling back to `focusedMachineKey`.
+  func cloudSessionRest(_ rowId: String) -> CloudSessionRest? {
+    guard let saved = savedCloudSession(rowId) else { return nil }
+    let fleetKey = cloudFleetKey(accountMachineKey: saved.accountKey)
+    return fleetKey.hasPrefix(ADECloudMachine.savedFleetKeyPrefix) ? .deleted : .asleep
+  }
+
+  /// Why `session`'s own computer can't take a change now; nil when it can.
+  /// Resolves against the session's own fleet key (from its namespaced lane id,
+  /// active route, or focused machine) so unrouted cross-machine or resting
+  /// Cloud rows never inherit `focusedMachineKey`.
+  func cloudSessionRest(for session: TerminalSessionSummary) -> CloudSessionRest? {
+    if let copy = cloudSessionCopyRef(rowId: session.id) {
+      let fleetKey = cloudFleetKey(accountMachineKey: copy.machineKey)
+      return fleetKey.hasPrefix(ADECloudMachine.savedFleetKeyPrefix) ? .deleted : .asleep
+    }
+    guard let machineKey = workParseRemoteLaneId(session.laneId)?.machineKey
+      ?? remoteChatMachineKey(sessionId: session.id)
+      ?? focusedMachineKey,
+      isCloudFleetKey(machineKey)
+    else { return nil }
+    if machineKey == focusedMachineKey {
+      guard connectionState != .connected else { return nil }
+    } else if machineFleet?.connection(for: machineKey)?.isLive == true {
+      return nil
+    }
+    guard let accountKey = cloudAccountMachineKey(fleetKey: machineKey) else { return nil }
+    let fleetKey = cloudFleetKey(accountMachineKey: accountKey)
+    return fleetKey.hasPrefix(ADECloudMachine.savedFleetKeyPrefix) ? .deleted : .asleep
+  }
+
+  /// Deletes, renames, pins, groups, snoozes or settles a session whose computer isn't
+  /// awake, through the account: every device shows it now, and the computer
+  /// does the same at its next wake. Nothing wakes here. False when the
+  /// session's own computer takes the change (it is live, or not a cloud one).
+  func editSavedCloudSession(_ rowId: String, _ edit: CloudSessionEdit) async throws -> Bool {
+    guard let saved = savedCloudSession(rowId) else { return false }
+    let owner = AccountService.shared.currentPairingAuthorization
+    let number = sessionEditOrder.take()
+    guard let client = await cloudServerClient() else {
+      throw NSError(domain: "ADE", code: 48, userInfo: [NSLocalizedDescriptionKey: cloudSignInProblem("change this while its computer is asleep")])
+    }
+    let changed = try await client.editSavedSessions(machineKey: saved.accountKey, sessionIds: [saved.sessionId], edit: edit)
+    try requireStillSignedIn(as: owner)
+    // A delete the server found nothing for is already done.
+    guard edit.isDelete || changed.contains(saved.sessionId) else {
+      throw NSError(domain: "ADE", code: 49, userInfo: [NSLocalizedDescriptionKey: "\(Brand.cloudName) has no saved copy of this. Wake its computer and try again."])
+    }
+    guard sessionEditOrder.shows(number, edit, for: saved.sessionId) else { return true }
+    showSavedCloudSessionEdit(accountKey: saved.accountKey, sessionId: saved.sessionId, edit)
+    showAccountEdit(edit, for: saved.sessionId, on: saved.accountKey)
+    return true
+  }
+
+  /// For an answer that came after a wait. Signed out or another account since
+  /// `owner`: nothing of it may show or stay on this phone, so it throws, and
+  /// the screen that asked stops there too.
+  private func requireStillSignedIn(as owner: AccountPairingAuthorization?) throws {
+    if let owner, AccountService.shared.isPairingCommitAuthorized(owner) { return }
+    throw NSError(domain: "ADE", code: 50, userInfo: [NSLocalizedDescriptionKey: "The account changed before this finished."])
+  }
+
+  /// Why this phone can't ask the account server itself. A sign-in it has but
+  /// can't renew now (no connection), or is still restoring after a launch, is
+  /// not a missing one.
+  func cloudSignInProblem(_ purpose: String) -> String {
+    let account = AccountService.shared
+    let isRestoring = account.showsSignedIn && !account.isSignedIn
+    return account.currentPairingAuthorization == nil && !isRestoring
+      ? "Sign in to \(Brand.name) to \(purpose)."
+      : "\(Brand.name) couldn't check your sign-in. Check the connection and try again."
+  }
+
+  /// The delete form of `editSavedCloudSession`. Every screen asks first when
+  /// the session's computer is gone, since its saved copy is all there is.
+  /// `permanent`: the person was told it can't be undone and said yes. Without
+  /// it, a computer deleted in the meantime makes the account refuse.
+  func deleteSavedCloudSession(_ rowId: String, permanent: Bool) async throws -> Bool {
+    try await editSavedCloudSession(rowId, .deleted(permanent: permanent))
+  }
+
+  /// Shows a change the account took on this phone's saved chat now, and on a list read that is already on its way.
+  private func showOnSavedCloudChat(_ change: CloudSavedChatChange) {
+    cloudLaneDeleteTick &+= 1
+    cloudSavedChatChanges.append((cloudLaneDeleteTick, change))
+    for index in cloudSavedChats.indices { change.apply(to: &cloudSavedChats[index]) }
+  }
+
+  private func showSavedCloudSessionEdit(accountKey: String, sessionId: String, _ edit: CloudSessionEdit) {
+    let settledAt = edit == .settled(true) ? Self.cloudRosterISOFormatter.string(from: Date()) : nil
+    if edit.isDelete {
+      let gone = cloudSavedChatFamily(sessionId, chats: cloudSavedChats)
+      for id in gone { cloudDeletesWaiting[id] = CloudDeleteWaiting(accountKey: accountKey) }
+      for id in gone { CloudAtRestStore.shared.updateSession(machineKey: accountKey, sessionId: id) { _ in nil } }
+      noteCloudLaneDeleted("", onlyChats: gone)
+    } else {
+      showOnSavedCloudChat(CloudSavedChatChange(machineKey: accountKey, chatId: sessionId, edit: edit, settledAt: settledAt))
+      CloudAtRestStore.shared.updateSession(machineKey: accountKey, sessionId: sessionId) { row in
+        var row = row
+        switch edit {
+        case .title(let title): row.title = title
+        case .pinned(let pinned): row.pinned = pinned
+        case .snoozedUntil(let until): row.snoozedUntil = until
+        case .settled: row.settledAt = settledAt
+        case .workGroup(let group): row.workGroup = group
+        case .deleted: return nil
+        }
+        return row
+      }
+    }
+    objectWillChange.send()
+    machineFleet?.cloudServerChanged()
+  }
+
+  /// The sessions deleted here while their computer rested that a list must
+  /// leave out: a woken computer still lists one for the moment before it does
+  /// the delete, so it stays hidden for the computer's first minute back.
+  func cloudDeletesToHide(now: Date = Date()) -> Set<String> {
+    for (sessionId, waiting) in cloudDeletesWaiting {
+      let fleetKey = cloudFleetKey(accountMachineKey: waiting.accountKey)
+      // The socket, not the presented link: a computer that slept while the app
+      // was away has not answered yet, and its first minute has not begun.
+      let live = fleetKey == focusedMachineKey ? connectionState == .connected : machineFleet?.hasLink(fleetKey) == true
+      guard live else { continue }
+      let backSince = waiting.backSince ?? now
+      cloudDeletesWaiting[sessionId] = now.timeIntervalSince(backSince) < 60
+        ? CloudDeleteWaiting(accountKey: waiting.accountKey, backSince: backSince)
+        : nil
+    }
+    return Set(cloudDeletesWaiting.keys)
   }
 
   /// The `cloudDeletedLaneTicks` key of one deleted saved chat; lane keys are plain lane ids.
@@ -1317,10 +1711,24 @@ extension SyncService {
     }
   }
 
+  private func noteCloudComputersKnown(_ known: Bool) {
+    guard cloudComputersKnown != known else { return }
+    objectWillChange.send()
+    cloudComputersKnown = known
+  }
+
   private func readCloudServer(force: Bool) async {
-    guard let client = await cloudServerClient(),
-          let owner = AccountService.shared.currentPairingAuthorization else { return }
-    // Lanes deleted after this tick are newer than this read's answer.
+    guard let owner = AccountService.shared.currentPairingAuthorization,
+          let client = await cloudServerClient() else {
+      // Signed out there is nothing to read; signed in, the list was not read.
+      // An account change cancels this read: it says nothing about the next account.
+      if !Task.isCancelled, AccountService.shared.isSignedIn {
+        cloudServerLastReadFailed = true
+        noteCloudComputersKnown(false)
+      }
+      return
+    }
+    // Lanes deleted and chats changed after this tick are newer than this read's answer.
     let startTick = cloudLaneDeleteTick
     let instancesReadStartedAt = Date()
     let seededInstances: [CloudServerInstance]?
@@ -1354,7 +1762,9 @@ extension SyncService {
         await CloudAtRestStore.shared.refreshOverview(origin: origin, client: client)
       }
     }()
-    let (instances, chats, _, _) = await (instancesTask, chatsTask, overviewTask, accountState)
+    // Which saved chats are a scout's (`knownIdentitySessionIds`).
+    async let scoutsTask: Void = BotsStore.shared.loadOnce()
+    let (instances, chats, _, _, _) = await (instancesTask, chatsTask, overviewTask, accountState, scoutsTask)
     if !Task.isCancelled,
        AccountService.shared.isPairingCommitAuthorized(owner),
        let currentOrigin = cloudProjectOrigin,
@@ -1370,9 +1780,11 @@ extension SyncService {
     }
     // An account switch while it read: the answer is the old account's.
     guard !Task.isCancelled, AccountService.shared.isPairingCommitAuthorized(owner) else { return }
+    let restingFocusedKey = focusedMachineKey.flatMap { isCloudFleetMachineResting($0) ? $0 : nil }
     let previousReadFailed = cloudServerLastReadFailed
     let nextReadFailed = instances == nil
     cloudServerLastReadFailed = nextReadFailed
+    if nextReadFailed { noteCloudComputersKnown(false) }
     if instances != nil, !cloudServerReadFinished {
       // Views that tell own computers from cloud ones read again now. A
       // failed read leaves it unset: an unknown computer is not yet the
@@ -1388,6 +1800,7 @@ extension SyncService {
       }
       guard !Task.isCancelled, AccountService.shared.isPairingCommitAuthorized(owner) else { return }
       cloudServerInstances = kept
+      noteCloudComputersKnown(true)
       // Note these computers as ADE Cloud: every machine row names them "ADE Cloud".
       CloudLaneComputerLabels.noteServerInstances(cloudServerInstances)
       // The focused cloud computer is no longer on the account server (not
@@ -1415,13 +1828,27 @@ extension SyncService {
     }
     if let chats {
       cloudSavedChats = chats.filter { row in
+        guard !row.isNativeSubagentCopy else { return false }
         guard let tick = deletedTick(of: row) else { return true }
         return tick <= startTick
       }
-      // The deletes this read started after are the server's answer now.
+      // The deletes and changes this read started after are the server's answer now.
       cloudDeletedLaneTicks = cloudDeletedLaneTicks.filter { $0.value > startTick }
+      cloudSavedChatChanges = cloudSavedChatChanges.filter { $0.tick > startTick }
+      for (_, change) in cloudSavedChatChanges {
+        for index in cloudSavedChats.indices { change.apply(to: &cloudSavedChats[index]) }
+      }
+      if let machineKey = focusedMachineKey.flatMap({ cloudAccountMachineKey(fleetKey: $0) }) {
+        showAccountChanges(
+          in: cloudSavedChats,
+          openMachineKey: machineKey,
+          live: canSendLiveRequests(),
+          resting: isCloudMachineResting(accountMachineKey: machineKey)
+        )
+      }
     }
     guard instances != nil || chats != nil else { return }
+    readUnlistedBorrowers()
     // Every computer that saves chats is an ADE Cloud computer: its work
     // always lists. A connected computer's cloud list says the same.
     // `resolveCloudMachineKeys` adds the computers named here to the list.
@@ -1431,6 +1858,14 @@ extension SyncService {
       resolveCloudMachineKeys()
     }
     machineFleet?.cloudServerChanged()
+    updateFocusedMachineListing()
+    // It woke somewhere else since the last list: dial it now. Only on that
+    // change, so a computer that is up but does not answer is not dialed after
+    // each read.
+    if instances != nil, let restingFocusedKey, restingFocusedKey == focusedMachineKey,
+       !isCloudFleetMachineResting(restingFocusedKey) {
+      focusedMachineMayAnswer()
+    }
     probeFocusedLinkIfCloudComputerRests()
     leaveDeletedFocusedCloudComputer()
   }
@@ -1508,7 +1943,7 @@ extension SyncService {
     guard DeletedFocusedCloudComputer.left.insert(focusedKey).inserted else { return }
     // Another live computer takes the focus (its projects stay on the Hub);
     // with none, the Hub shows instead of the deleted computer's lanes.
-    if let next = machineFleet?.machines.first(where: { $0.state == .live && !isCloudFleetKey($0.machineKey) })?.machineKey {
+    if let next = machineFleet?.machines.first(where: { $0.hasLink && !isCloudFleetKey($0.machineKey) })?.machineKey {
       cloudServerLog.notice("cloud_server focused_computer=deleted action=focus_live_machine")
       Task { @MainActor [weak self] in
         // The deleted computer is no longer focused: drop its pairing.
@@ -1540,12 +1975,14 @@ extension SyncService {
 
   /// Wakes an ADE Cloud computer through the account server, with no other
   /// computer: finds it by its machine key and asks the server to start it.
-  /// `name` is the computer's name for the failure message.
-  func wakeCloudMachineThroughServer(machineKey: String, name: String, reason: CloudWakeReason) async -> CloudWakeResult {
+  /// `name` is the computer's name for the failure message. `waitsForSleep`:
+  /// a computer that just said it goes to sleep is started once it sleeps; a
+  /// caller without it asks again each round.
+  func wakeCloudMachineThroughServer(machineKey: String, name: String, reason: CloudWakeReason, waitsForSleep: Bool = false) async -> CloudWakeResult {
     cloudServerLog.notice("ADE_SYNC_TRACE cloud_wake server reason=\(reason.rawValue, privacy: .public) machine=\(machineKey.prefix(8), privacy: .public)")
     guard let client = await cloudServerClient(),
           let owner = AccountService.shared.currentPairingAuthorization
-    else { return .failed("Sign in to \(Brand.name) to wake \(name).") }
+    else { return .unreachable(cloudSignInProblem("wake \(name)")) }
     var listed = false
     let previous = cloudServerInstances
     do {
@@ -1559,26 +1996,59 @@ extension SyncService {
       // An account change while it read: the list is the old account's.
       guard AccountService.shared.isPairingCommitAuthorized(owner) else { return .skipped }
       cloudServerInstances = kept
-      guard let box = kept.first(where: { $0.machineKey == machineKey }) else {
+      var found = kept.first { $0.machineKey == machineKey }
+      let justSlept = waitsForSleep && previous.contains { $0.machineKey == machineKey && $0.saidItRests }
+      if justSlept, let box = found {
+        let fleetKey = cloudFleetKey(accountMachineKey: machineKey)
+        let isBack = { (fleetKey == self.focusedMachineKey && self.connectionState == .connected) || self.machineFleet?.hasLink(fleetKey) == true }
+        var looks = 0
+        found = await cloudInstanceAfterAnnouncedSleep(box, pause: {
+          looks += 1
+          // A sleep that was called off opens the computer's link again: try it.
+          if looks.isMultiple(of: 5) { await self.retryCloudLinkDuringFreeze(fleetKey: fleetKey, accountMachineKey: machineKey) }
+          try? await Task.sleep(for: .seconds(1))
+        }, isBack: isBack) { await Self.cloudOwnRead(client, instanceId: $0) }
+        guard AccountService.shared.isPairingCommitAuthorized(owner) else { return .skipped }
+        if isBack() { return .started }
+        // Not back and not asleep: this sleep takes longer. Nothing was started,
+        // and its word goes back on, so the next try waits for the sleep again.
+        if found?.isAwake == true {
+          noteCloudRestAnnounced(fleetKey: fleetKey, goingAway: SyncHostLiveGoingAway(reason: .cloudRest, announcedAt: Date()))
+          return .failed("\(name) is still going to sleep. Try again in a few seconds.")
+        }
+      }
+      guard let box = found else {
         return .failed("\(name) is no longer on this account's \(Brand.cloudName).")
       }
+      // A wake never brings back a lost DAEX sign-in: the person signs it in again.
+      if box.signedOut { return .failed(CloudMacWords.signedOutConnect) }
       if box.isAwake || box.isComingUp { return .started }
       // The server refuses a suspended computer itself.
       if box.pastDue { return .failed("\(name) can't wake: the \(Brand.cloudName) bill is past due.") }
-      do {
-        try await client.start(instanceId: box.id)
-      } catch let startFailure as CloudServerClient.Failure {
-        // Reconcile lost/timed-out wake answers (e.g. a slow wake-update) against the computer's live state.
-        let retryable: Bool
-        switch startFailure {
-        case .transport, .server(524, _), .refused("try_again", _, _): retryable = true
-        default: retryable = false
+      let startsUntil = Date().addingTimeInterval(justSlept ? 15 : 0)
+      while true {
+        do {
+          try await client.start(instanceId: box.id)
+          break
+        } catch let startFailure as CloudServerClient.Failure {
+          // Reconcile lost/timed-out wake answers (e.g. a slow wake-update) against the computer's live state.
+          let retryable: Bool
+          switch startFailure {
+          case .transport, .server(524, _), .refused("try_again", _, _): retryable = true
+          default: retryable = false
+          }
+          if retryable, case .found(let after) = await Self.cloudOwnRead(client, instanceId: box.id), after.isAwake || after.isComingUp {
+            noteCloudWakeRequested(accountMachineKey: machineKey)
+            return .started
+          }
+          // One that fell asleep a moment ago can refuse until that sleep is over
+          // (`try_again` and its like arrive as `.server`).
+          var passes = retryable
+          if case .server = startFailure { passes = true }
+          guard passes, Date() < startsUntil else { throw startFailure }
+          try? await Task.sleep(for: .seconds(1))
+          guard AccountService.shared.isPairingCommitAuthorized(owner) else { return .skipped }
         }
-        if retryable, case .found(let after) = await Self.cloudOwnRead(client, instanceId: box.id), after.isAwake || after.isComingUp {
-          noteCloudWakeRequested(accountMachineKey: machineKey)
-          return .started
-        }
-        throw startFailure
       }
       noteCloudWakeRequested(accountMachineKey: machineKey)
       return .started
@@ -1590,14 +2060,19 @@ extension SyncService {
           ? "\(name) is no longer on this account's \(Brand.cloudName)."
           : "This account has no \(Brand.cloudName) access, so \(name) can't wake.")
       case .unauthorized: return .failed("\(Brand.cloudName) did not accept this sign-in. Sign in again to wake \(name).")
-      // The server said no and why (blocked, out of hours, too many awake): its sentence.
-      case .refused(_, let message, _): return .failed(message)
+      // The server said no and why (blocked, out of hours, too many awake): its sentence, sanitized for iPhone.
+      case .refused(let code, let message, _):
+        return .failed(cloudFreeGithubHoldRefusal(code: code) ?? cloudPhoneWords(message) ?? "\(Brand.cloudName) could not wake \(name).")
       case .computerLimit(let limit): return .failed(limit.headline)
-      case .inviteRefused(_, let message): return .failed(message)
-      case .transport: return .failed("\(Brand.cloudName) did not answer. Check the connection and try again.")
+      case .inviteRefused(_, let message):
+        return .failed(cloudPhoneWords(message) ?? "\(Brand.cloudName) could not wake \(name).")
+      case .transport:
+        // After a good list the start was asked for: another way would ask twice.
+        let message = "\(Brand.cloudName) did not answer. Check the connection and try again."
+        return listed ? .failed(message) : .unreachable(message)
       case .unreadable: return .failed("\(Brand.cloudName) sent an answer this app can't read.")
       case .server(let status, let message):
-        return .failed(message ?? "\(Brand.cloudName) could not wake \(name) (error \(status)).")
+        return .failed(cloudPhoneWords(message) ?? "\(Brand.cloudName) could not wake \(name) (error \(status)).")
       }
     } catch {
       return .failed("\(Brand.cloudName) did not answer. Check the connection and try again.")
@@ -1614,26 +2089,18 @@ extension SyncService {
     // not scan every list for every computer.
     var accountByKey: [String: AccountMachine] = [:]
     for machine in AccountService.shared.machines { accountByKey[machine.machineKey] = machine }
-    var byMachine: [String: [CloudSavedChatRow]] = [:]
-    for row in cloudSavedChats { byMachine[row.machineKey, default: []].append(row) }
-    var laneOnly: [String: CloudServerInstance] = [:]
-    var cloudKeys = Set<String>()
-    for box in cloudServerInstances {
-      guard let key = box.machineKey else { continue }
-      cloudKeys.insert(key.lowercased())
-      guard box.laneId != nil, box.projectOrigin != nil else { continue }
-      laneOnly[key] = box
-    }
+    let saved = currentCloudSavedRosters()
     var out: [(fleetKey: String, name: String, projects: [RemoteRosterProject])] = []
-    for machineKey in Set(byMachine.keys).union(laneOnly.keys).sorted() {
+    for machineKey in saved.machineKeys {
       // Only an ADE Cloud computer, live or deleted. A copy that moved to one
       // of the person's own machines (a lane moved off a sleeping computer)
       // has no computer on the server (`computer: null`): its machine lists
       // its own lanes, and a machine removed from the account is not a
       // deleted ADE Cloud computer. An older server sends no field and
       // decides nothing here.
-      guard cloudKeys.contains(machineKey.lowercased())
-        || byMachine[machineKey]?.allSatisfy(\.savedByNoCloudComputer) != true
+      let rows = saved.chatsByMachine[machineKey]
+      guard saved.cloudKeys.contains(machineKey.lowercased())
+        || rows?.allSatisfy(\.savedByNoCloudComputer) != true
       else { continue }
       let fleetKey: String
       if let machine = accountByKey[machineKey], let deviceId = nonEmptyTrimmed(machine.deviceId) {
@@ -1643,15 +2110,11 @@ extension SyncService {
         // A computer that left the account (deleted): its saved chats still
         // list, read from the server, and a send continues them on a new
         // computer through the server's queue.
-        guard byMachine[machineKey]?.isEmpty == false else { continue }
+        guard rows?.isEmpty == false else { continue }
         fleetKey = cloudSavedFleetKey(accountMachineKey: machineKey)
       }
       guard !skip.contains(fleetKey), fleetKey != focusedMachineKey else { continue }
-      let projects = cloudSavedRosterProjects(
-        rows: byMachine[machineKey] ?? [],
-        box: laneOnly[machineKey],
-        sessions: CloudAtRestStore.shared.sessions(machineKey: machineKey)
-      )
+      let projects = cloudSavedRosterProjects(machineKey: machineKey, from: saved)
       guard !projects.isEmpty else { continue }
       // ADE Cloud is one machine to the person: never a computer's own name.
       out.append((fleetKey, ADECloudMachine.name, projects))
@@ -1760,6 +2223,10 @@ extension SyncService {
     let name = machineFleet?.machine(for: fleetKey)?.name ?? "The cloud computer"
     let waking = wake && !shares ? await beginCloudWakeIfAsleep(fleetKey: fleetKey, reason: wakeReason) : false
     defer { if waking { endCloudWake(fleetKey: fleetKey) } }
+    // Signed out of DAEX: no dial can reach it.
+    if wake, !waking, cloudServerInstance(fleetKey: fleetKey)?.signedOut == true, let refusal = cloudWakeFailure(fleetKey: fleetKey) {
+      return finishLaunchGate(.pairingFailed(refusal), fleetKey: fleetKey, chatId: chatId)
+    }
     if focused, !shares {
       await dialFocusedLinkForPerson()
     } else if !shares, let machine = machineFleet?.machine(for: fleetKey) {
@@ -1783,7 +2250,7 @@ extension SyncService {
         look.reachesAccountKey = look.live && routeReaches(currentAddress, accountMachineKey: accountKey)
       } else if let fleet = machineFleet {
         look.pinned = fleet.isPinned(fleetKey)
-        look.live = fleet.isLive(fleetKey)
+        look.live = fleet.hasLink(fleetKey)
         look.reachesAccountKey = look.live && routeReaches(fleet.connection(for: fleetKey)?.liveAddress, accountMachineKey: accountKey)
       }
       if look.live, look.reachesAccountKey, let chatId {
@@ -1819,7 +2286,7 @@ extension SyncService {
           if lastPhase != phase { onPhase(phase); lastPhase = phase }
           switch await pairRestingCloudMachine(fleetKey: fleetKey, name: name, waking: waking, waitsForStart: waking) {
           case .started: paired = true
-          case .failed(let message): pairingFailure = message
+          case .failed(let message), .unreachable(let message): pairingFailure = message
           case .skipped:
             // Paired meanwhile (the project's auto-pairing), or not up yet.
             paired = hasSavedFleetPairing(fleetKey)
@@ -2089,26 +2556,55 @@ extension SyncService {
   func cloudSavedRosterProjects(fleetKey: String) -> [RemoteRosterProject] {
     // A computer that left the account lists under its saved key.
     guard let machineKey = cloudAccountMachineKey(fleetKey: fleetKey) else { return [] }
-    let box = cloudServerInstances.first { $0.machineKey == machineKey && $0.laneId != nil }
-    return cloudSavedRosterProjects(
-      rows: cloudSavedChats.filter { $0.machineKey == machineKey },
-      box: box,
-      sessions: CloudAtRestStore.shared.sessions(machineKey: machineKey)
+    return cloudSavedRosterProjects(machineKey: machineKey, from: currentCloudSavedRosters())
+  }
+
+  private func currentCloudSavedRosters() -> CloudSavedRosters {
+    cloudSavedRosters.update(CloudSavedRosters.Inputs(
+      chats: cloudSavedChats,
+      instances: cloudServerInstances,
+      overviews: CloudAtRestStore.shared.overviews,
+      scoutChatIds: knownIdentitySessionIds
+    ))
+    return cloudSavedRosters
+  }
+
+  private func cloudSavedRosterProjects(machineKey: String, from saved: CloudSavedRosters) -> [RemoteRosterProject] {
+    if let built = saved.projectsByMachine[machineKey] { return built }
+    let built = buildCloudSavedRosterProjects(
+      rows: saved.chatsByMachine[machineKey] ?? [],
+      box: saved.laneComputers[machineKey],
+      instance: saved.computers[machineKey],
+      sessions: saved.sessionsByMachine[machineKey.lowercased()] ?? [],
+      scoutChatIds: saved.inputs.scoutChatIds
     )
+    saved.projectsByMachine[machineKey] = built
+    return built
   }
 
   /// One roster project per repository: its lanes and its chats, as the
   /// computer last saved them. A lane computer with no saved chat still
   /// shows its lane. Rows with no repository are left out (they belong to no
-  /// project's list).
-  private func cloudSavedRosterProjects(rows: [CloudSavedChatRow], box: CloudServerInstance?, sessions: [CloudSessionRow] = []) -> [RemoteRosterProject] {
-    var order: [String] = []
-    var projects: [String: RemoteRosterProject] = [:]
-    func project(for origin: String, projectId: String?, root: String?) -> RemoteRosterProject {
-      if let existing = projects[origin] { return existing }
-      order.append(origin)
+  /// project's list). Everything it reads is in `CloudSavedRosters.Inputs`.
+  private func buildCloudSavedRosterProjects(
+    rows: [CloudSavedChatRow],
+    box: CloudServerInstance?,
+    instance: CloudServerInstance?,
+    sessions: [CloudSessionRow],
+    scoutChatIds: Set<String>
+  ) -> [RemoteRosterProject] {
+    var projects: [RemoteRosterProject] = []
+    var indexByOrigin: [String: Int] = [:]
+    // Beside each project: the ids it lists and where each of its lanes is.
+    var listedIds: [Set<String>] = []
+    var laneIndexes: [[String: Int]] = []
+    func projectIndex(for origin: String, projectId: String?, root: String?) -> Int {
+      if let existing = indexByOrigin[origin] { return existing }
+      indexByOrigin[origin] = projects.count
+      listedIds.append([])
+      laneIndexes.append([:])
       let name = origin.split(separator: "/").last.map(String.init) ?? origin
-      return RemoteRosterProject(
+      projects.append(RemoteRosterProject(
         projectId: projectId ?? origin,
         rootPath: root,
         displayName: name,
@@ -2120,31 +2616,37 @@ extension SyncService {
         lanes: [],
         chats: [],
         repoOriginUrl: origin
-      )
+      ))
+      return projects.count - 1
     }
-    for row in rows.sorted(by: { $0.updatedAt > $1.updatedAt }) {
+    func addLane(_ lane: RemoteRosterLane, to index: Int) {
+      laneIndexes[index][lane.id] = projects[index].lanes.count
+      projects[index].lanes.append(lane)
+    }
+    // A saved chat does not say it is the CTO's or a scout's.
+    for row in rows.sorted(by: { $0.updatedAt > $1.updatedAt }) where !scoutChatIds.contains(row.chatId) {
       guard let origin = row.projectKey.flatMap({ nonEmptyTrimmed($0) })?.lowercased() else { continue }
-      var entry = project(for: origin, projectId: nonEmptyTrimmed(row.projectId), root: nonEmptyTrimmed(row.projectRoot))
+      let entry = projectIndex(for: origin, projectId: nonEmptyTrimmed(row.projectId), root: nonEmptyTrimmed(row.projectRoot))
       let laneId = nonEmptyTrimmed(row.laneId) ?? "saved-chats"
       // The lane's color as its computer saved it with the chat (rows run newest first).
       let laneColor = laneId == "saved-chats" ? nil : row.laneColor
-      if let index = entry.lanes.firstIndex(where: { $0.id == laneId }) {
-        if entry.lanes[index].color == nil { entry.lanes[index].color = laneColor }
+      if let index = laneIndexes[entry][laneId] {
+        if projects[entry].lanes[index].color == nil { projects[entry].lanes[index].color = laneColor }
       } else {
-        entry.lanes.append(RemoteRosterLane(id: laneId, name: nonEmptyTrimmed(row.laneName) ?? "Saved chats", color: laneColor, icon: nil, laneType: "worktree", branchRef: nil))
+        addLane(RemoteRosterLane(id: laneId, name: nonEmptyTrimmed(row.laneName) ?? "Saved chats", color: laneColor, icon: nil, laneType: "worktree", branchRef: nil), to: entry)
       }
-      if !entry.chats.contains(where: { $0.id == row.chatId }) {
+      if listedIds[entry].insert(row.chatId).inserted {
         let activity = nonEmptyTrimmed(row.lastActivityAt)
           ?? Self.cloudRosterISOFormatter.string(from: Date(timeIntervalSince1970: row.updatedAt / 1000))
         // It waits on the person's answer, which wakes its computer. A deleted
         // computer took that card with it: the turn was stopped.
         let waiting = row.status == "waiting"
         let computerExists = row.computer?.isDeleted != true
-        let instance = box ?? cloudServerInstances.first { $0.machineKey == row.machineKey }
-        let computerResting = !computerExists || (instance != nil && instance?.status != "running")
+        let computer = box ?? instance
+        let computerResting = !computerExists || (computer != nil && computer?.status != "running")
         // A subagent chat files under its parent chat, as on the computer.
         let parent = nonEmptyTrimmed(row.parentChatId)
-        entry.chats.append(RemoteRosterChat(
+        projects[entry].chats.append(RemoteRosterChat(
           id: row.chatId,
           laneId: laneId,
           spawnKind: parent == nil ? nil : AgentChatSpawnKind(wireValue: row.spawnKind ?? ""),
@@ -2154,6 +2656,7 @@ extension SyncService {
           model: row.model,
           toolType: nonEmptyTrimmed(row.toolType) ?? "claude-chat",
           status: .idle,
+          pinned: row.pinned ? true : nil,
           lastActivityAt: activity,
           settledAt: nonEmptyTrimmed(row.settledAt),
           // As on desktop: a chat that waits on the person reads Needs you, a
@@ -2161,55 +2664,63 @@ extension SyncService {
           // that died on an error reads Failed.
           attentionRequestedAt: waiting && computerExists ? activity : nil,
           lastTurnFailedAt: row.status == "failed" ? activity : nil,
+          workGroup: row.workGroup,
+          lead: row.lead,
           stoppedForRest: row.status == "interrupted" || (row.status == "active" && computerResting) || (waiting && !computerExists) ? true : nil,
+          snoozedUntil: nonEmptyTrimmed(row.snoozedUntil),
           savedSettings: row.settings
         ))
       }
-      projects[origin] = entry
     }
     if let box, let laneId = box.laneId, let origin = box.projectOrigin {
-      var entry = project(for: origin, projectId: nil, root: nil)
-      if let index = entry.lanes.firstIndex(where: { $0.id == laneId }) {
-        if entry.lanes[index].branchRef == nil { entry.lanes[index].branchRef = box.laneBranch }
+      let entry = projectIndex(for: origin, projectId: nil, root: nil)
+      if let index = laneIndexes[entry][laneId] {
+        if projects[entry].lanes[index].branchRef == nil { projects[entry].lanes[index].branchRef = box.laneBranch }
         // The computer's lane name is current; a saved chat keeps the name the
         // lane had when the chat started (before a rename).
-        if let current = box.laneName.flatMap({ nonEmptyTrimmed($0) }) { entry.lanes[index].name = current }
+        if let current = box.laneName.flatMap({ nonEmptyTrimmed($0) }) { projects[entry].lanes[index].name = current }
       } else {
         // No saved chat yet: the color the overview's saved copies give, if the project was read.
         let laneColor = CloudAtRestStore.shared.lane(machineKey: box.machineKey, laneId: laneId)?.laneColor
-        entry.lanes.append(RemoteRosterLane(id: laneId, name: box.laneName ?? "Cloud lane", color: laneColor, icon: nil, laneType: "worktree", branchRef: box.laneBranch))
+        addLane(RemoteRosterLane(id: laneId, name: box.laneName ?? "Cloud lane", color: laneColor, icon: nil, laneType: "worktree", branchRef: box.laneBranch), to: entry)
       }
-      projects[origin] = entry
     }
     // The saved copies of its CLI and shell sessions: read-only rows. Their
     // ids never name a live session, so a tap opens the copy.
     for copy in sessions {
       guard let origin = copy.projectKey.flatMap({ nonEmptyTrimmed($0) }) else { continue }
-      var entry = project(for: origin, projectId: nil, root: nil)
+      let entry = projectIndex(for: origin, projectId: nil, root: nil)
       let laneId = nonEmptyTrimmed(copy.laneId) ?? "saved-chats"
       let laneColor = laneId == "saved-chats" ? nil : copy.laneColor
-      if let index = entry.lanes.firstIndex(where: { $0.id == laneId }) {
-        if entry.lanes[index].color == nil { entry.lanes[index].color = laneColor }
+      if let index = laneIndexes[entry][laneId] {
+        if projects[entry].lanes[index].color == nil { projects[entry].lanes[index].color = laneColor }
       } else {
-        entry.lanes.append(RemoteRosterLane(id: laneId, name: nonEmptyTrimmed(copy.laneName) ?? "Saved chats", color: laneColor, icon: nil, laneType: "worktree", branchRef: nil))
+        addLane(RemoteRosterLane(id: laneId, name: nonEmptyTrimmed(copy.laneName) ?? "Saved chats", color: laneColor, icon: nil, laneType: "worktree", branchRef: nil), to: entry)
       }
       let rowId = cloudSessionCopyRowId(machineKey: copy.machineKey, sessionId: copy.sessionId)
-      if !entry.chats.contains(where: { $0.id == rowId }) {
-        entry.chats.append(RemoteRosterChat(
+      if listedIds[entry].insert(rowId).inserted {
+        let parent = nonEmptyTrimmed(copy.parentChatId)
+        projects[entry].chats.append(RemoteRosterChat(
           id: rowId,
           laneId: laneId,
+          chatSessionId: nonEmptyTrimmed(copy.chatSessionId),
+          spawnKind: parent == nil ? nil : AgentChatSpawnKind(wireValue: copy.spawnKind ?? ""),
+          orchestrationParentSessionId: parent,
           title: nonEmptyTrimmed(copy.title) ?? (copy.isShell ? "Shell" : "CLI session"),
           provider: nil,
           model: nil,
           toolType: copy.isShell ? "shell" : (nonEmptyTrimmed(copy.toolType) ?? "cli"),
           status: copy.status == "running" ? .idle : .ended,
+          pinned: copy.pinned ? true : nil,
           lastActivityAt: nonEmptyTrimmed(copy.lastActivityAt)
-            ?? Self.cloudRosterISOFormatter.string(from: Date(timeIntervalSince1970: copy.updatedAt / 1000))
+            ?? Self.cloudRosterISOFormatter.string(from: Date(timeIntervalSince1970: copy.updatedAt / 1000)),
+          settledAt: nonEmptyTrimmed(copy.settledAt),
+          workGroup: copy.workGroup,
+          snoozedUntil: nonEmptyTrimmed(copy.snoozedUntil)
         ))
       }
-      projects[origin] = entry
     }
-    return order.compactMap { projects[$0] }
+    return projects
   }
 
   /// Opens a link to an ADE Cloud computer this phone never paired: wakes it
@@ -2235,6 +2746,10 @@ extension SyncService {
     let clock = ContinuousClock()
     let wakeWait = cloudWakeWait(fleetKey: fleetKey)
     let deadline = clock.now.advanced(by: wakeWait)
+    // The computer runs, so this phone's list is from before its wake: read it once.
+    if !waitsForStart, current()?.online != true, cloudServerInstance(fleetKey: fleetKey)?.isAwake == true {
+      await AccountService.shared.loadMachines()
+    }
     var lastFailure: String?
     var lastAttempt: (at: ContinuousClock.Instant, signal: CloudPairingSignal)?
     while !Task.isCancelled {
@@ -2406,5 +2921,407 @@ enum CloudLaunchGate {
     if listed, look.chatInLiveRoster { return .done(.ready) }
     if look.tabsShowLaunchProject == false, let project = look.launchProject { return .done(.otherProject(project)) }
     return listTimedOut ? .done(.notListed) : .waitForList
+  }
+}
+
+/// Why a DAEX Cloud session's own computer can't take a change now.
+enum CloudSessionRest {
+  /// Not connected here: it wakes, and does then what was asked meanwhile.
+  case asleep
+  /// Gone: only the saved copy is left.
+  case deleted
+}
+
+/// A chat in no list here that owns a borrowed computer, or a parent of one, and the computer that answered for it.
+struct UnlistedBorrower: Equatable {
+  let machineKey: String
+  /// Every project of that computer that has the chat: more than one when the project has another copy there.
+  let projectIds: Set<String>
+  let chat: AgentChatSessionSummary
+}
+
+/// One read of such a chat, in one project of one computer.
+struct UnlistedBorrowerAsk: Hashable {
+  let chatId: String
+  let machineKey: String
+  let projectId: String
+}
+
+/// A session deleted while its computer rested.
+struct CloudDeleteWaiting: Equatable {
+  let accountKey: String
+  /// When this phone first saw the computer back.
+  var backSince: Date? = nil
+}
+
+/// A saved chat and every saved subagent below it: a delete takes them all, as on its computer.
+func cloudSavedChatFamily(_ chatId: String, chats: [CloudSavedChatRow]) -> Set<String> {
+  var family: Set<String> = [chatId]
+  var grew = true
+  while grew {
+    grew = false
+    for row in chats where row.spawnKind == "subagent" || row.spawnKind == "native_subagent" {
+      if let parent = row.parentChatId, family.contains(parent), family.insert(row.chatId).inserted { grew = true }
+    }
+  }
+  return family
+}
+
+/// The saved copies of every chat under `chatId` (the chats it started, and
+/// those they started): the newest of each project first, since the server also
+/// looks in a project's other chats for a proof, then the rest.
+/// The desktop's `savedHelperCopies` (`savedChatHelpers.ts`).
+func cloudSavedHelperCopies(_ chatId: String, chats: [CloudSavedChatRow]) -> [CloudSavedChatRow] {
+  let childrenOf = Dictionary(grouping: chats) { workParentChatRowId($0.parentChatId) ?? "" }
+  var seen: Set<String> = [chatId]
+  var next = [chatId]
+  var found: [CloudSavedChatRow] = []
+  while let id = next.popLast() {
+    for row in childrenOf[id] ?? [] where row.chatId != chatId {
+      // A chat that moved can have a copy under two computers: both are asked.
+      if seen.insert(row.chatId).inserted { next.append(row.chatId) }
+      // A native subagent files its proof in its parent's chat.
+      if !row.isNativeSubagentCopy { found.append(row) }
+    }
+  }
+  found.sort { $0.updatedAt > $1.updatedAt }
+  var projects = Set<String>()
+  var first: [CloudSavedChatRow] = []
+  var rest: [CloudSavedChatRow] = []
+  for row in found {
+    if projects.insert(row.projectKey ?? "").inserted { first.append(row) } else { rest.append(row) }
+  }
+  return first + rest
+}
+
+extension SyncService {
+  var liveBorrowedInstances: [CloudServerInstance] {
+    cloudServerInstances.filter { $0.isBorrowed && !$0.isGone && $0.status != "deleting" }
+  }
+
+  /// The live DAEX Cloud computers this chat borrowed itself, awake ones first.
+  func cloudBorrowedInstances(forChatId chatId: String?) -> [CloudServerInstance] {
+    guard let id = nonEmptyTrimmed(chatId) else { return [] }
+    return liveBorrowedInstances
+      .filter { $0.runnerChatId == id }
+      .sorted { lhs, rhs in
+        let lp = lhs.isAwake ? 0 : (lhs.isComingUp ? 1 : 2)
+        let rp = rhs.isAwake ? 0 : (rhs.isComingUp ? 1 : 2)
+        if lp != rp { return lp < rp }
+        if lhs.isMac != rhs.isMac { return !lhs.isMac }
+        return lhs.id < rhs.id
+      }
+  }
+
+  /// The live DAEX Cloud computers that go when `chatIds` are deleted: a delete
+  /// takes their side chats and subagents too, and what those borrowed.
+  /// A thread released from its parent stays. `lanes`: the lanes that go, by
+  /// their own ids, on the computer `fleetKey`; a subagent in another lane
+  /// stays. `wholeComputer`: that computer goes too, with every lane on it.
+  /// `staying`: chats that stay whoever their parent is.
+  /// `keepsSubagents`: a Lead that keeps its threads, or a scout, whose
+  /// chats in projects stay: only its side chat goes.
+  func cloudBorrowedInstances(
+    deletingChats chatIds: Set<String>,
+    inLanes lanes: Set<String>? = nil,
+    on fleetKey: String? = nil,
+    wholeComputer: Bool = false,
+    staying: Set<String> = [],
+    keepsSubagents: Bool = false
+  ) -> [CloudServerInstance] {
+    let borrowed = liveBorrowedInstances
+    guard !borrowed.isEmpty, !chatIds.isEmpty else { return [] }
+    let family = chatIdsDeletedWith(chatIds, inLanes: lanes, on: fleetKey, wholeComputer: wholeComputer, staying: staying, keepsSubagents: keepsSubagents)
+    return borrowed.filter { $0.runnerChatId.map(family.contains) == true }
+  }
+
+  /// `chatIds` with every side chat and subagent under them that this phone knows, those in another lane left out when `lanes` go.
+  /// A chat's live row says whose subagent it is: an older copy still names the parent of a thread that was released.
+  private func chatIdsDeletedWith(
+    _ chatIds: Set<String>, inLanes lanes: Set<String>?, on fleetKey: String?, wholeComputer: Bool, staying: Set<String>, keepsSubagents: Bool
+  ) -> Set<String> {
+    let onCloud = isCloudFleetKey(fleetKey)
+    var children: [String: Set<String>] = [:]
+    var placed = Set<String>()
+    func link(_ parent: String?, _ child: String?) {
+      guard let parent = nonEmptyTrimmed(parent), let child = nonEmptyTrimmed(child) else { return }
+      children[parent, default: []].insert(child)
+    }
+    /// In a lane that stays: another one, or on another computer, where a lane can have the same id.
+    func stays(_ lane: String?, on machineKey: () -> String?) -> Bool {
+      guard let lanes else { return false }
+      let lane = nonEmptyTrimmed(lane)
+      let remote = lane.flatMap(workParseRemoteLaneId)
+      let inAnotherLane = lane.map { !lanes.contains(remote?.laneId ?? $0) } ?? false
+      if inAnotherLane, !wholeComputer || fleetKey == nil { return true }
+      // Another lane goes only when it is known to be on the computer that goes.
+      guard let fleetKey, let chatComputer = remote?.machineKey ?? machineKey() else { return inAnotherLane }
+      guard chatComputer != fleetKey else { return false }
+      if inAnotherLane { return true }
+      // A cloud lane keeps its id when it gets another computer, and its delete takes the chats saved from each.
+      return !onCloud || !isCloudFleetKey(chatComputer)
+    }
+    /// `isSubagent` nil: this row doesn't say (an older computer), so the next one does.
+    func place(_ child: String, under parent: String?, lane: String?, on machineKey: @autoclosure () -> String?, isSubagent: Bool?) {
+      guard let isSubagent, placed.insert(child).inserted, isSubagent, !keepsSubagents, !stays(lane, on: machineKey) else { return }
+      link(workParentChatRowId(parent), child)
+    }
+    func placeRow(_ chat: RemoteRosterChat, on machineKey: String?) {
+      place(chat.id, under: chat.orchestrationParentSessionId, lane: chat.laneId, on: machineKey, isSubagent: chat.spawnKind.map { $0 == .subagent })
+      link(chat.id, chat.sideChatSessionId)
+    }
+    func placeSummary(_ chat: AgentChatSessionSummary, on machineKey: @autoclosure () -> String?) {
+      place(chat.sessionId, under: chat.orchestrationParentSessionId, lane: chat.laneId, on: machineKey(), isSubagent: chat.spawnKind.map { $0 == .subagent })
+      link(chat.sideChatParentSessionId, chat.sessionId)
+      link(chat.sessionId, chat.sideChatSessionId)
+    }
+    // The computer they go from speaks first: another one can hold a copy of the same project, with the same chats.
+    let own: Set<String> = fleetKey.map { [$0] } ?? Set(chatIds.compactMap(cachedChatMachineKey))
+    func isOwn(_ machineKey: String?) -> Bool { machineKey.map(own.contains) == true }
+    var lists: [(machineKey: String?, projects: [RemoteRosterProject])] = [(focusedMachineKey, rosterProjectsIncludingOlderChats)]
+    lists += (machineFleet?.machines ?? []).map { (machineKey: $0.machineKey, projects: $0.projects) }
+    for (machineKey, projects) in lists.filter({ isOwn($0.machineKey) }) + lists.filter({ !isOwn($0.machineKey) }) {
+      for project in projects { project.chats.forEach { placeRow($0, on: machineKey) } }
+    }
+    personalChatSessions.forEach { placeSummary($0, on: focusedMachineKey) }
+    // What this phone opened once can be old; what was read since (`unlistedBorrowers`) goes before it.
+    for (id, chat) in chatSummaryCache where unlistedBorrowers[id] == nil || cachedChatMachineKey(id) != nil { placeSummary(chat, on: cachedChatMachineKey(id)) }
+    unlistedBorrowers.values.forEach { placeSummary($0.chat, on: $0.machineKey) }
+    for row in cloudSavedChats {
+      place(row.chatId, under: row.parentChatId, lane: row.laneId, on: cloudFleetKey(accountMachineKey: row.machineKey), isSubagent: row.spawnKind == "subagent" || row.isNativeSubagentCopy)
+    }
+
+    var family = chatIds
+    var next = Array(chatIds)
+    while let id = next.popLast() {
+      for child in children[id] ?? [] where !staying.contains(child) && family.insert(child).inserted { next.append(child) }
+    }
+    return family
+  }
+
+  /// The computer of a chat this phone opened; nil when nothing here says it any more.
+  private func cachedChatMachineKey(_ chatId: String) -> String? {
+    remoteChatMachineKey(sessionId: chatId) ?? (localSession(id: chatId) == nil ? nil : focusedMachineKey)
+  }
+
+  private func parents(of chat: AgentChatSessionSummary) -> Set<String> {
+    Set([workParentChatRowId(chat.orchestrationParentSessionId), nonEmptyTrimmed(chat.sideChatParentSessionId)].compactMap { $0 })
+  }
+
+  /// Every chat a list on this phone holds, with the parents its rows name.
+  private var listedChatParents: [String: Set<String>] {
+    var listed: [String: Set<String>] = [:]
+    func add(_ id: String, _ parent: String?) {
+      listed[id, default: []].formUnion([workParentChatRowId(parent)].compactMap { $0 })
+    }
+    for row in cloudSavedChats { add(row.chatId, row.parentChatId) }
+    for chat in personalChatSessions { listed[chat.sessionId, default: []].formUnion(parents(of: chat)) }
+    for project in rosterProjectsIncludingOlderChats + (machineFleet?.machines ?? []).flatMap(\.projects) {
+      for chat in project.chats { add(chat.id, chat.orchestrationParentSessionId) }
+    }
+    return listed
+  }
+
+  /// Reads the chats that own a borrowed computer, or a parent of one, and that
+  /// no list holds (the lists leave out finished subagents), on every connected
+  /// computer: the question of a delete above them then names that computer.
+  /// Asked when the list of cloud computers is read, and when a computer sends lists that can say more.
+  func readUnlistedBorrowers() {
+    let owners = Set(liveBorrowedInstances.compactMap { nonEmptyTrimmed($0.runnerChatId) })
+    guard !owners.isEmpty else { return }
+    let listed = listedChatParents
+    // A chat that left the lists again is read again: only its list row knew what changed meanwhile.
+    unlistedBorrowers = unlistedBorrowers.filter { listed[$0.key] == nil }
+    unlistedBorrowersAsked = unlistedBorrowersAsked.filter { listed[$0.chatId] == nil }
+    readUnlisted(unlistedAbove(owners, listed: listed), stepsLeft: 4)
+  }
+
+  /// The same read when a computer's lists changed so that it can find more: a chat left them (a finished subagent
+  /// does, and what it borrowed still goes with the chats above it), or a project opened, which can now be asked.
+  func readUnlistedBorrowers(after previous: [RemoteRosterProject], now next: [RemoteRosterProject]) {
+    guard !liveBorrowedInstances.isEmpty else { return }
+    let listed = Set(next.flatMap { $0.chats.map(\.id) })
+    let open = Set(previous.filter(\.booted).map(\.projectId))
+    guard previous.contains(where: { $0.chats.contains { !listed.contains($0.id) } })
+      || next.contains(where: { $0.booted && !open.contains($0.projectId) })
+    else { return }
+    readUnlistedBorrowers()
+  }
+
+  /// These chats, and the parents above them, up to the first ones this phone doesn't know.
+  private func unlistedAbove(_ chatIds: Set<String>, listed: [String: Set<String>]) -> Set<String> {
+    var unlisted = Set<String>()
+    var seen = Set<String>()
+    var queue = Array(chatIds)
+    while let id = queue.popLast() {
+      guard seen.insert(id).inserted else { continue }
+      let opened = chatSummaryCache[id].flatMap { cachedChatMachineKey(id) == nil ? nil : $0 }
+      if let above = listed[id] ?? (opened ?? unlistedBorrowers[id]?.chat).map(parents(of:)) { queue.append(contentsOf: above) } else { unlisted.insert(id) }
+    }
+    return unlisted
+  }
+
+  /// The projects that can hold a chat no list holds: the open one, and on
+  /// every connected computer those of a repository a computer was borrowed
+  /// for. Not a closed one: a request that names it would start it.
+  private func borrowerProjects() -> [(machineKey: String, projectId: String)] {
+    let action = "chat.getSummary"
+    let origins = liveBorrowedInstances.map(\.runnerProjectOrigin)
+    let repositories = Set(origins.compactMap { workRepoIdentity(originUrl: $0) })
+    // A computer that names no repository can be any project's.
+    let anyProject = origins.contains { workRepoIdentity(originUrl: $0) == nil }
+    func open(_ projects: [RemoteRosterProject]) -> [String] {
+      projects.filter { $0.booted && (anyProject || workRepoIdentity(originUrl: $0.repoOriginUrl).map(repositories.contains) == true) }.map(\.projectId)
+    }
+    var found: [(machineKey: String, projectId: String)] = []
+    if let focused = focusedMachineKey, canSendLiveRequests(), supportsRemoteAction(action) {
+      let listed = rosterProjectsIncludingOlderChats
+      // Its own row says whether the open project runs there now.
+      let unlisted = activeProjectId.flatMap { id in listed.contains { $0.projectId == id } ? nil : id }
+      found += Set(open(listed) + [unlisted].compactMap { $0 }).map { (focused, $0) }
+    }
+    for machine in machineFleet?.machines ?? [] where machine.machineKey != focusedMachineKey && machine.rosterAnswered {
+      guard machineFleet?.connection(for: machine.machineKey)?.supportsAction(action) == true else { continue }
+      found += open(machine.projects).map { (machine.machineKey, $0) }
+    }
+    return found
+  }
+
+  /// A subagent can run on another computer than its parent, so each one is asked for each chat, once.
+  private func readUnlisted(_ chatIds: Set<String>, stepsLeft: Int) {
+    guard stepsLeft > 0, !chatIds.isEmpty else { return }
+    let account = accountDataGeneration
+    for place in borrowerProjects() {
+      for chatId in chatIds {
+        let ask = UnlistedBorrowerAsk(chatId: chatId, machineKey: place.machineKey, projectId: place.projectId)
+        guard unlistedBorrowersAsked.insert(ask).inserted else { continue }
+        Task { @MainActor [weak self] in
+          do {
+            guard let self else { return }
+            let chat = try await self.sendDecodableCommand(
+              action: "chat.getSummary",
+              args: ["sessionId": chatId],
+              disconnectOnTimeout: false,
+              // Shorter than the pause between two list reads, or a computer that never answers starts them in a loop.
+              timeoutNanoseconds: 10_000_000_000,
+              targetProjectId: syncFleetMarkedProjectId(machineKey: place.machineKey, projectId: place.projectId),
+              queueWhenOffline: false,
+              as: AgentChatSessionSummary.self
+            )
+            // Another account since, or a list holds the chat now.
+            guard self.accountDataGeneration == account, self.unlistedBorrowersAsked.contains(ask) else { return }
+            // A delete question that is open now names its computer.
+            self.objectWillChange.send()
+            let known = self.unlistedBorrowers[chatId].flatMap { $0.machineKey == place.machineKey ? $0.projectIds : nil } ?? []
+            self.unlistedBorrowers[chatId] = UnlistedBorrower(machineKey: place.machineKey, projectIds: known.union([place.projectId]), chat: chat)
+            self.readUnlisted(self.unlistedAbove([chatId], listed: self.listedChatParents), stepsLeft: stepsLeft - 1)
+          } catch where error is DecodingError || isRemoteCommandApplicationError(error) {
+            // The empty answer, or a refusal: this project has no such chat, so it is not asked again.
+          } catch {
+            guard let self, self.accountDataGeneration == account else { return }
+            self.unlistedBorrowersAsked.remove(ask)
+            cloudServerLog.info("borrowed computer's chat not read, asks again error=\(String(describing: error), privacy: .public)")
+          }
+        }
+      }
+    }
+  }
+
+  /// After a chat or lane delete: the computer that ran it deletes what its
+  /// chats borrowed right after it answers, so the list is read a moment later.
+  func refreshBorrowedAfterDelete() {
+    guard !liveBorrowedInstances.isEmpty else { return }
+    borrowedDeleteRefreshTask?.cancel()
+    borrowedDeleteRefreshTask = Task { @MainActor [weak self] in
+      guard (try? await Task.sleep(for: .seconds(3))) != nil else { return }
+      await self?.refreshCloudServerInstances()
+    }
+  }
+
+  /// Live borrowed DAEX Cloud computers owned by any chat in `laneId` (a
+  /// plain lane id, or another machine's `workRemoteLaneId`). A lane that goes
+  /// with its own cloud computer: `cloudBorrowedInstances(onComputer:laneId:)`.
+  /// `archived`: chats of that lane that only the caller's list has.
+  func cloudBorrowedInstances(forLaneId laneId: String, archived: Set<String> = []) -> [CloudServerInstance] {
+    guard !liveBorrowedInstances.isEmpty else { return [] }
+    let remote = workParseRemoteLaneId(laneId)
+    let plainLaneId = remote?.laneId ?? laneId
+    let fleetKey = remote?.machineKey ?? focusedMachineKey
+    var chats = chatIds(on: fleetKey, accountMachineKey: fleetKey.flatMap { cloudAccountMachineKey(fleetKey: $0) }, inLane: plainLaneId)
+    // Another copy of the project there can hold a lane with this id too: what only that copy holds stays.
+    let ownProject = remote == nil && hasLocalLane(id: plainLaneId) ? activeProject.flatMap { rosterProject(for: $0) }?.projectId : remote?.checkoutProjectId
+    var staying = Set<String>()
+    if let ownProject {
+      let projects = listedProjects(on: fleetKey)
+      func listed(_ projects: [RemoteRosterProject]) -> Set<String> { Set(projects.flatMap { $0.chats.map(\.id) }) }
+      let unlistedElsewhere = unlistedBorrowers.filter { $0.value.machineKey == fleetKey && !$0.value.projectIds.contains(ownProject) }.keys
+      staying = listed(projects.filter { $0.projectId != ownProject }).union(unlistedElsewhere).subtracting(listed(projects.filter { $0.projectId == ownProject }))
+      chats.subtract(staying)
+    }
+    chats.formUnion(archived)
+    return cloudBorrowedInstances(deletingChats: chats, inLanes: [plainLaneId], on: fleetKey, staying: staying)
+  }
+
+  /// Those that go with a lane that has no computer now (`chats`: its saved ones). A chat that lives on a cloud computer keeps its own.
+  func cloudBorrowedInstances(ofKeptLane laneId: String, chats: [CloudSavedChatRow]) -> [CloudServerInstance] {
+    cloudBorrowedInstances(deletingChats: Set(chats.map(\.chatId)), inLanes: [laneId]).filter { !$0.borrowedByCloudChat }
+  }
+
+  /// Those that go with a whole cloud computer, with a lane on it (`laneId`) or not: what the chats that live on it
+  /// and on no other borrowed. The server says that, and this phone's lists add a chat the server doesn't know yet.
+  func cloudBorrowedInstances(onComputer instanceId: String, laneId: String? = nil) -> [CloudServerInstance] {
+    let borrowed = liveBorrowedInstances
+    guard !borrowed.isEmpty else { return [] }
+    var chats = Set(borrowed.filter { box in
+      box.runnerChatInstanceIds.map { !$0.isEmpty && $0.allSatisfy { $0 == instanceId } } == true
+    }.compactMap(\.runnerChatId))
+    let machineKey = cloudServerInstances.first(where: { $0.id == instanceId })?.machineKey
+    let fleetKey = machineKey.map { cloudFleetKey(accountMachineKey: $0) }
+    if let machineKey, let fleetKey { chats.formUnion(chatIds(on: fleetKey, accountMachineKey: machineKey, inLane: nil)) }
+    let lane = laneId.map { workParseRemoteLaneId($0)?.laneId ?? $0 }
+    // A lane's delete takes what was saved from each computer it had.
+    if let lane { chats.formUnion(cloudSavedChats.filter { $0.laneId == lane }.map(\.chatId)) }
+    return cloudBorrowedInstances(deletingChats: chats, inLanes: Set([lane].compactMap { $0 }), on: fleetKey, wholeComputer: true)
+      // A chat that lives on a cloud computer that stays keeps what it borrowed, whatever this phone's lists say.
+      .filter { box in box.runnerChatInstanceIds?.allSatisfy { $0 == instanceId } ?? true }
+  }
+
+  /// The projects this phone lists on one computer (`fleetKey` nil: on any).
+  private func listedProjects(on fleetKey: String?) -> [RemoteRosterProject] {
+    let machines = (machineFleet?.machines ?? []).filter { fleetKey == nil || $0.machineKey == fleetKey }
+    return (fleetKey == nil || fleetKey == focusedMachineKey ? rosterProjectsIncludingOlderChats : []) + machines.flatMap(\.projects)
+  }
+
+  /// The chats this phone knows on one computer (`fleetKey` nil: on any), all of them or those of one lane.
+  /// Two computers can hold a lane with the same id, so a chat counts only for the computer it is on.
+  private func chatIds(on fleetKey: String?, accountMachineKey: String?, inLane laneId: String?) -> Set<String> {
+    func inLane(_ lane: String?) -> Bool {
+      guard let laneId else { return true }
+      return lane == laneId || lane.flatMap { workParseRemoteLaneId($0)?.laneId } == laneId
+    }
+    func here(_ machineKey: String?) -> Bool { fleetKey == nil || machineKey == fleetKey }
+    var ids = Set<String>()
+    for project in listedProjects(on: fleetKey) { ids.formUnion(project.chats.filter { inLane($0.laneId) }.map(\.id)) }
+    if laneId == nil, here(focusedMachineKey) { ids.formUnion(personalChatSessions.map(\.sessionId)) }
+    for (id, chat) in chatSummaryCache where inLane(chat.laneId) && here(cachedChatMachineKey(id)) { ids.insert(id) }
+    for (id, read) in unlistedBorrowers where inLane(read.chat.laneId) && here(read.machineKey) { ids.insert(id) }
+    let accountKey = accountMachineKey?.lowercased()
+    for row in cloudSavedChats where inLane(row.laneId) && (fleetKey == nil || row.machineKey.lowercased() == accountKey) { ids.insert(row.chatId) }
+    return ids
+  }
+
+  /// Best-known display title for a chat id on this phone, for labelling borrowed computers.
+  func cloudChatTitle(chatId: String) -> String? {
+    let id = chatId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !id.isEmpty else { return nil }
+    if let title = nonEmptyTrimmed(chatSummaryCache[id]?.title) { return title }
+    if let title = nonEmptyTrimmed(localSession(id: id)?.title) { return title }
+    if let title = nonEmptyTrimmed(remoteMachineRosterChat(sessionId: id)?.title) { return title }
+    for project in rosterProjectsIncludingOlderChats {
+      if let title = nonEmptyTrimmed(project.chats.first(where: { $0.id == id })?.title) { return title }
+    }
+    if let title = nonEmptyTrimmed(personalChatSessions.first(where: { $0.sessionId == id })?.title) { return title }
+    if let title = nonEmptyTrimmed(cloudSavedChats.first(where: { $0.chatId == id })?.title) { return title }
+    return nonEmptyTrimmed(unlistedBorrowers[id]?.chat.title)
   }
 }

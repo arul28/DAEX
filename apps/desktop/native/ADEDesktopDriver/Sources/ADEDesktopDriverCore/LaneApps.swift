@@ -28,11 +28,13 @@ public enum BlankLaunch {
         /// command line into its argument domain, which wins over every
         /// other domain for this process only.
         case appKit
-        /// Chromium, Electron and Gecko apps. They read every loose command
-        /// line word as a URL or a file to open, so `-Key YES` would open a
-        /// tab or a file named "YES". Google Chrome's framework does not
-        /// contain the string `ApplePersistenceIgnoreState` at all.
-        case ownCommandLine
+        /// Chromium and Electron apps. They read every loose command line
+        /// word as a URL or a file to open, so `-Key YES` would open a tab or
+        /// a file named "YES". Google Chrome's framework does not contain the
+        /// string `ApplePersistenceIgnoreState` at all.
+        case chromium
+        /// Gecko apps (Firefox). They read loose words the same way.
+        case gecko
     }
 
     /// The defaults that make an AppKit app start with nothing open:
@@ -58,8 +60,12 @@ public enum BlankLaunch {
         "-NSShowAppCentricOpenPanelInsteadOfUntitledFile", "NO",
     ]
 
-    /// Framework names that mark an app that parses its own command line.
-    private static let ownCommandLineFrameworkMarkers = [
+    /// A Chromium app describes its pages to accessibility only when asked.
+    /// Without this, `observe` lists the window frame and no page content.
+    public static let chromiumPageContents = "--force-renderer-accessibility"
+
+    /// Framework names that mark a Chromium app.
+    private static let chromiumFrameworkMarkers = [
         "electron framework",
         "chromium embedded framework",
         "chrome framework",
@@ -75,11 +81,11 @@ public enum BlankLaunch {
     public static func engine(frameworkNames: [String], executableNames: [String]) -> Engine {
         for name in frameworkNames {
             let lowered = name.lowercased()
-            if ownCommandLineFrameworkMarkers.contains(where: { lowered.contains($0) }) {
-                return .ownCommandLine
+            if chromiumFrameworkMarkers.contains(where: { lowered.contains($0) }) {
+                return .chromium
             }
         }
-        if executableNames.contains("XUL") { return .ownCommandLine }
+        if executableNames.contains("XUL") { return .gecko }
         return .appKit
     }
 
@@ -89,7 +95,10 @@ public enum BlankLaunch {
     public static func arguments(engine: Engine, userArguments: [String]) -> [String] {
         switch engine {
         case .appKit: return appKitDefaults + userArguments
-        case .ownCommandLine: return userArguments
+        case .chromium:
+            let asked = userArguments.contains { $0.hasPrefix(chromiumPageContents) }
+            return (asked ? [] : [chromiumPageContents]) + userArguments
+        case .gecko: return userArguments
         }
     }
 }

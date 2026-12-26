@@ -1,3 +1,4 @@
+import { useStreamerMode } from "../../lib/streamerMode";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useAdeCloudEnabled } from "../../state/cloudAccess";
 import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
@@ -79,7 +80,7 @@ export function WelcomeHero({
   machinesTotal: number;
 }) {
   const { status } = useAccountStatus();
-  const firstName = status.signedIn ? status.name?.trim().split(/\s+/)[0] || null : null;
+  const firstName = !useStreamerMode() && status.signedIn ? status.name?.trim().split(/\s+/)[0] || null : null;
   const now = new Date();
   const date = now.toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" });
   const target = headline?.target;
@@ -380,7 +381,9 @@ export function LimitsMachinesCard({ machineRows, webMode, usage }: { machineRow
   const theme = useAppStore((s) => s.theme);
   const machines = machineRows.length > 0
     ? machineRows
-    : [{ key: "this-machine", name: "This machine", dot: "online" as const, detail: `Running ${BRAND.NAME}` }];
+    : webMode
+      ? []
+      : [{ key: "this-machine", name: "This machine", dot: "online" as const, detail: `Running ${BRAND.NAME}` }];
   const rings = usage.groups.map((group) => {
     const tightest = group.lines.reduce((best, line) => (line.percentLeft < best.percentLeft ? line : best), group.lines[0]!);
     return { provider: group.provider, line: tightest, accounts: group.lines.length };
@@ -460,6 +463,7 @@ export type HomePr = {
   id: string;
   number: number;
   title: string;
+  repoOwner: string;
   repo: string;
   state: GitHubPrListItem["state"];
   isDraft: boolean;
@@ -649,6 +653,7 @@ export function usePullRequests(projectRoot: string | null): HomePullRequests {
         id: item.id,
         number: item.githubPrNumber,
         title: item.title,
+        repoOwner: item.repoOwner,
         repo: item.scope === "external" ? `${item.repoOwner}/${item.repoName}` : item.repoName,
         state: item.state,
         isDraft: item.isDraft,

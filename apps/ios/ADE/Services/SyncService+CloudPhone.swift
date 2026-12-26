@@ -159,6 +159,27 @@ struct CloudIphoneStatus: Decodable, Equatable {
     chatUse = c.lenient(ChatUse.self, forKey: .chatUse)
     lastActivityAt = c.lenient(Double.self, forKey: .lastActivityAt)
   }
+
+  #if DEBUG
+  /// What an answer with no fields decodes to: no access and no phone.
+  static let off = CloudIphoneStatus()
+
+  private init() {
+    access = "off"
+    minutes = nil
+    phone = nil
+    capabilities = []
+    supported = false
+    reason = nil
+    chatSessionId = nil
+    abilities = []
+    lacks = []
+    toolchains = []
+    recent = []
+    chatUse = nil
+    lastActivityAt = nil
+  }
+  #endif
 }
 
 /// `cloudPhone.view`: the NoMac page that shows the phone, signed for this

@@ -228,7 +228,7 @@ struct CloudHeldMessagesStandalone: View {
     ScrollView {
       VStack(alignment: .leading, spacing: 12) {
         ForEach(thread.messages, id: \.messageId) { message in
-          CloudHeldMessageRow(message: message, maxUserBubbleWidth: nil, thread: thread)
+          CloudHeldMessageRow(message: message, thread: thread)
         }
         if thread.isWorking {
           let progress = cloudHeldWorkingPresentation(
@@ -265,7 +265,6 @@ struct CloudHeldMessagesStandalone: View {
 /// sign-in step itself sits above the composer, `CloudQueueSignInSteps`).
 struct CloudHeldMessageRow: View {
   let message: CloudChatQueuedMessage
-  var maxUserBubbleWidth: CGFloat?
   let thread: WorkCloudHeldThread
   @State private var cancelling = false
   @State private var cancelError: String?
@@ -285,10 +284,8 @@ struct CloudHeldMessageRow: View {
 
   var body: some View {
     VStack(alignment: .trailing, spacing: 2) {
-      WorkChatMessageBubble(message: bubble, maxUserBubbleWidth: maxUserBubbleWidth, onOpenFullOutput: {})
-      footer
-        .frame(maxWidth: maxUserBubbleWidth ?? 360, alignment: .trailing)
-        .frame(maxWidth: .infinity, alignment: .trailing)
+      WorkChatMessageBubble(message: bubble, onOpenFullOutput: {})
+      WorkUserMessageRowLayout { footer }
     }
     .adeInspectable("Work.Chat.CloudHeldMessage", metadata: ["state": message.state])
   }

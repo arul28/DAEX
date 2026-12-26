@@ -1,12 +1,16 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" translate="no" class="notranslate">
   <head>
+    <!-- Keep Safari, Chrome, Edge and Firefox Translate from replacing React text nodes
+         or rewriting code, branch names and terminal output in any language. -->
+    <meta name="google" content="notranslate" />
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <link rel="preconnect" href="https://clerk.ade-app.dev" crossorigin />
     <link rel="preconnect" href="https://ade-account-directory-production.arulsharma1028.workers.dev" crossorigin />
-    <!-- The relay carries every connection from an https page: resolve it early. -->
-    <link rel="dns-prefetch" href="https://ade-tunnel-relay.arulsharma1028.workers.dev" />
+    <!-- The tunnel and push relays carry every connection and Activity/settings read from an https page: preconnect early. -->
+    <link rel="preconnect" href="https://ade-tunnel-relay.arulsharma1028.workers.dev" crossorigin />
+    <link rel="preconnect" href="https://ade-push-relay.arulsharma1028.workers.dev" crossorigin />
     <!-- No favicon file ships: the browser's own /favicon.ico request fell
          through the SPA fallback and downloaded this page again (twice on a
          cold load). An inline icon (the 32 px DAEX icon) stops that request. -->

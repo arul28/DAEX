@@ -1,44 +1,73 @@
+import { BRAND } from "../../../shared/brand";
+import { isWebClientMode } from "../../lib/webClientMode";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CaretRight, Check, SpinnerGap } from "@phosphor-icons/react";
+import { Check, SpinnerGap } from "@phosphor-icons/react";
 import { useAppStore } from "../../state/appStore";
 import {
   CODEX_VOICE_NAMES,
   DEFAULT_CODEX_VOICE_NAME,
   GEMINI_VOICE_NAMES,
+  resolveVoiceEngine,
   type CodexVoiceCatalog,
   type CodexVoicePersonality,
   type CodexVoiceUpdateLevel,
   type GeminiVoiceName,
   type VoiceEngine,
+  type VoiceEnginePreference,
 } from "../../../shared/codexVoice";
 import {
   beginDaexVoiceByoVerification,
+  isDaexVoiceReady,
   patchDaexVoiceByoStatus,
   setDaexVoiceByoVerification,
   useDaexVoiceByoVerification,
   useDaexVoiceStatus,
+  useDaexVoiceStatusPending,
 } from "../../lib/daexVoiceStatusCache";
+import { plainErrorText } from "../../lib/plainError";
 import { openCloudPlanSettings } from "../remoteTargets/openCloudPlanSettings";
+import { confirmDialog } from "../ui/dialog";
 import { Banner } from "../ui/notice";
+import { VoiceArt } from "./art/VoiceArt";
 import {
   ModernRow,
   ModernRows,
+  ModernSection,
   roveButtons,
+  SettingsLead,
+  SettingsMore,
+  SettingsMoreRow,
+  SettingsSegmented,
   SettingsTextField,
   SettingsToggle,
   type SegmentedOption,
 } from "./primitives";
+import { useCodexVoiceReady } from "./useCodexVoiceReady";
 import {
   AllVoicesPopover,
   useVoiceSamplePreview,
   VoicePlayGlyph,
+  voicePreviewLabel,
   type VoiceCatalogOption,
 } from "./VoiceSampleAndPicker";
 
-const ENGINE_OPTIONS: readonly SegmentedOption<VoiceEngine>[] = [
-  { value: "daex", label: "DAEX Voice", hint: "Gemini Live 1 with fast workspace lookups and surface eyes" },
-  { value: "codex", label: "Codex", hint: "Uses your signed-in ChatGPT Plus or Pro account" },
-];
+const ENGINE_LABELS: Record<VoiceEnginePreference, string> = {
+  auto: "Auto",
+  daex: `${BRAND.NAME} (Gemini)`,
+  codex: "ChatGPT (Codex)",
+};
+
+const ENGINE_HINTS: Record<VoiceEnginePreference, string> = {
+  auto: `Gemini Live 1 on a paid ${BRAND.NAME} plan or with your Gemini key, and your ChatGPT sign-in otherwise.`,
+  daex: `Gemini Live 1: fast workspace lookups, control of ${BRAND.NAME} and live preview watch.`,
+  codex: `GPT-Live-1.2 on your ChatGPT Plus or Pro sign-in, at no ${BRAND.NAME} cost. It hands work to the chat, with no workspace lookups or preview watch.`,
+};
+
+const ENGINE_OPTIONS: readonly SegmentedOption<VoiceEnginePreference>[] = (["auto", "daex", "codex"] as const)
+  .map((value) => ({ value, label: ENGINE_LABELS[value] }));
+
+/** Why a call's controls are dimmed while calls are off. */
+const CALLS_OFF = "Turn on voice calls first.";
 
 const PERSONALITY_OPTIONS: readonly SegmentedOption<CodexVoicePersonality>[] = [
   { value: "playful", label: "Playful" },
@@ -73,6 +102,20 @@ const UPDATE_LABELS: Record<CodexVoiceUpdateLevel, string> = {
   chatty: "Frequent updates",
   balanced: "Balanced updates",
   quiet: "Results only",
+};
+
+const PERSONALITY_HINTS: Record<CodexVoicePersonality, string> = {
+  playful: "Friendly and easy to talk to.",
+  calm: "A warm tone at an easy pace.",
+  focused: "The fewest words that answer.",
+  coach: "Explains why, and suggests a next step.",
+  custom: "How you describe it.",
+};
+
+const UPDATE_HINTS: Record<CodexVoiceUpdateLevel, string> = {
+  chatty: "Says what the agent does, and why, as it works.",
+  balanced: "Says the notable things and skips routine steps.",
+  quiet: "Speaks when there is a result or a question.",
 };
 
 /** Concise one-word character hints for Gemini Live 1 voices. */
@@ -121,83 +164,65 @@ const FEATURED_GEMINI_VOICES: readonly GeminiVoiceName[] = [
 
 const voiceLabel = (name: string) => name.charAt(0).toUpperCase() + name.slice(1);
 
-/** A text field that saves on blur, so each keystroke does not write the preference. */
+/**
+ * A text field that saves on blur, so each keystroke does not write the
+ * preference. It also saves when it goes away: closing its line unmounts it.
+ */
 function DraftTextField({
   value,
   onCommit,
   placeholder,
   ariaLabel,
+  disabled,
+  width,
 }: {
   value: string;
   onCommit: (value: string) => void;
   placeholder: string;
   ariaLabel: string;
+  disabled: boolean;
+  width?: number;
 }) {
   const [draft, setDraft] = useState(value);
   useEffect(() => setDraft(value), [value]);
+  const commit = () => {
+    if (draft.trim() !== value) onCommit(draft);
+  };
+  const commitRef = useRef(commit);
+  useEffect(() => {
+    commitRef.current = commit;
+  });
+  useEffect(() => () => commitRef.current(), []);
   return (
     <SettingsTextField
       value={draft}
       onChange={setDraft}
-      onBlur={() => {
-        if (draft.trim() !== value) onCommit(draft);
-      }}
+      onBlur={commit}
       onKeyDown={(event) => {
         if (event.key === "Enter") event.currentTarget.blur();
       }}
       placeholder={placeholder}
       ariaLabel={ariaLabel}
+      disabled={disabled}
+      style={width ? { width, maxWidth: "100%" } : undefined}
     />
   );
 }
 
-/** A sentence-case segmented radio strip in the surface-kit style. */
-function SegRadio<T extends string>({
-  ariaLabel,
-  value,
-  options,
-  onChange,
-}: {
-  ariaLabel: string;
-  value: T;
-  options: readonly SegmentedOption<T>[];
-  onChange: (value: T) => void;
-}) {
-  return (
-    <div
-      className="kit-seg"
-      data-case="sentence"
-      role="radiogroup"
-      aria-label={ariaLabel}
-      style={{ flexWrap: "wrap" }}
-      onKeyDown={(event) => roveButtons(event, "radio")}
-    >
-      {options.map((option) => (
-        <button
-          key={option.value}
-          type="button"
-          role="radio"
-          aria-checked={option.value === value}
-          title={option.hint}
-          onClick={() => onChange(option.value)}
-        >
-          {option.label}
-        </button>
-      ))}
-    </div>
-  );
-}
-
 /**
- * Settings → Voice → Voice calls: the master switch, engine and live status,
- * the Gemini key with live verification, a curated voice grid (plus every
- * Gemini Live / Codex voice in a portaled, never-clipped picker with previews),
- * and a collapsible Style & behavior group.
+ * Settings → Voice, the voice calls: the lead with the switch and what a call
+ * uses now, the voices with their previews, and the closed lines for the
+ * engine, the Gemini key and the style. `dictation` and `moreLines` are the
+ * other feature's parts, so the page reads as one list.
  */
-export function VoiceConversationSection() {
-  const preferences = useAppStore((s) => s.codexVoice);
+export function VoiceConversationSection({ dictation, moreLines }: { dictation: React.ReactNode; moreLines?: React.ReactNode }) {
+  const web = isWebClientMode();
+  const saved = useAppStore((s) => s.codexVoice);
+  const preferences = web ? { ...saved, engine: "daex" as const } : saved;
   const update = useAppStore((s) => s.setCodexVoicePreferences);
   const daexStatus = useDaexVoiceStatus(true);
+  const daexStatusPending = useDaexVoiceStatusPending();
+  const codexReady = useCodexVoiceReady();
 
   const [catalog, setCatalog] = useState<CodexVoiceCatalog | null>(null);
   const [byoEditing, setByoEditing] = useState(false);
@@ -215,7 +240,6 @@ export function VoiceConversationSection() {
     };
   }, []);
 
-  const [tuningOpen, setTuningOpen] = useState(false);
   const [allVoicesOpen, setAllVoicesOpen] = useState(false);
 
   const canUseDaexSample = Boolean(
@@ -234,6 +258,14 @@ export function VoiceConversationSection() {
     canUseDaexSample,
   });
 
+  const daexReady = isDaexVoiceReady(daexStatus);
+  const isAuto = !web && preferences.engine === "auto";
+  const effectiveEngine: VoiceEngine = web
+    ? "daex"
+    : preferences.engine === "auto"
+      ? (daexReady ? "daex" : "codex")
+      : preferences.engine;
+
   // Close the portaled voice picker and cancel any active preview whenever
   // effective `enabled` or `engine` changes (including via account sync).
   useEffect(() => {
@@ -246,23 +278,26 @@ export function VoiceConversationSection() {
   useEffect(() => {
     setAllVoicesOpen(false);
     stopSample();
-  }, [preferences.engine, stopSample]);
+  }, [preferences.engine, effectiveEngine, stopSample]);
 
-  // Fetch Codex voice catalog when Codex engine is active.
+  const isDaex = effectiveEngine === "daex";
+  const off = !preferences.enabled;
+
+  // Fetch Codex voice catalog when the active backend uses ChatGPT/Codex.
   useEffect(() => {
-    if (!preferences.enabled || preferences.engine !== "codex") return;
+    if (web || !preferences.enabled || effectiveEngine !== "codex") return;
     let stale = false;
     void window.ade.agentChat.codex.listVoices?.().then((result) => {
       if (!stale) setCatalog(result);
     }).catch((error) => console.warn("[codex-voice] Using built-in voices", error));
     return () => { stale = true; };
-  }, [preferences.enabled, preferences.engine]);
+  }, [web, preferences.enabled, effectiveEngine]);
 
   // Quietly warm the disk/memory cache for the active Gemini voice when ready.
   useEffect(() => {
-    if (!preferences.enabled || preferences.engine !== "daex" || !canUseDaexSample) return;
+    if (web || !preferences.enabled || effectiveEngine !== "daex" || !canUseDaexSample) return;
     void window.ade?.voice?.sample(preferences.geminiVoice).catch(() => {});
-  }, [canUseDaexSample, preferences.enabled, preferences.engine, preferences.geminiVoice]);
+  }, [web, canUseDaexSample, preferences.enabled, effectiveEngine, preferences.geminiVoice]);
 
   const handleSaveByoKey = useCallback(async () => {
     const trimmed = byoDraft.trim();
@@ -280,7 +315,7 @@ export function VoiceConversationSection() {
       setByoEditing(false);
     } catch (error) {
       if (mountedRef.current) {
-        setByoError(error instanceof Error ? error.message : "Could not verify Gemini API key.");
+        setByoError(plainErrorText(error, "Could not verify Gemini API key."));
       }
     } finally {
       byoInFlightRef.current = false;
@@ -311,7 +346,7 @@ export function VoiceConversationSection() {
     } catch (error) {
       if (!mountedRef.current) return;
       setDaexVoiceByoVerification("none", null, verificationEpoch);
-      setByoError(error instanceof Error ? error.message : "Could not verify Gemini API key.");
+      setByoError(plainErrorText(error, "Could not verify Gemini API key."));
     } finally {
       byoInFlightRef.current = false;
       if (mountedRef.current) setByoBusy("idle");
@@ -321,6 +356,16 @@ export function VoiceConversationSection() {
   const handleRemoveByoKey = useCallback(async () => {
     if (byoInFlightRef.current) return;
     byoInFlightRef.current = true;
+    const confirmed = await confirmDialog({
+      title: "Remove your Gemini key?",
+      message: `Voice calls stop using it, and ${BRAND.NAME} deletes its copy on this computer. To use it again, paste it again.`,
+      confirmLabel: "Remove key",
+      destructive: true,
+    }).catch(() => false);
+    if (!confirmed || !mountedRef.current) {
+      byoInFlightRef.current = false;
+      return;
+    }
     setByoBusy("removing");
     setByoError(null);
     try {
@@ -329,7 +374,7 @@ export function VoiceConversationSection() {
       if (mountedRef.current) setByoEditing(false);
     } catch (error) {
       if (mountedRef.current) {
-        setByoError(error instanceof Error ? error.message : "Could not remove Gemini API key.");
+        setByoError(plainErrorText(error, "Could not remove Gemini API key."));
       }
     } finally {
       byoInFlightRef.current = false;
@@ -337,7 +382,6 @@ export function VoiceConversationSection() {
     }
   }, []);
 
-  const isDaex = preferences.engine === "daex";
   const canPreviewVoice = isDaex && canUseDaexSample;
 
   const visibleGeminiVoices = useMemo<GeminiVoiceName[]>(() => {
@@ -370,61 +414,76 @@ export function VoiceConversationSection() {
     return [...base.slice(0, 5), saved];
   }, [codexPickerOptions, preferences.voice, preferences.voiceExplicit]);
 
-  const statusDisplay = (() => {
-    if (!isDaex) {
-      return {
-        tone: "neutral" as const,
-        text: "Uses your ChatGPT Plus or Pro sign-in",
-        showUpgrade: false,
-      };
+  // Whether a call can start now. Nothing is said about setup before the
+  // relevant sign-ins were read.
+  const needsCodexCheck = !web && preferences.engine !== "daex";
+  const callState = (() => {
+    if (off) return "off" as const;
+    if (resolveVoiceEngine(preferences.engine, { daexReady, codexReady: codexReady === true }).primary) return "ready" as const;
+    if ((needsCodexCheck && codexReady === null) || (!daexStatus && daexStatusPending)) return "checking" as const;
+    if (!daexStatus || daexStatus.unknown) return "unknown" as const;
+    if (daexStatus.signedIn && daexStatus.eligible) {
+      if (daexStatus.configured && daexStatus.capped) return "busy" as const;
+      if (web && !daexStatus.configured) return "unavailable" as const;
+    }
+    return "setup" as const;
+  })();
+  const fact = {
+    off: "Voice calls are off",
+    ready: "Voice calls are on",
+    checking: "Checking your plan…",
+    unknown: "Couldn't check your plan",
+    busy: "Voice calls are busy",
+    unavailable: "Voice calls aren't available now",
+    setup: "Voice calls need setup",
+  }[callState];
+
+  // What a call uses now, or the one thing that is missing.
+  const statusDisplay = ((): { text: string; showUpgrade: boolean } => {
+    const say = (text: string, showUpgrade = false) => ({ text, showUpgrade });
+    if (callState === "off") return say("Turn them on to talk live with any chat.");
+    if (callState === "checking") return say(web || preferences.engine === "daex" ? "This takes a moment." : "Reading your plan and your ChatGPT sign-in.");
+    if (!web && preferences.engine === "codex") {
+      if (codexReady === false && daexReady) return say(`ChatGPT needs a Plus or Pro sign-in, so calls use ${ENGINE_LABELS.daex} for now.`);
+      if (codexReady === false) return say("Sign in to ChatGPT Plus or Pro to start a call.");
+      return say("Calls use your ChatGPT Plus or Pro sign-in.");
     }
     if (daexStatus?.hasByoKey) {
-      if (byoVerified === "gemini_only") {
-        return {
-          tone: "amber" as const,
-          text: "Gemini key verified · Live 1 unconfirmed",
-          showUpgrade: false,
-        };
-      }
-      return {
-        tone: "ready" as const,
-        text: byoVerified === "live" ? "Ready · Gemini key verified · Live 1" : "Ready on your Gemini key · Live 1",
-        showUpgrade: false,
-      };
+      return say(byoVerified === "gemini_only"
+        ? "Calls use your Gemini key, but Google didn't confirm Gemini Live 1 for it."
+        : "Calls use Gemini Live 1 with your Gemini key.");
     }
-    if (daexStatus?.eligible && daexStatus?.configured) {
-      if (daexStatus.capped) {
-        return {
-          tone: "amber" as const,
-          text: "Temporarily busy — falls back to Codex or your key",
-          showUpgrade: false,
-        };
-      }
-      return {
-        tone: "ready" as const,
-        text: `Included on ${PLAN_LABELS[daexStatus.planId]} · Live 1`,
-        showUpgrade: false,
-      };
+    if (daexStatus?.eligible && daexStatus.configured) {
+      if (!daexStatus.capped) return say(`Calls use Gemini Live 1, included in your ${PLAN_LABELS[daexStatus.planId]} plan.`);
+      return say(codexReady ? `${BRAND.NAME} voice is busy, so calls use ChatGPT (Codex) for now.` : "Try again later.");
     }
-    if (daexStatus && !daexStatus.signedIn) {
-      return {
-        tone: "neutral" as const,
-        text: "Sign in on a paid plan, or add a Gemini key",
-        showUpgrade: false,
-      };
+    if (!daexStatus || (daexStatus.unknown && !daexStatus.eligible)) {
+      return say(codexReady
+        ? `Calls use ChatGPT (Codex) until ${BRAND.NAME} can check your plan.`
+        : `${BRAND.NAME} tries again by itself.`);
     }
-    if (daexStatus && daexStatus.signedIn && !daexStatus.configured) {
-      return {
-        tone: "amber" as const,
-        text: "Server not live yet — add a Gemini key or switch to Codex",
-        showUpgrade: false,
-      };
+    if (isAuto && !daexStatus.eligible) {
+      if (codexReady) return say("Calls use your ChatGPT sign-in, with no workspace lookups or preview watch.", daexStatus.signedIn);
+      return daexStatus.signedIn
+        ? say(`Sign in to ChatGPT Plus or Pro, add a Gemini key, or upgrade ${BRAND.NAME}.`, true)
+        : say(`Sign in to a ${BRAND.NAME} account on a paid plan or to ChatGPT Plus or Pro, or add a Gemini key.`);
     }
-    return {
-      tone: "neutral" as const,
-      text: "Included on Plus, Pro, and Max — or add a Gemini key",
-      showUpgrade: true,
-    };
+    if (!daexStatus.signedIn) {
+      if (web) return say(`${BRAND.NAME} voice needs a ${BRAND.NAME} account on a paid plan.`);
+      return say(codexReady
+        ? `${BRAND.NAME} voice needs a ${BRAND.NAME} account, so calls use ChatGPT (Codex) for now.`
+        : `${BRAND.NAME} voice needs a ${BRAND.NAME} account on a paid plan, or your Gemini key.`);
+    }
+    if (!daexStatus.configured) {
+      if (web) return say("Try again later.");
+      return say(codexReady
+        ? `${BRAND.NAME} voice isn't available now, so calls use ChatGPT (Codex).`
+        : `${BRAND.NAME} voice isn't available now, so add a Gemini key or use ChatGPT (Codex).`);
+    }
+    if (web) return say("Voice calls come with Plus, Pro and Max.", true);
+    return say(codexReady
+      ? `Your plan has no ${BRAND.NAME} voice, so calls use ChatGPT (Codex) for now.`
+      : "Upgrade to Plus, Pro or Max, or add a Gemini key.", true);
   })();
 
   const tuningSummary = [
@@ -435,7 +494,11 @@ export function VoiceConversationSection() {
   ].filter(Boolean).join(" · ");
 
   const keyBusy = byoBusy !== "idle";
-  const showKeyInput = isDaex && (!daexStatus?.hasByoKey || byoEditing);
+  const hasKey = Boolean(daexStatus?.hasByoKey);
+  const showKeyInput = !hasKey || byoEditing;
+  const keyValue = hasKey
+    ? byoVerified === "live" ? "Verified" : "Saved"
+    : !daexStatus && daexStatusPending ? "Checking…" : "Not set";
 
   const renderTile = ({
     id,
@@ -461,6 +524,8 @@ export function VoiceConversationSection() {
           type="button"
           role="radio"
           aria-checked={selected}
+          tabIndex={selected ? 0 : -1}
+          disabled={off}
           className="ade-voice-tile-select"
           onClick={onSelect}
         >
@@ -472,8 +537,9 @@ export function VoiceConversationSection() {
             type="button"
             className="ade-voice-tile-play"
             data-playing={playing}
-            aria-label={playing ? `Stop ${name} preview` : `Preview ${name}`}
-            title={playing ? "Stop preview" : `Preview ${name}`}
+            disabled={off}
+            aria-label={playing ? `Stop ${name} preview` : voicePreviewLabel(name)}
+            title={playing ? "Stop preview" : voicePreviewLabel(name)}
             onClick={onPreview}
           >
             <VoicePlayGlyph active={sampleVoiceKey === sampleKey} state={sampleState} />
@@ -484,372 +550,357 @@ export function VoiceConversationSection() {
   };
 
   return (
-    <section data-settings-group="Voice" className="ade-voice-section">
-      <p className="ade-voice-lede">Talk live with any chat. Quick workspace lookups stay off your main thread.</p>
-      <ModernRows>
-        <ModernRow
-          title="Voice button in chats"
-          hint="Start a live call from any chat's composer."
-          control={(
-            <SettingsToggle
-              label="Show the voice button in chats"
-              checked={preferences.enabled}
-              onChange={(enabled) => {
-                if (!enabled) stopSample();
-                update({ enabled });
-              }}
-            />
+    <>
+      <div id="voice-conversations" data-settings-anchor="voice-conversations">
+        <SettingsLead
+          window={<VoiceArt state={callState === "off" || callState === "ready" || callState === "setup" ? callState : "checking"} />}
+          fact={fact}
+          sub={statusDisplay.text}
+          action={(
+            <>
+              {statusDisplay.showUpgrade ? (
+                <button type="button" className="ade-modern-btn" onClick={() => openCloudPlanSettings()}>Upgrade</button>
+              ) : null}
+              <SettingsToggle
+                label="Voice calls"
+                checked={preferences.enabled}
+                onChange={(enabled) => {
+                  if (!enabled) stopSample();
+                  update({ enabled });
+                }}
+              />
+            </>
           )}
         />
+      </div>
 
+      <ModernSection
+        group="Voice"
+        title="Voice"
+        hint={off
+          ? CALLS_OFF
+          : !isDaex
+            ? "Follows your ChatGPT voice until you pick one. ChatGPT voices have no preview."
+            : canPreviewVoice
+              ? "Press play to hear one."
+              : web ? "Sign in on a paid plan to hear them." : "Sign in on a paid plan or add a Gemini key to hear them."}
+        actions={(
+          <AllVoicesPopover
+            open={allVoicesOpen}
+            disabled={off}
+            onOpenChange={setAllVoicesOpen}
+            engine={effectiveEngine}
+            options={isDaex ? geminiPickerOptions : codexPickerOptions}
+            selectedId={isDaex ? preferences.geminiVoice : (preferences.voiceExplicit ? preferences.voice : "")}
+            canPreview={canPreviewVoice}
+            sampleVoiceKey={sampleVoiceKey}
+            sampleState={sampleState}
+            onSelect={(id) => {
+              if (isDaex) update({ geminiVoice: id as GeminiVoiceName });
+              else update({ voice: id || DEFAULT_CODEX_VOICE_NAME, voiceExplicit: Boolean(id) });
+            }}
+            onPreview={(id) => {
+              if (isDaex) void handleSampleVoice(id, "daex");
+              else void handleSampleVoice(id || "default", "codex");
+            }}
+          />
+        )}
+      >
         <div
-          className="ade-voice-collapse"
-          data-open={preferences.enabled}
-          aria-hidden={!preferences.enabled}
-          ref={(el) => { if (el) el.inert = !preferences.enabled; }}
+          className="ade-voice-grid"
+          role="radiogroup"
+          aria-label={isDaex ? "Gemini voices" : "ChatGPT voices"}
+          data-dim={off ? "true" : undefined}
+          title={off ? CALLS_OFF : undefined}
+          onKeyDown={(event) => roveButtons(event, "radio")}
         >
-          <div className="ade-voice-collapse-inner">
-            <ModernRow
-              title="Engine"
-              hint={(
-                <span className="ade-voice-status">
-                  <span className="ade-voice-status-dot" data-tone={statusDisplay.tone} aria-hidden />
-                  <span>{statusDisplay.text}</span>
-                  {statusDisplay.showUpgrade ? (
+          {isDaex
+            ? visibleGeminiVoices.map((name) => renderTile({
+              id: name,
+              name,
+              tone: GEMINI_VOICE_TONES[name],
+              selected: preferences.geminiVoice === name,
+              sampleKey: `daex:${name}`,
+              onSelect: () => update({ geminiVoice: name }),
+              onPreview: () => {
+                void handleSampleVoice(name, "daex");
+              },
+            }))
+            : codexVisibleVoices.map((item) => renderTile({
+              id: item.id || "default",
+              name: item.name,
+              tone: item.tone,
+              selected: item.id === ""
+                ? !preferences.voiceExplicit
+                : Boolean(preferences.voiceExplicit) && preferences.voice === item.id,
+              sampleKey: `codex:${item.id || "default"}`,
+              onSelect: () => update({ voice: item.id || DEFAULT_CODEX_VOICE_NAME, voiceExplicit: Boolean(item.id) }),
+              onPreview: () => {
+                void handleSampleVoice(item.id || "default", "codex");
+              },
+            }))}
+        </div>
+        {sampleError ? (
+          <Banner
+            layout="inline"
+            model={{
+              id: "daex-voice-sample-error",
+              tone: "error",
+              title: "Couldn't play voice preview",
+              detail: sampleError,
+              dismiss: { onDismiss: clearSampleError },
+              report: { surface: "daex_voice_sample", technicalDetail: sampleError },
+            }}
+          />
+        ) : null}
+      </ModernSection>
+
+      {dictation}
+
+      <SettingsMore>
+        {web ? null : (
+          <SettingsMoreRow title="Who runs the call" value={ENGINE_LABELS[preferences.engine]}>
+            <ModernRows>
+              <ModernRow
+                title={ENGINE_LABELS[preferences.engine]}
+                hint={off ? CALLS_OFF : ENGINE_HINTS[preferences.engine]}
+                control={(
+                  <SettingsSegmented
+                    ariaLabel="Who runs the call"
+                    value={preferences.engine}
+                    options={ENGINE_OPTIONS}
+                    disabled={off}
+                    onChange={(engine) => {
+                      stopSample();
+                      setAllVoicesOpen(false);
+                      setByoError(null);
+                      clearSampleError();
+                      update({ engine, engineExplicit: true });
+                    }}
+                  />
+                )}
+              />
+            </ModernRows>
+          </SettingsMoreRow>
+        )}
+
+        {web ? null : (
+          <SettingsMoreRow title="Gemini API key" value={keyValue}>
+            <div className="ade-voice-key-body">
+              <p className="ade-modern-muted">
+                {off && !hasKey
+                  ? CALLS_OFF
+                  : hasKey && !byoEditing
+                    ? <><span className="ade-modern-code">{daexStatus?.byoKeyHint ?? "Saved"}</span> is saved in this computer's credential store. Calls use it when {ENGINE_LABELS.daex} runs them.</>
+                    : `Optional. Google checks the key before ${BRAND.NAME} saves it in this computer's credential store.`}
+              </p>
+              {showKeyInput ? (
+                <>
+                  <div className="ade-voice-key-row">
+                    <input
+                      type="password"
+                      value={byoDraft}
+                      onChange={(event) => {
+                        setByoDraft(event.target.value);
+                        setByoError(null);
+                      }}
+                      placeholder="AIza…"
+                      aria-label="Gemini API key for voice calls"
+                      disabled={off}
+                      autoComplete="off"
+                      spellCheck={false}
+                      className="ade-modern-field ade-voice-key-input"
+                      data-mono="true"
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") void handleSaveByoKey();
+                      }}
+                    />
                     <button
                       type="button"
                       className="ade-modern-btn"
-                      data-variant="link"
-                      onClick={() => openCloudPlanSettings()}
+                      data-tone="primary"
+                      disabled={off || keyBusy || byoDraft.trim().length < 10}
+                      onClick={() => void handleSaveByoKey()}
                     >
-                      Upgrade
+                      {byoBusy === "saving" ? (
+                        <>
+                          <SpinnerGap size={12} className="animate-spin motion-reduce:animate-none" />
+                          Verifying…
+                        </>
+                      ) : (
+                        "Verify & save"
+                      )}
                     </button>
-                  ) : null}
-                </span>
-              )}
-              control={(
-                <SegRadio
-                  ariaLabel="Voice call engine"
-                  value={preferences.engine}
-                  options={ENGINE_OPTIONS}
-                  onChange={(engine) => {
-                    stopSample();
-                    setAllVoicesOpen(false);
-                    setByoError(null);
-                    clearSampleError();
-                    update({ engine });
-                  }}
-                />
-              )}
-            />
-
-            {isDaex ? (
-              <ModernRow
-                title="Gemini API key"
-                hint={
-                  daexStatus?.hasByoKey && !byoEditing ? (
-                    <span className="ade-voice-status">
-                      <span className="ade-modern-code">{daexStatus.byoKeyHint ?? "Saved"}</span>
-                      <span>Saved in your OS credential store</span>
-                    </span>
-                  ) : (
-                    "Optional. Stored in macOS Keychain, Windows DPAPI, or Linux keyring and verified with Google before saving."
-                  )
-                }
-                control={
-                  daexStatus?.hasByoKey && !byoEditing ? (
-                    <>
-                      {byoVerified !== "none" ? (
-                        <span className="kit-tag ade-voice-verified" data-tone={byoVerified === "live" ? "ok" : "warn"}>
-                          <Check size={10} weight="bold" style={{ marginRight: 4 }} />
-                          {byoVerified === "live" ? "Verified" : "Key valid"}
-                        </span>
-                      ) : null}
+                    {byoEditing ? (
                       <button
                         type="button"
                         className="ade-modern-btn"
-                        data-size="sm"
-                        disabled={keyBusy}
-                        onClick={() => void handleVerifySavedKey()}
-                      >
-                        {byoBusy === "verifying" ? (
-                          <>
-                            <SpinnerGap size={11} className="animate-spin" />
-                            Testing…
-                          </>
-                        ) : (
-                          "Test key"
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        className="ade-modern-btn"
-                        data-size="sm"
+                        data-variant="ghost"
                         disabled={keyBusy}
                         onClick={() => {
-                          setByoEditing(true);
+                          setByoEditing(false);
+                          setByoDraft("");
                           setByoError(null);
                         }}
                       >
-                        Replace
+                        Cancel
                       </button>
-                      <button
-                        type="button"
-                        className="ade-modern-btn"
-                        data-size="sm"
-                        data-tone="danger"
-                        disabled={keyBusy}
-                        onClick={() => void handleRemoveByoKey()}
-                      >
-                        {byoBusy === "removing" ? "Removing…" : "Remove"}
-                      </button>
-                    </>
-                  ) : null
-                }
-              >
-                {showKeyInput || byoError ? (
-                  <div className="ade-voice-key-body">
-                    {showKeyInput ? (
-                      <>
-                        <div className="ade-voice-key-row">
-                          <input
-                            type="password"
-                            value={byoDraft}
-                            onChange={(event) => {
-                              setByoDraft(event.target.value);
-                              setByoError(null);
-                            }}
-                            placeholder="AIza…"
-                            aria-label="Gemini API key for DAEX Voice"
-                            autoComplete="off"
-                            spellCheck={false}
-                            className="ade-modern-field ade-voice-key-input"
-                            data-mono="true"
-                            onKeyDown={(event) => {
-                              if (event.key === "Enter") void handleSaveByoKey();
-                            }}
-                          />
-                          <button
-                            type="button"
-                            className="ade-modern-btn"
-                            data-tone="primary"
-                            disabled={keyBusy || byoDraft.trim().length < 10}
-                            onClick={() => void handleSaveByoKey()}
-                          >
-                            {byoBusy === "saving" ? (
-                              <>
-                                <SpinnerGap size={12} className="animate-spin" />
-                                Verifying…
-                              </>
-                            ) : (
-                              "Verify & save"
-                            )}
-                          </button>
-                          {byoEditing ? (
-                            <button
-                              type="button"
-                              className="ade-modern-btn"
-                              data-variant="ghost"
-                              disabled={keyBusy}
-                              onClick={() => {
-                                setByoEditing(false);
-                                setByoDraft("");
-                                setByoError(null);
-                              }}
-                            >
-                              Cancel
-                            </button>
-                          ) : null}
-                        </div>
-                        {byoError ? <div className="ade-voice-error" role="alert">{byoError}</div> : null}
-                      </>
-                    ) : byoError ? (
-                      <Banner
-                        layout="inline"
-                        model={{
-                          id: "daex-voice-byo-error",
-                          tone: "error",
-                          title: "Gemini API key check failed",
-                          detail: byoError,
-                          dismiss: { onDismiss: () => setByoError(null) },
-                          report: { surface: "daex_voice_byo_key", technicalDetail: byoError },
-                        }}
-                      />
                     ) : null}
                   </div>
-                ) : null}
-              </ModernRow>
-            ) : null}
+                  {byoError ? <div className="ade-voice-error" role="alert">{byoError}</div> : null}
+                </>
+              ) : (
+                <>
+                  <div className="ade-voice-key-row">
+                    {byoVerified !== "none" ? (
+                      <span className="kit-tag ade-voice-verified" data-tone={byoVerified === "live" ? "ok" : "warn"}>
+                        <Check size={10} weight="bold" style={{ marginRight: 4 }} />
+                        {byoVerified === "live" ? "Verified" : "Key valid"}
+                      </span>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="ade-modern-btn"
+                      data-size="sm"
+                      disabled={off || keyBusy}
+                      title={off ? CALLS_OFF : undefined}
+                      onClick={() => void handleVerifySavedKey()}
+                    >
+                      {byoBusy === "verifying" ? (
+                        <>
+                          <SpinnerGap size={11} className="animate-spin motion-reduce:animate-none" />
+                          Testing…
+                        </>
+                      ) : (
+                        "Test key"
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      className="ade-modern-btn"
+                      data-size="sm"
+                      disabled={off || keyBusy}
+                      title={off ? CALLS_OFF : undefined}
+                      onClick={() => {
+                        setByoEditing(true);
+                        setByoError(null);
+                      }}
+                    >
+                      Replace
+                    </button>
+                    <button
+                      type="button"
+                      className="ade-modern-btn"
+                      data-size="sm"
+                      data-tone="danger"
+                      disabled={keyBusy}
+                      onClick={() => void handleRemoveByoKey()}
+                    >
+                      {byoBusy === "removing" ? "Removing…" : "Remove"}
+                    </button>
+                  </div>
+                  {byoError ? (
+                    <Banner
+                      layout="inline"
+                      model={{
+                        id: "daex-voice-byo-error",
+                        tone: "error",
+                        title: "Gemini API key check failed",
+                        detail: byoError,
+                        dismiss: { onDismiss: () => setByoError(null) },
+                        report: { surface: "daex_voice_byo_key", technicalDetail: byoError },
+                      }}
+                    />
+                  ) : null}
+                </>
+              )}
+            </div>
+          </SettingsMoreRow>
+        )}
 
+        <SettingsMoreRow title="Style and behavior" value={tuningSummary}>
+          <ModernRows>
             <ModernRow
-              title="Voice"
-              hint={
-                isDaex
-                  ? (canPreviewVoice
-                    ? "Pick a voice. Press play to hear it."
-                    : "Pick a voice. Sign in on a paid plan or add a Gemini key to preview voices.")
-                  : "Codex speaks with your ChatGPT voice unless you pick one. Voice previews aren't available for Codex."
-              }
+              title="Personality"
+              hint={off ? CALLS_OFF : PERSONALITY_HINTS[preferences.personality]}
               control={(
-                <AllVoicesPopover
-                  open={allVoicesOpen}
-                  onOpenChange={setAllVoicesOpen}
-                  engine={preferences.engine}
-                  options={isDaex ? geminiPickerOptions : codexPickerOptions}
-                  selectedId={isDaex ? preferences.geminiVoice : (preferences.voiceExplicit ? preferences.voice : "")}
-                  canPreview={canPreviewVoice}
-                  sampleVoiceKey={sampleVoiceKey}
-                  sampleState={sampleState}
-                  onSelect={(id) => {
-                    if (isDaex) update({ geminiVoice: id as GeminiVoiceName });
-                    else update({ voice: id || DEFAULT_CODEX_VOICE_NAME, voiceExplicit: Boolean(id) });
-                  }}
-                  onPreview={(id) => {
-                    if (isDaex) void handleSampleVoice(id, "daex");
-                    else void handleSampleVoice(id || "default", "codex");
-                  }}
+                <SettingsSegmented
+                  ariaLabel="Voice personality"
+                  value={preferences.personality}
+                  options={PERSONALITY_OPTIONS}
+                  disabled={off}
+                  onChange={(personality) => update({ personality })}
                 />
               )}
             >
-              <div
-                className="ade-voice-grid"
-                role="radiogroup"
-                aria-label={isDaex ? "DAEX Voice" : "Codex voice"}
-                onKeyDown={(event) => roveButtons(event, "radio")}
-              >
-                {isDaex
-                  ? visibleGeminiVoices.map((name) => renderTile({
-                    id: name,
-                    name,
-                    tone: GEMINI_VOICE_TONES[name],
-                    selected: preferences.geminiVoice === name,
-                    sampleKey: `daex:${name}`,
-                    onSelect: () => update({ geminiVoice: name }),
-                    onPreview: () => {
-                      void handleSampleVoice(name, "daex");
-                    },
-                  }))
-                  : codexVisibleVoices.map((item) => renderTile({
-                    id: item.id || "default",
-                    name: item.name,
-                    tone: item.tone,
-                    selected: item.id === ""
-                      ? !preferences.voiceExplicit
-                      : Boolean(preferences.voiceExplicit) && preferences.voice === item.id,
-                    sampleKey: `codex:${item.id || "default"}`,
-                    onSelect: () => update({ voice: item.id || DEFAULT_CODEX_VOICE_NAME, voiceExplicit: Boolean(item.id) }),
-                    onPreview: () => {
-                      void handleSampleVoice(item.id || "default", "codex");
-                    },
-                  }))}
-              </div>
-              {sampleError ? (
-                <div style={{ marginTop: 8 }}>
-                  <Banner
-                    layout="inline"
-                    model={{
-                      id: "daex-voice-sample-error",
-                      tone: "error",
-                      title: "Couldn't play voice preview",
-                      detail: sampleError,
-                      dismiss: { onDismiss: clearSampleError },
-                      report: { surface: "daex_voice_sample", technicalDetail: sampleError },
-                    }}
-                  />
-                </div>
+              {preferences.personality === "custom" ? (
+                <DraftTextField
+                  value={preferences.customPersonality}
+                  onCommit={(customPersonality) => update({ customPersonality })}
+                  placeholder="For example: dry British humour, short answers"
+                  ariaLabel="Custom voice personality"
+                  disabled={off}
+                />
               ) : null}
             </ModernRow>
+            <ModernRow
+              title="Progress updates"
+              hint={off ? CALLS_OFF : UPDATE_HINTS[preferences.updates]}
+              control={(
+                <SettingsSegmented
+                  ariaLabel="Progress updates"
+                  value={preferences.updates}
+                  options={UPDATE_OPTIONS}
+                  disabled={off}
+                  onChange={(updates) => update({ updates })}
+                />
+              )}
+            />
+            <ModernRow
+              title="Sound cues"
+              hint={off ? CALLS_OFF : "Quiet chimes when a call connects, looks something up or ends."}
+              control={(
+                <SettingsToggle
+                  label="Sound cues"
+                  checked={preferences.soundCues}
+                  disabled={off}
+                  onChange={(soundCues) => update({ soundCues })}
+                />
+              )}
+            />
+            <ModernRow
+              title="Call me"
+              hint={off ? CALLS_OFF : "The name the voice uses for you."}
+              control={(
+                <DraftTextField
+                  value={preferences.preferredName}
+                  onCommit={(preferredName) => update({ preferredName })}
+                  placeholder="Your name"
+                  ariaLabel="What voice calls you"
+                  disabled={off}
+                  width={180}
+                />
+              )}
+            />
+            <ModernRow
+              title="Language"
+              hint={off ? CALLS_OFF : "Leave it empty to answer in the language you speak."}
+              control={(
+                <DraftTextField
+                  value={preferences.language}
+                  onCommit={(language) => update({ language })}
+                  placeholder="Auto-detect"
+                  ariaLabel="Voice language"
+                  disabled={off}
+                  width={180}
+                />
+              )}
+            />
+          </ModernRows>
+        </SettingsMoreRow>
 
-            <button
-              type="button"
-              className="ade-voice-disclosure"
-              aria-expanded={tuningOpen}
-              onClick={() => setTuningOpen((open) => !open)}
-            >
-              <span className="ade-voice-disclosure-title">
-                <CaretRight size={11} weight="bold" className="ade-voice-disclosure-chevron" />
-                Style & behavior
-              </span>
-              <span className="ade-voice-disclosure-summary">{tuningSummary}</span>
-            </button>
-
-            <div
-              className="ade-voice-collapse"
-              data-open={tuningOpen}
-              aria-hidden={!tuningOpen}
-              ref={(el) => { if (el) el.inert = !tuningOpen; }}
-            >
-              <div className="ade-voice-collapse-inner">
-                <div className="ade-voice-tuning">
-                  <div className="ade-voice-tuning-row">
-                    <div>
-                      <div className="ade-ap-rowtitle">Personality</div>
-                      <div className="ade-ap-rowhint">How the voice talks to you.</div>
-                    </div>
-                    <SegRadio
-                      ariaLabel="Voice personality"
-                      value={preferences.personality}
-                      options={PERSONALITY_OPTIONS}
-                      onChange={(personality) => update({ personality })}
-                    />
-                  </div>
-                  {preferences.personality === "custom" ? (
-                    <DraftTextField
-                      value={preferences.customPersonality}
-                      onCommit={(customPersonality) => update({ customPersonality })}
-                      placeholder="For example: dry British humour, short answers"
-                      ariaLabel="Custom voice personality"
-                    />
-                  ) : null}
-                  <div className="ade-voice-tuning-row">
-                    <div>
-                      <div className="ade-ap-rowtitle">Progress updates</div>
-                      <div className="ade-ap-rowhint">How often it reports while the agent works.</div>
-                    </div>
-                    <SegRadio
-                      ariaLabel="Progress updates"
-                      value={preferences.updates}
-                      options={UPDATE_OPTIONS}
-                      onChange={(updates) => update({ updates })}
-                    />
-                  </div>
-                  <div className="ade-voice-tuning-row">
-                    <div>
-                      <div className="ade-ap-rowtitle">Sound cues</div>
-                      <div className="ade-ap-rowhint">Subtle chimes on connect, lookup, and hang up.</div>
-                    </div>
-                    <SettingsToggle
-                      label="Play subtle voice sound cues"
-                      checked={preferences.soundCues}
-                      onChange={(soundCues) => update({ soundCues })}
-                    />
-                  </div>
-                  <div className="ade-voice-fields">
-                    <label className="ade-ap-field">
-                      <span className="ade-voice-field-label">Call me</span>
-                      <DraftTextField
-                        value={preferences.preferredName}
-                        onCommit={(preferredName) => update({ preferredName })}
-                        placeholder="Your name"
-                        ariaLabel="What voice calls you"
-                      />
-                    </label>
-                    <label className="ade-ap-field">
-                      <span className="ade-voice-field-label">Language</span>
-                      <DraftTextField
-                        value={preferences.language}
-                        onCommit={(language) => update({ language })}
-                        placeholder="Auto-detect"
-                        ariaLabel="Voice language"
-                      />
-                    </label>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </ModernRows>
-    </section>
+        {moreLines}
+      </SettingsMore>
+    </>
   );
 }

@@ -5,7 +5,8 @@ import { PRODUCT_NAME_PATTERN } from "./brandNames";
 export const LOCAL_RELEASE_BUILD_OUTPUT_RUNTIME_MESSAGE =
   `This local release build output cannot start the ${BRAND.NAME} brain directly. Install the channel app into /Applications and relaunch ${BRAND.NAME}.`;
 
-function errorMessage(error: unknown): string {
+/** What went wrong, in the thrower's words: an Error's message as it is (empty too), or the value as a string. */
+export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 

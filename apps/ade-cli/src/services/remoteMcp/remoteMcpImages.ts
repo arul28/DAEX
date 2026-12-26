@@ -2,7 +2,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathIsWithinRoot } from "../../../../desktop/src/shared/pathContainment";
 import { isUnderAdeDirRelative, resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
-import { MAX_INLINE_PICTURE_BYTES, sniffWebPictureType, WEB_PICTURE_EXTENSIONS } from "../../../../desktop/src/shared/imageSniff";
+import {
+  COMPRESS_PNG_OVER_BYTES,
+  MAX_INLINE_PICTURE_BYTES,
+  MAX_PICTURE_COPY_SOURCE_BYTES,
+  sniffWebPictureType,
+  WEB_PICTURE_EXTENSIONS,
+} from "../../../../desktop/src/shared/imageSniff";
 import { projectAttachmentsDir, stageAttachmentBytes, unlinkStagedAttachmentQuietly } from "../../../../desktop/src/shared/chatAttachmentStagingFs";
 
 /**
@@ -15,6 +21,9 @@ import { projectAttachmentsDir, stageAttachmentBytes, unlinkStagedAttachmentQuie
  *
  * Only PNG, JPEG, WebP and GIF cross, and the bytes decide the type, never a
  * name or a caller's word. SVG stays text: it can carry script.
+ *
+ * A large PNG goes out as a JPEG copy of the same pixel size, so a place an
+ * agent points at is still the same place. The file on disk stays as it is.
  */
 
 /**
@@ -41,12 +50,31 @@ const mb = (bytes: number) => `${(bytes / 1_000_000).toFixed(1)} MB`;
 
 export type ImageBlock = { type: "image"; data: string; mimeType: string };
 
-/** Bytes as an MCP image block, or why they are not sent. */
-export function imageBlockFromBytes(bytes: Buffer): ImageBlock | { error: string } {
+/** A picture ready to send. `note` says what was sent when it is not the file's own bytes. */
+export type ToolImage = { image: ImageBlock; note: string | null };
+
+function jpegCopyNote(copy: { bytes: number; ofBytes: number | null; width: number; height: number }): string {
+  return `The picture is a JPEG copy (image/jpeg, ${copy.bytes} bytes) of the ${copy.ofBytes === null ? "" : `${copy.ofBytes}-byte `}PNG, `
+    + `at the same ${copy.width}×${copy.height} pixels. The file itself is unchanged.`;
+}
+
+/** Bytes as an MCP image block, a large PNG as a JPEG copy of it, or why they are not sent. */
+export async function toolImageFromBytes(bytes: Buffer): Promise<ToolImage | { error: string }> {
   const mimeType = sniffWebPictureType(bytes);
   if (!mimeType) return { error: "The file is not a PNG, JPEG, WebP or GIF picture." };
+  if (mimeType === "image/png" && bytes.byteLength > COMPRESS_PNG_OVER_BYTES) {
+    // The codecs load on first use, not with the MCP server.
+    const { jpegCopyOfPng } = await import("../../../../desktop/src/main/services/chat/providerInlineImage");
+    const copy = await jpegCopyOfPng(bytes, { maxBytes: MAX_TOOL_IMAGE_BYTES });
+    if (copy && copy.data.byteLength <= MAX_TOOL_IMAGE_BYTES) {
+      return {
+        image: { type: "image", data: copy.data.toString("base64"), mimeType: copy.mediaType },
+        note: jpegCopyNote({ bytes: copy.data.byteLength, ofBytes: bytes.byteLength, width: copy.width, height: copy.height }),
+      };
+    }
+  }
   if (bytes.byteLength > MAX_TOOL_IMAGE_BYTES) return { error: tooLargeToSend(bytes.byteLength) };
-  return { type: "image", data: bytes.toString("base64"), mimeType };
+  return { image: { type: "image", data: bytes.toString("base64"), mimeType }, note: null };
 }
 
 export function tooLargeToSend(size: number): string {
@@ -54,12 +82,12 @@ export function tooLargeToSend(size: number): string {
 }
 
 /**
- * A picture a command wrote, as an MCP image block, or a sentence saying why
- * it is not sent. Only a file under the project's `.ade/cache` or
+ * A picture a command wrote, ready to send, or a sentence saying why it is
+ * not sent. Only a file under the project's `.ade/cache` or
  * `.ade/artifacts` is read, after links are resolved: the path comes from the
  * command's output, and this must never become a way to read any file.
  */
-export async function readToolImage(filePath: string, projectRoot: string): Promise<ImageBlock | { error: string }> {
+export async function readToolImage(filePath: string, projectRoot: string): Promise<ToolImage | { error: string }> {
   let real: string;
   let root: string;
   try {
@@ -72,8 +100,8 @@ export async function readToolImage(filePath: string, projectRoot: string): Prom
   if (!allowed.some((dir) => pathIsWithinRoot(dir, real))) return { error: "The picture is outside the project's proof folders." };
   const stat = await fs.promises.stat(real).catch(() => null);
   if (!stat?.isFile()) return { error: "The picture is no longer on this machine." };
-  if (stat.size > MAX_TOOL_IMAGE_BYTES) return { error: tooLargeToSend(stat.size) };
-  return imageBlockFromBytes(await fs.promises.readFile(real));
+  if (stat.size > MAX_PICTURE_COPY_SOURCE_BYTES) return { error: tooLargeToSend(stat.size) };
+  return toolImageFromBytes(await fs.promises.readFile(real));
 }
 
 // ── files_read ─────────────────────────────────────────────────────────────
@@ -114,7 +142,8 @@ export function shapeFileRead(value: unknown, filePath: string | null): unknown 
     }
     const data = typeof value.content === "string" ? value.content : "";
     const picture = sniffWebPictureType(base64Head(data));
-    if (picture) return { ...at, size, mimeType: picture, picture: true };
+    // The file's own type and size; the note beside the picture says what was sent.
+    if (picture) return { ...at, size, mimeType: isRecord(value.jpegCopyOf) ? value.jpegCopyOf.mimeType : picture, picture: true };
     const bytes = Buffer.from(data, "base64");
     if (looksLikeText(bytes)) return shapeFileRead({ ...value, encoding: "utf-8", content: bytes.toString("utf8"), isBinary: false }, filePath);
     // Another kind of picture (BMP, HEIC, TIFF…): its type, not its bytes.
@@ -126,10 +155,21 @@ export function shapeFileRead(value: unknown, filePath: string | null): unknown 
   return { ...at, ...value, content: content.slice(0, MAX_TEXT_READ_CHARS), isPartial: true, cutAtChars: MAX_TEXT_READ_CHARS };
 }
 
-/** The picture in the file service's answer, as base64, when DAEX MCP sends it. */
-export function fileReadPicture(value: unknown): string | null {
+/** The picture in the file service's answer, when DAEX MCP sends it. Null: the answer holds none. */
+export async function fileReadPicture(value: unknown): Promise<ToolImage | { error: string } | null> {
   if (!isRecord(value) || value.encoding !== "base64" || typeof value.content !== "string" || !value.content) return null;
-  return sniffWebPictureType(base64Head(value.content)) ? value.content : null;
+  const mimeType = sniffWebPictureType(base64Head(value.content));
+  if (!mimeType) return null;
+  const bytes = Buffer.from(value.content, "base64");
+  // An older DAEX on the lane's machine sends the file as it is: the copy is made here.
+  if (value.jpegCopyOf === undefined || bytes.byteLength > MAX_TOOL_IMAGE_BYTES) return toolImageFromBytes(bytes);
+  const { width, height } = isRecord(value.jpegCopyOf) ? value.jpegCopyOf : {};
+  return {
+    image: { type: "image", data: value.content, mimeType },
+    note: typeof width === "number" && typeof height === "number"
+      ? jpegCopyNote({ bytes: bytes.byteLength, ofBytes: typeof value.size === "number" ? value.size : null, width, height })
+      : null,
+  };
 }
 
 /** The next step after `files_read`, from its shaped result. */
@@ -143,11 +183,6 @@ export function fileReadNext(result: unknown): string | null {
   if (result.picture === true) return "To show it to a chat: chat_send with `attach`.";
   if (result.cutAtChars) return `Only the first ${result.cutAtChars} characters came back; files_search finds a part.`;
   return null;
-}
-
-/** Base64 bytes as an MCP image block, or why they are not sent. */
-export function imageBlockFromBase64(data: string): ImageBlock | { error: string } {
-  return imageBlockFromBytes(Buffer.from(data, "base64"));
 }
 
 // ── chat_send / chat_start ─────────────────────────────────────────────────

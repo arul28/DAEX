@@ -7,7 +7,7 @@
  * machine) and, pooled across machines, in the Usage page's "All machines"
  * scope; the rest of the page is spend and history.
  */
-import type { UsagePacing, UsageWindow } from "../../../shared/types";
+import type { UsagePacing } from "../../../shared/types";
 import type { UsageWindowLabelInput } from "../../../shared/usageWindowPresentation";
 import {
   computeResetsInMs,
@@ -102,19 +102,6 @@ export function formatResetClock(resetsAt: string): string | null {
   });
 }
 
-export function formatUsagePercent(percent: number): string {
-  return `${percent.toFixed(1)}%`;
-}
-
-/** "45m" / "3.2h" / "2d 4h" — how much headroom is left. Internal. */
-function formatHoursShort(hours: number): string {
-  if (hours < 1) return `${Math.round(hours * 60)}m`;
-  if (hours < 24) return `${hours.toFixed(hours < 10 ? 1 : 0)}h`;
-  const days = Math.floor(hours / 24);
-  const rem = Math.round(hours % 24);
-  return rem > 0 ? `${days}d ${rem}h` : `${days}d`;
-}
-
 function startOfDay(ms: number): number {
   const d = new Date(ms);
   d.setHours(0, 0, 0, 0);
@@ -177,20 +164,6 @@ export function paceVisual(pacing?: UsagePacing | null): PaceVisual | null {
   return { label: "Using it fast", tone: "warm", detail };
 }
 
-/** Full sentence for a bar's tooltip: fill, headroom, and reset. */
-export function headroomTitle(window: UsageWindow, nowMs: number): string {
-  const reset = formatResetIn(window.resetsAt, nowMs);
-  const pacing = window.pacing;
-  const pct = Math.round(displayPercent(window, nowMs));
-  const resetSuffix = reset ? ` · ${reset}` : "";
-  if (!pacing || pacing.etaHours == null) return `${pct}% used${resetSuffix}`;
-  if (pacing.etaHours <= 0) return `Quota exhausted${resetSuffix}`;
-  const left = formatHoursShort(pacing.etaHours);
-  return pacing.willLastToReset
-    ? `~${left} of headroom at this pace${resetSuffix}`
-    : `~${left} left at this pace — would run dry before reset${resetSuffix}`;
-}
-
 /**
  * The projection and its outcome, as two short phrases.
  *
@@ -209,18 +182,6 @@ export function paceOutlook(
   }
   if (pacing.willLastToReset) return { projected, projectedPercent, outcome: "lasts to reset" };
   return { projected, projectedPercent, outcome: null };
-}
-
-/** "trending to 87% by reset · runs dry ~tomorrow 3pm" */
-export function trendSentence(pacing: UsagePacing | null | undefined, nowMs: number): string | null {
-  if (!pacing || pacing.weekElapsedPercent <= 0) return null;
-  const parts = [`trending to ${Math.round(pacing.projectedWeeklyPercent)}% by reset`];
-  if (pacing.etaHours != null && pacing.etaHours > 0 && !pacing.willLastToReset) {
-    parts.push(`runs dry ~${formatClock(nowMs + pacing.etaHours * 3_600_000, nowMs)}`);
-  } else if (pacing.willLastToReset) {
-    parts.push("lasts to reset");
-  }
-  return parts.join(" · ");
 }
 
 /** Relative age of a provider's last successful read. */

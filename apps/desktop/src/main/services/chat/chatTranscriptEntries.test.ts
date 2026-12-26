@@ -246,12 +246,13 @@ describe("transcriptEntriesFromEnvelopes", () => {
     });
   });
 
-  it("ignores envelopes belonging to another session", () => {
+  it("ignores other sessions and nested child rows even when a child shares this session", () => {
     const foreign: AgentChatEventEnvelope = {
       ...envelope({ type: "text", text: "not ours", messageId: "msg-x" }),
       sessionId: "other-session",
     };
-    expect(textsOf([foreign])).toEqual([]);
+    const child = { ...foreign, sessionId: SESSION, provenance: { targetKind: "codex_subagent" } };
+    expect(textsOf([foreign, child])).toEqual([]);
   });
 
   it("treats unknown future event types as non-breaking chrome", () => {
@@ -352,20 +353,21 @@ describe("chatEventsPage", () => {
       at(4, { type: "done", turnId: "a", status: "completed" } as AgentChatEvent),
       at(5, { type: "status", turnStatus: "started", turnId: "b" }),
       at(6, { type: "status", turnStatus: "failed", turnId: "b" }),
+      { ...at(7, { type: "status", turnStatus: "started", turnId: "child" }), provenance: { targetKind: "codex_subagent" } },
     ];
 
     const latest = chatEventsPage(envelopes, null, 2, true);
     expect(latest.events.map((event) => event.kind)).toEqual(["turn_started", "turn_failed"]);
-    expect(latest).toMatchObject({ cursor: 6, truncated: false });
+    expect(latest).toMatchObject({ cursor: 7, truncated: false });
 
     const first = chatEventsPage(envelopes, 0, 2, true);
     expect(first.events.map((event) => [event.sequence, event.kind])).toEqual([[1, "turn_started"], [3, "turn_completed"]]);
     expect(first).toMatchObject({ cursor: 3, truncated: true });
     const second = chatEventsPage(envelopes, first.cursor, 2, true);
     expect(second.events.map((event) => [event.sequence, event.kind])).toEqual([[5, "turn_started"], [6, "turn_failed"]]);
-    expect(second).toMatchObject({ cursor: 6, truncated: false });
+    expect(second).toMatchObject({ cursor: 7, truncated: false });
 
-    expect(chatEventsPage(envelopes, 6, 2, true)).toMatchObject({ events: [], cursor: 6, truncated: false });
+    expect(chatEventsPage(envelopes, 6, 2, true)).toMatchObject({ events: [], cursor: 7, truncated: false });
     expect(chatEventsPage(envelopes.slice(3), 0, 50, false).gap).toBe(true);
   });
 });

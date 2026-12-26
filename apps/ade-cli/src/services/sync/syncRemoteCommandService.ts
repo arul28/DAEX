@@ -1,12 +1,31 @@
+import { cancelEventWaitSchema, createEventWaitSchema, listEventWaitsSchema } from "../../../../desktop/src/main/services/chat/eventWaitInput";
+import { parseGenerateLeadAvatarArgs, parseSetSessionLeadArgs } from "../../../../desktop/src/shared/lead";
+import { unwrapParentSessionId } from "../../../../desktop/src/shared/sessionSpawnNesting";
+import {
+  assertVoicePayloadSize,
+  parseCodexRealtimeStateArgs,
+  parseExecuteGeminiVoiceToolArgs,
+  parseStartCodexRealtimeArgs,
+  parseStartGeminiVoiceArgs,
+  parseStopCodexRealtimeArgs,
+  parseStopGeminiVoiceArgs,
+  parseSyncGeminiVoiceArgs,
+  requireVoiceText,
+} from "./voiceCommandArgs";
+import type { SyncWorkToolShowPayload } from "../../../../desktop/src/shared/types/sync";
+import { isWorkToolShowSurface } from "../../../../desktop/src/shared/types/workToolShow";
+import type { ShowSubscription } from "../workTools/workToolShowRequests";
+import { DEMO_RECORDING_STOP_TIMEOUT_MS } from "../../../../desktop/src/shared/demoVideo/demoContract";
 import type { ChatLaunchService } from "../../../../desktop/src/main/services/chat/chatLaunchService";
 import { APP_STORE_CONNECT_CHECK_BUDGET_MS } from "../../../../desktop/src/shared/appStoreConnect";
 import type { AppStoreConnectService } from "../../../../desktop/src/main/services/appStoreConnect/appStoreConnectService";
 import { runClientRequest } from "../../../../desktop/src/main/services/runtime/callerScope";
 import { registerBotRemoteCommands, type BotsSyncHost } from "./botRemoteCommands";
 import { isLaneShareGuestCommand } from "./laneShareGuestPolicy";
-import { chatRowsHiddenAfterFailedRead, ensureSpawnLineageIndexed, fallbackUnprojectedChatSession, listSessionsWithChatProjection, rescueTruncatedSubagentParents } from "../../../../desktop/src/main/services/sessions/chatSessionProjection";
+import { chatRowsHiddenAfterFailedRead, ensureSpawnLineageIndexed, fallbackUnprojectedChatSession, hiddenOwnerMarker, listInCloudLane, listSessionsWithChatProjection, readHiddenChatMarker, rescueTruncatedSubagentParents, withoutHiddenChats } from "../../../../desktop/src/main/services/sessions/chatSessionProjection";
+import { sliceUtf8 } from "../../../../desktop/src/shared/utf8Text";
 import { normalizeSettledCursor } from "../../../../desktop/src/shared/sessionPagination";
-import { cloudMacCliGuidance } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { cloudLaneOfMainCheckout, cloudMacCliGuidance, filedInCloudLane } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { awaitCliProviderLogin } from "../../../../desktop/src/main/services/providerLogins/providerLoginHooks";
 import { readGithubContributionCalendar } from "../../../../desktop/src/main/services/usage/githubActivityStats";
 import {
@@ -25,6 +44,8 @@ import { buildProviderLoginsDomainService } from "../../../../desktop/src/main/s
 import { PROVIDER_LOGIN_ACCOUNT_WRITES } from "../../../../desktop/src/shared/types/providerLogins";
 import { parseGitHubIssueCreateInput, parseGitHubIssueUpdate } from "../../../../desktop/src/shared/laneGitHubIssue";
 import { parseLaneLinearIssueValue } from "../../../../desktop/src/shared/laneLinearIssue";
+import { linearWebStateMark } from "../../../../desktop/src/shared/linearWebSignIn";
+import { laneSetupFailure } from "../../../../desktop/src/shared/laneSetupBackground";
 import { isSideChatReuse } from "../../../../desktop/src/shared/sideChat";
 import { normalizeSessionWorkGroup } from "../../../../desktop/src/shared/workGroups";
 import { COPILOT_AUTO_TIER_INPUT_VALUES, normalizeCopilotAutoTier } from "../../../../desktop/src/shared/copilotAutoTier";
@@ -32,10 +53,12 @@ import { pickKeptLaneRestoreArgs } from "../../../../desktop/src/shared/cloudKep
 import { cloudDomainEnabled } from "../../../../desktop/src/shared/adeCloud";
 import type { AgentChatSetFallbackChainArgs } from "../../../../desktop/src/shared/chatFallbackChain";
 import { isCtoNotesFile } from "../../../../desktop/src/shared/types/cto";
+import { hiddenChatMarker } from "../../../../desktop/src/shared/types/sessions";
 import { parseGitHubIssueListState } from "../../../../desktop/src/shared/githubIssueList";
 import { normalizeGitHubPrListFilters } from "../../../../desktop/src/shared/githubPrSearch";
 import type { JiraIssueListState, LaneJiraIssue } from "../../../../desktop/src/shared/types/jira";
 import type { ChatSetDeviceSourceArgs } from "../../../../desktop/src/shared/types/deviceSources";
+import type { DevicePickKind, DevicePickSetArgs } from "../../../../desktop/src/shared/devicePicks";
 import type {
   LaneLinearIssue,
   LinearIssueCreateInput,
@@ -382,12 +405,14 @@ import {
 import type { PushPublisherService } from "../push/pushPublisherService";
 import { cloudExternalApprovalBroker } from "../../../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker";
 import type { WorkToolsStateService } from "../workTools/workToolsStateService";
-import { openLaneDevServerInBrowser, type WorkToolsBrowserTabOpener } from "./workToolsOpenBrowserTab";
+import { DESKTOP_NOT_ANSWERING_MESSAGE, openLaneDevServerInBrowser, type WorkToolsBrowserTabOpener } from "./workToolsOpenBrowserTab";
 import type { ComputerUseArtifactBrokerService } from "../../../../desktop/src/main/services/computerUse/computerUseArtifactBrokerService";
 import type { ComputerUseArtifactListArgs } from "../../../../desktop/src/shared/types";
 import type { createMacDesktopService } from "../../../../desktop/src/main/services/macDesktop/macDesktopService";
 import type { MacDesktopSyncStream, MacDesktopSyncStreamSink } from "../../../../desktop/src/main/services/macDesktop/macDesktopSyncStream";
 import type { AppControlSyncStream, AppControlSyncStreamSink } from "./appControlSyncStream";
+import type { SurfaceStreamService } from "../surfaceStream/surfaceStreamService";
+import { createSurfaceStreamRemoteCommandHandlers } from "../surfaceStream/surfaceStreamRemoteCommands";
 import {
   createAppleRemoteCommandHandlers,
   type AppleDeviceRemoteService,
@@ -453,6 +478,8 @@ import {
 import { createArchiveService } from "../../../../desktop/src/main/services/archive/archiveService";
 import { resolveChatCreateModel } from "../../../../desktop/src/main/services/chat/chatCreateModelResolution";
 import {
+  clientSendIdField,
+  clientSubmittedAtField,
   parseAgentChatCreateFields,
   parseAgentChatFileRefs,
   parseAgentChatSendArgs,
@@ -474,7 +501,11 @@ import type { createLaneTemplateService } from "../../../../desktop/src/main/ser
 import type { createPortAllocationService } from "../../../../desktop/src/main/services/lanes/portAllocationService";
 import { buildProviderInstancesDomainService } from "../providerInstances/providerInstancesDomain";
 import { createSessionBoardMoveActions } from "../../../../desktop/src/main/services/adeActions/sessionBoardMove";
-import { isApplePlanPrefSlot, isAppleSpendConsentResource } from "../../../../desktop/src/shared/applePlan";
+import {
+  isApplePlanPrefSlot,
+  isAppleSpendConsentResource,
+  type ApplePlanPreferencesResult,
+} from "../../../../desktop/src/shared/applePlan";
 import { revokeAppleSpendGrant } from "../../../../desktop/src/main/services/apple/appleSpendRevocation";
 import { createApplePlanPrefsStore, parseHumanWriterKind } from "../../../../desktop/src/main/services/apple/applePlanPrefs";
 import { deriveProjectId } from "../projects/projectRegistry";
@@ -517,6 +548,7 @@ import {
   runMachineUpdateRemoteCommand,
   type MachineUpdatePairing,
 } from "./machineUpdateRemoteCommands";
+import type { BotToolAction } from "../../../../desktop/src/shared/botScreen";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
 /** Loaded on use: an ask for one provider's models starts its missing agent (`askForModels`). */
@@ -763,7 +795,7 @@ type SyncRemoteCommandServiceArgs = {
   /** The lane sharing of the brain's other open projects (`SyncServiceArgs.otherLaneShareServices`). */
   otherLaneShareServices?: () => Promise<LaneShareHostService[]>;
   cloudAgentsService?: CloudAgentsService | null;
-  personalChatScope?: Pick<PersonalChatScopeContract, "call" | "streamEvents">;
+  personalChatScope?: Pick<PersonalChatScopeContract, "call" | "streamEvents" | "answerCloudTierRequest">;
   ctoStateService?: ReturnType<typeof createCtoStateService> | null;
   ctoMemoryService?: CtoMemoryService | null;
   /** The CTO's account copy, read when a phone asks (the brain builds it after this service). */
@@ -843,6 +875,11 @@ type SyncRemoteCommandServiceArgs = {
   /** The brain's stream relay for Android; absent, a remote viewer gets screenshots only. */
   androidStreamRelay?: AppleStreamTicketIssuer | null;
   /**
+   * Live video of App Control apps and browser tabs. Absent on a chat-only
+   * runtime; the viewers then read picture by picture.
+   */
+  surfaceStreams?: SurfaceStreamService | null;
+  /**
    * Deterministic stamp of the sync host's in-memory lane presence
    * (`devicesOpen`). The host decorates lane list/detail payloads with
    * presence AFTER this service builds them, so the conditional-response
@@ -901,7 +938,48 @@ type SyncRemoteCommandServiceArgs = {
   logger: Logger;
 };
 
+// Live subscriptions and voice credentials must never enter either replay ledger.
+// A call syncs every second or two, so its commands would also push people's own
+// sends out of the ledger. A scout's call arrives as `bots.call`: its method decides.
+export function isLiveSessionCommand(action: string, args?: unknown): boolean {
+  if (action === "bots.call" && isRecord(args) && typeof args.method === "string") return isLiveSessionCommand(args.method.trim());
+  return /GeminiVoice|CodexRealtime/.test(action) || /^workTools\.(subscribe|unsubscribe|acknowledge)Show$/.test(action);
+}
+
+export class ShowConnection {
+  private subscriptions = new Map<string, { id: string; subscription: ShowSubscription }>();
+  private closed = false;
+
+  subscribe(projectId: string, id: string, create: () => ShowSubscription): void {
+    if (this.closed) throw new Error("Connection closed.");
+    const previous = this.subscriptions.get(projectId);
+    if (!previous && this.subscriptions.size >= 32) throw new Error("Too many open projects.");
+    const subscription = create();
+    previous?.subscription.dispose();
+    this.subscriptions.set(projectId, { id, subscription });
+  }
+
+  find(projectId: string, id: string, remove = false): ShowSubscription | undefined {
+    const current = this.subscriptions.get(projectId);
+    if (current?.id !== id) return undefined;
+    if (remove) this.subscriptions.delete(projectId);
+    return current.subscription;
+  }
+
+  dispose(): void {
+    this.closed = true;
+    for (const entry of this.subscriptions.values()) entry.subscription.dispose();
+    this.subscriptions.clear();
+  }
+}
+
 export type SyncRemoteCommandExecutionContext = {
+  showSink?: {
+    projectId: string;
+    connection: ShowConnection;
+    send(payload: SyncWorkToolShowPayload): boolean;
+  };
+  attachmentOwner?: string;
   signal?: AbortSignal;
   /**
    * The invoking peer's transport. Only the `macDesktop.stream*` methods read
@@ -1279,31 +1357,17 @@ async function getConnectedLinearIssueTracker(
   return status?.connected ? linearIssueTracker : null;
 }
 
-function buildDisconnectedLinearConnectionStatus(
-  args: SyncRemoteCommandServiceArgs,
-  message: string,
-): LinearConnectionStatus {
-  const credentialStatus = args.linearCredentialService?.getStatus() ?? {
-    tokenStored: false,
-    authMode: null,
-    tokenExpiresAt: null,
-    oauthConfigured: false,
-  };
-  return {
-    tokenStored: Boolean(credentialStatus.tokenStored),
-    connected: false,
-    viewerId: null,
-    viewerName: null,
-    organizationId: null,
-    organizationName: null,
-    organizationUrlKey: null,
-    organizationLogoUrl: null,
-    checkedAt: new Date().toISOString(),
-    authMode: credentialStatus.authMode,
-    oauthAvailable: credentialStatus.oauthConfigured,
-    tokenExpiresAt: credentialStatus.tokenExpiresAt,
-    message,
-  };
+/**
+ * The person reads this on a phone or on the web, so it names no "this
+ * machine". It also must not say "not connected": DAEX Web reads those words
+ * as a lost connection to the computer (`isTransportFailure`).
+ */
+async function requireConnectedLinearIssueTracker(
+  args: Parameters<typeof getConnectedLinearIssueTracker>[0],
+): Promise<NonNullable<Awaited<ReturnType<typeof getConnectedLinearIssueTracker>>>> {
+  const linearIssueTracker = await getConnectedLinearIssueTracker(args);
+  if (!linearIssueTracker) throw new Error("Connect Linear to this project first.");
+  return linearIssueTracker;
 }
 
 async function buildLinearConnectionStatus(
@@ -1315,6 +1379,7 @@ async function buildLinearConnectionStatus(
     authMode: null,
     tokenExpiresAt: null,
     oauthConfigured: false,
+    credentialStorage: null,
   };
   const tokenStored = Boolean(credentialStatus.tokenStored);
   const checkedAt = new Date().toISOString();
@@ -1329,6 +1394,7 @@ async function buildLinearConnectionStatus(
       authMode: credentialStatus.authMode,
       oauthAvailable: credentialStatus.oauthConfigured,
       tokenExpiresAt: credentialStatus.tokenExpiresAt,
+      credentialStorage: credentialStatus.credentialStorage,
       message: messageOverride ?? (tokenStored ? "Linear tracker service unavailable." : "Linear token not configured."),
     };
   }
@@ -1347,6 +1413,7 @@ async function buildLinearConnectionStatus(
     authMode: credentialStatus.authMode,
     oauthAvailable: credentialStatus.oauthConfigured,
     tokenExpiresAt: credentialStatus.tokenExpiresAt,
+    credentialStorage: credentialStatus.credentialStorage,
     message: messageOverride ?? status.message,
   };
 }
@@ -1601,7 +1668,7 @@ function parseAgentChatTurnFileDiffArgs(value: Record<string, unknown>): AgentCh
     sessionId: requireString(value.sessionId, "chat.getTurnFileDiff requires sessionId."),
     beforeSha: requireString(value.beforeSha, "chat.getTurnFileDiff requires beforeSha."),
     afterSha: requireString(value.afterSha, "chat.getTurnFileDiff requires afterSha."),
-    filePath: requireString(value.filePath, "chat.getTurnFileDiff requires filePath."),
+    filePath: requireFilePath(value.filePath, "chat.getTurnFileDiff requires filePath."),
   };
 }
 
@@ -2305,7 +2372,8 @@ function parseAgentChatLaunchCliArgs(value: Record<string, unknown>): AgentChatL
   const musePermissionMode = asTrimmedString(value.musePermissionMode);
   const devinPermissionMode = asTrimmedString(value.devinPermissionMode);
   return {
-    laneId: requireString(value.laneId, "chat.launchCli requires laneId."),
+    // None named: a DAEX Cloud computer has one lane for it (`laneForNewWork`); any other asks for one.
+    laneId: asTrimmedString(value.laneId) ?? "",
     provider: requireString(value.provider, "chat.launchCli requires provider.") as AgentChatLaunchCliArgs["provider"],
     kickoffPrompt: requireString(value.kickoffPrompt, "chat.launchCli requires kickoffPrompt."),
     ...(model ? { model } : {}),
@@ -2440,6 +2508,8 @@ function parseListSessionsArgs(value: Record<string, unknown>): ListSessionsArgs
     ...(value.excludeSettledSubagents === true ? { excludeSettledSubagents: true } : {}),
     ...(value.settledOnly === true ? { settledOnly: true } : {}),
     ...(settledBefore ? { settledBefore } : {}),
+    // sessionService validates the cursor for both pinned and local callers.
+    ...(value.workPage !== undefined ? { workPage: value.workPage as ListSessionsArgs["workPage"] } : {}),
   };
 }
 
@@ -2589,6 +2659,7 @@ function parseStartCliSessionArgs(value: Record<string, unknown>): SyncStartCliS
   return {
     laneId,
     provider,
+    ...(provider === "shell" ? { chatSessionId: asTrimmedString(value.chatSessionId) } : {}),
     permissionMode: parseCliPermissionMode(value.permissionMode),
     ...(droidPermissionMode !== undefined ? { droidPermissionMode } : {}),
     ...(musePermissionMode ? { musePermissionMode } : {}),
@@ -2663,16 +2734,18 @@ function parseListExternalSessionsArgs(value: Record<string, unknown>): SyncList
     if (typeof value.limit !== "number" || !Number.isFinite(value.limit)) {
       throw new Error("work.listExternalSessions limit must be a finite number.");
     }
-    result.limit = Math.max(1, Math.min(100, Math.floor(value.limit)));
+    result.limit = Math.max(1, Math.min(200, Math.floor(value.limit)));
   }
   if (value.sessionId != null) {
     if (typeof value.sessionId !== "string") throw new Error("work.listExternalSessions sessionId must be a string.");
     result.sessionId = value.sessionId.trim();
   }
+  if (value.ranInTerminal === true) result.ranInTerminal = true;
   return result;
 }
 
 function parseImportExternalSessionArgs(value: Record<string, unknown>): SyncImportExternalSessionArgs {
+  if ("repairClippedMessages" in value) throw new Error("Message repair requires a local project terminal.");
   const provider = parseExternalSessionProvider(value.provider, "work.importExternalSession");
   const sessionId = requireString(value.sessionId, "work.importExternalSession requires sessionId.");
   const laneId = requireString(value.laneId, "work.importExternalSession requires laneId.");
@@ -2694,6 +2767,7 @@ function parseImportExternalSessionArgs(value: Record<string, unknown>): SyncImp
     ...(asTrimmedString(value.reasoningEffort) ? { reasoningEffort: asTrimmedString(value.reasoningEffort)! } : {}),
     ...(typeof value.fastMode === "boolean" ? { fastMode: value.fastMode } : {}),
     ...(asTrimmedString(value.permissionMode) ? { permissionMode: asTrimmedString(value.permissionMode)! } : {}),
+    ...(asTrimmedString(value.accountId) ? { accountId: asTrimmedString(value.accountId)! } : {}),
   };
 }
 
@@ -2784,6 +2858,10 @@ function projectChatLineage(
       : {}),
     ...(chat.launchedBySessionId ? { launchedBySessionId: chat.launchedBySessionId } : {}),
     ...(chat.spawnKind ? { spawnKind: chat.spawnKind } : {}),
+    // A chat the CTO or a scout started links to that page, never to a chat row.
+    ...(chat.parentIdentityKey ? { parentIdentityKey: chat.parentIdentityKey } : {}),
+    ...(chat.parentBotId ? { parentBotId: chat.parentBotId } : {}),
+    ...hiddenChatMarker(chat),
   };
 }
 
@@ -2856,17 +2934,24 @@ async function getRemoteWorkSession(
   // Runtime fields are projected for running rows only; a closed row must not
   // borrow a live `runtimeState` (or a leftover pending input) from its summary.
   let projected = false;
-  if (enriched.status === "running" && isChatToolType(enriched.toolType)) {
+  if (isChatToolType(enriched.toolType)) {
+    let chat: AgentChatSessionSummary | null = null;
     try {
-      const chat = await args.agentChatService?.getSessionSummary(enriched.id);
-      if (chat) {
-        enriched = projectChatOntoSession(enriched, chat);
-        projected = true;
-      }
+      chat = await args.agentChatService?.getSessionSummary(enriched.id) ?? null;
     } catch {
       // Detail reads should still return the persisted session if chat state
       // hydration fails during runtime restart/recovery.
     }
+    if (!chat) {
+      enriched = { ...enriched, ...await readHiddenChatMarker(args.agentChatService, enriched.id, args.logger) };
+    } else if (enriched.status === "running") {
+      enriched = projectChatOntoSession(enriched, chat);
+      projected = true;
+    } else {
+      enriched = projectChatLineage(enriched, chat);
+    }
+  } else {
+    enriched = { ...enriched, ...await hiddenOwnerMarker(args.agentChatService, enriched, args.logger) };
   }
   // A chat row's stored `status: "running"` is not turn liveness. With no
   // summary to project, a row that carries a failure marker is read as resting
@@ -3110,6 +3195,8 @@ function parseAgentChatSteerArgs(value: Record<string, unknown>): AgentChatSteer
     ...(includeThreadComments ? { includeThreadComments: true } : {}),
     ...guestCommentsField(includeThreadComments, value.includeGuestComments),
     ...excludedThreadCommentsField(includeThreadComments, value.excludeThreadCommentClientIds),
+    ...clientSendIdField(value.clientSendId),
+    ...clientSubmittedAtField(value.clientSubmittedAtMs),
   };
 }
 
@@ -3220,6 +3307,7 @@ function parseAgentChatRecoverTurnArgs(value: Record<string, unknown>): AgentCha
   return {
     sessionId: requireString(value.sessionId, "chat.recoverTurn requires sessionId."),
     turnId: requireString(value.turnId, "chat.recoverTurn requires turnId."),
+    ...(typeof value.provider === "string" && value.provider.trim() ? { provider: value.provider.trim() } : {}),
     action,
   };
 }
@@ -3412,6 +3500,13 @@ function parseAgentChatArchiveArgs(value: Record<string, unknown>, action: strin
   };
 }
 
+function parseAgentChatDeleteArgs(value: Record<string, unknown>, action: string): AgentChatArchiveArgs & { keepSubagents?: boolean } {
+  return {
+    sessionId: requireString(value.sessionId, `${action} requires sessionId.`),
+    ...(value.keepSubagents === true ? { keepSubagents: true } : {}),
+  };
+}
+
 function parseGetTranscriptArgs(value: Record<string, unknown>): {
   sessionId: string;
   limit?: number;
@@ -3507,18 +3602,37 @@ function boundTranscriptEntriesByChars(
   return { entries: bounded, truncated };
 }
 
+// Validation must not trim a path into the name of a different file.
+function isNonblankPath(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function requireFilePath(value: unknown, message: string): string {
+  if (!isNonblankPath(value)) throw new Error(message);
+  return value;
+}
+
+// A diff must open and save the exact name Git returned, even a file named " ".
+function requireDiffPath(value: unknown, action: string): string {
+  if (typeof value !== "string" || !value) throw new Error(`${action} requires path.`);
+  return value;
+}
+
 function parseGitFileActionArgs(value: Record<string, unknown>, action: string): GitFileActionArgs {
   return {
     laneId: requireString(value.laneId, `${action} requires laneId.`),
-    path: requireString(value.path, `${action} requires path.`),
+    path: requireFilePath(value.path, `${action} requires path.`),
   };
 }
 
 function parseGitBatchFileActionArgs(value: Record<string, unknown>, action: string): GitBatchFileActionArgs {
-  return {
-    laneId: requireString(value.laneId, `${action} requires laneId.`),
-    paths: requireStringArray(value.paths, `${action} requires paths.`),
-  };
+  const laneId = requireString(value.laneId, `${action} requires laneId.`);
+  const paths = value.paths;
+  // Never report success for only the supported portion of a selection.
+  if (!Array.isArray(paths) || !paths.length || !paths.every(isNonblankPath)) {
+    throw new Error(`${action} requires nonblank paths.`);
+  }
+  return { laneId, paths };
 }
 
 function parseWriteTextAtomicArgs(value: Record<string, unknown>): WriteTextAtomicArgs {
@@ -3527,7 +3641,8 @@ function parseWriteTextAtomicArgs(value: Record<string, unknown>): WriteTextAtom
   }
   return {
     laneId: requireString(value.laneId, "files.writeTextAtomic requires laneId."),
-    path: requireString(value.path, "files.writeTextAtomic requires path."),
+    // Web omits path for names that older command handlers would alter.
+    path: requireDiffPath(value.path ?? value.relPath, "files.writeTextAtomic"),
     text: value.text,
   };
 }
@@ -3593,7 +3708,7 @@ function parseGitCommitReachabilityArgs(value: Record<string, unknown>): { laneI
 function parseGitGetFileHistoryArgs(value: Record<string, unknown>): GitGetFileHistoryArgs {
   return {
     laneId: requireString(value.laneId, "git.getFileHistory requires laneId."),
-    path: requireString(value.path, "git.getFileHistory requires path."),
+    path: requireFilePath(value.path, "git.getFileHistory requires path."),
     limit: asOptionalNumber(value.limit),
   };
 }
@@ -3693,23 +3808,11 @@ function parseGetDiffChangesArgs(value: Record<string, unknown>): GetDiffChanges
   };
 }
 
-function parseGetFileDiffArgs(value: Record<string, unknown>): GetFileDiffArgs {
+function parseGetFileDiffArgs(value: Record<string, unknown>, action: "git.getFile" | "git.getFilePatch"): GetFileDiffArgs {
   return {
-    laneId: requireString(value.laneId, "git.getFile requires laneId."),
-    path: requireString(value.path, "git.getFile requires path."),
-    mode: requireString(value.mode, "git.getFile requires mode.") as GetFileDiffArgs["mode"],
-    ...(asTrimmedString(value.compareRef) ? { compareRef: asTrimmedString(value.compareRef)! } : {}),
-    ...(asTrimmedString(value.compareTo) ? { compareTo: value.compareTo as GetFileDiffArgs["compareTo"] } : {}),
-    // Only refuses more: a caller that sets it reads less.
-    ...(value.refuseIgnored === true ? { refuseIgnored: true } : {}),
-  };
-}
-
-function parseGetFilePatchArgs(value: Record<string, unknown>): GetFileDiffArgs {
-  return {
-    laneId: requireString(value.laneId, "git.getFilePatch requires laneId."),
-    path: requireString(value.path, "git.getFilePatch requires path."),
-    mode: requireString(value.mode, "git.getFilePatch requires mode.") as GetFileDiffArgs["mode"],
+    laneId: requireString(value.laneId, `${action} requires laneId.`),
+    path: requireDiffPath(value.path ?? value.relPath, action),
+    mode: requireString(value.mode, `${action} requires mode.`) as GetFileDiffArgs["mode"],
     ...(asTrimmedString(value.compareRef) ? { compareRef: asTrimmedString(value.compareRef)! } : {}),
     ...(asTrimmedString(value.compareTo) ? { compareTo: value.compareTo as GetFileDiffArgs["compareTo"] } : {}),
     // Only refuses more: a caller that sets it reads less.
@@ -4350,7 +4453,7 @@ async function buildLaneListSnapshots(
   options: ListLanesArgs = {},
 ): Promise<LaneListSnapshot[]> {
   const [rawSessions, chatSessions, stateSnapshots, batchAssessment] = await Promise.all([
-    Promise.resolve(args.sessionService.list({ limit: 500 })),
+    Promise.resolve(filedInCloudLane(args.laneService, withoutHiddenChats(args, args.sessionService.list({ limit: 500 })))),
     args.agentChatService?.listSessions(undefined, { includeAutomation: true }).catch(() => [])
       ?? Promise.resolve([]),
     Promise.resolve(args.laneService.listStateSnapshots()),
@@ -4414,7 +4517,7 @@ async function buildLaneDetailPayload(
     overlaps,
     envInitProgress,
   ] = await Promise.all([
-    Promise.resolve(args.sessionService.list({ laneId, limit: 200 })),
+    Promise.resolve(withoutHiddenChats(args, args.sessionService.list({ laneId, limit: 200 }))),
     args.agentChatService?.listSessions(laneId, { includeAutomation: true }).catch(() => []) ?? Promise.resolve([]),
     Promise.resolve(args.laneService.getStateSnapshot(laneId)),
     args.gitService?.listRecentCommits({ laneId, limit: 20 }) ?? Promise.resolve([]),
@@ -4476,8 +4579,9 @@ type RemoteCommandRegistrar = (
   scope?: SyncRemoteCommandDescriptor["scope"],
 ) => void;
 
-type RemoteCommandRegistrationDeps = {
-  args: SyncRemoteCommandServiceArgs;
+/** What a group of commands registers with: the services it names (`K`), or all of them. */
+type RemoteCommandRegistrationDeps<K extends keyof SyncRemoteCommandServiceArgs = keyof SyncRemoteCommandServiceArgs> = {
+  args: Pick<SyncRemoteCommandServiceArgs, K>;
   register: RemoteCommandRegistrar;
 };
 
@@ -4523,7 +4627,10 @@ function registerLaneRemoteCommands({ args, register }: RemoteCommandRegistratio
         laneTemplateService: args.laneTemplateService ?? null,
       },
       laneId,
-    ).catch((error: unknown) => {
+    ).then((progress) => {
+      const failure = laneSetupFailure(progress);
+      if (failure) throw new Error(failure);
+    }).catch((error: unknown) => {
       args.logger.warn("sync.lane_default_setup_failed", {
         laneId,
         templateId: args.laneTemplateService?.getDefaultTemplateId() ?? null,
@@ -4601,6 +4708,26 @@ function registerLaneRemoteCommands({ args, register }: RemoteCommandRegistratio
     const response = await buildLaneDetailPayload(args, detailArgs.laneId);
     return respondWithSignature(response, detailArgs.ifNoneMatch, {}, args.getLanePresenceStamp?.() ?? "");
   });
+  register("projects.nameFromPrompt" as SyncRemoteCommandAction, { viewerAllowed: false, controllerAllowed: true }, async (payload) => {
+    const { resolveProjectNameFromPrompt } = await import("../../../../desktop/src/main/services/projects/projectNaming");
+    return resolveProjectNameFromPrompt({ prompt: requireString(payload.prompt, "Enter a prompt."), sessionModelId: asTrimmedString(payload.modelId) });
+  });
+  for (const action of ["lanes.finish", "lanes.undoFinish"] as const) {
+    register(action as SyncRemoteCommandAction, { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload, context) => {
+      if (context.readOnly || context.author || context.machineDesktopPeer?.laneShareGuest) {
+        throw new Error("Only the project owner can merge or undo a lane.");
+      }
+      const { buildLaneFinishServiceForRuntime } = await import("../../../../desktop/src/main/services/adeActions/registry");
+      const service = buildLaneFinishServiceForRuntime({
+        projectRoot: requireProjectRoot(args, action), logger: args.logger, laneService: args.laneService,
+        agentChatService: args.agentChatService,
+      });
+      const laneId = requireString(payload.laneId, "Choose a lane.");
+      return action === "lanes.finish"
+        ? service.finishLane({ laneId, commitMessage: asTrimmedString(payload.commitMessage) ?? undefined, autoCommit: payload.autoCommit === true })
+        : service.undoLaneFinish({ laneId, mergeCommitSha: asTrimmedString(payload.mergeCommitSha) ?? undefined });
+    });
+  }
   register("lanes.create", { viewerAllowed: true, queueable: true }, async (payload) => {
     // No `start`: the lane service uses the project's new-lane defaults, the
     // same ones the desktop dialog and `ade lanes create` start from.
@@ -4887,10 +5014,13 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     agentChatService: args.agentChatService,
     logger: args.logger,
   });
-  register("work.getSession", { viewerAllowed: true }, async (payload, context) =>
-    getRemoteWorkSession(args, parseSessionIdArgs(payload, "work.getSession").sessionId, {
+  register("work.getSession", { viewerAllowed: true }, async (payload, context) => {
+    const session = await getRemoteWorkSession(args, parseSessionIdArgs(payload, "work.getSession").sessionId, {
       hydrateResumeTargets: context.readOnly !== true,
-    }));
+    });
+    // A guest's rights are checked against the lane a session is stored in: it gets that one.
+    return session && context.readOnly !== true ? filedInCloudLane(args.laneService, [session])[0] : session;
+  });
   register("work.deleteSession", { viewerAllowed: true, queueable: true }, async (payload) => {
     const sessionId = requireString(payload.sessionId, "Session id is required.");
     await deleteSessionRowWithRuntimeCleanup({
@@ -4902,11 +5032,14 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
   });
   register("work.getSessionDelta", { viewerAllowed: true }, async (payload) =>
     args.sessionDeltaService?.getSessionDelta(parseSessionIdArgs(payload, "work.getSessionDelta").sessionId) ?? null);
-  register("work.listSessions", { viewerAllowed: true }, async (payload) => {
+  register("work.listSessions", { viewerAllowed: true }, async (payload, context) => {
     const filters = parseListSessionsArgs(payload);
-    const sessions = filters.openOnly
+    // A guest of the cloud lane gets no session of the main checkout: its rows keep their own lane.
+    const sessions = context.readOnly === true
+      ? await listRemoteWorkSessions(args, filters)
+      : filters.openOnly
       ? await listSessionsWithChatProjection(args, filters)
-      : await listRemoteWorkSessions(args, filters);
+      : await listInCloudLane(args.laneService, filters, (own) => listRemoteWorkSessions(args, own));
     // `conditional: true` (newer phones) asks for `{ sessions, signature,
     // notModified }`, so a reconnect whose list did not change downloads a
     // signature instead of up to 200 rows. Without it the reply stays the bare
@@ -4931,14 +5064,14 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       const byId = new Map(sessions.map((session) => [session.id, session] as const));
       for (let i = 0; i < head.length; i += 1) {
         const row = head[i];
-        let parentId = row.spawnKind === "subagent" ? row.orchestrationParentSessionId?.trim() || null : null;
+        let parentId = row.spawnKind === "subagent" ? unwrapParentSessionId(row.orchestrationParentSessionId) : null;
         let guard = 0;
         while (parentId && !headIds.has(parentId) && guard < 8) {
           const parent = byId.get(parentId);
-          if (!parent || parent.laneId !== row.laneId || !isChatToolType(parent.toolType)) break;
+          if (!parent || (parent.laneId !== row.laneId && !parent.lead) || !isChatToolType(parent.toolType)) break;
           head.push(parent);
           headIds.add(parent.id);
-          parentId = parent.spawnKind === "subagent" ? parent.orchestrationParentSessionId?.trim() || null : null;
+          parentId = parent.spawnKind === "subagent" ? unwrapParentSessionId(parent.orchestrationParentSessionId) : null;
           guard += 1;
         }
       }
@@ -5152,6 +5285,14 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     if (!match) throw new Error(`Workstream group '${target}' was not found.`);
     return match;
   });
+  register("work.setLead", { viewerAllowed: true, queueable: true }, async (payload) => {
+    const parsed = parseSetSessionLeadArgs(payload);
+    if (args.agentChatService?.setSessionLead) return await args.agentChatService.setSessionLead(parsed);
+    return args.sessionService.setLead(parsed.sessionId, parsed.lead);
+  });
+  register("work.generateLeadAvatar", { viewerAllowed: true, queueable: false }, async (payload) =>
+    await requireService(args.agentChatService, "Agent chat service not available.")
+      .generateLeadAvatar(parseGenerateLeadAvatarArgs(payload)));
   register("session.clearWokeMarker", { viewerAllowed: true, queueable: true }, async (payload) => {
     const sessionId = requireString(payload.sessionId, "session.clearWokeMarker requires sessionId.");
     return { ok: args.sessionService.clearWokeMarker(sessionId), sessionId };
@@ -5194,11 +5335,12 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     // the same chat's, or a run lands in one lane under another chat.
     const chat = await requireService(args.agentChatService, "Agent chat service not available.")
       .getSessionSummary(parsed.chatSessionId);
-    if (!chat || chat.laneId !== parsed.laneId) {
+    // A client names the lane it lists the chat in (`filedInCloudLane`); the block runs in the chat's own folder.
+    if (!chat || (chat.laneId !== parsed.laneId && cloudLaneOfMainCheckout(args.laneService, chat.laneId)?.id !== parsed.laneId)) {
       throw new Error("work.runShellBlock: the chat is not in that lane.");
     }
     return await args.ptyService.create({
-      laneId: parsed.laneId,
+      laneId: chat.laneId,
       chatSessionId: parsed.chatSessionId,
       title: parsed.title,
       command: parsed.command,
@@ -5346,11 +5488,16 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       });
     }
 
+    // The Terminal tool of a chat: its shell is a part of that chat, not work of
+    // its own. A chat of another lane does not get it.
+    const owner = parsed.chatSessionId ? args.sessionService.get(parsed.chatSessionId) : null;
+
     launch = resolveLaunch();
     result = await args.ptyService.create({
       ...(preassignedSessionId ? { sessionId: preassignedSessionId } : {}),
       allowNewSessionId: Boolean(preassignedSessionId),
       laneId: parsed.laneId,
+      ...(owner?.laneId === parsed.laneId ? { chatSessionId: owner.id } : {}),
       title,
       tracked: true,
       toolType,
@@ -5490,13 +5637,6 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
 /** Cap on a skill's instructions sent to a phone. Real skills are a few KB. */
 const SKILL_INSTRUCTIONS_MAX_BYTES = 128 * 1024;
 
-function truncateUtf8(value: string, maxBytes: number): string {
-  const buffer = Buffer.from(value, "utf8");
-  if (buffer.length <= maxBytes) return value;
-  // Decoding a cut that lands inside a character yields U+FFFD; drop it.
-  return buffer.subarray(0, maxBytes).toString("utf8").replace(/\uFFFD$/, "");
-}
-
 function registerChatRemoteCommands({ args, register }: RemoteCommandRegistrationDeps): void {
   /**
    * Chunked staging for file-shaped attachments (documents, videos). One
@@ -5505,6 +5645,45 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
    * image route and the streamed HTTP route.
    */
   const chunkedAttachments = createChunkedAttachmentStagingRegistry();
+  const voicePolicy = { viewerAllowed: false, controllerAllowed: true, queueable: false };
+  const voiceSession = (payload: Record<string, unknown>, context: SyncRemoteCommandExecutionContext) => {
+    if (!context.controller) {
+      throw new Error("Invalid voice request.");
+    }
+    assertVoicePayloadSize(payload);
+    return {
+      chat: requireService(args.agentChatService, "Voice is unavailable."),
+      sessionId: requireVoiceText(payload.sessionId),
+    };
+  };
+  register("chat.startGeminiVoice", voicePolicy, async (payload, context) => {
+    const { chat, sessionId } = voiceSession(payload, context);
+    return chat.startGeminiVoice(parseStartGeminiVoiceArgs(sessionId, payload));
+  });
+  register("chat.executeGeminiVoiceTool", voicePolicy, async (payload, context) => {
+    const { chat, sessionId } = voiceSession(payload, context);
+    return chat.executeGeminiVoiceTool(parseExecuteGeminiVoiceToolArgs(sessionId, payload));
+  });
+  register("chat.syncGeminiVoiceState", voicePolicy, async (payload, context) => {
+    const { chat, sessionId } = voiceSession(payload, context);
+    return chat.syncGeminiVoiceState(parseSyncGeminiVoiceArgs(sessionId, payload));
+  });
+  register("chat.stopGeminiVoice", voicePolicy, async (payload, context) => {
+    const { chat, sessionId } = voiceSession(payload, context);
+    return chat.stopGeminiVoice(parseStopGeminiVoiceArgs(sessionId, payload));
+  });
+  register("chat.startCodexRealtime", voicePolicy, async (payload, context) => {
+    const { chat, sessionId } = voiceSession(payload, context);
+    return chat.startCodexRealtime(parseStartCodexRealtimeArgs(sessionId, payload));
+  });
+  register("chat.getCodexRealtimeState", voicePolicy, async (payload, context) => {
+    const { chat, sessionId } = voiceSession(payload, context);
+    return chat.getCodexRealtimeState(parseCodexRealtimeStateArgs(sessionId, payload));
+  });
+  register("chat.stopCodexRealtime", voicePolicy, async (payload, context) => {
+    const { chat, sessionId } = voiceSession(payload, context);
+    return chat.stopCodexRealtime(parseStopCodexRealtimeArgs(sessionId, payload));
+  });
   register("chat.resolveSmartLinkPreview", { viewerAllowed: true, observesAbort: true }, async (payload) => {
     const url = requireString(payload.url, "chat.resolveSmartLinkPreview requires url.");
     const linearIssueTracker = await getConnectedLinearIssueTracker(args);
@@ -5577,7 +5756,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
       description: skill.entry.description,
       source: skill.entry.source,
       path: skill.entry.path,
-      body: truncated ? truncateUtf8(skill.body, SKILL_INSTRUCTIONS_MAX_BYTES) : skill.body,
+      body: truncated ? sliceUtf8(skill.body, SKILL_INSTRUCTIONS_MAX_BYTES, "start") : skill.body,
       truncated,
     };
   });
@@ -5650,13 +5829,23 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
       sessionId: requireString((payload as { sessionId?: unknown } | null)?.sessionId, "chat.getDeviceSources requires sessionId."),
     }),
   );
-  register("chat.setDeviceSource", { viewerAllowed: true, queueable: false }, async (payload) => {
+  register("chat.setDeviceSource", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
     const value = (payload ?? {}) as Record<string, unknown>;
-    return requireService(args.agentChatService, "Chats are not available on this machine.").setDeviceSource({
+    const chats = requireService(args.agentChatService, "Chats are not available on this machine.");
+    const choice: ChatSetDeviceSourceArgs = {
       ...(value as unknown as ChatSetDeviceSourceArgs),
       sessionId: requireString(value.sessionId, "chat.setDeviceSource requires sessionId."),
-    });
+    };
+    chats.notePersonDeviceChoice(choice);
+    return chats.setDeviceSource(choice);
   });
+  // The small line's Change panel on the phone and the web: always a person's.
+  register("chat.getDevicePick", { viewerAllowed: true }, async (payload) =>
+    await requireService(args.agentChatService, "Chats are not available on this machine.").getDevicePick(payload as { sessionId?: string; kind?: DevicePickKind } | null),
+  );
+  register("chat.setDevicePick", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) =>
+    await requireService(args.agentChatService, "Chats are not available on this machine.").setDevicePick((payload ?? {}) as unknown as DevicePickSetArgs),
+  );
   register("chat.handoff", { viewerAllowed: true, queueable: true }, async (payload) =>
     requireService(args.agentChatService, "Agent chat service not available.").handoffSession(
       parseAgentChatHandoffArgs(payload),
@@ -5777,18 +5966,19 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     saveAgentChatTempAttachment(args, payload));
   register("chat.createAttachmentUpload", { viewerAllowed: true }, async (payload) =>
     createAgentChatAttachmentUpload(args, payload));
-  register("chat.beginTempFileAttachment", { viewerAllowed: true }, async (payload) =>
+  register("chat.beginTempFileAttachment", { viewerAllowed: true }, async (payload, context) =>
     chunkedAttachments.begin({
+      owner: context.attachmentOwner,
       projectRoot: requireProjectRoot(args, "chat.beginTempFileAttachment"),
       filename: payload.filename,
       totalBytes: payload.totalBytes,
     }));
-  register("chat.appendTempFileAttachmentChunk", { viewerAllowed: true }, async (payload) =>
-    chunkedAttachments.append({ uploadId: payload.uploadId, base64: payload.base64 }));
-  register("chat.finishTempFileAttachment", { viewerAllowed: true }, async (payload) =>
-    chunkedAttachments.finish({ uploadId: payload.uploadId }));
-  register("chat.abortTempFileAttachment", { viewerAllowed: true }, async (payload) =>
-    chunkedAttachments.abort({ uploadId: payload.uploadId }));
+  register("chat.appendTempFileAttachmentChunk", { viewerAllowed: true }, async (payload, context) =>
+    chunkedAttachments.append({ owner: context.attachmentOwner, uploadId: payload.uploadId, base64: payload.base64 }));
+  register("chat.finishTempFileAttachment", { viewerAllowed: true }, async (payload, context) =>
+    chunkedAttachments.finish({ owner: context.attachmentOwner, uploadId: payload.uploadId }));
+  register("chat.abortTempFileAttachment", { viewerAllowed: true }, async (payload, context) =>
+    chunkedAttachments.abort({ owner: context.attachmentOwner, uploadId: payload.uploadId }));
   // Read side of the same contract: pulls any staged attachment back in bounded
   // slices so a client can preview a PDF or play a video it did not upload.
   // `chat.getImageDataUrl` cannot serve these — it sniffs for an image MIME and
@@ -5858,7 +6048,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
       messageExcerpt: typeof payload.messageExcerpt === "string" ? payload.messageExcerpt : "",
       anchor,
       body: typeof payload.body === "string" ? payload.body : "",
-      // The host cleans it (`normalizeThreadCommentClientId`); a lane-share guest's is dropped by its policy.
+      // The host cleans it (`normalizeThreadCommentClientId`) and scopes idempotency by author.
       ...(typeof payload.clientId === "string" ? { clientId: payload.clientId } : {}),
     }, { author: context.author ?? null });
   });
@@ -5868,6 +6058,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
       commentId: requireString(payload.commentId, "chat.updateThreadComment requires commentId."),
       ...(typeof payload.body === "string" ? { body: payload.body } : {}),
       ...(typeof payload.includeInNextSend === "boolean" ? { includeInNextSend: payload.includeInNextSend } : {}),
+      ...(typeof payload.expectedRevision === "number" ? { expectedRevision: payload.expectedRevision } : {}),
     }));
   register("chat.deleteThreadComment", { viewerAllowed: true }, async (payload) =>
     requireService(args.agentChatService, "Agent chat service not available.").deleteThreadComment({
@@ -5926,6 +6117,18 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
   });
   register("chat.getSummary", { viewerAllowed: true }, async (payload) =>
     requireService(args.agentChatService, "Agent chat service not available.").getSessionSummary(parseAgentChatGetSummaryArgs(payload).sessionId));
+  register("chat.createEventWait", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
+    const chat = requireService(args.agentChatService, "Agent chat service not available.");
+    return chat.createEventWait(createEventWaitSchema.parse(payload));
+  });
+  register("chat.listEventWaits", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
+    const chat = requireService(args.agentChatService, "Agent chat service not available.");
+    return chat.listEventWaits(listEventWaitsSchema.parse(payload));
+  });
+  register("chat.cancelEventWait", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
+    const chat = requireService(args.agentChatService, "Agent chat service not available.");
+    return chat.cancelEventWait(cancelEventWaitSchema.parse(payload));
+  });
   register("chat.createScheduledWork", { viewerAllowed: false, queueable: false }, async (payload) => {
     const recurring = asOptionalBoolean(payload.recurring);
     const reason = asTrimmedString(payload.reason);
@@ -6054,6 +6257,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
       ...(maxEvents != null ? { maxEvents } : {}),
       ...(maxBytes != null ? { maxBytes } : {}),
       ...(afterOffset != null && historyGeneration != null ? { afterOffset, historyGeneration } : {}),
+      ...(payload.includeLeadingMessage === true ? { includeLeadingMessage: true } : {}),
       ...(context.signal ? { signal: context.signal } : {}),
     };
     const historyOptions = Object.keys(options).length > 0 ? options : undefined;
@@ -6072,10 +6276,12 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     const includeAiStatus = payload.includeAiStatus === true;
     const includeProjectConfig = payload.includeProjectConfig === true;
     const includeSlashCommands = payload.includeSlashCommands === true;
+    const includeThreadComments = payload.includeThreadComments === true;
     const historyOptionsObj = {
       ...(maxEvents != null ? { maxEvents } : {}),
       ...(maxBytes != null ? { maxBytes } : {}),
       ...(afterOffset != null && historyGeneration != null ? { afterOffset, historyGeneration } : {}),
+      ...(payload.includeLeadingMessage === true ? { includeLeadingMessage: true } : {}),
       ...(context.signal ? { signal: context.signal } : {}),
     };
     const historyOptions = Object.keys(historyOptionsObj).length > 0 ? historyOptionsObj : undefined;
@@ -6114,14 +6320,23 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
         .then(async () => (await agentChatService.getSlashCommands(parseAgentChatSlashCommandsArgs({ ...payload, sessionId }))).slice(0, 200))
         .catch(() => undefined)
       : Promise.resolve(undefined);
+    const threadCommentsPromise = includeThreadComments && typeof agentChatService.listThreadComments === "function"
+      ? Promise.resolve()
+        .then(() => agentChatService.listThreadComments({ sessionId }))
+        .catch((error: unknown) => {
+          args.logger.warn("chat.open_bundle_comments_failed", { sessionId, error: getErrorMessage(error) });
+          return undefined;
+        })
+      : Promise.resolve(undefined);
 
-    const [history, summary, sessions, aiStatus, projectConfig, slashCommands] = await Promise.all([
+    const [history, summary, sessions, aiStatus, projectConfig, slashCommands, threadComments] = await Promise.all([
       historyPromise,
       summaryPromise,
       sessionsPromise,
       aiStatusPromise,
       projectConfigPromise,
       slashCommandsPromise,
+      threadCommentsPromise,
     ]);
     return {
       history,
@@ -6130,6 +6345,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
       ...(aiStatus !== undefined ? { aiStatus } : {}),
       ...(projectConfig !== undefined ? { projectConfig } : {}),
       ...(slashCommands !== undefined ? { slashCommands } : {}),
+      ...(threadComments !== undefined ? { threadComments } : {}),
     };
   });
   register("chat.getTranscript", { viewerAllowed: true, observesAbort: true }, async (payload, context) => {
@@ -6492,7 +6708,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
       ids: asStringArray(payload.ids),
     }));
   register("chat.delete", { viewerAllowed: true, queueable: true }, async (payload) => {
-    const result = await requireService(args.agentChatService, "Agent chat service not available.").deleteSession(parseAgentChatArchiveArgs(payload, "chat.delete"));
+    const result = await requireService(args.agentChatService, "Agent chat service not available.").deleteSession(parseAgentChatDeleteArgs(payload, "chat.delete"));
     // `recoverable`: whether Recently deleted holds it, so the client offers Undo.
     return { ok: true, recoverable: result?.recoverable !== false };
   });
@@ -6809,9 +7025,41 @@ function registerSyncRemoteCommands({ args, register }: RemoteCommandRegistratio
  * cannot close another lane's tab by guessing its id; the page to open must be
  * one of the lane's own dev servers on this machine's loopback.
  */
-function registerWorkToolsRemoteCommands({ args, register }: RemoteCommandRegistrationDeps): void {
+function registerWorkToolsRemoteCommands({ args, register }: RemoteCommandRegistrationDeps<"workToolsStateService" | "builtInBrowserService">): void {
   const workToolsStateService = args.workToolsStateService;
   if (!workToolsStateService) return;
+  const subscribe = workToolsStateService.subscribeShowRequests;
+  if (subscribe) {
+    const policy = { viewerAllowed: false, controllerAllowed: true, queueable: false };
+    const binding = (context: SyncRemoteCommandExecutionContext, payload: Record<string, unknown>) => {
+      if (!context.controller || !context.showSink) throw new Error("A live controller is required.");
+      const subscriptionId = requireString(payload.subscriptionId, "Missing show subscription.");
+      if (subscriptionId.length > 128) throw new Error("Invalid show subscription.");
+      return { ...context.showSink, subscriptionId };
+    };
+    register("workTools.subscribeShow", policy, async (payload, context) => {
+      const { connection, projectId, subscriptionId, send } = binding(context, payload);
+      connection.subscribe(projectId, subscriptionId, () =>
+        subscribe((request) => send({ projectId, subscriptionId, request })));
+      return { subscriptionId };
+    });
+    register("workTools.unsubscribeShow", policy, async (payload, context) => {
+      const { connection, projectId, subscriptionId } = binding(context, payload);
+      connection.find(projectId, subscriptionId, true)?.dispose();
+      return { ok: true };
+    });
+    register("workTools.acknowledgeShow", policy, async (payload, context) => {
+      const { connection, projectId, subscriptionId } = binding(context, payload);
+      const { status, opened, shownAs } = payload;
+      const requestId = requireString(payload.requestId, "Missing show request.");
+      if (requestId.length > 128 || (status !== "shown" && status !== "held")
+        || (opened !== undefined && typeof opened !== "boolean")
+        || (shownAs != null && !isWorkToolShowSurface(shownAs))) throw new Error("Invalid show answer.");
+      return connection.find(projectId, subscriptionId)?.acknowledge({
+        requestId, status, opened, shownAs, desktopLabel: `${BRAND.NAME} Web`,
+      }) ?? { ok: false };
+    });
+  }
   register("workTools.getLaneState", { viewerAllowed: true }, async (payload) =>
     workToolsStateService.getLaneState({
       laneId: requireString(payload.laneId, "workTools.getLaneState requires laneId."),
@@ -6842,6 +7090,8 @@ function registerWorkToolsRemoteCommands({ args, register }: RemoteCommandRegist
     workToolsStateService.readBrowserTabFrame({
       tabId: requireString(payload.tabId, "workTools.readBrowserTabFrame requires tabId."),
       maxWidth: payload.maxWidth,
+      // The picture comes as live video: only what the tab says about itself.
+      ...(payload.live === true ? { live: true } : {}),
       ...(typeof payload.ifNoneMatchCapturedAt === "string"
         ? { ifNoneMatchCapturedAt: payload.ifNoneMatchCapturedAt }
         : {}),
@@ -6851,10 +7101,10 @@ function registerWorkToolsRemoteCommands({ args, register }: RemoteCommandRegist
   register(
     "workTools.sendBrowserTabInput",
     { viewerAllowed: false, controllerAllowed: true, queueable: false },
-    async (payload) => workToolsStateService.sendBrowserTabInput({
+    async (payload, context) => workToolsStateService.sendBrowserTabInput({
       tabId: requireString(payload.tabId, "workTools.sendBrowserTabInput requires tabId."),
       event: payload.event,
-    }),
+    }, context.attachmentOwner ?? null),
   );
   // Take over and hand back (`shared/types/toolHolds.ts`). Reading a chat's
   // holds is a viewer's; taking its tool from the agent and handing it back are
@@ -6895,7 +7145,8 @@ function registerWorkToolsRemoteCommands({ args, register }: RemoteCommandRegist
       const tabId = requireString(payload.tabId, "workTools.closeBrowserTab requires tabId.");
       const browser = args.builtInBrowserService;
       if (!browser) throw new Error("The browser isn't available on this machine.");
-      const state = await workToolsStateService.getLaneState({ laneId });
+      const state = await workToolsStateService.getLaneState({ laneId }, { askDesktopNow: true });
+      if (state.browserUnavailable === "error") throw new Error(DESKTOP_NOT_ANSWERING_MESSAGE);
       if (!state.browser) {
         throw new Error(`${BRAND.NAME} Desktop isn't showing this project's browser right now, so the tab can't be closed from here.`);
       }
@@ -6918,6 +7169,38 @@ function registerWorkToolsRemoteCommands({ args, register }: RemoteCommandRegist
       browser: args.builtInBrowserService,
     }),
   );
+}
+
+/** The lane's screen and browser commands over one runtime's services, for `bots.toolCall`. */
+export type ChatToolCommands = {
+  run(action: BotToolAction, payload: Record<string, unknown>, context: SyncRemoteCommandExecutionContext): Promise<unknown>;
+  /** A sync socket closed: the screens it was driving go back to the agent. */
+  releaseConnection(connectionId: string): void;
+};
+
+/**
+ * The same handlers a project host registers for a lane's screen, browser tabs
+ * and take-overs, over the services given: a scout's tools are a chat's tools.
+ * The caller says whose they are; policy (`own devices`) is `bots.toolCall`'s.
+ */
+export function createChatToolCommands(
+  args: Pick<SyncRemoteCommandServiceArgs, "macDesktopService" | "workToolsStateService" | "builtInBrowserService" | "surfaceStreams" | "logger">,
+): ChatToolCommands {
+  const handlers = new Map<string, Parameters<RemoteCommandRegistrar>[2]>();
+  const register: RemoteCommandRegistrar = (action, _policy, handler) => { handlers.set(action, handler); };
+  const connectionLeases: MacDesktopConnectionLeases = new Map();
+  registerWorkToolsRemoteCommands({ args, register });
+  registerSurfaceStreamRemoteCommands({ args, register });
+  // The screen's live picture has its own command here (`bots.screenSubscribe`).
+  registerMacDesktopRemoteCommands({ args: { macDesktopService: args.macDesktopService, logger: args.logger }, register, connectionLeases });
+  return {
+    async run(action, payload, context) {
+      const handler = handlers.get(action);
+      if (!handler) throw new Error(`${action} isn't available on this computer.`);
+      return await handler(payload, context);
+    },
+    releaseConnection: (connectionId) => returnMacDesktopConnectionLeases(connectionLeases, connectionId, args),
+  };
 }
 
 /**
@@ -7036,6 +7319,25 @@ function forgetMacDesktopConnectionLease(
   if (!held) return;
   held.delete(laneId);
   if (held.size === 0) leases.delete(connectionId);
+}
+
+/** Gives back every lease a closed connection held. */
+function returnMacDesktopConnectionLeases(
+  leases: MacDesktopConnectionLeases,
+  connectionId: string,
+  args: Pick<SyncRemoteCommandServiceArgs, "macDesktopService" | "logger">,
+): void {
+  const held = leases.get(connectionId);
+  if (!held) return;
+  leases.delete(connectionId);
+  for (const [laneId, holderId] of held) {
+    void args.macDesktopService?.returnControl({ laneId, controllerId: holderId }).catch((error: unknown) => {
+      args.logger.warn("sync.mac_desktop_connection_release_failed", {
+        laneId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  }
 }
 
 function parseMacDesktopSyncInputCall(value: unknown): MacDesktopSyncInput {
@@ -7222,7 +7524,7 @@ function registerMacDesktopRemoteCommands({
   args,
   register,
   connectionLeases,
-}: RemoteCommandRegistrationDeps & { connectionLeases: MacDesktopConnectionLeases }): void {
+}: RemoteCommandRegistrationDeps<"macDesktopService" | "macDesktopSyncStream" | "logger"> & { connectionLeases: MacDesktopConnectionLeases }): void {
   const macDesktopService = args.macDesktopService;
   const macDesktopSyncStream = args.macDesktopSyncStream;
   if (macDesktopService) {
@@ -7261,7 +7563,7 @@ function registerMacDesktopRemoteCommands({
         ? Math.round(payload.limit)
         : null;
       const limit = Math.max(1, Math.min(200, requestedLimit ?? 200));
-      const observation = await macDesktopService.observe({ laneId, limit, map: false });
+      const observation = await macDesktopService.observe({ laneId, limit, map: false, includeScreenshot: true });
       const status = await macDesktopService.getStatus({ laneId });
       const origin = status.display?.origin ?? { x: 0, y: 0 };
       return {
@@ -7636,6 +7938,8 @@ function registerAppControlRemoteCommands({ args, register }: RemoteCommandRegis
     const viewerLabel = asTrimmedString(payload.viewerLabel);
     const maxFps = typeof payload.maxFps === "number" && Number.isFinite(payload.maxFps) ? payload.maxFps : null;
     const acknowledgements = payload.acknowledgements === true;
+    // The picture comes as live video: the subscription only carries control.
+    const pictures = payload.pictures !== false;
     return await stream.subscribe({
       laneId: requireString(payload.laneId, "appControl.streamSubscribe requires laneId."),
       subscriptionId: requireString(payload.subscriptionId, "appControl.streamSubscribe requires subscriptionId."),
@@ -7643,6 +7947,7 @@ function registerAppControlRemoteCommands({ args, register }: RemoteCommandRegis
       ...(viewerLabel ? { viewerLabel } : {}),
       ...(maxFps != null ? { maxFps } : {}),
       ...(acknowledgements ? { acknowledgements: true } : {}),
+      ...(pictures ? {} : { pictures: false }),
       sink,
     });
   });
@@ -7652,6 +7957,11 @@ function registerAppControlRemoteCommands({ args, register }: RemoteCommandRegis
       requireString(payload.subscriptionId, "appControl.streamUnsubscribe requires subscriptionId."),
       context.appControlStream?.connectionId ?? null,
     ));
+  /** One device drives the app at a time, whichever way its input comes. */
+  const drive = <T>(laneId: string, context: { attachmentOwner?: string }, run: () => Promise<T>): Promise<T> =>
+    args.surfaceStreams
+      ? args.surfaceStreams.runCommand({ surface: "app-control", laneId }, context.attachmentOwner ?? null, run)
+      : run();
   register("appControl.input", {
     viewerAllowed: false,
     controllerAllowed: true,
@@ -7661,14 +7971,16 @@ function registerAppControlRemoteCommands({ args, register }: RemoteCommandRegis
     if (!sink || sink.isClosed?.() || context.controller !== true) {
       throw new Error("appControl.input requires a live connection from a paired controller.");
     }
-    return await stream.input({
-      laneId: requireString(payload.laneId, "appControl.input requires laneId."),
+    const laneId = requireString(payload.laneId, "appControl.input requires laneId.");
+    const input = {
+      laneId,
       subscriptionId: requireString(payload.subscriptionId, "appControl.input requires subscriptionId."),
       sessionId: requireString(payload.sessionId, "appControl.input requires sessionId."),
       frameSeq: payload.frameSeq,
       event: payload.event,
       connectionId: sink.connectionId,
-    });
+    };
+    return await drive(laneId, context, () => stream.input(input));
   });
   // The watched app's windows: a read, for any caller with its own live
   // subscription on the lane (the stream checks that).
@@ -7701,20 +8013,27 @@ function registerAppControlRemoteCommands({ args, register }: RemoteCommandRegis
       connectionId: sink.connectionId,
     };
   };
-  register("appControl.switchWindow", controllerOnly, async (payload, context) =>
-    await stream.switchWindow({
+  register("appControl.switchWindow", controllerOnly, async (payload, context) => {
+    const change = {
       ...controlArgs("appControl.switchWindow", payload, context),
       targetId: requireString(payload.targetId, "appControl.switchWindow requires targetId."),
-    }));
-  register("appControl.reload", controllerOnly, async (payload, context) =>
-    await stream.reload({ ...controlArgs("appControl.reload", payload, context), ignoreCache: payload.ignoreCache }));
-  register("appControl.resizeWindow", controllerOnly, async (payload, context) =>
-    await stream.resizeWindow({
+    };
+    return await drive(change.laneId, context, () => stream.switchWindow(change));
+  });
+  register("appControl.reload", controllerOnly, async (payload, context) => {
+    const reload = { ...controlArgs("appControl.reload", payload, context), ignoreCache: payload.ignoreCache };
+    return await drive(reload.laneId, context, () => stream.reload(reload));
+  });
+  register("appControl.resizeWindow", controllerOnly, async (payload, context) => {
+    const resize = {
       ...controlArgs("appControl.resizeWindow", payload, context),
+      targetId: payload.targetId,
       width: payload.width,
       height: payload.height,
       restore: payload.restore,
-    }));
+    };
+    return await drive(resize.laneId, context, () => stream.resizeWindow(resize));
+  });
   register("appControl.logs", controllerOnly, async (payload, context) =>
     await stream.logs(controlArgs("appControl.logs", payload, context)));
 }
@@ -7725,15 +8044,23 @@ function registerAppControlRemoteCommands({ args, register }: RemoteCommandRegis
  * client with no cloud credential of its own (ADE Web's Work list and Lanes).
  */
 const CLOUD_REMOTE_READS: ReadonlySet<string> = new Set([
-  "access", "status", "list", "hours", "limits", "make_status", "cloud_sign_in_status", "referral",
+  "access", "status", "list", "hours", "limits", "cloud_sign_in_status", "referral",
   "saved_chats_list", "saved_chats_read",
 ]);
+/**
+ * An iPhone app from before DAEX dropped its agent limits can't read the
+ * always-allow rules (`limits`) without the fields that stood beside them, so
+ * the answer carries that app's own defaults. Nothing here reads them.
+ */
+const OLD_PHONE_LIMITS_FIELDS = {
+  unattendedSpend: true, machinesPerDay: 3, maxShape: "4x16", preset: "balanced", extraDiskMonthCents: null, allowMacStart: false,
+};
 /**
  * `invite_redeem`: the person enters someone's invite from their own phone (a controlling device only).
  * `tier_request_answer`: the person's answer to an agent's size request card in a chat of this machine.
  */
 const CLOUD_REMOTE_WRITES: ReadonlySet<string> = new Set([
-  "create", "copy", "move", "sleep", "wake", "resize", "delete", "update", "set_limits", "invite_redeem",
+  "sleep", "wake", "resize", "delete", "update", "set_limits", "invite_redeem",
   "tier_request_answer",
 ]);
 
@@ -7862,35 +8189,70 @@ function registerCloudPhoneRemoteCommands({ args, register }: RemoteCommandRegis
     }) as { artifactId?: string | null };
     return { artifactId: answer.artifactId ?? null };
   });
+  register("cloudPhone.record", {
+    viewerAllowed: false, controllerAllowed: true, queueable: false, budgetMs: DEMO_RECORDING_STOP_TIMEOUT_MS,
+  }, async ({ action, laneId, chatSessionId }) => {
+    if (action !== "start" && action !== "stop") throw new Error("Invalid recording action.");
+    const result = await call("record", {
+      action, laneId: asTrimmedString(laneId), chatSessionId: asTrimmedString(chatSessionId),
+    }) as { failed: boolean; text: string; artifactId?: string | null };
+    return { failed: result.failed, text: result.text, artifactId: result.artifactId ?? null };
+  });
 }
 
 function registerAppleRemoteCommands({ args, register }: RemoteCommandRegistrationDeps): void {
   // Always registered (even on Windows/Linux where `appleDeviceService` is null)
   // so Web/remote device-picker picks persist into the synced CRR preference table.
+  const prefsStore = () => createApplePlanPrefsStore({ db: args.db ?? null });
+  const prefsProjectId = () => args.runtimeProjectId ?? (args.projectRoot ? deriveProjectId(args.projectRoot) : "default");
+  const requirePrefSlotAndWriter = (record: Record<string, unknown>, action: string) => {
+    const slot = record.slot;
+    if (!isApplePlanPrefSlot(slot)) {
+      throw new Error(`${action} requires a valid slot (got ${String(slot)}).`);
+    }
+    const writer = parseHumanWriterKind(record.writer);
+    if (!writer) {
+      throw new Error(`${action} requires a human writer.`);
+    }
+    return { slot, writer };
+  };
   register("apple.clearSpendConsent", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
     const resource = payload.resource;
     const projectId = args.runtimeProjectId;
     if (!isAppleSpendConsentResource(resource) || !projectId) throw new Error("Unknown project or cloud resource.");
     const laneId = payload.laneId === null ? null : requireString(payload.laneId, "Choose a lane.");
-    const store = createApplePlanPrefsStore({ db: args.db ?? null });
-    return revokeAppleSpendGrant(store, { projectId, laneId, resource }, { writer: "plan-ask-card" });
+    return revokeAppleSpendGrant(prefsStore(), { projectId, laneId, resource }, { writer: "plan-ask-card" });
   });
   register("apple.setPlanPreference", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
     const record = isRecord(payload) ? payload : {};
-    const slot = record.slot;
-    if (!isApplePlanPrefSlot(slot)) {
-      throw new Error(`apple.setPlanPreference requires a valid slot (got ${String(slot)}).`);
-    }
-    const writer = parseHumanWriterKind(record.writer);
-    if (!writer) {
-      throw new Error("apple.setPlanPreference requires a human writer.");
-    }
+    const { slot, writer } = requirePrefSlotAndWriter(record, "apple.setPlanPreference");
     const value = requireString(record.value, "apple.setPlanPreference requires value.");
     const laneId = asTrimmedString(record.laneId) ?? null;
     const label = asTrimmedString(record.label) ?? null;
-    const projectId = args.runtimeProjectId ?? (args.projectRoot ? deriveProjectId(args.projectRoot) : "default");
-    const store = createApplePlanPrefsStore({ db: args.db ?? null });
-    return store.setPreference({ projectId, laneId, slot, value, label }, { writer });
+    return prefsStore().setPreference({ projectId: prefsProjectId(), laneId, slot, value, label }, { writer });
+  });
+  // Settings › Apple Development's "Default simulator" reads and clears the
+  // project's model from a web tab. Expose only `sim_model` (never lane
+  // defaults, physical iPhone UDIDs, Apple team IDs, or saved prices).
+  register("apple.getPlanPreferences", { viewerAllowed: true }, async (): Promise<ApplePlanPreferencesResult> => {
+    const prefs = prefsStore().getPreferences({ projectId: prefsProjectId(), laneId: null });
+    const simModel = prefs.projectDefaults.sim_model;
+    const resolvedSimModel = prefs.resolved.sim_model;
+    return {
+      projectDefaults: simModel ? { sim_model: simModel } : {},
+      laneDefaults: {},
+      resolved: resolvedSimModel ? { sim_model: resolvedSimModel } : {},
+      // The slots this remote command exposes, so a newer client can tell an older brain apart.
+      slots: ["sim_model"],
+    };
+  });
+  register("apple.clearPlanPreference", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
+    const record = isRecord(payload) ? payload : {};
+    const { slot, writer } = requirePrefSlotAndWriter(record, "apple.clearPlanPreference");
+    if (slot !== "sim_model" || asTrimmedString(record.laneId) !== null) {
+      throw new Error("apple.clearPlanPreference only clears the project sim_model default.");
+    }
+    return prefsStore().clearPreference({ projectId: prefsProjectId(), laneId: null, slot }, { writer });
   });
 
   const service = args.appleDeviceService;
@@ -7905,7 +8267,10 @@ function registerAppleRemoteCommands({ args, register }: RemoteCommandRegistrati
       : undefined,
   });
   for (const entry of entries) {
-    register(entry.action, entry.policy, async (payload) => entry.handler(payload));
+    // The peer from the connection, never from the payload: it ties a stream
+    // ticket and the control grant for it to one device.
+    register(entry.action, entry.policy, async (payload, context) =>
+      entry.handler(payload, { peerId: context.attachmentOwner ?? null }));
   }
 }
 
@@ -7922,7 +8287,20 @@ function registerAndroidRemoteCommands({ args, register }: RemoteCommandRegistra
       : undefined,
   });
   for (const entry of entries) {
-    register(entry.action, entry.policy, async (payload) => entry.handler(payload));
+    // The peer from the connection, as in `registerAppleRemoteCommands`.
+    register(entry.action, entry.policy, async (payload, context) =>
+      entry.handler(payload, { peerId: context.attachmentOwner ?? null }));
+  }
+}
+
+/** App Control apps and browser tabs as live video (`surfaceStreamRemoteCommands.ts`). */
+function registerSurfaceStreamRemoteCommands({ args, register }: RemoteCommandRegistrationDeps<"surfaceStreams">): void {
+  if (!args.surfaceStreams) return;
+  for (const entry of createSurfaceStreamRemoteCommandHandlers(args.surfaceStreams)) {
+    // The peer from the connection, never from the payload: it ties a ticket
+    // and the control grant for it to one device.
+    register(entry.action, entry.policy, async (payload, context) =>
+      entry.handler(payload, { peerId: context.attachmentOwner ?? null }));
   }
 }
 
@@ -8201,6 +8579,20 @@ function registerCtoRemoteCommands({ args, register }: RemoteCommandRegistration
       redirectUri: LINEAR_MOBILE_OAUTH_REDIRECT_URI,
     });
   });
+  // DAEX Web's start: the same sign-in, with a state that sends the browser back
+  // to the web page. Finished by `completeLinearMobileOAuth`, like the phone's.
+  register("cto.startLinearWebOAuth", { viewerAllowed: true }, async (payload) => {
+    const linearOAuthService = requireService(
+      args.linearOAuthService,
+      "Linear OAuth service not available.",
+    );
+    const stateMark = linearWebStateMark(payload.returnOrigin);
+    if (!stateMark) throw new Error(`Linear can't come back to this ${BRAND.NAME} Web address.`);
+    return linearOAuthService.startExternalSession({
+      redirectUri: LINEAR_MOBILE_OAUTH_REDIRECT_URI,
+      stateMark,
+    });
+  });
   register("cto.completeLinearMobileOAuth", { viewerAllowed: true }, async (payload) => {
     const linearOAuthService = requireService(
       args.linearOAuthService,
@@ -8221,11 +8613,13 @@ function registerCtoRemoteCommands({ args, register }: RemoteCommandRegistration
       ? buildLinearConnectionStatus(args)
       : buildLinearConnectionStatus(args, result.message);
   });
-  // Direct credential-store writes. Paired viewers (phones, browsers) get the
-  // interactive `*LinearMobileOAuth` pair instead: that token is minted by
-  // Linear against a host-issued session, whereas these two accept an arbitrary
-  // secret — or wipe the owner's — from whatever device is on the socket. The
-  // registry is the gate here, not the absence of client wiring.
+  // Direct credential-store writes. The registry is the gate here, not the
+  // absence of client wiring. `setLinearToken` takes any secret, so no paired
+  // device may send it: a phone or a browser signs in with the interactive
+  // `*LinearMobileOAuth` pair, whose token Linear mints for a host session.
+  // `clearLinearToken` ends the connection: the person's own phone or browser
+  // may, a viewer or a lane-share guest never. Not queueable: a late one could
+  // remove a newer connection.
   register("cto.setLinearToken", { viewerAllowed: false }, async (payload) => {
     const linearCredentialService = requireService(
       args.linearCredentialService,
@@ -8236,13 +8630,14 @@ function registerCtoRemoteCommands({ args, register }: RemoteCommandRegistration
     );
     return buildLinearConnectionStatus(args);
   });
-  register("cto.clearLinearToken", { viewerAllowed: false }, async () => {
+  register("cto.clearLinearToken", ctoPersonWrite, async () => {
     const linearCredentialService = requireService(
       args.linearCredentialService,
       "Linear credential service not available.",
     );
     linearCredentialService.clearToken();
-    return buildDisconnectedLinearConnectionStatus(args, "Linear token not configured.");
+    // The status as it is now: a token from the environment still connects.
+    return buildLinearConnectionStatus(args);
   });
   register("cto.getLinearQuickView", { viewerAllowed: true }, async () => {
     const credentialStatus = args.linearCredentialService?.getStatus() ?? {
@@ -8358,8 +8753,7 @@ function registerCtoRemoteCommands({ args, register }: RemoteCommandRegistration
   });
   register("cto.updateLinearIssue", { viewerAllowed: true }, async (payload) => {
     const issueId = requireString(payload.issueId, "cto.updateLinearIssue requires issueId.");
-    const linearIssueTracker = await getConnectedLinearIssueTracker(args);
-    if (!linearIssueTracker) throw new Error("Linear is not connected on this machine.");
+    const linearIssueTracker = await requireConnectedLinearIssueTracker(args);
     const stateId = asTrimmedString(payload.stateId);
     const priority = asOptionalNumber(payload.priority);
     const addedLabelIds = asStringArray(payload.addedLabelIds);
@@ -8378,14 +8772,12 @@ function registerCtoRemoteCommands({ args, register }: RemoteCommandRegistration
     });
   });
   register("cto.createLinearIssue", { viewerAllowed: true }, async (payload) => {
-    const linearIssueTracker = await getConnectedLinearIssueTracker(args);
-    if (!linearIssueTracker) throw new Error("Linear is not connected on this machine.");
+    const linearIssueTracker = await requireConnectedLinearIssueTracker(args);
     // The tracker reads the request (`parseLinearIssueCreateInput`).
     return linearIssueTracker.createIssue(payload as unknown as LinearIssueCreateInput);
   });
   register("cto.getLinearIssueCreateOptions", { viewerAllowed: true }, async (payload) => {
-    const linearIssueTracker = await getConnectedLinearIssueTracker(args);
-    if (!linearIssueTracker) throw new Error("Linear is not connected on this machine.");
+    const linearIssueTracker = await requireConnectedLinearIssueTracker(args);
     return linearIssueTracker.getIssueCreateOptions(requireString(payload.teamKey, "cto.getLinearIssueCreateOptions requires teamKey."));
   });
   register("cto.listLinearProjectMilestones", { viewerAllowed: true }, async (payload) => {
@@ -8401,8 +8793,7 @@ function registerCtoRemoteCommands({ args, register }: RemoteCommandRegistration
     if (dataBase64.length > LINEAR_REMOTE_UPLOAD_MAX_BASE64) {
       throw new Error("That file is over the 10 MB limit for uploads from another device.");
     }
-    const linearIssueTracker = await getConnectedLinearIssueTracker(args);
-    if (!linearIssueTracker) throw new Error("Linear is not connected on this machine.");
+    const linearIssueTracker = await requireConnectedLinearIssueTracker(args);
     return linearIssueTracker.uploadFile({
       filename: asTrimmedString(payload.filename) ?? "upload",
       contentType: asTrimmedString(payload.contentType) ?? "application/octet-stream",
@@ -8412,8 +8803,7 @@ function registerCtoRemoteCommands({ args, register }: RemoteCommandRegistration
   register("cto.createLinearIssueComment", { viewerAllowed: true }, async (payload) => {
     const issueId = requireString(payload.issueId, "cto.createLinearIssueComment requires issueId.");
     const body = requireString(payload.body, "cto.createLinearIssueComment requires body.");
-    const linearIssueTracker = await getConnectedLinearIssueTracker(args);
-    if (!linearIssueTracker) throw new Error("Linear is not connected on this machine.");
+    const linearIssueTracker = await requireConnectedLinearIssueTracker(args);
     return linearIssueTracker.createComment(issueId, body);
   });
   register("cto.getLinearIssueComments", { viewerAllowed: true }, async (payload) => {
@@ -8442,7 +8832,7 @@ function registerGitAndFileRemoteCommands({ args, register }: RemoteCommandRegis
     requireService(args.diffService, "Diff service not available.").getBranchChanges(parseGetDiffChangesArgs(payload).laneId));
   register("git.getFile", { viewerAllowed: true }, async (payload) => {
     const diffService = requireService(args.diffService, "Diff service not available.");
-    const parsed = parseGetFileDiffArgs(payload);
+    const parsed = parseGetFileDiffArgs(payload, "git.getFile");
     return await diffService.getFileDiff({
       laneId: parsed.laneId,
       filePath: parsed.path,
@@ -8454,7 +8844,7 @@ function registerGitAndFileRemoteCommands({ args, register }: RemoteCommandRegis
   });
   register("git.getFilePatch", { viewerAllowed: true }, async (payload) => {
     const diffService = requireService(args.diffService, "Diff service not available.");
-    const parsed = parseGetFilePatchArgs(payload);
+    const parsed = parseGetFileDiffArgs(payload, "git.getFilePatch");
     return await diffService.getFilePatch({
       laneId: parsed.laneId,
       filePath: parsed.path,
@@ -8731,28 +9121,32 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
   }, "project");
   const jira = () => requireService(args.getJiraService?.(), "Jira service not available on this machine.");
   register("jira.getConnectionStatus", { viewerAllowed: true, observesAbort: true }, async () => jira().getConnectionStatus());
-  register("jira.connect", { viewerAllowed: false }, async (payload) => jira().connect({
+  // A project's Jira connection and the account's App Store Connect key are
+  // changed by the person's own phone or browser, never by a viewer or a
+  // lane-share guest. Not queueable: a key never waits in an outbox, and a late
+  // disconnect could remove a newer connection.
+  const connectionWrite = { viewerAllowed: false, controllerAllowed: true, queueable: false } as const;
+  register("jira.connect", connectionWrite, async (payload) => jira().connect({
     siteUrl: requireString(payload.siteUrl, "jira.connect requires siteUrl."),
     email: requireString(payload.email, "jira.connect requires email."),
     apiToken: requireString(payload.apiToken, "jira.connect requires apiToken."),
   }));
-  register("jira.disconnect", { viewerAllowed: false }, async () => jira().disconnect());
+  register("jira.disconnect", connectionWrite, async () => jira().disconnect());
   // The account's App Store Connect key: account-wide, so no project. The
   // .p8 key arrives once with `connect` and goes to Apple's check, then the vault.
   const appStoreConnect = () => requireService(args.getAppStoreConnectService?.(), "App Store Connect is not available on this machine.");
-  const appStoreWrite = { viewerAllowed: false, controllerAllowed: true, queueable: false } as const;
-  const appStoreCheck = { ...appStoreWrite, budgetMs: APP_STORE_CONNECT_CHECK_BUDGET_MS } as const;
+  const appStoreCheck = { ...connectionWrite, budgetMs: APP_STORE_CONNECT_CHECK_BUDGET_MS } as const;
   register("appStoreConnect.getStatus", { viewerAllowed: true }, async () => appStoreConnect().getStatus(), "runtime");
   register("appStoreConnect.connect", appStoreCheck, async (payload) => {
     const { migrateDeviceKeys: _ignoreMigrate, pendingKeyId: _ignorePendingKey, ...safePayload } = payload;
     return appStoreConnect().connect(safePayload);
   }, "runtime");
   register("appStoreConnect.verify", appStoreCheck, async (payload) => appStoreConnect().verify(payload), "runtime");
-  register("appStoreConnect.disconnect", appStoreWrite, async () => appStoreConnect().disconnect(), "runtime");
-  register("appStoreConnect.setWhere", appStoreWrite, async (payload) => appStoreConnect().setWhere({ where: payload.where ?? null }), "runtime");
-  register("appStoreConnect.setDefaultTeam", appStoreWrite, async (payload) => appStoreConnect().setDefaultTeam(payload), "runtime");
-  register("appStoreConnect.removeTeam", appStoreWrite, async (payload) => appStoreConnect().removeTeam(payload), "runtime");
-  register("appStoreConnect.setProjectTeam", appStoreWrite, async (payload) => appStoreConnect().setProjectTeam(payload), "runtime");
+  register("appStoreConnect.disconnect", connectionWrite, async () => appStoreConnect().disconnect(), "runtime");
+  register("appStoreConnect.setWhere", connectionWrite, async (payload) => appStoreConnect().setWhere({ where: payload.where ?? null }), "runtime");
+  register("appStoreConnect.setDefaultTeam", connectionWrite, async (payload) => appStoreConnect().setDefaultTeam(payload), "runtime");
+  register("appStoreConnect.removeTeam", connectionWrite, async (payload) => appStoreConnect().removeTeam(payload), "runtime");
+  register("appStoreConnect.setProjectTeam", connectionWrite, async (payload) => appStoreConnect().setProjectTeam(payload), "runtime");
   // The App Store Connect home: reads only (asc runs with ASC_READ_ONLY=1).
   const appStoreRead = { viewerAllowed: true, budgetMs: APP_STORE_CONNECT_CHECK_BUDGET_MS } as const;
   register("appStoreConnect.listApps", appStoreRead, async (payload) => appStoreConnect().listApps(payload), "runtime");
@@ -9640,7 +10034,8 @@ let projectRemoteCommandDescriptors: SyncRemoteCommandDescriptor[] | null = null
  */
 export function listProjectRemoteCommandDescriptors(): SyncRemoteCommandDescriptor[] {
   projectRemoteCommandDescriptors ??= createSyncRemoteCommandService({
-    workToolsStateService: {},
+    workToolsStateService: { subscribeShowRequests: () => {} },
+    cloudPhoneActions: () => null,
     computerUseArtifactBrokerService: {},
   } as unknown as SyncRemoteCommandServiceArgs).getDescriptors();
   return projectRemoteCommandDescriptors;
@@ -9830,10 +10225,19 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
   register("cloud.previewKeptLaneRestore", { viewerAllowed: true }, async (payload) => await keptLaneCall("kept_lane_move_preview", payload));
   register("cloud.restoreKeptLane", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => await keptLaneCall("kept_lane_move", payload));
   register("cloud.getKeptLaneRestore", { viewerAllowed: true }, async (payload) => await keptLaneCall("kept_lane_move_status", payload));
-  register("cloud.read", { viewerAllowed: true }, async (payload) =>
-    await cloudCall(payload, CLOUD_REMOTE_READS), "runtime");
-  register("cloud.write", { viewerAllowed: false, controllerAllowed: true }, async (payload) =>
-    await cloudCall(payload, CLOUD_REMOTE_WRITES), "runtime");
+  register("cloud.read", { viewerAllowed: true }, async (payload) => {
+    const answer = await cloudCall(payload, CLOUD_REMOTE_READS);
+    return asTrimmedString(payload.action) === "limits" && isRecord(answer) ? { ...OLD_PHONE_LIMITS_FIELDS, ...answer } : answer;
+  }, "runtime");
+  register("cloud.write", { viewerAllowed: false, controllerAllowed: true }, async (payload) => {
+    // A size request in a personal chat: this project doesn't hold its card, the chat's own runtime does.
+    const answer = asTrimmedString(payload.action) === "tier_request_answer" && isRecord(payload.args) ? payload.args : null;
+    const chatSessionId = asTrimmedString(answer?.chatSessionId);
+    if (chatSessionId && args.personalChatScope && args.agentChatService && !(await args.agentChatService.getSessionSummary(chatSessionId))) {
+      return await args.personalChatScope.answerCloudTierRequest(answer);
+    }
+    return await cloudCall(payload, CLOUD_REMOTE_WRITES);
+  }, "runtime");
   register("cloud.respondExternalApproval", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
     const id = asTrimmedString(payload.id);
     const decision = payload.decision;
@@ -10235,6 +10639,7 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
   registerAppleRemoteCommands({ args, register });
   registerCloudPhoneRemoteCommands({ args, register });
   registerAndroidRemoteCommands({ args, register });
+  registerSurfaceStreamRemoteCommands({ args, register });
   registerWebhookRemoteCommands({ args, register });
   registerAutomationRuleRemoteCommands({ args, register });
   registerProviderAccountRemoteCommands({ args, register });
@@ -10296,19 +10701,7 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
           error: error instanceof Error ? error.message : String(error),
         });
       }
-      const held = macDesktopConnectionLeases.get(connectionId);
-      if (!held) return;
-      macDesktopConnectionLeases.delete(connectionId);
-      const service = args.macDesktopService;
-      if (!service) return;
-      for (const [laneId, holderId] of held) {
-        void service.returnControl({ laneId, controllerId: holderId }).catch((error: unknown) => {
-          args.logger.warn("sync.mac_desktop_connection_release_failed", {
-            laneId,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        });
-      }
+      returnMacDesktopConnectionLeases(macDesktopConnectionLeases, connectionId, args);
     },
 
     async execute(

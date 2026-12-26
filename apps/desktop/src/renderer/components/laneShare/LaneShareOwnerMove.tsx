@@ -1,3 +1,4 @@
+import { useStreamerMode } from "../../lib/streamerMode";
 import React from "react";
 import { ArrowsLeftRight } from "@phosphor-icons/react";
 import type { OpenProjectBinding } from "../../../shared/types";
@@ -11,6 +12,7 @@ import { LaneShareRightsPanel } from "./LaneShareRightsPanel";
 import { confirmHighRiskShare } from "./laneShareDefaults";
 import { useLaneShareList } from "./laneShareStore";
 import { laneShareProblem } from "./laneShareModel";
+import { laneSharePerson, requireVisibleRecipient } from "./laneShareIdentity";
 import { logRendererDebugEvent } from "../../lib/debugLog";
 import { requirePin } from "../../state/repositoryScope";
 
@@ -40,6 +42,7 @@ export function useMovableLaneShares(pin: OpenProjectBinding | null, laneId: str
 
 /** Asks, then starts "Move to <guest>'s computer" for one chat. */
 export async function startLaneShareMove(args: { pin: OpenProjectBinding | null; share: LaneShareGivenEntry; sessionId: string }): Promise<void> {
+  if (!requireVisibleRecipient(laneSharePerson(args.share).name)) return;
   const who = args.share.receiverLabel?.trim() || laneShareGuestShortName(args.share.receiverEmail);
   const ok = await confirmDialog({
     title: `Move this chat to ${who}'s computer?`,
@@ -50,7 +53,7 @@ export async function startLaneShareMove(args: { pin: OpenProjectBinding | null;
     ].join(" "),
     confirmLabel: "Ask to move",
   });
-  if (!ok) return;
+  if (!ok || !requireVisibleRecipient(laneSharePerson(args.share).name)) return;
   try {
     await window.ade.laneShare.move("moveStart", { grantId: args.share.grantId, sessionId: args.sessionId }, requirePin(args.pin, "No computer with this lane is online."));
   } catch (error) {
@@ -82,6 +85,7 @@ export const LaneShareOwnerMoveCard = React.memo(function LaneShareOwnerMoveCard
   sessionId: string;
   style?: React.CSSProperties;
 }) {
+  const streamerMode = useStreamerMode();
   const shares = useMovableLaneShares(pin, laneId);
   // The work lands on this machine (the pin's), so its share back follows this machine's CLI typing.
   const cliTyping = useLaneShareList(pin, { enabled: Boolean(laneId) }).entry?.cliTyping ?? null;
@@ -151,7 +155,7 @@ export const LaneShareOwnerMoveCard = React.memo(function LaneShareOwnerMoveCard
   const dismiss = (moveId: string) => setDismissed((current) => new Set(current).add(moveId));
   const guestOf = (grantId: string) => {
     const share = shares.find((entry) => entry.grantId === grantId);
-    return share?.receiverLabel?.trim() || laneShareGuestShortName(share?.receiverEmail ?? null);
+    return share?.receiverLabel?.trim() || laneShareGuestShortName(streamerMode ? null : share?.receiverEmail ?? null);
   };
 
   return (
@@ -227,15 +231,17 @@ function OwnerConsent({
   guestEmail: string | null;
   onChanged: () => Promise<void>;
 }) {
-  const who = move.starterName ?? laneShareGuestShortName(guestEmail);
+  const streamerMode = useStreamerMode();
+  const who = move.starterName ?? laneShareGuestShortName(streamerMode ? null : guestEmail);
   const [rights, setRights] = React.useState<LaneShareRights | null>(move.rights);
   const [endsAt, setEndsAt] = React.useState<number | null>(null);
   const [editRights, setEditRights] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const respond = async (accept: boolean) => {
-    if (busy) return;
+    const recipient = streamerMode && move.starterName?.trim() ? move.starterName : guestEmail ?? who;
+    if (busy || (accept && !requireVisibleRecipient(recipient))) return;
     const high = accept && rights ? laneShareRiskLevel(rights).level === "high" : false;
-    if (high && rights && !(await confirmHighRiskShare(guestEmail ?? who, rights))) return;
+    if (high && rights && !(await confirmHighRiskShare(recipient, rights))) return;
     setBusy(true);
     try {
       await window.ade.laneShare.move("moveRespond", {

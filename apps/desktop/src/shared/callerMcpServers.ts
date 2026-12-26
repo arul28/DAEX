@@ -359,6 +359,8 @@ export const CTO_MCP_SERVER_NAME = "daex-cto";
  * policies still match it as an alias of `daex-cto` (permissionPolicy.ts).
  */
 export const LEGACY_CTO_MCP_SERVER_NAME = "ade-cto";
+/** Secret-free stdio MCP bridge for Composio-connected apps (works on all 13 providers). */
+export const DAEX_APPS_MCP_SERVER_NAME = "daex-apps" as const;
 
 /**
  * Server names ADE injects itself. A caller reusing one would either shadow an
@@ -366,13 +368,28 @@ export const LEGACY_CTO_MCP_SERVER_NAME = "ade-cto";
  * order — silently, and differently per provider. Rejecting the collision is
  * the only outcome that behaves the same everywhere.
  *
- * `computer_use` mirrors the key in codexComputerUse.ts.
+ * `computer_use` mirrors the key in codexComputerUse.ts. Underscore variants
+ * of DAEX's own servers are reserved alongside their hyphenated forms because
+ * providers fold `-` and `_` when namespacing MCP tools.
  */
 export const ADE_RESERVED_MCP_SERVER_NAMES: readonly string[] = [
   "computer_use",
   CTO_MCP_SERVER_NAME,
+  CTO_MCP_SERVER_NAME.replace(/-/g, "_"),
   LEGACY_CTO_MCP_SERVER_NAME,
+  LEGACY_CTO_MCP_SERVER_NAME.replace(/-/g, "_"),
+  DAEX_APPS_MCP_SERVER_NAME,
+  DAEX_APPS_MCP_SERVER_NAME.replace(/-/g, "_"),
 ];
+
+const ADE_RESERVED_MCP_SERVER_NAMES_LOWER: ReadonlySet<string> = new Set(
+  ADE_RESERVED_MCP_SERVER_NAMES.map((entry) => entry.toLowerCase()),
+);
+
+/** Whether `name` collides with a DAEX-reserved MCP server name (case-insensitively). */
+export function isReservedDaexMcpServerName(name: string): boolean {
+  return ADE_RESERVED_MCP_SERVER_NAMES_LOWER.has(name.trim().toLowerCase());
+}
 
 // ---------------------------------------------------------------------------
 // Codex config.toml MCP enumeration
@@ -692,7 +709,7 @@ function readCallerMcpServer(name: string, value: unknown): CallerMcpServerRead 
       problem: `server name '${name}' must be 1-64 characters of A-Z, a-z, 0-9, underscore, or hyphen`,
     };
   }
-  if (ADE_RESERVED_MCP_SERVER_NAMES.includes(name)) {
+  if (isReservedDaexMcpServerName(name)) {
     return { ok: false, problem: `server name '${name}' is reserved by DAEX` };
   }
   if (!value || typeof value !== "object" || Array.isArray(value)) {

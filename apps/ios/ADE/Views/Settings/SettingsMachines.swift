@@ -58,6 +58,13 @@ struct SettingsMachine: Identifiable, Equatable {
   /// The row and page title: the computer, with the install shown apart.
   var title: String { computerName ?? name }
 
+  /// The name a question or a toast says: the computer alone for the plain
+  /// install, "MacBook Pro · DAEX Beta" for any other, so two installs on one
+  /// computer stay apart.
+  var spokenName: String {
+    install == AccountMachineInstallChannel.stable.displayName ? title : name
+  }
+
   /// The install is an ADE home path rather than a channel name.
   var installIsPath: Bool {
     guard let install else { return false }
@@ -112,7 +119,6 @@ struct SettingsMachine: Identifiable, Equatable {
         if isAsleep { return "Asleep" }
         return gaveUp ? "Offline" : "Can’t reach it · retrying"
       case .paused: return "Over the \(MachineFleet.liveMachineLimit)-machine limit"
-      case .inactive: return "Paused in the background"
       case .needsUpdate: return "Update \(Brand.name) on this computer"
       case .needsAttention(let message): return message
       }
@@ -156,8 +162,10 @@ func settingsMachines(
   hidden: HiddenMachineStore
 ) -> [SettingsMachine] {
   let focusedKey = syncService.focusedMachineKey
-  let primaryLive = syncService.connectionState == .connected
-  let primaryConnecting = syncService.connectionState == .connecting
+  // As the screens show the link: dialing again on a return to the app is not
+  // "Connecting…".
+  let primaryLive = syncService.presentedConnectionState == .connected
+  let primaryConnecting = syncService.presentedConnectionState == .connecting
   let primaryDisconnectedByUser = syncService.primaryDisconnectedByUser
   var seen = Set<String>()
   var result: [SettingsMachine] = []
@@ -465,11 +473,11 @@ final class SettingsMachineController: ObservableObject {
     if let key = machine.machineKey ?? nonEmptyTrimmed(machine.account?.deviceId).map(HiddenMachineStore.fleetKey(deviceId:)),
        syncService.cloudMachineFleetKeys.contains(key) {
       if syncService.primaryIsAttached {
-        run(machine, success: "\(machine.name) connected") {
+        run(machine, success: "\(machine.spokenName) connected") {
           await syncService.wakeCloudComputer(fleetKey: key, reason: .userButton, timeout: .seconds(15))
         }
       } else {
-        run(machine, success: "\(machine.name) connected") {
+        run(machine, success: "\(machine.spokenName) connected") {
           await cloudNotePersonStart(fleetKey: key, sync: syncService)
           return await syncService.switchFocusKeepingPrevious(toMachineKey: key, wakeReason: .userButton)
         }
@@ -480,7 +488,7 @@ final class SettingsMachineController: ObservableObject {
       // No primary attached (none yet, or the user disconnected it): this
       // machine becomes primary instead of a fleet machine beside nothing.
       if !syncService.primaryIsAttached {
-        run(machine, success: "\(machine.name) connected") {
+        run(machine, success: "\(machine.spokenName) connected") {
           await syncService.switchFocus(toMachineKey: key)
         }
       } else {
@@ -497,7 +505,7 @@ final class SettingsMachineController: ObservableObject {
     }
     guard syncService.primaryIsAttached else {
       // No primary to keep: this machine becomes the primary.
-      run(machine, success: "\(machine.name) connected") {
+      run(machine, success: "\(machine.spokenName) connected") {
         await syncService.pairAccountMachineKeepingPrevious(accountMachine, authorization: authorization)
       }
       return
@@ -506,7 +514,7 @@ final class SettingsMachineController: ObservableObject {
     // is never touched, and the toast waits for the new machine's link.
     var live = false
     pairingAlongsideIds.insert(machine.id)
-    run(machine, successToast: { live ? "\(machine.name) connected" : "\(machine.name) paired · connecting…" }) {
+    run(machine, successToast: { live ? "\(machine.spokenName) connected" : "\(machine.spokenName) paired · connecting…" }) {
       let result = await syncService.pairAccountMachineAlongsidePrimary(accountMachine, authorization: authorization)
       // Paired (into the connected set) or failed: no longer pending either way,
       // so it is never counted twice while its link comes up.
@@ -531,7 +539,7 @@ final class SettingsMachineController: ObservableObject {
     case .primary:
       // The most recently connected live machine becomes primary.
       if let next = fleet.connectedMachinesLeastRecentFirst.last(where: { $0.state == .live }) {
-        run(machine, success: "\(machine.name) disconnected") {
+        run(machine, success: "\(machine.spokenName) disconnected") {
           guard await syncService.switchFocus(toMachineKey: next.machineKey) else { return false }
           // The old primary is now a fleet machine: out of the connected set.
           fleet.stopKeepingLive(machineKey: key)
@@ -556,7 +564,7 @@ final class SettingsMachineController: ObservableObject {
     // it and waits while it starts (the row reads "Waking up").
     if let key = machine.machineKey, syncService.cloudMachineFleetKeys.contains(key) {
       syncService.clearCloudWakeFailure(fleetKey: key)
-      run(machine, success: "\(machine.name) connected") {
+      run(machine, success: "\(machine.spokenName) connected") {
         let ok: Bool
         if machine.isPrimary {
           if await syncService.wakeCloudComputer(fleetKey: key, reason: .userButton) { return true }
@@ -588,12 +596,14 @@ final class SettingsMachineController: ObservableObject {
   /// machines get the account-wide Forget instead (`forgetOnAccount`).
   func forget(_ machine: SettingsMachine) {
     guard let syncService else { return }
-    syncService.forgetMachineOnThisPhone(
-      machineKey: machine.machineKey,
-      hiddenIdentity: machine.hiddenIdentity
-    )
-    toast = ADEToastMessage(text: "Unpaired \(machine.name) from this phone")
-    ADEHaptics.light()
+    Task {
+      await syncService.forgetMachineOnThisPhone(
+        machineKey: machine.machineKey,
+        hiddenIdentity: machine.hiddenIdentity
+      )
+      toast = ADEToastMessage(text: "Unpaired \(machine.spokenName) from this phone")
+      ADEHaptics.light()
+    }
   }
 
   /// "Remove from account": the server signs that computer out of DAEX and
@@ -601,7 +611,7 @@ final class SettingsMachineController: ObservableObject {
   func removeFromAccount(_ machine: SettingsMachine, onSuccess: (@MainActor () -> Void)? = nil) {
     guard let accountMachine = machine.account else { return }
     errors[machine.id] = nil
-    run(machine, success: AccountMachineActionCopy.removedToast(machine.name), onSuccess: onSuccess) {
+    run(machine, success: AccountMachineActionCopy.removedToast(machine.spokenName), onSuccess: onSuccess) {
       do {
         try await AccountService.shared.removeMachineFromAccount(accountMachine)
       } catch {
@@ -613,7 +623,7 @@ final class SettingsMachineController: ObservableObject {
         return false
       }
       ProductAnalytics.shared.captureMachineAction(.removedFromAccount, outcome: .completed)
-      self.syncService?.forgetMachineOnThisPhone(
+      await self.syncService?.forgetMachineOnThisPhone(
         machineKey: machine.machineKey,
         hiddenIdentity: machine.hiddenIdentity
       )
@@ -626,7 +636,8 @@ final class SettingsMachineController: ObservableObject {
   func wipeFromAccount(_ machine: SettingsMachine, onSuccess: (@MainActor () -> Void)? = nil) {
     guard let accountMachine = machine.account else { return }
     errors[machine.id] = nil
-    run(machine, success: "\(machine.name) signed out. It wipes when it is next online.", onSuccess: onSuccess) {
+    let wipesWhen = machine.isLive || (machine.online && !machine.isAsleep) ? "It wipes itself shortly." : "It wipes when it’s next online."
+    run(machine, success: "\(machine.spokenName) signed out. \(wipesWhen)", onSuccess: onSuccess) {
       do {
         // The account changed while it was sent: the wipe stands, but this
         // phone's state now belongs to another account.
@@ -638,7 +649,7 @@ final class SettingsMachineController: ObservableObject {
         )
         return false
       }
-      self.syncService?.forgetMachineOnThisPhone(
+      await self.syncService?.forgetMachineOnThisPhone(
         machineKey: machine.machineKey,
         hiddenIdentity: machine.hiddenIdentity
       )
@@ -652,7 +663,7 @@ final class SettingsMachineController: ObservableObject {
   func forgetOnAccount(_ machine: SettingsMachine, onSuccess: (@MainActor () -> Void)? = nil) {
     guard let accountMachine = machine.account else { return }
     errors[machine.id] = nil
-    run(machine, success: AccountMachineActionCopy.forgottenToast(machine.name), onSuccess: onSuccess) {
+    run(machine, success: AccountMachineActionCopy.forgottenToast(machine.spokenName), onSuccess: onSuccess) {
       do {
         try await AccountService.shared.forgetMachineOnAccount(accountMachine)
       } catch {
@@ -664,7 +675,7 @@ final class SettingsMachineController: ObservableObject {
         return false
       }
       ProductAnalytics.shared.captureMachineAction(.forgotten, outcome: .completed)
-      self.syncService?.forgetMachineOnThisPhone(
+      await self.syncService?.forgetMachineOnThisPhone(
         machineKey: machine.machineKey,
         hiddenIdentity: machine.hiddenIdentity,
         hide: false
@@ -730,7 +741,7 @@ final class SettingsMachineController: ObservableObject {
           errors[machine.id] = .connect(settingsMachineRowErrorMessage(
             attemptFailure: syncService.lastConnectAttemptFailure,
             lastError: syncService.lastError,
-            fallback: "\(Brand.name) could not reach \(machine.name). Try again."
+            fallback: "\(Brand.name) could not reach \(machine.spokenName). Try again."
           ))
         }
       }

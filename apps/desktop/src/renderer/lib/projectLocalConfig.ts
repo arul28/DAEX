@@ -10,7 +10,7 @@ import { NO_PROJECT_COMPUTER_ONLINE } from "./requirePin";
 const MAX_ATTEMPTS = 3;
 
 /**
- * Read `.ade/local.yaml`, apply `edit`, and save the result. The save names the
+ * Read `local.yaml`, apply `edit`, and save the result. The save names the
  * file it was edited from, so an edit made outside ADE between the read and
  * the write (an editor, an agent) is never written over: the brain refuses the
  * stale copy and this reads again and re-applies `edit` to the new file.

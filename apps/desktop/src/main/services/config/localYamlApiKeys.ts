@@ -1,13 +1,11 @@
 import fs from "node:fs";
-import path from "node:path";
 import type { Document } from "yaml";
 import { YAML, isYamlMap as isMap, isYamlScalar as isScalar } from "../shared/lazyPackages";
 import type { PlaintextApiKeyOutcome } from "../ai/apiKeyStore";
 import { writeFileAtomic } from "../state/durableFile";
-import { resolveProjectAdeDir } from "../../../shared/adeDirNames";
 
 /**
- * Provider API keys out of `.ade/local.yaml` (slice Y1 of the account
+ * Provider API keys out of a project's `local.yaml` (slice Y1 of the account
  * project plan).
  *
  * `ai.apiKeys` holds provider keys in plain text, and the dead top-level
@@ -222,35 +220,4 @@ export function moveLocalYamlApiKeys(args: {
   if (move.kept.length > 0) args.logger?.warn("projectConfig.api_keys_kept_in_file", meta);
   else args.logger?.info("projectConfig.api_keys_moved", meta);
   return move;
-}
-
-/**
- * The project's own file, then the copy in each lane worktree (a lane created
- * with `.ade/local.yaml` in its copy paths, or a worktree opened as a project,
- * has one). Paths are compared after resolving, so the project root's own file
- * is moved once.
- */
-export function moveLocalYamlApiKeysForProject(args: {
-  projectRoot: string;
-  worktreePaths: readonly string[];
-  adopt: PlaintextApiKeyAdopter;
-  isKnownProvider: KnownProviderCheck;
-  logger?: Logger;
-}): void {
-  const seen = new Set<string>();
-  for (const root of [args.projectRoot, ...args.worktreePaths]) {
-    if (!root) continue;
-    const localPath = path.resolve(resolveProjectAdeDir(root), "local.yaml");
-    const key = process.platform === "win32" ? localPath.toLowerCase() : localPath;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    try {
-      moveLocalYamlApiKeys({ localPath, adopt: args.adopt, isKnownProvider: args.isKnownProvider, logger: args.logger });
-    } catch (error) {
-      args.logger?.warn("projectConfig.api_keys_move_failed", {
-        localPath,
-        error: error instanceof Error ? error.name : "unknown",
-      });
-    }
-  }
 }

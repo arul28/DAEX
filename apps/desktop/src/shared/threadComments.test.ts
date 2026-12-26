@@ -4,10 +4,14 @@ import {
   isThreadCommentsOnlyMetaEvent,
   parseThreadReviewBlock,
   prependThreadReview,
+  sentThreadReviewSignature,
   splitLeadingThreadReview,
+  threadReviewBatchSignature,
+  userMessageTextWithReview,
   type ChatThreadComment,
   type ChatThreadCommentAnchor,
 } from "./threadComments";
+import { MESSAGE_SOURCE_NOTE } from "./messageSourceNote";
 
 function textComment(overrides: {
   excerpt?: string;
@@ -65,6 +69,34 @@ describe("formatThreadReviewBlock / parseThreadReviewBlock", () => {
     const combined = prependThreadReview("please look", block);
     expect(splitLeadingThreadReview(combined).block).toBe(block);
     expect(splitLeadingThreadReview(combined).rest).toBe("please look");
+  });
+
+  it("matches only the exact sent comment batch under host wrappers", () => {
+    const firstBatch = [textComment({ quote: "step two", body: "Do step three first." })];
+    const otherBatch = [textComment({ quote: "step two", body: "Different note." })];
+    const firstSig = threadReviewBatchSignature(firstBatch);
+    const wrapped = `${MESSAGE_SOURCE_NOTE.cto}\n\n${formatThreadReviewBlock(firstBatch)!}`;
+    expect(firstSig).not.toBeNull();
+    expect(sentThreadReviewSignature(wrapped)).toBe(firstSig);
+    expect(sentThreadReviewSignature(formatThreadReviewBlock(otherBatch)!)).not.toBe(firstSig);
+    expect(sentThreadReviewSignature("plain message without review")).toBeNull();
+  });
+});
+
+// What a handoff, a replay and another chat read of a sent message.
+describe("userMessageTextWithReview", () => {
+  const block = formatThreadReviewBlock([textComment({ body: "Do step three first." })])!;
+
+  it("carries the review comments and no host directive", () => {
+    const text = `${block}\n\n[host directive]\n\nfix these`;
+    expect(userMessageTextWithReview({ text, displayText: "fix these" })).toBe(`${block}\n\nfix these`);
+  });
+
+  it("keeps the comments a bounded transcript read left when it cut the end off", () => {
+    const text = block.slice(0, block.indexOf("Do step three") + 13);
+    const read = userMessageTextWithReview({ text, displayText: "fix these" });
+    expect(read).toContain("<quote>step two</quote>");
+    expect(read.endsWith("</ade-review>\n\nfix these")).toBe(true);
   });
 });
 

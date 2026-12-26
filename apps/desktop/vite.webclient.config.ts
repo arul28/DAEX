@@ -3,10 +3,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { adeReactPlugins } from "./vite.reactCompiler";
+import { workerOptions } from "./vite.workerOptions";
 import { sceneThreePlugin } from "./vite.sceneThree";
 import { startupReport } from "./vite.startupReport";
 import { phosphorPrunePlugin } from "./vite.phosphorPrune";
 import { webclientBootChunks } from "./vite.webclientBootChunks";
+import { brandDocument } from "../account-directory/src/brandPage";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const appBootChunks = webclientBootChunks();
@@ -32,6 +34,22 @@ function cloudflarePagesOutput(): Plugin {
         if (fs.existsSync(source)) fs.copyFileSync(source, path.join(outDir, name));
       }
     }
+  };
+}
+
+/** `linear-return.html` is the same card as DAEX's other sign-in pages, and works with no network. */
+function linearReturnPage(): Plugin {
+  return {
+    name: "ade-linear-return-page",
+    transformIndexHtml: {
+      order: "pre",
+      handler: (html, { filename }) => path.basename(filename) !== "linear-return.html" ? html : brandDocument({
+        title: "Linear sign-in",
+        heading: "Finishing your Linear sign-in…",
+        head: '<link rel="icon" href="data:,"><script type="module" src="/webclient/linearReturn/main.ts"></script>',
+        card: '<p class="sub" role="status"></p>',
+      }),
+    },
   };
 }
 
@@ -135,8 +153,9 @@ function webClientDevEntry(): Plugin {
         // The scene frame is a real page of its own (public/scene-frame.html).
         // So is the link page's status frame, which Pages serves at
         // `/link-status` from link-status.html.
-        if (pathname === "/link-status") {
-          req.url = "/link-status.html";
+        // And the page Linear's sign-in comes back to, at `/linear-return`.
+        if (pathname === "/link-status" || pathname === "/linear-return") {
+          req.url = `${pathname}.html`;
           next();
           return;
         }
@@ -146,6 +165,7 @@ function webClientDevEntry(): Plugin {
           && pathname !== "/webclient.html"
           && pathname !== "/scene-frame.html"
           && pathname !== "/link-status.html"
+          && pathname !== "/linear-return.html"
         ) {
           req.url = "/webclient.html";
         }
@@ -162,7 +182,8 @@ function webClientDevEntry(): Plugin {
  * configured with (https://app.ade-app.dev) and 403s any other `Origin` — but
  * it treats a request with no `Origin` at all as a native/daemon caller, which
  * is how the desktop app and the CLI reach it. So the dev server proxies the
- * account routes and strips `Origin` on the way out: the browser sees a
+ * account routes and strips `Origin` on the way out (all but the survey route,
+ * see `DEV_SURVEY_ROUTE`): the browser sees a
  * same-origin request (no CORS at all), the Worker sees a native caller, and
  * nothing about production config changes. `server.proxy` exists only on the
  * dev server, so builds are untouched.
@@ -194,7 +215,19 @@ const DEV_DIRECTORY_PROXY_TARGET =
  * the web client's own router, so proxying it would send sign-in returns to
  * the Worker.
  */
-const DEV_DIRECTORY_PROXY_ROUTE = "^/(?:account/(?:machines|projects|lanes)|cloud|github)(?:[/?]|$)";
+const DEV_DIRECTORY_PROXY_ROUTE = "^/(?:account/(?:machines|projects|lanes|surveys)|cloud|github)(?:[/?]|$)";
+
+/**
+ * The one directory route that keeps an `Origin`. The Worker reads it to tell a
+ * web survey from a desktop one (a desktop answer can earn a reward), so a
+ * survey call with no `Origin` counts as Desktop. The dev page's own origin is
+ * refused, so the call carries the web origin the Worker trusts. For a Worker
+ * that trusts another one, set ADE_DEV_DIRECTORY_PROXY_WEB_ORIGIN.
+ */
+const DEV_SURVEY_ROUTE = /^\/account\/surveys(?:[/?]|$)/;
+const DEV_DIRECTORY_WEB_ORIGIN = new URL(
+  process.env.ADE_DEV_DIRECTORY_PROXY_WEB_ORIGIN?.trim() || "https://app.ade-app.dev",
+).origin;
 
 /**
  * Same treatment for the push relay, which the Activity surface calls straight
@@ -249,9 +282,11 @@ export default defineConfig(({ command }) => ({
       },
     ],
   },
+  worker: workerOptions,
   plugins: [
     ...adeReactPlugins(command),
     webClientDevEntry(),
+    linearReturnPage(),
     devTestSession(),
     cloudflarePagesOutput(),
     sceneThreePlugin(),
@@ -282,7 +317,8 @@ export default defineConfig(({ command }) => ({
         // never delete, so remove it on the outgoing request itself.
         configure(proxy) {
           proxy.on("proxyReq", (proxyReq) => {
-            proxyReq.removeHeader("origin");
+            if (DEV_SURVEY_ROUTE.test(proxyReq.path)) proxyReq.setHeader("origin", DEV_DIRECTORY_WEB_ORIGIN);
+            else proxyReq.removeHeader("origin");
             proxyReq.removeHeader("referer");
           });
         }
@@ -302,6 +338,8 @@ export default defineConfig(({ command }) => ({
   define: {
     // Sentry's release name: the desktop version this client was built from.
     __ADE_WEB_VERSION__: JSON.stringify(desktopPackageVersion),
+    // The desktop's `--harness` mode never exists on the web.
+    __ADE_DEV_HARNESS__: "false",
   },
   build: {
     outDir: "../../dist/web-client",
@@ -315,6 +353,8 @@ export default defineConfig(({ command }) => ({
         index: path.resolve(__dirname, "src/renderer/webclient.html"),
         // Framed by ade-app.dev/open; its own small entry (see webclient/linkStatus).
         "link-status": path.resolve(__dirname, "src/renderer/link-status.html"),
+        // Linear's sign-in for DAEX Web comes back here (see webclient/linearReturn).
+        "linear-return": path.resolve(__dirname, "src/renderer/linear-return.html"),
       },
       output: {
         // Coalesce micro-chunks by layer without pulling lazy workspace code

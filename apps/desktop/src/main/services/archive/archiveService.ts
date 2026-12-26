@@ -31,6 +31,7 @@ import { emptyArchiveCounts, isArchiveStale } from "../../../shared/archive";
 import { archiveStaleDays, laneFreeUpStatus, resolveLaneCleanupPolicy } from "../../../shared/laneCleanup";
 import type { LaneCleanupConfig } from "../../../shared/types/config";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 type LaneRuntimeDependencies = Parameters<typeof restoreUnarchivedLaneRuntime>[0];
 
@@ -65,13 +66,10 @@ type ArchivedSessionRow = {
   archivedAt: string;
   transcriptPath: string | null;
   chatSessionId: string | null;
+  subagentOf: string | null;
 };
 
 
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function isArchiveKind(value: unknown): value is ArchiveItemKind {
   return typeof value === "string" && (ARCHIVE_ITEM_KINDS as readonly string[]).includes(value);
@@ -204,9 +202,11 @@ export function createArchiveService(deps: ArchiveServiceDeps) {
                s.tracked as tracked,
                s.archived_at as archivedAt,
                s.transcript_path as transcriptPath,
-               s.chat_session_id as chatSessionId
+               s.chat_session_id as chatSessionId,
+               sl.orchestration_parent_session_id as subagentOf
           from terminal_sessions s
           left join lanes l on l.id = s.lane_id
+          left join session_spawn_lineage sl on sl.session_id = s.id and sl.spawn_kind = 'subagent'
          where s.archived_at is not null
            ${sessionId ? "and s.id = ?" : ""}
       `,
@@ -232,7 +232,7 @@ export function createArchiveService(deps: ArchiveServiceDeps) {
       archivedAt: row.archivedAt,
       sizeBytes: await transcriptBytes(row.transcriptPath),
       toolType: row.toolType ?? null,
-      ...(kind === "shell" ? { parentChatId: row.chatSessionId ?? null } : {}),
+      parentChatId: row.subagentOf ?? (kind === "shell" ? row.chatSessionId : null) ?? null,
     };
   };
 
@@ -349,6 +349,8 @@ export function createArchiveService(deps: ArchiveServiceDeps) {
   };
 
   const deleteOne = async (ref: ArchiveItemRef, lanes: LaneArchiveIndex, force: boolean): Promise<void> => {
+    // Gone already: a chat selected with the subagent it takes along deletes both.
+    if ((ref.kind === "chat" || ref.kind === "shell") && ref.id && !deps.sessionService.get(ref.id)) return;
     await requireArchived(ref, lanes);
     if (ref.kind === "lane") {
       const teardownEnv = await buildLaneEnvTeardown(deps, ref.id, { includeArchived: true });
@@ -381,6 +383,8 @@ export function createArchiveService(deps: ArchiveServiceDeps) {
     const result: ArchiveActionResult = { done: [], failed: [] };
     const lanes = laneArchiveIndex();
     for (const ref of args.items) {
+      // A chat's delete never waits by itself: without a pause, some hundred of them block DAEX until its watchdog restarts it.
+      await new Promise<void>((resolve) => setImmediate(resolve));
       try {
         await run(ref, lanes);
         result.done.push({ kind: ref.kind, id: ref.id });

@@ -64,6 +64,9 @@ Name an account by its verified email or its Clerk user id (`user_…`).
 | `tester <account> on\|off` | On or off the sponsored testers list |
 | `mac <account> on\|off` | On or off the DAEX Cloud Mac's testers list (an email with no account yet waits for one). Not a test: it stays until changed. While `mac_computers` is `testers`, `off` stops the account's Macs and keeps their drives |
 | `mac-testers` | The Mac's testers, the emails still waiting, and the switch in force |
+| `upstream` | DAEX Upstream: the switch in force, its testers, the emails still waiting, and its projects with how many issues people started and merged |
+| `upstream-tester <account> on\|off` | On or off DAEX Upstream's testers list (an email with no account yet waits for one). It decides who sees the page while `upstream` is `testers` |
+| `upstream-project <owner/name> on\|off` | Approves a public GitHub project for DAEX Upstream, or takes it out. The server reads the project first and refuses one that is private, archived, or closed to issues or to pull requests from everyone |
 | `mac-template [stable\|beta] [--drive <name>] [--min-version <x.y.z>]` | A channel's Mac template drive (`<prefix>template:<channel>`, built with `infra/ade-cloud-mac/build-template.mjs`; refused until NoMac has it) and the DAEX release its Macs start on. `""` clears either; no channel reads both |
 | `ad-format <account> below_reply\|above_prompt\|inline\|switch` | Where this account's sponsored cards show: under the reply, docked above the prompt box, or one linked sentence at the end of the reply (`switch`: whatever `gravity_format` says). Not a test: it stays until changed |
 | `free-models-meter <account> slowed\|paused\|reset` | Puts the account's DAEX Free Models no-ads meter at that line (`freeModelsMeter.ts`), to see the slowed and paused notices and refusals. Not a test: the account's next ad request in one of those chats resets it. `show` prints the meter, the throttle and whether the GitHub rule locks them |
@@ -131,10 +134,13 @@ real one, so:
 | `gravity_inference` | `off`, `testers`, `all` | `GRAVITY_INFERENCE` (and both `GRAVITY_INFERENCE_KEY` and `GRAVITY_API_KEY` set) | DAEX Free Models on any plan: nobody, the testers list, or everyone; `all` reaches non-testers only while `gravity_live` is in force |
 | `free_models_fallback` | `off`, `on`, `only` | `FREE_MODELS_FALLBACK` (and `OPENROUTER_FREE_MODELS_KEY` set) | DAEX Free Models' paid fallback: at `on`, a call Gravity couldn't answer (its capacity, a call still uncovered, unreachable, a 5xx) goes to a host DAEX pays for, within the account's daily bar; at `only`, every call for a model the fallback serves goes there first (to check it after a release, or through a Gravity outage), and Gravity takes the rest and any call with no room. Off: such a call waits for Gravity, as before. From `only` back to `on`, a chat returns to Gravity at most 10 minutes after its stretch began |
 | `free_models_fallback_daily_usd` | `20`, `5`, `10`, `40`, `80` | none | What DAEX's own key may spend a UTC day, for every account together, before the owner gets one email, in dollars. It stops nobody |
+| `free_models_fallback_hard_daily_usd` | `40`, `20`, `50`, `80`, `100`, `200`, `500` | none | The most DAEX's own key spends a UTC day, for every account together, in dollars. At it no call goes on that key until midnight UTC, and the owner gets one email |
 | `free_models_fallback_account_daily_usd` | `3`, `1`, `2`, `5`, `10`, `20` | none | One account's DAEX Free Models a UTC day, in dollars of model cost: 100% of its daily bar. At 0% every one stops until midnight UTC |
 | `free_models_gravity_weight_pct` | `10`, `0`, `5`, `20` | none | The percent of a Gravity call's would-be cost that comes off the bar |
 | `free_models_own_key` | `off`, `testers`, `all` | none (needs `free_models_fallback` on) | GPT-6.1 Terra and GPT-6.2 Sol, which only DAEX's own key runs: nobody, the testers list, or everyone DAEX Free Models reach |
 | `mac_computers` | `off`, `testers`, `all` | `MAC_COMPUTERS` | The DAEX Cloud Mac: nobody, the Mac's testers list, or every account. At `off` no answer says anything of the Mac; going back stops every running Mac and keeps its drive under the normal cleanup clock. Off too without `NOMAC_API_KEY` |
+| `upstream` | `off`, `testers`, `all` | | DAEX Upstream: nobody, its testers list, or every account. At `off` every route is a 404 and no app shows the page |
+| `resend_daily_soft_cap` | `50`, `off`, `10` to `90` in tens | none | The welcome and campaign emails wait for the next UTC day once Resend sent this many emails today, every kind together, so the rest of its free plan's 100 stay for security, credits, billing and deletion emails. `off` for a campaign to more people than that in one day. Holds nothing on a paid Resend plan |
 | `mac_idle_stop_minutes` | `5`, `3`, `10`, `15` | none | How long a Mac waits with no work before it stops (its drive stays) |
 | `gravity_format` | `below_reply`, `above_prompt`, `inline`, `split` | none | Where cards show for every account; `split` holds each account to one of the three by its id (the same on every machine). An account set with `ad-format` keeps its own |
 | `gravity_format_split` | `70-20-10`, `80-15-5`, `60-25-15`, `50-30-20`, `34-33-33` | none | Under `split`, the share of new accounts for under the reply, inline and above the prompt box, in that order. An account keeps the format it was first given (`cloud_sponsored_formats`), so a change moves only accounts ads reach for the first time |
@@ -247,16 +253,27 @@ picture is there before an email asks for it.
 | `lifecycle-status` | Each campaign, on or off, and its send log by outcome |
 | `lifecycle-set <campaign> on\|off` | Turns a campaign on or off. The cron (minute 7 of every ten) runs the `cron` campaigns that are on |
 | `winback <recipients.csv> [--confirm]` | The win-back email for the CSV's `user_id` column, 50 accounts a request. Without `--confirm` it is a dry run: what each account would get, nothing written or sent. `--confirm` needs `lifecycle-set winback on` |
-| `launch-live [--ph-link <url>] [--confirm] [--offset N]` | The one-time launch letter (`launch_live`, category `product_news`, no holdout) to every eligible Clerk account, 50 a request, oldest first. Without `--confirm` it is a dry run: the email and the counts, nothing written or sent. `--confirm` needs `--ph-link` (the Product Hunt link that replaces `[PH_LINK]`; the server refuses a missing link or the placeholder) and `lifecycle-set launch_live on`. Sends are spaced about half a second apart (Resend's rate limit). A `--confirm` run ends with a catch-up pass from the start (an account deleted mid-run shifts the pages) and exits non-zero while any account is still failed or waiting. `--offset` resumes a stopped run; a re-run never emails anyone twice and retries a failed send after 10 minutes |
+| `launch-live [--ph-link <url>] [--confirm] [--offset N]` | The one-time launch letter (`launch_live`, category `product_news`, no holdout) to every eligible Clerk account, 50 a request, oldest first. Without `--confirm` it is a dry run: the email and the counts, nothing written or sent. `--confirm` needs `--ph-link` (the Product Hunt link that replaces `[PH_LINK]`; the server refuses a missing link or the placeholder) and `lifecycle-set launch_live on`. Sends are spaced about half a second apart (Resend's rate limit). A `--confirm` run ends with a catch-up pass from the start (an account deleted mid-run shifts the pages) and exits non-zero while any account is still failed or waiting, also for the email limit (3 days). `--offset` resumes a stopped run; a re-run never emails anyone twice and retries a failed send from 10 minutes to 12 hours later (3 tries): after that Resend may no longer drop a repeat of one that did go out |
+| `no-github-unlocked [--confirm]` | The one-time "No GitHub needed" letter (`no_github_unlocked`, category `winback`, no holdout) to its own cohort, 50 a request. Without `--confirm` it is a dry run: the email and how many accounts would get it, nothing written or sent. `--confirm` needs `lifecycle-set no_github_unlocked on` and `free_github_gate` `open` with new computers not paused, and ends with the counts of sent, skipped, and failed or waiting. Spacing, the catch-up pass, the exit code and re-runs are as for `launch-live` |
 
 Every send re-checks the account (deleted, internal, opted out of all tips or
 of the campaign's category, already sent, the cap of 1 email in 3 days and 2
 in 7 days, the day-2 welcome email included) and holds out a fixed ~10% per
-campaign (logged `held_out`, no email), except `launch_live`, which has no
-holdout. `launch_live` also skips anyone in the 2026-12-04 win-back (sent or
+campaign (logged `held_out`, no email), except `launch_live` and
+`no_github_unlocked`, which have no holdout. `launch_live` also skips anyone in the 2026-12-04 win-back (sent or
 held out), anyone with a lifecycle email in the last 7 days, and anyone with
 the welcome email in the last 7 days or still to come. The CSV stays outside
 the repo.
+
+`no_github_unlocked` goes to Free accounts the old GitHub rule stopped and that
+never came back: DAEX Cloud opened before the rule went (2026-12-23), the
+credits still waiting for a GitHub account (`free_github_hold` `no_github`), no
+paid or given plan, no block, no GitHub connected since, never a DAEX Cloud
+computer, and no computer of the account's own seen since that day. An account
+with GitHub linked in Clerk is skipped (`github_linked`): one under 30 days old
+still waits. While `free_github_gate` isn't `open` (the spend backstop can
+close it), or `CLOUD_CREATES_PAUSED` is on, the letter would be untrue, so
+nobody gets it and nothing is logged.
 
 The day-1 nudges (`no_github_day1`, `no_computer_day1`, `no_chat_day1`,
 category `onboarding`) run from the cron, 18 to 36 hours after sign-up, for

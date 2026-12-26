@@ -14,7 +14,7 @@
     "d1:triggers:local": "wrangler d1 execute ade-push-relay --local --file=./schema/attention_triggers.sql --yes",
     "d1:triggers:remote": "wrangler d1 execute ade-push-relay --remote --file=./schema/attention_triggers.sql --yes",
     "test": "npm run validate:migrations && vitest run",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "typecheck": "node ../../scripts/run-ts7-sized.mjs -p tsconfig.json --noEmit",
     "validate:migrations": "node scripts/validate-d1-migrations.mjs",
     "verify:auth-bindings": "node scripts/verify-deployment-auth.mjs bindings",
     "verify:auth-preflight": "node scripts/verify-deployment-auth.mjs preflight",

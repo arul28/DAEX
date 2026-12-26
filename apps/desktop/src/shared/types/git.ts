@@ -675,7 +675,7 @@ export type GitHubStatus = {
   hasOrigin: boolean;
   /**
    * True when `repo` is null only because the origin could not be read just
-   * now (git failed or timed out, with nothing known before). The repository
+   * now (git failed or timed out). The repository
    * may well be on GitHub: a PR list must keep what it read last, not blank.
    * Optional: older runtimes never send it.
    */
@@ -752,7 +752,7 @@ export const GITHUB_CREDENTIAL_STORE_UNREADABLE_COPY = {
   subState: "credential-store-unreadable",
   statusLabel: "Can't read sign-in",
   title: `${BRAND.NAME} can't read your saved sign-in on this computer`,
-  detail: `Your GitHub connection may still be there — ${BRAND.NAME} just can't open it. Repair it in Settings → Connections.`,
+  detail: `Your GitHub connection may still be there — ${BRAND.NAME} just can't open it. Repair it in Settings → Integrations → GitHub.`,
   action: "Open connections",
 } as const;
 

@@ -35,7 +35,7 @@ export type HomeNowPlayingCommand = "play" | "pause" | "toggle" | "next" | "prev
 
 /**
  * Where a Now Playing session comes from:
- * - `ade-music`: ADE's own Apple Music player (the Music tab).
+ * - `ade-music`: the Music tab's player: Apple Music, or the Spotify app it follows.
  * - `browser`: a tab in ADE's built-in browser playing media.
  * - `app`: another app on this computer, through the OS media session.
  */
@@ -83,7 +83,7 @@ export type HomeNowPlayingState = {
   sessions?: HomeNowPlayingSession[];
   /** `session` is the one the user picked (or last pressed a button on), not the best one. */
   picked?: boolean;
-  source: "windows-smtc" | "macos-music" | "ade-music" | "ade-browser" | null;
+  source: "windows-smtc" | "linux-mpris" | "macos-music" | "ade-music" | "ade-browser" | null;
   error?: string;
 };
 

@@ -1795,10 +1795,28 @@ describe("automation runaway guards", () => {
         await asAgent("other-chat");
       }
       await expect(asAgent("other-chat")).rejects.toThrow(/last hour/);
-      await expect(asPerson()).resolves.toMatchObject({ status: "succeeded" });
+      const personRun = await asPerson();
+      expect(personRun).toMatchObject({ status: "succeeded" });
       expect(runs().filter((run) => run.status === "succeeded")).toHaveLength(EVENT_RULE_DEFAULT_RUNS_PER_HOUR + 2);
+      expect(service.isTrustedAutomationRun(personRun.id)).toBe(true);
     } finally {
       service.dispose();
+    }
+
+    const agentRule = guardRule({
+      id: "agent-saved-rule",
+      name: "Agent saved rule",
+      savedBy: "agent",
+      triggers: [{ type: "manual" }],
+      trigger: { type: "manual" },
+      execution: { kind: "built-in", builtIn: { actions: [{ type: "predict-conflicts", condition: "false" }] } },
+    });
+    const agentSvc = createGuardService(agentRule);
+    try {
+      const run = await agentSvc.service.triggerManually({ id: agentRule.id, requestedBy: { by: "person" } });
+      expect(agentSvc.service.isTrustedAutomationRun(run.id)).toBe(false);
+    } finally {
+      agentSvc.service.dispose();
     }
   });
 

@@ -1,5 +1,6 @@
 import Combine
 import SwiftUI
+import Synchronization
 import UIKit
 
 // MARK: - Thread entities
@@ -423,6 +424,15 @@ enum WorkThreadEntityRules {
     return nil
   }
 
+  /// True when plain prose contains a shape whose chipping depends on the
+  /// directory's known ids or Linear team keys (UUID or issue key).
+  static func proseMayDependOnLookup(_ text: String) -> Bool {
+    guard text.contains("-") else { return false }
+    let full = NSRange(location: 0, length: (text as NSString).length)
+    return proseUuidRegex.firstMatch(in: text, range: full) != nil
+      || proseLinearRegex.firstMatch(in: text, range: full) != nil
+  }
+
   /// Entities in plain prose (text outside code), in document order, with no
   /// overlaps. Mirrors `findProseEntities`.
   static func findProse(_ text: String, lookup: WorkThreadEntityLookup) -> [WorkThreadEntityMatch] {
@@ -492,6 +502,13 @@ enum WorkThreadEntityRules {
   }
 }
 
+struct WorkThreadEntityCurrent: Sendable {
+  var lookup = WorkThreadEntityLookup.empty
+  var structureRevision = 0
+}
+
+private let workThreadEntityCurrent = Mutex(WorkThreadEntityCurrent())
+
 /// The lanes, chats, Linear team keys and slash commands this device knows, as
 /// one lookup the transcript renderer reads. Work fills it as its lists load
 /// (`WorkRootScreen`), and the composer adds the chat's slash registry once it
@@ -515,6 +532,10 @@ final class WorkThreadEntityDirectory: ObservableObject {
   /// of those keys re-render.
   let factsPublisher = PassthroughSubject<Set<String>, Never>()
   private(set) var lookup = WorkThreadEntityLookup.empty
+
+  /// The same lookup for any thread: the chat engine renders paragraphs before
+  /// they are drawn, under the key their views will ask with.
+  nonisolated static var current: WorkThreadEntityCurrent { workThreadEntityCurrent.withLock { $0 } }
 
   private var lanes: [WorkThreadEntityLane] = []
   private var sessions: [WorkThreadEntitySession] = []
@@ -625,8 +646,10 @@ final class WorkThreadEntityDirectory: ObservableObject {
     factsByKey = nextFactsByKey
     lookup = WorkThreadEntityLookup(lanes: lanes, sessions: sessions, linearTeamKeys: teamKeys, skillNames: skillNames)
     revision &+= 1
+    if structureChanged { structureRevision &+= 1 }
+    let current = WorkThreadEntityCurrent(lookup: lookup, structureRevision: structureRevision)
+    workThreadEntityCurrent.withLock { $0 = current }
     if structureChanged {
-      structureRevision &+= 1
       structurePublisher.send(structureRevision)
     }
     if !changedFactKeys.isEmpty {

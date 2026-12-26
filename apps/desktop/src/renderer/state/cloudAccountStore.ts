@@ -383,6 +383,28 @@ export function useCloudAccountPhonePriced(active = true): boolean {
   return useSyncExternalStore(enabled ? subscribe : noop, enabled ? phonePriced : notPriced, notPriced);
 }
 
+const upstream = () => account?.upstream != null;
+/** Whether DAEX Upstream reaches this account (`CloudAccountState.upstream`). A boolean: the shell re-renders only when it changes. */
+export function useUpstreamReaches(active = true): boolean {
+  const enabled = useAdeCloudEnabled(active) && active;
+  return useSyncExternalStore(enabled ? subscribe : noop, enabled ? upstream : notPriced, notPriced);
+}
+
+export const NO_LANE_IDS: ReadonlySet<string> = new Set();
+let taskLaneIds: { of: string; ids: ReadonlySet<string> } = { of: "", ids: NO_LANE_IDS };
+/** One set for as long as the account names the same tasks: a read that changes nothing gives the same one. */
+const upstreamTaskLaneIds = (): ReadonlySet<string> => {
+  const of = account?.upstream?.chats.map((chat) => chat.laneId).join(" ") ?? "";
+  if (of !== taskLaneIds.of) taskLaneIds = { of, ids: of ? new Set(of.split(" ")) : NO_LANE_IDS };
+  return taskLaneIds.ids;
+};
+const noLaneIds = () => NO_LANE_IDS;
+/** The lanes of the account's Upstream tasks (`upstreamLanes.ts`). */
+export function useUpstreamTaskLaneIds(): ReadonlySet<string> {
+  const enabled = useAdeCloudEnabled();
+  return useSyncExternalStore(enabled ? subscribe : noop, enabled ? upstreamTaskLaneIds : noLaneIds, noLaneIds);
+}
+
 const readFailedSnapshot = () => readFailed;
 
 /**

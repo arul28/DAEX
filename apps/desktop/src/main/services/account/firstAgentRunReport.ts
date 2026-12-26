@@ -34,7 +34,7 @@ const state = { reported: new Set<string>(), inFlight: false, retryAt: 0, unsupp
 export function createFirstAgentRunReporter(deps: {
   analyticsEnabled: () => boolean;
   account: () => Account | null;
-  baseUrl: () => string;
+  baseUrl: () => string | null;
   logger?: { info(message: string, meta?: Record<string, unknown>): void };
   now?: () => number;
 }): (event: AgentChatTurnSettledEvent) => void {

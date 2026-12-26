@@ -16,16 +16,17 @@ services are in [pty-and-sessions.md](./pty-and-sessions.md).
 | `useWorkMachineRouter.ts` | The one per-session routing authority (`pinForSession`, `resolveSessionRuntimePin`). |
 | `SessionListPane.tsx`, `SessionListVirtualizer.tsx` | The list: lane/status/time grouping, quiet tails, Focus shelf, filters, bulk bar, board swap, and viewport-chunk virtualization for large session lists. |
 | `SessionCard.tsx`, `SessionHoverCard`, `shared/sessionStatusPresentation.ts` | The three-line row, its status label and hover card. |
-| `workLaneFocus.ts`, `useTurnStallClock.ts` (`renderer/lib/`) | `summarizeLaneFocus` / `workFocusQueueBuckets`: the one Focus rule; stall re-render clock. |
+| `workLaneFocus.ts`, `useTurnStallClock.ts` (`renderer/lib/`) | `summarizeLaneFocus` / `workFocusQueueBuckets`: the one Focus rule; stall, scheduled-wake, and 3h stale re-render clock. |
 | `useWorkFocusGrid.ts`, `useWorkFocusQueueReport.ts`, `WorkFocusGrid.tsx` | The Focus grid. |
 | `WorkKanbanBoard.tsx`, `sessionBoardMoveUi.ts` | The board view and board moves with undo. |
-| `workLaneOrder.ts`, `useWorkLaneReorder.ts`, `workSessionFilters.ts`, `WorkFilterPanel.tsx` | Lane tiers and sort; chip filters. |
+| `workLaneOrder.ts`, `shared/workSort.ts`, `shared/workGroups.ts`, `useWorkLaneReorder.ts`, `workSessionFilters.ts`, `WorkFilterPanel.tsx` | Lane tiers, Workstream Group folding/order (`workGroupFolds`, `compareWorkGroupOrder`), shared sort helpers, and chip filters. |
 | `workLaneBranchClusters.ts` | Same-branch lanes grouped in a dashed cluster. |
-| `useWorkLaneContextMenu.tsx`, `WorkManageLaneDialogHost.tsx`, `useWorkLaneDeleteProgress.ts`, `ForeignLaneContextMenu.tsx` | Lane menus, Manage lane, delete progress. |
+| `useWorkLaneContextMenu.tsx`, `useWorkLaneMenuGroups.ts`, `WorkManageLaneDialogHost.tsx`, `useWorkLaneDeleteProgress.ts`, `ForeignLaneContextMenu.tsx` | Lane menus, checkout routing, Manage lane, delete progress. |
 | `SessionContextMenu.tsx`, `SessionInfoPopover.tsx`, `LaneActionsSubmenu.tsx`, `AutoHandoffModal.tsx` | Row menu, info overlay, lane submenu, auto-handoff rules. |
 | `sessionLifecycleActions.ts`, `renderer/lib/sessionStatusChange.ts` | Snooze/settle actions and the Change status rules. |
 | `LaneMachineMarker.tsx`, `LanePrBadge.tsx`, `useLanePrs.ts` | Machine and cloud marks; PR badge; lane→PR map ([PRs](../pull-requests/README.md#which-machine-answers-a-pr-read)). |
 | `renderer/state/crossMachineLanes.ts`, `renderer/state/cloudRestingRows.ts` | The cross-machine union and resting DAEX Cloud rows. |
+| `renderer/state/workGroupWrites.ts` | Workstream Group changes: one queue for each chat over every open tab, the hold over older reads, and the rollback to what each chat's computer confirmed. A computer that has not answered after 2 minutes no longer blocks the next change. A change on a chat that still starts waits in `chatLaunchStore` and goes out once, from one open tab of that project, when the chat's computer lists it. |
 | `useChatLaunchCliDriver.ts` | Finishes brain-owned new-lane CLI launches parked at `awaiting-client`. |
 | `importSessions/`, `apps/desktop/src/shared/externalSessionPolicy.ts` | Import dialog and the one import policy ([external-session-import.md](./external-session-import.md)). |
 | `components/work/workShortcuts.ts`, `WorkShortcutSheet.tsx` | Work chords; contract in `docs/design/keyboard.md`. |
@@ -37,6 +38,7 @@ services are in [pty-and-sessions.md](./pty-and-sessions.md).
 
 | File | Owns |
 |---|---|
+| `WorkToolsPane.tsx` | `useWorkToolsPane` (the tools pane's openness, width, tool requests and terminal pane, and the hosts of a visiting pull request or issue) and `WorkToolsFrame` (the chat with that pane beside it), for the Work page and DAEX Upstream's chat page. |
 | `WorkViewArea.tsx`, `WorkGridView.tsx` | Single session, grid, or draft; `SessionSurface`; `ClosedCliSessionSurface` for ended CLIs. |
 | `WorkStartSurface.tsx` | The empty draft surface (`AgentChatPane` in draft mode); `inline` sizes it to its content for the new-chat page's widgets layouts. |
 | `components/projectDashboard/` | The new-chat page around it: Focus or widgets ([new-chat-page.md](./new-chat-page.md)). |
@@ -72,7 +74,7 @@ services are in [pty-and-sessions.md](./pty-and-sessions.md).
 | File | Owns |
 |---|---|
 | `apps/ios/ADE/Views/Work/WorkRootScreen.swift` (+ extensions, `WorkRootComponents.swift`) | The phone's Work list; same visibility rule as desktop. |
-| `WorkSessionRowCard.swift`, `WorkSessionGrouping.swift`, `WorkSpawnNesting.swift`, `WorkLaneFocus.swift` | Rows, grouping and quiet zone, nesting, Focus rule. |
+| `WorkSessionRowCard.swift`, `WorkSessionGrouping.swift`, `WorkStreamGroupBuckets.swift`, `WorkSpawnNesting.swift`, `WorkLaneFocus.swift` | Rows, grouping, four-shelf Workstream Groups, quiet zone, nesting, Focus rule. |
 | `TerminalSessionScreen.swift`, `SwiftTermSessionView.swift` | SwiftTerm terminal: `sinceOffset` subscribe, gap recovery, ordered input. |
 | `WorkChatSessionView.swift`, `WorkNewChatScreen.swift` and composer/card views | Chat and new-chat (DAEX chat or CLI session via `work.startCliSession`). |
 | `WorkImportSessionScreen.swift`, `WorkExternalSessionAffordances.swift` | Import flow and the Swift port of the import policy. |
@@ -104,23 +106,30 @@ List mode groups by lane, status (Running / Your move / Ended / Snoozed /
 Settled) or time. Board mode is `WorkKanbanBoard`; see
 [The Work board](README.md#the-work-board).
 
-- **Quiet tails.** Settled is a phase; Snoozed (above it) is a visibility overlay. Both start collapsed and are out of shift-range selection. `shelf-open:*` / `lane-open:*` record an explicit open. Filing comes from `effectiveSessionFilingBuckets`; `needs_you` always stays in its section.
+- **Quiet tails.** Settled is a phase; Snoozed (above it) is a visibility overlay. Both start collapsed; their rows participate in shift-range selection when expanded or transiently expanded by an active filter. `shelf-open:*` / `lane-open:*` / `work-group-open:*` record an explicit open. Filing comes from `effectiveSessionFilingBuckets`; `needs_you` always stays in its section.
 - **Lane groups.** A lane with two or more top-level sessions gets a header; a one-session lane's card carries the lane and PR. Shells and same-lane subagents are not rows: they live in the parent chat's actions pane, and the parent row has one subagent mark. Nesting comes only from `sessionSpawnNesting.ts`; status, time and board stay flat.
-- **Order and filters.** Main checkout first, then pinned, active and quiet tiers; Activity / Name / Created / Manual inside a tier. Status, Tool, Machine OR within an axis; Has PR and Dirty AND across. A remote lane has no local PR snapshot, so Has PR fails closed for it.
-- **Orphaned sessions** (lane not in the list) group under the lane's UI name with a warning; DAEX never deletes from that row.
+- **Order and filters.** Main checkout first, then pinned, active and quiet tiers; Activity / Name / Created / Manual inside a tier. Status, Tool, Machine OR within an axis; Has PR and Dirty AND across. A remote lane has no local PR snapshot, so Has PR fails closed for it. While any search query, chip filter, or lane filter is active, matching shelves, Workstream Groups, lanes, and quiet tails transiently expand without mutating persisted collapse preferences (clearing or changing the filter restores persisted preferences, and re-applying the same filter starts freshly expanded), and filtered lanes and Workstream Groups reconcile their shelf from visible matches (quiet-only matches file under Snoozed/Settled with unfiltered quiet counts breaking mixed ties, visible active hits stay in Working if Focus folded them there else lift to Active, and Main checkout never demotes to a quiet shelf).
+- **Orphaned sessions** (lane not in the list) group under the lane's UI name with a warning; DAEX never deletes from that row. Workstream Group collection also scans launching, archived, and orphaned local lanes so grouped chats never fragment into missing-lane sections; when every chat on an orphaned lane is already shown in a group above, the orphan notice and refresh reconciliation action stay reachable without duplicating cards.
 - **Pins.** A chat pin writes the synced `terminal_sessions.pinned` column on the owning machine. Lane pins stay in this window's view state.
 
 ### Focus: the Working shelf
 
-The **Focus** pill (`workFoldBusyLanes`, on by default) folds each lane with
-live work and nothing waiting onto a collapsed **Working** shelf.
-`summarizeLaneFocus` (`workLaneFocus.ts`) is the one rule for the shelf,
-headers, board, Focus grid, palette and iOS.
+The **Focus** pill (`workFoldBusyLanes`, on by default) folds each lane and
+Workstream Group with live work and nothing waiting onto a collapsed **Working**
+shelf. `summarizeLaneFocus` (`workLaneFocus.ts`) and `workGroupFolds`
+(`shared/workGroups.ts`, mirrored in `WorkStreamGroupBuckets.swift`) define the
+one rule for the shelf, headers, board, Focus grid, palette and iOS.
 
 - A lane folds only when a live agent row (chat or tracked agent CLI) is busy; a plain shell never counts. Pinned lanes never fold.
 - A lane is held out for a raised hand, a stale run, a stalled turn, a scheduled wake that came due and never started, or a failure the user has not left. A clean finish never holds a lane.
 - **Stalled turn:** a live turn silent for `TURN_STALL_AFTER_MS` (5 min) with no open work (`turnOpenWorkCount` from the host). The slot reads **No output**.
-- **Scheduled wake:** a resting chat with a wake to come is Waiting; overdue by more than `SCHEDULED_WAKE_GRACE_MS` (2 min) it is Done and holds the lane out. A parent with a busy subagent is Waiting too.
+- **Scheduled wake:** a resting chat with a wake to come is Waiting; overdue by more than `SCHEDULED_WAKE_GRACE_MS` (2 min) it is Done and holds the lane out. A parent with a busy subagent is Waiting too — but a stale subagent, or one whose live turn is stalled with no open work and no wake to come, no longer counts as busy (`subagentKeepsParentBusy`), so a dead child cannot bury a resting parent in **Working**.
+- **Lane ownership:** active Leads and Workstream Group members (and nested children/attached shells filed under any unarchived, unhidden Workstream Group member or effective Lead, including quiet settled/snoozed parents) are drawn outside their ungrouped lane so they never decide that lane's fold.
+  - `collectOwnedOutsideLaneIds`, `collectNestedOwnedByRoots`, `selectFocusQueueSlices`, `mergeNestedChildToRootParentMaps`, `resolveNestedRootParentId`, and `collectWorkGroupFocus` (`workLaneFocus.ts`, backed by `workGroupFolds`) are shared by the sidebar and the Notch desk (`NotchDeskFeed.tsx` / `notchFocusDesk.ts`), with Notch always applying Focus folding rules regardless of the sidebar's `workFoldBusyLanes` toggle.
+  - Lane-shape ownership (without `liveGroupRootIds`, decoupled from `workFoldBusyLanes`) is split from Focus-slice ownership (gated on `collectWorkGroupFocus(...).allSessionIds` and `activeLeadIds`), rescuing asking nested children of quiet or remote-nested parents via `rescuedNested` even when unrelated work folds their host lane.
+  - Active promoted subagent Leads stay top-level on the Leads shelf (including pinned+settled unsnoozed Leads; pinned+settled unsnoozed parents generally remain active in `isQuietParent` / SQL `parent_quiet` and `effectiveSessionFilingBuckets`), subagent/attached-shell flattening and filing inheritance stop at any effective Lead ancestor (`indexNestedSubagents` / `groupAttachedShellsByParentId` / `resolveNestedRootParentId` / `effectiveSessionFilingBuckets`, with attached CLIs inspecting their direct parent before walking `nestedToRoot`), settle/unsettle cascades (`listSubagentLinks`) stop at persisted Leads, and remote attached agent CLIs (`remote:<device>:<chat>`) hold their owning Workstream Group unfolded across all online machines (`parentSessions`, `busySubagentParentIds`, `crossRosterNestedToRoot`, and cross-machine `groupFocus`) when asking, overdue, stalled, or stale.
+- **Collapsed done counts:** the collapsed **Working** shelf header and collapsed Working Workstream Group headers show an inline `N done` count of top-level finished agent chats (clean finishes, stopped, ended — excluding failed, missed wakes, nested rows, and plain shells); ungrouped lanes in the **Working** shelf header also exclude deferred busy-launcher helpers (via `countDoneAgentSessions`), while collapsed Working Workstream Group headers count non-failed/non-needs-you/non-working/non-waiting members without the lane-level `deferredToBusyLauncher` check.
+- **Return-float:** lanes and Workstream Groups returning from the **Working** shelf float to the top of the active tier, newest return first (pins and the primary lane keep their fixed places above; lanes skip return-float in Manual sort, while Workstream Groups have no draggable manual order and always float unpinned returning groups).
 - Surfaces re-evaluate at the next deadline; nothing polls.
 
 ### Rows from other machines
@@ -128,7 +137,7 @@ headers, board, Focus grid, palette and iOS.
 - The list is the cross-machine union. It gets the unfiltered local roster, so a session never shows twice. Foreign lane keys are `<machineId>:<laneId>`.
 - Rows never name their machine; the hover card, the open chat's composer and the Start on picker do. A Devin or Cursor Cloud lane shows a cloud mark.
 - Every foreign row carries its `OpenProjectBinding`, and context actions pass it.
-- A dropped machine keeps its rows for the reconnect window (`applyReachability`, 45 s–2 min), then hides them until it reconnects. The open chat stays on screen. An asleep DAEX Cloud computer stays listed and readable; opening a row wakes it (`wakeRestingCloudMachine`).
+- A dropped machine keeps its rows for the reconnect window (`applyReachability`, 45 s–2 min), then hides them until it reconnects; a list left empty names the computer and offers Reconnect. The open chat stays on screen. An asleep DAEX Cloud computer stays listed and readable; opening a row wakes it (`wakeRestingCloudMachine`).
 - Union reads stop while the window is hidden: chats every 10 s, lanes every 30 s (each costs a git status on that machine).
 
 ### `SessionCard.tsx`
@@ -271,8 +280,9 @@ unacknowledged failures ranked ahead of `Done`). It is the normal Work grid
 with these differences:
 
 - `SessionListPane` reports the members (`onFocusQueueChange`), so grid and list agree. Other machines' chats come with their row's binding, not the remembered pin.
-- No Tools pane; each header offers **Open in full view**.
-- Tiles keep their place (`stableFocusOrder`); layout is saved per set of chats.
+- No Tools pane; each header offers **Open in full view**. A web or file link clicked in a chat opens that chat in full view with the page or file beside it. An issue opens as a dialog above the grid.
+- A send in this window counts as Working while the machine wakes or starts the turn. Focus follows the send even after its tile closes. A failed or cancelled send, a sign-in request, or a fresh session update returns control to the session status.
+- A picked chat keeps its split and editor mounted while the queue changes. Other chats fill the remaining slots in urgency order. A vacant slot can wait for the next arrival. Changing pages, resizing the grid or sending the picked chat back to Working lets the grid reflow.
 - Pages: capacity from the measured grid box, one to `MAX_WORK_GRID_TILES`; **Chats per page** (`interfacePreferences.focusGridMaxChats`) can only lower it. Only the page on screen is mounted.
 
 ## Grid mode
@@ -379,10 +389,31 @@ uses it too.
 
 ## Context menu: `SessionContextMenu.tsx`
 
-Groups: **Name & status** (Rename, Generate title / lane name / status line /
-all three), **Lifecycle** (stop, snooze/wake, settle/un-settle), **Go to**,
-**Copy**, **Hand off…** (Local, Another machine, Auto handoff…), then the
-destructive block.
+Compact 8–10 top-level rows with at most two submenu levels.
+- **Lead:** **Customize Lead…**, **Name & status ▸** (Rename, Set tag, Generate…),
+  **Pin** (+ grid toggle), then **Lead ▸** (Save as Scout…, Demote to chat),
+  **Lane ▸** (Go to lane + lane actions/Open in/Copy/Color), **Organize ▸**
+  (Change status, Workstream group, Notifications), **Session ▸** (Hand off section,
+  Fallback chain…, Pop out, Open in web, Copy ▸, Restart), then **Delete Lead…**.
+- **Normal chat / CLI / shell:** **Name & status ▸** (plain Rename for CLI/shell),
+  **Pin**, **Promote to Lead** (live chats), then **Change status ▸**,
+  **Workstream group ▸**, **Lane ▸** (top-level), **Notifications ▸**,
+  **Session ▸** (Hand off section, Fallback chain…, parent reporting, Pop out,
+  Open in web, Copy ▸, Archive / Restart), then the destructive block.
+
+The **Lane ▸** submenu and foreign lane headers share the same actions for
+the selected checkout. **Pin lane** affects the lane, while **Pin** in the
+parent menu affects the thread. Color usage, emoji changes and branch renames
+follow the lane's machine and checkout, even when another computer owns the
+active tab. Cloud computer removal and lane deletion appear together at the
+bottom. **Share ▸** keeps sharing controls together as the list loads.
+An offline checkout keeps its web and copy actions available and labels
+commands that require a connection **Offline**. A sleeping Cloud computer
+has its own wake and account actions.
+
+Hovering an enabled menu row moves keyboard focus to it unless an editor is
+active. Escape dismisses the emoji picker first. The next Escape closes the
+current menu level.
 
 **Change status** offers Working, Needs you, Done, snooze presets and
 Unsettle / Keep active. Columns call `session.moveOnBoard` through

@@ -59,10 +59,14 @@ const OPENCODE_JEV_URLS = [
   "https://opencode.ai/inference/systemone/v1/systemone",
   "https://opencode.ai/zen/v1/systemone",
 ] as const;
-/** OpenCode's free Jev: no key needed, a daily allowance per network. */
+/**
+ * OpenCode's free Jev: no key needed, a daily allowance per network. Probed
+ * live 2026-12-24: the free tier serves only 1.13. `jev-1.14-free` and
+ * `jev-1.16-free` answer 400 "Model is unavailable".
+ */
 const FREE_MODEL = "jev-1.13-free";
-/** Paid Jev on the user's own OpenCode Zen balance (opt-in). */
-const ZEN_CREDIT_MODEL = "jev-1.13";
+/** Paid Jev on the user's own OpenCode Zen balance (opt-in). Same probe: paid Zen serves 1.16 (401 without a key, not 400). */
+const ZEN_CREDIT_MODEL = "jev-1.16";
 /** The ADE bonus: the account directory forwards to Jev with ADE's key, capped per account per day. */
 const BONUS_PATH = "/jev/systemone";
 /** Falling through to the next route needs at least this much of the call's time left. */

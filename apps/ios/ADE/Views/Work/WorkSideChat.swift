@@ -456,6 +456,10 @@ struct WorkSideChatPanel: View {
   let crossProjectContext: WorkChatCrossProjectContext?
   let lanes: [LaneSummary]
   let isLive: Bool
+  /// The cloud computers the side chat borrowed: ending it deletes them too.
+  let borrowedComputers: @MainActor () -> [CloudServerInstance]
+  /// The cloud computer both chats run on; nil on a person's own machine.
+  var cloudMachineKey: String?
   /// Ends the side chat on its machine. Throws the brain's error.
   let onEnd: @MainActor () async throws -> Void
   /// Answers the continue-or-fresh choice. Throws the brain's error.
@@ -572,7 +576,8 @@ struct WorkSideChatPanel: View {
         Text("This side chat is \(workSideChatBehindLabel(turnsBehind) ?? "behind") the main chat.")
           .font(.subheadline.weight(.semibold))
           .foregroundStyle(ADEColor.textPrimary)
-        Text("Start fresh to give it the latest turns. That ends the old side chat.")
+        Text(["Start fresh to give it the latest turns. That ends the old side chat.", cloudBorrowedDeleteSentence(borrowedComputers(), subject: .sideChat)]
+          .compactMap { $0 }.joined(separator: " "))
           .font(.footnote)
           .foregroundStyle(ADEColor.textSecondary)
       }
@@ -638,7 +643,6 @@ struct WorkSideChatPanel: View {
         initialOpeningPrompt: nil,
         initialSession: summary.map { workSideChatStubSession(summary: $0, mainSession: mainSession) },
         initialChatSummary: summary,
-        transitionNamespace: nil,
         isLive: isLive,
         navigationChrome: .embedded,
         showsLaneActions: false,
@@ -681,6 +685,9 @@ struct WorkSideChatPanel: View {
       .frame(maxWidth: .infinity, alignment: .leading)
       .accessibilityElement(children: .combine)
       .accessibilityAddTraits(.isHeader)
+      if case .open(let sideSessionId, _) = state {
+        CloudLaneHeaderStateButton(fleetKey: cloudMachineKey, chatId: sideSessionId, borrowedOnly: true)
+      }
       if ending {
         ProgressView()
           .frame(width: 44, height: 44)
@@ -689,17 +696,20 @@ struct WorkSideChatPanel: View {
           Button("End") { endDialogPresented = true }
             .font(.footnote.weight(.semibold))
             .foregroundStyle(ADEColor.textSecondary)
-            .confirmationDialog(
+            .alert(
               "End the side chat?",
-              isPresented: $endDialogPresented,
-              titleVisibility: .visible
+              isPresented: $endDialogPresented
             ) {
               Button("End side chat", role: .destructive) {
                 Task { await end() }
               }
               Button("Cancel", role: .cancel) {}
             } message: {
-              Text("It is deleted for good. You can start a new one from the chat's actions.")
+              Text(cloudPrependingBorrowedDelete(
+                borrowedComputers(),
+                subject: .sideChat,
+                to: "The side chat is deleted for good. You can start a new one from the chat's actions."
+              ))
             }
             .accessibilityIdentifier("Work.SideChat.End")
         }
@@ -752,7 +762,7 @@ struct WorkSideChatPanel: View {
 
 // MARK: - Main chat side
 
-extension WorkSessionDestinationView {
+extension WorkSessionDestinationContent {
   /// This destination is the side chat itself, inside its main chat's panel.
   var isSideChatSurface: Bool {
     sideChatParentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
@@ -894,6 +904,13 @@ extension WorkSessionDestinationView {
     }
   }
 
+  private var shownSideSessionId: String? {
+    switch sideChatPanelState {
+    case .open(let sideId, _), .choice(let sideId, _, _): return sideId
+    default: return nil
+    }
+  }
+
   /// The panel the sheet presents.
   @MainActor
   var sideChatPanel: some View {
@@ -905,12 +922,12 @@ extension WorkSessionDestinationView {
       crossProjectContext: crossProjectContext,
       lanes: lanes,
       isLive: isLive,
+      borrowedComputers: {
+        syncService.cloudBorrowedInstances(deletingChats: Set([shownSideSessionId].compactMap { $0 }))
+      },
+      cloudMachineKey: sessionCloudMachineKey,
       onEnd: {
-        let shownSideSessionId: String? = {
-          if case .open(let sideId, _) = sideChatPanelState { return sideId }
-          if case .choice(let sideId, _, _) = sideChatPanelState { return sideId }
-          return nil
-        }()
+        let shownSideSessionId = shownSideSessionId
         try await syncService.endSideChat(mainSessionId: sessionId, expectedSideSessionId: shownSideSessionId)
         // A summary read that started before End still names the side chat.
         chatSummaryRefreshGeneration &+= 1

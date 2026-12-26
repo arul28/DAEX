@@ -16,8 +16,6 @@ let workChatFollowEndTolerance: CGFloat = 24
 /// of the latch, so letting them feed back into it is how a single re-measure
 /// turned into a follow flip in the old machinery.
 enum WorkChatFollowEvent: Equatable {
-  /// A new session, or the same session re-seeded. Opens following.
-  case reset
   /// The reader's finger went down on the transcript.
   case userScrollBegin
   /// The interaction the reader started has come fully to rest — the end of
@@ -33,6 +31,9 @@ enum WorkChatFollowEvent: Equatable {
   case jumpToLatest
   /// The reader jumped to an earlier message (e.g. tapping a reply-to indicator).
   case jumpToRow
+  /// More came in while the app was away than fits on one screen: the reader
+  /// stays on the last message they saw.
+  case missedMoreThanAScreen
 }
 
 /// The whole of the transcript's scroll authority.
@@ -64,9 +65,6 @@ func workChatFollowLatch(
 ) -> WorkChatFollowState {
   var next = state
   switch event {
-  case .reset:
-    next.following = true
-    next.inUserSession = false
   case .userScrollBegin:
     // Touching the transcript stops the follow immediately, before the first
     // scroll frame: the reader is about to move it, and a pin racing that
@@ -92,7 +90,7 @@ func workChatFollowLatch(
   case .jumpToLatest:
     next.following = true
     next.inUserSession = false
-  case .jumpToRow:
+  case .jumpToRow, .missedMoreThanAScreen:
     next.following = false
     next.inUserSession = false
   }

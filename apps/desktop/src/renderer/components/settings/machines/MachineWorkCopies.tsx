@@ -10,6 +10,7 @@ import { arePathsEqual } from "../../../lib/pathUtils";
 import { showToast } from "../../app/toast/toastStore";
 import { confirmDialog } from "../../ui/dialog/confirm";
 import { plainErrorText } from "../../../lib/plainError";
+import { SettingsMoreRow } from "../primitives";
 import { BRAND } from "../../../../shared/brand";
 
 /**
@@ -55,7 +56,7 @@ export function MachineWorkCopies({
 
   const remove = async (copy: RemoteWorkCopyListing) => {
     const ok = await confirmDialog({
-      title: `Delete the work copy for a chat on ${copy.machineName ?? "another machine"}?`,
+      title: `Delete the work copy for a chat on ${copy.machineName ?? "another computer"}?`,
       message: "Its folder, installed packages and build output are deleted here. Pushed work is safe; anything not pushed from this copy is lost. The chat makes a new copy the next time it runs a command here.",
       confirmLabel: "Delete",
       destructive: true,
@@ -75,8 +76,7 @@ export function MachineWorkCopies({
   };
 
   return (
-    <section className="ade-mx-group">
-      <h2 className="kit-eyebrow ade-mx-group-title">Work from other machines</h2>
+    <SettingsMoreRow title="Work from other computers" value={copies.length === 1 ? "1 copy" : `${copies.length} copies`}>
       <div className="ade-mx-group-rows">
         {copies.map((copy) => {
           const unreachable = pinForCopy(pin, copy, isThisMachine) === "unreachable";
@@ -85,7 +85,7 @@ export function MachineWorkCopies({
             <span className="ade-mx-srow-icon" aria-hidden><GitBranch size={14} /></span>
             <span className="ade-mx-srow-text">
               <span className="ade-mx-srow-title">
-                {copy.machineName ? `Chat on ${copy.machineName}` : "Chat on another machine"}
+                {copy.machineName ? `Chat on ${copy.machineName}` : "Chat on another computer"}
                 {copy.branch ? ` · ${copy.branch}` : ""}
               </span>
               <span className="ade-mx-srow-value">
@@ -115,7 +115,7 @@ export function MachineWorkCopies({
           );
         })}
       </div>
-    </section>
+    </SettingsMoreRow>
   );
 }
 

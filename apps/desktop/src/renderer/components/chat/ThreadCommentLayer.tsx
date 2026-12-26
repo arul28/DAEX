@@ -1,5 +1,5 @@
-import { useOnSurfaceHidden } from "../../lib/parkedSurface";
-import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { isInParkedSurface, observeSurfaceUnparked, useOnSurfaceHidden } from "../../lib/parkedSurface";
+import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { POPOVER_SURFACE_CLASS } from "../ui/paneMenuTokens";
 import { createPortal } from "react-dom";
 import { ChatTeardropText } from "@phosphor-icons/react";
@@ -21,33 +21,17 @@ import {
   resolveThreadCommentRange,
   resolveThreadMediaElement,
   threadMediaBox,
+  type CollapsedText,
 } from "./threadCommentAnchors";
 import { ThreadMediaActions } from "./ThreadMediaActions";
-import {
-  ThreadCommentEditor,
-  ThreadCommentListItem,
-  threadCommentError,
-  threadCommentErrorText,
-  type ThreadCommentError,
-  useThreadCommentActions,
-} from "./ThreadCommentControls";
-import { shouldHoldThreadCommentOnDevice } from "../../state/cloudSavedChatsSync";
-import {
-  addLocalThreadComment,
-  captureThreadCommentBaseline,
-  refreshThreadComments,
-  threadCommentListLoaded,
-  trackThreadCommentSave,
-  THREAD_COMMENT_FOCUS_EVENT,
-  threadCommentsApi,
-  discardUnsavedDraftBody,
-  holdThreadCommentOnDevice,
-  keepUnsavedDraftBody,
-  readUnsavedDraftBody,
-  unsavedDraftKey,
-} from "./threadCommentsStore";
+import { MarginCard } from "./MarginCard";
+import { ThreadCommentEditor, ThreadCommentListItem, useThreadCommentActions } from "./ThreadCommentControls";
+import { discardUnsavedDraftBody, keepUnsavedDraftBody, readUnsavedDraftBody, unsavedDraftKey } from "./threadCommentDrafts";
+import { threadCommentError, type ThreadCommentError } from "./threadCommentErrors";
+import { threadCommentKey } from "./threadCommentsState";
+import { THREAD_COMMENT_FOCUS_EVENT } from "./threadCommentsStore";
+import { createThreadComment, threadCommentsApi } from "./threadCommentsSync";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
-import { withChatPin } from "./chatMachinePin";
 import { BRAND } from "../../../shared/brand";
 
 const HIGHLIGHT_PENDING = "ade-thread-comment";
@@ -57,6 +41,8 @@ const HIGHLIGHT_ACTIVE = "ade-thread-comment-active";
 const MIN_MARGIN_PX = 196;
 const CARD_GAP_PX = 8;
 const POPOVER_WIDTH_PX = 300;
+const GEOMETRY_THROTTLE_MS = 150;
+const EMPTY_CARD_LAYOUT: Array<{ comment: ChatThreadComment; top: number }> = [];
 
 type Draft = {
   /** The chat the box was opened in. */
@@ -100,6 +86,101 @@ function messageElement(root: HTMLElement, messageKey: string): HTMLElement | nu
     if (el.dataset.threadCommentKey === messageKey) return el;
   }
   return null;
+}
+
+function buildMessageElementIndex(root: HTMLElement): Map<string, HTMLElement> {
+  const index = new Map<string, HTMLElement>();
+  for (const el of root.querySelectorAll<HTMLElement>(THREAD_COMMENT_MESSAGE_SELECTOR)) {
+    const key = el.dataset.threadCommentKey;
+    if (key && !index.has(key)) index.set(key, el);
+  }
+  return index;
+}
+
+function messageElementForResolvedEntry(entry: Resolved): HTMLElement | null {
+  const anchorNode = entry.media?.box ?? entry.range.endContainer;
+  if (!anchorNode.isConnected) return null;
+  const el = anchorNode instanceof HTMLElement ? anchorNode : anchorNode.parentElement;
+  return el?.closest<HTMLElement>(THREAD_COMMENT_MESSAGE_SELECTOR) ?? null;
+}
+
+function findLowestCommentedMessage(resolved: readonly Resolved[]): HTMLElement | null {
+  let lowest: HTMLElement | null = null;
+  for (const entry of resolved) {
+    const msg = messageElementForResolvedEntry(entry);
+    if (!msg) return null;
+    if (!lowest) {
+      lowest = msg;
+    } else if (
+      lowest !== msg
+      && (lowest.compareDocumentPosition(msg) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0
+    ) {
+      lowest = msg;
+    }
+  }
+  return lowest;
+}
+
+function areMutationsStrictlyAfterElement(
+  records: readonly MutationRecord[],
+  boundary: HTMLElement,
+): boolean {
+  if (!boundary.isConnected) return false;
+  for (let i = 0; i < records.length; i += 1) {
+    const target = records[i].target;
+    if (!target.isConnected) return false;
+    if (target === boundary || boundary.contains(target)) return false;
+    if ((boundary.compareDocumentPosition(target) & Node.DOCUMENT_POSITION_FOLLOWING) === 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Checks whether any mutation could mount or populate an unresolved comment's
+ * message row. Prevents streaming tail updates from running `resolveAll()` on
+ * every chunk just because an older commented message is scrolled off-screen.
+ */
+function mutationsAffectUnresolvedMessages(
+  records: readonly MutationRecord[],
+  unresolvedKeys: ReadonlySet<string>,
+): boolean {
+  if (unresolvedKeys.size === 0) return false;
+  for (let i = 0; i < records.length; i += 1) {
+    const rec = records[i]!;
+    const targetEl = rec.target instanceof HTMLElement ? rec.target : rec.target.parentElement;
+    const hostMessage = targetEl?.closest<HTMLElement>(THREAD_COMMENT_MESSAGE_SELECTOR);
+    if (hostMessage) {
+      const key = hostMessage.dataset.threadCommentKey;
+      if (key && unresolvedKeys.has(key)) return true;
+      continue;
+    }
+    for (let j = 0; j < rec.addedNodes.length; j += 1) {
+      const added = rec.addedNodes[j];
+      if (!(added instanceof HTMLElement)) continue;
+      const directKey = added.dataset.threadCommentKey;
+      if (directKey && unresolvedKeys.has(directKey)) return true;
+      const nested = added.querySelectorAll<HTMLElement>(THREAD_COMMENT_MESSAGE_SELECTOR);
+      for (let k = 0; k < nested.length; k += 1) {
+        const nestedKey = nested[k]!.dataset.threadCommentKey;
+        if (nestedKey && unresolvedKeys.has(nestedKey)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function sameCardLayout(
+  prev: ReadonlyArray<{ comment: ChatThreadComment; top: number }>,
+  next: ReadonlyArray<{ comment: ChatThreadComment; top: number }>,
+): boolean {
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i += 1) {
+    if (prev[i].comment !== next[i].comment) return false;
+    if (Math.abs(prev[i].top - next[i].top) >= 0.5) return false;
+  }
+  return true;
 }
 
 /** Height of a fresh comment box or an open comment, for placing it before it renders. */
@@ -175,14 +256,16 @@ export function ThreadCommentLayer({
   // What the open box holds right now, kept when the box closes because the user left.
   const draftBodyRef = useRef("");
   const [draftError, setDraftError] = useState<ThreadCommentError | null>(null);
-  const [openCommentId, setOpenCommentId] = useState<string | null>(null);
-  const { editingId, stopEditing } = actions;
+  // By `threadCommentKey`, so what is open stays open when the host saves it.
+  const [openCommentKey, setOpenCommentKey] = useState<string | null>(null);
+  const [openPopoverPos, setOpenPopoverPos] = useState<{ left: number; top: number } | null>(null);
+  const { editingKey, stopEditing } = actions;
   const [resolved, setResolved] = useState<Resolved[]>([]);
   const [geometryTick, setGeometryTick] = useState(0);
   const [marginWidth, setMarginWidth] = useState(0);
   const [rowButton, setRowButton] = useState<{ row: HTMLTableRowElement; rect: DOMRect } | null>(null);
-  const cardHeightsRef = useRef(new Map<string, number>());
-  const [cardHeightsVersion, setCardHeightsVersion] = useState(0);
+  const [cardHeights, setCardHeights] = useState<Readonly<Record<string, number>>>({});
+  const [cardLayout, setCardLayout] = useState<Array<{ comment: ChatThreadComment; top: number }>>(EMPTY_CARD_LAYOUT);
 
   const marginMode = marginWidth >= MIN_MARGIN_PX;
   const marginModeRef = useRef(marginMode);
@@ -212,7 +295,7 @@ export function ThreadCommentLayer({
     closeDraftKeepingText();
     const body = next.body ?? readUnsavedDraftBody(next);
     draftBodyRef.current = body ?? "";
-    setOpenCommentId(null);
+    setOpenCommentKey(null);
     setDraft(body ? { ...next, body } : next);
   }, [closeDraftKeepingText]);
 
@@ -229,7 +312,7 @@ export function ThreadCommentLayer({
   // the pane going away, closes it; typed text is kept for later.
   const closeAll = useCallback(() => {
     closeDraftKeepingText();
-    setOpenCommentId(null);
+    setOpenCommentKey(null);
     setRowButton(null);
     stopEditing();
   }, [closeDraftKeepingText, stopEditing]);
@@ -237,12 +320,14 @@ export function ThreadCommentLayer({
   // Cleanup only: it runs when the chat or machine changes, and on unmount.
   useEffect(() => () => closeAll(), [closeAll, pinKey, sessionId]);
   // So does its surface parking (another app tab or project tab on screen).
-  useOnSurfaceHidden(rootRef, Boolean(draft || openCommentId || editingId), closeAll);
+  useOnSurfaceHidden(rootRef, Boolean(draft || openCommentKey || editingKey), closeAll);
 
   // ── Find every comment's text again ──
   const resolvedRef = useRef<Resolved[]>([]);
+  const unresolvedKeysRef = useRef<Set<string>>(new Set());
   const resolveAll = useCallback(() => {
     if (commentsRef.current.length === 0) {
+      unresolvedKeysRef.current = new Set();
       if (resolvedRef.current.length > 0) {
         resolvedRef.current = [];
         setResolved([]);
@@ -251,27 +336,36 @@ export function ThreadCommentLayer({
     }
     const root = rootRef.current;
     if (!root) return;
-    const previous = new Map(resolvedRef.current.map((entry) => [entry.comment.id, entry]));
+    const previous = new Map(resolvedRef.current.map((entry) => [threadCommentKey(entry.comment), entry]));
     const next: Resolved[] = [];
+    const nextUnresolvedKeys = new Set<string>();
     let changed = resolvedRef.current.length !== commentsRef.current.length;
+    let messageIndex: Map<string, HTMLElement> | null = null;
+    const collapsedCache = new Map<HTMLElement, CollapsedText>();
+    const lookupMessage = (messageKey: string): HTMLElement | null => {
+      if (!messageIndex) messageIndex = buildMessageElementIndex(root);
+      return messageIndex.get(messageKey) ?? null;
+    };
     for (const comment of commentsRef.current) {
-      const message = messageElement(root, comment.messageKey);
-      if (!message) {
-        if (previous.has(comment.id)) changed = true;
-        continue;
-      }
+      const keptEntry = previous.get(threadCommentKey(comment));
       if (comment.anchor.kind === "media") {
+        const message = lookupMessage(comment.messageKey);
+        if (!message) {
+          nextUnresolvedKeys.add(comment.messageKey);
+          if (keptEntry) changed = true;
+          continue;
+        }
         // Media loads late and swaps its placeholder for the picture, so look
         // it up every time (a few elements); keep the old range while the box is the same.
         const element = resolveThreadMediaElement(message, comment.anchor);
         const box = element ? threadMediaBox(element) : null;
-        const kept = previous.get(comment.id);
         if (!element || !box) {
-          if (kept) changed = true;
+          nextUnresolvedKeys.add(comment.messageKey);
+          if (keptEntry) changed = true;
           continue;
         }
-        if (kept?.media?.box === box && kept.media.element === element) {
-          next.push(kept.comment === comment ? kept : { ...kept, comment });
+        if (keptEntry?.media?.box === box && keptEntry.media.element === element) {
+          next.push(keptEntry.comment === comment ? keptEntry : { ...keptEntry, comment });
           continue;
         }
         changed = true;
@@ -279,19 +373,40 @@ export function ThreadCommentLayer({
         continue;
       }
       // A finished reply does not change, so a range whose nodes are still
-      // in it is still right. Only rows that remounted are searched again —
-      // which keeps a streaming reply elsewhere from re-scanning every frame.
-      const kept = previous.get(comment.id)?.range;
-      const range = kept && kept.startContainer.isConnected && kept.endContainer.isConnected && message.contains(kept.startContainer)
-        ? kept
-        : resolveThreadCommentRange(message, comment.anchor);
+      // connected inside its message is still right. Avoid even querying the
+      // DOM for all messages when the kept range is still attached.
+      const kept = keptEntry?.range;
+      if (
+        kept
+        && kept.startContainer.isConnected
+        && kept.endContainer.isConnected
+        && root.contains(kept.startContainer)
+      ) {
+        const startEl = kept.startContainer instanceof HTMLElement
+          ? kept.startContainer
+          : kept.startContainer.parentElement;
+        const msgEl = startEl?.closest<HTMLElement>(THREAD_COMMENT_MESSAGE_SELECTOR);
+        if (msgEl && msgEl.dataset.threadCommentKey === comment.messageKey) {
+          next.push(keptEntry!.comment === comment ? keptEntry! : { comment, range: kept });
+          continue;
+        }
+      }
+      const message = lookupMessage(comment.messageKey);
+      if (!message) {
+        nextUnresolvedKeys.add(comment.messageKey);
+        if (keptEntry) changed = true;
+        continue;
+      }
+      const range = resolveThreadCommentRange(message, comment.anchor, collapsedCache);
       if (!range) {
+        nextUnresolvedKeys.add(comment.messageKey);
         if (kept) changed = true;
         continue;
       }
       if (range !== kept) changed = true;
       next.push({ comment, range });
     }
+    unresolvedKeysRef.current = nextUnresolvedKeys;
     if (!changed && next.every((entry, index) => entry.comment === resolvedRef.current[index]?.comment)) return;
     resolvedRef.current = next;
     setResolved(next);
@@ -302,29 +417,82 @@ export function ThreadCommentLayer({
   }, [comments, layoutVersion, resolveAll]);
 
   // Rows mount late (virtualization, history paging, markdown that renders a
-  // frame after the row). Watch the column and look again, at most once a frame.
+  // frame after the row). Watch the column and look again, ignoring mutations
+  // strictly after the lowest commented message and throttling margin-card
+  // geometry re-reads during active streaming.
   useEffect(() => {
     const content = contentRef.current;
     if (!content || !comments.length) return undefined;
     let frame = 0;
-    const schedule = () => {
+    let geometryTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastGeometryTickAt = 0;
+    let lastObservedWidth = content.clientWidth;
+
+    const bumpGeometryThrottled = (immediate: boolean) => {
+      if (!marginModeRef.current || !resolvedRef.current.length) return;
+      const now = performance.now();
+      const elapsed = now - lastGeometryTickAt;
+      if (immediate || elapsed >= GEOMETRY_THROTTLE_MS) {
+        if (geometryTimer != null) {
+          clearTimeout(geometryTimer);
+          geometryTimer = null;
+        }
+        lastGeometryTickAt = now;
+        setGeometryTick((tick) => tick + 1);
+        return;
+      }
+      if (geometryTimer != null) return;
+      geometryTimer = setTimeout(() => {
+        geometryTimer = null;
+        lastGeometryTickAt = performance.now();
+        if (marginModeRef.current && resolvedRef.current.length) {
+          setGeometryTick((tick) => tick + 1);
+        }
+      }, GEOMETRY_THROTTLE_MS - elapsed);
+    };
+
+    const schedule = (immediateGeometry: boolean) => {
       if (frame) return;
       frame = requestAnimationFrame(() => {
         frame = 0;
         resolveAll();
         // Only margin cards read geometry; without them a streaming reply
         // elsewhere must not force a layout read every frame.
-        if (marginModeRef.current && resolvedRef.current.length) setGeometryTick((tick) => tick + 1);
+        bumpGeometryThrottled(immediateGeometry);
       });
     };
-    const mutations = new MutationObserver(schedule);
+
+    const mutations = new MutationObserver((records) => {
+      if (isInParkedSurface(content)) return;
+      // Ignore streaming tail mutations when they cannot mount/populate an
+      // unresolved comment row AND sit strictly below the lowest mounted comment.
+      const affectsUnresolved = mutationsAffectUnresolvedMessages(records, unresolvedKeysRef.current);
+      if (!affectsUnresolved) {
+        if (resolvedRef.current.length === 0) return;
+        const lowest = findLowestCommentedMessage(resolvedRef.current);
+        if (lowest && areMutationsStrictlyAfterElement(records, lowest)) {
+          return;
+        }
+      }
+      schedule(false);
+    });
     mutations.observe(content, { childList: true, subtree: true });
-    const resize = new ResizeObserver(schedule);
+    const resize = new ResizeObserver((entries) => {
+      if (isInParkedSurface(content)) return;
+      const nextWidth = entries[entries.length - 1]?.contentRect.width ?? content.clientWidth;
+      const widthChanged = Math.abs(nextWidth - lastObservedWidth) >= 0.5;
+      lastObservedWidth = nextWidth;
+      schedule(widthChanged);
+    });
     resize.observe(content);
+    // What changed while the chat was parked was skipped above: look once on return.
+    const stopUnparked = observeSurfaceUnparked(content, () => schedule(true));
     return () => {
       mutations.disconnect();
       resize.disconnect();
+      stopUnparked();
       if (frame) cancelAnimationFrame(frame);
+      if (geometryTimer != null) clearTimeout(geometryTimer);
     };
   }, [comments.length, contentRef, resolveAll]);
 
@@ -339,35 +507,40 @@ export function ThreadCommentLayer({
     const content = contentRef.current;
     if (!scroll || !content) return undefined;
     const measure = () => {
+      if (isInParkedSurface(scroll) || isInParkedSurface(content)) return;
       const scrollRect = scroll.getBoundingClientRect();
+      if (scrollRect.width === 0) return;
       const contentRect = content.getBoundingClientRect();
       // Leave room for the scrollbar and a little air on both sides.
       setMarginWidth(Math.max(0, Math.floor((scrollRect.right - contentRect.right) / cssZoomOf(content) - 28)));
     };
     measure();
+    const stopUnparked = observeSurfaceUnparked(content, measure);
     // jsdom has no ResizeObserver; the margin is measured once above.
-    if (typeof ResizeObserver === "undefined") return undefined;
-    const observer = new ResizeObserver(measure);
-    observer.observe(scroll);
-    observer.observe(content);
-    return () => observer.disconnect();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    observer?.observe(scroll);
+    observer?.observe(content);
+    return () => {
+      observer?.disconnect();
+      stopUnparked();
+    };
   }, [contentRef, hasComments, scrollRef]);
 
   // ── Paint highlights ──
   const layerId = useId();
   useEffect(() => {
-    const active = openCommentId ?? editingId;
+    const active = openCommentKey ?? editingKey;
     // Highlights paint text only; images and videos get a ring below instead.
     const text = resolved.filter((entry) => !entry.media);
     publishLayerHighlights(layerId, {
-      [HIGHLIGHT_PENDING]: text.filter((entry) => entry.comment.includeInNextSend && entry.comment.id !== active).map((entry) => entry.range),
-      [HIGHLIGHT_HELD]: text.filter((entry) => !entry.comment.includeInNextSend && entry.comment.id !== active).map((entry) => entry.range),
+      [HIGHLIGHT_PENDING]: text.filter((entry) => entry.comment.includeInNextSend && threadCommentKey(entry.comment) !== active).map((entry) => entry.range),
+      [HIGHLIGHT_HELD]: text.filter((entry) => !entry.comment.includeInNextSend && threadCommentKey(entry.comment) !== active).map((entry) => entry.range),
       [HIGHLIGHT_ACTIVE]: [
-        ...text.filter((entry) => entry.comment.id === active).map((entry) => entry.range),
+        ...text.filter((entry) => threadCommentKey(entry.comment) === active).map((entry) => entry.range),
         ...(draft && !draft.mediaBox ? [draft.range] : []),
       ],
     });
-  }, [draft, editingId, layerId, openCommentId, resolved]);
+  }, [draft, editingKey, layerId, openCommentKey, resolved]);
 
   useEffect(() => () => publishLayerHighlights(layerId, null), [layerId]);
 
@@ -376,7 +549,7 @@ export function ThreadCommentLayer({
   // and a remounted row is found and ringed again on the next resolve.
   const ringedRef = useRef(new Set<HTMLElement>());
   useEffect(() => {
-    const active = openCommentId ?? editingId;
+    const active = openCommentKey ?? editingKey;
     const rank = { held: 0, pending: 1, active: 2 } as const;
     const states = new Map<HTMLElement, keyof typeof rank>();
     const mark = (box: HTMLElement, state: keyof typeof rank) => {
@@ -385,7 +558,7 @@ export function ThreadCommentLayer({
     };
     for (const entry of resolved) {
       if (!entry.media) continue;
-      mark(entry.media.box, entry.comment.id === active ? "active" : entry.comment.includeInNextSend ? "pending" : "held");
+      mark(entry.media.box, threadCommentKey(entry.comment) === active ? "active" : entry.comment.includeInNextSend ? "pending" : "held");
     }
     if (draft?.mediaBox) mark(draft.mediaBox, "active");
     for (const box of ringedRef.current) {
@@ -393,7 +566,7 @@ export function ThreadCommentLayer({
     }
     for (const [box, state] of states) box.setAttribute(MEDIA_STATE_ATTRIBUTE, state);
     ringedRef.current = new Set(states.keys());
-  }, [draft, editingId, openCommentId, resolved]);
+  }, [draft, editingKey, openCommentKey, resolved]);
 
   useEffect(() => () => {
     for (const box of ringedRef.current) box.removeAttribute(MEDIA_STATE_ATTRIBUTE);
@@ -405,13 +578,14 @@ export function ThreadCommentLayer({
     const root = rootRef.current;
     if (!root) return undefined;
     const onClick = (event: MouseEvent) => {
-      if (!resolved.length || event.button !== 0) return;
+      const currentResolved = resolvedRef.current;
+      if (!currentResolved.length || event.button !== 0) return;
       const selection = window.getSelection();
       if (selection && !selection.isCollapsed) return;
       const doc = document as Document & { caretRangeFromPoint?: (x: number, y: number) => Range | null };
       const caret = doc.caretRangeFromPoint?.(event.clientX, event.clientY);
       if (!caret) return;
-      const hit = resolved.find((entry) => {
+      const hit = currentResolved.find((entry) => {
         // A click on a picture opens it; its comment opens from the hover buttons or the card.
         if (entry.media) return false;
         try {
@@ -422,11 +596,11 @@ export function ThreadCommentLayer({
       });
       if (!hit) return;
       closeDraftKeepingText();
-      setOpenCommentId(hit.comment.id);
+      setOpenCommentKey(threadCommentKey(hit.comment));
     };
     root.addEventListener("click", onClick);
     return () => root.removeEventListener("click", onClick);
-  }, [closeDraftKeepingText, resolved, rootRef]);
+  }, [closeDraftKeepingText, rootRef]);
 
   // ── Table rows: a comment button at the row's right edge ──
   useEffect(() => {
@@ -497,7 +671,7 @@ export function ThreadCommentLayer({
       const target = range?.startContainer.parentElement ?? message;
       target?.scrollIntoView({ block: "center", behavior: "smooth" });
       closeDraftKeepingText();
-      setOpenCommentId(comment.id);
+      setOpenCommentKey(threadCommentKey(comment));
     };
     window.addEventListener(THREAD_COMMENT_FOCUS_EVENT, onFocus);
     return () => window.removeEventListener(THREAD_COMMENT_FOCUS_EVENT, onFocus);
@@ -505,78 +679,53 @@ export function ThreadCommentLayer({
 
   // Escape closes whatever is open.
   useEffect(() => {
-    if (!draft && !openCommentId) return undefined;
+    if (!draft && !openCommentKey) return undefined;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || editingId) return;
+      if (event.key !== "Escape" || editingKey) return;
       discardDraft();
-      setOpenCommentId(null);
+      setOpenCommentKey(null);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [discardDraft, draft, editingId, openCommentId]);
+  }, [discardDraft, draft, editingKey, openCommentKey]);
 
   // A comment that went with a send, or was deleted elsewhere, closes.
   useEffect(() => {
-    if (openCommentId && !comments.some((comment) => comment.id === openCommentId)) setOpenCommentId(null);
-    if (editingId && !comments.some((comment) => comment.id === editingId)) stopEditing();
-  }, [comments, editingId, openCommentId, stopEditing]);
+    const shown = new Set(comments.map(threadCommentKey));
+    if (openCommentKey && !shown.has(openCommentKey)) setOpenCommentKey(null);
+    if (editingKey && !shown.has(editingKey)) stopEditing();
+    setCardHeights((current) => {
+      const kept = Object.entries(current).filter(([key]) => shown.has(key));
+      return kept.length === Object.keys(current).length ? current : Object.fromEntries(kept);
+    });
+  }, [comments, editingKey, openCommentKey, stopEditing]);
 
-  const saveDraft = async (body: string) => {
+  const saveDraft = (body: string) => {
     if (!draft) return;
-    const api = threadCommentsApi();
-    if (!api) {
+    if (!threadCommentsApi()) {
       setDraftError({ text: `This version of ${BRAND.NAME} cannot save comments.`, connection: false });
       return;
     }
-    // The comment shows (highlight, margin card, send badge) the moment it is
-    // saved; the host's answer only confirms it. A failed save keeps the
-    // comment in the list, marked "Couldn't save." with Retry and Discard (and
-    // a "!" on the composer's comments button); it rides no send meanwhile.
-    const saving = draft;
-    const fields = {
-      messageKey: saving.messageKey,
-      messageExcerpt: saving.messageExcerpt,
-      anchor: saving.anchor,
-      body,
-    };
-    // The chat's ADE Cloud computer rests (or is currently offline/saved): the
-    // comment stays on this device until a send carries it, so writing it never
-    // wakes the computer prematurely.
-    if (shouldHoldThreadCommentOnDevice(machineRests, pin)) {
-      try {
-        holdThreadCommentOnDevice(sessionId, fields);
-        discardDraft();
-      } catch (error) {
-        setDraftError(threadCommentError(error));
-      }
-      return;
+    const { messageKey, messageExcerpt, anchor } = draft;
+    try {
+      createThreadComment(sessionId, { messageKey, messageExcerpt, anchor, body }, { pin, machineRests });
+      discardDraft();
+    } catch (error) {
+      setDraftError(threadCommentError(error));
     }
-    const loaded = threadCommentListLoaded(sessionId);
-    const settle = addLocalThreadComment(sessionId, fields);
-    discardDraft();
-    // Tracked until the host answers: a send made meanwhile waits for it, so
-    // the comment reaches the host before the message does.
-    await trackThreadCommentSave(sessionId, settle.localId, async () => {
-      try {
-        // The client id names this comment on the host, so a retry or a
-        // discard after a lost answer finds it. An older host drops the id;
-        // for it, read the list first when it never loaded, so a retry can
-        // tell the saved copy from an older identical comment.
-        if (!loaded) {
-          await refreshThreadComments(sessionId, pin ?? null);
-          captureThreadCommentBaseline(sessionId, settle.localId);
-        }
-        settle(await withChatPin(pin ?? null, (chatPin) => api.create({ sessionId, ...fields, clientId: settle.clientId }, chatPin)));
-      } catch (error) {
-        settle(null, threadCommentErrorText(error));
-      }
-    });
   };
 
   // ── Margin card layout: each card at its anchor's height, pushed down past the one above ──
-  const cardLayout = useMemo(() => {
+  // Read DOM geometry in `useLayoutEffect` (after commit, before paint) rather
+  // than inside render (`useMemo`) so React commits never force synchronous
+  // layout mid-render, and skip state updates when positions did not move.
+  useLayoutEffect(() => {
     const content = contentRef.current;
-    if (!marginMode || !content || !resolved.length) return [];
+    if (!marginMode || !content || !resolved.length) {
+      setCardLayout((prev) => (prev.length === 0 ? prev : EMPTY_CARD_LAYOUT));
+      return;
+    }
+    if (isInParkedSurface(content)) return;
     const contentTop = content.getBoundingClientRect().top;
     const zoom = cssZoomOf(content);
     const placed: Array<{ comment: ChatThreadComment; top: number }> = [];
@@ -587,24 +736,24 @@ export function ThreadCommentLayer({
     for (const entry of sorted) {
       const top = Math.max(entry.anchorTop - 4, floor);
       placed.push({ comment: entry.comment, top });
-      floor = top + (cardHeightsRef.current.get(entry.comment.id) ?? 64) + CARD_GAP_PX;
+      floor = top + (cardHeights[threadCommentKey(entry.comment)] ?? 64) + CARD_GAP_PX;
     }
-    return placed;
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- geometry re-reads on these ticks
-  }, [cardHeightsVersion, contentRef, geometryTick, marginMode, resolved]);
+    setCardLayout((prev) => (sameCardLayout(prev, placed) ? prev : placed));
+  }, [cardHeights, contentRef, geometryTick, marginMode, resolved]);
 
-  const measureCard = useCallback((commentId: string, el: HTMLElement | null) => {
-    if (!el) return;
-    const height = el.offsetHeight;
-    if (cardHeightsRef.current.get(commentId) !== height) {
-      cardHeightsRef.current.set(commentId, height);
-      setCardHeightsVersion((version) => version + 1);
-    }
-  }, []);
-
-  const openComment = openCommentId ? comments.find((comment) => comment.id === openCommentId) ?? null : null;
-  const openRange = openComment ? resolved.find((entry) => entry.comment.id === openComment.id)?.range ?? null : null;
+  const openComment = openCommentKey ? comments.find((comment) => threadCommentKey(comment) === openCommentKey) ?? null : null;
+  const openRange = openComment ? resolved.find((entry) => threadCommentKey(entry.comment) === openCommentKey)?.range ?? null : null;
   const content = contentRef.current;
+
+  // Measure the narrow-thread popover anchor after commit instead of during render.
+  useLayoutEffect(() => {
+    if (marginMode || !openComment || !openRange) {
+      setOpenPopoverPos(null);
+      return;
+    }
+    const next = placeNear(openRange.getBoundingClientRect(), "below");
+    setOpenPopoverPos((prev) => (prev && prev.left === next.left && prev.top === next.top ? prev : next));
+  }, [geometryTick, marginMode, openComment, openRange]);
 
   return (
     <>
@@ -613,29 +762,20 @@ export function ThreadCommentLayer({
         ? createPortal(
           <div aria-label="Comments" className="pointer-events-none absolute inset-y-0 left-full" style={{ width: Math.min(marginWidth, 280) }}>
             {cardLayout.map(({ comment, top }) => {
-              const active = comment.id === openCommentId || comment.id === editingId;
+              const key = threadCommentKey(comment);
               return (
-                <div
-                  key={comment.id}
-                  ref={(el) => measureCard(comment.id, el)}
-                  data-thread-comment-ignore=""
-                  data-testid="thread-comment-card"
-                  className={cn(
-                    "pointer-events-auto absolute left-5 right-0 rounded-lg border bg-(color:--work-popover-bg) shadow-[0_8px_24px_rgba(0,0,0,0.35)] transition-[border-color,top] duration-150",
-                    active
-                      ? "border-[color:color-mix(in_srgb,var(--chat-accent)_55%,transparent)]"
-                      : "border-fg/[0.07] hover:border-fg/[0.14]",
-                  )}
-                  style={{ top }}
-                  onMouseEnter={() => {
-                    if (!editingId) setOpenCommentId(comment.id);
-                  }}
-                  onMouseLeave={() => {
-                    if (!editingId) setOpenCommentId((current) => (current === comment.id ? null : current));
+                <MarginCard
+                  key={key}
+                  top={top}
+                  active={key === openCommentKey || key === editingKey}
+                  onHeight={(height) => setCardHeights((current) => (current[key] === height ? current : { ...current, [key]: height }))}
+                  onHover={(over) => {
+                    if (editingKey) return;
+                    setOpenCommentKey((current) => (over ? key : current === key ? null : current));
                   }}
                 >
                   <ThreadCommentListItem {...actions.itemProps(comment)} />
-                </div>
+                </MarginCard>
               );
             })}
           </div>,
@@ -644,14 +784,14 @@ export function ThreadCommentLayer({
         : null}
 
       {/* Narrow thread: a clicked highlight opens its comment here instead. */}
-      {!marginMode && openComment && openRange
+      {!marginMode && openComment && openRange && openPopoverPos
         ? (
           <ViewportOverlayPortal layer="popover">
             <div
               data-thread-comment-ignore=""
               data-testid="thread-comment-popover"
               className={cn("pointer-events-auto absolute", POPOVER_SURFACE_CLASS, "p-1")}
-              style={{ ...placeNear(openRange.getBoundingClientRect(), "below"), width: POPOVER_WIDTH_PX }}
+              style={{ ...openPopoverPos, width: POPOVER_WIDTH_PX }}
               onMouseDown={(event) => event.stopPropagation()}
             >
               <ThreadCommentListItem {...actions.itemProps(openComment)} />
@@ -660,7 +800,7 @@ export function ThreadCommentLayer({
                   type="button"
                   onClick={() => {
                     stopEditing();
-                    setOpenCommentId(null);
+                    setOpenCommentKey(null);
                   }}
                   className="rounded-md px-2 py-0.5 font-sans text-[11px] text-fg/55 hover:bg-fg/[0.06] hover:text-fg/85"
                 >
@@ -688,7 +828,7 @@ export function ThreadCommentLayer({
                 initialBody={draft.body}
                 error={draftError}
                 placeholder="Comment for the agent. It goes with your next message."
-                onSave={(body) => void saveDraft(body)}
+                onSave={saveDraft}
                 onCancel={discardDraft}
                 onBodyChange={(body) => {
                   draftBodyRef.current = body;
@@ -742,7 +882,7 @@ export function ThreadCommentLayer({
           const first = mediaComments(element)[0];
           if (!first) return;
           closeDraftKeepingText();
-          setOpenCommentId(first.comment.id);
+          setOpenCommentKey(threadCommentKey(first.comment));
         }}
       />
 

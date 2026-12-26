@@ -1,4 +1,5 @@
-import type { ProjectIcon } from "./core";
+import type { FolderPresence } from "../projectFolderState";
+import type { ProjectIcon, UpdateWaitingFor, WorktreeParentRef } from "./core";
 import type { SyncPairingHostIdentity, UpdateBlockHolder } from "./sync";
 
 import type { SlowLinkPreference, SlowLinkStatus } from "../slowLinkMode";
@@ -105,12 +106,15 @@ export type RemoteRuntimeProjectRecord = {
   gitOriginUrl: string | null;
   catalogVisibility?: "recent" | "system";
   registrationSource?: "desktop" | "mobile" | "cli-explicit" | "runtime-auto" | "test";
-  /**
-   * False when the project's folder is not on the host (deleted, or on a drive
-   * that isn't mounted). Absent from older hosts and when the check ran out of
-   * time; treat absent as present.
-   */
+  /** Whether the folder is on the host (`FolderPresence`). Treat both absent (an older host) as present. */
   exists?: boolean;
+  folderState?: FolderPresence["folderState"];
+  /**
+   * The main checkout, when the folder is a Git worktree of one and so not a
+   * checkout of its own. Null: the host looked, and it is none. Absent from
+   * older hosts and when the check ran out of time.
+   */
+  worktreeOf?: WorktreeParentRef | null;
   /** The repository's main folder on the host, and the folder its CTO lives in (`RegisteredCheckoutRank`). Absent: no. */
   isMain?: boolean;
   holdsCto?: boolean;
@@ -159,6 +163,10 @@ export type RemoteRuntimeConnectResult = {
   updateInstallMode?: RemoteRuntimeUpdateInstallMode;
   /** Whether automatic update installation is enabled on this machine. Absent from older brains or headless hosts. */
   automaticInstall?: boolean;
+  /** The update that machine downloaded and has not installed yet. Null when none, or its brain is older. */
+  updateReadyVersion?: string | null;
+  /** Why it has not. */
+  updateWaitingFor?: UpdateWaitingFor | null;
   downloadUrl?: string | null;
   route?: RemoteRuntimeConnectionRoute;
   capabilities?: RemoteRuntimeCapabilities;
@@ -299,21 +307,20 @@ export type RemoteRuntimeConnectionAttemptFailure =
   /** The machine has no usable pairing for this device. Pair it again. */
   | "pairing"
   | "identity"
+  | "clock_skew"
   /** Another route won the same connection attempt; nothing is wrong. */
   | "superseded"
   | "capability"
   | "protocol"
   | "unknown";
 
-/**
- * A connect failure no redial fixes: the machine rejected this device's
- * pairing or identity (pair it again), or the account would not vouch for
- * this device (sign in). ADE stops redialing and shows it with its action.
- */
+export type PersonFixConnectionFailure = "pairing" | "authentication" | "identity" | "clock_skew";
+
+/** Stop redialing until the person fixes pairing, sign-in or the clock. */
 export function isPersonFixConnectionFailure(
   failure: RemoteRuntimeConnectionAttemptFailure | null | undefined,
-): failure is "pairing" | "authentication" | "identity" {
-  return failure === "pairing" || failure === "authentication" || failure === "identity";
+): failure is PersonFixConnectionFailure {
+  return failure === "pairing" || failure === "authentication" || failure === "identity" || failure === "clock_skew";
 }
 
 export type RemoteRuntimeConnectionAttempt = {
@@ -431,11 +438,17 @@ export type RemoteRuntimeConnectionStatus = {
   updateInstallMode?: RemoteRuntimeUpdateInstallMode;
   /** Whether automatic update installation is enabled on this machine. Absent from older brains or headless hosts. */
   automaticInstall?: boolean;
+  /** The update that machine downloaded and has not installed yet. Null when none, or its brain is older. */
+  updateReadyVersion?: string | null;
+  /** Why it has not. */
+  updateWaitingFor?: UpdateWaitingFor | null;
   downloadUrl?: string | null;
   route?: RemoteRuntimeConnectionRoute;
   capabilities?: RemoteRuntimeCapabilities;
   compatibilityWarnings?: string[];
   projects: RemoteRuntimeProjectRecord[];
+  /** The machine sent its whole project list, so an empty `projects` means it has none. */
+  projectsListed?: true;
   lastError: string | null;
   lastErrorInfo?: RemoteRuntimeConnectErrorInfo | null;
   lastAttemptedAt: number | null;
@@ -615,6 +628,14 @@ export type RemoteRuntimeCapabilities = {
    * brain, which sends every terminal's output.
    */
   ptyDataFilter?: boolean;
+  /**
+   * `runtimeEvents.subscribe` takes `chatSessionIds` and
+   * `runtimeEvents.setChatEventFilter` changes a subscription's list: the brain
+   * sends streaming chat deltas only for the sessions a window shows/retains
+   * while always forwarding lifecycle/meta/attention edge events. Absent on an
+   * older brain, which sends every chat event.
+   */
+  chatEventFilter?: boolean;
   /** The brain runs `chat.saveTempAttachmentPart` (a paste in parts). Absent on an older brain. */
   chatAttachmentParts?: boolean;
   /** `ade/actions/call` takes `backgroundJob` (a long action followed by id). Absent on an older brain. */

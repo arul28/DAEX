@@ -323,7 +323,6 @@ describe("createMachineUpdateControls", () => {
   });
 
   afterEach(() => {
-    fs.rmSync(process.env.ADE_HOME!, { recursive: true, force: true });
     vi.unstubAllEnvs();
   });
 

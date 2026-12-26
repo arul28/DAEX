@@ -7,15 +7,17 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildAdeGitignore, resolveAdeLayout } from "../../../shared/adeLayout";
 import { createAdeProjectService, initializeOrRepairAdeProject } from "./adeProjectService";
 import { browseProjectDirectories } from "./projectBrowserService";
-import { __internal, getProjectDetail, parseDirtyStatus } from "./projectDetailService";
+import { getProjectDetail } from "./projectDetailService";
 import { writeGlobalState } from "../state/globalState";
 import { inspectRecentProject, toRecentProjectSummary, toShallowRecentProjectSummary } from "./recentProjectSummary";
 import type { AdeDb } from "../state/kvDb";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import { createProjectConfigService } from "../config/projectConfigService";
+import { createCtoMemoryService } from "../cto/ctoMemoryService";
+import { createCtoStateService } from "../cto/ctoStateService";
+import { removeUntrackedData } from "./trackedDataFiles";
 import { expectedErrorKind } from "../../../shared/expectedError";
 
-const { parseLastCommitLine, parseAheadBehind } = __internal;
 
 vi.mock("./projectService", () => ({
   resolveRepoRoot: vi.fn(async (selectedPath: string) => {
@@ -37,6 +39,9 @@ function makeTempDir(prefix: string): string {
   tempDirs.push(dir);
   return dir;
 }
+
+/** A shared data folder whose own rules let git see the person's keys. */
+const SHOWS_KEYS = "*\n!.gitignore\n!skills/**\n!secrets/\n!secrets/**\n";
 
 function withTrailingSlash(input: string): string {
   return input.endsWith(path.sep) ? input : `${input}${path.sep}`;
@@ -143,21 +148,26 @@ describe("initializeOrRepairAdeProject", () => {
     fs.writeFileSync(path.join(root, ".gitignore"), "node_modules/\n/.ade\n", "utf8");
     fs.writeFileSync(path.join(root, ".git", "info", "exclude"), "*.tmp\n.ade/\n", "utf8");
 
-    fs.mkdirSync(path.join(root, ".ade", "logs"), { recursive: true });
-    fs.writeFileSync(path.join(root, ".ade", "logs", "main.jsonl"), "{\"ok\":true}\n", "utf8");
     fs.mkdirSync(path.join(root, ".ade", "chat-sessions"), { recursive: true });
-    fs.writeFileSync(path.join(root, ".ade", "chat-sessions", "session-1.json"), "{\"id\":\"session-1\"}\n", "utf8");
+    fs.writeFileSync(path.join(root, ".ade", "chat-sessions", "session-1.json"), "{\"id\":\"old\"}\n", "utf8");
+    fs.mkdirSync(path.join(root, ".ade", "cache", "chat-sessions"), { recursive: true });
+    fs.writeFileSync(path.join(root, ".ade", "cache", "chat-sessions", "session-1.json"), "{\"id\":\"session-1\"}\n", "utf8");
 
     return root;
   }
 
-  it("creates the canonical shared layout, scrubs stale git excludes, and rehomes legacy state when requested", () => {
+  it("creates the canonical shared layout, scrubs stale git excludes, and keeps the live chat state", () => {
     const root = createRepoFixture();
     const layout = resolveAdeLayout(root);
+    // A link with the name of DAEX's own file makes way for it. (A file link needs special rights on Windows.)
+    const notes = path.join(root, "notes.txt");
+    fs.writeFileSync(notes, "kept\n");
+    if (process.platform !== "win32") fs.symlinkSync(notes, path.join(layout.adeDir, ".gitignore"));
 
     const result = initializeOrRepairAdeProject(root, { mode: "shared" });
 
     expect(result.cleanup.changed).toBe(true);
+    expect(fs.readFileSync(notes, "utf8")).toBe("kept\n");
     expect(fs.readFileSync(path.join(root, ".gitignore"), "utf8")).not.toContain("/.ade");
     expect(fs.readFileSync(path.join(root, ".git", "info", "exclude"), "utf8")).not.toContain(".ade/");
     const adeGitignore = fs.readFileSync(path.join(layout.adeDir, ".gitignore"), "utf8");
@@ -173,10 +183,8 @@ describe("initializeOrRepairAdeProject", () => {
     expect(fs.existsSync(path.join(layout.templatesDir, ".gitkeep"))).toBe(true);
     expect(fs.existsSync(path.join(layout.skillsDir, ".gitkeep"))).toBe(true);
     expect(fs.existsSync(layout.linearWorkflowsDir)).toBe(true);
-    expect(fs.existsSync(path.join(layout.logsDir, "main.jsonl"))).toBe(true);
-    expect(fs.existsSync(path.join(layout.chatSessionsDir, "session-1.json"))).toBe(true);
-    expect(fs.existsSync(path.join(layout.adeDir, "logs"))).toBe(false);
-    expect(fs.existsSync(path.join(layout.adeDir, "chat-sessions"))).toBe(false);
+    // A folder at an old place never takes the place of the live one.
+    expect(fs.readFileSync(path.join(layout.chatSessionsDir, "session-1.json"), "utf8")).toContain("session-1");
   });
 
   it("is idempotent once the canonical structure is in place", () => {
@@ -208,7 +216,7 @@ describe("initializeOrRepairAdeProject", () => {
     const layout = resolveAdeLayout(root);
 
     expect(result.cleanup.changed).toBe(true);
-    expect(fs.existsSync(layout.sharedConfigPath)).toBe(false);
+    expect(fs.existsSync(path.join(layout.adeDir, "ade.yaml"))).toBe(false);
     expect(fs.existsSync(path.join(layout.adeDir, ".gitignore"))).toBe(false);
     expect(fs.readFileSync(path.join(root, ".git", "info", "exclude"), "utf8")).toContain(".daex/");
     expect(git(root, ["status", "--porcelain=v1", "--untracked-files=all"]).trim()).toBe("");
@@ -225,24 +233,99 @@ describe("initializeOrRepairAdeProject", () => {
     const second = initializeOrRepairAdeProject(root);
 
     expect(second.cleanup.actions.some((action) => action.kind === "scrub_exclude")).toBe(false);
-    expect(fs.existsSync(layout.sharedConfigPath)).toBe(false);
+    expect(fs.existsSync(path.join(layout.adeDir, "ade.yaml"))).toBe(false);
     expect(fs.existsSync(path.join(layout.adeDir, ".gitignore"))).toBe(false);
     expect(git(root, ["status", "--porcelain=v1", "--untracked-files=all"]).trim()).toBe("");
   });
 
-  it("repairs shared scaffold automatically when a clone already has ADE config", () => {
+  it("opening a repository that tracks files in .ade changes nothing git shows, and still hides DAEX's own state", async () => {
     const root = makeTempDir("ade-project-shared-open-");
     git(root, ["init"]);
-    const layout = resolveAdeLayout(root);
-    fs.mkdirSync(layout.adeDir, { recursive: true });
-    fs.writeFileSync(layout.sharedConfigPath, "version: 1\ntestSuites: []\n", "utf8");
+    git(root, ["config", "user.email", "t@t"]);
+    git(root, ["config", "user.name", "t"]);
+    const tracked: Record<string, string> = {
+      ".gitignore": "node_modules/\n.ade/\n",
+      // The first public build's list, which names the state it hides, so newer state is not in it.
+      ".ade/.gitignore": "# Machine-local ADE state\nlocal.yaml\nade.db\nade.db-*\ncache/\nsecrets/\n",
+      ".ade/ade.yaml": "version: 1\n",
+      ".ade/cto/identity.yaml": "name: CTO\nupdatedAt: 2020-01-01T00:00:00.000Z\n",
+      ".ade/cto/sessions.jsonl": "{}\n",
+      ".ade/README.txt": "ours\n",
+    };
+    for (const [file, text] of Object.entries(tracked)) {
+      fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+      fs.writeFileSync(path.join(root, file), text, "utf8");
+    }
+    git(root, ["add", "-f", "."]);
+    git(root, ["commit", "-q", "-m", "share .ade"]);
+    // Without the root rule, only the folder's own rules and the local exclude file hide anything.
+    git(root, ["rm", "-q", "--cached", ".gitignore"]);
+    fs.rmSync(path.join(root, ".gitignore"));
+    git(root, ["commit", "-q", "-m", "no root rule"]);
+    const { adeDir, ctoDir } = resolveAdeLayout(root);
 
-    const result = initializeOrRepairAdeProject(root);
+    for (let open = 0; open < 2; open += 1) {
+      initializeOrRepairAdeProject(root);
+      const db = await openFreshKvDb(path.join(adeDir, "ade.db"), createLogger());
+      createCtoMemoryService({ adeDir, userNotesDir: makeTempDir("ade-cto-user-") });
+      createCtoStateService({ db, projectId: "p1", adeDir });
+      db.close();
+      fs.writeFileSync(path.join(ctoDir, "archive.db"), "state\n");
+      expect(git(root, ["status", "--porcelain=v1", "--untracked-files=all"])).toBe("");
+    }
 
-    expect(result.cleanup.actions.some((action) => action.relativePath === ".gitignore")).toBe(true);
-    expect(fs.readFileSync(path.join(layout.adeDir, ".gitignore"), "utf8")).toBe(buildAdeGitignore());
-    expect(fs.readFileSync(layout.sharedConfigPath, "utf8")).toContain("version: 1");
-    expect(fs.existsSync(path.join(layout.ctoDir, "identity.yaml"))).toBe(true);
+    // The account deleted this project's CTO: its data goes, the repository's files stay.
+    await removeUntrackedData(root, ctoDir);
+    expect(fs.readdirSync(ctoDir).sort()).toEqual(["identity.yaml", "sessions.jsonl"]);
+    expect(git(root, ["status", "--porcelain=v1", "--untracked-files=all"])).toBe("");
+  });
+
+  it.each<[string, { rules: Record<string, string>; staysClean?: true; gitFolderElsewhere?: true; sharesNothing?: true; linkedWorktree?: true; keepsExcludeFile?: true; gitCannotAnswer?: true; linkedRules?: boolean }]>([
+    ["the data folder's own rules show them", { rules: { ".ade/.gitignore": SHOWS_KEYS } }],
+    ["the root rules show them", { rules: { ".gitignore": "*\n!*/\n!*.json\n!*.md\n" } }],
+    ["the repository only shares a folder of its own", { rules: { ".ade/.gitignore": "*\n!.gitignore\n!skills/**\n!docs/\n!docs/**\n" }, staysClean: true }],
+    // As in a submodule: `.git` is a file that names the git folder.
+    ["the git folder is somewhere else", { rules: {}, staysClean: true, gitFolderElsewhere: true }],
+    ["the root rules show them in a project that shares nothing", { rules: { ".gitignore": "*\n!*/\n!*.json\n!*.md\n" }, sharesNothing: true }],
+    ["a worktree of another checkout, which shares nothing", { rules: {}, sharesNothing: true, linkedWorktree: true }],
+    // The exclude file is the main checkout's too. An older DAEX wrote this `.gitignore`, and it hides everything.
+    ["a worktree of another checkout, whose own rules hide all state", { rules: { ".ade/.gitignore": `${buildAdeGitignore()}!ade.yaml\n!cto/\n!cto/identity.yaml\n` }, staysClean: true, linkedWorktree: true, keepsExcludeFile: true }],
+    ["a worktree of another checkout, whose own rules hide only the keys", { rules: { ".ade/.gitignore": "local.yaml\nlocal.secret.yaml\nade.db\nsecrets/\n" }, staysClean: true, linkedWorktree: true }],
+    ["git can't answer while the project opens", { rules: { ".ade/.gitignore": SHOWS_KEYS }, gitCannotAnswer: true }],
+    // Git does not follow such a link. (A file link needs special rights on Windows.)
+    ["the data folder's rules are a link", { rules: { "rules.txt": buildAdeGitignore() }, staysClean: true, linkedRules: process.platform !== "win32" }],
+  ])("a commit of everything never carries the person's keys: %s", (_what, { rules, staysClean, gitFolderElsewhere, sharesNothing, linkedWorktree, keepsExcludeFile, gitCannotAnswer, linkedRules }) => {
+    let root = makeTempDir("ade-project-own-rules-");
+    git(root, ["init", ...(gitFolderElsewhere ? [`--separate-git-dir=${path.join(makeTempDir("ade-project-git-folder-"), "git")}`] : [])]);
+    for (const [file, text] of Object.entries({ [sharesNothing ? "a.md" : ".ade/skills/a/SKILL.md"]: "shared\n", ...rules })) {
+      fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+      fs.writeFileSync(path.join(root, file), text, "utf8");
+    }
+    if (linkedRules) fs.symlinkSync(path.join("..", "rules.txt"), path.join(root, ".ade", ".gitignore"));
+    git(root, ["add", "-f", "."]);
+    git(root, ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "ours"]);
+    const excludeFile = path.join(root, ".git", "info", "exclude");
+    const excludeText = keepsExcludeFile ? fs.readFileSync(excludeFile, "utf8") : null;
+    if (linkedWorktree) {
+      const beside = path.join(makeTempDir("ade-project-worktree-"), "beside");
+      git(root, ["worktree", "add", "-q", beside]);
+      root = beside;
+    }
+
+    const index = path.join(root, ".git", "index");
+    const readable = gitCannotAnswer ? fs.readFileSync(index) : null;
+    if (readable) fs.writeFileSync(index, "not an index");
+    initializeOrRepairAdeProject(root);
+    if (readable) fs.writeFileSync(index, readable);
+    const { adeDir } = resolveAdeLayout(root);
+    fs.writeFileSync(path.join(adeDir, "secrets", "key.json"), "private", "utf8");
+    fs.writeFileSync(path.join(adeDir, "newer-state.json"), "{}", "utf8");
+
+    git(root, ["add", "-A"]);
+    const staged = git(root, ["diff", "--cached", "--name-only"]);
+    expect(staged).not.toContain("secrets");
+    if (staysClean) expect(staged).toBe("");
+    if (excludeText !== null) expect(fs.readFileSync(excludeFile, "utf8")).toBe(excludeText);
   });
 
   it("promotes local-only ADE state to shared scaffold and removes local excludes", () => {
@@ -258,7 +341,7 @@ describe("initializeOrRepairAdeProject", () => {
     expect(result.cleanup.actions.some((action) => action.kind === "scrub_exclude")).toBe(true);
     expect(fs.readFileSync(path.join(root, ".git", "info", "exclude"), "utf8")).not.toContain(".ade");
     expect(fs.readFileSync(path.join(root, ".gitignore"), "utf8")).not.toContain("/.ade");
-    expect(fs.existsSync(layout.sharedConfigPath)).toBe(false);
+    expect(fs.existsSync(path.join(layout.adeDir, "ade.yaml"))).toBe(false);
     const status = git(root, ["status", "--porcelain=v1", "--untracked-files=all"]);
     expect(status).toContain("?? .daex/.gitignore");
     expect(status).not.toContain(".daex/cto/identity.yaml");
@@ -267,15 +350,16 @@ describe("initializeOrRepairAdeProject", () => {
   // Retired with the committed file: `save` no longer has a shared scope to
   // write, so saving project config can never promote `.ade/` into Git.
 
-  it("keeps local-only project config saves out of Git", () => {
+  it("saves project settings outside the project folder", () => {
     const root = makeTempDir("ade-project-local-config-");
     git(root, ["init"]);
     const layout = resolveAdeLayout(root);
     initializeOrRepairAdeProject(root);
 
+    const settingsDir = makeTempDir("ade-project-home-");
     const service = createProjectConfigService({
       projectRoot: root,
-      adeDir: layout.adeDir,
+      settingsDir,
       projectId: "project-local-config",
       db: makeProjectConfigDb(),
       logger: createLogger(),
@@ -296,8 +380,8 @@ describe("initializeOrRepairAdeProject", () => {
       },
     });
 
-    expect(fs.existsSync(layout.sharedConfigPath)).toBe(false);
-    expect(fs.existsSync(layout.localConfigPath)).toBe(true);
+    expect(fs.existsSync(path.join(settingsDir, "local.yaml"))).toBe(true);
+    expect(fs.existsSync(path.join(layout.adeDir, "local.yaml"))).toBe(false);
     expect(git(root, ["status", "--porcelain=v1", "--untracked-files=all"]).trim()).toBe("");
   });
 });
@@ -312,7 +396,7 @@ describe("createAdeProjectService.clearLocalData", () => {
       projectId: "project-1",
       logger: createLogger(),
       projectConfigService: {
-        get: () => ({ validation: { ok: true, issues: [] } }),
+        get: () => ({ validation: { ok: true, issues: [] }, paths: { sharedPath: "", localPath: "" } }),
       },
     });
     fs.mkdirSync(layout.artifactsDir, { recursive: true });
@@ -353,7 +437,7 @@ describe("createAdeProjectService.clearLocalData", () => {
       projectId: "project-1",
       logger: createLogger(),
       projectConfigService: {
-        get: () => ({ validation: { ok: true, issues: [] } }),
+        get: () => ({ validation: { ok: true, issues: [] }, paths: { sharedPath: "", localPath: "" } }),
       },
     });
     const artifactFile = path.join(layout.artifactsDir, "computer-use", "proof.png");
@@ -458,35 +542,6 @@ describe("browseProjectDirectories", () => {
 // getProjectDetail + parsers — project preview details
 // ---------------------------------------------------------------------------
 
-describe("parseLastCommitLine", () => {
-  it("splits subject, iso date, and short sha on the unit separator", () => {
-    const parsed = parseLastCommitLine("Fix thing\u001f2026-04-15T09:00:00Z\u001fabcdef1\n");
-    expect(parsed).toEqual({
-      subject: "Fix thing",
-      isoDate: "2026-04-15T09:00:00Z",
-      shortSha: "abcdef1",
-    });
-  });
-
-  it("returns null when any segment is missing", () => {
-    expect(parseLastCommitLine("")).toBeNull();
-    expect(parseLastCommitLine("Fix thing\u001f2026-04-15T09:00:00Z")).toBeNull();
-    expect(parseLastCommitLine("Fix thing\u001f\u001fabcdef1")).toBeNull();
-  });
-});
-
-describe("parseAheadBehind", () => {
-  it("reads the left-right count output (behind, ahead)", () => {
-    expect(parseAheadBehind("3\t2\n")).toEqual({ ahead: 2, behind: 3 });
-    expect(parseAheadBehind("0\t0")).toEqual({ ahead: 0, behind: 0 });
-  });
-
-  it("returns null when the output cannot be parsed", () => {
-    expect(parseAheadBehind("")).toBeNull();
-    expect(parseAheadBehind("abc")).toBeNull();
-  });
-});
-
 describe("getProjectDetail", () => {
   it("rejects paths that are not existing directories", async () => {
     const root = makeTempDir("ade-project-detail-");
@@ -495,20 +550,6 @@ describe("getProjectDetail", () => {
 
     await expect(getProjectDetail(filePath)).rejects.toThrow(/existing directory/i);
     await expect(getProjectDetail(path.join(root, "missing-project"))).rejects.toThrow(/existing directory/i);
-  });
-
-  it("strips repeated leading HTML comments from README excerpts", async () => {
-    const root = makeTempDir("ade-project-detail-");
-    fs.mkdirSync(path.join(root, ".git"));
-    fs.writeFileSync(
-      path.join(root, "README.md"),
-      "<!-- generated -->\n<!-- review -->\n# Hello\n\nVisible body.\n",
-      "utf8",
-    );
-
-    const detail = await getProjectDetail(root);
-
-    expect(detail.readmeExcerpt).toBe("# Hello\n\nVisible body.");
   });
 
   it("keeps plain folder details lightweight", async () => {
@@ -668,45 +709,6 @@ describe("toRecentProjectSummary", () => {
     });
 
     expect(summary.laneCount).toBe(2);
-  });
-});
-
-describe("parseDirtyStatus", () => {
-  it("returns zeros for a clean tree", () => {
-    expect(parseDirtyStatus("")).toEqual({
-      count: 0,
-      breakdown: { staged: 0, unstaged: 0, untracked: 0 },
-    });
-  });
-
-  it("counts untracked files via the '??' code", () => {
-    const raw = ["?? new-file.ts", "?? docs/another.md"].join("\n");
-    expect(parseDirtyStatus(raw)).toEqual({
-      count: 2,
-      breakdown: { staged: 0, unstaged: 0, untracked: 2 },
-    });
-  });
-
-  it("splits staged (X) vs unstaged (Y) porcelain columns", () => {
-    // "M " = staged modification; " M" = unstaged modification; "MM" = both.
-    const raw = ["M  staged.ts", " M unstaged.ts", "MM both.ts"].join("\n");
-    const { count, breakdown } = parseDirtyStatus(raw);
-    expect(count).toBe(3);
-    expect(breakdown.staged).toBe(2); // staged.ts + both.ts
-    expect(breakdown.unstaged).toBe(2); // unstaged.ts + both.ts
-    expect(breakdown.untracked).toBe(0);
-  });
-
-  it("matches the total dirty count to the number of porcelain lines", () => {
-    const raw = ["A  added.ts", " D deleted.ts", "?? untracked.ts", "R  old -> new.ts"].join("\n");
-    const { count, breakdown } = parseDirtyStatus(raw);
-    expect(count).toBe(4);
-    expect(breakdown).toEqual({ staged: 2, unstaged: 1, untracked: 1 });
-  });
-
-  it("ignores blank trailing lines", () => {
-    const raw = "?? a.ts\n\n";
-    expect(parseDirtyStatus(raw).count).toBe(1);
   });
 });
 

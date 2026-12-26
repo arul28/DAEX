@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { botsCallRpcTimeoutMs } from "../bots/botCallRouter";
 import { IPC } from "../../../shared/ipc";
 import { ATTENTION_CONTRACT_VERSION, type AttentionItem } from "../../../shared/types/attention";
 import { PushRelayRequestError } from "../../../../../ade-cli/src/services/push/pushRelayClient";
@@ -10,6 +11,7 @@ import {
   LOCAL_RUNTIME_SYNC_STATUS_READ_TIMEOUT_MS,
 } from "../localRuntime/localRuntimeTimeoutPolicy";
 import { ipcInvokeTimeoutMs } from "./ipcTimeouts";
+import { authorizeRecentProjectRuntimeRoot } from "../projects/recentProjectRuntimeAuthorization";
 import type {
   OpenProjectBinding,
   RemoteRuntimeTarget,
@@ -73,6 +75,8 @@ vi.mock("electron", () => ({
     isPackaged: true,
     // registerIpc disposes the Mac Desktop Escape hotkey on will-quit.
     once: vi.fn(),
+    on: vi.fn(),
+    removeListener: vi.fn(),
   },
   BrowserWindow: {
     fromWebContents: browserWindowFromWebContents,
@@ -501,68 +505,56 @@ describe("registerRuntimeBridge", () => {
     );
   });
 
-  it("allows a caller-authorized unopened checkout without expanding path authority", async () => {
-    const localRuntimeConnectionPool = {
-      callActionForRoot: vi.fn(async () => ({
-        ok: true,
-        domain: "lane",
-        action: "list",
-        result: [],
-        statusHints: {},
-      })),
-    };
-    const authorizeLocalRuntimeRoot = vi.fn((_session, requestedRootPath: string) =>
-      requestedRootPath === localRoot("/same-repo") ? requestedRootPath : null
-    );
-    registerRuntimeBridge({
-      appVersion: "1.0.0",
-      globalStatePath: "/tmp/ade-state.json",
-      localRuntimeConnectionPool: localRuntimeConnectionPool as any,
-      authorizeLocalRuntimeRoot,
-      getWindowSession: () => ({
-        windowId: 7,
-        project: null,
-        binding: {
-          kind: "remote",
-          key: "remote:studio:ade",
-          targetId: "studio",
-          projectId: "ade",
-          rootPath: "/Users/arul/ADE",
-          displayName: "ADE",
-          runtimeName: "Studio",
-          hostname: "studio.local",
-        },
-      }),
-    });
+  // The bridge and the real authorizer together: the registry keeps real paths, a page can hold a link.
+  it("routes a link to an unopened checkout to its registered root, under the page's own event key, and no other repository", async () => {
+    const temp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "ade-bridge-root-")));
+    try {
+      const checkout = (name: string, repo: string) => {
+        const root = path.join(temp, name);
+        fs.mkdirSync(path.join(root, ".git"), { recursive: true });
+        fs.writeFileSync(path.join(root, ".git", "config"), `[remote "origin"]\n\turl = https://github.com/example/${repo}.git\n`);
+        fs.symlinkSync(root, path.join(temp, `${name}-link`), "junction");
+        return { root, link: path.join(temp, `${name}-link`), gitOriginUrl: `https://github.com/example/${repo}.git` };
+      };
+      const clone = checkout("clone", "repo");
+      const other = checkout("other", "other");
+      const page = sender(101);
+      const pool = {
+        callActionForRoot: vi.fn(async () => ({ ok: true, domain: "lane", action: "list", result: [], statusHints: {} })),
+        subscribeEventsForRoot: vi.fn(async (_root: string, _request: unknown, onEvent: (event: unknown) => void, _onEnded: unknown, onSubscribed: (result: unknown) => void) => {
+          onSubscribed({ nextCursor: 0, hasMore: false });
+          onEvent({ id: 1, timestamp: new Date().toISOString(), category: "runtime", payload: { type: "lanes" } });
+          return vi.fn();
+        }),
+      };
+      registerRuntimeBridge({
+        appVersion: "1.0.0",
+        globalStatePath: path.join(temp, "state.json"),
+        localRuntimeConnectionPool: pool as any,
+        authorizeLocalRuntimeRoot: (_session, requestedRootPath) => authorizeRecentProjectRuntimeRoot({
+          requestedRootPath,
+          activeGitOriginUrl: "git@github.com:example/repo.git",
+          localRecentProjects: [clone, other].map(({ root, gitOriginUrl }) => ({
+            rootPath: root, displayName: "Repo", lastOpenedAt: "", exists: true, kind: "local", gitOriginUrl,
+          })),
+        }),
+        getWindowSession: () => ({ windowId: 7, project: null, binding: localBinding("/repo") }),
+      });
+      const call = (rootPath: string) => ipcHandlers.get(IPC.localRuntimeCallAction)!(
+        eventForSender(page), { rootPath, request: { domain: "lane", action: "list", args: {} } });
 
-    await expect(
-      ipcHandlers.get(IPC.localRuntimeCallAction)?.(
-        eventForSender(sender(101)),
-        {
-          rootPath: "/same-repo",
-          request: { domain: "lane", action: "list", args: {} },
-        },
-      ),
-    ).resolves.toMatchObject({ result: [] });
+      await expect(call(clone.link)).resolves.toMatchObject({ result: [] });
+      expect(pool.callActionForRoot).toHaveBeenCalledWith(clone.root, expect.objectContaining({ action: "list" }));
+      await ipcHandlers.get(IPC.localRuntimeStreamEvents)!(eventForSender(page), { rootPath: clone.link, request: { cursor: 0, limit: 10 } });
+      expect(pool.subscribeEventsForRoot.mock.calls[0]![0]).toBe(clone.root);
+      expect(page.send).toHaveBeenCalledWith(IPC.runtimeEvent, expect.objectContaining({ bindingKey: `local:${clone.link}` }));
+      await expect(ipcHandlers.get(IPC.runtimeEventsRelease)!(eventForSender(page), { rootPath: clone.link })).resolves.toEqual({ released: 1 });
 
-    expect(authorizeLocalRuntimeRoot).toHaveBeenCalledWith(
-      expect.objectContaining({ windowId: 7 }),
-      localRoot("/same-repo"),
-    );
-    expect(localRuntimeConnectionPool.callActionForRoot).toHaveBeenCalledWith(
-      localRoot("/same-repo"),
-      expect.objectContaining({ domain: "lane", action: "list" }),
-    );
-
-    await expect(
-      ipcHandlers.get(IPC.localRuntimeCallAction)?.(
-        eventForSender(sender(101)),
-        {
-          rootPath: "/different-repo",
-          request: { domain: "lane", action: "list", args: {} },
-        },
-      ),
-    ).rejects.toThrow(/not available/i);
+      for (const refused of [other.link, other.root, path.join(temp, "missing")]) await expect(call(refused)).rejects.toThrow(/not available/i);
+      expect(pool.callActionForRoot).toHaveBeenCalledTimes(1);
+    } finally {
+      fs.rmSync(temp, { recursive: true, force: true });
+    }
   });
 
   it("rejects explicit local runtime roots that are not bound to the window session", async () => {
@@ -1238,7 +1230,9 @@ describe("registerRuntimeBridge", () => {
         expect(vi.getTimerCount()).toBe(1);
 
         // The runtime connection dropped, so the subscription ends itself. That
-        // path used to leave the sweeper running over an empty registry.
+        // path used to leave the sweeper running over an empty registry. One
+        // that ends within 2 s also waits to tell its window (`runtimeEventSubscribeRetry.ts`).
+        vi.advanceTimersByTime(2_000);
         subscriptions[0].end();
 
         expect(subscriptions[0].cleanup).toHaveBeenCalledTimes(1);
@@ -2428,11 +2422,12 @@ describe("registerRuntimeBridge", () => {
     ])("sends a call for a scout on $name there only", async ({ binding, machineId, where }) => {
       const callSync = registerWith(binding);
       await expect(ipcHandlers.get(IPC.botsCall)?.(eventForSender(), request, { machineId })).resolves.toEqual({ where });
+      const expectedOpts = { timeoutMs: botsCallRpcTimeoutMs("getState") };
       if (where === "remote") {
-        expect(remoteCallMachineForTargetMock).toHaveBeenCalledWith(keyedTarget, "bots.call", request, {});
+        expect(remoteCallMachineForTargetMock).toHaveBeenCalledWith(keyedTarget, "bots.call", request, expectedOpts);
         expect(callSync).not.toHaveBeenCalled();
       } else {
-        expect(callSync).toHaveBeenCalledWith("bots.call", request);
+        expect(callSync).toHaveBeenCalledWith("bots.call", request, expectedOpts);
         expect(remoteCallMachineForTargetMock).not.toHaveBeenCalled();
       }
     });
@@ -3811,16 +3806,21 @@ describe("registerIpc sync bridge", () => {
     expect(ipcInvokeTimeoutMs(IPC.builtInBrowserSavedLogins)).toBeGreaterThan(30_000);
     expect(ipcInvokeTimeoutMs(IPC.builtInBrowserFillSavedLogin)).toBeGreaterThan(30_000);
     expect(ipcInvokeTimeoutMs(IPC.botsAdoptChat)).toBeGreaterThan(30_000);
-    const localBotsTimeout = ipcInvokeTimeoutMs(IPC.botsCall, [
-      { botId: "b1", method: "getState" },
-      { machineId: "__local__" },
-    ]);
-    const cloudBotsTimeout = ipcInvokeTimeoutMs(IPC.botsCall, [
-      { botId: "b1", method: "getState" },
-      { machineId: "m1", cloudInstanceId: "inst-1" },
-    ]);
+    const localBotsTimeout = ipcInvokeTimeoutMs(IPC.botsCall, [{ botId: "b1", method: "getState" }, { machineId: "__local__" }]);
+    const cloudBotsTimeout = ipcInvokeTimeoutMs(IPC.botsCall, [{ botId: "b1", method: "getState" }, { machineId: "m1", cloudInstanceId: "inst-1" }]);
+    const cloudBotsWakeTimeout = ipcInvokeTimeoutMs(IPC.botsCall, [{ botId: "b1", method: "chat.send" }, { machineId: "m1", cloudInstanceId: "inst-1" }]);
     expect(localBotsTimeout).toBeGreaterThan(30_000);
+    expect(localBotsTimeout).toBeLessThan(120_000);
     expect(cloudBotsTimeout).toBeGreaterThan(localBotsTimeout);
+    expect(cloudBotsTimeout).toBeLessThan(cloudBotsWakeTimeout);
+    const tidyRpc = botsCallRpcTimeoutMs("tidyMemory");
+    const uploadArgs = { data: "x".repeat(1_000_000) };
+    const uploadRpc = botsCallRpcTimeoutMs("chat.saveTempAttachment", uploadArgs);
+    expect(tidyRpc).toBeGreaterThan(90_000);
+    expect(uploadRpc).toBeGreaterThan(60_000);
+    expect(ipcInvokeTimeoutMs(IPC.botsCall, [{ botId: "b1", method: "tidyMemory" }, { machineId: "__local__" }])).toBeGreaterThan(tidyRpc);
+    expect(ipcInvokeTimeoutMs(IPC.botsCall, [{ botId: "b1", method: "chat.saveTempAttachment", args: uploadArgs }, { machineId: "__local__" }])).toBeGreaterThan(uploadRpc);
+    expect(ipcInvokeTimeoutMs(IPC.botsCall, [{ botId: "b1", method: "chat.startScout" }, { machineId: "m1", cloudInstanceId: "inst-1" }])).toBeGreaterThan(botsCallRpcTimeoutMs("chat.startScout"));
   });
 
   it("does not count a cold runtime connect against the sync status read budget", async () => {

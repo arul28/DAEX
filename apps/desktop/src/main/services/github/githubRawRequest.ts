@@ -68,18 +68,8 @@ function responseMessage(text: string, status: number): string {
 
 export async function requestGithubRawWithCredentialFallback(args: GithubRawRequestArgs & {
   candidates: readonly GithubCredentialCandidate[];
-  fetchImpl: (input: string, init: RequestInit) => Promise<Response>;
-  /**
-   * Accounting-aware transport, preferred over {@link fetchImpl} when present.
-   * It receives the credential source of the attempt so ADE's GitHub request
-   * accounting can attribute the request.
-   *
-   * A separate field rather than a third parameter on `fetchImpl`: the headless
-   * CLI's transport already takes a third positional argument of its own (a
-   * fetch override), so widening the shared field would hand it a context
-   * object where it expects a function.
-   */
-  accountingFetchImpl?: (
+  /** Gets the credential source of the attempt, so the request accounting can name it. */
+  fetchImpl: (
     input: string,
     init: RequestInit,
     accounting: GithubRequestAccountingContext,
@@ -141,9 +131,7 @@ export async function requestGithubRawWithCredentialFallback(args: GithubRawRequ
       redirect: args.redirect,
       signal: args.signal,
     };
-    const response = args.accountingFetchImpl
-      ? await args.accountingFetchImpl(args.url, init, { tokenSource: candidate.source })
-      : await args.fetchImpl(args.url, init);
+    const response = await args.fetchImpl(args.url, init, { tokenSource: candidate.source });
     const manualRedirect = args.redirect === "manual"
       && response.status >= 300
       && response.status < 400;

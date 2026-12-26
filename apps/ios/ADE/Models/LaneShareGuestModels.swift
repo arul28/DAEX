@@ -812,6 +812,7 @@ struct LaneShareGuestChatSnapshot: Equatable {
   var events: [AgentChatEventEnvelope]
   var turnActive: Bool?
   var truncated: Bool
+  var threadComments: [ChatThreadComment]? = nil
 }
 
 enum LaneShareGuestTerminalEvent: Equatable, Sendable {

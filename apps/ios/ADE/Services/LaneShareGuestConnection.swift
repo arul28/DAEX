@@ -33,6 +33,7 @@ final class LaneShareGuestConnection {
   var onSessionsChange: (([LaneShareGuestSession]) -> Void)?
   var onChatSnapshot: ((LaneShareGuestChatSnapshot) -> Void)?
   var onChatEvent: ((AgentChatEventEnvelope) -> Void)?
+  var onThreadComments: ((_ sessionId: String, _ comments: [ChatThreadComment]) -> Void)?
   var onChatToolResult: ((_ sessionId: String, _ payload: [String: Any]) -> Void)?
   var onTerminalEvent: ((LaneShareGuestTerminalEvent) -> Void)?
   var onAccessChanged: (() -> Void)?

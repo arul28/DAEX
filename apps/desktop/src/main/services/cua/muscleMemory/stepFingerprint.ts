@@ -422,7 +422,14 @@ export function matchStep<E extends CuaLiveElement>(
   const open = openDialogs(liveElements, opts);
   if (!open) return { matched: false, reason: "dialogs_unknown" };
   const found = findTarget(step.action, step.target, liveElements, open);
-  if (!found.ok) return { matched: false, reason: found.reason };
+  if (!found.ok) {
+    // A truncated/stalled tree read must never claim the target is absent:
+    // keep the refusal as `incomplete_tree` so callers do not count it as a replay miss strike.
+    if (opts.incompleteTree && found.reason === "missing_target") {
+      return { matched: false, reason: "incomplete_tree" };
+    }
+    return { matched: false, reason: found.reason };
+  }
   const { element } = found;
   const match = { matched: true, element, ref: element?.ref || element?.handle || element?.id || null } as const;
   if (step.action !== "toggle" || !element) return match;

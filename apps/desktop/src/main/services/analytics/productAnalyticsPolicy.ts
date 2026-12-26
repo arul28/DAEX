@@ -53,6 +53,17 @@ import {
   GITHUB_AUTH_METHOD_VALUES,
   GITHUB_GH_EXPIRING_VALUES,
   GITHUB_WRITE_METHOD_VALUES,
+  HOME_CHECKOUT_MODES,
+  HOME_LANDING_GATE_MODES,
+  HOME_PROMPT_DESTINATIONS,
+  WEB_NO_MACHINE_HOME_CTAS,
+  WEB_NO_MACHINE_HOME_SURFACES,
+  PROJECT_COPY_OUTCOMES,
+  PUBLISH_CREDENTIAL_SOURCES,
+  PUBLISH_FAILURE_KINDS,
+  PUBLISH_STORAGE_KINDS,
+  PUBLISH_TRIGGERS,
+  TOUR_TRIGGERS,
   type ProductAnalyticsCapture,
   type ProductAnalyticsEventName,
   type ProductAnalyticsPropertyValue,
@@ -243,13 +254,15 @@ const STRING_PROPERTIES = new Set([
   "copilot_mode", "copilot_end_reason", "brake_cause", "annotation_kind",
   "auth_method", "write_method", "gh_expiring", "connect_mode",
   "banner_id", "banner_action", "banner_tone",
+  "project_count_bucket", "free_github_gate_mode", "destination", "checkout_mode",
+  "storage_kind", "credential_source",
 ]);
 const NUMBER_PROPERTIES = new Set([
   "sent_count", "dropped_count", "interaction_count", "session_count", "chat_session_count",
   "terminal_session_count", "active_lane_count", "lanes_created", "lanes_archived", "commits_created",
   "push_operations", "pr_landings", "files_changed", "artifacts_captured", "automation_runs", "worker_runs",
   "active_days", "current_streak_days", "token_count", "input_token_count", "output_token_count", "call_count",
-  "duration_ms", "provider_count", "model_count", "error_count", "bytes_freed", "files_compressed", "blocked_ms",
+  "duration_ms", "wait_ms", "provider_count", "model_count", "error_count", "bytes_freed", "files_compressed", "blocked_ms",
   "failing_minutes", "attempt",
   "time_since_install_seconds",
   "available_pct", "ade_mb", "ade_pct_of_ram",
@@ -261,6 +274,7 @@ const BOOLEAN_PROPERTIES = new Set([
   "recoverable", "recovered", "paired", "cached_data", "is_packaged", "native_staging_completed",
   "dev_brain_running", "replay_active", "layer_applied",
   "unchanged", "cached", "safety_blocked",
+  "has_projects",
 ]);
 
 // Actions emitted only by daemon services (not user-mutation ledger rows) that
@@ -302,15 +316,18 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // (Start fresh, Use this copy). completed | failed.
   "project_data_restore",
   "project_data_start_fresh",
-  // Settings → Location → Move…: whether people move a
+  // Settings → This project → Move…: whether people move a
   // project at all, and how often a move fails. completed | failed.
   "project_move",
-  // Settings → Location / Lanes → a project health fix (Update paths, Relink
+  // Settings → This project / Lanes → a project health fix (Update paths, Relink
   // lanes, …): whether people use them and how often one fails. completed | failed.
   "project_health_fix",
   // A GitHub clone from the Add project form or onboarding (feature
   // "projects"): how often it works. completed | failed, with `failure_kind`.
   "project_clone",
+  // Import from T3 Code (feature "projects"): completed | cancelled (Stop) |
+  // failed, with how many chats it copied as `count_bucket`.
+  "t3_import",
   // Settings → Background service → "Stop and quit ADE": whether people turn
   // the always-on service off at all. completed | rejected (a guard refused) | failed.
   "background_service_stop",
@@ -455,13 +472,22 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   "cloud_machine_create",
   // The box actions on a provider card (feature "connections"): which ones
   // people take from ADE. Outcome is the action, prefixed (box_sleep |
-  // box_wake | box_resize | box_backup | box_delete | box_set_sleep |
+  // box_wake | box_sign_in | box_resize | box_backup | box_delete | box_set_sleep |
   // box_copy | box_move | box_reconnect), only when it worked.
   // Never the box, its size, price, workspace, or a refusal.
   "cloud_machine_action",
   // ADE Cloud's plan and hours (feature "connections"): plan_checkout | plan_portal
   // (the Stripe page opened) | extra_on | extra_off (the switch). Never an amount.
   "cloud_plan",
+  // "Where should iPhone work run?" (feature "connections"), one action per kind
+  // of work: started (the card showed) | completed (a place picked) | denied (No) |
+  // dismissed (closed) | blocked (an agent aimed at another place than the pick).
+  // `device_pick_changed`: a person moved a pick from the small line. Never the
+  // place, a computer, a price, or why it was asked.
+  "device_pick_ios",
+  "device_pick_android",
+  "device_pick_mac",
+  "device_pick_changed",
   // Sign-ins for cloud machines (feature "connections"): which providers
   // people sign in once for every new cloud machine. Outcome is the
   // provider, prefixed (signin_claude | signin_codex | …), only once it is
@@ -475,7 +501,7 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // partial: its chats couldn't all be deleted | failed). `cloud_clear_caches`: a computer's caches cleared
   // (completed | failed | denied, an agent's ask declined). `cloud_disk_grow`: an
   // agent's grow of its computer's disk (completed: a grow was asked | denied: the
-  // person or the agent limits said no | rejected: at the storage limit | failed:
+  // person said no | rejected: at the storage limit | failed:
   // busy or couldn't run); none when it already fits. `cloud_default_size`:
   // the person picked another size for new lanes (size_<tier>). Never the
   // lane, project, computer, branch, prompt, size of a computer, or an error.
@@ -517,8 +543,12 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // coarse outcomes and nothing about the lane, the chat, or the screen.
   "mac_desktop",
   // The same three coarse outcomes for the lane's App Control session: one
-  // started, an agent drove it, or a recording was filed as proof.
+  // started, an agent drove it, or a recording was filed as proof. Plus a live
+  // view of it opened, as video or as pictures.
   "app_control",
+  // A live view of a browser tab opened from another device or window, as
+  // video or as pictures. Never the page, its URL or title, or the viewer.
+  "browser_live_view",
   // Whether agents use the user's own browser (`ade browser attach`): one
   // coarse `started` outcome. Never the browser, machine, tab, URL, or chat.
   "user_browser",
@@ -540,6 +570,7 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // couldn't read the account yet (`failed`). Never the machine, the
   // repository, the notes, the conversation, or the routines.
   "cto_home_move",
+  "cto_copy_recovery",
   // The person put an emoji on a CTO reply. Adoption only: never the emoji,
   // the message, the chat, or the machine.
   "cto_message_reaction",
@@ -561,10 +592,14 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // Scouts (the CTO's kind, many per account): a brain hosts one on this
   // computer (`scout_hosted`, `started`, automatic, once a day) and a scout's
   // home accepts an ask (`scout_ask`, `completed`; `mode` automatic from an
-  // agent, manual from a terminal; once an hour per mode). Never the scout,
-  // its name, project or model, the question, the asker, or the machine.
+  // agent, manual from a terminal; once an hour per mode), and a scout's
+  // "Buy this?" card ends (`scout_purchase`: `approved`, `declined`, or
+  // `timeout` with no answer; once per outcome every four hours). Never the
+  // scout, its name, project or model, the question, the asker, the site, the
+  // total, or the machine.
   "scout_hosted",
   "scout_ask",
+  "scout_purchase",
   // Take over and hand back of a chat's browser, screen or device: an agent
   // asked (`started`, automatic), a person took one on their own (`opened`) or
   // took the agent's ask (`approved`), and the end: handed back (`completed`),
@@ -638,6 +673,11 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // down it (automatic). Never the models, accounts or steps.
   "fallback_chain_set",
   "fallback_chain_moved",
+  // A chat became a DAEX Lead or a normal chat again. Never its avatar or crew.
+  "lead_mode_set",
+  // Claude answered on its fallback model (outcome completed: the chat moved
+  // to it | kept). Automatic. Never the models or the chat.
+  "model_fallback",
   // A user resumed an interrupted turn (outcome completed | re_asked). Never
   // the chat, the turn, or why it stopped.
   "turn_resumed",
@@ -648,6 +688,10 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   "turn_kept_waiting",
   "turn_nudged",
   "turn_retried",
+  // A person chose how to go on when Copilot lost a chat's conversation
+  // (outcome continued: with a recap | refreshed: started fresh | cancelled).
+  // Never the chat, the recap, or the message.
+  "copilot_session_recovery",
   "new_lane_launch",
   // One event after Codex realtime or DAEX Voice (Gemini Live 1) starts/ends a
   // chat voice call. Scoped to a chat session locally; closed enums and counts
@@ -682,7 +726,8 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // failed. Never the title, the body, the link, or which phones got it.
   "notification_sent",
   // The dev home. Which machine-level top tab was opened, which widget was
-  // added to the home page, and how connecting Apple Music or Spotify ended.
+  // added to the home page, how connecting Apple Music ended, and whether the
+  // Music tab was switched to Apple Music or Spotify.
   // Never a URL, a tab, a song, a layout, an account, or a widget's settings.
   "tab_opened",
   "widget_added",
@@ -711,7 +756,7 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // the action, or which slot.
   "shortcut_changed", "quick_slot_used",
   "music_connected",
-  "spotify_connected",
+  "music_player_chosen",
   // Find in a chat or a diff (⌘F), and the ⌘K "Find … in this chat" hand-off.
   // Whether an installation opens find, on which surface, and whether the
   // palette's words get used. Never the query, the chat, the diff, or a match.
@@ -781,9 +826,32 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   "onboarding_projects_shown",
   "onboarding_completed",
   "onboarding_skipped",
-  // The in-project tour: its finish card closed, or Skip tour.
+  // The in-project tour: started, finish card closed, or Skip tour.
+  "onboarding_tour_started",
   "onboarding_tour_completed",
   "onboarding_tour_skipped",
+  // Focus Home zero-GitHub onboarding funnel (feature "home"):
+  // landing seen, first prompt attempted/blocked/sent, instant hosted project
+  // created, and cloud chat auto-opened. Closed enums and numeric ms only.
+  "home_landing_seen",
+  "home_prompt_attempted",
+  "home_prompt_blocked",
+  "home_prompt_sent",
+  "instant_project_created",
+  "cloud_chat_auto_opened",
+  "web_no_machine_home_seen",
+  "web_no_machine_cta_clicked",
+  // Publish to GitHub funnel (feature "projects"): started, completed, failed
+  // with closed storage_kind, credential_source, trigger, and failure_kind.
+  "publish_started",
+  "publish_completed",
+  "publish_failed",
+  // Artifacts auto-save health (feature "artifacts") and on-demand project
+  // copy outcomes (feature "projects"). Never file names, repo names, or paths.
+  "auto_save_skipped_file",
+  "auto_save_approaching_limit",
+  "auto_save_cap_hit",
+  "project_copy",
   // Onboarding & activation funnel telemetry:
   // - `provider_setup` (feature "onboarding"): provider/model setup shown,
   //   completed, or failed (with `provider` and coarse `reason`/`error_code`,
@@ -838,6 +906,10 @@ const EVENT_PROPERTY_KEYS: Record<ProductAnalyticsEventName, ReadonlySet<string>
     ...GITHUB_CONNECT_FUNNEL_KEYS,
     // App-wide banner impression/click/dismissal (`bannerAnalytics.ts`): closed values only.
     "banner_id", "banner_action", "banner_tone",
+    // Focus Home funnel, Onboarding Tour trigger, Publish to GitHub, and Artifacts/Copy health.
+    "has_projects", "project_count_bucket", "free_github_gate_mode",
+    "destination", "checkout_mode", "wait_ms", "trigger",
+    "storage_kind", "credential_source",
   ]),
   ade_work_session_started: new Set(["feature", "action", "outcome", "source", "mode", "provider"]),
   // `trigger`: what started a chat's first settled turn (`TURN_TRIGGERS`).
@@ -1021,7 +1093,8 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // Linear and GitHub issues opened, edited and created in ADE.
     "issues",
     // The dev home: which machine-level tabs (Browser, Music) and home widgets
-    // an installation uses, and whether Apple Music gets connected.
+    // an installation uses, whether Apple Music gets connected, and which
+    // player the Music tab uses.
     "home",
     // Find (⌘F) in a chat or a diff, and the ⌘K hand-off into a chat's find bar.
     "find",
@@ -1054,8 +1127,10 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // Reports to ADE: the error screens' report dialog and its send, the
     // public GitHub issue after a send, and ADE's automatic sends.
     "issue_report",
-    // Adding a project to this computer (action "project_clone").
+    // Adding a project to this computer (action "project_clone", "project_copy", "publish_*").
     "projects",
+    // DAEX-hosted Artifacts auto-save health (skipped files, storage limits).
+    "artifacts",
     // App-wide banners (`bannerAnalytics.ts`: shown, clicked, dismissed).
     "app_banner",
   ]),
@@ -1091,7 +1166,7 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // `install_on_quit_deferred`, feature "updates"). Prefixed and closed so no
     // arbitrary blocker name or free text can cross the boundary.
     "defer_os_active", "defer_runtime_busy", "defer_unsaved_editors",
-    "defer_voice_dictation", "defer_recording", "defer_remote_interaction",
+    "defer_voice_dictation", "defer_recording", "defer_music", "defer_remote_interaction",
     "defer_scheduled_work", "defer_power_event", "defer_safety_check",
     "defer_agents_running", "defer_work_unknown",
     // Crash referee (`crash_referee`), server kill switch (`update_blocked`),
@@ -1156,11 +1231,13 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // confused with another action's outcome.
     "mode_focus", "mode_focus_grid",
     // The cloud box actions, prefixed like the tool ids.
-    "box_sleep", "box_wake", "box_resize", "box_backup", "box_delete", "box_set_sleep", "box_copy", "box_move", "box_reconnect", "box_push_all_work",
+    "box_sleep", "box_wake", "box_sign_in", "box_resize", "box_backup", "box_delete", "box_set_sleep", "box_copy", "box_move", "box_reconnect", "box_push_all_work",
     // ADE Cloud's plan: the Stripe pages opened and the extra-hours switch.
     "plan_checkout", "plan_portal", "extra_on", "extra_off",
-    // The size an ADE Cloud lane starts with by default (`CLOUD_TIER_IDS`).
+    // The size a DAEX Cloud lane starts with by default (`CloudSizeId`): the
+    // four tiers and the server's sizes with no tier. Any other is dropped.
     "size_small", "size_medium", "size_large", "size_xlarge",
+    "size_c-4x16", "size_c-4x32", "size_vm-2x8", "size_vm-8x32",
     // The provider of a sign-in saved for cloud machines (`CLOUD_SIGN_INS`).
     "signin_claude", "signin_codex", "signin_cursor", "signin_droid", "signin_grok",
     "signin_copilot", "signin_devin", "signin_muse", "signin_openrouter", "signin_qwen",
@@ -1174,6 +1251,9 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // being created; these two are an agent driving it and a recording filed
     // as proof. A fourth spelling is dropped, not widened.
     "agent_drove", "recorded",
+    // A live view of App Control or a browser tab: encoded video, the picture
+    // fallback where no encoder runs, and somebody taking control in it.
+    "viewed_video", "viewed_pictures", "took_control",
     // The Apple panel's facts (`apple_device`), closed in
     // `APPLE_DEVICE_ANALYTICS_OUTCOMES`.
     ...APPLE_DEVICE_ANALYTICS_OUTCOMES,
@@ -1208,6 +1288,8 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     "enabled", "disabled", "nothing_to_reset", "no_credit", "already_redeemed",
     // Which machine-level top tab was opened, prefixed like the Work tool ids.
     "tab_browser", "tab_music",
+    // Which player the Music tab was switched to (action "music_player_chosen").
+    "player_apple", "player_spotify",
     // Where a Home prompt went (action "prompt_sent"), prefixed like the others.
     "dest_local", "dest_remote", "dest_cloud", "dest_personal",
     // Which home widget was added, prefixed for the same reason. Closed to the
@@ -1258,6 +1340,15 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     "refused_at_sign_in_code_used_up", "refused_at_sign_in_computer_used",
     // What a saved computer-use sequence did (`cua_replay`).
     ...CUA_REPLAY_OUTCOMES,
+    // Focus Home prompt blocked & auto-open cloud chat outcomes.
+    "blocked",
+    // Hosted web "no machine" Home surface impressions and CTA clicks.
+    ...WEB_NO_MACHINE_HOME_SURFACES,
+    ...WEB_NO_MACHINE_HOME_CTAS,
+    // Artifacts auto-save skipped-file categories (never file names or paths).
+    "large_file", "secret_file", "large_and_secret",
+    // On-demand project copy outcomes (`project_copy`).
+    ...PROJECT_COPY_OUTCOMES,
   ]),
   provider: PROVIDER_VALUES,
   model_family: new Set([
@@ -1310,6 +1401,9 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     "work_session_completed", "cli_session_started",
     // What started an agent turn (`TURN_TRIGGERS`, on the turn events).
     "user", "restart_resume", "scheduled_wake", "automation", "other",
+    // Onboarding tour triggers and Publish to GitHub entry triggers.
+    ...TOUR_TRIGGERS,
+    ...PUBLISH_TRIGGERS,
   ]),
   user_action: new Set(["accepted", "deferred", "dismissed"]),
   // A closed, code-authored vocabulary with no user data in it, which is why it
@@ -1335,7 +1429,7 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
   // build has never heard of. The brain's user-facing sentence is NOT a
   // fallback: it is free text.
   refusal_code: new Set<string>([...ACCOUNT_MACHINE_REFUSAL_CODES, "other"]),
-  failure_kind: new Set<string>(["timeout", "auth", "network", "exists", "other"]),
+  failure_kind: new Set<string>(["timeout", "auth", "network", "exists", "other", ...PUBLISH_FAILURE_KINDS]),
   busy_reason: new Set<string>(["writer_lock", "turn_active"]),
   cause: new Set<string>([...ACCOUNT_PUBLISH_FAILURE_CAUSES, "fallback_from_daex", "fallback_from_codex"]),
   kind: new Set<string>(["memory", "swap", "wal", "cpu"]),
@@ -1364,6 +1458,12 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
   banner_id: new Set<string>(APP_BANNER_ANALYTICS_IDS),
   banner_action: new Set<string>(APP_BANNER_ANALYTICS_ACTIONS),
   banner_tone: new Set<string>(APP_BANNER_ANALYTICS_TONES),
+  project_count_bucket: new Set<string>(["0", "1", "2_5", "6_plus"]),
+  free_github_gate_mode: new Set<string>(HOME_LANDING_GATE_MODES),
+  destination: new Set<string>(HOME_PROMPT_DESTINATIONS),
+  checkout_mode: new Set<string>(HOME_CHECKOUT_MODES),
+  storage_kind: new Set<string>(PUBLISH_STORAGE_KINDS),
+  credential_source: new Set<string>(PUBLISH_CREDENTIAL_SOURCES),
 };
 
 export function safeProductAnalyticsString(value: ProductAnalyticsPropertyValue): string | null {
@@ -1406,10 +1506,13 @@ export const FEATURE_FAILURE_REASONS: ReadonlySet<string> = new Set([
   "cancelled", "timeout", "expired", "denied", "refused", "network", "auth", "permission",
   "rate_limited", "unavailable", "unsupported", "signed_out", "out_of_hours",
   "github_missing", "github_too_new", "github_used", "github_checking",
-  "computer_limit", "tier_limit", "owner_limit", "over_plan_limits", "creates_paused",
+  "computer_limit", "disk_limit", "tier_limit", "owner_limit", "over_plan_limits", "creates_paused",
   "free_cap", "missing_origin", "start_failed", "wrong_account", "cli_missing", "requested", "in_progress",
   // Voice call end reasons (`voice_conversation_ended`, feature "chat").
   "idle_timeout", "ceiling_timeout", "system_sleep", "voice", "user", "error", "other",
+  // Focus Home prompt block & instant project failure reasons, plus Artifacts auto-save cap reasons.
+  "no_destination", "cloud_gate", "account_notice", "project_create_failed",
+  "push_too_large", "file_too_large", "storage_quota",
 ]);
 
 const GITHUB_AUTH_CONNECT_MODE_SET: ReadonlySet<string> = new Set(GITHUB_AUTH_CONNECT_MODE_VALUES);

@@ -187,15 +187,20 @@ export function createMachinePowerMonitor(
     ? options.createGapDetector(onGap)
     : createSuspendGapDetector({ now, onGap });
 
+  let refreshSeq = 0;
+  let lastAppliedSeq = 0;
+
   const refreshPower = async (): Promise<MachinePower | null> => {
+    const seq = ++refreshSeq;
     const next = await readPower();
-    if (disposed) return next ?? power;
+    if (disposed || seq < lastAppliedSeq) return power;
     if (next === null) {
       // A read that failed knows nothing, so it overwrites nothing. Replacing a
       // real reading with the reader's old "on external power" default was how
       // one `pmset` timeout republished a laptop on battery as plugged in.
       return power;
     }
+    lastAppliedSeq = seq;
     const changed = JSON.stringify(power) !== JSON.stringify(next);
     power = next;
     if (changed) emit({ kind: "power-change", at: now(), power: next });

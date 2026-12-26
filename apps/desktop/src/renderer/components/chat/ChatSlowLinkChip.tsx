@@ -1,6 +1,7 @@
 import { WifiLow } from "@phosphor-icons/react";
 import { closeSlowLinkChip, useLinkRoundTripMs, useSlowLinkChipShown } from "../../state/projectMachines";
 import { StatusChip } from "../ui/notice";
+import { useChatPaneScope } from "./agentChatApi";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 
 /**
@@ -11,7 +12,8 @@ import { useChatRuntimeScope } from "./ChatRuntimeScope";
  */
 export function ChatSlowLinkChip() {
   const scope = useChatRuntimeScope();
-  const targetId = scope.binding?.kind === "remote" ? scope.binding.targetId : null;
+  const machineName = useChatPaneScope()?.machineName?.trim() || scope.machineName;
+  const targetId = scope.homeBinding?.kind === "remote" ? scope.homeBinding.targetId : null;
   const shown = useSlowLinkChipShown(targetId);
   const rttMs = useLinkRoundTripMs(shown ? targetId : null);
   if (!shown || !targetId) return null;
@@ -23,14 +25,14 @@ export function ChatSlowLinkChip() {
         <>
           {"Slow connection to "}
           {/* A long machine name is cut, so the X stays in the chip; the hover has it in full. */}
-          <span className="inline-block max-w-[18ch] truncate align-bottom">{scope.machineName}</span>
+          <span className="inline-block max-w-[18ch] truncate align-bottom">{machineName}</span>
         </>
       )}
       detail={typeof rttMs === "number" ? `${Math.round(rttMs)} ms` : undefined}
       tooltip={[
         typeof rttMs === "number"
-          ? `Round trip to ${scope.machineName}: ${Math.round(rttMs)} ms.`
-          : `Slow connection to ${scope.machineName}.`,
+          ? `Round trip to ${machineName}: ${Math.round(rttMs)} ms.`
+          : `Slow connection to ${machineName}.`,
         "Pictures load when you click them, and terminals show what you type before the machine echoes it.",
       ].filter(Boolean).join(" ")}
       onDismiss={() => closeSlowLinkChip(targetId)}

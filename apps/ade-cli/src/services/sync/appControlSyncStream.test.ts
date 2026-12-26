@@ -332,7 +332,15 @@ describe("createAppControlSyncStream", () => {
     // The app moved to a window this viewer has not seen: its size is not for that one.
     session = { ...session, cdpTargetId: "page-2" };
     await expect(stream.resizeWindow({ ...own, restore: true })).rejects.toMatchObject({ code: APP_CONTROL_INPUT_STALE_VIEW_CODE });
+    // Live video brings the picture on its own socket, so that viewer names the window it shows.
+    await stream.subscribe({ laneId: "lane-1", subscriptionId: "live", connectionId: "conn-1", pictures: false, sink: sink() });
+    const live = { ...own, subscriptionId: "live", restore: true };
+    for (const targetId of ["page-1", undefined]) {
+      await expect(stream.resizeWindow({ ...live, targetId })).rejects.toMatchObject({ code: APP_CONTROL_INPUT_STALE_VIEW_CODE });
+    }
     expect(calls).toHaveLength(1);
+    await stream.resizeWindow({ ...live, targetId: "page-2" });
+    expect(calls).toHaveLength(2);
     session = { ...session, cdpTargetId: "page-1" };
     const logs = await stream.logs(own);
     expect(logs.console[0]?.source).toBe("app.js:3");

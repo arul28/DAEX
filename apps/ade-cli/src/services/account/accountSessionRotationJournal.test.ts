@@ -94,13 +94,15 @@ describe("account session rotation journal", () => {
    */
   it("refuses to begin behind a live, fresh peer", () => {
     const store = createStore();
-    writeEntry(store);
     const { journal, actions } = buildJournal(store, { pidAlive: (pid) => pid === PEER_PID });
-
+    // The clock went back while the peer refreshes.
+    writeEntry(store, { startedAt: new Date(NOW_MS + 2_000).toISOString() });
+    expect(journal.tryBegin(BEGIN).kind).toBe("peer_in_flight");
+    writeEntry(store);
     expect(journal.tryBegin(BEGIN).kind).toBe("peer_in_flight");
     // The peer's entry is left exactly as it was, and the refusal is reported.
     expect(readEntry(store)).toMatchObject({ pid: PEER_PID, source: "desktop" });
-    expect(actions()).toEqual(["rotation_journal_interrupted"]);
+    expect(actions()).toEqual(["rotation_journal_interrupted", "rotation_journal_interrupted"]);
   });
 
   it("takes over a dead peer's entry as an interrupted rotation", () => {
@@ -159,20 +161,34 @@ describe("account session rotation journal", () => {
   });
 
   /**
-   * A peer may have started its own rotation against a NEWER generation while
-   * ours was in flight. Erasing that entry strips the crash protection from an
-   * exchange still running elsewhere.
+   * A peer may have started its own rotation while ours was in flight, or taken
+   * an old entry of ours over. Erasing that entry strips the crash protection
+   * from an exchange still running elsewhere.
    */
-  it("clears only the generation the caller names", () => {
+  it("clears only this process's entry for a generation the caller names", () => {
     const store = createStore();
-    writeEntry(store, { oldRefreshTokenHash: "gen-peer" });
     const { journal, actions } = buildJournal(store);
 
-    journal.clear("rotation_persisted", "gen-old");
-    expect(readEntry(store)).toMatchObject({ oldRefreshTokenHash: "gen-peer" });
+    for (const kept of [{ pid: OUR_PID, oldRefreshTokenHash: "gen-new" }, { pid: PEER_PID, oldRefreshTokenHash: "gen-old" }]) {
+      writeEntry(store, kept);
+      journal.clear("rotation_persisted", ["gen-older", "gen-old"]);
+      expect(readEntry(store)).toMatchObject(kept);
+    }
+    // A peer takes our old entry over right after it was read.
+    const { getSync } = store;
+    writeEntry(store, { pid: OUR_PID });
+    store.getSync = (key) => {
+      const read = getSync(key);
+      store.getSync = getSync;
+      writeEntry(store, { pid: PEER_PID });
+      return read;
+    };
+    journal.clear("rotation_persisted", ["gen-older", "gen-old"]);
+    expect(readEntry(store)).toMatchObject({ pid: PEER_PID });
     expect(actions()).toEqual([]);
 
-    journal.clear("rotation_persisted", "gen-peer");
+    writeEntry(store, { pid: OUR_PID });
+    journal.clear("rotation_persisted", ["gen-older", "gen-old"]);
     expect(readEntry(store)).toBeNull();
     expect(actions()).toEqual(["rotation_journal_clear"]);
   });

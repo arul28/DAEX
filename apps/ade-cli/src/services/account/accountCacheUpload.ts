@@ -101,6 +101,8 @@ export async function uploadAccountItems<TPending extends AccountCachePending, T
   maxBatch: number;
   put: (batch: TPending[]) => Promise<AccountPutAnswer<TRemote> | null>;
   del: (entry: TPending) => Promise<boolean | AccountStaleDelete<TRemote> | null>;
+  /** The account that queued this has gone: a request now would carry the next account's token. Asked before each one. */
+  abandoned: () => boolean;
   /** Seqs the store already settled without the relay (a value it can never send). */
   completedSeqs?: readonly number[];
 }): Promise<AccountCacheUploadResult<TRemote> | null> {
@@ -113,7 +115,7 @@ export async function uploadAccountItems<TPending extends AccountCachePending, T
   let error: unknown = undefined;
   for (const group of args.groups) {
     if (!group.length) continue;
-    const outcome = await putIsolated(group, args.maxBatch, args.put);
+    const outcome = await putIsolated(group, args.maxBatch, async (batch) => args.abandoned() ? null : await args.put(batch));
     for (const { batch, result } of outcome.landed) {
       if (!result.results && result.updatedAt == null) {
         error = new Error("Account relay returned an incomplete write response.");
@@ -145,7 +147,7 @@ export async function uploadAccountItems<TPending extends AccountCachePending, T
     for (const entry of args.deletes) {
       let answer: boolean | AccountStaleDelete<TRemote> | null;
       try {
-        answer = await args.del(entry);
+        answer = args.abandoned() ? null : await args.del(entry);
       } catch (deleteError) {
         // A delete the relay refuses for the item itself (an older relay and a
         // kind or key it does not know) is parked like a write; the deletes

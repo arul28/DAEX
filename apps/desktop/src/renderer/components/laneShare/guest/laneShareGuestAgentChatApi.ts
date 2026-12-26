@@ -7,6 +7,7 @@ import type {
 } from "../../../../shared/types";
 import type { LaneShareGuestState } from "../../../../shared/laneShareRights";
 import type { MachineBoundAgentChatApi } from "../../chat/agentChatApi";
+import { assertSendTaken } from "../../../../shared/chatQueueFull";
 import { parseCodedErrorMessage } from "../../../../shared/codedError";
 import { logRendererDebugEvent } from "../../../lib/debugLog";
 import { CONSERVATIVE_ATTACHMENT_STAGING_MODE } from "../../chat/chatAttachmentStaging";
@@ -296,7 +297,7 @@ export function createLaneShareGuestAgentChatApi(
       // The owner's computer drops a repeated send by this id (a retry after a lost answer).
       if (typeof sendArgs.clientSendId !== "string") sendArgs.clientSendId = `lsg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
       try {
-        await call("chat.send", sendArgs);
+        assertSendTaken(await call("chat.send", sendArgs));
       } catch (error) {
         if (!(await savedAsDraftAfterLock(error, args))) throw error;
       }

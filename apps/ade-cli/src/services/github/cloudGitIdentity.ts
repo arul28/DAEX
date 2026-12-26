@@ -11,13 +11,17 @@
  *    person on GitHub. The user comes from the ADE GitHub App status
  *    (`GET /github/app/status`), else from `GET api.github.com/user` with
  *    the GitHub token this computer's git uses.
- * 2. With no GitHub user: a neutral ADE identity (`NEUTRAL_IDENTITY`).
+ * 2. The GitHub user the person connected for DAEX Upstream, on a computer
+ *    that got their token for a task. They can change it at any time, so this
+ *    one is looked up again each time.
+ * 3. With no GitHub user: a neutral ADE identity (`NEUTRAL_IDENTITY`).
  *
  * ADE never writes over an identity that a person or an agent set. It
  * remembers the value it wrote (`<ADE_HOME>/cloud/git-identity.json`). A
  * global identity that is not that value belongs to someone else and stays.
  * The value ADE wrote is replaced only by a better one: the neutral identity
- * gives way to the GitHub user when GitHub is connected later.
+ * gives way to the GitHub user when GitHub is connected later, and nothing
+ * gives way to the neutral one.
  */
 import { execFile } from "node:child_process";
 import fs from "node:fs";
@@ -28,7 +32,7 @@ import { BRAND } from "../../../../desktop/src/shared/brand";
 export const NEUTRAL_GIT_IDENTITY = { name: BRAND.CLOUD_NAME, email: "cloud@users.noreply.ade-app.dev" } as const;
 
 export type CloudGitIdentity = { name: string; email: string };
-export type CloudGitIdentitySource = "github" | "neutral";
+export type CloudGitIdentitySource = "github" | "upstream" | "neutral";
 
 /** What ADE wrote, so a later run knows the global identity is its own. */
 type IdentityState = { v: 1; name: string; email: string; source: CloudGitIdentitySource };
@@ -52,6 +56,8 @@ export type CloudGitIdentityDeps = {
   readAppUser: () => Promise<GithubUser | null>;
   /** The GitHub token this computer's git uses, or null. Used only when the App has no user. */
   readGithubToken: () => Promise<string | null>;
+  /** The GitHub user the person connected for DAEX Upstream, or null. Used only when nothing else names one. */
+  readUpstreamUser?: () => Promise<GithubUser | null>;
   /** Called after a write, so cached `git config` reads in this process see the new value. */
   onWritten?: () => void;
   logger?: { info(event: string, data?: unknown): void; warn(event: string, data?: unknown): void };
@@ -77,7 +83,7 @@ function readState(adeHome: string): IdentityState | null {
   try {
     const parsed = JSON.parse(fs.readFileSync(statePath(adeHome), "utf8")) as Partial<IdentityState>;
     if (parsed?.v !== 1 || typeof parsed.name !== "string" || typeof parsed.email !== "string") return null;
-    if (parsed.source !== "github" && parsed.source !== "neutral") return null;
+    if (parsed.source !== "github" && parsed.source !== "upstream" && parsed.source !== "neutral") return null;
     return { v: 1, name: parsed.name, email: parsed.email, source: parsed.source };
   } catch {
     return null;
@@ -116,19 +122,25 @@ async function readUserWithToken(token: string): Promise<GithubUser | null> {
   return validGithubUser(body?.login, body?.id);
 }
 
-async function resolveGithubUser(deps: CloudGitIdentityDeps): Promise<GithubUser | null> {
+async function resolveGithubUser(deps: CloudGitIdentityDeps): Promise<{ user: GithubUser; source: "github" | "upstream" } | null> {
   try {
     const fromApp = await deps.readAppUser();
-    if (fromApp) return fromApp;
+    if (fromApp) return { user: fromApp, source: "github" };
   } catch (error) {
     deps.logger?.warn("cloud.git_identity_app_read_failed", { error: error instanceof Error ? error.message : String(error) });
   }
   try {
     const token = await deps.readGithubToken();
-    if (!token) return null;
-    return await readUserWithToken(token);
+    const fromToken = token ? await readUserWithToken(token) : null;
+    if (fromToken) return { user: fromToken, source: "github" };
   } catch (error) {
     deps.logger?.warn("cloud.git_identity_user_read_failed", { error: error instanceof Error ? error.name : "unknown" });
+  }
+  try {
+    const fromUpstream = await deps.readUpstreamUser?.();
+    return fromUpstream ? { user: fromUpstream, source: "upstream" } : null;
+  } catch (error) {
+    deps.logger?.warn("cloud.git_identity_upstream_read_failed", { error: error instanceof Error ? error.name : "unknown" });
     return null;
   }
 }
@@ -155,9 +167,10 @@ export async function ensureCloudGitIdentity(deps: CloudGitIdentityDeps): Promis
     // ADE's GitHub identity is the best value: nothing more to look up.
     if (ours && written?.source === "github") return { state: "current", source: "github" };
 
-    const user = await resolveGithubUser(deps);
-    const target = user ? githubNoreplyIdentity(user) : NEUTRAL_GIT_IDENTITY;
-    const source: CloudGitIdentitySource = user ? "github" : "neutral";
+    const found = await resolveGithubUser(deps);
+    if (!found && ours && written) return { state: "current", source: written.source };
+    const target = found ? githubNoreplyIdentity(found.user) : NEUTRAL_GIT_IDENTITY;
+    const source: CloudGitIdentitySource = found?.source ?? "neutral";
     if (ours && written?.source === source && written.name === target.name && written.email === target.email) {
       return { state: "current", source };
     }
@@ -198,8 +211,9 @@ export function createBrainCloudGitIdentity(deps: {
   accountAccessToken: (options?: { forceRefresh?: boolean }) => Promise<string | null>;
   readGithubToken: () => Promise<string | null>;
   logger: NonNullable<CloudGitIdentityDeps["logger"]>;
-}): { ensure: () => Promise<CloudGitIdentityOutcome> } {
+}): { ensure: () => Promise<CloudGitIdentityOutcome>; noteUpstreamConnected: () => Promise<unknown> } {
   let running: Promise<CloudGitIdentityOutcome> | null = null;
+  let upstreamConnected = false;
   const readAppUser = async (): Promise<GithubUser | null> => {
     const baseUrl = deps.directoryBaseUrl();
     if (!baseUrl) return null;
@@ -217,6 +231,14 @@ export function createBrainCloudGitIdentity(deps: {
     if (!answer.ok || !answer.status.connected) return null;
     return validGithubUser(answer.status.githubLogin, answer.status.githubUserId);
   };
+  const readUpstreamUser = async (): Promise<GithubUser | null> => {
+    const baseUrl = deps.directoryBaseUrl();
+    // Only a computer that got the token for a task works as this person.
+    if (!baseUrl || !upstreamConnected) return null;
+    const { createCloudApiClient } = await import("../../../../desktop/src/shared/cloudApiClient");
+    const answer = await createCloudApiClient({ baseUrl, accessToken: deps.accountAccessToken }).upstreamGithub();
+    return answer.state === "connected" ? validGithubUser(answer.login, answer.githubId) : null;
+  };
   const ensure = (): Promise<CloudGitIdentityOutcome> => {
     running ??= (async () => {
       const { invalidateGitRepoCache } = await import("../../../../desktop/src/main/services/git/gitRepoCache");
@@ -224,6 +246,7 @@ export function createBrainCloudGitIdentity(deps: {
         adeHome: deps.adeHome,
         readAppUser,
         readGithubToken: deps.readGithubToken,
+        readUpstreamUser,
         // `getUserIdentity` keeps `git config` reads as stable answers.
         onWritten: () => invalidateGitRepoCache(),
         logger: deps.logger,
@@ -233,5 +256,13 @@ export function createBrainCloudGitIdentity(deps: {
     });
     return running;
   };
-  return { ensure };
+  return {
+    ensure,
+    /** This computer got the person's DAEX Upstream token: its commits name that GitHub account once this settles. */
+    noteUpstreamConnected: () => {
+      upstreamConnected = true;
+      // A check that began before this one reads the account from before the change.
+      return (running ?? Promise.resolve()).then(ensure);
+    },
+  };
 }

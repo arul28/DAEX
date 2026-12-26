@@ -17,7 +17,7 @@ import { SecretProjectsList } from "./SecretProjectsList";
 import { BRAND } from "../../../../shared/brand";
 
 
-/** The project picker of a secret: every project, then this computer's projects. */
+/** The project picker of a secret: every project, then the account's and this computer's projects. */
 function ProjectSelect({
   value,
   onChange,
@@ -119,7 +119,7 @@ function SecretField({
 
 /**
  * The project a dialog saves for: the open project until the person picks
- * one, also when this computer's projects arrive after the dialog opened.
+ * one, also when the projects arrive after the dialog opened.
  */
 function useScopeChoice(defaultScope: string | null): [string | null, (next: string | null) => void] {
   const [picked, setPicked] = useState<{ scope: string | null } | null>(null);

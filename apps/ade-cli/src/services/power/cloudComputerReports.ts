@@ -11,6 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { CloudBrainAccess } from "../../../../desktop/src/main/services/adeCloud/cloudBrainAccess";
 import type { CloudDiskUsageReport, CloudIgnoredFiles, CloudSustainedCpuReport } from "../../../../desktop/src/shared/adeCloud";
+import { readUnownedBranches } from "../../../../desktop/src/main/services/git/unownedBranches";
 import { readCloudIgnoredFiles } from "./cloudIgnoredFiles";
 import type { ProjectScopeRegistry } from "../projects/projectScope";
 import type { ProjectRegistry } from "../projects/projectRegistry";
@@ -21,7 +22,6 @@ import { DB_COMPAT_LEVEL } from "../../../../desktop/src/shared/releaseCompat";
 import { scrubFreeTextThenCut } from "../../../../desktop/src/shared/sentry/scrub";
 import { probeLocalDatabaseHealth } from "../../../../desktop/src/main/services/updates/updateTransaction";
 import { listLocalDatabases } from "../../../../desktop/src/main/services/startupRecovery/databaseCopies";
-import { revealLeanPrimaryWork } from "../../../../desktop/src/main/services/projects/cloudPartialClone";
 
 /**
  * After a failed update check or start, the idle step waits this long before
@@ -94,12 +94,13 @@ export function createCloudComputerReports(deps: {
   };
   return {
     /**
-     * "Work not on GitHub yet": an uncommitted file, or a commit no remote has
+     * "Work not on GitHub yet": an uncommitted file, one Archive & Reclaim set aside, or a commit no remote has
      * (`readUnsavedWork`), not commits past the lane's base. A pushed branch
      * is saved, a squash-merged one whose PR head is the branch is saved, and
-     * the main checkout's own commits count. A lane git can't read counts as
+     * the main checkout's own commits count, as do those on a branch no lane
+     * names (`readUnownedBranches`). A lane git can't read counts as
      * unsaved, so a broken read never reads "all on GitHub". Local refs only,
-     * no fetch: a branch deleted on GitHub unmerged reads as saved until the
+     * no fetch (only a branch no lane names asks GitHub for its pull requests): a branch deleted on GitHub unmerged reads as saved until the
      * next fetch prunes it. A delete fetches with prune before it reads
      * (`cloudPushWork.ts`), so no work is lost.
      */
@@ -109,19 +110,25 @@ export function createCloudComputerReports(deps: {
       let unpushed = false;
       let prState: "draft" | "open" | "merged" | "closed" | null = null;
       for (const runtime of runtimes) {
-        for (const lane of await runtime.laneService.list({ includeArchived: true, includeStatus: false })) {
+        const lanes = await runtime.laneService.list({ includeArchived: true, includeStatus: false });
+        for (const lane of lanes) {
           if (lane.laneType !== "primary") prState ??= runtime.prService?.getForLane(lane.id)?.state ?? null;
           if (unpushed) continue;
           try {
-            // A lean main folder keeps most files off disk; work put there is made visible to git first.
-            if (lane.laneType === "primary" && lane.worktreePath) await revealLeanPrimaryWork(lane.worktreePath, deps.logger);
             const work = await runtime.laneService.readUnsavedWork(lane.id);
-            if (work.dirty) unpushed = true;
+            if (work.dirty || work.setAside) unpushed = true;
             else if (work.unpushedCommits > 0) unpushed = !(await runtime.laneService.getAutoArchiveFacts(lane.id)).mergedPrHasHead;
           } catch (error) {
             unpushed = true;
             deps.logger?.warn("cloud.lane_work_unreadable", { laneId: lane.id, error: error instanceof Error ? error.message : String(error) });
           }
+        }
+        if (unpushed) continue;
+        try {
+          unpushed = (await readUnownedBranches({ cwd: runtime.projectRoot, laneRefs: lanes.map((lane) => lane.branchRef) })).length > 0;
+        } catch (error) {
+          unpushed = true;
+          deps.logger?.warn("cloud.branch_work_unreadable", { error: error instanceof Error ? error.message : String(error) });
         }
       }
       return { checkedAt: Date.now(), unpushed, prState };

@@ -34,26 +34,40 @@ export function UsageSparkline({
   });
   const line = points.map(([x, y], index) => `${index === 0 ? "M" : "L"} ${x.toFixed(1)} ${y.toFixed(1)}`).join(" ");
   const area = `${line} L ${SPARK_W} ${height} L 0 ${height} Z`;
-  const [lastX, lastY] = points[points.length - 1]!;
+  const [, lastY] = points[points.length - 1]!;
   return (
-    <span className="usage-spark" style={{ height }} role="img" aria-label={label}>
-    <svg
-      className="usage-spark"
-      viewBox={`0 0 ${SPARK_W} ${height}`}
-      preserveAspectRatio="none"
-      style={{ height }}
-      aria-hidden
-    >
-      <defs>
-        <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor={color} stopOpacity={0.28} />
-          <stop offset="100%" stopColor={color} stopOpacity={0} />
-        </linearGradient>
-      </defs>
-      <path d={area} fill={`url(#${gradientId})`} />
-      <path d={line} fill="none" stroke={color} strokeWidth={1.25} strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
-      <circle cx={lastX} cy={lastY} r={1.8} fill={color} />
-    </svg>
+    <span className="usage-spark" style={{ height, position: "relative" }} role="img" aria-label={label}>
+      <svg
+        className="usage-spark"
+        viewBox={`0 0 ${SPARK_W} ${height}`}
+        preserveAspectRatio="none"
+        style={{ height }}
+        aria-hidden
+      >
+        <defs>
+          <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor={color} stopOpacity={0.28} />
+            <stop offset="100%" stopColor={color} stopOpacity={0} />
+          </linearGradient>
+        </defs>
+        <path d={area} fill={`url(#${gradientId})`} />
+        <path d={line} fill="none" stroke={color} strokeWidth={1.25} strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
+      </svg>
+      {/* Drawn outside the stretched SVG so the endpoint stays a crisp circle at any width. */}
+      <span
+        aria-hidden
+        style={{
+          position: "absolute",
+          right: 0,
+          top: `${(lastY / height) * 100}%`,
+          width: 4,
+          height: 4,
+          borderRadius: "50%",
+          background: color,
+          transform: "translate(50%, -50%)",
+          pointerEvents: "none",
+        }}
+      />
     </span>
   );
 }
@@ -82,12 +96,12 @@ export function periodDelta(values: readonly number[], span = 7): number | null 
   return Math.round(((recent - previous) / previous) * 100);
 }
 
-export function DeltaTag({ delta, title }: { delta: number | null; title?: string }) {
+export function DeltaTag({ delta, title, suffix }: { delta: number | null; title?: string; suffix?: string }) {
   if (delta == null) return null;
   const arrow = delta > 0 ? "↑" : delta < 0 ? "↓" : "→";
   return (
     <span className="usage-delta" title={title}>
-      {arrow} {Math.abs(delta)}%
+      {arrow} {Math.abs(delta)}%{suffix ? ` ${suffix}` : ""}
     </span>
   );
 }

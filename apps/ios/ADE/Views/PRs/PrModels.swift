@@ -362,6 +362,9 @@ struct PrDetailWarmEntry {
   var capabilities: PrActionCapabilities?
   var unavailableParts: [String]
   var loadedAt: Date
+  /// The identity returned by the live GitHub detail request. Cache keys
+  /// can alias an old local row even after a repository is renamed.
+  var verifiedGitHubId: String? = nil
 }
 
 /// Precomputed, memoized derivations of the GitHub PR list. Recomputing the

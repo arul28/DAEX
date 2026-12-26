@@ -49,7 +49,21 @@ import {
 } from "../../shared/gravityAttribution";
 import { GITHUB_CONNECT_FUNNEL_VALUES } from "../../shared/githubConnectFunnel";
 import { resolveReleaseChannel } from "../../shared/packageChannel";
-import { normalizeReplaySessionId, type ProductAnalyticsReplayConfig } from "../../shared/types/productAnalytics";
+import {
+  HOME_CHECKOUT_MODES,
+  HOME_LANDING_GATE_MODES,
+  HOME_PROMPT_DESTINATIONS,
+  WEB_NO_MACHINE_HOME_CTAS,
+  WEB_NO_MACHINE_HOME_SURFACES,
+  normalizeReplaySessionId,
+  PUBLISH_CREDENTIAL_SOURCES,
+  PUBLISH_FAILURE_KINDS,
+  PUBLISH_STORAGE_KINDS,
+  PUBLISH_TRIGGERS,
+  TOUR_TRIGGERS,
+  type ProductAnalyticsCapture,
+  type ProductAnalyticsReplayConfig,
+} from "../../shared/types/productAnalytics";
 import { webClientVersion } from "../lib/webClientMode";
 
 const OPT_OUT_KEY = "ade:web-product-analytics-enabled";
@@ -274,7 +288,7 @@ type PendingCapture = {
   event: "ade_app_opened" | "ade_feature_used";
   key: string;
   dedupeMs: number;
-  properties: Record<string, string | boolean>;
+  properties: Record<string, string | number | boolean>;
   userId: string | null;
   nowMs: number;
 };
@@ -552,7 +566,7 @@ async function enqueue(
   event: "ade_app_opened" | "ade_feature_used",
   key: string,
   dedupeMs: number,
-  properties: Record<string, string | boolean>,
+  properties: Record<string, string | number | boolean>,
   userId: string | null,
 ): Promise<void> {
   if (!captureUrl() || !projectToken() || !allowed()) return;
@@ -788,12 +802,108 @@ function webGithubConnectProps(extra: Record<string, string> | undefined): Recor
   return out;
 }
 
+const WEB_DIRECT_FEATURES = new Set(["home", "onboarding", "projects", "artifacts"]);
+const WEB_DIRECT_ACTIONS = new Set([
+  "home_landing_seen",
+  "home_prompt_attempted",
+  "home_prompt_blocked",
+  "home_prompt_sent",
+  "prompt_sent",
+  "instant_project_created",
+  "cloud_chat_auto_opened",
+  "web_no_machine_home_seen",
+  "web_no_machine_cta_clicked",
+  "onboarding_tour_started",
+  "onboarding_tour_completed",
+  "onboarding_tour_skipped",
+  "publish_started",
+  "publish_completed",
+  "publish_failed",
+  "auto_save_approaching_limit",
+]);
+const WEB_DIRECT_STRING_ALLOWLIST: Record<string, ReadonlySet<string>> = {
+  outcome: new Set([
+    "opened", "started", "completed", "cancelled", "failed", "blocked",
+    "timed_out",
+    "dest_local", "dest_remote", "dest_cloud", "dest_personal",
+    // Web "no machine" Home surface impressions and CTA clicks (shared with productAnalyticsPolicy).
+    ...WEB_NO_MACHINE_HOME_SURFACES,
+    ...WEB_NO_MACHINE_HOME_CTAS,
+  ]),
+  project_count_bucket: new Set(["0", "1", "2_5", "6_plus"]),
+  count_bucket: new Set(["0", "1", "2_5", "6_plus"]),
+  free_github_gate_mode: new Set(HOME_LANDING_GATE_MODES),
+  destination: new Set(HOME_PROMPT_DESTINATIONS),
+  checkout_mode: new Set(HOME_CHECKOUT_MODES),
+  model_family: new Set([
+    "gpt_5", "openai_reasoning", "claude_sonnet", "claude_opus", "claude_haiku",
+    "cursor", "gemini", "grok", "muse", "local", "other",
+  ]),
+  trigger: new Set([...TOUR_TRIGGERS, ...PUBLISH_TRIGGERS]),
+  storage_kind: new Set(PUBLISH_STORAGE_KINDS),
+  credential_source: new Set(PUBLISH_CREDENTIAL_SOURCES),
+  failure_kind: new Set(PUBLISH_FAILURE_KINDS),
+  reason: new Set([
+    "cancelled", "timeout", "expired", "denied", "refused", "network", "auth",
+    "permission", "rate_limited", "unavailable", "unsupported", "signed_out",
+    "out_of_hours", "github_missing", "github_too_new", "github_used",
+    "github_checking", "computer_limit", "disk_limit", "tier_limit", "owner_limit",
+    "over_plan_limits", "creates_paused", "free_cap", "missing_origin",
+    "start_failed", "wrong_account", "cli_missing", "requested", "in_progress",
+    "no_destination", "cloud_gate", "account_notice", "project_create_failed",
+    "push_too_large", "file_too_large", "storage_quota", "other",
+  ]),
+};
+
+/**
+ * Fallback direct-to-PostHog capture for zero-GitHub / zero-machine hosted web
+ * sessions when no computer is connected yet. Strictly validates against closed
+ * feature, action, and property allowlists so no free text can leave the browser.
+ */
+export function tryCaptureWebDirectFeature(input: Omit<ProductAnalyticsCapture, "surface">): boolean {
+  if (input.event !== "ade_feature_used" || !input.properties) return false;
+  const feature = typeof input.properties.feature === "string" ? input.properties.feature : "";
+  const action = typeof input.properties.action === "string" ? input.properties.action : "";
+  if (!WEB_DIRECT_FEATURES.has(feature) || !WEB_DIRECT_ACTIONS.has(action)) return false;
+  const sanitized: Record<string, string | number | boolean> = {
+    feature,
+    action,
+    source: "web_pre_connect",
+  };
+  for (const [key, value] of Object.entries(input.properties)) {
+    if (key === "feature" || key === "action" || key === "source") continue;
+    if (typeof value === "string") {
+      const allowedSet = WEB_DIRECT_STRING_ALLOWLIST[key];
+      if (allowedSet?.has(value)) sanitized[key] = value;
+    } else if (typeof value === "boolean" && key === "has_projects") {
+      sanitized[key] = value;
+    } else if (typeof value === "number" && Number.isFinite(value) && (key === "duration_ms" || key === "wait_ms")) {
+      sanitized[key] = Math.max(0, Math.min(1_000_000_000, Math.round(value)));
+    }
+  }
+  const dedupeKey = input.dedupeKey ?? `web_direct:${feature}:${action}:${String(sanitized.outcome ?? "")}`;
+  const dedupeMs = typeof input.minimumIntervalMs === "number" && Number.isFinite(input.minimumIntervalMs)
+    ? Math.max(1_000, input.minimumIntervalMs)
+    : 60_000;
+  void enqueue("ade_feature_used", dedupeKey, dedupeMs, sanitized, currentUserId).catch(() => undefined);
+  return true;
+}
+
 const SIGNUP_SOURCE = /^[a-z]{1,24}$/;
 /** The site's first-touch slugs (`SIGNUP_SOURCES` in apps/account-directory/src/signupAnalytics.ts). */
 const KNOWN_SIGNUP_SOURCES = new Set([
   "google", "bing", "chatgpt", "perplexity", "claude", "producthunt", "github", "x", "reddit", "hn",
   "youtube", "linkedin", "direct", "other",
 ]);
+
+/**
+ * In-memory fallback for attribution params stripped from `window.location`
+ * during load, so hardened in-app WebViews that block `localStorage` still
+ * preserve attribution when handing off to a real browser (`webBrowserHandoffHref`).
+ */
+let memorySignupSource: string | null = null;
+let memorySignupEntry: { entry: string; at: number } | null = null;
+let memorySignupAttribution: Record<string, string> | null = null;
 
 /**
  * Keeps the marketing site's first-touch slug (`?daex_src=`, the first one this
@@ -839,6 +949,15 @@ export function rememberSignupSourceFromUrl(): void {
     // The slugs stay in the address bar; nothing else depends on them.
   }
   if (!allowed()) return;
+  if (source && KNOWN_SIGNUP_SOURCES.has(source) && !memorySignupSource) {
+    memorySignupSource = source;
+  }
+  if (entry && SIGNUP_ENTRY.test(entry)) {
+    memorySignupEntry = { entry, at: Date.now() };
+  }
+  if (Object.keys(attribution).length > 0 && !memorySignupAttribution) {
+    memorySignupAttribution = attribution;
+  }
   try {
     const store = storage();
     if (store && source && KNOWN_SIGNUP_SOURCES.has(source) && !store.getItem(SIGNUP_SOURCE_KEY)) {
@@ -893,17 +1012,22 @@ function signupAttributionFromParams(params: URLSearchParams, source: string | n
 /** The kept campaign and first-touch utm values, for the sign-up's metadata (`daex_signup_campaign`, `daex_signup_utm_*`). */
 export function webSignupAttribution(): Record<string, string> | null {
   if (!allowed()) return null;
+  const fromMemory = (): Record<string, string> | null => (memorySignupAttribution ? { ...memorySignupAttribution } : null);
   try {
-    const parsed = JSON.parse(storage()?.getItem(SIGNUP_ATTRIBUTION_KEY) ?? "null") as Record<string, unknown> | null;
-    if (!parsed || typeof parsed !== "object") return null;
+    const store = storage();
+    if (!store) return fromMemory();
+    const raw = store.getItem(SIGNUP_ATTRIBUTION_KEY);
+    if (raw === null) return fromMemory();
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== "object") return fromMemory();
     const out: Record<string, string> = {};
     for (const key of ["campaign", ...UTM_PARAMS]) {
       const value = parsed[key];
       if (typeof value === "string" && signupCampaignSlug(value) === value) out[key] = value;
     }
-    return Object.keys(out).length > 0 ? out : null;
+    return Object.keys(out).length > 0 ? out : fromMemory();
   } catch {
-    return null;
+    return fromMemory();
   }
 }
 
@@ -915,13 +1039,26 @@ export function webAnalyticsAllowed(): boolean {
 /** The site button that opened the web app in the last week, for the sign-up's metadata. */
 export function webSignupEntry(): string | null {
   if (!allowed()) return null;
+  const fallback = (): string | null => {
+    if (!memorySignupEntry) return null;
+    if (Date.now() - memorySignupEntry.at > SIGNUP_ENTRY_TTL_MS || !SIGNUP_ENTRY.test(memorySignupEntry.entry)) return null;
+    return memorySignupEntry.entry;
+  };
   try {
-    const parsed = JSON.parse(storage()?.getItem(SIGNUP_ENTRY_KEY) ?? "null") as { entry?: unknown; at?: unknown } | null;
-    if (!parsed || typeof parsed.entry !== "string" || typeof parsed.at !== "number") return null;
+    const store = storage();
+    if (!store) return fallback();
+    const raw = store.getItem(SIGNUP_ENTRY_KEY);
+    if (raw === null) return fallback();
+    const parsed = JSON.parse(raw) as { entry?: unknown; at?: unknown } | null;
+    if (!parsed || typeof parsed.entry !== "string" || typeof parsed.at !== "number") return fallback();
+    if (memorySignupEntry && memorySignupEntry.at > parsed.at) {
+      const fresher = fallback();
+      if (fresher) return fresher;
+    }
     if (Date.now() - parsed.at > SIGNUP_ENTRY_TTL_MS || !SIGNUP_ENTRY.test(parsed.entry)) return null;
     return parsed.entry;
   } catch {
-    return null;
+    return fallback();
   }
 }
 
@@ -1060,6 +1197,45 @@ export function webGravityAttribution(): string | null {
 }
 
 /**
+ * This page's address for the person's real browser ("Open in Chrome", "Copy
+ * link" in an in-app browser, which has its own storage): the kept ad click
+ * was taken off the address bar when it arrived, so it goes along again, under
+ * the same consent, Global Privacy Control and region checks. A browser that
+ * may not measure passes its "no" instead, as daex.dev's links do. The other
+ * browser checks its own consent and region before it keeps the click. Never
+ * `?daex_gt=`: only a link daex.dev made lifts an earlier "no".
+ */
+export function webBrowserHandoffHref(): string {
+  const url = new URL(window.location.href);
+  const source = webSignupSource();
+  if (source && !url.searchParams.has(SIGNUP_SOURCE_PARAM)) {
+    url.searchParams.set(SIGNUP_SOURCE_PARAM, source);
+  }
+  const entry = webSignupEntry();
+  if (entry && !url.searchParams.has(SIGNUP_ENTRY_PARAM)) {
+    url.searchParams.set(SIGNUP_ENTRY_PARAM, entry);
+  }
+  const attribution = webSignupAttribution();
+  if (attribution) {
+    if (
+      attribution.campaign
+      && attribution.campaign !== attribution.utm_campaign
+      && !url.searchParams.has(SIGNUP_CAMPAIGN_PARAM)
+    ) {
+      url.searchParams.set(SIGNUP_CAMPAIGN_PARAM, attribution.campaign);
+    }
+    for (const key of UTM_PARAMS) {
+      const value = attribution[key];
+      if (value && !url.searchParams.has(key)) url.searchParams.set(key, value);
+    }
+  }
+  const gravity = webGravityAttribution();
+  if (gravity) url.searchParams.set(GRAVITY_ATTRIBUTION_PARAM, gravity);
+  else if (!gravityAllowed()) url.searchParams.set(GRAVITY_MEASURE_PARAM, "0");
+  return url.href;
+}
+
+/**
  * Asks this origin's `/_r` (`public/_worker.js`) once per browser session
  * whether the visitor is in the US or Canada, the only places DAEX reports a
  * sign-up to Gravity without an ad click. Production on DAEX's own web origin
@@ -1109,11 +1285,15 @@ export function forgetWebGravityAttribution(): void {
 /** The kept first-touch slug, for the sign-up's metadata; the account server checks it against its list. */
 export function webSignupSource(): string | null {
   if (!allowed()) return null;
+  const fromMemory = (): string | null => (memorySignupSource && SIGNUP_SOURCE.test(memorySignupSource) ? memorySignupSource : null);
   try {
-    const value = storage()?.getItem(SIGNUP_SOURCE_KEY) ?? null;
-    return value && SIGNUP_SOURCE.test(value) ? value : null;
+    const store = storage();
+    if (!store) return fromMemory();
+    const value = store.getItem(SIGNUP_SOURCE_KEY);
+    if (value === null) return fromMemory();
+    return SIGNUP_SOURCE.test(value) ? value : fromMemory();
   } catch {
-    return null;
+    return fromMemory();
   }
 }
 

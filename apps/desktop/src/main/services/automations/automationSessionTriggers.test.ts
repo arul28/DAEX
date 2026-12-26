@@ -211,7 +211,7 @@ const lanesDeleted: string[] = [];
 
 function createService(args: {
   rules: AutomationRuleInput[];
-  /** Rules that live in `.ade/ade.yaml`, which this process may never rewrite. */
+  /** Rules that live in the shared layer (`ade.yaml`), which this process may never rewrite. */
   sharedRules?: AutomationRuleInput[];
   agentChatService?: unknown;
   adeActionRegistry?: unknown;
@@ -859,7 +859,7 @@ describe("handoff action", () => {
 
   it("stops dispatching a SHARED rule at its ceiling instead of firing forever", async () => {
     const agentChatService = agentChatStub();
-    // `.ade/ade.yaml` belongs to the repo, so a spent shared rule is never
+    // This process never rewrites the shared layer, so a spent shared rule is never
     // deleted. It still has to STOP: the counter is the gate, and it used to
     // just keep climbing while the rule ran on every future trigger.
     const { service, projectConfig, store } = createService({

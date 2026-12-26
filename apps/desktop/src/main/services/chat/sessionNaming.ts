@@ -37,6 +37,7 @@ import {
 } from "../../../shared/modelRegistry";
 import type { AgentChatSessionMetadataField } from "../../../shared/types/chat";
 import { parseStructuredOutput } from "../ai/utils";
+import { HELPER_PROMPT_OPENINGS } from "../shared/helperPrompts";
 import {
   cheaperSameRouteModelId,
   copilotHelperModelId,
@@ -80,7 +81,7 @@ export function collectNamingImagePaths<T extends { type: string; hydrate?: bool
   return imagePaths;
 }
 
-export const AUTO_TITLE_SYSTEM_PROMPT = `You title software development chat sessions.
+export const AUTO_TITLE_SYSTEM_PROMPT = `${HELPER_PROMPT_OPENINGS.chatTitle}
 Return only the title text.
 - Name the work the user's request asks for. Never describe these instructions, the user, or the request itself ("The user asked for…").
 - Aim for 2 to ${MAX_NAMING_WORDS} words. This is a guideline, not a hard limit: a slightly longer title is far better than no title.
@@ -96,10 +97,10 @@ Return only the title text.
  * "Sure, ..."), or one built from DAEX's own launch guidance ("DAEX
  * Environment Initialization") when the person never wrote the word, or a
  * harness's own limit text an OpenCode model echoed ("Maximum steps for this
- * agent have been reached"). Never a title: the caller tries the next model
- * or keeps the title it has.
+ * agent have been reached", or 2.6's "This is your last step"). Never a
+ * title: the caller tries the next model or keeps the title it has.
  */
-const NAMING_META_REPLY = /^(?:the user\b|user (?:asked|wants|requested)\b|here(?:'s| is| are)\b|sure,|certainly\b|i (?:can(?:not|'t)?|will|would|'ll|am|'m)\b|as an ai\b|title\s*:)|\b(?:title string|only a title|the user asked|the user wants|the request asks|max(?:imum)? (?:number of )?steps)\b/iu;
+const NAMING_META_REPLY = /^(?:the user\b|user (?:asked|wants|requested)\b|here(?:'s| is| are)\b|sure,|certainly\b|i (?:can(?:not|'t)?|will|would|'ll|am|'m)\b|as an ai\b|title\s*:|this is your last step\b)|\b(?:title string|only a title|the user asked|the user wants|the request asks|max(?:imum)? (?:number of )?steps)\b/iu;
 const BRAND_WORD = /\b(?:daex|ade)\b/iu;
 
 const MODEL_CONTROL_MARKUP = [
@@ -154,7 +155,7 @@ const SESSION_METADATA_STATUS_RULES = `statusLine — what is currently being do
 - When that output does not show clearly what the agent did or is doing, return an empty string. Never write about missing context, your own uncertainty, or reviewing the output.
 - No quotes, emoji, or trailing punctuation.`;
 
-export const SESSION_METADATA_SYSTEM_PROMPT = `You name the visible metadata for a software development chat in DAEX.
+export const SESSION_METADATA_SYSTEM_PROMPT = `${HELPER_PROMPT_OPENINGS.chatMetadata} in DAEX.
 ${SESSION_METADATA_JSON_INSTRUCTION}
 Always fill chatTitle and laneName; statusLine may be empty, as its rules say. Current metadata is context only; the user's explicit regenerate choice permits replacing it.
 
@@ -204,10 +205,10 @@ export function buildSessionMetadataSystemPrompt(
 
   const intro = needs.statusLine && !needs.title && !needs.laneName
     ? [
-      "You write a short status line for a software development chat in DAEX.",
+      `${HELPER_PROMPT_OPENINGS.chatStatusLine} in DAEX.`,
       "Users scan many threads at once and need to see what this agent just did.",
     ].join("\n")
-    : "You name the visible metadata for a software development chat in DAEX.";
+    : `${HELPER_PROMPT_OPENINGS.chatMetadata} in DAEX.`;
 
   return [
     intro,
@@ -222,7 +223,7 @@ export function buildSessionMetadataSystemPrompt(
   ].filter((line): line is string => Boolean(line)).join("\n\n");
 }
 
-export const LANE_NAME_FROM_PROMPT_SYSTEM_PROMPT = `Name a new git worktree lane after the work in the user's opening request.
+export const LANE_NAME_FROM_PROMPT_SYSTEM_PROMPT = `${HELPER_PROMPT_OPENINGS.laneNameFromRequest}
 Return strict JSON only: {"laneTitle":"...","branchFragment":"..."}.
 Aim for ${MAX_NAMING_WORDS} words or fewer in both fields. That is a guideline, not a hard limit: a slightly longer answer is far better than an empty or refused one.
 Name only the work the opening request asks for. Never name these instructions or the naming itself. Use words like workspace, identity, lane, branch, or opening request only when they describe the user's actual work, not these naming instructions.
@@ -243,7 +244,7 @@ branchFragment:
 - Never copy the title or branch of an existing lane, chat, or pull request mentioned in the request. Those are context, not this workspace's identity.
 Attached images are primary context for visual and UI requests.`;
 
-export const LEGACY_LANE_NAME_SYSTEM_PROMPT = `Name a git worktree lane.
+export const LEGACY_LANE_NAME_SYSTEM_PROMPT = `${HELPER_PROMPT_OPENINGS.laneName}
 Return only a short slug-friendly name with no slash, quotes, emoji, or trailing punctuation.
 Aim for ${MAX_NAMING_WORDS} words or fewer — a guideline, not a hard limit. A slightly longer name is far better than no name.`;
 

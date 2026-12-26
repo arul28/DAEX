@@ -1,22 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useRef } from "react";
+import React, { useCallback, useEffect, useRef } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
-import {
-  CaretLeft,
-  Database,
-  Desktop,
-  Gauge,
-  AppleLogo,
-  GithubLogo,
-  Plugs,
-  ShieldCheck,
-  Terminal,
-  UsersThree,
-  Warning,
-} from "@phosphor-icons/react";
-import { ModernPage, SettingsColumn, SettingsSectionRail, type SettingsTone } from "./primitives";
-import { GITHUB_BRAND } from "../lanes/githubBrand";
-import { LinearMark, LINEAR_BRAND } from "../lanes/linearBrand";
-import { JiraMark } from "../lanes/jiraBrand";
+import { CaretLeft, UsersThree } from "@phosphor-icons/react";
+import { ModernPage, SettingsColumn } from "./primitives";
 import { useMcpRegistry } from "./mcp/useMcpRegistry";
 import { MCP_CATALOGUE_SETTINGS_INDEX } from "../../../shared/mcpCatalogueIndex";
 import { accountCloudLaunchesAvailable } from "../../state/accountCloudLaunches";
@@ -27,9 +12,8 @@ import { isSettingsProviderId } from "./providers/providerLabels";
 import { useHasActiveSignIn } from "./providers/signInTransport";
 import { GeneralPage } from "./general/GeneralPage";
 import {
+  MachineRouted,
   MachineUnavailableNotice,
-  routedPageFor,
-  machineRouteNeedsUpdate,
   machineSectionAvailable,
   type MachineSectionKind,
   type PickableSectionKind,
@@ -46,49 +30,39 @@ import { isIntegrationId } from "./integrations/integrationBrand";
 
 // Each non-default Settings tab loads on demand (wrapped in `startTransition`
 // on tab switches so the previous tab stays painted with no blank flash).
-// Keeping `ChatSection` (ChatAppearancePreview -> ChatMarkdown), `ProvidersSection`,
-// `IntegrationsHome` (132 KB MCP catalogue), `LanesSettingsPage`, etc. lazy
+// Keeping `ChatPage` (ChatAppearancePreview -> ChatMarkdown), `ProvidersSection`,
+// `IntegrationsHome` (132 KB MCP catalogue), `LanesPage`, etc. lazy
 // drops Settings -> General from ~2.5 MB+ of JS down to a fraction of that.
-const AccountPage = React.lazy(() => import("../account/AccountPage").then((m) => ({ default: m.AccountPage })));
 const AppearanceSection = React.lazy(() => import("./AppearanceSection").then((m) => ({ default: m.AppearanceSection })));
+const RepairPage = React.lazy(() => import("./repair/RepairPage").then((m) => ({ default: m.RepairPage })));
+const BrowserPage = React.lazy(() => import("./browser/BrowserPage").then((m) => ({ default: m.BrowserPage })));
+const SimulatorsPage = React.lazy(() => import("./simulators/SimulatorsPage").then((m) => ({ default: m.SimulatorsPage })));
 const AppleDevicesSection = React.lazy(() => import("./AppleDevicesSection").then((m) => ({ default: m.AppleDevicesSection })));
 const AndroidDevicesSection = React.lazy(() => import("./AndroidDevicesSection").then((m) => ({ default: m.AndroidDevicesSection })));
-const ChatSection = React.lazy(() => import("./ChatSection").then((m) => ({ default: m.ChatSection })));
+const ChatPage = React.lazy(() => import("./chat/ChatPage").then((m) => ({ default: m.ChatPage })));
 const VoiceSettingsSection = React.lazy(() => import("./VoiceSettingsSection").then((m) => ({ default: m.VoiceSettingsSection })));
 const KeyboardPage = React.lazy(() => import("./keyboard/KeyboardPage").then((m) => ({ default: m.KeyboardPage })));
 const BudgetCapSettings = React.lazy(() => import("./BudgetCapEditor").then((m) => ({ default: m.BudgetCapSettings })));
-const AdeCliSection = React.lazy(() => import("./AdeCliSection").then((m) => ({ default: m.AdeCliSection })));
 const AdeUsageSection = React.lazy(() => import("./AdeUsageSection").then((m) => ({ default: m.AdeUsageSection })));
-const KeepAwakeSection = React.lazy(() => import("./KeepAwakeSection").then((m) => ({ default: m.KeepAwakeSection })));
-const TerminalShellSection = React.lazy(() => import("./TerminalShellSection").then((m) => ({ default: m.TerminalShellSection })));
 const AdeMcpPage = React.lazy(() => import("./AdeMcpPage").then((m) => ({ default: m.AdeMcpPage })));
 const SharingSettingsPage = React.lazy(() => import("../laneShare/SharingSettingsPage").then((m) => ({ default: m.SharingSettingsPage })));
 const ProjectsSettingsPage = React.lazy(() => import("./projects/ProjectsSettingsPage").then((m) => ({ default: m.ProjectsSettingsPage })));
-const BackgroundServiceSection = React.lazy(() => import("./BackgroundServiceSection").then((m) => ({ default: m.BackgroundServiceSection })));
-const CaptureGestureSection = React.lazy(() => import("./CaptureGestureSection").then((m) => ({ default: m.CaptureGestureSection })));
 const CloudSection = React.lazy(() => import("./CloudSection").then((m) => ({ default: m.CloudSection })));
-const NotificationsSection = React.lazy(() => import("./NotificationsSection").then((m) => ({ default: m.NotificationsSection })));
+const NotificationsPage = React.lazy(() => import("./notifications/NotificationsPage").then((m) => ({ default: m.NotificationsPage })));
 const McpServersSection = React.lazy(() => import("./mcp/McpServersSection").then((m) => ({ default: m.McpServersSection })));
-const BrowserLinksSection = React.lazy(() => import("./BrowserLinksSection").then((m) => ({ default: m.BrowserLinksSection })));
-const BrowserAgentAccessSection = React.lazy(() => import("./BrowserAgentAccessSection").then((m) => ({ default: m.BrowserAgentAccessSection })));
-const BrowserAutoGrantSection = React.lazy(() => import("./BrowserSettingsSection").then((m) => ({ default: m.BrowserAutoGrantSection })));
-const BrowserSettingsSection = React.lazy(() => import("./BrowserSettingsSection").then((m) => ({ default: m.BrowserSettingsSection })));
-const DiagnosticsSharingSection = React.lazy(() => import("./DiagnosticsSharingSection").then((m) => ({ default: m.DiagnosticsSharingSection })));
-const ResetAdeSection = React.lazy(() => import("./ResetAdeSection").then((m) => ({ default: m.ResetAdeSection })));
-const DatabaseCopiesSection = React.lazy(() => import("./DatabaseCopiesSection").then((m) => ({ default: m.DatabaseCopiesSection })));
 const ProvidersSection = React.lazy(() => import("./ProvidersSection").then((m) => ({ default: m.ProvidersSection })));
 const AccountCloudProvidersPanel = React.lazy(() => import("./providers/cloud/AccountCloudProvidersPanel").then((m) => ({ default: m.AccountCloudProvidersPanel })));
 const WebMcpServersCard = React.lazy(() => import("./WebAccountCloudCards").then((m) => ({ default: m.WebMcpServersCard })));
 const WebSignInSharingCard = React.lazy(() => import("./WebAccountCloudCards").then((m) => ({ default: m.WebSignInSharingCard })));
 const ProviderAccountsPanel = React.lazy(() => import("./providers/accounts/ProviderAccountsPanel").then((m) => ({ default: m.ProviderAccountsPanel })));
 const PasswordsSection = React.lazy(() => import("./passwords/PasswordsSection").then((m) => ({ default: m.PasswordsSection })));
-const ServiceStatusSection = React.lazy(() => import("./health/HealthService").then((m) => ({ default: m.ServiceStatusSection })));
 const MachinesPage = React.lazy(() => import("./machines/MachinesPage").then((m) => ({ default: m.MachinesPage })));
-const DeletedArchivedPage = React.lazy(() => import("./lanes/LanesSettingsPage").then((m) => ({ default: m.DeletedArchivedPage })));
-const LanesSettingsPage = React.lazy(() => import("./lanes/LanesSettingsPage").then((m) => ({ default: m.LanesSettingsPage })));
-const StorageSettingsPage = React.lazy(() => import("./lanes/LanesSettingsPage").then((m) => ({ default: m.StorageSettingsPage })));
-const PrChatTranscriptsSection = React.lazy(() => import("./PrChatTranscriptsSection").then((m) => ({ default: m.PrChatTranscriptsSection })));
+const DeletedArchivedPage = React.lazy(() => import("./lanes/DeletedArchivedPage").then((m) => ({ default: m.DeletedArchivedPage })));
+const LanesPage = React.lazy(() => import("./lanes/LanesPage").then((m) => ({ default: m.LanesPage })));
+const LanesAccountPage = React.lazy(() => import("./lanes/LanesPage").then((m) => ({ default: m.LanesAccountPage })));
+const DiskSpacePage = React.lazy(() => import("./storage/DiskSpacePage").then((m) => ({ default: m.DiskSpacePage })));
 const LocationPage = React.lazy(() => import("./location/LocationPage").then((m) => ({ default: m.LocationPage })));
+const LocationAccountRows = React.lazy(() => import("./location/LocationPage").then((m) => ({ default: m.LocationAccountRows })));
 const IntegrationsHome = React.lazy(() => import("./integrations/IntegrationsHome").then((m) => ({ default: m.IntegrationsHome })));
 const ComposioAppPage = React.lazy(() => import("./integrations/ComposioAppPage").then((m) => ({ default: m.ComposioAppPage })));
 const VendorMcpAppPageById = React.lazy(() => import("./integrations/VendorMcpAppPage").then((m) => ({ default: m.VendorMcpAppPageById })));
@@ -97,8 +71,9 @@ const MacAppDetailPage = React.lazy(() => import("./integrations/MacAppDetailPag
 const UnifiedGitHubPage = React.lazy(() => import("./integrations/UnifiedBuiltInPages").then((m) => ({ default: m.UnifiedGitHubPage })));
 const AppStoreConnectSection = React.lazy(() => import("./AppStoreConnectSection").then((m) => ({ default: m.AppStoreConnectSection })));
 const UnifiedProjectTrackerPage = React.lazy(() => import("./integrations/UnifiedBuiltInPages").then((m) => ({ default: m.UnifiedProjectTrackerPage })));
-import { SettingsMachineScopeProvider, useProvidersPlace } from "./SettingsMachineScope";
-import { NoProjectCopyNotice, ProjectCopyBar, ProjectCopyScopeProvider, settingsCopyScope, useProjectCopyPage } from "./ProjectCopyScope";
+import { PROVIDER_COMPUTER_PARAM, openProviderOn, useProvidersPlace } from "./SettingsMachineScope";
+import { NoProjectCopyNotice } from "./ProjectComputersNotice";
+import { ProjectCopyBar, ProjectCopyScopeProvider, settingsCopyScope, useAccountProjectPage, useProjectCopyPage } from "./ProjectCopyScope";
 import {
   SETTINGS_ENTRIES,
   SETTINGS_TAB_IDS,
@@ -110,7 +85,7 @@ import {
 } from "./settingsManifest";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { decodeSettingsHash } from "./settingsHash";
-import { CloudMark, ADE_CLOUD_NAME } from "../remoteTargets/cloudBrand";
+import { ADE_CLOUD_NAME } from "../remoteTargets/cloudBrand";
 import { BRAND } from "../../../shared/brand";
 import "./integrations/integrationStyles";
 
@@ -120,15 +95,6 @@ import "./integrations/integrationStyles";
  * machine. The page around it (`app/SettingsPage.tsx`) owns the nav, search,
  * routing and the machine scope; this file decides nothing about them.
  */
-
-/**
- * Tabs laid out as a list of sections with the in-page rail, even when only
- * one of their sections is left (the rest unavailable on this machine).
- */
-const SECTION_LIST_TABS: ReadonlySet<SettingsTabId> = new Set<SettingsTabId>([
-  "advanced",
-  "browser",
-]);
 
 /**
  * Every setting on a tab, unreachable ones included. `WebSettingsSection` needs
@@ -218,9 +184,15 @@ function AgentsTabContent() {
     if (next) nextParams.set("provider", next);
     else nextParams.delete("provider");
     nextParams.delete("harnesses");
-    // Back from a tool picked in a computer's own list returns to that list.
-    if (next && place === "computer") nextParams.set("from", "tools");
-    else nextParams.delete("from");
+    // A tool picked in a computer's own list is the provider's one page with
+    // that computer picked; Back returns to the list.
+    const machine = nextParams.get("machine");
+    if (next && place === "computer" && machine) {
+      openProviderOn(nextParams, machine, "tools");
+    } else {
+      nextParams.delete("from");
+      if (!next) nextParams.delete(PROVIDER_COMPUTER_PARAM);
+    }
     navigate(
       {
         pathname: location.pathname,
@@ -363,6 +335,8 @@ function IntegrationsTabContent({
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const copy = useProjectCopyPage(settingsCopyScope("integrations"), !standalone);
+  const accountPage = useAccountProjectPage(!standalone);
+  const connectionsPage = copy.page ?? accountPage;
   const composio = useComposioConnections();
   const scopes = useIntegrationScopes();
   const macApps = useAllMacApps(scopes.machines);
@@ -427,7 +401,7 @@ function IntegrationsTabContent({
   }
 
   const builtInSection = requested
-    ? TAB_SECTIONS.integrations?.find((section) => section.group === requested)
+    ? TAB_SECTIONS.integrations?.find((section) => section.page === requested)
     : undefined;
   if (builtInSection) {
     const entryIds = builtInSection.entryIds === "tab"
@@ -435,7 +409,7 @@ function IntegrationsTabContent({
       : builtInSection.entryIds;
     return (
       <IntegrationRoute onBack={onBack}>
-        <WebSettingsSection entryIds={entryIds}>
+        <WebSettingsSection entryIds={builtInSection.noWebScope ? [] : entryIds}>
           {builtInSection.render({
             standalone,
             mcp: { registry, scopes, onOpenServer: open },
@@ -448,8 +422,8 @@ function IntegrationsTabContent({
   return (
     <SettingsColumn wide>
       <IntegrationsHome
-        pin={copy.page?.pin ?? null}
-        machineOnline={standalone || Boolean(copy.page?.online)}
+        pin={connectionsPage?.pin ?? null}
+        machineOnline={standalone || Boolean(connectionsPage?.online)}
         integrations={standalone ? ["github"] : undefined}
         composio={composio}
         macApps={macApps}
@@ -508,246 +482,62 @@ type TabSection = {
    * its copy of this repository, or says to update ADE there.
    */
   machineDomain?: MachineScopeLaterDomain;
-  /**
-   * A link to this section with no `?machine=` opens the tab's machine rather
-   * than This computer: it is about the project tab's own connection (a banner
-   * or a PR reporting that machine's GitHub, say). Implied by `bound`.
-   */
-  linksToTabMachine?: true;
   /** How the section is named in "not available here" notes. */
   title?: string;
-  /** The block it sits in on a section-list page (`TAB_GROUPS`). */
-  group?: TabGroupId;
+  /** The Integrations page it is (`?integration=`). */
+  page?: IntegrationsPageId;
+  /** A page where each part saves somewhere else, or that says itself where it saves: no scope line. */
+  noWebScope?: true;
 };
 
 /**
- * The blocks a section-list page is organised into: a handful per page, each
- * with a title, an icon and one line, and the rail lists these, not the cards.
- * Ten loose cards on General read as a wall; four or five named blocks read
- * as a page.
- */
-type TabGroup = {
-  title: string;
-  description: string;
-  icon: React.ReactNode;
-  tone: SettingsTone;
-};
-
-const TAB_GROUPS = {
-  computer: {
-    title: "This computer",
-    description: "Sleep, and the shell new terminals open with.",
-    icon: <Desktop size={15} />,
-    tone: "slate",
-  },
-  service: {
-    title: "Background service",
-    description: "The service that runs your lanes, chats and terminals.",
-    icon: <Gauge size={15} weight="duotone" />,
-    tone: "blue",
-  },
-  cli: {
-    title: "Command line",
-    description: `The ${BRAND.CLI} command in your terminal.`,
-    icon: <Terminal size={15} weight="duotone" />,
-    tone: "slate",
-  },
-  privacy: {
-    title: "Privacy",
-    description: `What ${BRAND.NAME} may send, and when.`,
-    icon: <ShieldCheck size={15} weight="duotone" />,
-    tone: "teal",
-  },
-  data: {
-    title: "Your data",
-    description: `The copies ${BRAND.NAME} keeps before an update changes your databases.`,
-    icon: <Database size={15} weight="duotone" />,
-    tone: "amber",
-  },
-  danger: {
-    title: "Danger zone",
-    description: "Can't be undone. Read what it removes before you go on.",
-    icon: <Warning size={15} weight="duotone" />,
-    tone: "red",
-  },
-  github: {
-    title: "GitHub",
-    description: "Pull requests, checks and reviews.",
-    icon: <GithubLogo size={15} weight="duotone" color={GITHUB_BRAND.primary} />,
-    tone: "slate",
-  },
-  linear: {
-    title: "Linear",
-    description: "Issues, and the agent that works them.",
-    icon: <span style={{ color: LINEAR_BRAND.primary }}><LinearMark size={15} /></span>,
-    tone: "violet",
-  },
-  jira: {
-    title: "Jira",
-    description: "Issues and the Jira Cloud site connected for this project.",
-    icon: <JiraMark size={15} />,
-    tone: "blue",
-  },
-  appstore: {
-    title: "App Store Connect",
-    description: "Your team's App Store Connect key, for TestFlight and App Store releases.",
-    icon: <AppleLogo size={15} weight="fill" />,
-    tone: "blue",
-  },
-  cloud: {
-    title: ADE_CLOUD_NAME,
-    description: `Cloud computers for your lanes, made and signed in from ${BRAND.NAME}.`,
-    icon: <CloudMark size={15} brand />,
-    tone: "slate",
-  },
-  mcp: {
-    title: "MCP servers",
-    description: `Tools every ${BRAND.NAME} agent gets, on every computer.`,
-    icon: <Plugs size={15} weight="duotone" />,
-    tone: "violet",
-  },
-} satisfies Record<string, TabGroup>;
-
-type TabGroupId = keyof typeof TAB_GROUPS;
-
-/**
- * What each tab renders, as data rather than as an eleven-arm switch.
+ * What each tab renders, as data.
  *
- * Every arm was the same shape — a `WebSettingsSection` wrapping one or two
- * section components — so the switch was a table written out longhand, and the
- * `entryIds` list beside each section is the part that actually matters: on the
- * desktop `WebSettingsSection` is a passthrough, and in the browser it uses
- * those ids to drop sections the manifest marks unreachable and head the rest
- * with their scope.
+ * `entryIds` beside each section is the part that matters: on the desktop
+ * `WebSettingsSection` is a passthrough, and in the browser it uses those ids
+ * to drop sections the manifest marks unreachable and head the rest with their
+ * scope.
  *
  * `agents` is absent because it is a sub-view router, not a list of sections;
  * `TabContent` handles it directly.
  */
 const TAB_SECTIONS: Partial<Record<SettingsTabId, readonly TabSection[]>> = {
-  account: [
-    {
-      entryIds: ["account.profile", "account.computers"],
-      // The account page, without its own page chrome.
-      render: () => (
-        <div id="account-profile" data-settings-anchor="account-profile">
-          <AccountPage embedded />
-        </div>
-      ),
-    },
-  ],
-  // Settings opens here: what needs attention, you, this machine, and ADE
-  // with every machine's update. Computer-wide facts are plain IPC to this
-  // computer; the project's come through the tab's binding (unpinned), which
-  // is the machine that owns the project.
-  general: [
-    {
-      entryIds: ["overview.attention", "overview.glance", "general.about", "general.update-track", "general.auto-updates", "general.update-other-machines"],
-      render: () => <SettingsColumn wide><GeneralPage /></SettingsColumn>,
-    },
-  ],
-  // System → Advanced: This computer's service, the ade command, reports and
-  // reset. Everything here is plain IPC to the main process ADE runs in, so it
-  // is only ever about This computer.
-  advanced: [
-    // Always this computer. `local`, not `routed`: This computer can have no
-    // pin (a tab bound to another machine, no checkout here). Another
-    // machine's keep awake is a row on its own page.
-    { entryIds: ["general.keep-awake"], render: () => <KeepAwakeSection />, machine: "local", title: "Keep awake", group: "computer" },
-    // Detected and stored on the machine the terminals run on; every call
-    // carries that machine's pin.
-    { entryIds: ["behaviour.terminal-shell"], render: () => <TerminalShellSection />, machine: "machine", title: "Terminal shell", group: "computer" },
-    {
-      entryIds: ["storage.diagnostics"],
-      render: () => <ServiceStatusSection />,
-      machine: "local",
-      title: "Service status",
-      group: "service",
-    },
-    {
-      entryIds: ["general.background-service", "general.quit-confirmation"],
-      render: () => <BackgroundServiceSection />,
-      machine: "local",
-      title: "Background service",
-      group: "service",
-    },
-    { entryIds: ["general.ade-cli"], render: () => <AdeCliSection />, machine: "local", title: `${BRAND.NAME} command line`, group: "cli" },
-    {
-      entryIds: ["general.diagnostics-sharing"],
-      render: () => <DiagnosticsSharingSection />,
-      machine: "local",
-      title: `Send a report to ${BRAND.NAME}`,
-      group: "privacy",
-    },
-    // Files beside this computer's databases: plain IPC, no pin, so `local`.
-    {
-      entryIds: ["advanced.database-copies"],
-      render: () => <DatabaseCopiesSection />,
-      machine: "local",
-      title: "Database copies",
-      group: "data",
-    },
-    // Last on purpose: the hard reset is its own section at the very bottom,
-    // never a routine control.
-    {
-      entryIds: ["general.reset"],
-      render: () => <ResetAdeSection />,
-      machine: "local",
-      title: `Reset or uninstall ${BRAND.NAME}`,
-      group: "danger",
-    },
-  ],
-  browser: [
-    // `.ade/local.yaml`, read by the link router of the window bound to that
-    // checkout, so it has an effect only on the tab's own machine.
-    { entryIds: ["general.link-open-mode"], render: () => <BrowserLinksSection />, machine: "bound", title: "Open links" },
-    {
-      entryIds: ["general.browser-agent-access"],
-      render: () => <BrowserAgentAccessSection />,
-      machine: "local",
-      title: `${BRAND.NAME} browser access`,
-    },
-    {
-      entryIds: ["general.browser-settings"],
-      render: () => <BrowserSettingsSection />,
-      machine: "local",
-      title: "Browser behaviour",
-    },
-    {
-      entryIds: ["general.browser-auto-grant"],
-      render: () => <BrowserAutoGrantSection />,
-      machine: "local",
-      title: "Agents and permissions",
-    },
-  ],
-  appearance: [{ entryIds: "tab", render: () => <AppearanceSection /> }],
-  apple: [{ entryIds: "tab", render: () => <SettingsColumn wide><AppleDevicesSection /></SettingsColumn> }],
-  // The SDK and the machine preferences are the computer's: the machine
-  // route, so the page shows for every online computer and never waits on a
+  // Settings opens here: you, the five things people look for, and updates for
+  // every computer. Another computer's own settings are on its page.
+  general: [{ entryIds: "tab", noWebScope: true, render: () => <SettingsColumn wide><GeneralPage /></SettingsColumn> }],
+  // Plain IPC to the main process DAEX runs in, so always This computer.
+  advanced: [{ entryIds: "tab", render: () => <SettingsColumn wide><RepairPage /></SettingsColumn>, machine: "local" }],
+  browser: [{ entryIds: "tab", render: () => <SettingsColumn wide><BrowserPage /></SettingsColumn>, machine: "local" }],
+  appearance: [{ entryIds: "tab", render: () => <SettingsColumn wide><AppearanceSection /></SettingsColumn> }],
+  // The recording choices and the SDK are the computer's: the machine route,
+  // so the page shows for every online computer and never waits on a
   // project's drive.
+  simulators: [{ entryIds: "tab", render: () => <SettingsColumn wide><SimulatorsPage /></SettingsColumn>, machine: "machine", machineDomain: "android_emulator", title: "Simulators" }],
+  apple: [{ entryIds: "tab", render: () => <SettingsColumn wide><AppleDevicesSection /></SettingsColumn> }],
   android: [{ entryIds: "tab", render: () => <SettingsColumn wide><AndroidDevicesSection /></SettingsColumn>, machine: "machine", machineDomain: "android_emulator", title: "Android devices" }],
   chat: [
     {
       entryIds: "tab",
-      render: () => <ChatSection />,
+      render: () => <SettingsColumn wide><ChatPage /></SettingsColumn>,
     },
   ],
   voice: [
     {
       entryIds: "tab",
-      render: () => <VoiceSettingsSection />,
+      render: () => <SettingsColumn wide><VoiceSettingsSection /></SettingsColumn>,
     },
   ],
   keyboard: [
     {
       entryIds: "tab",
-      render: () => <KeyboardPage />,
+      render: () => <SettingsColumn wide><KeyboardPage /></SettingsColumn>,
       machine: "local",
     },
   ],
   // Project → Lanes, Disk space and Agents act on the copy picked on the page
   // (its pin); every section in them reads that pin.
   "lanes-git": [
-    { entryIds: "tab", render: () => <SettingsColumn wide><LanesSettingsPage /></SettingsColumn>, machine: "routed", title: "Lanes" },
+    { entryIds: "tab", render: () => <SettingsColumn wide><LanesPage /></SettingsColumn>, machine: "routed", title: "Lanes" },
   ],
   // Deleted & Archived lists every computer's copy at once, so it has no copy
   // picker: each row carries the address of the machine it came from.
@@ -755,7 +545,7 @@ const TAB_SECTIONS: Partial<Record<SettingsTabId, readonly TabSection[]>> = {
     { entryIds: "tab", render: () => <SettingsColumn wide><DeletedArchivedPage /></SettingsColumn>, title: "Deleted & Archived" },
   ],
   storage: [
-    { entryIds: "tab", render: () => <SettingsColumn wide><StorageSettingsPage /></SettingsColumn>, machine: "routed", title: "Disk space" },
+    { entryIds: "tab", render: () => <SettingsColumn wide><DiskSpacePage /></SettingsColumn>, machine: "routed", title: "Disk space" },
   ],
   // Project → Location: where the picked copy lives (the move runs in this
   // computer's main process, and says so for a copy on another one) and
@@ -766,22 +556,22 @@ const TAB_SECTIONS: Partial<Record<SettingsTabId, readonly TabSection[]>> = {
   // Integrations is an account-wide sub-view router (`IntegrationsTabContent`),
   // kept in `TAB_SECTIONS` so `STANDALONE_TAB_IDS` and search entries resolve.
   integrations: [
-    { entryIds: ["integrations.github", "integrations.github-issues-top-bar"], render: () => <UnifiedGitHubPage />, title: "GitHub", group: "github" },
-    { entryIds: ["integrations.linear", "integrations.linear-top-bar"], render: (ctx) => <UnifiedProjectTrackerPage kind="linear" standalone={ctx?.standalone ?? false} />, title: "Linear", group: "linear" },
-    { entryIds: ["integrations.jira", "integrations.jira-projects", "integrations.jira-top-bar"], render: (ctx) => <UnifiedProjectTrackerPage kind="jira" standalone={ctx?.standalone ?? false} />, title: "Jira", group: "jira" },
+    { entryIds: ["integrations.github", "integrations.github-issues-top-bar"], render: () => <UnifiedGitHubPage />, title: "GitHub", page: "github" },
+    { entryIds: ["integrations.linear", "integrations.linear-top-bar"], render: (ctx) => <UnifiedProjectTrackerPage kind="linear" standalone={ctx?.standalone ?? false} />, title: "Linear", page: "linear", noWebScope: true },
+    { entryIds: ["integrations.jira", "integrations.jira-projects", "integrations.jira-top-bar"], render: (ctx) => <UnifiedProjectTrackerPage kind="jira" standalone={ctx?.standalone ?? false} />, title: "Jira", page: "jira", noWebScope: true },
     // Account-wide: always this computer's brain, with or without a project.
-    { entryIds: ["integrations.appstore"], render: () => <AppStoreConnectSection />, title: "App Store Connect", group: "appstore" },
+    { entryIds: ["integrations.appstore"], render: () => <AppStoreConnectSection />, title: "App Store Connect", page: "appstore" },
     {
       entryIds: ["mcp.servers", "mcp.found"],
       render: (ctx) => (ctx?.mcp ? <McpServersSection {...ctx.mcp} /> : null),
       title: "MCP servers",
-      group: "mcp",
+      page: "mcp",
     },
   ],
   // Account-wide: the plan, hours and computers are the account's, so the page
   // asks this desktop's own main process with no pin and carries no machine kind.
   "ade-cloud": [{ entryIds: "tab", render: () => <AdeCloudSettingsPage />, title: ADE_CLOUD_NAME }],
-  notifications: [{ entryIds: "tab", render: () => <NotificationsSection /> }],
+  notifications: [{ entryIds: "tab", render: () => <SettingsColumn wide><NotificationsPage /></SettingsColumn> }],
   // Account-wide: the on/off switch, the computers and the connections live in
   // the account (settings store and vault), so the page asks this desktop's own
   // brain with no pin and carries no machine kind. Any brain on the account
@@ -834,7 +624,7 @@ function standaloneSection(section: TabSection): boolean {
  *
  * Standalone Settings (the new-project screen's own entry) can reach only the
  * sections that talk straight to this desktop — `machine: "local"`. A tab whose
- * sections all need a project binding (`routed` / `bound`) would render nothing
+ * sections all need a project binding (`routed`) would render nothing
  * but a "not available here" notice, so it is left out of the nav entirely.
  * Account-style pages carry no machine kind and always render.
  */
@@ -845,13 +635,6 @@ export const STANDALONE_TAB_IDS: ReadonlySet<SettingsTabId> = new Set(
     if (!sections) return tab !== "agents";
     return sections.some(standaloneSection);
   }),
-);
-
-/** Manifest entries whose links open the tab's own machine page. */
-export const BOUND_MACHINE_ENTRY_IDS: ReadonlySet<string> = new Set(
-  Object.values(TAB_SECTIONS).flatMap((sections) =>
-    (sections ?? []).filter((section) => section.machine === "bound" || section.linksToTabMachine)
-      .flatMap((section) => (section.entryIds === "tab" ? [] : [...section.entryIds]))),
 );
 
 export function TabContent({
@@ -875,12 +658,39 @@ export function TabContent({
 /**
  * Settings › Project: the page names the computer whose copy it reads and
  * offers the other online copies. Every section reads the copy's pin. With no
- * copy online the page says so and calls nothing.
+ * copy online the page says so, calls no computer, and keeps the rows that the
+ * account holds.
  */
 function ProjectCopyTabContent({ tab }: { tab: SettingsTabId }) {
   const copy = useProjectCopyPage(settingsCopyScope(tab));
+  // On the web the account answers the project's reads, not its settings.
+  const accountRows = tab === "location" || (tab === "lanes-git" && !isWebClientMode());
+  const accountPage = useAccountProjectPage(accountRows && !copy.page);
   if (!copy.page) {
-    return <SettingsColumn wide><NoProjectCopyNotice /></SettingsColumn>;
+    if (tab === "lanes-git" && accountPage) {
+      return (
+        <ProjectCopyScopeProvider page={accountPage}>
+          <SettingsColumn wide><LanesAccountPage /></SettingsColumn>
+        </ProjectCopyScopeProvider>
+      );
+    }
+    if (tab !== "location") {
+      return (
+        <SettingsColumn wide>
+          <NoProjectCopyNotice what={tab === "storage" ? "The sizes of its lanes, chats and files" : undefined} />
+        </SettingsColumn>
+      );
+    }
+    return (
+      <SettingsColumn wide>
+        <div className="ade-settings-stack">
+          <NoProjectCopyNotice what="The project's checks, folder and files" />
+          <WebSettingsSection entryIds={["location.project-name", "location.copies"]}>
+            <LocationAccountRows page={accountPage} />
+          </WebSettingsSection>
+        </div>
+      </SettingsColumn>
+    );
   }
   return (
     <ProjectCopyScopeProvider page={copy.page}>
@@ -890,60 +700,6 @@ function ProjectCopyTabContent({ tab }: { tab: SettingsTabId }) {
       </div>
       <MachineTabContent tab={tab} machine={copy.page} standalone={false} />
     </ProjectCopyScopeProvider>
-  );
-}
-
-/**
- * A `machine` or `account` section: rendered under the machine's routed
- * scope (`routedPageFor`), so its pin is the copy of this repository there or
- * else the machine's own route. Keyed on that route: a machine that gains or
- * loses its copy remounts the section on the new route instead of keeping
- * closures and feeds bound to the old one. A machine whose brain is too old
- * for the machine route gets the sentence that says to update it.
- */
-function MachineRouted({
-  page,
-  domain,
-  titles,
-  holdWhileActiveSignIn = false,
-  children,
-}: {
-  page: SettingsMachinePage;
-  domain?: MachineScopeLaterDomain;
-  titles: string[];
-  holdWhileActiveSignIn?: boolean;
-  children: React.ReactNode;
-}) {
-  const computedRouted = useMemo(() => routedPageFor(page, domain), [domain, page]);
-  const lastRoutedRef = useRef<ReturnType<typeof routedPageFor>>(null);
-  const holdingCurrentMachine = holdWhileActiveSignIn && lastRoutedRef.current?.machineId === page.machineId;
-  useEffect(() => {
-    if (holdingCurrentMachine) return;
-    if (computedRouted) lastRoutedRef.current = computedRouted;
-    else lastRoutedRef.current = null;
-  }, [computedRouted, holdingCurrentMachine]);
-  // While a sign-in sheet is actively running on this machine, keep the exact
-  // mounted route (and SettingsMachineScopeProvider key) so a transient drop
-  // of `machineRoute` that falls back to `page.target` never remounts the
-  // Providers subtree and cancels the open sign-in.
-  const routed = holdingCurrentMachine ? lastRoutedRef.current : computedRouted;
-  if (!routed) {
-    return (
-      <MachineUnavailableNotice
-        machine={page}
-        unavailableTitles={titles}
-        needsUpdate={machineRouteNeedsUpdate(page, domain)}
-      />
-    );
-  }
-  // Keyed on both routes: a machine that gains or loses its copy of this
-  // repository remounts the section, so nothing stays bound to the old copy.
-  const projectTarget = routed.projectTarget;
-  const projectKey = projectTarget?.kind === "pinned" ? projectTarget.binding.key : projectTarget?.kind ?? "";
-  return (
-    <SettingsMachineScopeProvider key={`${routed.pin?.key ?? routed.machineId}|${projectKey}`} scope={routed}>
-      {children}
-    </SettingsMachineScopeProvider>
   );
 }
 
@@ -1014,7 +770,7 @@ function MachineTabContent({
       section,
       entryIds,
       node: (
-        <WebSettingsSection key={entryIds.join(",")} entryIds={entryIds}>
+        <WebSettingsSection key={entryIds.join(",")} entryIds={section.noWebScope ? [] : entryIds}>
           {section.machine === "machine" && machine ? (
             <MachineRouted page={machine} domain={section.machineDomain} titles={[section.title ?? "These settings"]}>
               {section.render()}
@@ -1025,70 +781,12 @@ function MachineTabContent({
     };
   });
   // A tab whose one section is the whole page lays itself out.
-  if (items.length === 1 && TAB_SECTIONS[tab]!.length === 1 && !SECTION_LIST_TABS.has(tab)) {
+  if (items.length === 1 && TAB_SECTIONS[tab]!.length === 1) {
     return <>{items[0]!.node}</>;
   }
-  // Otherwise the sections are gathered into their named blocks, in the order
-  // each block first appears, and the blocks run top to bottom. A sticky rail
-  // beside them names each block and scrolls to it.
-  const blocks: { id: string; group: TabGroup | null; items: typeof items }[] = [];
-  for (const item of items) {
-    const groupId = item.section.group ?? null;
-    const existing = groupId ? blocks.find((block) => block.id === `settings-group-${groupId}`) : undefined;
-    if (existing) {
-      existing.items.push(item);
-      continue;
-    }
-    blocks.push({
-      // The rail's anchor: named after the block, so it stays put when a
-      // section is hidden on another machine.
-      id: groupId ? `settings-group-${groupId}` : `settings-section-${item.entryIds[0] ?? tab}`,
-      group: groupId ? TAB_GROUPS[groupId] : null,
-      items: [item],
-    });
-  }
-  const railEntries = blocks.flatMap((block) => {
-    const title = block.group?.title ?? block.items[0]?.section.title;
-    return title ? [{ id: block.id, title, icon: block.group?.icon }] : [];
-  });
-  const list = (
-    <div className="ade-settings-flow">
-      {blocks.map((block) => (
-        <section
-          key={block.id}
-          id={block.id}
-          className="ade-settings-group-block"
-          // The settings search hides a block whose cards all filtered out.
-          data-settings-group={block.group?.title ?? block.id}
-          data-tone={block.group?.tone}
-        >
-          {block.group ? (
-            // A quiet mono label on a hairline: the sections under it carry
-            // their own headings, so the block only needs to name the group.
-            <header className="ade-settings-group-head" title={block.group.description}>
-              <h2 className="ade-settings-group-title">{block.group.title}</h2>
-            </header>
-          ) : null}
-          {block.items.map((item) => (
-            <div key={item.entryIds.join(",")} className="ade-settings-flow-item">
-              {item.node}
-            </div>
-          ))}
-        </section>
-      ))}
-    </div>
-  );
   return (
     <SettingsColumn wide>
-      {/* A rail of one is noise, and without one the grid would squeeze the
-          list into the rail's column. */}
-      {railEntries.length >= 2 ? (
-        <div className="ade-settings-layout">
-          <SettingsSectionRail entries={railEntries} />
-          {list}
-        </div>
-      ) : list}
+      <div className="ade-settings-stack">{items.map((item) => item.node)}</div>
     </SettingsColumn>
   );
 }
-

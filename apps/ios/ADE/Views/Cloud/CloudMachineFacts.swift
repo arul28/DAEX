@@ -20,7 +20,7 @@ struct CloudMachineFacts: View {
   @ObservedObject private var accountStore = AccountCloudStore.shared
 
   var body: some View {
-    let tier = cloudPhoneTier(of: machine, in: store.tiers)
+    let tier = cloudPhoneTier(of: machine, in: store.allSizes)
     let instance = store.serverInstance(machine.instanceId)
     let now = max(store.now, observedAt ?? store.now).timeIntervalSince1970 * 1000
     let meters = machine.isAwake ? cloudTelemetryMeters(live: live, instance: instance, isMac: machine.isMac) : []
@@ -83,7 +83,7 @@ struct CloudMachineFacts: View {
   /// The price it pays now (Pricing v3), while awake: the rate, the other
   /// price beside it, and one sentence why.
   private var priceNow: CloudLaneStatusPrice? {
-    guard machine.isAwake, let adWords = CloudAdPriceWords(accountStore.account), let listed = adWords.pricing.computer(machine.instanceId) else { return nil }
+    guard machine.isAwake, let adWords = CloudAdPriceWords(accountStore.account, for: machine), let listed = adWords.pricing.computer(machine.instanceId) else { return nil }
     let price = CloudShownPrice(computer: listed, mac: machine.isMac)
     return CloudLaneStatusPrice(
       text: adWords.rateNow(price),
@@ -94,11 +94,18 @@ struct CloudMachineFacts: View {
 
   private func hero(tier: CloudPhoneTier?, now: Double, note: String?) -> CloudMachineHero {
     let run = machine.isAwake ? cloudRunLine(live, now: now) : (text: nil, lit: false)
+    let subtitle: String?
+    if machine.isBorrowed {
+      let chatTitle = machine.runnerChatId.flatMap { store.syncService.cloudChatTitle(chatId: $0) }
+      subtitle = chatTitle.map { "Borrowed by \($0)" } ?? "Borrowed by a chat"
+    } else {
+      subtitle = machine.lane?.laneName
+    }
     return CloudMachineHero(
       kind: machine.isMac ? .mac : .linux,
       tierId: tier?.id,
-      title: cloudMachineIdentity(isMac: machine.isMac, sizeLabel: tier?.label, cpu: machine.resources?.cpu, memoryGb: machine.resources?.memoryGb),
-      subtitle: machine.lane?.laneName,
+      title: cloudMachineIdentity(isMac: machine.isMac, sizeLabel: tier?.nameBesideShape, cpu: machine.resources?.cpu, memoryGb: machine.resources?.memoryGb),
+      subtitle: subtitle,
       stateText: machine.stateLabel,
       stateTone: cloudStateTone(machine),
       run: run.text,
@@ -111,18 +118,22 @@ struct CloudMachineFacts: View {
   /// drive, the last run), then the inspector facts every surface shows.
   private func facts(tier: CloudPhoneTier?, instance: CloudServerInstance?) -> [CloudInspectorFact] {
     var facts: [CloudInspectorFact] = []
-    if let origin = machine.lane?.projectOrigin { facts.append(.init(key: "repo", label: "Repository", value: origin)) }
+    let adWords = CloudAdPriceWords(accountStore.account, for: machine)
+    let listed = cloudPricing()?.computer(machine.instanceId)
+    if let origin = machine.lane?.projectOrigin ?? machine.runnerProjectOrigin { facts.append(.init(key: "repo", label: "Repository", value: origin)) }
     if machine.isMac {
       // Time left on it, as a Linux size says it; the rate's home is the Sizes card.
       if let offer = store.account?.macOffer, let left = store.hoursLeftMilli {
-        facts.append(.init(key: "left", label: store.words.title, value: "Your \(store.words.unit) last \(CloudMacWords.timeAt(offer, leftMilli: left, ad: CloudAdPriceWords(accountStore.account))) on it"))
+        facts.append(.init(key: "left", label: store.words.title, value: "Your \(store.words.unit) last \(CloudMacWords.timeAt(offer, leftMilli: left, ad: adWords, paysNow: listed.map { CloudShownPrice(computer: $0, mac: true).nowMilli })) on it"))
       }
       if let drive = CloudMacWords.driveText(machine.mac) { facts.append(.init(key: "drive", label: "Drive", value: drive)) }
     } else if let tier {
       // At the price this computer pays now (the ad price while ads are on).
       // A size that uses credits, free now only for its ad window: free in its
       // chats with ads, while a wake from here (no message) pays the full price.
-      let priceNow = tier.atComputerPriceNow(cloudPricing(), instanceId: machine.instanceId)
+      // One that a cloud chat borrowed has no price with ads of its own: it counts at the full price, unless it pays less now.
+      let paysNow = tier.atComputerPriceNow(cloudPricing(), instanceId: machine.instanceId)
+      let priceNow = adWords?.adsCoverAnother == true && (listed == nil || !paysNow.usesHours) ? tier : paysNow
       facts.append(.init(key: "left", label: store.words.title, value: tier.isFreeOnlyWithAds(now: priceNow)
         ? "Free in chats with ads; a wake from here uses \(store.words.unit)"
         : priceNow.hoursLine(leftMilli: store.hoursLeftMilli, words: store.words)))
@@ -146,6 +157,8 @@ struct CloudMachineFacts: View {
     if machine.isMac, let hint = CloudMacWords.driveSlowWakeHint(machine.mac) { note(hint) }
     if let unavailable = machine.unavailable, !machine.isAwake {
       ADESettingsNotice(message: unavailable, tone: .warn)
+    } else if machine.signedOut {
+      ADESettingsNotice(message: CloudMacWords.signedOutSentence, tone: .warn)
     } else if let phase = machine.macPhase, let sentence = CloudMacWords.sentence(machine.mac, stoppedByYou: store.stoppedByYou.contains(machine.instanceId)) {
       // The server's sentence for where the Mac is, or why its start failed.
       ADESettingsNotice(message: sentence, tone: phase == .startFailed || phase == .driveLost ? .crit : .neutral)
@@ -154,7 +167,9 @@ struct CloudMachineFacts: View {
     if let live, machine.isAwake, let memory = cloudLiveMemoryWarning(live) {
       ADESettingsNotice(message: memory, tone: .warn)
     }
-    if machine.noLane {
+    if machine.isBorrowed {
+      note("A chat borrowed this \(machine.isMac ? "Mac" : "computer") for its tools. It counts toward your plan's cloud computers.")
+    } else if machine.noLane {
       note("Made before each lane had its own computer. It still counts toward your cloud computers.")
     }
     if let full = cloudPhoneWords(machine.diskFull) {
@@ -210,8 +225,14 @@ struct CloudDiskParts: View {
   private var growSizes: [Int] {
     guard store.canManage, !machine.isMac, machine.allows("disk_grow"),
           let current = machine.resources?.diskGb,
-          let maxGb = cloudPhoneTier(of: machine, in: store.tiers)?.diskMaxGb else { return [] }
+          let maxGb = cloudPhoneTier(of: machine, in: store.allSizes)?.diskMaxGb else { return [] }
     return cloudDiskGrowSizes(currentGb: current, maxGb: maxGb, stepGb: store.account?.catalog?.diskStepGb ?? CloudMachineCardLimits.defaultDiskStepGb)
+  }
+
+  /// How a bigger disk shortens the days this computer may go unused; nil when it doesn't.
+  private func idleNote(growingTo size: Int) -> String? {
+    guard let account = store.account, let current = machine.resources?.diskGb else { return nil }
+    return cloudIdleDaysAfterGrowSentence(freePlan: account.plan == "free", fromGb: current, toGb: size)
   }
 
   private var canClear: Bool {
@@ -245,22 +266,21 @@ struct CloudDiskParts: View {
           growMenu(busy: busy)
         }
       }
-      .confirmationDialog(CloudComputerActionWords.clearTitle(machine.displayName), isPresented: $confirmClear, titleVisibility: .visible) {
+      .alert(CloudComputerActionWords.clearTitle(machine.displayName), isPresented: $confirmClear) {
         Button("Clear caches") { Task { await store.clearCaches(machine) } }
         Button("Cancel", role: .cancel) {}
       } message: {
         Text(CloudComputerActionWords.clearBody(awake: machine.isAwake))
       }
-      .confirmationDialog(
+      .alert(
         "Grow the disk of \(machine.displayName)",
         isPresented: Binding(get: { growTo != nil }, set: { if !$0 { growTo = nil } }),
-        titleVisibility: .visible,
         presenting: growTo
       ) { size in
         Button("Grow to \(size) GB") { Task { await store.growDisk(machine, toGb: size) } }
         Button("Cancel", role: .cancel) {}
       } message: { size in
-        Text("\(cloudGbText(machine.resources?.diskGb ?? 0)) GB now. Grow it to \(size) GB. \(cloudDiskGrowBody(awake: machine.isAwake))")
+        Text("\(cloudGbText(machine.resources?.diskGb ?? 0)) GB now. \(cloudDiskGrowBody(awake: machine.isAwake, idleNote: idleNote(growingTo: size)))")
       }
     }
   }
@@ -284,11 +304,14 @@ struct CloudDiskParts: View {
   }
 }
 
-/// What a disk grow does, in desktop's words (`CloudTierChangeCard`).
-func cloudDiskGrowBody(awake: Bool) -> String {
-  awake
-    ? "A few minutes: \(Brand.name) saves the chats, grows the disk and starts again. Chats and agent CLIs that were working continue after it; a command running in a terminal stops. A disk can't shrink later."
-    : "A few minutes: \(Brand.name) wakes the computer, grows the disk and starts it again, and it uses credits while it is on. A disk can't shrink later."
+/// What a disk grow does, in desktop's words (`tierChangeDiskOnlyWait`,
+/// `cloudTierChangeFacts.ts`), then what the bigger disk changes about the
+/// idle cleanup (`cloudIdleDaysAfterGrowSentence`). Change both together.
+func cloudDiskGrowBody(awake: Bool, idleNote: String? = nil) -> String {
+  let grow = awake
+    ? "It restarts and is back in a few minutes. Chats continue after; terminal commands stop. A disk can't shrink later."
+    : "It starts and uses credits while it is on. A disk can't shrink later."
+  return idleNote.map { "\(grow)\n\n\($0)" } ?? grow
 }
 
 /// The disk sizes a computer can grow to: each step above `currentGb` up to

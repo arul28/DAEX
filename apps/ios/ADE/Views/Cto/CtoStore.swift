@@ -303,6 +303,15 @@ final class CtoStore: ObservableObject {
     isFixture = false
   }
 
+  /// Starts from what this project's CTO last showed (`ScreenMemory`).
+  static func remembered() -> CtoStore {
+    let store = CtoStore()
+    if let scope = SyncService.shared?.ctoMemoryScope {
+      store.snapshot = ScreenMemory.shared.value("cto-snapshot", scope: scope)
+    }
+    return store
+  }
+
   init(
     fixtureSnapshot: CtoSnapshot? = nil,
     fixtureMemory: CtoMemory?,
@@ -426,9 +435,7 @@ final class CtoStore: ObservableObject {
   var nextCheckReloadAt: Date? {
     routines
       .filter { ctoRoutineIsPending($0) && !ctoRoutineRowPaused($0) && !($0.check ?? "").isEmpty }
-      .compactMap { item in
-        item.nextRunAt.flatMap { ISO8601DateFormatter.ctoArchive.date(from: $0) ?? ISO8601DateFormatter().date(from: $0) }
-      }
+      .compactMap { workParsedDate($0.nextRunAt) }
       .min()?
       .addingTimeInterval(5)
   }

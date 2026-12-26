@@ -51,7 +51,7 @@ permission mode (chosen at launch, like every provider) and never a credential.
   `renderer/components/shared/HarnessLogo.tsx`.
 - `apps/ade-cli/src/services/proxy/`: the local CLIProxyAPI (download,
   config, supervisor, `cliProxyApiUpstreams.ts`, `borrowedLogins.ts`,
-  `proxyEnv.ts`; desktop mirror `main/services/proxy/proxyEnv.ts`).
+  `proxyEnv.ts`).
 - `apps/desktop/resources/agent-skills/daex-harnesses/SKILL.md`: how agents use
   presets.
 
@@ -66,7 +66,8 @@ permission mode (chosen at launch, like every provider) and never a credential.
   process only.
 - `subscription`: Grok, Kimi, Devin and Muse sign-ins lent through the proxy;
   older presets with a Claude or Codex subscription now use the default account
-  (or a `daex proxy login` login when present).
+  (or a `daex proxy login` login when present; that sign-in opens the browser on
+  the proxy's own computer, because it comes back to a localhost port there).
 
 ## Where a preset lives
 

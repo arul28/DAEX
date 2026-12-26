@@ -25,6 +25,8 @@ struct MacDesktopCard: View {
 
   @State private var liveSession: MacDesktopLiveSession?
   @State private var isFetchingMacDesktopFrame = false
+  /// The still asked for last: an earlier load that ends later does not land.
+  @State private var wantedMacDesktopFramePath: String?
   @State private var macDesktopStarting = false
   @State private var macDesktopStartError: String?
   @State private var stopping = false
@@ -44,6 +46,11 @@ struct MacDesktopCard: View {
       .onReceive(syncService.$connectionState.removeDuplicates().receive(on: DispatchQueue.main)) { _ in updateLiveLifecycle() }
       .onChange(of: isLiveCapable) { _, _ in updateLiveLifecycle() }
       .onChange(of: macDesktopViewerPresented) { _, _ in updateLiveLifecycle() }
+      .dropsHeldPicture(using: syncService) {
+        guard liveSession?.isPaused == true else { return }
+        stopLiveSession()
+        updateLiveLifecycle()
+      }
       .onChange(of: refreshTick) { _, _ in
         retryStoppedLiveSessionIfNeeded()
         Task { await loadMacDesktopFrameIfNeeded(allowFetch: !isLiveMacDesktopMounted) }
@@ -105,7 +112,7 @@ struct MacDesktopCard: View {
                   }
                 }
               }
-              .confirmationDialog("Close this window?", isPresented: $confirmingClose, titleVisibility: .visible) {
+              .alert("Close this window?", isPresented: $confirmingClose) {
                 Button("Close window", role: .destructive) {
                   if let window = closingWindow {
                     Task {
@@ -200,7 +207,7 @@ struct MacDesktopCard: View {
             .background(Capsule().fill(ADEColor.textPrimary.opacity(0.1)))
         }
         .buttonStyle(.plain)
-        .disabled(!syncService.isLaneMachineConnected(laneId: laneId))
+        .disabled(!syncService.laneMachineShowsLive(laneId: laneId))
         .accessibilityHint(macDesktop?.linuxDesktop != nil
           ? "Starts this lane's Linux screen"
           : (macDesktop?.windowsDesktop == nil
@@ -273,13 +280,14 @@ struct MacDesktopCard: View {
   /// The card's picture slot.
   ///
   /// With the stream feature the live layer owns the picture and the latest
-  /// still sits behind it until the first keyframe decodes. Without it the
+  /// still stands in for it until the first keyframe decodes. Without it the
   /// still is the picture, exactly as the rest of the read-only sheet works.
+  /// A paused session keeps its last picture, whatever the connection says.
   /// While the full-screen viewer is up the inline picture is unmounted — which
   /// also hands back any control it held — and a placeholder stands in.
   @ViewBuilder
   private func macDesktopStage(_ macDesktop: WorkToolsMacDesktopState) -> some View {
-    let isLive = syncService.supportsMacDesktopStream(laneId: laneId) && liveSession != nil
+    let isLive = liveSession != nil
     if !macDesktopViewerPresented,
        let display = macDesktop.display,
        isLive || macDesktopFrame != nil {
@@ -290,9 +298,18 @@ struct MacDesktopCard: View {
         placeholder: macDesktopFrame
       )
       .overlay(alignment: .topTrailing) {
-        macDesktopLiveCapsule(macDesktop.stream)
-          .padding(8)
-          .allowsHitTesting(false)
+        Group {
+          if let liveSession {
+            MacDesktopHeldPictureTag(
+              session: liveSession,
+              offline: !syncService.laneMachineShowsLive(laneId: laneId)
+            ) { macDesktopLiveCapsule(macDesktop.stream) }
+          } else {
+            macDesktopLiveCapsule(macDesktop.stream)
+          }
+        }
+        .padding(8)
+        .allowsHitTesting(false)
       }
     } else if !macDesktopViewerPresented, isFetchingMacDesktopFrame {
       HStack(spacing: 10) {
@@ -428,6 +445,7 @@ struct MacDesktopCard: View {
   /// loaded-path guard and the image cache mean even allowed calls fetch at
   /// most once per observation.
   private func loadMacDesktopFrameIfNeeded(allowFetch: Bool) async {
+    wantedMacDesktopFramePath = macDesktopObservationPath
     guard let path = macDesktopObservationPath else {
       macDesktopFrame = nil
       loadedMacDesktopFramePath = nil
@@ -435,7 +453,8 @@ struct MacDesktopCard: View {
     }
     guard loadedMacDesktopFramePath != path else { return }
     let cacheKey = "work-tools-mac-desktop-observation::\(path)"
-    if let cached = ADEImageCache.shared.cachedImage(for: cacheKey) {
+    if let cached = await ADEImageCache.shared.decodedImage(for: cacheKey) {
+      guard !Task.isCancelled, wantedMacDesktopFramePath == path else { return }
       macDesktopFrame = cached
       loadedMacDesktopFramePath = path
       return
@@ -452,17 +471,14 @@ struct MacDesktopCard: View {
       return
     }
     guard !Task.isCancelled else { return }
-    guard
-      let preview,
-      let data = WorkToolsSheet.decodeDataUrl(preview.dataUrl),
-      let image = UIImage(data: data)
-    else {
-      // The host answered and had nothing to give. A retry cannot change that.
-      loadedMacDesktopFramePath = path
-      macDesktopFrame = nil
-      return
-    }
-    ADEImageCache.shared.store(data, for: cacheKey)
+    // Megabytes of base64: not on the main thread.
+    await Task.detached(priority: .userInitiated) {
+      guard let data = preview.flatMap({ WorkToolsSheet.decodeDataUrl($0.dataUrl) }) else { return }
+      ADEImageCache.shared.store(data, for: cacheKey)
+    }.value
+    let image = await ADEImageCache.shared.decodedImage(for: cacheKey)
+    guard !Task.isCancelled, wantedMacDesktopFramePath == path else { return }
+    // Nil: the host answered and had nothing to give. A retry cannot change that.
     macDesktopFrame = image
     loadedMacDesktopFramePath = path
   }
@@ -483,20 +499,30 @@ struct MacDesktopCard: View {
 
   /// The one decision point for the subscription: the card is on screen, the
   /// app is in the foreground, the socket is up, and the lane has a display.
+  /// A trip to the background or a dropped connection only pauses it: the last
+  /// picture stays, marked as not live. The full-screen viewer takes the
+  /// picture off the card, so that stops it.
   private func updateLiveLifecycle() {
-    let shouldRun = isLiveCapable
-      && !macDesktopViewerPresented
-      && scenePhase != .background
-      && syncService.isLaneMachineConnected(laneId: laneId)
-    if shouldRun {
-      startLiveSessionIfNeeded()
-    } else {
+    let connected = syncService.isLaneMachineConnected(laneId: laneId)
+    // What the machine can do is known only while it is connected.
+    guard macDesktop?.supported == true, macDesktop?.display != nil, !macDesktopViewerPresented,
+          !connected || syncService.supportsMacDesktopStream(laneId: laneId) else {
       stopLiveSession()
+      return
     }
+    guard connected, scenePhase != .background else {
+      if let session = liveSession, session.hasFrame { session.pause(using: syncService) } else { stopLiveSession() }
+      return
+    }
+    startLiveSessionIfNeeded()
   }
 
   private func startLiveSessionIfNeeded() {
-    guard liveSession == nil else { return }
+    if let session = liveSession {
+      guard session.isPaused else { return }
+      Task { await session.start(using: syncService) }
+      return
+    }
     // Stable per lane, per app instance, and per device: rebuilding the view
     // cannot stack a second subscription onto the host for the same display,
     // and two phones watching one lane cannot steal each other's subscription.
@@ -527,7 +553,12 @@ struct MacDesktopCard: View {
   /// for the sheet to be reopened.
   private func retryStoppedLiveSessionIfNeeded() {
     guard let session = liveSession else { return }
-    guard case .ended(let reason, _) = session.phase, reason == "stopped" else { return }
+    switch session.phase {
+    case .ended(reason: "stopped", message: _): break
+    // An old picture says that it reconnects, so it has to go on trying.
+    case .failed where session.hasFrame: break
+    default: return
+    }
     guard isLiveCapable,
           !macDesktopViewerPresented,
           scenePhase == .active,
@@ -536,4 +567,30 @@ struct MacDesktopCard: View {
     Task { await session.start(using: syncService) }
   }
 
+}
+
+/// The tag of an old picture, or `live` while the picture is the screen now.
+private struct MacDesktopHeldPictureTag<Live: View>: View {
+  @ObservedObject var session: MacDesktopLiveSession
+  /// The computer is really gone, not on its way back.
+  let offline: Bool
+  @ViewBuilder let live: () -> Live
+
+  /// Nothing starts the stream again by itself
+  /// (`retryStoppedLiveSessionIfNeeded`).
+  private var isOver: Bool {
+    switch session.phase {
+    case .idle: return true
+    case .ended(let reason, _): return reason != "stopped"
+    case .connecting, .waitingForKeyframe, .live, .failed: return false
+    }
+  }
+
+  var body: some View {
+    if session.hasFrame, session.phase != .live {
+      LiveHeldPictureTag(offline: offline || isOver)
+    } else {
+      live()
+    }
+  }
 }

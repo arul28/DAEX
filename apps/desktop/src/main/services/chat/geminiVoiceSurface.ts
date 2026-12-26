@@ -6,6 +6,7 @@
 // Emulator) without clicking or typing.
 // ---------------------------------------------------------------------------
 
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import type { AgentChatGeminiVoiceToolResult, VoiceSurfaceKind } from "../../../shared/types";
 import { expectedErrorKind } from "../../../shared/expectedError";
@@ -214,6 +215,7 @@ async function inspectObserveSurface(
   callDomain: SurfaceCallDomain,
   requested: string,
   wrap: SurfaceWrapFn,
+  includeDom: boolean,
 ): Promise<SurfaceAttempt> {
   const domain: AdeActionDomain = surface === "browser" ? "built_in_browser" : "app_control";
   if (!services?.[domain]) return { kind: "skip" };
@@ -228,7 +230,10 @@ async function inspectObserveSurface(
     ...(ctx.laneId ? { laneId: ctx.laneId } : {}),
     includeScreenshot: true,
     includeDataUrl: true,
-    includeDom: true,
+    includeDom,
+    includeDiagnostics: false,
+    // A saved observation would push out the ones the agent is working from.
+    ephemeral: true,
   }) as Record<string, unknown> | null;
   if (!obs || obs.ok === false) {
     return {
@@ -290,6 +295,8 @@ async function inspectDeviceSurface(
   services: Partial<Record<AdeActionDomain, Record<string, unknown> | null | undefined>> | null,
   callDomain: SurfaceCallDomain,
   requested: string,
+  /** Only one that is open in this lane: a named one is captured without that check. */
+  onlyOpen: boolean,
   wrap: SurfaceWrapFn,
 ): Promise<SurfaceAttempt> {
   const domain: AdeActionDomain = surface === "ios" ? "ios_simulator" : "android_emulator";
@@ -318,7 +325,7 @@ async function inspectDeviceSurface(
       || status?.stream?.running === true
       || (laneUdid && activeUdid === laneUdid && activeBooted),
     );
-    if (requested === "auto" && !hasOpenLaneSimulator) {
+    if (onlyOpen && !hasOpenLaneSimulator) {
       return { kind: "skip" };
     }
     deviceUdid =
@@ -329,7 +336,7 @@ async function inspectDeviceSurface(
       || undefined;
   }
 
-  if (surface === "android" && requested === "auto" && typeof svc.getStatus === "function") {
+  if (surface === "android" && onlyOpen && typeof svc.getStatus === "function") {
     try {
       const status = await callDomain(domain, "getStatus", { laneId: ctx.laneId }) as {
         lane?: { state?: unknown } | null;
@@ -370,6 +377,21 @@ async function inspectDeviceSurface(
   };
 }
 
+/**
+ * A watch asks every second and names the frame it has, so a still screen costs
+ * no image. A client that names none always gets the image.
+ */
+function watchTickResult(
+  result: AgentChatGeminiVoiceToolResult,
+  knownFrameId: unknown,
+): AgentChatGeminiVoiceToolResult {
+  if (!result.videoFrame) return result;
+  const frameId = createHash("sha1").update(result.videoFrame.dataBase64).digest("hex");
+  return frameId === knownFrameId
+    ? { ...result, videoFrame: undefined, result: { ...result.result, frameId, unchanged: true } }
+    : { ...result, result: { ...result.result, frameId } };
+}
+
 export async function handleLookAtSurface(
   ctx: SurfaceLookContext,
   services: Partial<Record<AdeActionDomain, Record<string, unknown> | null | undefined>> | null,
@@ -384,6 +406,9 @@ export async function handleLookAtSurface(
     });
   }
   const requested: "auto" | VoiceSurfaceKind = rawSurface === "auto" ? "auto" : rawSurface;
+  // A watch uses only the image, and asks for the preview it started on, again and again, also after that one closed.
+  const watchTick = params.liveWatchTick === true;
+  const onlyOpen = requested === "auto" || watchTick;
   const candidates: readonly VoiceSurfaceKind[] = requested === "auto" ? SURFACE_ORDER : [requested];
 
   for (const surface of candidates) {
@@ -398,12 +423,15 @@ export async function handleLookAtSurface(
     }
     try {
       const attempt = surface === "browser" || surface === "app_control"
-        ? await inspectObserveSurface(surface, ctx, services, callDomain, requested, wrap)
-        : await inspectDeviceSurface(surface, ctx, services, callDomain, requested, wrap);
-      if (attempt.kind === "matched") return attempt.result;
+        ? await inspectObserveSurface(surface, ctx, services, callDomain, requested, wrap, !watchTick)
+        : await inspectDeviceSurface(surface, ctx, services, callDomain, requested, onlyOpen, wrap);
+      if (attempt.kind === "matched") {
+        return watchTick ? watchTickResult(attempt.result, params.knownFrameId) : attempt.result;
+      }
       if (attempt.kind === "empty" && requested !== "auto") {
         return wrap(false, `Look at ${label}`, attempt.detail, { error: attempt.error });
       }
+      if (requested !== "auto") return wrap(false, `Look at ${label}`, "not open", { error: `No active ${label} is open right now.` });
     } catch (error) {
       const msg = reportSurfaceFailure(ctx, surface, requested, "capture", error);
       if (requested !== "auto") {

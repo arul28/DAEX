@@ -4,7 +4,7 @@ import { revealLabel } from "../../lib/platform";
 import { formatBytesShort } from "../home/widgets/widgetHooks";
 import { confirmDialog } from "../ui/dialog";
 import { Banner } from "../ui/notice";
-import { ModernRow, ModernRows, ModernSection } from "./primitives";
+import { ModernRow, ModernRows, SettingsMoreRow } from "./primitives";
 import { useSettingsMachineScope } from "./SettingsMachineScope";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
@@ -31,7 +31,7 @@ function moveText(copy: DatabaseCopyInfo): string {
 }
 
 /**
- * Settings › Advanced › Database copies: the copy ADE takes before a new
+ * Settings › Repair & reset › Database copies: the copy ADE takes before a new
  * version first opens a database, and what "Go back" set aside
  * (docs/plans/beta-track.md). ADE deletes them itself
  * (`clearProvenDatabaseCopies`); Delete here is for the person who wants the
@@ -45,7 +45,7 @@ function moveText(copy: DatabaseCopyInfo): string {
  * under the brain that has it open. "Go back" in the "ADE could not start"
  * window restores, after the brain has stopped.
  */
-export function DatabaseCopiesSection() {
+export function DatabaseCopiesLine() {
   const { isThisMachine } = useSettingsMachineScope();
   const [copies, setCopies] = useState<DatabaseCopyInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -104,12 +104,13 @@ export function DatabaseCopiesSection() {
   if (!isThisMachine) return null;
 
   return (
-    <ModernSection
-      group="Database copies"
-      anchor="database-copies"
+    <SettingsMoreRow
       title="Database copies"
-      hint={`${BRAND.NAME} keeps one copy of each database from the last update, and deletes it once the update has worked for a day.`}
+      value={copies == null ? "…" : copies.length === 0 ? "None now" : `${copies.length === 1 ? "1 copy" : `${copies.length} copies`}, ${formatBytesShort(copies.reduce((sum, copy) => sum + copy.sizeBytes, 0))}`}
+      entryIds={["advanced.database-copies"]}
+      anchor="database-copies"
     >
+      <p className="ade-modern-muted">{`${BRAND.NAME} keeps one copy of each database from the last update, so it can go back. It deletes them after the update worked for a day.`}</p>
       {error ? <Banner layout="inline" model={{ id: "database-copies-error", tone: "error", title: error }} /> : null}
       <ModernRows>
         {copies === null ? (
@@ -123,19 +124,17 @@ export function DatabaseCopiesSection() {
               title={databaseName(copy)}
               hint={
                 <span>
-                  {moveText(copy)} · {takenAt(copy.takenAt)} · <span className="kit-num">{formatBytesShort(copy.sizeBytes)}</span>
+                  {moveText(copy)}. {takenAt(copy.takenAt)}, {formatBytesShort(copy.sizeBytes)}
                 </span>
               }
               control={
                 <>
-                  <button type="button" className="ade-modern-btn" data-size="sm" onClick={() => void reveal(copy)}>
+                  <button type="button" className="ade-modern-btn" onClick={() => void reveal(copy)}>
                     {revealLabel}
                   </button>
                   <button
                     type="button"
-                    className="ade-modern-btn"
-                    data-size="sm"
-                    data-tone="danger"
+                    className="ade-modern-btn ade-modern-btn-danger"
                     disabled={busyPath === copy.path}
                     onClick={() => void remove(copy)}
                   >
@@ -147,6 +146,6 @@ export function DatabaseCopiesSection() {
           ))
         )}
       </ModernRows>
-    </ModernSection>
+    </SettingsMoreRow>
   );
 }

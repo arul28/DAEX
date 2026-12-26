@@ -1,5 +1,6 @@
-import type { SentryEnv } from "./sentry";
-import { GUEST_RELAY_TOKEN_PATTERN } from "./guestToken";
+import type { SentryEnv } from "../../worker-common/src/sentry";
+import { constantTimeEqual, toHex } from "../../worker-common/src/crypto";
+import { GUEST_RELAY_TOKEN_PATTERN } from "../../worker-common/src/guestRelayToken";
 
 /**
  * Leaf helpers shared by the Worker (relay.ts) and the Durable Object
@@ -67,21 +68,6 @@ export function logTunnel(kind: string, fields: Record<string, unknown> = {}): v
   } catch {
     console.log(`ade-tunnel-relay ${kind}`);
   }
-}
-
-function toHex(bytes: ArrayBuffer): string {
-  return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-
-export function constantTimeEqual(left: string, right: string): boolean {
-  const a = encoder.encode(left);
-  const b = encoder.encode(right);
-  let diff = a.length ^ b.length;
-  const length = Math.max(a.length, b.length);
-  for (let index = 0; index < length; index += 1) {
-    diff |= (a[index] ?? 0) ^ (b[index] ?? 0);
-  }
-  return diff === 0;
 }
 
 export function importHmacKey(secret: string): Promise<CryptoKey> {

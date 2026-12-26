@@ -157,7 +157,7 @@ export function AndroidDeviceStage({
   children?: ReactNode;
   className?: string;
 }) {
-  // Settings › Android devices › Realistic body (this computer). Off: the 3D view draws the bare screen.
+  // Settings › Simulators › Android emulators › Realistic body (this computer). Off: the 3D view draws the bare screen.
   const realisticBody = useAppStore((s) => s.androidDevice.realisticBody);
   const [screenPixelSize, setScreenPixelSize] = useState<{ width: number; height: number } | null>(null);
   const [geometry, setGeometry] = useState<DeviceGeometry | null>(null);

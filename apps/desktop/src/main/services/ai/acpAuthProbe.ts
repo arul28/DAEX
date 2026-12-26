@@ -12,16 +12,15 @@
  * ## Where this may run
  *
  * NEVER on a status or catalog read, forced or not. Spawning CLIs to answer
- * "which models exist" or "is this signed in" is exactly the mistake
- * `claudeRuntimeProbe` exists to avoid. Call `probeAcpProviderAuth` from the
- * one-provider sign-in check (`ai.verifyProviderSignIn`: right after a sign-in,
- * or on Re-check), from a settings diagnostics action, or from the chat
- * runtime after a real failure.
+ * "which models exist" or "is this signed in" makes a cheap read slow. Call
+ * `probeAcpProviderAuth` from the one-provider sign-in check
+ * (`ai.verifyProviderSignIn`: right after a sign-in, or on Re-check), from a
+ * settings diagnostics action, or from the chat runtime after a real failure.
  *
- * Results are cached per `{provider, cwd}` with the same four beats as
- * `claudeRuntimeProbe`: TTL short-circuit that still republishes health,
- * in-flight dedupe unless forced, cache written on every exit path, in-flight
- * entry cleared in `finally`.
+ * Results are cached per `{provider, cwd}` in four beats: TTL short-circuit
+ * that still republishes health, in-flight dedupe unless forced, cache written
+ * each time a probe runs (except when a caller's shorter limit ran out),
+ * in-flight entry cleared in `finally`.
  */
 
 import { boundedAgentReason, qwenExecutionSandboxRefusal } from "../../../shared/chatErrorPresentation";
@@ -153,8 +152,14 @@ export function isAcpAuthError(input: unknown): boolean {
   );
 }
 
-function loginBlocker(provider: AcpChatProvider): string {
+function loginBlocker(provider: AcpChatProvider, methodRefused = false): string {
   const dialect = acpDialectFor(provider);
+  // The usual command and keys name the method its own settings refuse. The
+  // Sign in button still works: Qwen 0.32.0 opens its picker and says which
+  // method is enforced.
+  if (methodRefused) {
+    return `${dialect.displayName} is not signed in, and its settings allow only another sign-in method. Sign in from Settings > Providers and choose that method, then refresh AI settings.`;
+  }
   const keys = dialect.authProbe.apiKeyEnvVars;
   const keyHint = keys.length ? ` or set ${keys.join(" / ")}` : "";
   if (!dialect.authProbe.loginCommand) {
@@ -385,8 +390,12 @@ export async function probeAcpProviderAuth(
       // command in a TTY. Calling it headlessly would hang, so treat the fact
       // that the agent is still offering it as "not signed in".
       const chosen = advertised.find((method) => method.id === methodId) ?? null;
-      if (chosen?.type === "terminal") {
-        return { state: "auth-failed", message: loginBlocker(provider) };
+      // An agent that lists its methods without this one refuses it: Qwen
+      // 0.30.1+ under a `security.auth.enforcedType` policy sends an empty list
+      // and answers -32602 "Authentication is restricted by policy."
+      const methodRefused = Boolean(response.authMethods) && !chosen;
+      if (chosen?.type === "terminal" || methodRefused) {
+        return { state: "auth-failed", message: loginBlocker(provider, methodRefused) };
       }
 
       const authWaitMs = within(PROBE_TIMEOUT_MS);

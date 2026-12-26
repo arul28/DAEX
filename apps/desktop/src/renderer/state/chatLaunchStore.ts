@@ -9,11 +9,16 @@ import type {
   ChatLaunchStage,
   LaneEnvInitStep,
   OpenProjectBinding,
+  TerminalSessionSummary,
 } from "../../shared/types";
 import { chatLaunchErrorMessage, chatLaunchStatusLine, createChatLaunchSnapshot, isChatLaunchPending, isChatLaunchSucceeded, mergeChatLaunchSnapshot } from "../../shared/chatLaunch";
+import type { SessionWorkGroup } from "../../shared/workGroups";
 import { summarizeBackgroundSetup } from "../../shared/laneSetupBackground";
 import type { DraftLaunchSnapshot, NewDraftRequestMark } from "../lib/draftLaunchJobs";
 import type { WorkPtyLaunchArgs } from "../components/terminals/cliLaunch";
+import type { StartCopyJobInput } from "../components/projects/projectCopyJobs";
+import type { CopyOpenTarget } from "../components/projects/projectCopies";
+import { sameSessionWorkGroupValue } from "../lib/sessionListCache";
 import { rootAppStoreApi, selectActiveProjectRoot } from "./appStore";
 import { announceChatLaunchClosed } from "../components/chat/launch/chatLaunchDraftRestore";
 import { isHeldAttachmentPath, releaseHeldAttachments } from "../components/chat/heldChatAttachments";
@@ -62,9 +67,16 @@ export type ChatLaunchEntry = {
   pendingEndedAtMs: number | null;
   /**
    * Reads of this launch's source that began after the bridge did and did not list
-   * its chat (`noteChatLaunchSourceRead`). Two of them end the bridge.
+   * its chat (`noteChatLaunchSourceRead`). Two misses trigger a lookup by ID.
    */
   unlistedReads: number;
+  /** Keep the last confirmed row across retries while it is outside the Work page. */
+  unlistedCheck?: {
+    startedAtMs: number;
+    bindingKey: string;
+    sessionId: string;
+    row?: TerminalSessionSummary;
+  };
   /**
    * Set while this window waits for a DAEX Cloud computer that refused the
    * start because it was going to sleep (`startAfterCloudWake`): the card's
@@ -94,6 +106,12 @@ type ChatLaunchState = {
    */
   bridgeRetired: Record<string, true>;
   /**
+   * Workstream Group edits made in the Work sidebar while a launch's chat is
+   * not yet listed on its host (rename, dissolve, drag-to-group, ungroup).
+   * Shown on the stand-in row immediately and flushed once the real row lands.
+   */
+  pendingWorkGroups: Record<string, SessionWorkGroup | null>;
+  /**
    * Launches whose setup a chat pane shows on screen now (`watchChatLaunch`),
    * with how many panes: the slide-out leaves these out, since the person is
    * looking at their setup already.
@@ -105,8 +123,30 @@ export const chatLaunchStore = createStore<ChatLaunchState>(() => ({
   entries: {},
   dismissed: {},
   bridgeRetired: {},
+  pendingWorkGroups: {},
   watched: {},
 }));
+
+/**
+ * Runs `taken` once the computer holds the chat `sessionId`. A chat with no
+ * launch entry exists already. A launch only this window knows waits for its
+ * computer's first answer; one that is dropped before that never runs it.
+ */
+export function whenChatLaunchTaken(sessionId: string, taken: () => void): void {
+  const entryOf = (state: ChatLaunchState) => state.entries[sessionId]
+    ?? Object.values(state.entries).find((entry) => entry.snapshot.sessionId === sessionId);
+  const first = entryOf(chatLaunchStore.getState());
+  if (!first || first.hostSeen) {
+    taken();
+    return;
+  }
+  const stop = chatLaunchStore.subscribe((state) => {
+    const entry = state.entries[first.launchId];
+    if (entry && !entry.hostSeen) return;
+    stop();
+    if (entry) taken();
+  });
+}
 
 export function chatLaunchBindingKey(binding: OpenProjectBinding | null | undefined): string {
   return binding?.key ?? UNBOUND_CHAT_LAUNCH_BINDING_KEY;
@@ -153,7 +193,26 @@ export function getChatLaunchOriginClientId(): string {
 
 export type ChatLaunchCliParams = Omit<WorkPtyLaunchArgs, "laneId" | "pin" | "disposition">;
 
+/**
+ * A launch on a computer that has no copy of the project yet: this window
+ * copies the project there first, as the card's first step, then sends `start`
+ * to that computer. Null once the copy is there.
+ */
+export type ChatLaunchCopyFirst = {
+  /** Names the folder the person agreed to at Send (`destination`). */
+  job: StartCopyJobInput;
+  /** The folder is already there: nothing is copied. */
+  found: boolean;
+  /** What `start` needs once the copy is there: its address, and the args with the files saved on it. */
+  finish: (copy: CopyOpenTarget) => Promise<{
+    binding: OpenProjectBinding;
+    args: ChatLaunchArgs;
+    cli: ChatLaunchCliParams | null;
+  }>;
+};
+
 export type ChatLaunchLocalRecord = {
+  copyFirst?: ChatLaunchCopyFirst | null;
   args: ChatLaunchArgs;
   pin: OpenProjectBinding | null;
   /** The originating project surface that started this launch (may differ from `pin` for cross-machine launches). */
@@ -440,9 +499,127 @@ function setEntries(mutate: (entries: Record<string, ChatLaunchEntry>) => Record
     return {
       entries: next,
       bridgeRetired: retiredWithin(state.bridgeRetired, next),
+      pendingWorkGroups: pendingWorkGroupsWithin(state.pendingWorkGroups, next),
       dismissed: automaticDismissalsEndedByFailure(state.dismissed, next),
     };
   });
+}
+
+function pendingWorkGroupsWithin(
+  pending: Record<string, SessionWorkGroup | null>,
+  entries: Record<string, ChatLaunchEntry>,
+): Record<string, SessionWorkGroup | null> {
+  const ids = Object.keys(pending);
+  if (ids.every((id) => entries[id] && entries[id]!.snapshot.phase !== "cancelled")) return pending;
+  const kept: Record<string, SessionWorkGroup | null> = {};
+  for (const id of ids) {
+    if (entries[id] && entries[id]!.snapshot.phase !== "cancelled") kept[id] = pending[id]!;
+  }
+  return kept;
+}
+
+/** Queues a Workstream Group edit for a launch whose real chat row is not listed yet. */
+export function setChatLaunchPendingWorkGroup(launchId: string, workGroup: SessionWorkGroup | null): void {
+  chatLaunchStore.setState((state) => {
+    const entry = state.entries[launchId];
+    if (!entry || entry.snapshot.phase === "cancelled") return state;
+    return { pendingWorkGroups: { ...state.pendingWorkGroups, [launchId]: workGroup } };
+  });
+}
+
+/** Clears a launch's deferred Workstream Group edit after it has been flushed or superseded. */
+export function clearChatLaunchPendingWorkGroup(launchId: string): void {
+  chatLaunchStore.setState((state) => {
+    if (!Object.prototype.hasOwnProperty.call(state.pendingWorkGroups, launchId)) return state;
+    const next = { ...state.pendingWorkGroups };
+    delete next[launchId];
+    return { pendingWorkGroups: next };
+  });
+}
+
+/** Returns a launch's deferred Workstream Group edit, or `undefined` when none is queued. */
+export function getChatLaunchPendingWorkGroup(launchId: string): { workGroup: SessionWorkGroup | null } | undefined {
+  const state = chatLaunchStore.getState();
+  return Object.prototype.hasOwnProperty.call(state.pendingWorkGroups, launchId)
+    ? { workGroup: state.pendingWorkGroups[launchId]! }
+    : undefined;
+}
+
+/** One send of a launch's deferred group edit to the host (`claimChatLaunchWorkGroupFlush`). */
+export type ChatLaunchWorkGroupFlush = {
+  launchId: string;
+  workGroup: SessionWorkGroup | null;
+  /** The group in the row kept from the by-id lookup, before this send. */
+  keptRowGroup: SessionWorkGroup | null;
+};
+
+function keptRowWorkGroup(launchId: string): SessionWorkGroup | null {
+  const entry = getChatLaunchEntry(launchId);
+  return (entry && currentUnlistedCheck(entry)?.row?.workGroup) ?? null;
+}
+
+/**
+ * The newest send of each launch's deferred group edit that has no answer yet.
+ * Shared by every Work page of this window: two project tabs can show the same
+ * launch, and only one of them may send its edit. It also outlives a page that
+ * closes before the answer.
+ */
+const workGroupFlushes = new Map<string, ChatLaunchWorkGroupFlush>();
+
+/**
+ * Takes a launch's deferred group edit to send it, once its real row is known.
+ * Null when there is nothing to send: no edit waits, a page already sends this
+ * one, or the host's row (`hostGroup`) has the group already, which ends the edit.
+ */
+export function claimChatLaunchWorkGroupFlush(
+  launchId: string,
+  hostGroup: SessionWorkGroup | null,
+): ChatLaunchWorkGroupFlush | null {
+  const pending = getChatLaunchPendingWorkGroup(launchId);
+  if (!pending) return null;
+  const { workGroup } = pending;
+  const sending = workGroupFlushes.get(launchId);
+  // While an older edit is on its way, the host's row can still show the group
+  // from before it. Then a return to that group must be sent too.
+  if (sending ? sameSessionWorkGroupValue(sending.workGroup, workGroup) : sameSessionWorkGroupValue(hostGroup, workGroup)) {
+    if (!sending) clearChatLaunchPendingWorkGroup(launchId);
+    return null;
+  }
+  const flush = { launchId, workGroup, keptRowGroup: keptRowWorkGroup(launchId) };
+  workGroupFlushes.set(launchId, flush);
+  return flush;
+}
+
+/**
+ * Ends a send. A landed one goes into the row kept from the by-id lookup, so
+ * the edit no longer has to cover that row: an edit that stays would hide the
+ * next change from another client, and overwrite it. A lookup during the send
+ * that read another group read a newer change, so that group stays. A failed one
+ * shows the last group the host confirmed. An edit made meanwhile stays.
+ */
+export function settleChatLaunchWorkGroupFlush(flush: ChatLaunchWorkGroupFlush, landed: boolean): void {
+  const { launchId, workGroup } = flush;
+  const sending = workGroupFlushes.get(launchId);
+  const newest = sending === flush;
+  if (newest) workGroupFlushes.delete(launchId);
+  chatLaunchStore.setState((state) => {
+    const entry = state.entries[launchId];
+    const check = entry && currentUnlistedCheck(entry);
+    const next: Partial<ChatLaunchState> = {};
+    if (landed && entry && check?.row) {
+      const row = sameSessionWorkGroupValue(check.row.workGroup, flush.keptRowGroup) ? { ...check.row, workGroup } : check.row;
+      // A new check object: a lookup already on its way can predate this write, so its answer is dropped.
+      next.entries = { ...state.entries, [launchId]: { ...entry, unlistedCheck: { ...check, row } } };
+    }
+    const waits = Object.prototype.hasOwnProperty.call(state.pendingWorkGroups, launchId);
+    if (newest && waits && sameSessionWorkGroupValue(state.pendingWorkGroups[launchId], workGroup)) {
+      next.pendingWorkGroups = { ...state.pendingWorkGroups };
+      delete next.pendingWorkGroups[launchId];
+    }
+    return next.entries || next.pendingWorkGroups ? next : state;
+  });
+  // The newer send goes over what this one left.
+  if (sending && !newest) sending.keptRowGroup = keptRowWorkGroup(launchId);
 }
 
 /**
@@ -471,6 +648,68 @@ let hostSeenCount = 0;
 /** Read right before a host list is sent; pass it to `hydrateChatLaunches`. */
 export function chatLaunchAckMark(): number {
   return hostSeenCount;
+}
+
+/**
+ * The binding whose host lists a launch. A DAEX Cloud launch is listed by the
+ * computer that started it. A launch whose project was copied to another
+ * computer first keeps its place in the tab it started in (`bindingKey`), but
+ * that other computer lists it.
+ */
+export function chatLaunchHostKey(entry: Pick<ChatLaunchEntry, "binding" | "bindingKey" | "snapshot">): string {
+  return entry.snapshot.cloud || !entry.binding ? entry.bindingKey : chatLaunchBindingKey(entry.binding);
+}
+
+/** The project copy that runs in this window before the launch has a host. */
+function chatLaunchCopyRuns(entry: ChatLaunchEntry): boolean {
+  return !entry.hostSeen
+    && !entry.snapshot.cloud
+    && entry.snapshot.stages.some((stage) => stage.id === "clone" && stage.status === "running");
+}
+
+/**
+ * Moves the copy step of a launch this window still owns. A failed copy fails
+ * the launch, and its Retry copies again; `binding` is where the launch goes
+ * on once the copy is there. Returns the step as it now stands.
+ */
+export function setChatLaunchCopyStep(
+  launchId: string,
+  step: { status: "running" | "done"; detail: string; binding?: OpenProjectBinding } | { status: "failed"; error: string },
+): ChatLaunchStage | null {
+  let result: ChatLaunchStage | null = null;
+  setEntries((entries) => {
+    const current = entries[launchId];
+    const clone = current?.snapshot.stages.find((stage) => stage.id === "clone");
+    if (!current || current.hostSeen || !clone) return null;
+    const nowIso = new Date().toISOString();
+    const running = step.status === "running";
+    const error = step.status === "failed" ? chatLaunchErrorMessage(step.error) : null;
+    result = {
+      ...clone,
+      status: step.status,
+      startedAt: running ? nowIso : clone.startedAt,
+      endedAt: running ? null : nowIso,
+      ...(step.status === "failed" ? {} : { detail: step.detail }),
+      error,
+    };
+    return {
+      ...entries,
+      [launchId]: {
+        ...current,
+        ...(step.status === "done" && step.binding ? { binding: step.binding } : {}),
+        startError: error,
+        snapshot: {
+          ...current.snapshot,
+          phase: error ? "failed" : "running",
+          error,
+          stages: current.snapshot.stages.map((stage) => (stage.id === "clone" ? result! : stage)),
+          endedAt: error ? nowIso : null,
+          updatedAt: nowIso,
+        },
+      },
+    };
+  });
+  return result;
 }
 
 /** A launch this window is about to start, shown before the host answers. */
@@ -598,6 +837,7 @@ export function applyChatLaunchSnapshot(binding: OpenProjectBinding | null, snap
         startError: null,
         pendingEndedAtMs: pendingEndedAtFor(current, merged),
         unlistedReads: current?.unlistedReads ?? 0,
+        unlistedCheck: current?.unlistedCheck,
       },
     };
   });
@@ -642,7 +882,7 @@ export function hydrateChatLaunches(
   setEntries((entries) => {
     const next: Record<string, ChatLaunchEntry> = {};
     for (const entry of Object.values(entries)) {
-      if (entry.bindingKey !== bindingKey || !entry.hostSeen || listMayPredate(entry)) next[entry.launchId] = entry;
+      if (chatLaunchHostKey(entry) !== bindingKey || !entry.hostSeen || listMayPredate(entry)) next[entry.launchId] = entry;
     }
     for (const snapshot of snapshots) {
       const current = entries[snapshot.launchId];
@@ -668,6 +908,7 @@ export function hydrateChatLaunches(
         startError: null,
         pendingEndedAtMs: pendingEndedAtFor(current, merged),
         unlistedReads: current?.unlistedReads ?? 0,
+        unlistedCheck: current?.unlistedCheck,
       };
     }
     for (const entry of Object.values(entries)) {
@@ -706,7 +947,8 @@ export function markChatLaunchStartFailed(launchId: string, error: unknown): voi
           ...current.snapshot,
           phase: "failed",
           error: message,
-          stages: current.snapshot.stages.map((stage) => (stage.status === "pending"
+          // A step this window finished itself (the project copy) stays done.
+          stages: current.snapshot.stages.map((stage) => (stage.status === "pending" || stage.status === "done"
             ? stage
             : { ...stage, status: "pending", error: null, startedAt: null, endedAt: null, percent: null })),
           // The clock stops at the refusal, not at whenever the card is next drawn.
@@ -949,13 +1191,19 @@ export function retireChatLaunchBridges(launchIds: readonly string[]): void {
   if (launchIds.length === 0) return;
   chatLaunchStore.setState((state) => {
     const next = { ...state.bridgeRetired };
+    let entries = state.entries;
     let changed = false;
     for (const id of launchIds) {
       if (next[id]) continue;
       next[id] = true;
+      const entry = entries[id];
+      if (entry?.unlistedCheck) {
+        if (entries === state.entries) entries = { ...entries };
+        entries[id] = { ...entry, unlistedCheck: undefined };
+      }
       changed = true;
     }
-    return changed ? { bridgeRetired: next } : state;
+    return changed ? { entries, bridgeRetired: next } : state;
   });
 }
 
@@ -972,7 +1220,7 @@ export function retireChatLaunchBridgesForSession(sessionId: string): void {
   retireChatLaunchBridges(launchIds);
 }
 
-/** Reads that must list a started chat before its bridge ends on reads (`noteChatLaunchSourceRead`). */
+/** Wait for two post-launch list misses before asking the host for the individual chat. */
 export const CHAT_LAUNCH_BRIDGE_UNLISTED_READS = 2;
 
 /**
@@ -998,46 +1246,76 @@ export function chatLaunchAwaitingHostRowOn(bindingKey: string): boolean {
   return chatLaunchRowSourcesNow().some((source) => source.bindingKey === bindingKey && chatLaunchAwaitsHostRow(source));
 }
 
+function launchHost(entry: ChatLaunchEntry): OpenProjectBinding | null {
+  return entry.snapshot.cloud ? entry.snapshot.cloud.binding : entry.binding;
+}
+
+function currentUnlistedCheck(entry: ChatLaunchEntry): ChatLaunchEntry["unlistedCheck"] {
+  const check = entry.unlistedCheck;
+  return check && check.sessionId === entry.snapshot.sessionId && check.bindingKey === launchHost(entry)?.key
+    ? check
+    : undefined;
+}
+
 /**
- * An authoritative read of a launch's source finished: the active binding's host
- * list, or a pinned machine's slice read. `startedAtMs` is when the read was sent
- * and `listedSessionIds` is what it returned. Each open bridge on `bindingKey` that
- * began before the read was sent, and whose chat the read did not list, counts one
- * unlisted read; at `CHAT_LAUNCH_BRIDGE_UNLISTED_READS` the bridge ends. A read that
- * began before the start may predate the chat, so it does not count. Each window
- * counts its own reads, because each window renders from its own.
+ * An activity-ranked Work page can omit even the newest launch. A miss on a
+ * read begun after launch is a reason to check, never proof the chat is gone.
+ * Check the chat's own computer (which can differ for Cloud launches) without
+ * delaying the roster or treating an unreachable host as an empty response.
  */
-export function noteChatLaunchSourceRead(
+export async function noteChatLaunchSourceRead(
   bindingKey: string,
   startedAtMs: number,
   listedSessionIds: ReadonlySet<string>,
-): void {
+): Promise<void> {
+  const checks: ChatLaunchEntry[] = [];
   chatLaunchStore.setState((state) => {
     let entries: Record<string, ChatLaunchEntry> | null = null;
-    let bridgeRetired: Record<string, true> | null = null;
     for (const entry of Object.values(state.entries)) {
       const { pendingEndedAtMs, snapshot } = entry;
       const sessionId = snapshot.sessionId;
       if (entry.bindingKey !== bindingKey || !sessionId || listedSessionIds.has(sessionId)) continue;
       if (pendingEndedAtMs == null || pendingEndedAtMs >= startedAtMs) continue;
       if (!chatLaunchAwaitsHostRow({ snapshot, pendingEndedAtMs, bridgeRetired: state.bridgeRetired[entry.launchId] })) continue;
+      const pin = launchHost(entry);
+      if (!pin) continue;
+      const prior = currentUnlistedCheck(entry);
+      if (prior && startedAtMs - prior.startedAtMs < 30_000) continue;
       entries ??= { ...state.entries };
-      // A miss counts as absence only because the host lists newest-first
-      // (`order by s.started_at desc`, sessions/sessionService.ts:897, via
-      // adeActions/registry.ts:1656), so a started chat is inside any bounded read unless
-      // `limit` sessions started after it (60 foreign reads, crossMachineLanes.ts:134). The
-      // host writes the chat row before it publishes agentStarted (chat/chatLaunchService.ts:742,
-      // :760), so a read that began after the start can see it. Revisit if either changes.
-      const unlistedReads = entry.unlistedReads + 1;
-      entries[entry.launchId] = { ...entry, unlistedReads };
-      if (unlistedReads >= CHAT_LAUNCH_BRIDGE_UNLISTED_READS) {
-        bridgeRetired ??= { ...state.bridgeRetired };
-        bridgeRetired[entry.launchId] = true;
+      const next = { ...entry, unlistedReads: entry.unlistedReads + 1 };
+      entries[entry.launchId] = next;
+      if (next.unlistedReads >= CHAT_LAUNCH_BRIDGE_UNLISTED_READS) {
+        next.unlistedCheck = { startedAtMs, bindingKey: pin.key, sessionId, row: prior?.row };
+        checks.push(next);
       }
     }
-    if (!entries) return state;
-    return bridgeRetired ? { entries, bridgeRetired } : { entries };
+    return entries ? { entries } : state;
   });
+  await Promise.all(checks.map(async (entry) => {
+    const { launchId, snapshot } = entry;
+    const pin = launchHost(entry);
+    if (!pin || !snapshot.sessionId) return;
+    try {
+      const row = await window.ade.sessions.get(snapshot.sessionId, pin, { authoritative: true });
+      if (row !== null && row?.id !== snapshot.sessionId) return;
+      // A newer lookup, a replaced launch, or a change of computer supersedes this answer.
+      const state = chatLaunchStore.getState();
+      const current = state.entries[launchId];
+      if (!current || state.bridgeRetired[launchId] || current.bindingKey !== bindingKey
+        || current.pendingEndedAtMs !== entry.pendingEndedAtMs || !entry.unlistedCheck
+        || currentUnlistedCheck(current) !== entry.unlistedCheck) return;
+      if (!row || row.archivedAt) {
+        retireChatLaunchBridges([launchId]);
+        return;
+      }
+      // The page still owns the handoff. Until it lists this chat, show the
+      // actual status from the single-session read instead of a running stub.
+      const updated = { ...current, unlistedCheck: { ...entry.unlistedCheck, row } };
+      chatLaunchStore.setState({ entries: { ...state.entries, [launchId]: updated } });
+    } catch {
+      // A later successful roster refresh can retry the lookup.
+    }
+  }));
 }
 
 export function getChatLaunchEntry(launchId: string | null | undefined): ChatLaunchEntry | null {
@@ -1061,7 +1339,8 @@ export function isChatLaunchLane(laneId: string | null | undefined): boolean {
 }
 
 export function resetChatLaunchStoreForTests(): void {
-  chatLaunchStore.setState({ entries: {}, dismissed: {}, bridgeRetired: {}, watched: {} });
+  chatLaunchStore.setState({ entries: {}, dismissed: {}, bridgeRetired: {}, pendingWorkGroups: {}, watched: {} });
+  workGroupFlushes.clear();
   localRecords.clear();
   launchOwnedHeldPaths.clear();
   launchPromptRestored.clear();
@@ -1078,6 +1357,8 @@ export function resetChatLaunchStoreForTests(): void {
 export function buildOptimisticChatLaunchSnapshot(args: {
   launch: ChatLaunchArgs & { laneId: string; laneName: string };
   includeFetch: boolean;
+  /** Steps this window runs before the host has the launch (the project copy). */
+  priorStages?: ChatLaunchStage[];
   nowIso?: string;
 }): ChatLaunchSnapshot {
   return createChatLaunchSnapshot({
@@ -1085,6 +1366,7 @@ export function buildOptimisticChatLaunchSnapshot(args: {
     laneId: args.launch.laneId,
     laneName: args.launch.laneName,
     includeFetch: args.includeFetch,
+    ...(args.priorStages?.length ? { priorStages: args.priorStages } : {}),
     // The client cannot know whether a template or environment config applies;
     // the host's first snapshot adds the stage when one does.
     includeEnvironment: false,
@@ -1094,16 +1376,35 @@ export function buildOptimisticChatLaunchSnapshot(args: {
 
 /* ── Hooks ─────────────────────────────────────────────────────────────── */
 
-/** Before the host answers, a launch has nothing to cancel yet — unless `start` itself failed. */
+/** Before the host answers, a launch has nothing to cancel yet, unless `start` itself failed or this window copies the project first. */
 export function useChatLaunchHostReady(launchId: string | null | undefined): boolean {
   return useStore(chatLaunchStore, (state) => {
     const entry = launchId ? state.entries[launchId] : undefined;
-    return entry ? entry.hostSeen || entry.startError != null : true;
+    return entry ? entry.hostSeen || entry.startError != null || chatLaunchCopyRuns(entry) : true;
+  });
+}
+
+/**
+ * The computer a launch copies its project to, while the launch runs. The chat
+ * has no pin to it until the copy is there, so its label comes from here.
+ */
+export function useChatLaunchCopyComputer(launchId: string | null | undefined): string | null {
+  return useStore(chatLaunchStore, (state) => {
+    const entry = launchId ? state.entries[launchId] : undefined;
+    if (!entry || entry.snapshot.cloud || !entry.snapshot.stages.some((stage) => stage.id === "clone")) return null;
+    if (entry.binding?.kind === "remote" && entry.hostSeen) return entry.binding.runtimeName;
+    return localRecords.get(entry.launchId)?.copyFirst?.job.machine.name
+      ?? (entry.binding?.kind === "remote" ? entry.binding.runtimeName : null);
   });
 }
 
 export function useChatLaunchSnapshot(launchId: string | null | undefined): ChatLaunchSnapshot | null {
   return useStore(chatLaunchStore, (state) => (launchId ? state.entries[launchId]?.snapshot ?? null : null));
+}
+
+/** The machine a launch's calls go to: the one it started from, then the lane's own computer. */
+export function useChatLaunchBinding(launchId: string | null | undefined): OpenProjectBinding | null {
+  return useStore(chatLaunchStore, (state) => (launchId ? state.entries[launchId]?.binding ?? null : null));
 }
 
 const EMPTY_LANE_ID_SET: ReadonlySet<string> = new Set();
@@ -1159,6 +1460,8 @@ export type ChatLaunchRowSource = {
   bindingKey: string;
   pendingEndedAtMs?: number | null;
   bridgeRetired?: boolean;
+  hostRow?: TerminalSessionSummary;
+  pendingWorkGroup?: { workGroup: SessionWorkGroup | null };
 };
 
 /** Every launch in this window as row sources, in launch-id order. */
@@ -1172,12 +1475,17 @@ export function chatLaunchRowSourcesNow(state: ChatLaunchState = chatLaunchStore
       bindingKey: entry.bindingKey,
       pendingEndedAtMs: entry.pendingEndedAtMs,
       bridgeRetired: Boolean(state.bridgeRetired[entry.launchId]),
+      hostRow: state.bridgeRetired[entry.launchId] ? undefined : currentUnlistedCheck(entry)?.row,
+      ...(Object.prototype.hasOwnProperty.call(state.pendingWorkGroups, entry.launchId)
+        ? { pendingWorkGroup: { workGroup: state.pendingWorkGroups[entry.launchId]! } }
+        : {}),
     }))
     .sort((a, b) => a.snapshot.launchId.localeCompare(b.snapshot.launchId));
 }
 
 function rowSignature(source: ChatLaunchRowSource): string {
   const s = source.snapshot;
+  const wg = source.pendingWorkGroup ? source.pendingWorkGroup.workGroup : s.workGroup;
   return [
     s.launchId,
     s.kind,
@@ -1186,10 +1494,12 @@ function rowSignature(source: ChatLaunchRowSource): string {
     s.laneName,
     s.title,
     s.modelId ?? "",
+    wg ? `${wg.id}\u0002${wg.name}\u0002${wg.icon ?? ""}\u0002${wg.color ?? ""}` : "",
+    source.pendingWorkGroup ? "pending-wg" : "",
     s.startedAt,
     // What decides whether the roster lists a stand-in row (`shouldListChatLaunchRow`,
-    // `chatLaunchAwaitsHostRow`).
-    s.phase === "cancelled" ? "cancelled" : "live",
+    // `chatLaunchAwaitsHostRow`) and its failed vs running status.
+    s.phase === "cancelled" ? "cancelled" : s.phase === "failed" ? "failed" : "live",
     s.sessionCreated ? "created" : "reserved",
     isChatLaunchPending(s) ? "pending" : "started",
     isChatLaunchSucceeded(s) ? "succeeded" : "unsucceeded",
@@ -1203,7 +1513,7 @@ function rowSignature(source: ChatLaunchRowSource): string {
 function sameRowSources(a: ChatLaunchRowSource[], b: ChatLaunchRowSource[]): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i += 1) {
-    if (rowSignature(a[i]!) !== rowSignature(b[i]!)) return false;
+    if (a[i]!.hostRow !== b[i]!.hostRow || rowSignature(a[i]!) !== rowSignature(b[i]!)) return false;
   }
   return true;
 }

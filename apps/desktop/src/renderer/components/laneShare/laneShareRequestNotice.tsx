@@ -5,7 +5,7 @@ import type { LaneShareGiverRequestView } from "../../../shared/types/laneShare"
 import { dismissToast, showToast } from "../app/toast/toastStore";
 import { laneShareProblem } from "./laneShareModel";
 import { forgetLaneShareRequest, onNewLaneShareRequests, openLaneShareSheet } from "./laneShareStore";
-import { laneShareRequester, laneShareRoleLabel, laneShareRoleOf } from "./laneShareIdentity";
+import { requireVisibleRecipient, laneShareRequester, laneShareRoleLabel, laneShareRoleOf } from "./laneShareIdentity";
 
 /**
  * The owner's sticky notice for a new request: someone asks to join a lane,
@@ -27,7 +27,7 @@ function showRequestNotice(request: LaneShareGiverRequestView, listKey: string, 
   const who = laneShareRequester(request);
   const id = `lane-share-request:${request.id}`;
   const answer = (approve: boolean) => {
-    if (!pin) return;
+    if (!pin || (approve && !requireVisibleRecipient(who.name))) return;
     const call = approve
       ? window.ade.laneShare.approveRequest({ requestId: request.id }, pin)
       : window.ade.laneShare.denyRequest({ requestId: request.id }, pin);

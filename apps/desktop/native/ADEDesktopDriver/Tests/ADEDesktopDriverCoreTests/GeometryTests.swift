@@ -311,6 +311,8 @@ final class GeometryTests: XCTestCase {
         XCTAssertTrue(local.contains("x 8000..10560, y 0..1440 in global points"), local)
         XCTAssertTrue(local.contains("is (8100, 200)"), local)
         // Off the display and not a plausible local point: no guess.
+        // No `Int` holds this one, and the conversion ended the driver.
+        XCTAssertTrue(Geometry.offDisplayRefusal(point: CGPoint(x: 1e300, y: -0.5), display: display).contains(", 0) is not"))
         let far = Geometry.offDisplayRefusal(point: CGPoint(x: -5000, y: 3000), display: display)
         XCTAssertTrue(far.contains("x 8000..10560"), far)
         XCTAssertFalse(far.contains("Points are global"), far)

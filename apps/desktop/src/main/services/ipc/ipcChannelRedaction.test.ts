@@ -114,6 +114,15 @@ describe("ipc channel redaction", () => {
     }
   });
 
+  // The API key is a bare string under `arg`, so the map is the only gate.
+  it("redacts the credential of a project connection made with no computer on", () => {
+    const [redacted] = redactIpcArgsForChannel(IPC.adeCloudProjectConnection, [
+      { projectId: "ap_1", domain: "linear_credentials", action: "setToken", arg: "lin_api_not_real", args: { apiToken: "jira_not_real" } },
+    ]) as Array<Record<string, unknown>>;
+    expect(redacted).toMatchObject({ projectId: "ap_1", action: "setToken" });
+    expect(JSON.stringify(redacted)).not.toContain("not_real");
+  });
+
   /**
    * The generic guard covers families of names and a few exact ones. A bare
    * `key` is NOT one of them: it is the ordinary word for a lookup key

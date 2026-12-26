@@ -74,13 +74,6 @@ func ctoFixtureModelCatalog(isFixture: Bool) -> CloudModelCatalog? {
   #endif
 }
 
-private func ctoChainDate(_ value: String?) -> Date? {
-  guard let value else { return nil }
-  let fractional = ISO8601DateFormatter()
-  fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-  return fractional.date(from: value) ?? ISO8601DateFormatter().date(from: value)
-}
-
 @ViewBuilder
 func ctoChainNoteRow(_ text: String, systemImage: String) -> some View {
   HStack(alignment: .firstTextBaseline, spacing: 12) {
@@ -134,7 +127,7 @@ struct CtoFallbackChainStatus: View {
       let name = origin.label ?? origin.modelId.map(ctoChainModelName) ?? origin.model
       if let name { parts.append("Moved from \(name)") }
     }
-    if view.fallbackChain?.returnWhenReset == true, let back = ctoChainDate(view.fallbackChainState?.returnAt) {
+    if view.fallbackChain?.returnWhenReset == true, let back = workParsedDate(view.fallbackChainState?.returnAt) {
       parts.append("goes back \(back.formatted(.relative(presentation: .named)))")
     }
     return parts.isEmpty ? nil : parts.joined(separator: "; ")
@@ -143,6 +136,7 @@ struct CtoFallbackChainStatus: View {
 
 /// One step on the Brain page (read-only).
 struct CtoFallbackStepSummaryRow: View {
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let step: AgentChatFallbackStep
   let index: Int
   let isActive: Bool
@@ -156,7 +150,7 @@ struct CtoFallbackStepSummaryRow: View {
         Text(ctoChainModelName(step.modelId))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(1)
-        if let detail = ctoChainStepDetail(step, accounts: []) {
+        if let detail = ctoChainStepDetail(step, accounts: [], streamerMode: streamerMode) {
           Text(detail)
             .font(.footnote)
             .foregroundStyle(ADEColor.textMuted)
@@ -180,15 +174,19 @@ struct CtoFallbackStepSummaryRow: View {
     }
     .frame(minHeight: 44)
     .accessibilityElement(children: .combine)
-    .accessibilityLabel("Backup \(index + 1), \(ctoChainModelName(step.modelId))\(ctoChainStepDetail(step, accounts: []).map { ", \($0)" } ?? "")\(isActive ? ", in use now" : "")")
+    .accessibilityLabel("Backup \(index + 1), \(ctoChainModelName(step.modelId))\(ctoChainStepDetail(step, accounts: [], streamerMode: streamerMode).map { ", \($0)" } ?? "")\(isActive ? ", in use now" : "")")
   }
 }
 
 /// "High · work@example.com": a step's effort and account rule.
-func ctoChainStepDetail(_ step: AgentChatFallbackStep, accounts: [ProviderAccount]) -> String? {
+func ctoChainStepDetail(_ step: AgentChatFallbackStep, accounts: [ProviderAccount], streamerMode: Bool) -> String? {
   var parts: [String] = []
   if let effort = step.reasoningEffort { parts.append(workReasoningEffortDisplayName(effort)) }
-  if let account = ctoChainAccountName(step.account, label: step.accountLabel, accounts: accounts) { parts.append(account) }
+  if streamerMode, case .account = step.account {
+    parts.append(StreamerMode.hidden)
+  } else if let account = ctoChainAccountName(step.account, label: step.accountLabel, accounts: accounts) {
+    parts.append(account)
+  }
   return parts.isEmpty ? nil : parts.joined(separator: " · ")
 }
 
@@ -198,6 +196,7 @@ func ctoChainStepDetail(_ step: AgentChatFallbackStep, accounts: [ProviderAccoun
 /// and (Claude, Codex) account, what happens at the end, the return, and what
 /// moves it on. Saved through `chat.setFallbackChain` on the CTO's home.
 struct CtoFallbackChainEditor: View {
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let view: AgentChatFallbackChainView
   let accent: Color
   let isFixture: Bool
@@ -346,6 +345,7 @@ struct CtoFallbackChainEditor: View {
       }
       .listStyle(.insetGrouped)
       .scrollContentBackground(.hidden)
+      .scrollIndicators(.hidden)
       .background(ADEColor.pageBackground.ignoresSafeArea())
       .navigationTitle("Fallback chain")
       .navigationBarTitleDisplayMode(.inline)
@@ -520,7 +520,7 @@ struct CtoFallbackChainEditor: View {
         Text(ctoChainModelName(step.modelId))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(1)
-        if let detail = ctoChainStepDetail(step, accounts: providerAccounts) {
+        if let detail = ctoChainStepDetail(step, accounts: providerAccounts, streamerMode: streamerMode) {
           Text(detail)
             .font(.footnote)
             .foregroundStyle(ADEColor.textMuted)
@@ -529,7 +529,7 @@ struct CtoFallbackChainEditor: View {
         }
       }
       .accessibilityElement(children: .combine)
-      .accessibilityLabel("Backup \(index + 1), \(ctoChainModelName(step.modelId))\(ctoChainStepDetail(step, accounts: providerAccounts).map { ", \($0)" } ?? "")\(view.activeStepIndex == index && view.fallbackChain?.steps[index] == step ? ", in use now" : "")")
+      .accessibilityLabel("Backup \(index + 1), \(ctoChainModelName(step.modelId))\(ctoChainStepDetail(step, accounts: providerAccounts, streamerMode: streamerMode).map { ", \($0)" } ?? "")\(view.activeStepIndex == index && view.fallbackChain?.steps[index] == step ? ", in use now" : "")")
       Spacer(minLength: 8)
       stepMenu(index: index, row: row, providerAccounts: providerAccounts)
     }
@@ -576,7 +576,8 @@ struct CtoFallbackChainEditor: View {
           accountButton(row: row, rule: .mostRoom, title: "Most room left", checked: step.account == .mostRoom, takenBy: takenBy(.mostRoom))
           ForEach(pickable) { account in
             let rule = AgentChatFallbackAccountRule.account(instanceId: account.id)
-            accountButton(row: row, rule: rule, title: account.displayName, checked: step.account == rule, takenBy: takenBy(rule))
+            accountButton(row: row, rule: rule, title: account.displayName, checked: step.account == rule,
+                          takenBy: takenBy(rule), displayTitle: account.displayName(masked: streamerMode))
           }
         } label: {
           Label("Account", systemImage: "person.crop.circle")
@@ -607,7 +608,7 @@ struct CtoFallbackChainEditor: View {
     }
   }
 
-  private func accountButton(row: DraftStep, rule: AgentChatFallbackAccountRule?, title: String, checked: Bool, takenBy: Int? = nil) -> some View {
+  private func accountButton(row: DraftStep, rule: AgentChatFallbackAccountRule?, title: String, checked: Bool, takenBy: Int? = nil, displayTitle: String? = nil) -> some View {
     Button {
       update(row) { step in
         step.account = rule
@@ -615,13 +616,14 @@ struct CtoFallbackChainEditor: View {
         if case .account = rule { step.accountLabel = title } else { step.accountLabel = nil }
       }
     } label: {
+      let name = displayTitle ?? title
       if checked {
-        Label(title, systemImage: "checkmark")
+        Label(name, systemImage: "checkmark")
       } else if let takenBy {
-        Text(title)
+        Text(name)
         Text("Backup \(takenBy) uses it")
       } else {
-        Text(title)
+        Text(name)
       }
     }
     .disabled(takenBy != nil)

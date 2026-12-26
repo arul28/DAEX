@@ -131,7 +131,7 @@ export function stabilizeTranscriptToolActivity(
  * are read straight off the (stable) event envelopes, so `===` on members is
  * enough to tell "unchanged" from "changed".
  */
-export function deriveTranscriptToolActivity(rows: ChatTranscriptGroupedEnvelope[]): TranscriptToolActivity {
+export function deriveTranscriptToolActivity(rows: readonly ChatTranscriptGroupedEnvelope[]): TranscriptToolActivity {
   const entriesByTurnId = new Map<string, ChatWorkLogEntry[]>();
   const byDoneRowKey = new Map<string, ChatWorkLogEntry[]>();
   const fileEntriesByDoneRowKey = new Map<string, ChatWorkLogEntry[]>();
@@ -376,12 +376,13 @@ export function deriveTurnStartedAtMs(events: readonly AgentChatEventEnvelope[])
 
 export function useTranscriptPresentation({
   events,
-  rows,
+  structureRows,
   showStreamingIndicator,
   sessionEnded = false,
 }: {
   events: AgentChatEventEnvelope[];
-  rows: ChatTranscriptGroupedEnvelope[];
+  /** The grouped rows as last built in full: their text may lag, nothing here reads it. */
+  structureRows: readonly ChatTranscriptGroupedEnvelope[];
   showStreamingIndicator: boolean;
   sessionEnded?: boolean;
 }): {
@@ -395,12 +396,12 @@ export function useTranscriptPresentation({
   const previousToolActivityRef = useRef<TranscriptToolActivity | null>(null);
   const livePresentation = showStreamingIndicator && !sessionEnded;
   const transcriptToolActivity = useMemo(() => {
-    const next = deriveTranscriptToolActivity(rows);
+    const next = deriveTranscriptToolActivity(structureRows);
     const previous = previousToolActivityRef.current;
     const stabilized = previous ? stabilizeTranscriptToolActivity(previous, next) : next;
     previousToolActivityRef.current = stabilized;
     return stabilized;
-  }, [rows]);
+  }, [structureRows]);
   const activeTurnId = useMemo(
     () => (livePresentation ? deriveActiveTurnId(events) : null),
     [events, livePresentation],

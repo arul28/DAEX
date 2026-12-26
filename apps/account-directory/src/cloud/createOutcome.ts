@@ -27,13 +27,27 @@ export type CreateComputerOutcome =
  * the adoption's batch, so they hold exactly when the computer was made.
  */
 export type CreateComputerExtras = {
+  clientRequest?: Request;
   body: Record<string, unknown>;
   serverEnv?: Record<string, string>;
   onMade?: (instance: CloudInstance) => D1PreparedStatement[];
   /** The disk this launch's repository's setup grew to before: a plain create starts there, inside its size's disk (`setupStartDiskGb`). */
   setupDiskGb?: number | null;
+  /**
+   * A server move onto a smaller disk than its source has: the new disk. Set
+   * only by the move job (`moves.ts`), which checked that the files fit and
+   * checks again before it copies. A move an app runs itself has no such
+   * check, so its body can't ask for one and its disk is the source's.
+   */
+  moveDiskGb?: number;
   /** Pricing v3: a person's first message for the new computer, its proof (`adProof.ts` `firstMessageRate`). */
   adProof?: FirstMessageProof;
+  /**
+   * An app's own create: no new computer at a legacy size. Checked after the
+   * replay, so a create that worked while the size was offered still answers its
+   * computer. The launcher checks its own (a lane may come back at the legacy size it ran at).
+   */
+  refuseLegacySize?: boolean;
   /** The server launcher's Mac lane (`os: "mac"`): the only create that may make a Mac. */
   mac?: boolean;
   /**
@@ -42,6 +56,12 @@ export type CreateComputerExtras = {
    * (`CLOUD_BOT_METADATA` is dropped from it).
    */
   bot?: { botId: string; projectOrigin: string | null };
+  /**
+   * The local chat this borrowed runner computer belongs to: set only by the
+   * `runner` launch (`handleRunnerStart`). Client metadata never names one
+   * (`CLOUD_RUNNER_METADATA` is stripped from client metadata).
+   */
+  runner?: { chatId: string; projectOrigin: string | null };
   /**
    * Server-resolved per-repo snapshot for this launch (`repoSnapshots.ts`).
    * Strictly resolved server-side by authenticated `userId` — NEVER supplied by a client.
@@ -53,6 +73,7 @@ export type CreateComputerExtras = {
     snapshotName: string;
     baseTemplateVersion: string;
     diskGb: number;
+    sizeBytes?: number | null;
     region: string | null;
   };
   /** Whether this launch is eligible to build/use a per-repo warm snapshot (for `cloud_snapshot` analytics). */

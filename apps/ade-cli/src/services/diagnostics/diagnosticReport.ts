@@ -4,6 +4,29 @@ import path from "node:path";
 import type { StorageEnvironment } from "./storageEnvironmentProbe";
 import type { DiagnosticMachineHardware, DiagnosticMachineHealth } from "./machineHealth";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { redactSecretTokens } from "../../../../desktop/src/shared/secretTokenShapes";
+import { scrubDiagnosticText } from "../../../../desktop/src/shared/sentry/scrub";
+import { MAX_DIAGNOSTIC_UPLOAD_BYTES } from "../../../../desktop/src/shared/diagnosticsUpload";
+import {
+  classifyDiagnosticRemoteError,
+  fenceMarkdown,
+  jsonEncodedUtf8ByteLength,
+  normalizeDiagnosticRemoteRoute,
+  normalizeDiagnosticRemoteState,
+  remoteDiagnosticsContextBlock,
+  remoteLiveReportSection,
+  type DiagnosticRemoteDiagnostics,
+  type DiagnosticRemoteMachineError,
+  type DiagnosticRemoteMachineRoute,
+  type DiagnosticRemoteMachineState,
+} from "../../../../desktop/src/shared/remoteDiagnostics";
+
+export type {
+  DiagnosticRemoteDiagnostics,
+  DiagnosticRemoteMachineError,
+  DiagnosticRemoteMachineRoute,
+  DiagnosticRemoteMachineState,
+} from "../../../../desktop/src/shared/remoteDiagnostics";
 
 /**
  * Diagnostic-report assembly and redaction, shared by the desktop
@@ -89,26 +112,6 @@ export type DiagnosticReportContext = {
   projectRoot?: string | null;
 };
 
-export type DiagnosticRemoteMachineState =
-  | "idle"
-  | "connecting"
-  | "connected"
-  | "parked"
-  | "error"
-  | "unknown";
-
-export type DiagnosticRemoteMachineRoute = "lan" | "tailnet" | "relay" | "ssh" | "unknown";
-
-export type DiagnosticRemoteMachineError =
-  | "disk_full"
-  | "authentication"
-  | "pairing"
-  | "timeout"
-  | "unreachable"
-  | "unsupported"
-  | "generic"
-  | "unknown";
-
 /** Privacy-safe remote-runtime state. It intentionally contains no names, ids, paths, hosts, or error text. */
 export type DiagnosticRemoteMachine = {
   state: DiagnosticRemoteMachineState;
@@ -167,6 +170,7 @@ export type DiagnosticReportInput = {
     updateTransaction?: unknown;
   };
   remoteMachines?: DiagnosticRemoteMachines | null;
+  remoteDiagnostics?: DiagnosticRemoteDiagnostics | null;
   storage?: readonly DiagnosticVolumeSpace[];
   /**
    * How the reported directories are stored, rather than how full they are.
@@ -364,24 +368,30 @@ export function redactDiagnosticText(
     // key shapes at all, and as patterns they ate ordinary log text
     // (`tg_message_delivery_attempt_count`, the model id
     // `mistral-small-2503-instruct-v1`) -- the real keys are long enough for
-    // the key-adjacent `{32,}` rule below. Groq keys are `gsk_` plus a run of
-    // base62, so the body deliberately excludes `_`: without that, any long
-    // enough `gsk_`-prefixed snake_case identifier disappeared too.
+    // the key-adjacent `{32,}` rule below.
     .replace(/\bAIza[A-Za-z0-9_-]{20,}/g, "<token>")
     .replace(/\bxai-[A-Za-z0-9]{20,}/g, "<token>")
     .replace(/\bgsk_[A-Za-z0-9]{32,}/g, "<token>")
     .replace(/\bxox[abposr]-[A-Za-z0-9-]{10,}/g, "<token>")
     .replace(
-      /([?&](?:token|key|api[_-]?key|access[_-]?token|secret|password|pin|sig|signature|code|auth)=)[^&\s"'`<>]+/gi,
+      /([?&](?:token|key|api[_-]?key|access[_-]?token|secret|password|pin|sig|signature|code|auth|(?:__clerk_)?ticket)=)[^&\s"'`<>]+/gi,
       "$1<redacted>",
     )
     .replace(
-      /((?:token|secret|password|passwd|authorization|cookie|api[_-]?key|apikey|access[_-]?key)"?\s*[:=]\s*"?)([A-Za-z0-9+/=_-]{32,})/gi,
+      /((?:token|secret|password|passwd|authorization|cookie|api[_-]?key|apikey|access[_-]?key|(?:__clerk_)?ticket)"?\s*[:=]\s*"?)([A-Za-z0-9+/=_-](?:[A-Za-z0-9+/=_.-]{30,}[A-Za-z0-9+/=_-]))/gi,
       "$1<redacted>",
     );
 
   // 7. URL userinfo (`https://user:pass@host`).
   out = out.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^/\s:@]+(?::[^/\s@]*)?@/gi, "$1<redacted>@");
+
+  // 7b. Everything an error report removes, so a report is never weaker than
+  //     one: the shared key shapes (across lines first, for a private key),
+  //     then values by the name of their key (`machineKey`, a short password)
+  //     and relay URLs that carry a machine key in their path. One placeholder
+  //     spelling keeps this function idempotent.
+  out = scrubDiagnosticText(redactSecretTokens(out, "<token>"), Infinity, Infinity)
+    .replaceAll("[redacted]", "<redacted>");
 
   // 8. Addresses. Loopback stays: "the brain answered on 127.0.0.1" is the
   //    fact a maintainer needs, and it identifies nobody.
@@ -475,59 +485,10 @@ function optionalBullet(label: string, value: unknown): string | null {
   return bullet(label, value);
 }
 
-const DIAGNOSTIC_REMOTE_MACHINE_STATES = new Set<DiagnosticRemoteMachineState>([
-  "idle",
-  "connecting",
-  "connected",
-  "parked",
-  "error",
-]);
-const DIAGNOSTIC_REMOTE_MACHINE_ROUTES = new Set<DiagnosticRemoteMachineRoute>([
-  "lan",
-  "tailnet",
-  "relay",
-  "ssh",
-]);
-
 function recordValue(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>
     : null;
-}
-
-function diagnosticRemoteErrorKind(connection: Record<string, unknown>): DiagnosticRemoteMachineError | null {
-  const info = recordValue(connection.lastErrorInfo);
-  const failure = info?.failure;
-  if (failure === "timeout") return "timeout";
-  if (failure === "unreachable" || info?.kind === "unreachable") return "unreachable";
-  // A host key that does not match is the host failing to authenticate.
-  if (
-    failure === "authentication"
-    || info?.kind === "auth_required"
-    || info?.kind === "ssh_auth"
-    || info?.kind === "host_key"
-  ) {
-    return "authentication";
-  }
-  if (failure === "pairing") return "pairing";
-  if (info?.kind === "disk_full") return "disk_full";
-  if (info?.kind === "unsupported_os") return "unsupported";
-  if (info?.kind === "generic") return "generic";
-
-  const raw = [info?.kind, connection.lastError]
-    .filter((value): value is string => typeof value === "string")
-    .join(" ")
-    .toLowerCase();
-  if (!raw.trim()) return null;
-  if (/timeout|timed out/.test(raw)) return "timeout";
-  if (/unreachable|connection (?:was )?(?:interrupted|closed|lost)|socket closed|econn|epipe|enotconn/.test(raw)) {
-    return "unreachable";
-  }
-  if (/auth|sign in|credential|permission denied/.test(raw)) return "authentication";
-  if (/pair/.test(raw)) return "pairing";
-  if (/disk|no space|enospc/.test(raw)) return "disk_full";
-  if (/unsupported/.test(raw)) return "unsupported";
-  return "unknown";
 }
 
 /**
@@ -540,20 +501,14 @@ export function summarizeDiagnosticRemoteMachines(value: unknown): DiagnosticRem
   if (!snapshot || !Array.isArray(snapshot.connections)) return null;
   const machines = snapshot.connections.slice(0, 1_000).map((entry): DiagnosticRemoteMachine => {
     const connection = recordValue(entry) ?? {};
-    const rawState = connection.state;
-    const state = typeof rawState === "string" && DIAGNOSTIC_REMOTE_MACHINE_STATES.has(rawState as DiagnosticRemoteMachineState)
-      ? rawState as DiagnosticRemoteMachineState
-      : "unknown";
-    const route = recordValue(connection.route)?.kind;
-    const routeKind = typeof route === "string" && DIAGNOSTIC_REMOTE_MACHINE_ROUTES.has(route as DiagnosticRemoteMachineRoute)
-      ? route as DiagnosticRemoteMachineRoute
-      : "unknown";
+    const state = normalizeDiagnosticRemoteState(connection.state);
+    const routeKind = normalizeDiagnosticRemoteRoute(recordValue(connection.route)?.kind) ?? "unknown";
     const projects = Array.isArray(connection.projects) ? connection.projects.length : 0;
     return {
       state,
       route: routeKind,
       projectCount: Math.min(1_000, Math.max(0, projects)),
-      error: diagnosticRemoteErrorKind(connection),
+      error: classifyDiagnosticRemoteError(recordValue(connection.lastErrorInfo), connection.lastError),
     };
   });
   return {
@@ -567,14 +522,8 @@ function lines(...values: (string | null)[]): string {
   return values.filter((value): value is string => value != null).join("\n");
 }
 
-/**
- * Wraps `body` in a fence longer than any backtick run inside it, so a log line
- * that itself contains ``` cannot break out of the block.
- */
 function fence(body: string, language = ""): string {
-  const longestRun = [...body.matchAll(/`+/g)].reduce((max, match) => Math.max(max, match[0].length), 0);
-  const marker = "`".repeat(Math.max(3, longestRun + 1));
-  return [marker + language, body, marker].join("\n");
+  return fenceMarkdown(body, language);
 }
 
 function jsonBlock(value: unknown): string {
@@ -858,6 +807,7 @@ export function buildDiagnosticReport(input: DiagnosticReportInput): string {
   );
   parts.push(section("Update transaction", state.updateTransaction == null ? null : jsonBlock(state.updateTransaction)));
   parts.push(section("Remote machines", remoteMachinesBlock(input.remoteMachines)));
+  parts.push(section("Remote machine context", remoteDiagnosticsContextBlock(input.remoteDiagnostics)));
 
   const storage = input.storage ?? [];
   parts.push(
@@ -883,12 +833,22 @@ export function buildDiagnosticReport(input: DiagnosticReportInput): string {
     section("Notes", (input.notes ?? []).length ? (input.notes ?? []).map((note) => `- ${note}`).join("\n") : null),
   );
 
-  const rendered = parts.filter((part): part is string => Boolean(part)).join("\n\n") + "\n";
+  const redactionCtx = { ...input.redaction, projectRoots };
+  const baseRendered = parts.filter((part): part is string => Boolean(part)).join("\n\n");
+  const baseRedacted = redactDiagnosticText(baseRendered, redactionCtx);
+  const live = input.remoteDiagnostics?.liveReport;
+  if (!live?.report.trim()) return `${baseRedacted}\n`;
 
-  return redactDiagnosticText(rendered, {
-    ...input.redaction,
-    projectRoots,
-  });
+  // Redact the embedded remote report once before measuring its JSON-encoded
+  // byte length so redaction expansions and JSON escaping (`\"`, `\\`, `\n`)
+  // are accounted for accurately against `MAX_DIAGNOSTIC_UPLOAD_BYTES` (512 KB).
+  const redactedLive = { ...live, report: redactDiagnosticText(live.report, redactionCtx) };
+  // Reserve 2 KB for the outer JSON envelope (`{"report":...,"installId":...}`) and separators.
+  const remainingJsonBytes = MAX_DIAGNOSTIC_UPLOAD_BYTES - 2_048 - jsonEncodedUtf8ByteLength(`${baseRedacted}\n\n\n`);
+  const liveSection = remainingJsonBytes >= 2_048
+    ? remoteLiveReportSection(redactedLive, remainingJsonBytes)
+    : null;
+  return liveSection ? `${baseRedacted}\n\n${liveSection}\n` : `${baseRedacted}\n`;
 }
 
 /** `2026-08-16T09-30-00-000Z-project_recovery.md`, safe on every filesystem. */

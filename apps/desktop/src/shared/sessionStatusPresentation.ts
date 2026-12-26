@@ -1,15 +1,20 @@
 import { resolveUsageLimitResumeState } from "./usageLimitResumeState";
 import { usageLimitResumeRowStatus } from "./usageLimitResumePresentation";
 import type { AgentChatUsageLimitResume } from "./types/chat";
+import type { CloudComputerRestart } from "./cloudComputerChange";
 import type { SessionActivityReport, TerminalSessionSummary } from "./types/sessions";
 import { prWatchHint, type SessionActivePrWatch } from "./prWatch";
 import { isReportFromTurn } from "./sessionActivity";
-import type {
-  CanonicalSessionPhase,
-  SessionBackgroundWork,
-  SessionLiveness,
+import {
+  backgroundWorkFromSummary,
+  canonicalStateFromSummary,
+  SESSION_STALE_AFTER_MS,
+  totalBackgroundWork,
+  type CanonicalSessionPhase,
+  type CanonicalSessionSummaryInput,
+  type SessionBackgroundWork,
+  type SessionLiveness,
 } from "./sessionCanonicalState";
-import { totalBackgroundWork } from "./sessionCanonicalState";
 
 /**
  * The ONE presentation vocabulary for "how does a session's state look and
@@ -608,6 +613,42 @@ export function nextTurnStallDeadlineMs(sessions: Iterable<TurnStallInput>, nowM
   return next;
 }
 
+export type SessionStaleInput = CanonicalSessionSummaryInput;
+
+/**
+ * The next instant one of these sessions crosses `SESSION_STALE_AFTER_MS` (3h)
+ * into canonical phase `"stale"`, so clock hooks can re-evaluate right at the
+ * transition instead of polling or freezing on an old `nowMs`. Null when none
+ * can cross into `"stale"` after `nowMs`.
+ *
+ * Delegates directly to `canonicalStateFromSummary` at the candidate deadline
+ * so every precedence rule (`needs_you`, settled-at-rest, failed, ended, live
+ * turns, resting non-`pr_watch` `backgroundWork`, `workingCount` outranking
+ * `pr_watch`) stays in exact lockstep with the canonical state machine.
+ */
+export function nextSessionStaleDeadlineMs(
+  sessions: Iterable<SessionStaleInput>,
+  nowMs: number = Date.now(),
+): number | null {
+  let next: number | null = null;
+  for (const session of sessions) {
+    if (!session.lastActivityAt) continue;
+    const at = Date.parse(session.lastActivityAt);
+    if (!Number.isFinite(at)) continue;
+    const deadline = at + SESSION_STALE_AFTER_MS;
+    if (deadline <= nowMs) continue;
+    if (next !== null && deadline >= next) continue;
+    // Fast pre-reject before evaluating canonical state: an ended row without
+    // a live chat turn, or an idle row with no background work, never enters
+    // `"stale"` in `canonicalSessionState`.
+    if (session.status !== "running" && session.runtimeState !== "running") continue;
+    if (session.runtimeState === "idle" && totalBackgroundWork(backgroundWorkFromSummary(session)) <= 0) continue;
+    if (canonicalStateFromSummary(session, deadline).phase !== "stale") continue;
+    next = deadline;
+  }
+  return next;
+}
+
 /**
  * How long a due wake may take to start its turn before the row stops reading
  * as parked on it. The scheduler starts a due wake at the next turn boundary,
@@ -689,13 +730,16 @@ export const CONNECTING_STATUS_PRESENTATION: SessionStatusPresentation = { ...WA
 /** The computer is updating its image as part of waking. */
 export const UPDATING_STATUS_PRESENTATION: SessionStatusPresentation = { ...WAKING_STATUS_PRESENTATION, label: "Updating" };
 
+/** The computer restarts for a size or disk change. */
+export const RESTARTING_STATUS_PRESENTATION: SessionStatusPresentation = { ...WAKING_STATUS_PRESENTATION, label: "Restarting" };
+
 /** Status presentation while a send is waking/connecting to its cloud computer. */
 export function wakingStatusPresentation(
   computerState: string | undefined,
   os: string | undefined,
-  updating?: boolean,
+  restart?: CloudComputerRestart,
 ): SessionStatusPresentation {
-  if (updating) return UPDATING_STATUS_PRESENTATION;
+  if (restart) return restart === "size_change" ? RESTARTING_STATUS_PRESENTATION : UPDATING_STATUS_PRESENTATION;
   if (computerState === "running") return CONNECTING_STATUS_PRESENTATION;
   if (os === "mac") return STARTING_STATUS_PRESENTATION;
   return WAKING_STATUS_PRESENTATION;

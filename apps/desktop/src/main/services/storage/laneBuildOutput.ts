@@ -20,6 +20,7 @@ import { removeTreeOffProcess } from "../shared/removeTreeOffProcess";
 import { gitLongPathArgs } from "../git/gitLongPaths";
 import { BRAND } from "../../../shared/brand";
 import { isAdeDirName } from "../../../shared/adeDirNames";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 /**
  * Clean build output out of idle lanes.
@@ -161,10 +162,6 @@ type VerifiedWorktree = {
 
 function errorCode(error: unknown): string | undefined {
   return (error as NodeJS.ErrnoException | null)?.code;
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 function yieldToEventLoop(): Promise<void> {

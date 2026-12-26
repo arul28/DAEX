@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { encodeGravityAttribution } from "../../desktop/src/shared/gravityAttribution";
+import { sanitizeSignupMeta } from "../src/githubApp/clerkAccountAuth";
 import { handleGithubAppRequest, type GithubAppEnv } from "../src/githubApp/routes";
 import { runGithubAppCron } from "../src/githubApp/grants";
 import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "./jwks";
@@ -79,6 +81,7 @@ function fakeGithub() {
   let createdClerkUsers: Array<Record<string, unknown>> = [];
   let ticketCounter = 0;
   let onRefresh: (() => void) | null = null;
+  let exchangeRetryAfterSec: number | null = null;
   const issue = () => {
     issued += 1;
     const access = `ghu_access_${issued}`;
@@ -92,6 +95,7 @@ function fakeGithub() {
       const form = new URLSearchParams(String(init?.body ?? ""));
       if (form.get("grant_type") === "refresh_token") onRefresh?.();
       else exchanges.push(form);
+      if (exchangeRetryAfterSec !== null) return new Response("rate limited", { status: 429, headers: { "retry-after": String(exchangeRetryAfterSec) } });
       return Response.json(issue());
     }
     if (url === `${API}/user`) return Response.json({ id: 4242, login: "octo", name: "Octo Cat", created_at: "2020-01-01T00:00:00Z" });
@@ -127,6 +131,10 @@ function fakeGithub() {
     spy,
     deleted,
     exchanges,
+    /** GitHub answers every code exchange with a 429 and this `retry-after`; null lets them through. */
+    limitExchanges: (retryAfterSec: number | null) => {
+      exchangeRetryAfterSec = retryAfterSec;
+    },
     setInstallations: (count: number) => {
       installations = count;
     },
@@ -529,6 +537,28 @@ describe("GitHub App sign-in", () => {
       expect((await callback({ code: "stray-code", state: "not-a-state-we-made" })).status).toBe(400);
     });
 
+    it("GitHub too busy to exchange the code: the same address finishes the sign-in later, and only once", async () => {
+      const started = await start({ client: "desktop", mode: "auto" });
+      const back = { code: "install-code", setup_action: "install", state: started.url.searchParams.get("state") ?? "" };
+      github.limitExchanges(42);
+      const busy = await callback(back);
+      expect([busy.status, busy.headers.get("retry-after")]).toEqual([503, "42"]);
+      const html = await busy.text();
+      expect(html).toContain("42 seconds");
+      // The page's button loads its own address: neither secret is written into the page.
+      expect([html.includes(back.code), html.includes(back.state)]).toEqual([false, false]);
+      expect(await (await call("GET", `/github/app/sign-in/${started.signInId}`)).json()).toMatchObject({ status: "pending" });
+
+      github.limitExchanges(null);
+      const page = await callback(back);
+      expect(page.status).toBe(200);
+      expect(github.exchanges.map((form) => form.get("code"))).toEqual(["install-code", "install-code"]);
+      expect((await callback(back)).status).toBe(410);
+      const confirm = (await page.text()).match(/name="confirm" value="([^"]*)"/)?.[1] ?? "";
+      expect((await confirmForm({ signIn: started.signInId, confirm, choice: "connect" })).status).toBe(200);
+      expect(grantLogin()).toBe("octo");
+    });
+
     it("the install state is single-use like the sign-in's", async () => {
       const started = await start({ client: "desktop", mode: "auto" });
       const state = started.url.searchParams.get("state") ?? "";
@@ -537,6 +567,52 @@ describe("GitHub App sign-in", () => {
       expect(again.status).toBe(410);
       expect(github.exchanges).toHaveLength(1);
     });
+
+    it("setup_action=update without code continues on the same signInId via PKCE OAuth without looping", async () => {
+      const started = await start({ client: "desktop", mode: "auto" });
+      expect(started.connectMode).toBe("install_and_auth");
+      const firstState = started.url.searchParams.get("state") ?? "";
+
+      // GitHub's Update/Save button redirects with installation_id & setup_action=update and omits code.
+      const hop = await callback({ installation_id: "42", setup_action: "update", state: firstState });
+      expect(hop.status).toBe(302);
+      const nextUrl = new URL(hop.headers.get("location") ?? "");
+      expect(`${nextUrl.origin}${nextUrl.pathname}`).toBe(`${WEB}/login/oauth/authorize`);
+      expect(nextUrl.searchParams.get("redirect_uri")).toBe(`${BASE}/github/app/callback`);
+      expect(nextUrl.searchParams.get("code_challenge_method")).toBe("S256");
+      const nextState = nextUrl.searchParams.get("state") ?? "";
+      expect(nextState).not.toBe("");
+      expect(nextState).not.toBe(firstState);
+      expect(github.exchanges).toHaveLength(0);
+
+      // The polling client keeps seeing pending on the same signInId, and the old state cannot be replayed.
+      const midRead = await call("GET", `/github/app/sign-in/${started.signInId}`);
+      expect(await midRead.json()).toMatchObject({ status: "pending", connectMode: "oauth_reauth", setupAction: "update" });
+      expect((await callback({ installation_id: "42", setup_action: "update", state: firstState })).status).toBe(200);
+
+      // Completing the PKCE OAuth callback exchanges with code_verifier + redirect_uri and preserves setupAction=update.
+      const page = await callback({ code: "reauth-code", state: nextState });
+      expect(page.status).toBe(200);
+      expect(github.exchanges).toHaveLength(1);
+      expect(github.exchanges[0]?.get("code_verifier")).toBeTruthy();
+      expect(github.exchanges[0]?.get("redirect_uri")).toBe(`${BASE}/github/app/callback`);
+      const html = await page.text();
+      const confirm = html.match(/name="confirm" value="([^"]*)"/)?.[1] ?? "";
+      const done = await confirmForm({ signIn: started.signInId, confirm, choice: "connect" });
+      expect(done.status).toBe(200);
+      expect(grantLogin()).toBe("octo");
+      const finalRead = await call("GET", `/github/app/sign-in/${started.signInId}`);
+      expect(await finalRead.json()).toMatchObject({ status: "done", resultCode: "ok", setupAction: "update" });
+
+      // Never loops: a second missing-code setup_action=update once in oauth_reauth fails cleanly.
+      const startedLoop = await start({ client: "desktop", mode: "install" });
+      const loopHop = await callback({ installation_id: "42", setup_action: "update", state: startedLoop.url.searchParams.get("state") ?? "" });
+      expect(loopHop.status).toBe(302);
+      const loopNextState = new URL(loopHop.headers.get("location") ?? "").searchParams.get("state") ?? "";
+      const loopStop = await callback({ installation_id: "42", setup_action: "update", state: loopNextState });
+      expect(loopStop.status).toBe(500);
+      expect(await (await call("GET", `/github/app/sign-in/${startedLoop.signInId}`)).json()).toMatchObject({ status: "failed", resultCode: "error" });
+    });
   });
 
   describe("One-step GitHub account auth", () => {
@@ -544,6 +620,7 @@ describe("GitHub App sign-in", () => {
       env.GITHUB_APP_INSTALL_CALLBACK_ORIGIN = BASE;
       env.CLERK_SECRET_KEY = "sk_test_clerk";
       env.WEB_CLIENT_ORIGIN = "https://app.daex.test";
+      Object.assign(env, { CLOUD_CHAT_MASTER_KEY: Buffer.alloc(32, 7).toString("base64") });
     });
 
     async function startAuth(body: Record<string, unknown>) {
@@ -581,10 +658,11 @@ describe("GitHub App sign-in", () => {
         expect(res.status).toBe(400);
       }
 
+      const adClick = encodeGravityAttribution({ click: { grclid: "3f2b8c1e-5d4a-4b7e-9c1f-2a6d8e0b7c45" }, capturedAt: Date.now() - 60_000 });
       const started = await startAuth({
         client: "web",
         returnTo: "https://app.daex.test/",
-        signupOrigin: { surface: "web_client", source: "direct" },
+        signupOrigin: { surface: "web_client", source: "direct", gravity: adClick, gravityMeasure: true },
       });
       expect(started.connectMode).toBe("install_and_auth");
       expect(`${started.url.origin}${started.url.pathname}`).toBe(`${WEB}/apps/daex-for-github/installations/new`);
@@ -632,8 +710,12 @@ describe("GitHub App sign-in", () => {
         email_address: ["octo@example.com"],
         first_name: "Octo",
         last_name: "Cat",
-        unsafe_metadata: { daex_signup_surface: "web_client", daex_signup_source: "direct" },
+        private_metadata: { daex_signup_method: "github" },
+        unsafe_metadata: { daex_signup_surface: "web_client", daex_signup_source: "direct", daex_gr: adClick, daex_gm: "1" },
       });
+      // Anyone can call `auth/start`: what is no fresh Gravity click never reaches Clerk.
+      const staleClick = encodeGravityAttribution({ click: { grclid: "old" }, capturedAt: Date.now() - 31 * 24 * 60 * 60_000 });
+      expect([staleClick, "<script>", { click: 1 }].map((gravity) => sanitizeSignupMeta({ gravity, gravityMeasure: "yes" }))).toEqual([null, null, null]);
 
       // Second redeem cannot reuse the ticket or secret.
       const again = await redeemAuth(started.signInId, started.redeemSecret, callbackCode);
@@ -672,6 +754,8 @@ describe("GitHub App sign-in", () => {
         githubLogin: "octo",
       });
       expect(github.createdClerkUsers).toHaveLength(0);
+      // Only a new account's address is kept, for the sign-up burst alarm.
+      expect(db.raw.prepare("select * from cloud_signup_ips").all()).toEqual([]);
 
       // Matched account with 2FA enabled must NEVER receive a 1-step ticket (must fall back to Clerk MFA).
       db.raw.prepare("delete from github_app_grants").run();
@@ -706,6 +790,7 @@ describe("GitHub App sign-in", () => {
       const crossJson = await crossRedeem.json() as { status: string; ticket?: string; isNewAccount?: boolean };
       expect(crossJson.status).toBe("done");
       expect(crossJson.isNewAccount).toBe(true);
+      expect(db.raw.prepare("select count(distinct ip_hash) as addresses, count(*) as accounts from cloud_signup_ips").get()).toEqual({ addresses: 1, accounts: 1 });
       expect(crossJson.ticket).not.toContain("user_victim");
     });
 

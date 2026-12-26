@@ -1,14 +1,19 @@
 import { useEffect, useRef } from "react";
 import type { LaneSummary, OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
+import { isHiddenFromWork } from "../../../shared/types/sessions";
+import { buildWorkNesting, parentsWithAnyBusySubagents } from "../../../shared/sessionSpawnNesting";
 import { buildHandoffLaunchJobsScopeKey, handoffJobLikelyMaterialized } from "../../lib/handoffLaunchJobs";
-import { listSessionsCached } from "../../lib/sessionListCache";
+import { listSessionsCached, WORK_SESSION_LIST_QUERY } from "../../lib/sessionListCache";
+import { effectiveSessionFilingBuckets, filesAsSettled } from "../../lib/terminalAttention";
 import { adeCloudLaneComputersNow } from "../../state/adeCloudLaneIndex";
 import { rootAppStoreApi, selectActiveProjectStateKey, useAppStore, workViewStoreForProject } from "../../state/appStore";
 import { buildCrossMachineLaneRows, setCrossMachineReadWhileHidden, useCrossMachineLaneSync } from "../../state/crossMachineLanes";
 import { useTabCopyPin } from "../../state/repositoryScope";
+import { isEffectiveLeadSession } from "../leads/leadApi";
+import { collectWorkGroupFocus, mergeNestedChildToRootParentMaps } from "../terminals/workLaneFocus";
 import { createDeskMemory, focusDesk } from "./notchFocusDesk";
 import { notchEventFor } from "./notchEvents";
-import { DESK_SESSION_LIMIT, onTabSessionsRead } from "./notchWatch";
+import { onTabSessionsRead } from "./notchWatch";
 
 const SETTLE_MS = 250;
 
@@ -84,6 +89,7 @@ export function NotchDeskFeed(): null {
       const state = rootAppStoreApi.getState();
       const view = workViewStoreForProject(projectKey).getState().workViewByProject[projectKey];
       const pinned = new Set(view?.workPinnedLaneIds);
+      const seenAtBySessionId = view?.workSeenAtBySessionId ?? {};
       const jobs = state.handoffLaunchJobsByScope[
         buildHandoffLaunchJobsScopeKey({ projectBinding: state.projectBinding, projectRoot: state.project?.rootPath })
       ] ?? [];
@@ -91,7 +97,62 @@ export function NotchDeskFeed(): null {
       const baseline = first;
       first = false;
       const left: string[] = [];
-      for (const roster of rosters()) {
+      const currentRosters = rosters();
+      if (currentRosters.length === 0) return;
+
+      // Evaluate cross-machine relationships once per refresh across all online
+      // machines so `remote:<device>:<chat>` Lead parents, cross-machine busy
+      // subagents, and same-named Workstream Groups agree with the sidebar.
+      const unionSessions: TerminalSessionSummary[] = [];
+      const parentSessionsById = new Map<string, TerminalSessionSummary>();
+      for (const roster of currentRosters) {
+        for (const session of roster.sessions) {
+          unionSessions.push(session);
+          parentSessionsById.set(session.id, session);
+        }
+      }
+      const unionBusySubagentParentIds = parentsWithAnyBusySubagents(unionSessions, nowMs);
+      const isLead = isEffectiveLeadSession;
+      const unionActiveLeadIds = new Set<string>();
+      const preparedRosters = currentRosters.map((roster) => {
+        const filingBuckets = effectiveSessionFilingBuckets(roster.sessions, nowMs, isLead);
+        const nesting = buildWorkNesting(roster.sessions, {
+          nowMs,
+          parentSessions: parentSessionsById,
+          isLead,
+        });
+        for (const session of roster.sessions) {
+          const bucket = filingBuckets.get(session.id);
+          if (session.archivedAt || isHiddenFromWork(session) || bucket === "snoozed" || filesAsSettled(bucket, session)) continue;
+          if (isLead(session)) unionActiveLeadIds.add(session.id);
+        }
+        return {
+          roster,
+          filingBuckets,
+          nesting,
+          isPinned: (laneId: string) => pinned.has(roster.viewLaneId(laneId)),
+        };
+      });
+      const crossRosterNestedToRoot = mergeNestedChildToRootParentMaps(
+        preparedRosters.map((entry) => entry.nesting),
+      );
+      const groupFocus = collectWorkGroupFocus({
+        rosters: preparedRosters.map((entry) => ({
+          sessions: entry.roster.sessions,
+          filingBuckets: entry.filingBuckets,
+          isLanePinned: entry.isPinned,
+          nesting: entry.nesting,
+        })),
+        activeLeadIds: unionActiveLeadIds,
+        seenAtBySessionId,
+        busySubagentParentIds: unionBusySubagentParentIds,
+        crossRosterNestedToRoot,
+        sessionById: parentSessionsById,
+        isLead,
+        nowMs,
+      });
+
+      for (const { roster, filingBuckets, nesting, isPinned } of preparedRosters) {
         const launching = new Map<string, number>();
         if (roster.pin === pin) {
           for (const job of jobs) {
@@ -102,12 +163,19 @@ export function NotchDeskFeed(): null {
         }
         const area = focusDesk({
           sessions: roster.sessions,
-          isPinned: (laneId) => pinned.has(laneId) || pinned.has(roster.viewLaneId(laneId)),
-          seenAtBySessionId: view?.workSeenAtBySessionId ?? {},
+          isPinned,
+          seenAtBySessionId,
           launching,
           nowMs,
+          parentSessions: parentSessionsById,
+          busySubagentParentIds: unionBusySubagentParentIds,
+          groupFocus,
+          filingBuckets,
+          nesting,
+          crossRosterNestedToRoot,
+          activeLeadIds: unionActiveLeadIds,
         });
-        const change = memory.observe(roster.machineKey, roster.sessions, area, baseline);
+        const change = memory.observe(roster.machineKey, roster.sessions, area, baseline, nowMs);
         left.push(...change.left);
         for (const id of change.left) onDesk.delete(id);
         for (const entry of change.entered) {
@@ -127,7 +195,7 @@ export function NotchDeskFeed(): null {
     const readTab = async (): Promise<void> => {
       if (!pin) return;
       try {
-        const sessions = await listSessionsCached({ limit: DESK_SESSION_LIMIT }, undefined, pin);
+        const sessions = await listSessionsCached(WORK_SESSION_LIST_QUERY, undefined, pin);
         if (stopped) return;
         tabSessions = sessions.filter((session) => !session.archivedAt);
       } catch {

@@ -476,7 +476,8 @@ final class LaneMoveRuns: ObservableObject {
 
   /// What the read of the lane on the computer found before its delete.
   private enum SourceCheck {
-    case clear
+    /// Nothing is left there, and it refuses new work until then.
+    case clear(until: Date)
     /// Chats started on the lane since the move: the computer stays and a new move brings them.
     case moveAgain(String)
     /// Its files changed since the move, or its ADE can't say: the computer stays until they are pushed.
@@ -485,7 +486,22 @@ final class LaneMoveRuns: ObservableObject {
     case unreadable(String)
   }
 
+  /// The computer refuses new work for 5 minutes from the check
+  /// (`CLOUD_MOVE_DELETE_FREEZE_MS`), so its answer is good for a delete a
+  /// little less long. A phone that slept in between asks again.
+  private static let sourceCheckHolds: TimeInterval = 4 * 60
+  private static let checkTooOld = "The check of this computer is too old to delete it now, so \(Brand.name) kept it."
+
   private func checkSource(_ run: LaneMoveRun, sync: SyncService) async -> SourceCheck {
+    for _ in 0..<3 {
+      let holdsUntil = Date().addingTimeInterval(Self.sourceCheckHolds)
+      let found = await readSource(run, sync: sync, holdsUntil: holdsUntil)
+      guard case .clear = found, Date() >= holdsUntil else { return found }
+    }
+    return .unreadable(Self.checkTooOld)
+  }
+
+  private func readSource(_ run: LaneMoveRun, sync: SyncService, holdsUntil: Date) async -> SourceCheck {
     let cloud = ADECloudMachine.name
     guard let left = await chatsLeftOnSource(run, sync: sync) else {
       return .unreadable("\(Brand.name) couldn't check the lane's chats on \(cloud), so it kept the computer.")
@@ -496,16 +512,20 @@ final class LaneMoveRuns: ObservableObject {
         : "\(left) chats started on the lane during the move, so \(Brand.name) kept the computer. Move the lane again to bring them.")
     }
     do {
-      guard let change = try await sync.laneMoveBatchSourceChanged(route: run.route, batchId: run.id) else {
-        // An older ADE on the computer can't check its files: never a silent delete.
+      guard let change = try await sync.laneMoveBatchSourceChanged(route: run.route, batchId: run.id),
+            change.changed || change.wholeComputer == true else {
+        // An older DAEX on the computer can't check it, or read the moved lanes only: never a silent delete.
         laneMoveLog.notice("lane_move source_files_check=unsupported")
-        return .pushFirst("The \(Brand.name) on the lane's \(cloud) computer is too old to check for files that changed after the move, so \(Brand.name) kept the computer. Push its work to GitHub, then pull the branch on \(run.targetName).")
+        return .pushFirst("The \(Brand.name) on the lane's \(cloud) computer is too old to check everything on it, so \(Brand.name) kept the computer. Push its work to GitHub, then pull the branch on \(run.targetName).")
       }
       if change.changed {
         laneMoveLog.notice("lane_move source_files_check=changed")
+        if change.elsewhere == true {
+          return .pushFirst("The \(cloud) computer also has work from outside this lane that isn't on GitHub, so \(Brand.name) kept the computer. Push it to GitHub first.")
+        }
         return .pushFirst("Files on the lane changed on \(cloud) after the move, so \(Brand.name) kept the computer. Push them to GitHub, then pull the branch on \(run.targetName).")
       }
-      return .clear
+      return .clear(until: holdsUntil)
     } catch {
       laneMoveLog.notice("lane_move source_files_check=failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
       return .unreadable("\(Brand.name) couldn't check the lane's files on \(cloud), so it kept the computer. \(SyncUserFacingError.message(for: error))")
@@ -547,10 +567,14 @@ final class LaneMoveRuns: ObservableObject {
       return
     case .unreadable(let reason):
       failure = reason
-    case .clear:
+    case .clear(let holdsUntil):
       if let client = await sync.cloudServerClient() {
         // The move carried the work and every chat, and the check passed: the
         // work check would only find what already arrived, so it is skipped.
+        guard Date() < holdsUntil else {
+          failure = Self.checkTooOld
+          break
+        }
         let outcome = await CloudLaneComputerDelete.run(
           client: client,
           instanceId: computer.instanceId,

@@ -1,13 +1,20 @@
 import { ASC_WEB_SESSION_NOTE } from "../../../shared/applePlan";
-import { CONNECT_FIELD_IDS, normalizeConnectSiteInput, type ConnectProviderId } from "../../../shared/integrationConnect";
+import { CONNECT_FIELD_IDS, connectAccountMark, normalizeConnectSiteInput, type ConnectProviderId } from "../../../shared/integrationConnect";
 import type { JiraConnectArgs, JiraConnectionStatus } from "../../../shared/types/jira";
 import type { GitHubStatus } from "../../../shared/types/git";
 import type { LinearConnectionStatus } from "../../../shared/types/linearSync";
 import type { IntegrationCredentialStorage } from "../../../shared/types/integrationCredentialStorage";
 import { jiraErrorMessage, parseJiraError } from "../../../shared/jiraErrors";
+import { captureError } from "../../../shared/sentry/capture";
 import type { IntegrationConnectAdapter } from "./integrationConnectRequest";
+import { withTimeout } from "../shared/withTimeout";
 import { BRAND } from "../../../shared/brand";
-import { APP_STORE_CONNECT_OFF_HERE, type AppStoreConnectConnectArgs, type AppStoreConnectStatus } from "../../../shared/appStoreConnect";
+import {
+  APP_STORE_CONNECT_OFF_HERE,
+  type AppStoreConnectConnectArgs,
+  type AppStoreConnectLocalWebSessionStatus,
+  type AppStoreConnectStatus,
+} from "../../../shared/appStoreConnect";
 
 /**
  * The status/save pair for each integration the connect card knows, over the
@@ -19,10 +26,14 @@ import { APP_STORE_CONNECT_OFF_HERE, type AppStoreConnectConnectArgs, type AppSt
 
 type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
+type ConnectAccount = { userId: string; sync(): Promise<unknown> };
+
 export type IntegrationConnectServices = {
   githubService?: {
     getStatus(): Promise<GitHubStatus>;
     setToken(token: string): void;
+    /** Whether a token saved here reaches the person's other computers. */
+    getPatCredentialStorage?(): IntegrationCredentialStorage;
   } | null;
   linearCredentialService?: { setToken(token: string): void } | null;
   linearStatus?: (() => Promise<LinearConnectionStatus>) | null;
@@ -34,11 +45,29 @@ export type IntegrationConnectServices = {
     getStatus(): AppStoreConnectStatus;
     prepare(): void;
     connect(args: AppStoreConnectConnectArgs): Promise<AppStoreConnectStatus>;
+    setAllowLocalAscLogin?(args: { enabled: boolean }): AppStoreConnectStatus;
+    getLocalWebSessionStatus?(args?: { fresh?: boolean }): Promise<AppStoreConnectLocalWebSessionStatus | null>;
   } | null;
+  /** The account signed in on this machine, and a read of its vault. Null while signed out. */
+  account?: () => ConnectAccount | null;
   fetch?: FetchLike;
 };
 
 const VALIDATE_TIMEOUT_MS = 15_000;
+/** How long a check waits for a key that the person's own computer just saved to the account. */
+const ACCOUNT_KEY_WAIT_MS = 10_000;
+const ACCOUNT_KEY_RETRY_MS = 1_000;
+
+/** Reads the account's vault again until `ready`, for at most `ACCOUNT_KEY_WAIT_MS`. */
+async function pullAccountUntil(account: ConnectAccount, ready: () => boolean): Promise<void> {
+  const endsAt = Date.now() + ACCOUNT_KEY_WAIT_MS;
+  while (!ready() && Date.now() < endsAt) {
+    // A failed read is no answer: the check says what the integration holds.
+    await withTimeout(account.sync(), endsAt - Date.now());
+    if (ready()) return;
+    await new Promise((resolve) => setTimeout(resolve, ACCOUNT_KEY_RETRY_MS));
+  }
+}
 
 async function fetchJson(
   fetcher: FetchLike,
@@ -104,6 +133,7 @@ function githubAdapter(services: IntegrationConnectServices, fetcher: FetchLike)
         // The app cannot add what is missing once reads work.
         offer: reads ? ["token"] : ["token", "app"],
         current: reads && !writes ? `${status.userLogin ? `${status.userLogin} · ` : ""}reads only` : null,
+        storedOnThisMachine: storageNote(github.getPatCredentialStorage?.()),
       };
     },
     async checkSignIn(method) {
@@ -234,34 +264,79 @@ function jiraAdapter(services: IntegrationConnectServices): IntegrationConnectAd
 function appStoreConnectAdapter(services: IntegrationConnectServices): IntegrationConnectAdapter | null {
   const asc = services.appStoreConnect;
   if (!asc) return null;
-  const account = (status: AppStoreConnectStatus) => (status.teamName?.trim() || (status.keyId ? `Key ${status.keyId}` : null));
+  const account = (status: AppStoreConnectStatus) => (
+    status.teamName?.trim()
+    || (status.keyId ? `Key ${status.keyId}` : null)
+    || (status.allowLocalAscLogin ? "Local asc login" : null)
+  );
   return {
     async status() {
       const status = asc.getStatus();
+      const allowLocal = status.allowLocalAscLogin === true;
+      const localWebSession = allowLocal && asc.getLocalWebSessionStatus
+        ? await asc.getLocalWebSessionStatus().catch((error: unknown) => {
+            captureError(error, { fingerprint: ["app_store_connect", "local_web_session_status"] });
+            return null;
+          })
+        : null;
+      const webLine = localWebSession?.summary ?? (allowLocal ? "Local asc login enabled on this computer." : ASC_WEB_SESSION_NOTE);
+      const connected = status.connected || (allowLocal && !status.offHere);
+      const detail = status.offHere
+        ? APP_STORE_CONNECT_OFF_HERE
+        : status.connected
+          ? (allowLocal ? `Local asc login enabled. ${webLine}` : ASC_WEB_SESSION_NOTE)
+          : allowLocal
+            ? `Using this computer's local asc login (no DAEX .p8 key saved). ${webLine}`
+            : `No key saved. ${ASC_WEB_SESSION_NOTE}`;
       return {
-        connected: status.connected,
+        connected,
         account: account(status),
-        detail: status.connected ? ASC_WEB_SESSION_NOTE : status.offHere ? APP_STORE_CONNECT_OFF_HERE : `No key saved. ${ASC_WEB_SESSION_NOTE}`,
+        detail,
         storedOnThisMachine: status.storageNote,
         // A new key from here would still be kept off this computer.
         blocked: status.offHere ? APP_STORE_CONNECT_OFF_HERE : null,
+        signInAccount: connectAccountMark(services.account?.()?.userId),
       };
     },
-    async checkSignIn() {
+    async checkSignIn(method) {
+      // The Apple ID sign-in saved its key to the account on the computer in
+      // front of the person, which can be another one than this.
+      const signedIn = method === "apple_id" ? services.account?.() ?? null : null;
+      if (signedIn) {
+        await pullAccountUntil(signedIn, () => {
+          const now = asc.getStatus();
+          return now.connected || now.offHere;
+        });
+      }
       const status = asc.getStatus();
+      const connected = method === "local_asc"
+        ? status.allowLocalAscLogin === true && !status.offHere
+        : status.connected || (status.allowLocalAscLogin === true && !status.offHere);
       return {
-        connected: status.connected,
+        connected,
         account: account(status),
-        detail: status.connected ? null : status.offHere ? APP_STORE_CONNECT_OFF_HERE : "No key saved yet.",
+        detail: connected
+          ? null
+          : status.offHere
+            ? APP_STORE_CONNECT_OFF_HERE
+            : method === "local_asc"
+              ? "Local asc login is not enabled on this computer."
+              : "No key saved yet.",
       };
     },
     // Fetch asc while the person picks the file, so their Connect is one
     // Apple request that fits the answer's time limit, not a download first.
     beforeCard: () => asc.prepare(),
-    async save(_method, values) {
+    async save(method, values) {
       // The account may have kept its key off this computer while the card
       // was open: a key saved from here would still not be usable here.
       if (asc.getStatus().offHere) throw new Error(APP_STORE_CONNECT_OFF_HERE);
+      if (method === "local_asc") {
+        // Security invariant: enabling local `asc` login is strictly
+        // this-desktop-only (`app_store_connect.setAllowLocalAscLogin`) and
+        // cannot be mutated via remote `respondToInput` card answers.
+        throw new Error("Local asc login can only be enabled directly on this computer's desktop app.");
+      }
       const status = await asc.connect({
         keyId: values[CONNECT_FIELD_IDS.ascKeyId] ?? "",
         issuerId: values[CONNECT_FIELD_IDS.ascIssuerId] ?? "",

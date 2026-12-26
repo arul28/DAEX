@@ -39,7 +39,7 @@ function FreeModelsCard({ className }: { className?: string }) {
           <span className="dx-free">Free Models</span> too, no AI account or key
         </span>
         <span className="mt-0.5 block text-[13.5px] leading-snug text-white/75">
-          <span className="whitespace-nowrap">GPT-6, DeepSeek, GLM and Muse.</span> <span className="whitespace-nowrap">Fresh every day.</span>
+          <span className="whitespace-nowrap">GPT-6, DeepSeek and GLM.</span> <span className="whitespace-nowrap">Fresh every day.</span>
         </span>
       </span>
     </Link>

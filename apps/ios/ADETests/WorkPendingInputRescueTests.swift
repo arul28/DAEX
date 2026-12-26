@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import ADE
 
@@ -328,5 +329,710 @@ final class WorkQuestionAnswerBuilderTests: XCTestCase {
     )
     XCTAssertEqual(payload.answers["q1"], .string("ship"))
     XCTAssertEqual(payload.sharedFreeform, "after CI")
+  }
+}
+
+final class WorkEmptyThreadBackfillAndModelPickerTests: XCTestCase {
+  func testModelPickerCatalogProjectResolvesFocusedForeignAndAccountScopeProjects() {
+    let context = WorkChatCrossProjectContext(
+      projectId: "proj-a",
+      projectRootPath: "/work/a",
+      displayName: "Repo A",
+      machineKey: "mac-1"
+    )
+    // Active open project on focused machine uses nil (open-project cache).
+    XCTAssertNil(
+      workModelPickerCatalogProject(
+        isPersonalChat: false,
+        isFocusedHost: true,
+        focusedMachineKey: "mac-1",
+        chatContext: context,
+        commandScope: (nil, nil),
+        isAccountProjectScope: false,
+        isActiveProject: { id, root in id == "proj-a" && root == "/work/a" }
+      )
+    )
+    // Account-project tab focused: still passes the chat's explicit computer project.
+    XCTAssertEqual(
+      workModelPickerCatalogProject(
+        isPersonalChat: false,
+        isFocusedHost: true,
+        focusedMachineKey: "mac-1",
+        chatContext: context,
+        commandScope: (nil, nil),
+        isAccountProjectScope: true,
+        isActiveProject: { _, _ in true }
+      ),
+      SyncCatalogProject(id: "proj-a", rootPath: "/work/a")
+    )
+    // Foreign project / marked focused-machine commandScope unwraps to plain project id.
+    let markedFocused = syncFleetMarkedProjectId(machineKey: "mac-1", projectId: "proj-b")
+    XCTAssertEqual(
+      workModelPickerCatalogProject(
+        isPersonalChat: false,
+        isFocusedHost: true,
+        focusedMachineKey: "mac-1",
+        chatContext: nil,
+        commandScope: (markedFocused, "/work/b"),
+        isAccountProjectScope: false,
+        isActiveProject: { _, _ in false }
+      ),
+      SyncCatalogProject(id: "proj-b", rootPath: "/work/b")
+    )
+    // Marker for a different machine is never sent to the focused computer.
+    let markedOther = syncFleetMarkedProjectId(machineKey: "mac-2", projectId: "proj-b")
+    XCTAssertNil(
+      workModelPickerCatalogProject(
+        isPersonalChat: false,
+        isFocusedHost: true,
+        focusedMachineKey: "mac-1",
+        chatContext: nil,
+        commandScope: (markedOther, "/work/b"),
+        isAccountProjectScope: true,
+        isActiveProject: { _, _ in false }
+      )
+    )
+    // Personal chats and remote-machine chats keep nil (handled by commandScope / catalogMachine).
+    XCTAssertNil(
+      workModelPickerCatalogProject(
+        isPersonalChat: true,
+        isFocusedHost: true,
+        focusedMachineKey: "mac-1",
+        chatContext: context,
+        commandScope: ("proj-a", "/work/a"),
+        isAccountProjectScope: true,
+        isActiveProject: { _, _ in false }
+      )
+    )
+    XCTAssertNil(
+      workModelPickerCatalogProject(
+        isPersonalChat: false,
+        isFocusedHost: false,
+        focusedMachineKey: "mac-1",
+        chatContext: context,
+        commandScope: ("proj-a", "/work/a"),
+        isAccountProjectScope: true,
+        isActiveProject: { _, _ in false }
+      )
+    )
+  }
+
+  @MainActor
+  func testModelPickerRemotePersonalConnectionCursorSourceAndCloudRefusalSanitizer() async throws {
+    // Remote `.personal` chats read connectivity from their target fleet machine, not the focused host.
+    XCTAssertTrue(
+      workModelPickerCatalogHostConnected(
+        commandScope: .personal,
+        catalogOffPrimary: false,
+        catalogMachine: .automatic,
+        personalMachineKey: "mac-remote",
+        focusedMachineKey: "mac-local",
+        focusedConnected: false,
+        fleetConnectionConnected: { $0 == "mac-remote" }
+      )
+    )
+    XCTAssertFalse(
+      workModelPickerCatalogHostConnected(
+        commandScope: .personal,
+        catalogOffPrimary: false,
+        catalogMachine: .automatic,
+        personalMachineKey: "mac-remote",
+        focusedMachineKey: "mac-local",
+        focusedConnected: true,
+        fleetConnectionConnected: { _ in false }
+      )
+    )
+    XCTAssertTrue(
+      workModelPickerCatalogHostConnected(
+        commandScope: .personal,
+        catalogOffPrimary: false,
+        catalogMachine: .automatic,
+        personalMachineKey: "mac-local",
+        focusedMachineKey: "mac-local",
+        focusedConnected: true,
+        fleetConnectionConnected: { _ in false }
+      )
+    )
+
+    // Off-primary `workReadModelCatalog` forwards `cursorSource` to `personalChats.modelCatalog`.
+    let host = StubProviderAccountsCatalogHost()
+    _ = try await workReadModelCatalog(
+      on: host,
+      mode: "force",
+      refreshProvider: "cursor",
+      cursorSource: "auto"
+    )
+    XCTAssertEqual(host.lastAction, "personalChats.modelCatalog")
+    XCTAssertEqual(host.lastArgs?["mode"] as? String, "force")
+    XCTAssertEqual(host.lastArgs?["refreshProvider"] as? String, "cursor")
+    XCTAssertEqual(host.lastArgs?["cursorSource"] as? String, "auto")
+
+    // App Store Guideline 3.1.1: strip paid-plan/billing upsell sentences while keeping factual refusal text and GitHub remedies.
+    XCTAssertEqual(
+      cloudPhoneWords("Your computer limit is reached. Move to Plus for more computers."),
+      "Your computer limit is reached."
+    )
+    XCTAssertEqual(
+      cloudPhoneWords("Delete one to get back under the plan."),
+      "Delete one to get back under the plan."
+    )
+    XCTAssertEqual(
+      cloudPhoneWords("Connect GitHub or add a card to start a new computer."),
+      "Connect GitHub to start a new computer."
+    )
+    XCTAssertEqual(
+      cloudPhoneWords("Cloud iOS builds need a GitHub account at least 30 days old, a payment card, or a paid plan. Connect GitHub or add a card in Settings."),
+      "Connect GitHub in Settings."
+    )
+    XCTAssertNil(cloudPhoneWords("Move to Plus to run bigger computers."))
+    XCTAssertNil(cloudPhoneWords("Add credits or pick a bigger plan in Settings › DAEX Cloud › Plans, then Retry."))
+    XCTAssertNil(cloudPhoneWords("Your credits renew automatically next period, or choose a plan in Settings › DAEX Cloud."))
+    XCTAssertNil(cloudPhoneWords("Add a card (no charge) to start now."))
+    XCTAssertNil(cloudPhoneWords("Get Max to run more computers at once."))
+    XCTAssertNil(cloudPhoneWords("Update your card in Manage to continue."))
+    XCTAssertEqual(
+      cloudServerFailureMessage(
+        CloudServerClient.Failure.refused(
+          code: "credits_exhausted",
+          message: "Out of cloud credits. Add credits or pick a bigger plan in Settings › DAEX Cloud › Plans, then Retry.",
+          github: nil
+        )
+      ),
+      "Out of cloud credits."
+    )
+    XCTAssertEqual(
+      cloudServerFailureMessage(
+        CloudServerClient.Failure.refused(
+          code: "plan_required",
+          message: "Add a card (no charge) to start now.",
+          github: nil
+        )
+      ),
+      "\(Brand.cloudName) couldn't do that right now."
+    )
+
+    // App Store Guideline 3.1.1: in-chat `cloud_disk_limit` cards must strip paid-plan upsell copy on iPhone.
+    let diskLimitSentence = "Your cloud computers are at the Free plan's disk limit. Free up space on this one, or delete a lane you don't use. Paid plans have no such limit."
+    let expectedSanitized = "Your cloud computers are at the Free plan's disk limit. Free up space on this one, or delete a lane you don't use."
+    let limitJson = """
+    {
+      "cardId": "cloud-disk-limit:1",
+      "variant": "cloud_disk_limit",
+      "state": "terminal",
+      "title": "\(Brand.name) couldn't grow this computer's disk",
+      "subtitle": "\(diskLimitSentence)",
+      "rows": [{"key": "ask", "icon": "fail", "text": "Asked \(Brand.cloudName) for a 80 GB disk"}],
+      "fallbackText": "\(Brand.name) couldn't grow this computer's disk: \(diskLimitSentence)"
+    }
+    """
+    let decodedPayload = try JSONDecoder().decode(AgentChatAdeCardPayload.self, from: Data(limitJson.utf8))
+    let mappedCard = makeWorkAdeCardModel(from: decodedPayload)
+    XCTAssertEqual(mappedCard.subtitle, expectedSanitized)
+    XCTAssertFalse(mappedCard.fallbackText.localizedCaseInsensitiveContains("paid plan"))
+    XCTAssertTrue(mappedCard.fallbackText.contains(expectedSanitized))
+    XCTAssertFalse(workAdeCardCollapsedSummary(mappedCard).localizedCaseInsensitiveContains("paid plan"))
+
+    let dictPayload = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(limitJson.utf8)) as? [String: Any])
+    let parsedCard = workAdeCardModel(
+      from: dictPayload,
+      sessionId: "sess-1",
+      timestamp: "2026-12-25T10:00:00Z",
+      sequence: 1,
+      turnId: "turn-1"
+    )
+    XCTAssertEqual(parsedCard.subtitle, expectedSanitized)
+    XCTAssertFalse(parsedCard.fallbackText.localizedCaseInsensitiveContains("paid plan"))
+
+    // Fully stripped failed-grow subtitle uses a neutral fallback (never revives the old "growing" subtitle on merge),
+    // and the agent's own `ask` row detail (e.g. "Xcode upgrade") is preserved.
+    let growingCard = workAdeCardModel(
+      from: [
+        "cardId": "cloud-disk-grow:1",
+        "variant": "cloud_disk_grow",
+        "state": "live",
+        "title": "Growing this computer's disk",
+        "subtitle": "64 GB → 80 GB · your work and agents are safe",
+        "rows": [["key": "ask", "icon": "pass", "text": "Asked \(Brand.cloudName) for a 80 GB disk", "detail": "Need room for the Xcode upgrade"]],
+        "fallbackText": "Growing disk",
+      ],
+      sessionId: "sess-1",
+      timestamp: "2026-12-25T10:00:00Z",
+      sequence: 2,
+      turnId: "turn-1"
+    )
+    XCTAssertEqual(growingCard.rows.first?.detail, "Need room for the Xcode upgrade")
+    let failedCard = workAdeCardModel(
+      from: [
+        "cardId": "cloud-disk-grow:1",
+        "variant": "cloud_disk_grow",
+        "state": "terminal",
+        "title": "The disk didn't grow",
+        "subtitle": "Move to Plus for more disk.",
+        "rows": [["key": "ask", "icon": "fail", "text": "Asked \(Brand.cloudName) for a 80 GB disk"]],
+        "fallbackText": "Move to Plus for more disk.",
+      ],
+      sessionId: "sess-1",
+      timestamp: "2026-12-25T10:00:05Z",
+      sequence: 3,
+      turnId: "turn-1"
+    )
+    let mergedCard = growingCard.merging(failedCard)
+    XCTAssertEqual(mergedCard.subtitle, "\(Brand.cloudName) couldn't do that right now.")
+    XCTAssertFalse(mergedCard.fallbackText.localizedCaseInsensitiveContains("move to plus"))
+
+    // `disk_full` chat failures also strip paid-plan upsell copy on iPhone.
+    let diskFailure = workPresentedChatFailure(
+      message: diskLimitSentence,
+      detail: nil,
+      errorInfo: .object([
+        "code": .string("disk_full"),
+        "presentation": .object([
+          "title": .string("Not enough storage"),
+          "body": .string(diskLimitSentence),
+          "nextAction": .string("Free up space, then retry."),
+        ]),
+      ])
+    )
+    XCTAssertEqual(diskFailure.body, expectedSanitized)
+    XCTAssertFalse(diskFailure.body.localizedCaseInsensitiveContains("paid plan"))
+  }
+
+  @MainActor
+  func testSetBotChatScopePublishesOnlyOnFleetKeyChangeAndTextWakeMatchesSavedAndLiveKeys() {
+    let sync = SyncService(database: DatabaseService(), keychain: KeychainService())
+    var publishCount = 0
+    let cancellable = sync.objectWillChange.sink { _ in publishCount += 1 }
+    defer { cancellable.cancel() }
+
+    let savedKey = sync.cloudSavedFleetKey(accountMachineKey: "acct-scout-1")
+    sync.setBotChatScope(sessionId: "bot-chat-1", botId: "bot-1", homeFleetKey: savedKey)
+    XCTAssertEqual(publishCount, 1)
+    // Repeat write with the same fleet key must not spam `objectWillChange`.
+    sync.setBotChatScope(sessionId: "bot-chat-1", botId: "bot-1", homeFleetKey: savedKey)
+    XCTAssertEqual(publishCount, 1)
+    // Resolving from `cloud-saved:<key>` to a live `device:<id>` must publish once.
+    sync.setBotChatScope(sessionId: "bot-chat-1", botId: "bot-1", homeFleetKey: "device:scout-live-1")
+    XCTAssertEqual(publishCount, 2)
+
+    let now = Date()
+    sync.scoutTextWake = ScoutTextWake(botId: "bot-1", fleetKey: savedKey, textedAt: now, since: now)
+    XCTAssertTrue(sync.scoutTextWakeMatches(fleetKey: savedKey))
+    XCTAssertFalse(sync.scoutTextWakeMatches(fleetKey: sync.cloudSavedFleetKey(accountMachineKey: "acct-other")))
+  }
+}
+
+@MainActor
+private final class StubProviderAccountsCatalogHost: ProviderAccountsHost {
+  var supportsProviderAccounts = true
+  var canChangeProviderAccounts = true
+  var providerAccountsConnected = true
+  var lastAction: String?
+  var lastArgs: [String: Any]?
+
+  func supportsProviderAccountsAction(_ action: String) -> Bool { true }
+
+  func runProviderAccountsCommand(_ action: String, args: [String: Any]) async throws -> Any {
+    lastAction = action
+    lastArgs = args
+    return [
+      "groups": [],
+      "fetchedAt": "2026-12-25T10:00:00Z",
+    ] as [String: Any]
+  }
+}
+
+final class WorkMultiCheckoutAndManageLaneTests: XCTestCase {
+  func testLanePinsNormalizesCheckoutQualifiedStorageAndContainsBothForms() {
+    let qualifiedA = workRemoteLaneId(machineKey: "mac-2", laneId: "primary", checkoutProjectId: "proj-a")
+    let qualifiedB = workRemoteLaneId(machineKey: "mac-2", laneId: "primary", checkoutProjectId: "proj-b")
+    let base = workRemoteLaneId(machineKey: "mac-2", laneId: "primary")
+
+    var pins = LanePins(storage: "\(qualifiedA),local-lane")
+    XCTAssertEqual(pins.ids, [base, "local-lane"])
+    XCTAssertTrue(pins.contains(base))
+    XCTAssertTrue(pins.contains(qualifiedA))
+    XCTAssertTrue(pins.contains(qualifiedB))
+
+    pins.toggle(qualifiedB)
+    XCTAssertFalse(pins.contains(base))
+    XCTAssertEqual(pins.storage, "local-lane")
+
+    pins.toggle(qualifiedA)
+    XCTAssertTrue(pins.contains(base))
+    XCTAssertEqual(pins.storage, "\(base),local-lane")
+  }
+
+  func testWorkMergeCopyLaneIdsQualifiesFocusedSecondCheckoutBeforeRosterAndWhenArchived() {
+    let otherCheckout = WorkRemoteMachineRepo(
+      machineKey: "mac-1",
+      machineName: "MacBook",
+      projectId: "proj-b",
+      rootPath: "/work/b",
+      lanes: [
+        RemoteRosterLane(id: "primary", name: "main", color: nil, icon: nil, laneType: "primary", branchRef: "main"),
+        RemoteRosterLane(id: "lane-arch", name: "archived", color: nil, icon: nil, laneType: "worktree", branchRef: "arch"),
+        RemoteRosterLane(id: "lane-uniq", name: "unique", color: nil, icon: nil, laneType: "worktree", branchRef: "uniq"),
+      ],
+      chats: [
+        RemoteRosterChat(id: "chat-b-primary", laneId: "primary", title: "Primary B", provider: "claude", model: nil, toolType: "claude-chat", status: .running),
+        RemoteRosterChat(id: "chat-b-arch", laneId: "lane-arch", title: "Archived B", provider: "claude", model: nil, toolType: "claude-chat", status: .running),
+        RemoteRosterChat(id: "chat-b-uniq", laneId: "lane-uniq", title: "Unique B", provider: "claude", model: nil, toolType: "claude-chat", status: .running),
+      ]
+    )
+    let openPrimary = RemoteRosterLane(id: "primary", name: "main", color: nil, icon: nil, laneType: "primary", branchRef: "main").asLaneSummary()
+    let openArchived = RemoteRosterLane(id: "lane-arch", name: "archived", color: nil, icon: nil, laneType: "worktree", branchRef: "arch").asLaneSummary()
+
+    let merged = workMergeRemoteMachineRows(
+      sessions: [],
+      lanes: [openPrimary],
+      archivedLanes: [openArchived],
+      remote: [otherCheckout],
+      focused: nil,
+      focusedMachineKey: "mac-1"
+    )
+    let laneIdsByChat = Dictionary(uniqueKeysWithValues: merged.sessions.map { ($0.id, $0.laneId) })
+    XCTAssertEqual(laneIdsByChat["chat-b-primary"], workRemoteLaneId(machineKey: "mac-1", laneId: "primary", checkoutProjectId: "proj-b"))
+    XCTAssertEqual(laneIdsByChat["chat-b-arch"], workRemoteLaneId(machineKey: "mac-1", laneId: "lane-arch", checkoutProjectId: "proj-b"))
+    XCTAssertEqual(laneIdsByChat["chat-b-uniq"], workRemoteLaneId(machineKey: "mac-1", laneId: "lane-uniq"))
+  }
+
+  func testWorkResolveManageLaneSnapshotsMatchesAndQualifiesSharedCheckoutLanes() {
+    let repo = WorkRemoteMachineRepo(
+      machineKey: "mac-2",
+      machineName: "Studio",
+      projectId: "proj-b",
+      rootPath: "/studio/b",
+      lanes: [],
+      chats: []
+    )
+    var primaryLane = RemoteRosterLane(id: "primary", name: "main", color: nil, icon: nil, laneType: "primary", branchRef: "main").asLaneSummary()
+    primaryLane.id = workRemoteLaneId(machineKey: "mac-2", laneId: "primary")
+    var uniqueLane = RemoteRosterLane(id: "lane-2", name: "feat", color: nil, icon: nil, laneType: "worktree", branchRef: "feat").asLaneSummary()
+    uniqueLane.id = workRemoteLaneId(machineKey: "mac-2", laneId: "lane-2")
+    let raw = [
+      LaneListSnapshot(lane: primaryLane, runtime: syncRemoteLaneEmptyRuntime),
+      LaneListSnapshot(lane: uniqueLane, runtime: syncRemoteLaneEmptyRuntime),
+    ]
+    let targetQualified = workRemoteLaneId(machineKey: "mac-2", laneId: "primary", checkoutProjectId: "proj-b")
+    let copyIds = SyncCopyLaneIds(shared: ["mac-2": ["primary"]])
+    let resolved = workResolveManageLaneSnapshots(raw, targetLaneId: targetQualified, repo: repo, copyIds: copyIds)
+    XCTAssertEqual(resolved?.target.lane.id, targetQualified)
+    XCTAssertEqual(resolved?.target.checkoutProjectId, "proj-b")
+    XCTAssertEqual(resolved?.snapshots.map(\.lane.id), [targetQualified, workRemoteLaneId(machineKey: "mac-2", laneId: "lane-2")])
+  }
+
+  @MainActor
+  func testCurrentLeadSnapshotAndGeneratedLeadPrecedenceRespectAuthoritativeNullAndRosterOnlyLeads() throws {
+    let activeProjectIdKey = "ade.sync.activeProjectId"
+    let activeProjectRootPathKey = "ade.sync.activeProjectRootPath"
+    let previousActiveProjectId = UserDefaults.standard.object(forKey: activeProjectIdKey)
+    let previousActiveProjectRootPath = UserDefaults.standard.object(forKey: activeProjectRootPathKey)
+    UserDefaults.standard.set("proj-open", forKey: activeProjectIdKey)
+    UserDefaults.standard.set("/tmp/open", forKey: activeProjectRootPathKey)
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ade-lead-precedence-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let db = DatabaseService(baseURL: dir)
+    try db.executeSqlForTesting("""
+      insert into projects (id, root_path, display_name, default_base_ref, created_at, last_opened_at) values
+      ('proj-open', '/tmp/open', 'Open', 'main', '2026-12-25T09:00:00.000Z', '2026-12-25T09:00:00.000Z');
+    """)
+    db.setActiveProjectId("proj-open")
+    let lane = RemoteRosterLane(id: "lane-1", name: "Main", color: "#3b82f6", icon: nil, laneType: "primary", branchRef: "main").asLaneSummary()
+    try db.replaceLaneSnapshots([lane])
+    let sync = SyncService(database: db)
+    defer {
+      sync.disconnect(clearCredentials: false)
+      db.close()
+      try? FileManager.default.removeItem(at: dir)
+      if let previousActiveProjectId {
+        UserDefaults.standard.set(previousActiveProjectId, forKey: activeProjectIdKey)
+      } else {
+        UserDefaults.standard.removeObject(forKey: activeProjectIdKey)
+      }
+      if let previousActiveProjectRootPath {
+        UserDefaults.standard.set(previousActiveProjectRootPath, forKey: activeProjectRootPathKey)
+      } else {
+        UserDefaults.standard.removeObject(forKey: activeProjectRootPathKey)
+      }
+    }
+    XCTAssertEqual(sync.activeProjectId, "proj-open")
+
+    let rosterLead = createDefaultLeadConfig(seed: "roster-lead", promotedAt: "2026-12-25T09:00:00Z")
+    let project = RemoteRosterProject(
+      projectId: "proj-open",
+      rootPath: "/tmp/open",
+      displayName: "Open",
+      iconDataUrl: nil,
+      lastOpenedAt: nil,
+      booted: true,
+      runningCount: 0,
+      attentionCount: 0,
+      lanes: [],
+      chats: [
+        RemoteRosterChat(
+          id: "roster-only-lead",
+          laneId: "lane-1",
+          title: "Roster Lead",
+          provider: "claude",
+          model: nil,
+          toolType: "claude-chat",
+          status: .idle,
+          lead: rosterLead
+        ),
+        RemoteRosterChat(
+          id: "demoted-local-lead",
+          laneId: "lane-1",
+          title: "Demoted Lead",
+          provider: "claude",
+          model: nil,
+          toolType: "claude-chat",
+          status: .idle,
+          lead: rosterLead
+        ),
+      ]
+    )
+    sync.applyRosterSnapshot(RemoteRosterSnapshotPayload(seq: 1, projects: [project]))
+
+    // Open-project roster-only Lead (no SQLite row yet) resolves via focused open-project roster,
+    // and ignores a copied `.ade` folder on another connected machine with the same session id.
+    let copiedOtherMachine = MachineFleet.Machine(
+      machineKey: "mac-other",
+      name: "Other Mac",
+      state: .live,
+      projects: [
+        RemoteRosterProject(
+          projectId: "proj-copy",
+          rootPath: "/tmp/copy",
+          displayName: "Copy",
+          iconDataUrl: nil,
+          lastOpenedAt: nil,
+          booted: true,
+          runningCount: 0,
+          attentionCount: 0,
+          lanes: [],
+          chats: [
+            RemoteRosterChat(
+              id: "roster-only-lead",
+              laneId: "lane-1",
+              title: "Copied Non-Lead",
+              provider: "claude",
+              model: nil,
+              toolType: "claude-chat",
+              status: .idle,
+              lead: nil
+            ),
+          ]
+        ),
+      ],
+      rosterRevision: 1,
+      lastUpdateAt: nil,
+      isPinned: false
+    )
+    XCTAssertEqual(sync.currentLeadSnapshot(sessionId: "roster-only-lead"), .listed(rosterLead))
+    XCTAssertEqual(sync.currentLead(sessionId: "roster-only-lead"), rosterLead)
+    XCTAssertEqual(sync.fleetLeadSnapshot(sessionId: "roster-only-lead", machines: [copiedOtherMachine]), .unlisted)
+
+    // Authoritative SQLite row with `lead_json = NULL` overrides stale non-nil `rosterChat.lead`.
+    let demotedRow = makeTestSession(id: "demoted-local-lead", laneId: "lane-1", lead: nil)
+    try db.replaceTerminalSessions([demotedRow])
+    XCTAssertEqual(sync.currentLeadSnapshot(sessionId: "demoted-local-lead"), .listed(nil))
+    XCTAssertNil(sync.currentLead(sessionId: "demoted-local-lead"))
+    XCTAssertFalse(try db.updateSessionLeadIfNonNil(sessionId: "demoted-local-lead", to: rosterLead))
+    XCTAssertNil(db.fetchSession(id: "demoted-local-lead")?.lead)
+    // Closed database throws rather than silently looking like a non-Lead CAS reject.
+    db.close()
+    XCTAssertThrowsError(try db.updateSessionLeadIfNonNil(sessionId: "demoted-local-lead", to: rosterLead))
+  }
+
+  func testHiddenNestedLeadShellDrawersRemapAndChatInfoKeepsActiveSameLaneLead() {
+    let leadConfig = SessionLeadConfig(promotedAt: "2026-12-25T09:00:00Z", avatar: LeadAvatarConfig(manuallyCustomized: false))
+    let now = Date(timeIntervalSince1970: 1_798_192_800) // 2026-12-25T10:00:00Z
+    let laneA = RemoteRosterLane(id: "lane-a", name: "Lane A", color: nil, icon: nil, laneType: "worktree", branchRef: "a").asLaneSummary()
+    let laneB = RemoteRosterLane(id: "lane-b", name: "Lane B", color: nil, icon: nil, laneType: "worktree", branchRef: "b").asLaneSummary()
+
+    let outer = makeTestSession(id: "outer", laneId: "lane-a", status: "running", runtimeState: "running")
+    let settledLead = makeTestSession(
+      id: "lead-settled",
+      laneId: "lane-a",
+      status: "ended",
+      runtimeState: "ended",
+      settledAt: "2026-12-25T09:30:00Z",
+      spawnKind: .subagent,
+      parentId: "outer",
+      lead: leadConfig
+    )
+    let outerShell = makeTestSession(
+      id: "shell-outer",
+      laneId: "lane-a",
+      toolType: "shell",
+      status: "running",
+      runtimeState: "running",
+      startedAt: "2026-12-25T09:01:00Z",
+      chatSessionId: "outer"
+    )
+    let leadShellInLaneB = makeTestSession(
+      id: "shell-on-lead",
+      laneId: "lane-b",
+      toolType: "shell",
+      status: "running",
+      runtimeState: "running",
+      startedAt: "2026-12-25T09:02:00Z",
+      chatSessionId: "lead-settled"
+    )
+    let doneChildOfLeadInLaneB = makeTestSession(
+      id: "done-child-of-lead",
+      laneId: "lane-b",
+      status: "ended",
+      runtimeState: "ended",
+      settledAt: "2026-12-25T09:20:00Z",
+      spawnKind: .subagent,
+      parentId: "lead-settled"
+    )
+    let settledChatInLaneB = makeTestSession(
+      id: "b-settled",
+      laneId: "lane-b",
+      status: "ended",
+      runtimeState: "ended",
+      settledAt: "2026-12-25T09:10:00Z"
+    )
+    let presentation = buildWorkRootSessionPresentation(
+      sessions: [outer, settledLead, outerShell, leadShellInLaneB, doneChildOfLeadInLaneB, settledChatInLaneB],
+      optimisticSessions: [:],
+      chatSummaries: [:],
+      archivedSessionIds: [],
+      selectedStatus: .all,
+      selectedLaneId: "all",
+      searchText: "",
+      organization: .byLane,
+      orderedLanes: [laneA, laneB],
+      foldBusyLanes: true,
+      now: now
+    )
+    // Non-asking shell filed under hidden nested `lead-settled` remaps to rendered `outer`
+    // and merges with `outer`'s existing shell drawer.
+    XCTAssertNil(presentation.shellDrawerByParentId["lead-settled"])
+    XCTAssertEqual(
+      presentation.shellDrawerByParentId["outer"]?.children.map(\.id),
+      ["shell-outer", "shell-on-lead"]
+    )
+    // Running shell and nested subagent owned by `lead-settled` are excluded from
+    // `laneQuietReferenceSessions` so unrelated `lane-b` stays on the Settled shelf.
+    let quietRefIds = Set(presentation.laneQuietReferenceSessions.map(\.id))
+    XCTAssertFalse(quietRefIds.contains("shell-on-lead"))
+    XCTAssertFalse(quietRefIds.contains("done-child-of-lead"))
+    XCTAssertTrue(quietRefIds.contains("b-settled"))
+    let laneBGroup = presentation.sessionGroups.first(where: { $0.sessions.contains(where: { $0.id == "b-settled" }) })
+    XCTAssertEqual(laneBGroup?.isQuiet, true)
+    XCTAssertEqual(laneBGroup?.inWorkingShelf, false)
+
+    // Active same-lane promoted subagent Leads (direct and grandchild via non-Lead)
+    // stay listed in their spawner's Chat Info, while an archived cross-lane Lead
+    // (via `archivedSessionIds`) drops out of `managed`.
+    let activeSameLaneLead = makeTestSession(
+      id: "lead-active-same",
+      laneId: "lane-a",
+      status: "running",
+      runtimeState: "running",
+      startedAt: "2026-12-25T09:01:00Z",
+      spawnKind: .subagent,
+      parentId: "outer",
+      lead: leadConfig
+    )
+    let middleSubagent = makeTestSession(
+      id: "sub-middle",
+      laneId: "lane-a",
+      status: "running",
+      runtimeState: "running",
+      startedAt: "2026-12-25T09:02:00Z",
+      spawnKind: .subagent,
+      parentId: "outer"
+    )
+    let grandchildActiveLead = makeTestSession(
+      id: "lead-active-grandchild",
+      laneId: "lane-a",
+      status: "running",
+      runtimeState: "running",
+      startedAt: "2026-12-25T09:03:00Z",
+      spawnKind: .subagent,
+      parentId: "sub-middle",
+      lead: leadConfig
+    )
+    let crossLaneLead = makeTestSession(
+      id: "lead-cross-lane",
+      laneId: "lane-b",
+      status: "running",
+      runtimeState: "running",
+      spawnKind: .subagent,
+      parentId: "outer",
+      lead: leadConfig
+    )
+    let roster = workChatChildRoster(
+      parentId: "outer",
+      sessions: [outer, activeSameLaneLead, middleSubagent, grandchildActiveLead, crossLaneLead],
+      chatSummaries: [:],
+      archivedSessionIds: [],
+      focusedMachineKey: "mac-1",
+      now: now
+    )
+    XCTAssertEqual(roster.filed.map(\.id), ["lead-active-same", "sub-middle", "lead-active-grandchild"])
+    XCTAssertEqual(roster.managed.map(\.id), ["lead-cross-lane"])
+    let archivedRoster = workChatChildRoster(
+      parentId: "outer",
+      sessions: [outer, activeSameLaneLead, middleSubagent, grandchildActiveLead, crossLaneLead],
+      chatSummaries: [:],
+      archivedSessionIds: ["lead-cross-lane"],
+      focusedMachineKey: "mac-1",
+      now: now
+    )
+    XCTAssertEqual(archivedRoster.filed.map(\.id), ["lead-active-same", "sub-middle", "lead-active-grandchild"])
+    XCTAssertTrue(archivedRoster.managed.isEmpty)
+  }
+
+  private func makeTestSession(
+    id: String,
+    laneId: String,
+    toolType: String = "claude-chat",
+    status: String = "running",
+    runtimeState: String = "running",
+    startedAt: String = "2026-12-25T09:00:00Z",
+    settledAt: String? = nil,
+    chatSessionId: String? = nil,
+    spawnKind: AgentChatSpawnKind? = nil,
+    parentId: String? = nil,
+    lead: SessionLeadConfig? = nil
+  ) -> TerminalSessionSummary {
+    TerminalSessionSummary(
+      id: id,
+      laneId: laneId,
+      laneName: laneId,
+      ptyId: nil,
+      tracked: false,
+      pinned: false,
+      manuallyNamed: false,
+      goal: nil,
+      toolType: toolType,
+      title: id,
+      status: status,
+      startedAt: startedAt,
+      endedAt: nil,
+      lastActivityAt: "2026-12-25T09:59:00Z",
+      archivedAt: nil,
+      settledAt: settledAt,
+      exitCode: nil,
+      transcriptPath: "",
+      headShaStart: nil,
+      headShaEnd: nil,
+      lastOutputPreview: nil,
+      summary: nil,
+      runtimeState: runtimeState,
+      resumeCommand: nil,
+      resumeMetadata: nil,
+      chatIdleSinceAt: nil,
+      chatSessionId: chatSessionId,
+      pendingInputItemId: nil,
+      orchestrationParentSessionId: parentId,
+      spawnKind: spawnKind,
+      lead: lead
+    )
   }
 }

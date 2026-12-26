@@ -110,6 +110,7 @@ export class JsonRpcConnection {
       method,
       ...(params !== undefined ? { params } : {}),
     };
+    const frame = `${JSON.stringify(payload)}\n`;
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         if (!this.pending.has(key)) return;
@@ -130,7 +131,7 @@ export class JsonRpcConnection {
         reject,
         timer,
       });
-      this.socket.write(`${JSON.stringify(payload)}\n`, "utf8", (error) => {
+      this.socket.write(frame, "utf8", (error) => {
         if (!error) return;
         const entry = this.pending.get(key);
         if (entry) clearTimeout(entry.timer);

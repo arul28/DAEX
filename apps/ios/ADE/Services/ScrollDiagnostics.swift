@@ -86,6 +86,18 @@ final class ScrollDiagnostics {
 
   private var displayLink: CADisplayLink?
   private var lastTimestamp: CFTimeInterval = 0
+  private var lastMainCpuNs: UInt64 = 0
+  #if targetEnvironment(simulator)
+  private var lastMainInstructions: UInt64 = 0
+  private static let threadCounts = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "thread_selfcounts").map {
+    unsafeBitCast($0, to: (@convention(c) (UInt32, UnsafeMutableRawPointer, Int) -> Int32).self)
+  }
+  private static func mainThreadInstructions() -> UInt64? {
+    var counts: (instructions: UInt64, cycles: UInt64) = (0, 0)
+    guard let threadCounts, threadCounts(1, &counts, 16) == 0 else { return nil }
+    return counts.instructions
+  }
+  #endif
   private var lifecycleObservers: [NSObjectProtocol] = []
   private var surfaceStack: [Surface] = []
   private var scrollingKeys = Set<String>()
@@ -97,6 +109,8 @@ final class ScrollDiagnostics {
   // Current one-second window.
   private var frameIntervalsMs: [Double] = []
   private var scrollingFrames = 0
+  /// Millions of main-thread instructions, in the simulator (`frame.work`).
+  private var windowWork: UInt64 = 0
   private var hitches = 0
   private var hitchMs = 0.0
   private var syncPublishes = 0
@@ -162,7 +176,17 @@ final class ScrollDiagnostics {
   /// mangled name carries the property) plus its caller. Diagnostics-only, and
   /// cheap next to the SwiftUI invalidation the publish itself triggers.
   private static func publishSource() -> String {
-    let frames = Thread.callStackSymbols.dropFirst(3)
+    // Naming a stack takes about 20 ms, so each one is named once.
+    let stack = Array(Thread.callStackReturnAddresses.dropFirst(3).prefix(12))
+    if let known = publishSourceByStack[stack] { return known }
+    let source = namedPublishSource()
+    publishSourceByStack[stack] = source
+    return source
+  }
+  private static var publishSourceByStack: [[NSNumber]: String] = [:]
+
+  private static func namedPublishSource() -> String {
+    let frames = Thread.callStackSymbols.dropFirst(4)
     var picked: [String] = []
     for frame in frames where frame.contains("SyncService") {
       // `0x… ADE  0x… $s3ADE11SyncServiceC…` -> the symbol column only.
@@ -344,10 +368,28 @@ final class ScrollDiagnostics {
       // A long frame anywhere, scrolling or not: a main-thread stall the
       // reader saw as a freeze (opening a chat, a connect, a big publish).
       let stallMs = (now - lastTimestamp) * 1000
-      if stallMs >= 100, UIApplication.shared.applicationState == .active {
+      if stallMs >= 34, UIApplication.shared.applicationState == .active {
         event("frame.stall", ["ms": Int(stallMs), "at": surface.rawValue, "scrolling": scrollingViews > 0])
       }
     }
+    // The main thread's own work in one frame, past a 120 Hz frame's budget. A
+    // stall also counts what other programs took, this does not.
+    let mainCpuNs = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+    if lastTimestamp > 0, lastMainCpuNs > 0, mainCpuNs - lastMainCpuNs >= 8_000_000 {
+      event("frame.busy", ["ms": Double((mainCpuNs - lastMainCpuNs) / 100_000) / 10, "at": surface.rawValue])
+    }
+    lastMainCpuNs = mainCpuNs
+    #if targetEnvironment(simulator)
+    // The same work in millions of instructions: a busy Mac does not change it.
+    if let instructions = Self.mainThreadInstructions() {
+      let millions = (instructions &- lastMainInstructions) / 1_000_000
+      if lastMainInstructions > 0 {
+        windowWork += millions
+        if millions >= 8 { event("frame.work", ["ms": Int(millions), "at": surface.rawValue]) }
+      }
+      lastMainInstructions = instructions
+    }
+    #endif
     if now - lastResourceSampleAt >= Self.resourceSampleInterval {
       sampleResources(now: now)
     }
@@ -403,6 +445,7 @@ final class ScrollDiagnostics {
       windowStartedAt = now
       frameIntervalsMs.removeAll(keepingCapacity: true)
       scrollingFrames = 0
+      windowWork = 0
       hitches = 0
       hitchMs = 0
       syncPublishes = 0
@@ -435,6 +478,7 @@ final class ScrollDiagnostics {
       "t": Date().timeIntervalSince1970,
       "surface": windowSurface.rawValue,
       "scrollFrames": scrollingFrames,
+      "work": windowWork,
       "hitches": hitches,
       "hitchMs": (hitchMs * 10).rounded() / 10,
       "p50": (percentile(0.5) * 10).rounded() / 10,

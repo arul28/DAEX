@@ -4,6 +4,7 @@
 
 import type { DeeplinkEnvelope, DeeplinkOwnership } from "../deeplinks";
 import type { AppPackageChannel } from "../packageChannel";
+import type { FolderPresence } from "../projectFolderState";
 import type { ProjectStarterTemplate } from "../projectStarterTemplate";
 import type { UpdateTrack } from "../updateTrack";
 import type { AttentionItem } from "./attention";
@@ -130,6 +131,17 @@ export type LocalRuntimeStatus = {
      */
     backgroundItem?: "enabled" | "requires_approval" | "not_registered" | "not_found" | "unknown" | null;
   };
+  /**
+   * Set while a bounded local service repair (install + reconnect) is actively
+   * running so renderer first-load retry waits cleanly through the repair
+   * budget instead of firing premature timeout reports. Always cleared on
+   * completion/failure and bounded by `deadlineAt`.
+   */
+  repairing?: {
+    startedAt: string;
+    deadlineAt: string;
+    reason: "missing" | "incompatible" | "isolated_recovery";
+  } | null;
 };
 
 /**
@@ -357,8 +369,8 @@ export type UpdateInterruptedChat = {
    */
   projectRoot?: string | null;
   /**
-   * False for a chat ADE cannot queue to continue (a personal chat). Absent
-   * means it can.
+   * False for a chat ADE cannot queue to continue (a personal chat, a chat on
+   * an ADE Free Model). Absent means it can.
    */
   resumable?: boolean;
   /**
@@ -370,7 +382,7 @@ export type UpdateInterruptedChat = {
 };
 
 /** Mirrors `RestartResumeHold` in shared/chatAutoResume.ts. */
-export type UpdateChatContinueHold = "disabled" | "stale" | "awaiting_user" | "capped" | "archived";
+export type UpdateChatContinueHold = "disabled" | "stale" | "awaiting_user" | "capped" | "archived" | "free_model";
 
 /**
  * Applying an update is one transaction: the app is swapped, the background
@@ -457,17 +469,56 @@ export function isPendingInstallHandoffStep(value: unknown): value is PendingIns
   return typeof value === "string" && (PENDING_INSTALL_HANDOFF_STEPS as readonly string[]).includes(value);
 }
 
+/** When a downloaded update installs. One choice per account; see `updateInstallTiming.ts`. */
+export type UpdateInstallTiming = "when-idle" | "when-ready" | "manual";
+
 export type AutoUpdatePreferences = {
-  /** Automatically restart ADE to install a downloaded update. */
+  installTiming: UpdateInstallTiming;
+  /** Signed in: a change goes to every signed-in computer. */
+  accountManaged: boolean;
+  /**
+   * Automatically restart ADE to install a downloaded update. Follows
+   * `installTiming`, except that a "go back" pauses it on this computer alone.
+   */
   automaticInstall: boolean;
-  /** Require all agent turns and work sessions to be idle before restarting. */
+  /** Require all agent turns and work sessions to be idle before restarting. Follows `installTiming`. */
   onlyWhenIdle: boolean;
 };
 
+/** The two older switches: what is saved on this computer, so every build and the brain can read it. */
+export type AutoUpdateSwitches = Pick<AutoUpdatePreferences, "automaticInstall" | "onlyWhenIdle">;
+
+/** What a caller may set: the choice itself, or the two switches it replaced. */
+export type AutoUpdatePreferencesPatch = Partial<AutoUpdateSwitches & Pick<AutoUpdatePreferences, "installTiming">>;
+
 export const DEFAULT_AUTO_UPDATE_PREFERENCES = {
+  installTiming: "when-idle",
+  accountManaged: false,
   automaticInstall: true,
   onlyWhenIdle: true,
 } as const satisfies AutoUpdatePreferences;
+
+export const UPDATE_WAITING_REASONS = [
+  /** Agents are working. */
+  "agents",
+  /** Terminals run something. */
+  "terminals",
+  /** Files with edits that are not saved. */
+  "unsaved",
+  /** The person uses the computer, or controls it from a phone or browser. */
+  "typing",
+  /** Nothing is in the way; the short wait before the install runs. */
+  "countdown",
+  /** The person installs it. */
+  "manual",
+  /** Automatic installs are held: a go-back, a paused rollout, or "not now". */
+  "paused",
+  "other",
+] as const;
+export type UpdateWaitingReason = (typeof UPDATE_WAITING_REASONS)[number];
+
+/** Why a ready update has not installed. A kind and a count only: never a project, path or chat title. */
+export type UpdateWaitingFor = { reason: UpdateWaitingReason; count?: number };
 
 export type AutoUpdateSnapshot = {
   status: AutoUpdateStatus;
@@ -475,6 +526,10 @@ export type AutoUpdateSnapshot = {
   installMode?: "automatic" | "manual";
   /** Whether automatic update installation is enabled on this computer. Absent on older snapshots. */
   automaticInstall?: boolean;
+  /** The current choice, also after another computer changed it. Absent on older snapshots. */
+  installTiming?: UpdateInstallTiming;
+  /** Why a `ready` update has not installed yet; null while none is ready or that is not known yet. */
+  waitingFor?: UpdateWaitingFor | null;
   /** Download page for an installation that cannot update itself. */
   downloadUrl?: string | null;
   currentVersion: string;
@@ -581,7 +636,17 @@ export type UpdateTrackSwitchResult =
   | { ok: false; target: UpdateTrack; reason: string };
 
 export type RuntimeActivityCounts = {
+  /** 1 per runtime with a working chat, not the number of chats (`runningAgents`). */
   activeAgentTurns: number;
+  /** How many chats and agent CLI sessions are at work. Older brains omit it. */
+  runningAgents?: number;
+  /**
+   * Chats paused waiting on a human (open approval or question card) with no
+   * actively executing agent turn. Kept out of `activeAgentTurns` so OS
+   * keep-awake releases while waiting on a person, yet still prevents idle
+   * brain exit or auto-update restarts from interrupting open cards.
+   */
+  waitingOnPersonTurns?: number;
   activeWorkSessions: number;
   /** Tracked CLI sessions whose runtime reports active execution. */
   activeAgentCliSessions?: number;
@@ -655,6 +720,8 @@ export type UpdateImpact = RuntimeUpdateImpact & {
   unsavedEditors?: number;
   /** Voice dictation is recording in a desktop window on this machine. */
   voiceDictationActive?: boolean;
+  /** A desktop window on this machine is on a voice call. */
+  voiceCallActive?: boolean;
 };
 
 /**
@@ -675,6 +742,8 @@ export type ProjectInfo = {
 export type WorktreeParentRef = {
   rootPath: string;
   displayName: string;
+  /** The main checkout's folder is not there: deleted, or on a drive that is not plugged in. Set only by a reader that looked. */
+  missing?: boolean;
 };
 
 export type WorktreeParentInfo = WorktreeParentRef & {
@@ -762,6 +831,11 @@ export type AppNavigationTarget =
        * no such chat, so the "cannot find" box says so instead of offering it.
        */
       missingOnMachine?: boolean;
+      /**
+       * From a `type=call` deeplink: start a live DAEX Voice call as soon as
+       * this chat's composer mounts and is ready.
+       */
+      startVoiceCall?: boolean;
       /**
        * From Activity: the chat's computer can't answer (deleted, asleep or
        * unreachable), so it opens from the account's saved copy, as the Work
@@ -908,11 +982,15 @@ export type AppNavigationTarget =
       projectKey?: string | null;
       /** With `savedCopy`: the computer that owns the saved chat, so readiness matches only that machine. */
       accountMachineKey?: string | null;
+      /** From a call link: no call starts here, and the page says why. */
+      startVoiceCall?: boolean;
     }
   | {
       kind: "files-external";
       /** Absolute local path requested by Finder/Open With or a native OS drop. */
       path: string;
+      /** The file is inside a project, and main sent it to a window for that project. */
+      inProject?: true;
     };
 
 /**
@@ -931,6 +1009,8 @@ export type AppNavigationFailure = {
 export type AppNavigationRequest = {
   target: AppNavigationTarget;
   source?: "desktop" | "cli" | string;
+  /** Set by the preload: how long this waited for the app to mount (sign-in, setup). */
+  heldMs?: number;
 };
 
 /**
@@ -1062,6 +1142,8 @@ export type RecentProjectSummary = {
   displayName: string;
   lastOpenedAt: string;
   exists: boolean;
+  /** This computer's brain can't tell that the folder is there: its drive is not plugged in, or its disk is slow. */
+  folderState?: FolderPresence["folderState"];
   worktreeOf?: WorktreeParentRef;
   laneCount?: number;
   /** Defaults to "local" when absent (back-compat with older callers). */
@@ -1108,6 +1190,12 @@ export type CreateProjectInput = {
    * an older machine ever makes (it ignores the field).
    */
   template?: ProjectStarterTemplate;
+  /** When true (or when `daexRemoteUrl` is set), creates a clean initial commit on `main`. */
+  initialCommit?: boolean;
+  /** Optional DAEX-hosted remote URL (`https://git.ade-app.dev/p/<slug>.git`) to attach as `origin`. */
+  daexRemoteUrl?: string;
+  /** Only checks the folder name and the parent folder: nothing is created. */
+  validateOnly?: boolean;
 };
 
 export type CreateProjectResult = {
@@ -1157,7 +1245,36 @@ export type PublishProjectInput = {
   name: string;
   description?: string;
   isPrivate: boolean;
+  /** Publish into a repository the person already made on GitHub. It must be empty. */
+  existingEmptyRepo?: boolean;
 };
+
+/** A repository the browser makes on GitHub itself (`window.ade.githubDirect`, web client only). */
+export type WebCreateGithubRepoInput = {
+  owner?: string | null;
+  name: string;
+  description?: string;
+  isPrivate: boolean;
+  personalLogin?: string | null;
+  /** Use a repository the person already made on GitHub. It must be empty. */
+  existingEmptyRepo?: boolean;
+};
+
+export type WebCreateGithubRepoResult = {
+  owner: string;
+  name: string;
+  htmlUrl: string;
+  cloneUrl: string;
+  isPrivate: boolean;
+  defaultBranch: string | null;
+};
+
+/** Publish failures with an answer of their own in the Publish to GitHub form. */
+export type PublishProjectErrorCode =
+  /** The repository on GitHub has commits, a README, branches or tags. */
+  | "destination_not_empty"
+  /** Only a computer can scan the whole history for secrets before it goes public. */
+  | "public_publish_requires_desktop";
 
 export type PublishProjectResult = {
   state: "pushed" | "remote_added";
@@ -1165,8 +1282,14 @@ export type PublishProjectResult = {
   name: string;
   fullName: string;
   htmlUrl: string;
+  /** GitHub's immutable numeric repository id, when known. */
+  repoId?: number | null;
   /** The repository's real visibility. Optional for older runtimes. */
   isPrivate?: boolean;
+  /** Private autosave refs that stay with DAEX for recovery and did not go to GitHub. */
+  retainedPrivateSaves?: string[];
+  /** What stayed behind, in words (uncommitted changes, private autosaves). */
+  recoveryNote?: string;
 };
 
 export type ProjectIcon = {

@@ -54,6 +54,7 @@ import {
   type AccountRelayProof,
 } from "./pairedRuntimeErrors";
 import { BRAND } from "../../../shared/brand";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 export type PairedRuntimeBootstrapResult = {
   client: RuntimeRpcClient;
@@ -377,10 +378,6 @@ async function raceNextPairedTransport(args: {
   });
 }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 function pairedArch(
   target: RemoteRuntimeTarget,
   credentials: DesktopPairedMachineCredentials,
@@ -680,6 +677,7 @@ export async function bootstrapPairedRuntime(args: {
           hostUpdateBlock: initializeInfo.hostUpdateBlock,
           updateInstallMode: initializeInfo.updateInstallMode,
           automaticInstall: initializeInfo.automaticInstall,
+          ...initializeInfo.updateReady,
           downloadUrl: initializeInfo.downloadUrl,
           route: {
             kind: candidate.kind,
@@ -770,6 +768,7 @@ const PAIRED_ROUTE_FAILURE_KIND: Record<RemoteRuntimeConnectionAttemptFailure, E
   unreachable: "network",
   timeout: "network",
   identity: "network",
+  clock_skew: "user",
   superseded: "network",
   pairing: "user",
   authentication: "user",

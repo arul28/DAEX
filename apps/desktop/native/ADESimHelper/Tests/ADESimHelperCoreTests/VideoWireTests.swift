@@ -35,6 +35,33 @@ final class VideoRecordTests: XCTestCase {
         XCTAssertEqual(record[5], 0)
     }
 
+    func testInBandFrameMetadataStampsRotationAndScreenId() {
+        let payload = Data([0x00, 0x00, 0x00, 0x01, 0x65])
+        let record = VideoRecord.encode(
+            type: VideoRecord.typeAccessUnit,
+            payload: payload,
+            keyframe: true,
+            rotationQuarterTurns: 1,
+            screenID: 3
+        )
+        XCTAssertEqual(record[5], VideoRecord.flagKeyframe | VideoRecord.flagHasFrameMeta)
+        XCTAssertEqual(record[6], 1)
+        XCTAssertEqual(record[7], 3)
+        XCTAssertEqual(Data(record.suffix(payload.count)), payload)
+    }
+
+    func testEncoderDownscaleProducesEvenDimensionsForDuoInnerPanel() {
+        let duoInner = H264Encoder.targetDimensions(sourceWidth: 2853, sourceHeight: 2007, scale: 1.0, maxLongEdge: 1600)
+        XCTAssertEqual(duoInner.0, 1600)
+        XCTAssertEqual(duoInner.1, 1126)
+        XCTAssertEqual(duoInner.0 % 2, 0)
+        XCTAssertEqual(duoInner.1 % 2, 0)
+
+        let passthrough = H264Encoder.targetDimensions(sourceWidth: 1206, sourceHeight: 2622, scale: 1.0, maxLongEdge: nil)
+        XCTAssertEqual(passthrough.0, 1206)
+        XCTAssertEqual(passthrough.1, 2622)
+    }
+
     /// The renderer configures its decoder with no `description`, which only
     /// decodes Annex-B. Saying `annexB: false` here would produce a decoder that
     /// configures cleanly and then renders nothing.

@@ -883,6 +883,9 @@ describe("createAgentChatService", () => {
             }, { timeout: 10_000, interval: 25 });
             const continued = mockState.cursorSdkSendCalls.find((call) => String(call.promptText ?? "").includes("Continue where you stopped. The last turn ended at Codex GPT-5.4's usage limit"));
             expect(String(continued?.promptText)).toContain("this chat now runs on Cursor");
+            // DAEX wrote it: only the person's own message may end a question left open.
+            expect(events.find((event) => event.event.type === "user_message" && event.event.text.startsWith("Continue where you stopped"))?.event)
+              .toMatchObject({ metadata: { hostContinuation: { reason: "usage_limit_move" } } });
             // The conversation came along: the limited turn's own prompt is replayed to Cursor.
             expect(String(continued?.promptText)).toContain("Ship the fix.");
             expect(events.some((event) => event.sessionId === session.id && event.event.type === "system_notice"

@@ -69,10 +69,10 @@ export function ProjectLocationSection() {
     <ModernSection group="Project" anchor="project-location" title="Project location">
       <ModernRows>
         <ModernRow
-          title={<code title={root}>{displayPath(root)}</code>}
+          title={<code className="ade-modern-path ade-loc-path" title={root}>{displayPath(root)}</code>}
           hint={where ?? undefined}
           control={(
-            <>
+            <div className="ade-modern-inline-actions ade-loc-actions">
               <button
                 type="button"
                 className="ade-modern-btn"
@@ -87,7 +87,7 @@ export function ProjectLocationSection() {
               >
                 Move…
               </button>
-            </>
+            </div>
           )}
         />
         {oldCopy ? (
@@ -98,14 +98,14 @@ export function ProjectLocationSection() {
               oldCopy.cleanup.choice === "remind" ? `reminder ${formatReminder(oldCopy.cleanup.remindAt)}` : null,
             ].filter(Boolean).join(" · ")}
             control={(
-              <>
+              <div className="ade-modern-inline-actions ade-loc-actions">
                 <button type="button" className="ade-modern-btn" onClick={() => void api.reveal({ moveId: oldCopy.moveId, which: "original" })}>
                   Show in Finder
                 </button>
                 <button type="button" className="ade-modern-btn ade-modern-btn-danger" onClick={() => void chooseOldCopy(oldCopy, "delete")}>
                   Delete…
                 </button>
-              </>
+              </div>
             )}
           />
         ) : null}

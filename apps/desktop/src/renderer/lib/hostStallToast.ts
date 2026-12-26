@@ -1,7 +1,9 @@
-import { READABLE_TOAST_DURATION_MS, showToast } from "../components/app/toast/toastStore";
-import { describeHostStall, describeHostStorageWait, hostStallShortCause } from "../../shared/connectionDiagnosis";
+import { dismissToast, getToasts, READABLE_TOAST_DURATION_MS, showToast, updateToast } from "../components/app/toast/toastStore";
+import { describeHostRecovery, describeHostStorageWait, hostStallShortCause } from "../../shared/connectionDiagnosis";
 import type { RemoteRuntimeHostStall, RemoteRuntimeHostStorageWait } from "../../shared/types";
-import { machineLabelForMachine } from "../state/adeCloudLaneIndex";
+import { adeCloudLaneComputerForMachine, machineLabelForMachine, subscribeAdeCloudLaneComputers } from "../state/adeCloudLaneIndex";
+import { accountReadStamp, isAccountReadCurrent } from "../state/accountScopedStorage";
+import { readWebAccountMachineKeys, subscribeWebAccountMachineKeys } from "../state/webAccountMachineKeys";
 
 /** Older than this, a freeze no longer explains the reconnect just seen. */
 const ANNOUNCE_WINDOW_MS = 5 * 60_000;
@@ -75,7 +77,7 @@ function resolveHostToastMachineName(args: {
 }
 
 /**
- * "Studio froze for 12s. Its CPU is overloaded (load 21 on 8 cores)." once per
+ * "Studio recovered after 12s" once per
  * freeze, when a machine is reached again and says it froze. Without it the
  * reconnect read as this device's network failing.
  *
@@ -102,13 +104,46 @@ export function announceHostStall(args: {
   if (announced.has(key)) return;
   announced.add(key);
   if (announced.size > 64) announced.delete(announced.values().next().value as string);
-  const summary = describeHostStall(stall, resolveHostToastMachineName(args));
+  const id = `host-stall:${args.machineKey}`;
+  const account = accountReadStamp();
+  // A different project can be open when the report arrives. Only name a
+  // lane matched to this host, in a chip masked by the replay policy.
+  const readNotice = () => {
+    // Web's device ID is not its account machine key. The environment
+    // mapping and the lane index can arrive in either order after hello.
+    const webKey = args.targetId && readWebAccountMachineKeys().get(args.targetId);
+    const machine = webKey ? { ...args, machineKey: webKey, hostname: null } : args;
+    const lane = adeCloudLaneComputerForMachine(machine)?.laneName.trim();
+    const summary = describeHostRecovery(stall, resolveHostToastMachineName(machine));
+    return { title: summary.title, message: summary.detail, chips: lane ? [{ label: lane }] : undefined };
+  };
+  const onRendered = () => {
+    const refresh = () => {
+      const current = getToasts().find((toast) => toast.id === id);
+      // A newer stall on this machine replaces this toast under the same ID.
+      if (current?.onRendered !== onRendered) return;
+      if (!isAccountReadCurrent(account)) return dismissToast(id);
+      const next = readNotice();
+      if (current.title !== next.title || current.chips?.[0]?.label !== next.chips?.[0]?.label) {
+        updateToast(id, next);
+      }
+    };
+    const stopLanes = subscribeAdeCloudLaneComputers(refresh);
+    const stopKeys = subscribeWebAccountMachineKeys(refresh);
+    refresh();
+    return () => {
+      stopLanes();
+      stopKeys();
+    };
+  };
+  const notice = readNotice();
   showToast({
-    id: `host-stall:${args.machineKey}`,
-    tone: "warning",
-    title: summary.title,
-    message: summary.detail,
-    durationMs: READABLE_TOAST_DURATION_MS,
+    id,
+    ...notice,
+    onRendered,
+    tone: notice.message ? "warning" : "info",
+    replayMask: { title: true, message: true },
+    durationMs: notice.message ? READABLE_TOAST_DURATION_MS : undefined,
   });
 }
 

@@ -15,19 +15,24 @@ import {
   trackAppBannerDismissed,
   trackAppBannerShown,
 } from "../../../renderer/lib/bannerAnalytics";
+import { ADE_FREE_MODELS } from "../../../shared/adeFreeModels";
 import { cloudLaneLaunchOutcomes } from "../adeCloud/cloudLaneAnalytics";
+import { sanitizeAiGenerationProperties } from "./aiGenerationPolicy";
 import {
   captureMcpServerSignInAnalytics,
   capturePasswordsAnalytics,
   captureChatAccountSwitchedAnalytics,
   captureFallbackChainAnalytics,
+  captureLeadModeAnalytics,
   captureFeatureUsedAnalytics,
   captureTurnResumedAnalytics,
   captureTurnRecoveryAnalytics,
+  captureCopilotSessionRecoveryAnalytics,
   captureNewLaneLaunchAnalytics,
   captureSecretRequestedAnalytics,
   captureAgentCardAnalytics,
   captureSessionImportAnalytics,
+  captureT3ImportAnalytics,
   captureWebhookUrlCreatedAnalytics,
   captureAutomationRunOnChangedAnalytics,
   captureAutomationTestAnalytics,
@@ -45,6 +50,21 @@ function recorder(): { analytics: FeatureAnalytics; captured: Array<Record<strin
     analytics: { captureInternal: vi.fn((input) => { captured.push(input as Record<string, unknown>); }) },
   };
 }
+
+describe("sanitizeAiGenerationProperties", () => {
+  it("names a DAEX Free Model by its catalog id and never repeats an id that is not in the catalog", () => {
+    const reportedModel = (model: string) =>
+      sanitizeAiGenerationProperties({ status: "completed", feature: "chat", provider: "opencode", model } as never)?.$ai_model;
+    for (const { id, alias } of ADE_FREE_MODELS) {
+      expect(reportedModel(id)).toBe(id);
+      // OpenCode's own spelling of the same model.
+      expect(reportedModel(`ade-free/${alias}`)).toBe(id);
+      expect(reportedModel(`${id}-acme-private`)).toBe("other");
+    }
+    expect(reportedModel("opencode/ade-free/acme-private")).toBe("other");
+    expect(reportedModel("opencode/my-company/acme-private")).toBe("other");
+  });
+});
 
 /**
  * The Accounts panel talks to the provider-instance store over local IPC, not
@@ -307,19 +327,25 @@ describe("webhook, secret-card, provider CLI update, and custom notification ana
     ["secrets exec failed", (analytics: FeatureAnalytics) => capturePasswordsAnalytics({ analytics, surface: "api", action: "secrets_exec", outcome: "failed" }), "passwords", "secrets_exec", "failed"],
     ["fallback chain saved", (analytics: FeatureAnalytics) => captureFallbackChainAnalytics({ analytics, surface: "api", action: "fallback_chain_set", outcome: "enabled", provider: "anthropic" }), "chat", "fallback_chain_set", "enabled", "claude"],
     ["fallback chain cleared", (analytics: FeatureAnalytics) => captureFallbackChainAnalytics({ analytics, surface: "api", action: "fallback_chain_set", outcome: "disabled", provider: "codex" }), "chat", "fallback_chain_set", "disabled", "codex"],
+    ["chat made a Lead", (analytics: FeatureAnalytics) => captureLeadModeAnalytics({ analytics, surface: "api", outcome: "enabled", provider: "claude" }), "chat", "lead_mode_set", "enabled", "claude"],
     ["turn resumed", (analytics: FeatureAnalytics) => captureTurnResumedAnalytics({ analytics, surface: "api", outcome: "completed", provider: "cursor" }), "chat", "turn_resumed", "completed", "cursor"],
     ["turn resume refused, re-asked", (analytics: FeatureAnalytics) => captureTurnResumedAnalytics({ analytics, surface: "api", outcome: "re_asked", provider: "cursor" }), "chat", "turn_resumed", "re_asked", "cursor"],
     ["quiet turn restarted", (analytics: FeatureAnalytics) => captureTurnRecoveryAnalytics({ analytics, surface: "api", action: "restart_resume", outcome: "completed", provider: "claude" }), "chat", "turn_restarted", "completed", "claude"],
     ["quiet turn restart failed", (analytics: FeatureAnalytics) => captureTurnRecoveryAnalytics({ analytics, surface: "api", action: "restart_resume", outcome: "failed", provider: "codex" }), "chat", "turn_restarted", "failed", "codex"],
     ["quiet turn kept waiting", (analytics: FeatureAnalytics) => captureTurnRecoveryAnalytics({ analytics, surface: "api", action: "wait", outcome: "completed", provider: "cursor" }), "chat", "turn_kept_waiting", "completed", "cursor"],
     ["stalled Codex turn nudged", (analytics: FeatureAnalytics) => captureTurnRecoveryAnalytics({ analytics, surface: "api", action: "nudge", outcome: "completed", provider: "codex" }), "chat", "turn_nudged", "completed", "codex"],
+    ["T3 Code import completed", (analytics: FeatureAnalytics) => captureT3ImportAnalytics({ analytics, outcome: "completed", copied: 40 }), "projects", "t3_import", "completed", undefined, { count_bucket: "6_plus" }],
+    ["T3 Code import failed", (analytics: FeatureAnalytics) => captureT3ImportAnalytics({ analytics, outcome: "failed", copied: 0 }), "projects", "t3_import", "failed", undefined, { count_bucket: "0" }],
     ["stalled Codex turn retried", (analytics: FeatureAnalytics) => captureTurnRecoveryAnalytics({ analytics, surface: "api", action: "retry_same_runtime", outcome: "completed", provider: "codex" }), "chat", "turn_retried", "completed", "codex"],
-  ] as const)("%s survives the allowlist with only closed values", (_label, capture, feature, action, outcome, provider?: string) => {
+    ["lost Copilot chat continued with a recap", (analytics: FeatureAnalytics) => captureCopilotSessionRecoveryAnalytics({ analytics, surface: "api", outcome: "continued" }), "chat", "copilot_session_recovery", "continued"],
+    ["lost Copilot chat started fresh", (analytics: FeatureAnalytics) => captureCopilotSessionRecoveryAnalytics({ analytics, surface: "api", outcome: "refreshed" }), "chat", "copilot_session_recovery", "refreshed"],
+    ["lost Copilot chat cancelled", (analytics: FeatureAnalytics) => captureCopilotSessionRecoveryAnalytics({ analytics, surface: "api", outcome: "cancelled" }), "chat", "copilot_session_recovery", "cancelled"],
+  ] as const)("%s survives the allowlist with only closed values", (_label, capture, feature, action, outcome, provider?: string, extra?: Record<string, string>) => {
     const { analytics, captured } = recorder();
     capture(analytics);
     expect(captured).toHaveLength(1);
     const properties = (captured[0] as { properties: Record<string, unknown> }).properties;
-    expect(properties).toEqual({ feature, action, outcome, ...(provider ? { provider } : {}) });
+    expect(properties).toEqual({ feature, action, outcome, ...(provider ? { provider } : {}), ...extra });
     expect(sanitizeProductAnalyticsProperties("ade_feature_used", properties as never)).toEqual(properties);
   });
 });

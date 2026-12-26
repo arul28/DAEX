@@ -17,6 +17,12 @@ import { localDayKey, localDayOffset, localDayOrdinal } from "../usage/localDay"
  * files ADE does not own or delete.
  */
 
+/**
+ * Sessions that ran in DAEX. A chat copied from T3 Code keeps its old dates,
+ * so counting it would add days, streaks and a weeks-long session nobody had here.
+ */
+export const RAN_IN_DAEX_SQL = "coalesce(tool_type, '') <> 't3-chat'";
+
 /** Cap on the day-bitmap span. 4096 days is ~11 years; a real lane spans days. */
 const MAX_ACTIVE_DAY_SPAN = 4096;
 
@@ -135,7 +141,7 @@ function collectLaneActiveDays(db: AdeDb, args: { projectId: string; laneId: str
   };
   push(safeAll<{ day: string | null }>(
     db,
-    "select distinct date(started_at, 'localtime') day from terminal_sessions where lane_id = ?",
+    `select distinct date(started_at, 'localtime') day from terminal_sessions where lane_id = ? and ${RAN_IN_DAEX_SQL}`,
     [args.laneId],
   ));
   push(safeAll<{ day: string | null }>(
@@ -186,7 +192,7 @@ export function computeLaneUsageTombstone(
     ended_at: string | null;
   }>(
     db,
-    "select tool_type, chat_session_id, started_at, ended_at from terminal_sessions where lane_id = ?",
+    `select tool_type, chat_session_id, started_at, ended_at from terminal_sessions where lane_id = ? and ${RAN_IN_DAEX_SQL}`,
     [laneId],
   );
   let chatSessions = 0;

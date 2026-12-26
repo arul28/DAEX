@@ -1,5 +1,7 @@
 import type { SessionToolUse } from "../sessionToolUse";
+import type { ChatThreadComment } from "../threadComments";
 import type { SessionWorkGroup } from "../workGroups";
+import type { SessionLeadConfig } from "../lead";
 import type {
   AgentChatCodexApprovalPolicy,
   AgentChatCodexConfigSource,
@@ -12,10 +14,12 @@ import type {
   AgentChatPermissionMode,
   AgentChatSpawnKind,
 } from "./chat";
+import type { FileTextDecoding, FilesReadFileArgs, FilesWriteTextArgs } from "./files";
 import type { MachineTailnetHttpsRoute } from "./account";
 import type { PersonalChatRemoteCommandAction } from "./personalChats";
 import type { ChatLaunchEvent } from "./chatLaunch";
 import type { BotEvent } from "./bots";
+import { SURFACE_INPUT_MODIFIERS, type SurfaceInputModifier } from "./surfaceStream";
 import type { MachineDesktopFeatureFlag, MachineDesktopSyncAction } from "./machineDesktop";
 import type {
   CloneProjectInput,
@@ -1025,9 +1029,10 @@ export type SyncRoleSnapshot = {
   /**
    * Why a viewer is a viewer. `saved_connection`: the user connected this
    * runtime to another host on purpose, which is intended and never goes
-   * stale. `cluster_record`: the project database still names another,
-   * recently seen device as host; once that device counts as gone, this
-   * runtime takes hosting back. Absent on a host and on older runtimes.
+   * stale. `cluster_record`: the project database names another, recently seen
+   * device as host, and this computer has a saved connection to it; once that
+   * device counts as gone, this runtime takes hosting back. Absent on a host
+   * and on older runtimes.
    */
   viewerReason?: "saved_connection" | "cluster_record";
   runtimeMode?: SyncRuntimeMode;
@@ -1375,7 +1380,9 @@ export type SyncMobileProjectSummary = {
   /**
    * Canonical coordinates parsed from the project's GitHub origin. Additive
    * for wire compatibility: older hosts omit both fields, while current hosts
-   * send both strings or both nulls.
+   * send both strings, or both nulls for a project that is not on GitHub. They
+   * leave both out while they can't tell where the origin points: the phone
+   * hides its PRs tab on null only.
    */
   repoOwner?: string | null;
   repoName?: string | null;
@@ -1386,6 +1393,8 @@ export type SyncMobileProjectSummary = {
   iconDataUrl?: string | null;
   laneCount: number;
   isAvailable: boolean;
+  /** False only for a folder that was deleted: one on a drive that is not plugged in may come back. Additive. */
+  exists?: boolean;
   isCached: boolean;
   isOpen: boolean;
   /**
@@ -1484,6 +1493,7 @@ export type SyncRosterChat = {
   settledAt?: string | null;
   statusNote?: string | null;
   workGroup?: SessionWorkGroup | null;
+  lead?: SessionLeadConfig | null;
   activityStatus?: SessionActivityReport | null;
   attentionRequestedAt?: string | null;
   attentionMessage?: string | null;
@@ -1517,6 +1527,30 @@ export type SyncRosterChat = {
    */
   toolUse?: SessionToolUse[];
   currentTurnStartedAt?: string | null;
+  /**
+   * Stable chat creation timestamp (`TerminalSessionSummary.startedAt`), so
+   * Created-mode sort order does not mutate on every message. Optional: older
+   * hosts omit it.
+   */
+  startedAt?: string | null;
+  /**
+   * Passive attribution for `--no-parent` launched chats (`launchedBySessionId`),
+   * so cross-machine coordinator deferral and launcher folding match local lists.
+   * Optional: older hosts omit it.
+   */
+  launchedBySessionId?: string | null;
+  /**
+   * Live Jev coordinator verdict (`awaitingOwnWorkAt`) on booted hosts, so
+   * cross-machine coordinators fold while waiting on busy launched chats.
+   * Optional: older hosts omit it.
+   */
+  awaitingOwnWorkAt?: string | null;
+  /**
+   * Open work count for a live foreground turn (`turnOpenWorkCount`, where `0`
+   * enables 5-minute silent-turn stall detection on cross-machine chats).
+   * Absent when not in a live turn or on older hosts.
+   */
+  turnOpenWorkCount?: number | null;
 };
 
 export type SyncRosterLane = {
@@ -2154,6 +2188,8 @@ export type SyncHelloErrorPayload =
        * revokes the share).
        */
       code:
+        // A fresh proof after clock correction can use the same pairing.
+        | "clock_skew"
         | "auth_failed"
         | "repair_required"
         | "account_not_signed_in"
@@ -2384,6 +2420,12 @@ export type SyncFileBlob = {
    */
   isPartial?: boolean;
   totalSize?: number;
+  /** First unread byte of a text preview, aligned to a UTF-8 boundary. */
+  nextOffset?: number | null;
+  /** Set when the file is not UTF-8 text; clients keep it read-only. */
+  textDecoding?: FileTextDecoding;
+  /** When the file was last written; see `FileContent.modifiedAtMs`. */
+  modifiedAtMs?: number;
 };
 
 export type SyncFileRequest =
@@ -2391,11 +2433,11 @@ export type SyncFileRequest =
   | { action: "listTree"; args: { workspaceId: string; parentPath?: string; depth?: number; includeIgnored?: boolean } }
   | { action: "listTreeChildren"; args: { workspaceId: string; parentPath: string; offset?: number; limit?: number; includeIgnored?: boolean } }
   | { action: "refreshGitDecorations"; args: { workspaceId: string; forceFresh?: boolean } }
-  | { action: "readFile"; args: { workspaceId: string; path: string } }
+  | { action: "readFile"; args: Pick<FilesReadFileArgs, "workspaceId" | "path" | "editorSave"> }
   | { action: "readFileRange"; args: { workspaceId: string; path: string; offset: number; length?: number; raw?: boolean } }
   | { action: "readHarnessArtifact"; args: import("../harnessArtifactPaths").FilesReadHarnessArtifactArgs }
   | { action: "gitBlame"; args: { workspaceId: string; path: string; startLine?: number; endLine?: number } }
-  | { action: "writeText"; args: { workspaceId: string; path: string; text: string; encoding?: "utf8" | "base64"; offset?: number } }
+  | { action: "writeText"; args: FilesWriteTextArgs }
   | { action: "createFile"; args: { workspaceId: string; path: string; content?: string } }
   | { action: "createDirectory"; args: { workspaceId: string; path: string } }
   | { action: "rename"; args: { workspaceId: string; oldPath: string; newPath: string } }
@@ -2740,6 +2782,13 @@ export type SyncChatSubscribeSnapshotPayload = {
    */
   sessionFound?: boolean;
   /**
+   * Authoritative thread comments for local project chats at subscribe time.
+   * Comment mutations are emitted as transient envelopes (never written to the
+   * transcript log), so sending the list on every snapshot and resume ack lets
+   * reconnecting clients converge immediately without a second round-trip.
+   */
+  threadComments?: ChatThreadComment[];
+  /**
    * Set when the host could not serve this subscribe at all. `events` is then
    * empty and is NOT a snapshot: the client keeps what it has, shows
    * `message`, and offers Retry. Sent only to peers that declare
@@ -2899,10 +2948,13 @@ export type SyncMacDesktopStreamRecordPayload = {
    * on receipt of the envelope, before base64 or video decoding.
    */
   ackId?: number;
-  kind: "config" | "frame";
+  /** Audio has a separate sequence and no video acknowledgement. */
+  kind: "config" | "frame" | "audio";
   keyframe: boolean;
   /** Microseconds since the subscription attached; monotonic per subscription. */
   timestampUs: number;
+  /** Host monotonic clock shared with the physical input reply. Never compare to a phone clock. */
+  hostSentMs?: number;
   data: string;
 };
 
@@ -2924,6 +2976,17 @@ export type SyncMacDesktopStreamEndedPayload = {
 
 /** The `macDesktop.streamSubscribe` reply. */
 export type SyncMacDesktopStreamSubscribeResult = {
+  /** Full Mac displays only. Mono 24 kHz PCM16LE. */
+  systemAudioAvailable?: boolean;
+  orderedInput?: boolean;
+  /** The physical Mac display accepts a live left-button drag. */
+  liveDrag?: boolean;
+  /** Actual mode of a display that accepts in-place changes from its controller. */
+  displayMode?: "virtual" | "shared";
+  /** True when the requested display mode was already active and no new stream config will follow. */
+  displayUnchanged?: boolean;
+  canSetCursor?: boolean;
+  systemAudioEnabled?: boolean;
   ok: true;
   width: number | null;
   height: number | null;
@@ -3085,7 +3148,7 @@ export const SYNC_APP_CONTROL_INPUT_KEYS = [
 export const SYNC_APP_CONTROL_INPUT_MORE_KEYS = ["Delete", "Home", "End", "PageUp", "PageDown", "Space"] as const;
 
 /** Held keys a shortcut may name. */
-export const SYNC_APP_CONTROL_INPUT_MODIFIERS = ["Meta", "Control", "Alt", "Shift"] as const;
+export const SYNC_APP_CONTROL_INPUT_MODIFIERS = SURFACE_INPUT_MODIFIERS;
 
 /**
  * Besides a named key, a shortcut (at least one of Meta, Control or Alt held)
@@ -3096,7 +3159,7 @@ export const SYNC_APP_CONTROL_INPUT_CHORD_CHARACTERS = "abcdefghijklmnopqrstuvwx
 /** At most this many points in one drag. */
 export const SYNC_APP_CONTROL_INPUT_DRAG_MAX_POINTS = 64;
 
-export type SyncAppControlInputModifier = (typeof SYNC_APP_CONTROL_INPUT_MODIFIERS)[number];
+export type SyncAppControlInputModifier = SurfaceInputModifier;
 
 /**
  * What a controller may do to the app it watches. Points and deltas are
@@ -3274,6 +3337,8 @@ export type SyncCliLaunchProvider =
 export type SyncStartCliSessionArgs = {
   laneId: string;
   provider: SyncCliLaunchProvider;
+  /** Shell only: the chat that owns the terminal, as `pty.create` takes it. Kept when that chat is in the lane. */
+  chatSessionId?: string | null;
   permissionMode?: AgentChatPermissionMode | null;
   droidPermissionMode?: AgentChatDroidPermissionMode | null;
   /** Muse's own mode; the host keeps it only for a Muse start (`trackedCliNativeModes`). */
@@ -3363,6 +3428,12 @@ export type CtoStartLinearMobileOAuthResult = {
   sessionId: string;
   authorizeUrl: string;
   expiresAt: string;
+};
+
+/** Answers `CtoStartLinearMobileOAuthResult`, and `cto.completeLinearMobileOAuth` finishes it. */
+export type CtoStartLinearWebOAuthArgs = {
+  /** The DAEX Web origin the person is on. Only a known one is taken (`shared/linearWebSignIn.ts`). */
+  returnOrigin: string;
 };
 
 export type CtoCompleteLinearMobileOAuthArgs = {
@@ -3531,6 +3602,8 @@ export type SyncRemoteCommandAction =
   | "session.wakeSessions"
   | "session.setSettleOverride"
   | "session.setWorkGroup"
+  | "work.setLead"
+  | "work.generateLeadAvatar"
   | "session.updateWorkGroup"
   | "session.dissolveWorkGroup"
   | "session.listWorkGroups"
@@ -3563,6 +3636,8 @@ export type SyncRemoteCommandAction =
   | "chat.setRootFullAccess"
   | "chat.getDeviceSources"
   | "chat.setDeviceSource"
+  | "chat.getDevicePick"
+  | "chat.setDevicePick"
   | "chat.handoff"
   | "chat.startSideChat"
   | "chat.endSideChat"
@@ -3589,6 +3664,13 @@ export type SyncRemoteCommandAction =
   | "chat.getClaudeUsage"
   | "chat.rewindFiles"
   | "chat.getTurnFileDiff"
+  | "chat.startGeminiVoice"
+  | "chat.executeGeminiVoiceTool"
+  | "chat.syncGeminiVoiceState"
+  | "chat.stopGeminiVoice"
+  | "chat.startCodexRealtime"
+  | "chat.getCodexRealtimeState"
+  | "chat.stopCodexRealtime"
   | "chat.saveTempAttachment"
   | "chat.createAttachmentUpload"
   | "chat.beginTempFileAttachment"
@@ -3622,6 +3704,9 @@ export type SyncRemoteCommandAction =
   | "chat.getImageDataUrl"
   | "chat.listSessions"
   | "chat.getSummary"
+  | "chat.createEventWait"
+  | "chat.listEventWaits"
+  | "chat.cancelEventWait"
   | "chat.createScheduledWork"
   | "chat.listScheduledWork"
   | "chat.cancelScheduledWork"
@@ -3698,6 +3783,8 @@ export type SyncRemoteCommandAction =
   | "bots.screenSubscribe"
   | "bots.screenUnsubscribe"
   | "bots.screenStop"
+  /** One of a scout's tools (`BOT_TOOL_ACTIONS`): the lane command, on the scout's own screen or browser. */
+  | "bots.toolCall"
   // A private desktop on this machine, no project (`shared/types/machineDesktop.ts`).
   | MachineDesktopSyncAction
   | "cto.ensureSession"
@@ -3709,6 +3796,7 @@ export type SyncRemoteCommandAction =
   | "cto.setHomeMachine"
   | "cto.getLinearConnectionStatus"
   | "cto.startLinearMobileOAuth"
+  | "cto.startLinearWebOAuth"
   | "cto.completeLinearMobileOAuth"
   | "cto.setLinearToken"
   | "cto.clearLinearToken"
@@ -3930,6 +4018,7 @@ export type SyncRemoteCommandAction =
   | "cloudPhone.stop"
   | "cloudPhone.keepAlive"
   | "cloudPhone.screenshot"
+  | "cloudPhone.record"
   | "ai.getCursorCloudFleet"
   | "ai.cursorCloudResolveLane"
   | "ai.cursorCloudPullIntoLane"
@@ -4030,11 +4119,18 @@ export type SyncRemoteCommandAction =
   // Read-only mirror of the desktop's Work tools pane. There is no setter here
   // on purpose: iOS and the hosted web client observe the browser / App Control
   // panes, they never drive them.
+  | "workTools.subscribeShow"
+  | "workTools.unsubscribeShow"
+  | "workTools.acknowledgeShow"
   | "workTools.getLaneState"
   | "workTools.readObservationPreview"
   | "workTools.closeBrowserTab"
   | "workTools.readBrowserTabFrame"
   | "workTools.sendBrowserTabInput"
+  // The tab as live video (viewer-allowed), and one viewer's permission to send
+  // live input on that socket (controller-only, never queued).
+  | "workTools.browserStreamTicket"
+  | "workTools.browserControlGrant"
   | "workTools.listDevServers"
   | "workTools.openBrowserTab"
   | "workTools.noteWatching"
@@ -4105,6 +4201,9 @@ export type SyncRemoteCommandAction =
   | "appControl.reload"
   | "appControl.resizeWindow"
   | "appControl.logs"
+  // The app as live video and live input on its socket, as for a browser tab.
+  | "appControl.streamTicket"
+  | "appControl.controlGrant"
   // Apple device environment. `apple.status` and `apple.streamTicket` are
   // viewer-allowed (the phone is view-only); everything that drives or
   // provisions a device is controller-only, so a viewer role cannot tap.
@@ -4121,9 +4220,14 @@ export type SyncRemoteCommandAction =
   | "automations.saveDraft"
   | "automations.deleteRule"
   | "apple.streamTicket"
+  // Lets the caller's own stream socket send live touch and hinge input for
+  // 30 s. Controller-only, with the checks of `apple.input`.
+  | "apple.controlGrant"
   | "apple.input"
   | "apple.invoke"
   | "apple.setPlanPreference"
+  | "apple.getPlanPreferences"
+  | "apple.clearPlanPreference"
   | "apple.clearSpendConsent"
   | "apple.deviceList"
   | "apple.deviceCreate"
@@ -4136,6 +4240,8 @@ export type SyncRemoteCommandAction =
   // recording are controller-only.
   | "android.status"
   | "android.streamTicket"
+  // `apple.controlGrant` for the lane's emulator, with the policy of `android.input`.
+  | "android.controlGrant"
   | "android.input"
   | "android.invoke"
   | "android.deviceList"
@@ -4144,6 +4250,48 @@ export type SyncRemoteCommandAction =
   | "android.recordStop"
   | "android.inspectSnapshot"
   | "deeplinks.open";
+
+/**
+ * What `apple.streamTicket` and `android.streamTicket` answer. A viewer may ask
+ * for one, so nothing in it allows input: `viewerId` names the stream socket the
+ * ticket opens, and only a controller's `apple.controlGrant` (or
+ * `android.controlGrant`) for that id lets the socket send input.
+ */
+export type SyncAppleStreamTicketResult = {
+  url: string | null;
+  path: string;
+  token: string;
+  ticket: string;
+  codec: string | null;
+  width: number | null;
+  height: number | null;
+  pointWidth: number | null;
+  pointHeight: number | null;
+  expiresAt: string;
+  /** The viewer may send a live finger as `apple.input` kind `touch`. */
+  liveTouch?: boolean;
+  multiTouch?: boolean;
+  /** Absent on hosts that predate live input on the stream socket. */
+  viewerId?: string;
+  /** The stream socket takes `{t:"touch"}` and `{t:"hinge"}` after a grant. */
+  liveInput?: boolean;
+};
+
+export type SyncAppleControlGrantArgs = {
+  laneId: string;
+  viewerId: string;
+  chatSessionId?: string | null;
+  /** When given, it must be the lane's own device. An emulator's is its AVD name. */
+  deviceUdid?: string | null;
+  /** End the grant now, and lift a finger the viewer holds. */
+  revoke?: boolean;
+};
+
+export type SyncAppleControlGrantResult = {
+  ok: true;
+  /** Renew before this runs out. 0 after a revoke. */
+  expiresInMs: number;
+};
 
 export type SyncRemoteCommandPolicy = {
   viewerAllowed: boolean;
@@ -4187,6 +4335,8 @@ export type SyncCommandAckPayload = {
   accepted: boolean;
   status: "accepted" | "rejected";
   message: string | null;
+  /** Why it was rejected, when the project could not be opened (`storage_io_failed`). Absent from every other rejection and from older brains. */
+  code?: string;
 };
 
 export type SyncCommandResultPayload = {
@@ -4377,6 +4527,12 @@ export type SyncChatLaunchEventPayload = ChatLaunchEvent & {
 export type SyncChatLaunchEventEnvelope = SyncEnvelopeWithPayload<"chat_launch_event", SyncChatLaunchEventPayload>;
 export type SyncCommandEnvelope = SyncEnvelopeWithPayload<"command", SyncCommandPayload>;
 export type SyncCommandAckEnvelope = SyncEnvelopeWithPayload<"command_ack", SyncCommandAckPayload>;
+export type SyncWorkToolShowPayload = {
+  projectId: string;
+  subscriptionId: string;
+  request: import("./workToolShow").WorkToolShowRequest;
+};
+export type SyncWorkToolShowEnvelope = SyncEnvelopeWithPayload<"work_tool_show_request", SyncWorkToolShowPayload>;
 export type SyncCommandResultEnvelope = SyncEnvelopeWithPayload<"command_result", SyncCommandResultPayload>;
 /**
  * One slice of an oversized encoded envelope. `part` is a base64 slice of the
@@ -4469,6 +4625,7 @@ export type SyncEnvelope =
   | SyncChatLaunchEventEnvelope
   | SyncCommandEnvelope
   | SyncCommandAckEnvelope
+  | SyncWorkToolShowEnvelope
   | SyncCommandResultEnvelope
   | SyncEnvelopeChunkEnvelope
   | PairedRuntimeSyncEnvelope;

@@ -2145,6 +2145,7 @@ describe("createBuiltInBrowserService — bounds and status dedupe", () => {
     const openEvent = collector.events.findLast((event) => event.type === "open-request");
     expect(openEvent).toMatchObject({
       type: "open-request",
+      laneId: "lane-1", chatSessionId: "chat-1",
       status: {
         ownerLaneId: "lane-1",
         ownerChatSessionId: "chat-1",
@@ -2163,13 +2164,12 @@ describe("createBuiltInBrowserService — bounds and status dedupe", () => {
     });
     const firstTabId = service.getStatus().activeTabId;
 
-    await service.createTab({
+    const { targetTabId: secondTabId } = await service.createTab({
       url: "http://localhost:4202/second",
-      activate: true,
       laneId: "lane-2",
       chatSessionId: "chat-2",
     });
-    const secondTabId = service.getStatus().activeTabId;
+    await service.switchTab({ tabId: secondTabId! });
 
     expect(firstTabId).toEqual(expect.any(String));
     expect(secondTabId).toEqual(expect.any(String));
@@ -2332,13 +2332,12 @@ describe("createBuiltInBrowserService — bounds and status dedupe", () => {
     });
     const firstTabId = service.getStatus().activeTabId;
 
-    await service.createTab({
+    const { targetTabId: secondTabId } = await service.createTab({
       url: "https://second.test",
-      activate: true,
       laneId: "lane-2",
       chatSessionId: "chat-2",
     });
-    const secondTabId = service.getStatus().activeTabId;
+    await service.switchTab({ tabId: secondTabId! });
 
     let status = await service.navigate({
       url: "https://reused.test",
@@ -2349,8 +2348,13 @@ describe("createBuiltInBrowserService — bounds and status dedupe", () => {
     });
 
     expect(status.tabs).toHaveLength(2);
-    expect(status.activeTabId).toBe(firstTabId);
-    expect(status.url).toBe("https://reused.test/");
+    expect(status.targetTabId).toBe(firstTabId);
+    // Asked to show it: the pane of its own chat does that. The tab in front
+    // belongs to another chat and stays there.
+    expect(service.getStatus().activeTabId).toBe(secondTabId);
+    expect(collector.events.findLast((event) => event.type === "open-request")).toMatchObject({
+      tabId: firstTabId, laneId: "lane-1", chatSessionId: "chat-1",
+    });
     expect(status.tabs.find((tab) => tab.id === firstTabId)).toMatchObject({
       url: "https://reused.test/",
       ownerLaneId: "lane-1",
@@ -2370,8 +2374,8 @@ describe("createBuiltInBrowserService — bounds and status dedupe", () => {
     });
 
     expect(status.tabs).toHaveLength(3);
-    expect(status.url).toBe("https://fresh.test/");
     expect(status.tabs.at(-1)).toMatchObject({
+      id: status.targetTabId,
       url: "https://fresh.test/",
       ownerLaneId: "lane-3",
       ownerChatSessionId: "chat-3",
@@ -2423,7 +2427,7 @@ describe("createBuiltInBrowserService — bounds and status dedupe", () => {
     // A lane-only caller sees its lane's chat-owned tab (so it can tell why the
     // browser is full) but must not reuse it: the open landed in a new tab.
     expect(status.tabs).toHaveLength(2);
-    expect(status.activeTabId).not.toBe(firstTabId);
+    expect(status.targetTabId).not.toBe(firstTabId);
     expect(status.tabs.find((tab) => tab.id === firstTabId)).toMatchObject({
       url: "https://chat-owned.test/",
       ownerChatSessionId: "chat-1",
@@ -2450,13 +2454,12 @@ describe("createBuiltInBrowserService — bounds and status dedupe", () => {
     });
     const ownedTabId = service.getStatus().activeTabId;
 
-    await service.createTab({
+    const { targetTabId: visibleTabId } = await service.createTab({
       url: "https://visible.test",
-      activate: true,
       laneId: "lane-2",
       chatSessionId: "chat-2",
     });
-    const visibleTabId = service.getStatus().activeTabId;
+    await service.switchTab({ tabId: visibleTabId! });
 
     let status = await service.navigate({
       url: "https://background.test",
@@ -3296,6 +3299,11 @@ describe("createBuiltInBrowserService — runaway tab flood isolation & backpres
       firstService.dispose();
 
       fakes.clearWebContentsInstances();
+      // The active tab's page never finishes: the other tabs must not wait for it.
+      fakes.onWebContentsCreated.mockImplementation((wc) => {
+        const load = wc.loadURL;
+        wc.loadURL = (url) => load(url).then(() => (url.includes("active.test") ? new Promise<void>(() => undefined) : undefined));
+      });
       const restoredWin = fakeBrowserWindow();
       projectRootByWindow.set(restoredWin.id, "/Users/ade/project-lazy");
       const restoredBrowserWin = restoredWin as unknown as Parameters<ReturnType<typeof createBuiltInBrowserService>["attachToWindow"]>[0];
@@ -3336,30 +3344,14 @@ describe("createBuiltInBrowserService — runaway tab flood isolation & backpres
         "https://fresh.test/page",
       ]);
       expect(restoredService.getStatus(restoredBrowserWin).tabs[1]?.sleeping).toBe(false);
+      // A change made while a restored page still loads is saved too.
+      await restoredService.flushStorage();
+      expect(fs.readFileSync(stateFilePath, "utf8")).toContain("https://fresh.test/page");
       restoredService.dispose();
     } finally {
+      fakes.onWebContentsCreated.mockReset();
       fakes.appIsReady.mockReturnValue(false);
       fs.rmSync(tempDir, { recursive: true, force: true });
-    }
-  });
-
-  it("follows an agent opening a tab in a visible idle pane and respects input on that page", async () => {
-    const service = createBuiltInBrowserService({ onEvent: collector.onEvent });
-    const win = fakeBrowserWindow();
-    win.setFocused(true);
-    service.attachToWindow(win as unknown as Parameters<typeof service.attachToWindow>[0]);
-    try {
-      await service.createTab({ url: "https://start.test" });
-      await service.setBounds({ x: 0, y: 0, width: 640, height: 480, visible: true });
-      const agent = { laneId: "lane-1", chatSessionId: "chat-1", activate: false };
-      const first = await service.navigate({ ...agent, newTab: true, url: "https://first.test" });
-      expect(service.getStatus().activeTabId).toBe(first.targetTabId);
-      fakes.webContentsViewInstances.at(-1)!.webContents.emit("before-mouse-event", {}, { type: "mouseDown" });
-      const second = await service.createTab({ ...agent, url: "https://second.test" });
-      expect(second.targetTabId).not.toBe(first.targetTabId);
-      expect(service.getStatus().activeTabId).toBe(first.targetTabId);
-    } finally {
-      service.dispose();
     }
   });
 
@@ -3422,6 +3414,8 @@ describe("createBuiltInBrowserService — runaway tab flood isolation & backpres
       expect(presses).toBe(0);
       reachable = true;
       link.frame.x += 100;
+      for (let look = 0; look < 20; look += 1) await service.observe({ tabId, ephemeral: true }); // More than disk or memory keeps.
+      expect(fs.existsSync(snapshot.filePath!)).toBe(true);
       await click();
       expect(presses).toBe(1);
     } finally {
@@ -3527,7 +3521,7 @@ describe("createBuiltInBrowserService — runaway tab flood isolation & backpres
     }
   });
 
-  it("idle-follows reused owned tabs unless --background or recent chrome interaction, and avoids redundant Runtime.enable", async () => {
+  it("keeps the person's tab in front while an agent reuses its own, and avoids redundant Runtime.enable", async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-browser-o16-l05-"));
     let runtimeEnableCount = 0;
     fakes.setSendCommand(async (method) => {
@@ -3555,19 +3549,19 @@ describe("createBuiltInBrowserService — runaway tab flood isolation & backpres
       await service.setBounds({ x: 0, y: 0, width: 800, height: 600, visible: true });
       const agent = { laneId: "lane-1", chatSessionId: "chat-1", reuseOwnedTab: true, activate: false };
       const owned = await service.navigate({ ...agent, url: "https://agent.test/1" });
-      expect(service.getStatus().activeTabId).toBe(owned.targetTabId);
-
-      // User switches back to their tab (bumps lastBrowserInput via human chrome action).
-      await service.switchTab({ tabId: userTab.targetTabId! });
       expect(service.getStatus().activeTabId).toBe(userTab.targetTabId);
-
-      // Agent reuses its owned tab while user was just active -> does NOT steal focus.
       await service.navigate({ ...agent, url: "https://agent.test/2" });
       expect(service.getStatus().activeTabId).toBe(userTab.targetTabId);
+      expect(service.getStatus().tabs).toHaveLength(2);
 
-      // With --background: never follows even when idle.
-      await service.navigate({ ...agent, background: true, url: "https://agent.test/3" } as Parameters<typeof service.navigate>[0]);
-      expect(service.getStatus().activeTabId).toBe(userTab.targetTabId);
+      // The person kept the agent's tab for themselves: a background open
+      // leaves that page alone and gets a tab of its own.
+      await service.switchTab({ tabId: owned.targetTabId! });
+      await service.keepTab({ tabId: owned.targetTabId! });
+      const fresh = await service.navigate({ ...agent, background: true, url: "https://agent.test/3" });
+      expect(fresh).toMatchObject({ targetTabCreated: true });
+      expect(service.getStatus().activeTabId).toBe(owned.targetTabId);
+      expect(service.getStatus().tabs.find((tab) => tab.id === owned.targetTabId)?.url).toBe("https://agent.test/2");
 
       // Warm CDP caches Runtime.enable across sequential observes on the same tab.
       runtimeEnableCount = 0;

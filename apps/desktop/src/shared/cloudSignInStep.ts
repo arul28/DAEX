@@ -1,5 +1,11 @@
+import {
+  CLOUD_SIGN_IN_CODE_EXPIRED,
+  CLOUD_SIGN_IN_CODE_REFUSED,
+  CLOUD_SIGN_IN_LINK_CHANGED,
+} from "../../../account-directory/src/cloud/contract";
 import { isAdeFreeModelId } from "./adeFreeModels";
 import { BRAND } from "./brand";
+import type { ChatLaunchCloudState } from "./types/chatLaunch";
 
 /**
  * The words of a cloud start's sign-in step (a launch's `signIn`, or a queued
@@ -8,19 +14,7 @@ import { BRAND } from "./brand";
  * (`briefs/cloud-first-sign-in-phone.md`). What the wait costs and whether a
  * free model is offered are the server's answers; nothing here decides them.
  */
-export type CloudSignInStepFacts = {
-  label: string;
-  url: string | null;
-  userCode: string | null;
-  reason: string | null;
-  jobId?: string | null;
-  needsPastedCode?: boolean;
-  provider?: string | null;
-  expiresAt?: number | null;
-  freeModel?: { modelId: string; label: string } | null;
-  ownComputer?: boolean;
-  charge?: { free: boolean; sentence: string } | null;
-};
+export type CloudSignInStepFacts = NonNullable<ChatLaunchCloudState["signIn"]>;
 
 export type CloudSignInStepWords = {
   title: string;
@@ -55,21 +49,34 @@ function timeLeftOf(expiresAt: number | null | undefined, now: number): string |
   return minutes === 1 ? "You have 1 minute." : `You have ${minutes} minutes.`;
 }
 
-export function cloudSignInStepWords(signIn: CloudSignInStepFacts, now: number): CloudSignInStepWords {
+/** The account service emits these exact instructions when an old code or page expires. */
+export function isCloudSignInRestart(reason: string | null): boolean {
+  return reason === CLOUD_SIGN_IN_LINK_CHANGED || reason === CLOUD_SIGN_IN_CODE_EXPIRED || reason === CLOUD_SIGN_IN_CODE_REFUSED;
+}
+
+export function cloudSignInStepWords(signIn: CloudSignInStepFacts, now: number, hideDeviceCode = false): CloudSignInStepWords {
+  // The banner can repeat a device code separately from the copy button.
+  const codeHidden = hideDeviceCode && Boolean(signIn.userCode);
   const pastes = signIn.needsPastedCode === true && Boolean(signIn.jobId);
   const instruction = signIn.userCode
-    ? `Open the page and type this code: ${signIn.userCode}`
+    ? codeHidden ? "Copy the code and enter it on the sign-in page." : `Open the page and type this code: ${signIn.userCode}`
     : pastes
       ? signIn.provider === "claude"
         ? "Open sign-in, then paste the code it shows here. It needs a Claude subscription."
         : "Open sign-in, then paste the code it shows here."
       : null;
-  const reason = signIn.reason?.trim() || null;
+  const rawReason = signIn.reason?.trim() || null;
+  // Keep fixed recovery instructions. Other provider output can repeat
+  // a previous or reformatted code, even with no separate userCode.
+  const instructionOnly = !signIn.userCode && (signIn.kind === "api_key" || signIn.kind === "desktop");
+  const reason = hideDeviceCode && rawReason && !instructionOnly && !isCloudSignInRestart(rawReason)
+    ? "Streamer mode hides the sign-in message."
+    : rawReason;
   return {
     title: `Sign in to ${signIn.label} to start the chat`,
     instruction,
     reason,
-    detail: reason && signIn.userCode ? `${reason} The new code: ${signIn.userCode}` : [reason, instruction].filter(Boolean).join(" ") || null,
+    detail: reason && signIn.userCode && !codeHidden ? `${reason} The new code: ${signIn.userCode}` : [reason, instruction].filter(Boolean).join(" ") || null,
     timeLeft: timeLeftOf(signIn.expiresAt, now),
     charge: signIn.charge?.sentence?.trim() || null,
     freeModelButton: signIn.freeModel ? `Start with ${signIn.freeModel.label} instead` : null,

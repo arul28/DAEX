@@ -205,12 +205,13 @@ func workOpenMessageLink(_ link: WorkMessageLink, skills: WorkSkillInstructionsM
     skills?.present(name: name)
     return
   }
-  // `workOpenChipURL` handles every `ade://` link in-app and hands the rest
-  // back to the system; a menu has no `openURL` to hand them to, so open here.
+  // `workOpenChipURL` handles every `ade://` and GitHub link in-app and hands
+  // the rest back to the system; a menu has no `openURL` to hand them to, so
+  // open here.
   if ADEDeepLinkURLParsing.isADELinkScheme(link.url.scheme) {
     _ = workOpenChipURL(link.url)
   } else {
-    UIApplication.shared.open(link.url)
+    workOpenWebLink(link.url)
   }
 }
 

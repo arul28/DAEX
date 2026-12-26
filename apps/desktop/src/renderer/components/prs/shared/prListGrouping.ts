@@ -56,7 +56,11 @@ function formatDayMonth(date: Date): string {
  * Recent periods get names people actually use; older ones get an explicit range or
  * month, because "5 weeks ago" is harder to place than "Jul 21 – 27".
  */
-export function prListGroupLabel(timestamp: number, now: number): { id: string; label: string } {
+export function prListGroupLabel(
+  timestamp: number,
+  now: number,
+  previous?: Pick<PrListGroupHeader, "id" | "label"> | null,
+): { id: string; label: string } {
   if (!timestamp) return { id: "unknown", label: "Undated" };
   const date = new Date(timestamp);
   const today = startOfDay(new Date(now));
@@ -76,16 +80,21 @@ export function prListGroupLabel(timestamp: number, now: number): { id: string; 
 
   // Within the same calendar year, an explicit week range stays scannable.
   if (itemWeek.getFullYear() === thisWeek.getFullYear()) {
+    // Adjacent rows usually share a period. Format its dates only once.
+    const id = `week-${itemWeek.toISOString().slice(0, 10)}`;
+    if (previous?.id === id) return previous;
     const weekEnd = new Date(itemWeek);
     weekEnd.setDate(weekEnd.getDate() + 6);
     return {
-      id: `week-${itemWeek.toISOString().slice(0, 10)}`,
+      id,
       label: `${formatDayMonth(itemWeek)} – ${formatDayMonth(weekEnd)}`,
     };
   }
 
+  const id = `month-${date.getFullYear()}-${date.getMonth() + 1}`;
+  if (previous?.id === id) return previous;
   return {
-    id: `month-${date.getFullYear()}-${date.getMonth() + 1}`,
+    id,
     label: date.toLocaleDateString(undefined, { month: "long", year: "numeric" }),
   };
 }
@@ -107,7 +116,7 @@ export function buildPrListRows(
   let current: PrListGroupHeader | null = null;
 
   for (const item of items) {
-    const { id, label } = prListGroupLabel(prListGroupTimestamp(item), now);
+    const { id, label } = prListGroupLabel(prListGroupTimestamp(item), now, current);
     if (!current || current.id !== id) {
       current = {
         kind: "header",

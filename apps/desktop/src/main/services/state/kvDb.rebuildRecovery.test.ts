@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
-import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
+import type { DatabaseSync as DatabaseSyncType, StatementSync as StatementSyncType } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { constrainSqliteMaxPages } from "../../../test/faultInjection";
 import {
@@ -13,11 +13,13 @@ import {
   recoverInterruptedTableRebuilds,
   type TableRebuildPlan,
 } from "./kvDb";
+import { sqliteErrorClass } from "./sqliteErrors";
 import { PR_SNAPSHOT_RETENTION_DAYS } from "./dbMaintenanceApi";
 
 const require = createRequire(import.meta.url);
-const { DatabaseSync } = require("node:sqlite") as {
+const { DatabaseSync, StatementSync } = require("node:sqlite") as {
   DatabaseSync: new (dbPath: string) => DatabaseSyncType;
+  StatementSync: { prototype: StatementSyncType };
 };
 
 type LogEntry = { event: string; fields: Record<string, unknown> };
@@ -386,6 +388,23 @@ describe("kvDb migration backup", () => {
     expect(classifySqliteOpenError(new Error("SQLITE_FULL: database or disk is full"), { path: null })).toBe("disk_full");
     expect(classifySqliteOpenError(new Error("database disk image is malformed"), { path: null })).toBe("db_integrity");
     expect(classifySqliteOpenError(new Error("surprise"), { path: null })).toBe("unknown");
+  });
+
+  it.each([
+    // node:sqlite words all three "disk I/O error"; only the number differs.
+    ["SHORT_READ", 522, "db_integrity", "sqlite_ioerr_short_read"],
+    ["DATA", 8202, "db_integrity", "sqlite_ioerr_data"],
+    ["READ", 266, "storage_io_failed", "sqlite_ioerr"],
+  ])("tells damaged data from an unplugged drive at open and in a query (SQLITE_IOERR_%s)", async (_name, errcode, code, errorClass) => {
+    const failure = Object.assign(new Error("disk I/O error"), { code: "ERR_SQLITE_ERROR", errcode });
+    expect(classifySqliteOpenError(failure, { path: null })).toBe(code);
+    expect(sqliteErrorClass(failure)).toBe(errorClass);
+
+    const db = await openKvDb(makeDbPath(), createLogger());
+    closeLater(db);
+    vi.spyOn(StatementSync.prototype, "get").mockImplementation(() => { throw failure; });
+    // A window gets only the message, so the damage has to be named there.
+    expect(() => db.get("select 1")).toThrow(code === "db_integrity" ? `(${errorClass}) [sql=select 1]` : "disk I/O error [sql=select 1]");
   });
 
   it("buckets unreadable-storage errnos apart from a damaged database", () => {

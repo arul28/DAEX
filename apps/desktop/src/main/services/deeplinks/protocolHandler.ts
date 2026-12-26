@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { app, BrowserWindow } from "electron";
+import { BRAND } from "../../../shared/brand";
 import { liveProjectWindows } from "../../projectWindows";
 import { pathsEqual } from "../shared/pathCompare";
 import { windowsRegCommand } from "../shared/processExecution";
@@ -18,6 +19,7 @@ import {
 import { ADE_DEEPLINK_SCHEME_SOURCE, ADE_DEEPLINK_SCHEMES } from "../../../shared/deeplinkSchemes";
 import { IPC } from "../../../shared/ipc";
 import type {
+  AppNavigationFailure,
   AppNavigationRequest,
   AppNavigationTarget,
 } from "../../../shared/types";
@@ -326,6 +328,8 @@ export function registerAdeProtocolHandler(options: {
    * otherwise exit without a word.
    */
   onLockLostWithoutForward?: () => void;
+  /** Shows a notice about a link from outside in a window. With none open yet, the caller holds it. */
+  showNotice?: (notice: AppNavigationFailure) => void;
   /**
    * True while an update install is pending (`pendingInstallUpdate` in the
    * global state, written just before the install quits the app). Read only
@@ -424,6 +428,10 @@ export function registerAdeProtocolHandler(options: {
   const pendingUrls: string[] = [];
   let ready = false;
 
+  const open = (url: string, source: string) => {
+    handleDeeplinkUrl(url, source, dispatch, log);
+    if (!parseDeeplink(url).ok && !BRING_FORWARD_LINK.test(url)) options.showNotice?.(UNREADABLE_LINK_NOTICE);
+  };
   const consume = (url: string, source: string) => {
     if (!url) return;
     if (!ready) {
@@ -431,7 +439,7 @@ export function registerAdeProtocolHandler(options: {
       log("deeplink.buffered", { url: deeplinkForLog(url), source });
       return;
     }
-    handleDeeplinkUrl(url, source, dispatch, log);
+    open(url, source);
   };
 
   // macOS: cold-start URL arrives via `open-url`. Hot-state URLs do too.
@@ -469,9 +477,7 @@ export function registerAdeProtocolHandler(options: {
   void app.whenReady().then(() => {
     ready = true;
     const buffered = pendingUrls.splice(0);
-    for (const url of buffered) {
-      handleDeeplinkUrl(url, "buffered", dispatch, log);
-    }
+    for (const url of buffered) open(url, "buffered");
     if (isBetaChannel) {
       void Promise.resolve()
         .then(() => (options.hasStableHandler ?? (() => hasStableProtocolHandler({ log })))())
@@ -503,6 +509,17 @@ const INVITE_LINK_CODE = new RegExp(`^(\\s*${ADE_DEEPLINK_SCHEME_SOURCE}(?:-beta
 function deeplinkForLog(rawUrl: string): string {
   return rawUrl.replace(INVITE_LINK_CODE, "$1<redacted>");
 }
+
+/** A web page's "Open DAEX" button (`daex://github/installed`, or no path at all): it names nothing to open. */
+const BRING_FORWARD_LINK = new RegExp(`^\\s*${ADE_DEEPLINK_SCHEME_SOURCE}(?:-beta)?:\\/*(?:github\\/|$)`, "i");
+
+/** A link from outside that can't be read says so in a window, as one clicked inside DAEX does. */
+const UNREADABLE_LINK_NOTICE: AppNavigationFailure = {
+  title: `${BRAND.NAME} can't read this link`,
+  message: `Ask for a new link, or update ${BRAND.NAME}.`,
+  detail: "",
+  expected: true,
+};
 
 /**
  * Parse + dispatch a single URL. Exposed so callers (e.g., `ade open` CLI

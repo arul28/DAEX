@@ -4,16 +4,21 @@ import { isKimiUserOrigin } from "../discoverKimi";
 /**
  * Kimi Code wire log (`~/.kimi-code/sessions/.../agents/main/wire.jsonl`, or
  * legacy `context.jsonl`). It accepts persisted `context.append_message` and
- * `turn_begin` rows, the streamed `{ message: { type, payload } }` protocol,
- * and OpenAI-style role messages. An empty result falls back to sampled text.
+ * `turn_begin` rows, `context.append_loop_event` rows (all of the agent's own
+ * output in the current format), the streamed `{ message: { type, payload } }`
+ * protocol, and OpenAI-style role messages. `context.undo` takes back the turns
+ * it names. An empty result falls back to sampled text.
  */
 export const kimiRecordsToEvents: JsonlConverter = (records, ctx) => {
   const sink = new EnvelopeSink(ctx.options);
   const toolNames = new Map<string, string>();
   let textBuffer = "";
   let thinkBuffer = "";
+  let bufferStep = "";
   let bufferKey = "";
   let bufferTimestamp = "";
+  // Where each prompt since the last compaction starts in `sink.out`, for undo.
+  let promptStarts: number[] = [];
   let lastCall: { id: string; name: string; args: string; timestamp: string } | null = null;
   const hasAppendUser = records.some((record) => (
     isRecord(record)
@@ -45,8 +50,60 @@ export const kimiRecordsToEvents: JsonlConverter = (records, ctx) => {
     if (appendedMessage) {
       flushCall();
       flushText();
-      if (str(appendedMessage.role) === "user" && !isKimiUserOrigin(appendedMessage)) return;
+      if (str(appendedMessage.role) === "user") {
+        if (!isKimiUserOrigin(appendedMessage)) return;
+        promptStarts.push(sink.out.length);
+      }
       openAiRow(sink, appendedMessage, key, timestamp, toolNames);
+      return;
+    }
+    if (record.type === "context.append_loop_event" && isRecord(record.event)) {
+      const event = record.event;
+      if (event.type === "content.part" && isRecord(event.part)) {
+        const step = `kimi:${str(event.stepUuid) ?? key}`;
+        if ((textBuffer || thinkBuffer) && bufferStep !== step) flushText();
+        if (!textBuffer && !thinkBuffer) {
+          bufferStep = step;
+          bufferKey = key;
+          bufferTimestamp = timestamp;
+        }
+        if (str(event.part.type) === "think") thinkBuffer += typeof event.part.think === "string" ? event.part.think : "";
+        else textBuffer += textOf(event.part);
+        return;
+      }
+      flushText();
+      const id = str(event.toolCallId) ?? `${key}:tool`;
+      if (event.type === "tool.call") {
+        const name = str(event.name) ?? "tool";
+        toolNames.set(id, name);
+        sink.toolCall(name, event.args ?? {}, timestamp, id);
+      } else if (event.type === "tool.result") {
+        const result = isRecord(event.result) ? event.result : {};
+        sink.toolResult(toolNames.get(id) ?? "tool", textOf(result.output) || (result.output ?? ""), timestamp, id, result.isError === true);
+      }
+      return;
+    }
+    if (record.type === "context.undo") {
+      flushCall();
+      flushText();
+      const count = typeof record.count === "number" ? record.count : 0;
+      const kept = Math.max(0, promptStarts.length - count);
+      if (count > 0 && kept < promptStarts.length) {
+        sink.out.length = promptStarts[kept]!;
+        promptStarts = promptStarts.slice(0, kept);
+      }
+      return;
+    }
+    if (record.type === "context.apply_compaction") {
+      flushCall();
+      flushText();
+      sink.compaction(timestamp, key, {
+        id: key,
+        preTokens: record.tokensBefore,
+        postTokens: record.tokensAfter,
+        summary: record.contextSummary ?? record.summary,
+      });
+      promptStarts = [];
       return;
     }
     if (record.type === "turn_begin") {

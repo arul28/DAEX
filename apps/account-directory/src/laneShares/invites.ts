@@ -1,7 +1,7 @@
 import { UNREADABLE_REQUEST_MESSAGE, fail, json } from "../cloud/http";
 import { sendLaneShareInviteEmail } from "../cloud/email";
 import { clerkUserIdsFor } from "../cloud/phoneBeta";
-import { boundedDisplayText } from "../displayText";
+import { boundedDisplayText } from "../../../worker-common/src/displayText";
 import { logLaneShare } from "../logging";
 import { utcDayKey } from "../sinkUtils";
 import {

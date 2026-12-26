@@ -547,15 +547,15 @@ private func workCuratedModelCatalogGroups() -> [WorkModelCatalogGroup] {
         key: "anthropic",
         displayName: "Anthropic",
         models: [
+          // Opus 5.6 has no Fast tier: it runs fast only on Google Cloud.
           WorkModelOption(
-            id: "claude-opus-5-5",
-            displayName: "Claude Opus 5.5",
+            id: "claude-opus-5-6",
+            displayName: "Claude Opus 5.6",
             tier: .flagship,
             tagline: "Agentic coding · 1M context",
             provider: "claude",
             reasoningEfforts: workClaudeCodeReasoningEfforts(),
-            defaultReasoningEffort: "medium",
-            serviceTiers: ["fast"]
+            defaultReasoningEffort: "medium"
           ),
           WorkModelOption(
             id: "claude-fable-5-2",
@@ -568,15 +568,14 @@ private func workCuratedModelCatalogGroups() -> [WorkModelCatalogGroup] {
             serviceTiers: ["fast"]
           ),
           WorkModelOption(
-            id: "claude-sonnet-5-5",
-            displayName: "Claude Sonnet 5.5",
+            id: "claude-sonnet-5-6",
+            displayName: "Claude Sonnet 5.6",
             tier: .balanced,
             tagline: "Balanced · 1M context",
             provider: "claude",
             reasoningEfforts: workClaudeCodeReasoningEfforts(),
-            defaultReasoningEffort: "high"
+            defaultReasoningEffort: "medium"
           ),
-          WorkModelOption(id: "claude-sonnet-5", displayName: "Claude Sonnet 5", tier: .balanced, tagline: "Balanced · 1M context", provider: "claude"),
           WorkModelOption(
             id: "claude-haiku-5-5",
             displayName: "Claude Haiku 5.5",
@@ -596,6 +595,26 @@ private func workCuratedModelCatalogGroups() -> [WorkModelCatalogGroup] {
             defaultReasoningEffort: "high",
             serviceTiers: ["fast"]
           ),
+          WorkModelOption(
+            id: "claude-opus-5-5",
+            displayName: "Claude Opus 5.5",
+            tier: .flagship,
+            tagline: "Previous Opus · 1M context",
+            provider: "claude",
+            reasoningEfforts: workClaudeCodeReasoningEfforts(),
+            defaultReasoningEffort: "medium",
+            serviceTiers: ["fast"]
+          ),
+          WorkModelOption(
+            id: "claude-sonnet-5-5",
+            displayName: "Claude Sonnet 5.5",
+            tier: .balanced,
+            tagline: "Previous Sonnet · 1M context",
+            provider: "claude",
+            reasoningEfforts: workClaudeCodeReasoningEfforts(),
+            defaultReasoningEffort: "high"
+          ),
+          WorkModelOption(id: "claude-sonnet-5", displayName: "Claude Sonnet 5", tier: .balanced, tagline: "Balanced · 1M context", provider: "claude"),
           WorkModelOption(
             id: "claude-opus-5",
             displayName: "Claude Opus 5",
@@ -1038,6 +1057,97 @@ func workModelCatalogGroups(cloudCatalog: CloudModelCatalog) -> [WorkModelCatalo
   return workModelCatalogGroups(availableModelsByProvider: byProvider, currentModelId: "", currentProvider: "")
 }
 
+/// The models to offer for a chat whose DAEX Cloud computer can't be asked: it
+/// is asleep, waking or deleted. The same rules as `mergeCloudRestingModels`
+/// in `apps/desktop/src/shared/cloudSavedModels.ts`. For each provider, and
+/// inside OpenCode for each of its own providers:
+///
+/// 1. The computer's saved list has rows: those.
+/// 2. It has none: DAEX Cloud's rows (`GET /cloud/models`).
+/// 3. The computer did not ask that provider, or its list was cut: both.
+/// 4. The account saved a key for that provider after the list: both.
+/// 5. The chat's own model is always there.
+///
+/// Never keep the result as the computer's list: it is not what the computer said.
+func workRestingCloudCatalog(
+  saved: CloudSavedModelsCompact?,
+  cloud: CloudModelCatalog?,
+  signIns: [CloudAccountSignIn],
+  currentModelId: String,
+  currentProvider: String
+) -> CloudModelCatalog {
+  let cloudProviders = cloud?.providers ?? []
+  let cloudModels = Dictionary(cloudProviders.flatMap(\.models).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+  // The phone's own table, for a model that DAEX Cloud does not list (alias-aware so `anthropic/claude-opus-5-6` matches `claude-opus-5-6`).
+  let curatedModels = workCuratedModelLookup(from: workCuratedModelCatalogGroups())
+
+  /// A model with the saved name and efforts, else what DAEX Cloud or this phone knows about it.
+  func row(id: String, displayName: String? = nil, reasoningTiers: [String]? = nil) -> CloudCatalogModel {
+    let listed = cloudModels[id]
+    let curated = workModelLookupKeys(id).compactMap { curatedModels[$0] }.first
+    let tiers = reasoningTiers ?? listed?.reasoningTiers ?? curated?.reasoningEfforts.map(\.effort) ?? []
+    let defaultEffort = listed?.defaultReasoningEffort ?? curated?.defaultReasoningEffort
+    return CloudCatalogModel(
+      id: id,
+      displayName: displayName ?? listed?.displayName ?? curated?.displayName
+        ?? workKnownModelDisplayName(id) ?? workPrettyModelNameFromId(id.removingPercentEncoding) ?? id,
+      reasoningTiers: tiers,
+      defaultReasoningEffort: defaultEffort.flatMap { tiers.contains($0) ? $0 : nil },
+      fast: listed?.fast ?? curated?.serviceTiers.contains("fast") ?? false,
+      free: listed?.free
+    )
+  }
+
+  func savedMayLackSome(_ provider: String) -> Bool {
+    guard let saved, !saved.truncated, saved.asked?.contains(provider) == true else { return true }
+    return signIns.contains { signIn in
+      signIn.saved && signIn.providers.contains(provider) && (signIn.savedAt ?? 0) > saved.savedAt
+    }
+  }
+
+  let savedByProvider = Dictionary(grouping: saved?.models ?? [], by: \.provider)
+  let listedKeys = cloudProviders.map(\.provider)
+  let providerKeys = listedKeys + savedByProvider.keys.filter { !listedKeys.contains($0) }.sorted()
+  var providers = providerKeys.map { key -> CloudCatalogProvider in
+    let listed = cloudProviders.first { $0.provider == key }
+    let own = savedByProvider[key] ?? []
+    let ownSources = Set(own.map(\.source))
+    let takesBoth = savedMayLackSome(key)
+    let added = (listed?.models ?? []).filter { model in
+      let source = key == "opencode" ? openCodeRegistryParts(model.id)?.source : nil
+      return takesBoth || !ownSources.contains(source)
+    }
+    let rows = own.map { row(id: $0.id, displayName: $0.displayName, reasoningTiers: $0.reasoningTiers) } + added
+    var seen = Set<String>()
+    return CloudCatalogProvider(
+      provider: key,
+      label: listed?.label ?? providerLabel(key),
+      remoteSignIn: listed?.remoteSignIn ?? "device",
+      defaultModelId: listed?.defaultModelId,
+      models: rows.filter { seen.insert($0.id).inserted }
+    )
+  }
+
+  let current = currentModelId.trimmingCharacters(in: .whitespacesAndNewlines)
+  if !current.isEmpty, !providers.contains(where: { $0.models.contains { $0.id == current } }) {
+    let key = workModelCatalogGroupKey(for: current, currentProvider: currentProvider)
+    let index = providers.firstIndex { $0.provider == key }
+    let listed = index.map { providers[$0] }
+    // An alias of a model that its provider lists is that model.
+    if listed?.models.contains(where: { workModelIdsEquivalent($0.id, current) }) != true {
+      let provider = CloudCatalogProvider(
+        provider: key,
+        label: listed?.label ?? providerLabel(key),
+        remoteSignIn: listed?.remoteSignIn ?? "device",
+        defaultModelId: listed?.defaultModelId,
+        models: [row(id: current)] + (listed?.models ?? [])
+      )
+      if let index { providers[index] = provider } else { providers.append(provider) }
+    }
+  }
+  return CloudModelCatalog(version: cloud?.version, providers: providers)
+}
+
 func workModelCatalogGroups(
   hostCatalog: AgentChatModelCatalog,
   currentModelId: String,
@@ -1307,9 +1417,13 @@ private func workModelLookupKeys(_ raw: String?) -> [String] {
 
 func workCanonicalClaudeRegistryId(for raw: String) -> String? {
   switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-  case "opus", "opus-5.5", "opus-5-5",
+  case "opus", "opus-5.6", "opus-5-6",
+       "claude-opus-5-6", "anthropic/claude-opus-5-6", "anthropic/claude-opus-5-6-api",
+       "opencode/anthropic/opus", "opencode/anthropic/claude-opus-5-6":
+    return "anthropic/claude-opus-5-6"
+  case "opus-5.5", "opus-5-5",
        "claude-opus-5-5", "anthropic/claude-opus-5-5", "anthropic/claude-opus-5-5-api",
-       "opencode/anthropic/opus", "opencode/anthropic/claude-opus-5-5":
+       "opencode/anthropic/claude-opus-5-5":
     return "anthropic/claude-opus-5-5"
   case "claude-fable-5-2", "anthropic/claude-fable-5-2", "anthropic/claude-fable-5-2-api",
        "opencode/anthropic/claude-fable-5-2":
@@ -1334,7 +1448,11 @@ func workCanonicalClaudeRegistryId(for raw: String) -> String? {
   case "opus[1m]", "opus-1m", "claude-opus-4-7-1m", "claude-opus-4-7[1m]", "anthropic/claude-opus-4-7-1m",
        "opus-4-6-1m", "claude-opus-4-6-1m", "claude-opus-4-6[1m]", "anthropic/claude-opus-4-6-1m":
     return "anthropic/claude-opus-5"
-  case "sonnet", "sonnet-5.5", "sonnet-5-5",
+  case "sonnet", "sonnet-5.6", "sonnet-5-6",
+       "claude-sonnet-5-6", "anthropic/claude-sonnet-5-6", "anthropic/claude-sonnet-5-6-api",
+       "opencode/anthropic/claude-sonnet-5-6":
+    return "anthropic/claude-sonnet-5-6"
+  case "sonnet-5.5", "sonnet-5-5",
        "claude-sonnet-5-5", "anthropic/claude-sonnet-5-5", "anthropic/claude-sonnet-5-5-api",
        "opencode/anthropic/claude-sonnet-5-5":
     return "anthropic/claude-sonnet-5-5"
@@ -1355,54 +1473,9 @@ func workCanonicalClaudeRegistryId(for raw: String) -> String? {
   }
 }
 
+/// The id Claude Code runs: the registry id without its `anthropic/` prefix.
 private func workClaudeRuntimeModelId(for raw: String) -> String? {
-  switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-  case "opus", "opus-5.5", "opus-5-5",
-       "claude-opus-5-5", "anthropic/claude-opus-5-5", "anthropic/claude-opus-5-5-api",
-       "opencode/anthropic/opus", "opencode/anthropic/claude-opus-5-5":
-    return "claude-opus-5-5"
-  case "claude-fable-5-2", "anthropic/claude-fable-5-2", "anthropic/claude-fable-5-2-api",
-       "opencode/anthropic/claude-fable-5-2":
-    return "claude-fable-5-2"
-  case "fable", "fable-5.1", "fable-5-1", "claude-fable-5-1", "anthropic/claude-fable-5-1",
-       "anthropic/claude-fable-5-1-api", "fable-5", "fable-5.0",
-       "claude-fable-5", "anthropic/claude-fable-5", "anthropic/claude-fable-5-api",
-       "opencode/anthropic/claude-fable-5-1", "opencode/anthropic/claude-fable-5":
-    return "claude-fable-5-1"
-  case "opus-5", "opus-5.0", "opus-5-0",
-       "claude-opus-5", "anthropic/claude-opus-5", "anthropic/claude-opus-5-api",
-       "opencode/anthropic/claude-opus-5":
-    return "claude-opus-5"
-  case "claude-opus-4-8", "anthropic/claude-opus-4-8", "anthropic/claude-opus-4-8-api",
-       "opus-4.8", "opus-4-8", "opus-4.8-1m", "opus-4.8[1m]", "opus-4-8-1m",
-       "claude-opus-4-8-1m", "claude-opus-4-8[1m]", "anthropic/claude-opus-4-8-1m",
-       "opencode/anthropic/claude-opus-4-8":
-    return "claude-opus-5"
-  case "claude-opus-4-7", "anthropic/claude-opus-4-7", "anthropic/claude-opus-4-7-api",
-       "opus-4.6", "opus-4-6", "claude-opus-4-6", "anthropic/claude-opus-4-6":
-    return "claude-opus-5"
-  case "opus[1m]", "opus-1m", "claude-opus-4-7-1m", "claude-opus-4-7[1m]", "anthropic/claude-opus-4-7-1m",
-       "opus-4-6-1m", "claude-opus-4-6-1m", "claude-opus-4-6[1m]", "anthropic/claude-opus-4-6-1m":
-    return "claude-opus-5"
-  case "sonnet", "sonnet-5.5", "sonnet-5-5",
-       "claude-sonnet-5-5", "anthropic/claude-sonnet-5-5", "anthropic/claude-sonnet-5-5-api",
-       "opencode/anthropic/claude-sonnet-5-5":
-    return "claude-sonnet-5-5"
-  case "claude-sonnet-5", "sonnet-5", "anthropic/claude-sonnet-5",
-       "claude-sonnet-4-6", "anthropic/claude-sonnet-4-6",
-       "opencode/anthropic/claude-sonnet-5":
-    return "claude-sonnet-5"
-  case "haiku", "haiku-5.5", "haiku-5-5",
-       "claude-haiku-5-5", "anthropic/claude-haiku-5-5", "anthropic/claude-haiku-5-5-api",
-       "opencode/anthropic/claude-haiku-5-5",
-       "haiku-4.5", "haiku-4-5", "claude-haiku-4-5", "claude-haiku-4-5-20251001",
-       "anthropic/claude-haiku-4-5", "anthropic/claude-haiku-4-5-api":
-    return "claude-haiku-5-5"
-  case "opencode/anthropic/claude-haiku-4-5":
-    return "claude-haiku-4-5"
-  default:
-    return nil
-  }
+  workCanonicalClaudeRegistryId(for: raw).map { String($0.dropFirst("anthropic/".count)) }
 }
 
 /// Unranked models follow preferred families and precede the previous Sol/Astra generation.
@@ -1549,9 +1622,13 @@ func workKnownModelDisplayName(_ raw: String?) -> String? {
     return "Muse Spark 1.3"
   case "muse/muse-spark-1.2", "muse-spark-1.2":
     return "Muse Spark 1.2"
-  case "opus", "opus-5.5", "opus-5-5",
+  case "opus", "opus-5.6", "opus-5-6",
+       "anthropic/claude-opus-5-6", "anthropic/claude-opus-5-6-api", "claude-opus-5-6",
+       "opencode/anthropic/opus", "opencode/anthropic/claude-opus-5-6":
+    return "Claude Opus 5.6"
+  case "opus-5.5", "opus-5-5",
        "anthropic/claude-opus-5-5", "anthropic/claude-opus-5-5-api", "claude-opus-5-5",
-       "opencode/anthropic/opus", "opencode/anthropic/claude-opus-5-5":
+       "opencode/anthropic/claude-opus-5-5":
     return "Claude Opus 5.5"
   case "claude-fable-5-2", "anthropic/claude-fable-5-2", "anthropic/claude-fable-5-2-api",
        "opencode/anthropic/claude-fable-5-2":
@@ -1576,7 +1653,11 @@ func workKnownModelDisplayName(_ raw: String?) -> String? {
   case "opus[1m]", "opus-1m", "anthropic/claude-opus-4-7-1m", "claude-opus-4-7-1m", "claude-opus-4-7[1m]",
        "opus-4-6-1m", "anthropic/claude-opus-4-6-1m", "claude-opus-4-6-1m", "claude-opus-4-6[1m]":
     return "Claude Opus 5"
-  case "sonnet", "sonnet-5.5", "sonnet-5-5",
+  case "sonnet", "sonnet-5.6", "sonnet-5-6",
+       "anthropic/claude-sonnet-5-6", "claude-sonnet-5-6",
+       "opencode/anthropic/claude-sonnet-5-6":
+    return "Claude Sonnet 5.6"
+  case "sonnet-5.5", "sonnet-5-5",
        "anthropic/claude-sonnet-5-5", "claude-sonnet-5-5",
        "opencode/anthropic/claude-sonnet-5-5":
     return "Claude Sonnet 5.5"

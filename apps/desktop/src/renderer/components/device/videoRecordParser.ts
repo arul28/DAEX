@@ -9,6 +9,7 @@
  */
 
 import {
+  VIDEO_RECORD_FLAG_HAS_META,
   VIDEO_RECORD_FLAG_KEYFRAME,
   VIDEO_RECORD_HEADER_BYTES,
   VIDEO_RECORD_MAGIC,
@@ -24,10 +25,20 @@ export type VideoConfigRecord = {
   annexB: boolean;
 };
 
+/** What a frame says about itself (header bytes 6 and 7), stamped as it was captured. */
+export type VideoFrameMeta = {
+  /** Clockwise quarter turns that stand the picture upright. */
+  quarterTurns: 0 | 1 | 2 | 3;
+  /** The panel it shows (1: the Duo's cover, 3: its inner screen). Null when the host did not say. */
+  screenId: number | null;
+};
+
 export type VideoAccessUnitRecord = {
   kind: "access-unit";
   keyframe: boolean;
   bytes: Uint8Array;
+  /** Absent from a host that does not stamp its frames. */
+  meta?: VideoFrameMeta;
   /**
    * Host sequence number when the transport carries one (the sync-socket Mac
    * Desktop pushes do; a loopback byte stream does not). It is what lets the
@@ -113,6 +124,12 @@ export function createVideoRecordParser(): {
             keyframe: (flags & VIDEO_RECORD_FLAG_KEYFRAME) !== 0,
             // Copy: the buffer below is re-sliced, and a decoder keeps the view.
             bytes: payload.slice(),
+            ...((flags & VIDEO_RECORD_FLAG_HAS_META) !== 0 ? {
+              meta: {
+                quarterTurns: (view.getUint8(6) & 0x03) as VideoFrameMeta["quarterTurns"],
+                screenId: view.getUint8(7) || null,
+              },
+            } : {}),
           });
         }
         offset = end;

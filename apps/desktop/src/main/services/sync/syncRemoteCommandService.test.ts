@@ -544,8 +544,7 @@ describe("createSyncRemoteCommandService", () => {
         laneType: "feature",
         worktreePath: "/repo/.ade/worktrees/lane-1",
       };
-      // `buildLaneEnvTeardown` builds a closure whenever the lane resolves an
-      // env-init config at all; this one has a compose stack to bring down.
+      // This one has a compose stack to bring down.
       const envInitConfig = {
         dependencies: ["npm install"],
         docker: { composePath: "docker-compose.yml" },
@@ -681,17 +680,16 @@ describe("createSyncRemoteCommandService", () => {
     });
   });
 
-  // ---------------------------------------------------------------
-  // execute: git commands
-  // ---------------------------------------------------------------
-
-  // ---------------------------------------------------------------
-  // execute: git commands (when gitService is not provided)
-  // ---------------------------------------------------------------
-
-  // ---------------------------------------------------------------
-  // execute: diff / file commands
-  // ---------------------------------------------------------------
+  it("rejects an invalid selection before staging or unstaging any part of it", async () => {
+    for (const action of ["git.stageAll", "git.unstageAll"]) {
+      await expect(service.execute(makePayload(action, {
+        laneId: "lane-1",
+        paths: ["valid.ts", " "],
+      }))).rejects.toThrow(/paths/);
+    }
+    expect(gitService.stageAll).not.toHaveBeenCalled();
+    expect(gitService.unstageAll).not.toHaveBeenCalled();
+  });
 
   // ---------------------------------------------------------------
   // execute: chat commands

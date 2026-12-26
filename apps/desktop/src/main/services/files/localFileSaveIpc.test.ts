@@ -1,17 +1,25 @@
+import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { IPC } from "../../../shared/ipc";
 
 const showSaveDialogMock = vi.fn();
 const showItemInFolderMock = vi.fn();
+const clipboardWriteMock = vi.fn();
 let downloadsDir = "";
 
 vi.mock("electron", () => ({
   app: { getPath: () => downloadsDir },
   BrowserWindow: { fromWebContents: () => null },
+  clipboard: { write: (...args: unknown[]) => clipboardWriteMock(...args) },
+  ClipboardItem: class {
+    constructor(readonly items: Record<string, string>) {}
+  },
+  nativeImage: {},
   dialog: { showSaveDialog: (...args: unknown[]) => showSaveDialogMock(...args) },
   shell: { showItemInFolder: (...args: unknown[]) => showItemInFolderMock(...args) },
 }));
@@ -33,6 +41,7 @@ describe("sanitizeLocalSaveFileName", () => {
     ["trailing.  ", "trailing"],
     ["CON.pdf", "_CON.pdf"],
     ["nul", "_nul"],
+    ["COM¹ .txt", "_COM¹ .txt"],
     ["...", "download"],
     ["", "download"],
   ])("sanitizes %j -> %j", (input, expected) => {
@@ -45,6 +54,15 @@ describe("registerLocalFileSaveIpc security & atomic save contract", () => {
   let handlers: Map<string, Handler>;
   let trustedIds: Set<number>;
 
+  const register = () => registerLocalFileSaveIpc({
+    ipcMain: {
+      handle: (channel: string, handler: Handler) => {
+        handlers.set(channel, handler);
+      },
+    } as never,
+    isTrustedSender: (event) => trustedIds.has((event as { sender: { id: number } }).sender.id),
+  });
+
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-local-save-test-"));
     downloadsDir = tmpDir;
@@ -52,15 +70,8 @@ describe("registerLocalFileSaveIpc security & atomic save contract", () => {
     trustedIds = new Set([101, 202]);
     showSaveDialogMock.mockReset();
     showItemInFolderMock.mockReset();
-
-    registerLocalFileSaveIpc({
-      ipcMain: {
-        handle: (channel: string, handler: Handler) => {
-          handlers.set(channel, handler);
-        },
-      } as never,
-      isTrustedSender: (event) => trustedIds.has((event as { sender: { id: number } }).sender.id),
-    });
+    clipboardWriteMock.mockReset().mockResolvedValue(undefined);
+    register();
   });
 
   afterEach(() => {
@@ -152,5 +163,89 @@ describe("registerLocalFileSaveIpc security & atomic save contract", () => {
       expect(fs.readdirSync(tmpDir)).toEqual([]);
     });
     expect(fs.existsSync(targetPath)).toBe(false);
+  });
+
+  describe("copying to the clipboard", () => {
+    const event = { sender: makeSender(101) };
+    const call = (channel: string, arg: unknown) => handlers.get(channel)!(event, arg);
+    const beginCopy = async (defaultFileName: string, text: string) => {
+      const begun = (await call(IPC.filesBeginLocalSave, { defaultFileName, clipboard: true })) as {
+        saveId: string;
+        filePath: string;
+      };
+      await call(IPC.filesWriteLocalSaveChunk, {
+        saveId: begun.saveId,
+        chunkBase64: Buffer.from(text).toString("base64"),
+      });
+      return begun;
+    };
+    const copiedPaths = () => clipboardWriteMock.mock.calls.map(
+      ([[item]]) => fileURLToPath((item as { items: Record<string, string> }).items["text/uri-list"]!),
+    );
+
+    it("puts the finished file on the clipboard from a private folder, without a dialog", async () => {
+      const begun = await beginCopy(`../${"é".repeat(190)} #1.pdf`, "hello");
+      expect(clipboardWriteMock).not.toHaveBeenCalled();
+
+      const finished = await call(IPC.filesFinishLocalSave, { saveId: begun.saveId });
+
+      expect(finished).toEqual({ path: begun.filePath, bytesWritten: 5 });
+      expect(showSaveDialogMock).not.toHaveBeenCalled();
+      expect(copiedPaths()).toEqual([begun.filePath]);
+      expect(fs.readFileSync(begun.filePath, "utf8")).toBe("hello");
+      expect(path.extname(begun.filePath)).toBe(".pdf");
+      expect(Buffer.byteLength(path.basename(begun.filePath))).toBeLessThanOrEqual(160);
+      const dir = path.dirname(begun.filePath);
+      expect(path.dirname(dir)).toBe(tmpDir);
+      if (process.platform === "win32") {
+        // One access entry: this user's.
+        expect(execFileSync("icacls.exe", [dir], { encoding: "utf8" }).match(/:\(/g)).toHaveLength(1);
+      } else {
+        expect(fs.statSync(dir).mode & 0o777).toBe(0o700);
+      }
+    });
+
+    it("never lets an older, slower copy replace a newer one", async () => {
+      const older = await beginCopy("older.txt", "older");
+      const newer = await beginCopy("download", "newer");
+      // The older copy finishes while the newer one is still being written to the clipboard.
+      let landNewer = () => {};
+      clipboardWriteMock.mockImplementationOnce(() => new Promise<void>((resolve) => { landNewer = resolve; }));
+      const newerDone = call(IPC.filesFinishLocalSave, { saveId: newer.saveId, clipboardFileName: "../newer.txt" });
+      await vi.waitFor(() => expect(clipboardWriteMock).toHaveBeenCalledTimes(1));
+      const olderDone = expect(call(IPC.filesFinishLocalSave, { saveId: older.saveId })).rejects.toThrow(/newer copy/);
+      landNewer();
+      await newerDone;
+      await olderDone;
+
+      expect(copiedPaths()).toEqual([path.join(path.dirname(newer.filePath), "newer.txt")]);
+      expect(fs.readdirSync(tmpDir)).toEqual([path.basename(path.dirname(newer.filePath))]);
+    });
+
+    it("leaves nothing behind when a copy is canceled or the clipboard refuses it", async () => {
+      const canceled = await beginCopy("canceled.txt", "x");
+      await call(IPC.filesAbortLocalSave, { saveId: canceled.saveId });
+
+      clipboardWriteMock.mockRejectedValueOnce(new Error("busy"));
+      const refused = await beginCopy("refused.txt", "x");
+      await expect(call(IPC.filesFinishLocalSave, { saveId: refused.saveId })).rejects.toThrow(/refused\.txt.*clipboard/);
+
+      expect(fs.readdirSync(tmpDir)).toEqual([]);
+    });
+
+    it("removes old copies at the next start and keeps recent ones and other folders", async () => {
+      const old = new Date(Date.now() - 25 * 60 * 60 * 1000);
+      for (const name of ["daex-copied-file-oldOne", "daex-copied-file-newOne", "daex-copied-file-not-ours"]) {
+        fs.mkdirSync(path.join(tmpDir, name));
+        fs.writeFileSync(path.join(tmpDir, name, "a.txt"), "x");
+        if (!name.endsWith("newOne")) fs.utimesSync(path.join(tmpDir, name), old, old);
+      }
+
+      register();
+
+      await vi.waitFor(() => {
+        expect(fs.readdirSync(tmpDir).sort()).toEqual(["daex-copied-file-newOne", "daex-copied-file-not-ours"]);
+      });
+    });
   });
 });

@@ -34,6 +34,7 @@ import type {
 import { ACCOUNT_SPEND_MAX_AGE_MS, ACCOUNT_SPEND_MAX_TURNS_PER_REPORT } from "../../../../../account-directory/src/cloud/contract";
 import { addSpend, emptySpendSums, roundUsd, turnSpendUsd, type SpendSums } from "../../../shared/spendCap";
 import type { AdeTurnUsageAmendment, AdeTurnUsageRecord } from "../../../shared/types/turnUsage";
+import { isRecord } from "../../../shared/guards";
 
 type Logger = {
   info: (event: string, meta?: Record<string, unknown>) => void;
@@ -165,10 +166,6 @@ function cloneSums(sums: AccountSpendSums | SpendSums | null | undefined): Spend
     estimated: sums.estimated,
     byProvider: Object.fromEntries(Object.entries(sums.byProvider).map(([provider, entry]) => [provider, { ...entry }])),
   };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 function readState(file: string, logger: SpendCapAccountDeps["logger"]): StateFile {

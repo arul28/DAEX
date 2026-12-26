@@ -238,6 +238,7 @@ struct WorkCollapsedCardRow: View {
   let systemImage: String
   let glyphTint: Color
   let summary: String
+  var summaryLineLimit = 1
   var chips: [WorkCollapsedStatusChip] = []
   let accessibilityText: String
   let onToggle: () -> Void
@@ -253,7 +254,7 @@ struct WorkCollapsedCardRow: View {
         Text(summary)
           .font(.footnote.weight(.medium))
           .foregroundStyle(ADEColor.textPrimary)
-          .lineLimit(1)
+          .lineLimit(summaryLineLimit)
           .truncationMode(.tail)
 
         Spacer(minLength: 6)

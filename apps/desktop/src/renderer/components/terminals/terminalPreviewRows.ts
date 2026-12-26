@@ -15,6 +15,11 @@ const ALTERNATE_SCREEN_SWITCH = /\x1b\[\?(?:1049|1047|47)[hl]/g;
 export function transcriptUsesAlternateScreen(transcript: string): boolean {
   return /\x1b\[\?(?:1049|1047|47)h/.test(transcript);
 }
+
+/** True when the transcript placed text by moving the cursor: its plain text runs words together. */
+export function transcriptMovesCursor(transcript: string): boolean {
+  return /\x1b\[[\d;]*[A-DGHdf]/.test(transcript);
+}
 /** The replay height when the original one is unknown. */
 const DEFAULT_PREVIEW_ROWS = 40;
 const MIN_PREVIEW_ROWS = 10;

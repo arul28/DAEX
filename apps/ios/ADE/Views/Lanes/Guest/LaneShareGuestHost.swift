@@ -156,7 +156,7 @@ private struct LaneShareGuestApprovalToast: View {
         .foregroundStyle(ADEColor.success)
         .symbolEffect(.bounce, value: arrived)
         .accessibilityHidden(true)
-      Text("\(banner.giverLabel) let you into \(banner.laneLabel)")
+      Text("\(StreamerMode.participant(banner.giverLabel)) let you into \(banner.laneLabel)")
         .font(.system(.footnote, design: .rounded).weight(.semibold))
         .foregroundStyle(ADEColor.textPrimary)
         .lineLimit(2)

@@ -15,6 +15,15 @@
   color: var(--adec-pill-fg);
 }
 .kit-btn.adecl-btn-sky:hover:not(:disabled) { background: color-mix(in srgb, var(--adec-600) 40%, transparent); }
+/* A move deletes the computer the lane is on: never the size change's blue. */
+.kit-btn.adecl-btn-move {
+  border-color: color-mix(in srgb, var(--kit-warn) 50%, transparent);
+  background: color-mix(in srgb, var(--kit-warn) 16%, transparent);
+  color: var(--kit-warn);
+}
+.kit-btn.adecl-btn-move:hover:not(:disabled) { background: color-mix(in srgb, var(--kit-warn) 26%, transparent); }
+/* The light theme's amber on its own tint is under 4.5:1. */
+[data-theme="light"] .kit-btn.adecl-btn-move { color: color-mix(in srgb, var(--kit-warn) 70%, #000); }
 
 /* Delete: the unpushed work, and the push button. */
 .adecl-delete-body { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; margin-top: 4px; }
@@ -35,6 +44,9 @@
 
 /* The tier-change card. */
 .adecl-tier { display: flex; flex-direction: column; gap: 10px; font-size: 12.5px; }
+/* In a dialog of its own the card's buttons are the dialog's: the room its action row has. */
+.adecl-tier-dialog { padding-bottom: 14px; }
+.adecl-tier-dialog .adecl-tier-actions { padding-top: 4px; }
 .adecl-tier-card {
   padding: 12px 14px 10px;
   border-radius: calc(var(--chat-radius-card, 16px) - 6px);
@@ -69,6 +81,8 @@
   border-radius: 8px;
   background: color-mix(in srgb, var(--color-fg, #f5f5f7) 3%, transparent);
 }
+/* The same facts in the question before a move, under its sentence. */
+.adecl-move-facts { margin-top: 8px; }
 .adecl-tier-facts dt { font-size: 11.5px; color: var(--kit-text-3); }
 .adecl-tier-facts dd { margin: 0; font-size: 12px; line-height: 1.45; color: var(--color-fg); }
 .adecl-tier-grow { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; color: var(--kit-text-2); }
@@ -167,7 +181,7 @@
 /* "Keep its chats to read later" in a cloud lane's delete. */
 .adecl-keep-chats { display: flex; align-items: flex-start; gap: 8px; margin-top: 10px; font-size: 12px; color: var(--color-fg); cursor: pointer; }
 .adecl-keep-chats input { margin-top: 2px; accent-color: var(--adec-400); }
-.adecl-keep-chats > span { display: flex; flex-direction: column; gap: 1px; }
+.adecl-keep-chats-words { display: flex; flex-direction: column; gap: 1px; }
 
 /* The change-size dialog uses the ADE Cloud page's size cards (B14-23). */
 .adecl-tier-cards { margin-bottom: 12px; }
@@ -266,3 +280,38 @@
 @media (prefers-reduced-motion: reduce) { .adecl-jobbar-caret { transition: none; } }
 :root[data-motion="reduced"] .adecl-jobbar-caret { transition: none; }
 .adecl-jobbar-steps { padding: 0 12px 6px; border-top: 1px solid var(--kit-rule); }
+
+/* What an idle delete keeps and what it doesn't (`cloudIdleDeleting.tsx`): a
+   label column and the facts, in the banner. Amber is on the time left only. */
+.ade-idle-when { color: var(--kit-warn); }
+.ade-idle-facts {
+  display: grid;
+  gap: 6px;
+  margin: 6px 0 3px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.ade-idle-fact {
+  display: grid;
+  grid-template-columns: 82px minmax(0, 1fr);
+  align-items: baseline;
+}
+.ade-idle-fact dt {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--kit-text-3);
+}
+.ade-idle-fact dt > span { display: inline-grid; color: var(--kit-text-3); }
+.ade-idle-fact[data-tone="ok"] dt > span { color: var(--kit-ok); }
+.ade-idle-fact[data-tone="warn"] dt > span { color: var(--kit-warn); }
+.ade-idle-fact dd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+  margin: 0;
+  color: var(--kit-text-2);
+}
+.ade-idle-fact dd .kit-tag { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }

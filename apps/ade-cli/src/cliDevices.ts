@@ -10,6 +10,7 @@ import {
   DEVICE_KINDS,
   DEVICE_KIND_COMMAND,
   DEVICE_KIND_NOUN,
+  cloudRunnerSpecFor,
   deviceIdMachineSource,
   deviceKindRunsOnPlatform,
   devicesSubcommand,
@@ -21,10 +22,35 @@ import {
   type ChatDeviceSources,
   type DeviceKind,
 } from "../../desktop/src/shared/types/deviceSources";
-import { isAdeCloudComputer, isAdeCloudMac } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
-import { CLOUD_MAC_NAME } from "../../desktop/src/shared/cloudMac";
-import { CLOUD_COMPUTER_LIST_BUDGET_MS, CLOUD_COMPUTER_LIST_REQUEST, cloudCanRunNote, cloudCanRunOf, cloudComputerKeysOf, flagNamesOutsideFreeText, wordIndexOutsideFreeText } from "./cliMachineTargeting";
+import {
+  adeCloudComputerOs,
+  cloudRunnerSameOsRefusal,
+  isAdeCloudComputer,
+  isAdeCloudMac,
+} from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { CLOUD_MAC_NAME, canBorrowCloudRunnerOs, type CloudComputerOs } from "../../desktop/src/shared/cloudMac";
+import { DEVICE_PICK_KINDS, isDevicePickKind } from "../../desktop/src/shared/devicePicks";
+import {
+  CLOUD_COMPUTER_LIST_BUDGET_MS,
+  CLOUD_COMPUTER_LIST_REQUEST,
+  cloudCanRunNote,
+  cloudCanRunOf,
+  cloudComputerKeysOf,
+  flagNamesOutsideFreeText,
+  formatMachinesRoster,
+  wordIndexOutsideFreeText,
+} from "./cliMachineTargeting";
 import { cloudPhoneAbilityLines } from "./cliCloudIphone";
+import { localScreenOwner, runShareScreen } from "./commands/shareScreen";
+import { resolveMachineAdeLayout } from "./services/projects/machineLayout";
+import {
+  buildMachineDesktopCapabilities,
+  cloudComputerHintsOf,
+  formatMachineCapabilitiesSection,
+  type CloudComputerHint,
+  type LocalShareScreenSnapshot,
+  type MachineDesktopCapabilitySummary,
+} from "./cliMachineCapabilities";
 import {
   CLI_COMMAND_ALIASES,
   CliToolError,
@@ -83,6 +109,8 @@ const MACHINE_READ_TIMEOUT_MS = 8_000;
  * that answers within it is not called away.
  */
 const MACHINE_PROJECTS_BUDGET_MS = 8_000;
+/** `daex devices ask`: reading every place, and the card's own wait. */
+const DEVICE_ASK_TIMEOUT_MS = 150_000;
 /** How long a device command waits for the chat's choice before it stops. */
 const CHOICE_READ_TIMEOUT_MS = 4_000;
 
@@ -281,13 +309,31 @@ export async function withChatDeviceChoice(parsed: ParsedCli): Promise<{ parsed:
   const choice = sources[kind];
   if (!choice) return asTyped;
   if (choice.kind === "cloud") {
-    // A saved `ios@cloud` from before: on a cloud Mac the command runs on the Mac itself.
-    if (isAdeCloudMac()) {
-      process.stderr.write(`· ${CLOUD_MAC_RUNS_ITS_OWN_SIMULATOR}\n`);
-      return asTyped;
+    if (kind === "ios" && choice.os !== "mac") {
+      // A saved `ios@cloud` from before: on a cloud Mac the command runs on the Mac itself.
+      if (isAdeCloudMac()) {
+        process.stderr.write(`· ${CLOUD_MAC_RUNS_ITS_OWN_SIMULATOR}\n`);
+        return asTyped;
+      }
+      process.stderr.write(`· ios@cloud (this chat's device: the ${BRAND.CLOUD_NAME} iPhone; daex devices use ios@here for this machine)\n`);
+      return { parsed, cloudIphone: true };
     }
-    process.stderr.write(`· ios@cloud (this chat's device: the ${BRAND.CLOUD_NAME} iPhone; daex devices use ios@here for this machine)\n`);
-    return { parsed, cloudIphone: true };
+    const os = choice.os ?? (kind === "ios" ? "mac" : "linux");
+    const size = os === "linux" ? (choice.size ?? (kind === "android" ? "large" : null)) : null;
+    const spec = os === "mac" ? "mac" : (size ? `linux, ${size}` : "linux");
+    process.stderr.write(`· ${kind}@cloud (this chat's ${BRAND.CLOUD_NAME} runner: ${spec}; daex devices use ${kind}@here for this machine)\n`);
+    const end = parsed.command.indexOf("--");
+    const command = end >= 0
+      ? [...parsed.command.slice(0, end), "--machine", "cloud", ...parsed.command.slice(end)]
+      : [...parsed.command, "--machine", "cloud"];
+    return {
+      parsed: {
+        ...parsed,
+        command,
+        options: { ...parsed.options, cloudRunner: { os, size } },
+      },
+      cloudIphone: false,
+    };
   }
   process.stderr.write(`· ${formatDeviceId({ kind, source: { kind: "machine", machine: deviceIdMachineSource({ name: choice.machineName, key: choice.machineKey }) } })} (this chat's device; daex devices use ${kind}@here for this machine)\n`);
   const end = parsed.command.indexOf("--");
@@ -304,6 +350,7 @@ type RosterMachine = {
   name: string;
   isThisMachine: boolean;
   online: boolean;
+  presence: string | null;
   platform: string | null;
   lastSeenAt: string | null;
   projects: JsonObject[] | null;
@@ -311,11 +358,21 @@ type RosterMachine = {
 };
 
 /**
- * `cloudKeys`: the account's DAEX Cloud computers, read only for `use` on a
- * cloud computer (null there when the read failed; an empty set otherwise).
+ * `cloudKeys`: the account's DAEX Cloud computers, read for both `list` (to
+ * keep per-lane cloud computers out of the device list) and `use` (to refuse
+ * targeting any cloud lane's computer); null when the read failed.
+ * `cloudHints`: per-machine cloud flags (`isCloudMac`), read from the same
+ * non-waking `cloud.call` list.
  * `cloudCanRun`: what the account can start on DAEX Cloud, read for the list.
  */
-type Roster = { machines: RosterMachine[]; note: string | null; cloudKeys: ReadonlySet<string> | null; cloudCanRun: string[] };
+type Roster = {
+  state: "ok" | "signed_out" | "unavailable";
+  machines: RosterMachine[];
+  note: string | null;
+  cloudKeys: ReadonlySet<string> | null;
+  cloudHints: ReadonlyMap<string, CloudComputerHint>;
+  cloudCanRun: string[];
+};
 
 /** The account's DAEX Cloud list answer, inside a budget; null when it did not answer. A read: it wakes nothing. */
 async function readCloudList(request: (method: string, params: JsonObject) => Promise<unknown>): Promise<unknown> {
@@ -331,6 +388,12 @@ function cloudKeysOrNull(answer: unknown): ReadonlySet<string> | null {
   return isRecord(body) && Array.isArray(body.machines) ? cloudComputerKeysOf(answer) : null;
 }
 
+/** Whether a machine is a DAEX Cloud computer, from the roster's own cloud list read. */
+function isCloudMachine(roster: Roster, machineKey: string): boolean {
+  const key = machineKey.toLowerCase();
+  return [...(roster.cloudKeys ?? [])].some((cloudKey) => cloudKey.toLowerCase() === key);
+}
+
 async function readRoster(options: GlobalOptions, purpose: "list" | "use"): Promise<Roster> {
   let client;
   try {
@@ -341,18 +404,20 @@ async function readRoster(options: GlobalOptions, purpose: "list" | "use"): Prom
   const live = client;
   try {
     const includeProjects = purpose === "list";
-    const keysWanted = purpose === "use" && isAdeCloudComputer();
     const [roster, cloudList] = await Promise.all([
       client.request("machines.list", includeProjects ? { includeProjects, projectsBudgetMs: MACHINE_PROJECTS_BUDGET_MS } : { includeProjects }).catch((error: unknown) => ({ state: "unavailable", message: errorText(error) })),
-      purpose === "list" || keysWanted ? readCloudList((method, params) => live.request(method, params)) : Promise.resolve(null),
+      readCloudList((method, params) => live.request(method, params)),
     ]);
-    const cloudKeys = keysWanted ? cloudKeysOrNull(cloudList) : new Set<string>();
+    const cloudKeys = cloudKeysOrNull(cloudList);
+    const cloudHints = cloudComputerHintsOf(cloudList);
     const cloudCanRun = cloudCanRunOf(cloudList);
     if (!isRecord(roster) || roster.state !== "ok") {
-      const state = isRecord(roster) ? asString(roster.state) : null;
+      const state = isRecord(roster) && roster.state === "signed_out" ? "signed_out" : "unavailable";
       return {
+        state,
         machines: [],
         cloudKeys,
+        cloudHints,
         cloudCanRun,
         note: state === "signed_out"
           ? `Not signed in to a ${BRAND.NAME} account here, so only this machine is listed (daex login).`
@@ -367,13 +432,14 @@ async function readRoster(options: GlobalOptions, purpose: "list" | "use"): Prom
         name: asString(machine.name) ?? key,
         isThisMachine: machine.isThisMachine === true,
         online: machine.online === true,
+        presence: asString(machine.presence),
         platform: asString(machine.platform),
         lastSeenAt: asString(machine.lastSeenAt),
         projects: Array.isArray(machine.projects) ? machine.projects.filter(isRecord) : null,
         note: asString(machine.note),
       }];
     });
-    return { machines, note: null, cloudKeys, cloudCanRun };
+    return { state: "ok", machines, note: null, cloudKeys, cloudHints, cloudCanRun };
   } finally {
     client.close();
   }
@@ -400,6 +466,8 @@ type DeviceEntry = {
   kind: DeviceKind;
   what: string;
   source: "here" | "machine" | "cloud";
+  /** For `ios@cloud`, distinguishes Cloud Mac runner (`"mac"`) from Cloud iPhone (`undefined`). */
+  runnerOs?: "linux" | "mac";
   machine: string;
   machineKey: string | null;
   state: string;
@@ -501,19 +569,39 @@ function deviceRow(
   }
   if (kind === "screen") {
     const platform = asString(status.platform) ?? where.platform;
+    const hostPlatform = remoteMachineHostPlatform(platform);
     const lease = isRecord(status.lease) ? status.lease : null;
     const linux = isRecord(status.linuxDesktop) ? status.linuxDesktop : null;
     const missing = linux && Array.isArray(linux.missing) ? linux.missing.filter((name) => typeof name === "string") : [];
+    const permissions = isRecord(status.permissions) ? status.permissions : null;
+    const seat = isRecord(status.seat) ? status.seat : null;
+    const driver = isRecord(status.driver) ? status.driver : null;
+    const driverState = asString(driver?.state);
+    const deniedMacPermissions = hostPlatform === "darwin" && permissions
+      ? [
+          permissions.screenRecording === "denied" ? "Screen Recording" : null,
+          permissions.accessibility === "denied" ? "Accessibility" : null,
+        ].filter((name): name is string => name !== null)
+      : [];
     const state = status.supported === false && !missing.length
       ? "can't run"
       : lease ? inUseBy(asString(lease.holderId), chat) : status.display ? "on" : "off";
+    const needs = missing.length
+      ? missingThere(where.here, "screen packages")
+      : status.supported === false
+        ? firstSentence(asString(status.unsupportedReason) ?? "not supported")
+        : deniedMacPermissions.length
+          ? `${deniedMacPermissions.join(" & ")} denied${where.here ? "" : " there"}`
+          : hostPlatform === "win32" && seat?.privateAvailable === false && asString(seat.privateUnavailable)
+            ? firstSentence(asString(seat.privateUnavailable)!)
+            : driverState === "crash_loop" || driverState === "protocol_error"
+              ? firstSentence(asString(driver?.message) ?? `desktop driver ${driverState}`)
+              : null;
     return {
       ...base,
-      what: desktopProductName(remoteMachineHostPlatform(platform)),
+      what: desktopProductName(hostPlatform),
       state,
-      needs: missing.length
-        ? missingThere(where.here, "screen packages")
-        : status.supported === false ? firstSentence(asString(status.unsupportedReason) ?? "not supported") : null,
+      needs,
     };
   }
   const session = isRecord(status.activeSession) ? status.activeSession : null;
@@ -553,18 +641,84 @@ async function readStatuses(kinds: readonly DeviceKind[], options: GlobalOptions
   return new Map(reads);
 }
 
-type DevicesList = { devices: DeviceRow[]; notes: string[]; chosen: ChatDeviceSources | null; cloudCanRun?: string[] };
+/**
+ * Local-only read of personal screen-sharing consent (`physical-screen.json`)
+ * and helper presence. Never prompts, never spawns a process, never reads
+ * personal screen contents.
+ */
+async function readLocalShareScreenStatus(fromChat: boolean): Promise<LocalShareScreenSnapshot | null> {
+  if ((process.platform !== "darwin" && process.platform !== "win32") || isAdeCloudMac()) return null;
+  try {
+    const result = await runShareScreen(
+      { action: "status", control: false, durationMs: null },
+      { adeDir: resolveMachineAdeLayout().adeDir, fromChat, signedInUserId: localScreenOwner },
+    );
+    return { supported: result.supported, sharing: result.sharing, expiresAt: result.expiresAt };
+  } catch {
+    return null;
+  }
+}
 
-async function listDevices(options: GlobalOptions, only: DeviceKind | null): Promise<DevicesList> {
+/** Selects the project on a peer machine that can answer lane-free status reads. */
+function resolveRemoteStatusTarget(
+  machine: RosterMachine,
+  localIdentity: string | null,
+): { ok: true; machineProject: string | null; repoMissing: boolean } | { ok: false; reason: string } {
+  if (!machine.online) {
+    return { ok: false, reason: `offline${machine.lastSeenAt ? ` (last seen ${new Date(machine.lastSeenAt).toLocaleString()})` : ""}` };
+  }
+  // Online on the account, but its brain did not name its projects within
+  // the roster's budget, or refused: its devices would not answer either,
+  // so it is one row now rather than a wait for each kind. The reason as
+  // the brain gave it (a sign-in or pairing refusal says so), not a guess.
+  if (!machine.projects && machine.note) {
+    return {
+      ok: false,
+      reason: /did not answer in time/i.test(machine.note)
+        ? "did not answer in time"
+        : `couldn't be read: ${firstSentence(machine.note)}`,
+    };
+  }
+  let machineProject: string | null = null;
+  let repoMissing = false;
+  if (machine.projects) {
+    const live = machine.projects.filter((project) => project.exists !== false);
+    const repo = localIdentity ? live.find((project) => asString(project.origin) === localIdentity) : undefined;
+    if (!repo) {
+      const latest = [...live].sort((a, b) => Number(b.lastOpenedAt ?? 0) - Number(a.lastOpenedAt ?? 0))[0];
+      const projectId = latest ? asString(latest.projectId) : null;
+      if (!projectId) return { ok: false, reason: `no project open in ${BRAND.NAME} there, so its devices can't be read` };
+      machineProject = projectId;
+      // With no origin here, nobody can tell whether the repository is there.
+      repoMissing = localIdentity != null;
+    }
+  }
+  return { ok: true, machineProject, repoMissing };
+}
+
+type DevicesList = {
+  devices: DeviceRow[];
+  machines?: MachineDesktopCapabilitySummary[];
+  notes: string[];
+  chosen: ChatDeviceSources | null;
+  cloudCanRun?: string[];
+};
+
+async function listDevices(options: GlobalOptions, only: DeviceKind | null, providedRoster?: Roster): Promise<DevicesList> {
   const chat = chatIdentity();
   const notes: string[] = [];
+  const includeCapabilities = only === null || only === "screen";
   const kindsFor = (platform: string | null) => DEVICE_KINDS.filter((kind) => (!only || kind === only) && deviceKindRunsOnPlatform(kind, platform));
   // Under ADE MCP the app picks the machine itself; the list is this machine's.
-  const roster: Roster = underRemoteMcp() ? { machines: [], note: null, cloudKeys: new Set<string>(), cloudCanRun: [] } : await readRoster(options, "list");
+  const roster: Roster = providedRoster ?? (underRemoteMcp()
+    ? { state: "ok", machines: [], note: null, cloudKeys: new Set<string>(), cloudHints: new Map(), cloudCanRun: [] }
+    : await readRoster(options, "list"));
   if (roster.note) notes.push(roster.note);
   const self = roster.machines.find((machine) => machine.isThisMachine) ?? null;
   const hereName = self?.name ?? os.hostname();
-  const others = roster.machines.filter((machine) => !machine.isThisMachine);
+  // Each DAEX Cloud lane's computer is private to that lane, never a borrowable device for another chat.
+  // Its brain refuses screen reads from here too, so it gets no capability summary either.
+  const others = roster.machines.filter((machine) => !machine.isThisMachine && !isCloudMachine(roster, machine.key));
   // A device id names a machine by its name; two machines with one name by
   // key. Counted over the whole roster, this machine too: `devices use`
   // matches a name against all of it.
@@ -579,57 +733,61 @@ async function listDevices(options: GlobalOptions, only: DeviceKind | null): Pro
     }
   })();
   const single = thisMachineOnly(options);
-  const choicePromise: Promise<ChatDeviceSources | null> = chat && !isAgentCliTerminal(chat)
+  const choicePromise: Promise<ChatDeviceSources | null> = !providedRoster && chat && !isAgentCliTerminal(chat)
     ? callChatDeviceAction(single, "getDeviceSources", {}, CHOICE_READ_TIMEOUT_MS).catch(() => null)
     : Promise.resolve(null);
 
-  const hereRows = (async (): Promise<DeviceRow[]> => {
+  const hereProbe = (async (): Promise<{ rows: DeviceRow[]; capability: MachineDesktopCapabilitySummary | null }> => {
     const kinds = kindsFor(process.platform);
     // A live brain only: a status read must never start an in-process one per kind.
-    const reads = await readStatuses(kinds, { ...single, requireSocket: true });
-    return kinds.map((kind) => deviceRow(kind, reads.get(kind)!, {
+    const [reads, localShareScreen] = await Promise.all([
+      readStatuses(kinds, { ...single, requireSocket: true }),
+      includeCapabilities ? readLocalShareScreenStatus(Boolean(chat)) : Promise.resolve(null),
+    ]);
+    const rows = kinds.map((kind) => deviceRow(kind, reads.get(kind)!, {
       here: true, machine: `${hereName} (here)`, machineKey: self?.key ?? null, idSource: "here", platform: process.platform,
     }, chat));
+    if (!includeCapabilities) return { rows, capability: null };
+    const selfHint = self?.key ? roster.cloudHints.get(self.key) : undefined;
+    const capability = buildMachineDesktopCapabilities({
+      machine: hereName,
+      machineKey: self?.key ?? null,
+      here: true,
+      online: true,
+      platform: process.platform,
+      cloud: isAdeCloudComputer() || Boolean(selfHint?.cloud),
+      cloudMacHint: isAdeCloudMac() || Boolean(selfHint?.isCloudMac),
+      screenStatus: reads.get("screen") ?? null,
+      localShareScreen,
+    });
+    return { rows, capability };
   })();
 
-  const machineRows = others.map(async (machine): Promise<DeviceRow[]> => {
-    const unavailable = (state: string): UnreadMachine[] => [{
-      id: null, kind: null, what: "-", source: "machine", machine: machine.name, machineKey: machine.key, state, needs: null,
-    }];
+  const machineProbes = others.map(async (machine): Promise<{ rows: DeviceRow[]; capability: MachineDesktopCapabilitySummary | null }> => {
+    const unavailable = (state: string): { rows: UnreadMachine[]; capability: MachineDesktopCapabilitySummary | null } => ({
+      rows: [{
+        id: null, kind: null, what: "-", source: "machine", machine: machine.name, machineKey: machine.key, state, needs: null,
+      }],
+      capability: includeCapabilities
+        ? buildMachineDesktopCapabilities({
+            machine: machine.name,
+            machineKey: machine.key,
+            here: false,
+            online: machine.online,
+            platform: machine.platform,
+            cloud: false,
+            screenStatus: { ok: false, error: state },
+          })
+        : null,
+    });
     const kinds = kindsFor(machine.platform);
-    if (!kinds.length) return [];
-    if (!machine.online) {
-      return unavailable(`offline${machine.lastSeenAt ? ` (last seen ${new Date(machine.lastSeenAt).toLocaleString()})` : ""}`);
-    }
-    // Online on the account, but its brain did not name its projects within
-    // the roster's budget, or refused: its devices would not answer either,
-    // so it is one row now rather than a wait for each kind. The reason as
-    // the brain gave it (a sign-in or pairing refusal says so), not a guess.
-    if (!machine.projects && machine.note) {
-      return unavailable(/did not answer in time/i.test(machine.note)
-        ? "did not answer in time"
-        : `couldn't be read: ${firstSentence(machine.note)}`);
-    }
-    // Which project there answers: this repository's checkout, else the one
-    // opened most recently (the devices are the machine's; your code is not).
-    let machineProject: string | null = null;
-    let repoMissing = false;
-    if (machine.projects) {
-      const live = machine.projects.filter((project) => project.exists !== false);
-      const repo = localIdentity ? live.find((project) => asString(project.origin) === localIdentity) : undefined;
-      if (!repo) {
-        const latest = [...live].sort((a, b) => Number(b.lastOpenedAt ?? 0) - Number(a.lastOpenedAt ?? 0))[0];
-        const projectId = latest ? asString(latest.projectId) : null;
-        if (!projectId) return unavailable(`no project open in ${BRAND.NAME} there, so its devices can't be read`);
-        machineProject = projectId;
-        // With no origin here, nobody can tell whether the repository is there.
-        repoMissing = localIdentity != null;
-      }
-    }
+    if (!kinds.length) return { rows: [], capability: null };
+    const target = resolveRemoteStatusTarget(machine, localIdentity);
+    if (!target.ok) return unavailable(target.reason);
     let reads: Map<DeviceKind, StatusRead>;
     try {
       reads = await withTimeout(
-        readStatuses(kinds, { ...single, machine: machine.key, machineProject, timeoutMs: MACHINE_READ_TIMEOUT_MS }),
+        readStatuses(kinds, { ...single, machine: machine.key, machineProject: target.machineProject, timeoutMs: MACHINE_READ_TIMEOUT_MS }),
         MACHINE_READ_TIMEOUT_MS + 2_000,
         machine.name,
       );
@@ -642,31 +800,88 @@ async function listDevices(options: GlobalOptions, only: DeviceKind | null): Pro
     if (failures.length === kinds.length && new Set(failures.map((read) => read.error)).size === 1) {
       return unavailable(`did not answer: ${firstSentence(failures[0]!.error)}`);
     }
-    return kinds.map((kind) => {
+    const rows = kinds.map((kind) => {
       const row = deviceRow(kind, reads.get(kind)!, {
         here: false, machine: machine.name, machineKey: machine.key, idSource: idSourceOf(machine), platform: machine.platform,
       }, chat);
-      if (repoMissing && row.state !== "can't run") {
-        row.needs = row.needs ? `${row.needs}; repository missing there: --clone` : "repository missing there: --clone";
+      if (target.repoMissing && row.state !== "can't run") {
+        const hint = "Repository missing there. Use --clone for its default Projects folder or --clone --clone-dir <path>.";
+        row.needs = row.needs ? row.needs + ". " + hint : hint;
       }
       return row;
     });
+    const capability = includeCapabilities
+      ? buildMachineDesktopCapabilities({
+          machine: machine.name,
+          machineKey: machine.key,
+          here: false,
+          online: machine.online,
+          platform: machine.platform,
+          cloud: false,
+          screenStatus: reads.get("screen") ?? null,
+        })
+      : null;
+    return { rows, capability };
   });
 
   // Under ADE MCP the list is this one machine's, so no ADE Cloud probe.
-  const cloud = underRemoteMcp() ? Promise.resolve({ rows: [], note: null }) : cloudIphoneRows(options, only);
-  const [{ rows: cloudRows, note: cloudNote }, [here, ...there]] = await Promise.all([cloud, Promise.all([hereRows, ...machineRows])]);
+  const cloud = providedRoster || underRemoteMcp() ? Promise.resolve({ rows: [], note: null }) : cloudIphoneRows(options, only);
+  const [{ rows: cloudRows, note: cloudNote }, [here, ...there]] = await Promise.all([cloud, Promise.all([hereProbe, ...machineProbes])]);
   if (cloudNote) notes.push(cloudNote);
+  const runnerCloudRows: DeviceEntry[] = [];
+  const hostCloudOs = adeCloudComputerOs();
+  const canBorrowLinux = canBorrowCloudRunnerOs("linux", hostCloudOs);
+  const canBorrowMac = roster.cloudCanRun.includes("Mac") && canBorrowCloudRunnerOs("mac", hostCloudOs);
+  if (!underRemoteMcp() && (canBorrowLinux || canBorrowMac) && (roster.cloudKeys !== null || roster.cloudCanRun.length > 0)) {
+    const addRunnerRow = (kind: DeviceKind, what: string, runnerOs?: CloudComputerOs): void => {
+      if (only && only !== kind) return;
+      const id = formatDeviceId({ kind, source: { kind: "cloud" } });
+      runnerCloudRows.push({
+        id: runnerOs === "mac" ? `${id} --os mac` : id,
+        kind,
+        what: `${BRAND.CLOUD_NAME} ${what}`,
+        source: "cloud",
+        ...(runnerOs ? { runnerOs } : {}),
+        machine: BRAND.CLOUD_NAME,
+        machineKey: null,
+        state: "on demand",
+        needs: null,
+      });
+    };
+    if (canBorrowLinux && canBorrowMac) {
+      addRunnerRow("app", "runner · App Control (Linux or Mac; --os/--size)");
+      addRunnerRow("screen", "runner · Screen (Linux Desktop or Mac; --os/--size)");
+    } else if (canBorrowMac) {
+      addRunnerRow("app", "Mac runner · App Control", "mac");
+      addRunnerRow("screen", "Mac runner · Screen", "mac");
+    } else {
+      addRunnerRow("app", "runner · App Control (Linux; --size)", "linux");
+      addRunnerRow("screen", "runner · Screen (Linux Desktop; --size)", "linux");
+    }
+    if (canBorrowLinux) addRunnerRow("android", "runner · Android emulator (Linux Large/X-Large)", "linux");
+    if (canBorrowMac) addRunnerRow("ios", "Mac runner · Xcode & iOS simulator", "mac");
+  }
   const chosen = await choicePromise;
-  const devices = [...here!, ...there.flat(), ...cloudRows].map((row) => {
+  const devices = [...here!.rows, ...there.flatMap((entry) => entry.rows), ...cloudRows, ...runnerCloudRows].map((row) => {
     const choice = row.kind ? chosen?.[row.kind] : undefined;
     const picked = row.kind != null && (choice
-      ? choice.kind === "cloud" ? row.source === "cloud" : row.machineKey === choice.machineKey && row.source === "machine"
+      ? choice.kind === "cloud"
+        ? row.source === "cloud" && (row.kind !== "ios" || (choice.os === "mac" ? row.runnerOs === "mac" : row.runnerOs !== "mac"))
+        : row.machineKey === choice.machineKey && row.source === "machine"
       : row.source === "here");
     // Marked only when the choice was read: an older brain keeps none.
     return chat && chosen && picked ? { ...row, chosen: true } : row;
   });
-  return { devices, notes, chosen, ...(roster.cloudCanRun.length ? { cloudCanRun: roster.cloudCanRun } : {}) };
+  const machines = includeCapabilities
+    ? [here!.capability, ...there.map((entry) => entry.capability)].filter((entry): entry is MachineDesktopCapabilitySummary => entry !== null)
+    : undefined;
+  return {
+    devices,
+    ...(machines ? { machines } : {}),
+    notes,
+    chosen,
+    ...(roster.cloudCanRun.length ? { cloudCanRun: roster.cloudCanRun } : {}),
+  };
 }
 
 function formatDevicesList(value: DevicesList): string {
@@ -681,6 +896,7 @@ function formatDevicesList(value: DevicesList): string {
     `${BRAND.NAME} devices\n(no devices)`,
     { fullColumns: ["id", "state"] },
   );
+  const capabilitySection = value.machines?.length ? `\n\n${formatMachineCapabilitiesSection(value.machines)}` : "";
   const footer = [
     ...value.notes,
     value.devices.some((row) => row.id !== null && row.chosen) ? "* this chat's device for that kind." : null,
@@ -691,7 +907,63 @@ function formatDevicesList(value: DevicesList): string {
     underRemoteMcp() ? MCP_DEVICE_HINT : "Pick one for this chat: daex devices use <id>. One command: --machine <name>.",
     ...cloudCanRunNote(value.cloudCanRun),
   ].filter(Boolean).join("\n");
-  return `${table}\n${footer}\n`;
+  return `${table}${capabilitySection}\n\n${footer}\n`;
+}
+
+/**
+ * `daex machines list --capabilities [--projects]`: read-only machine roster
+ * enriched with each machine's desktop viewing, input/control and streaming
+ * capabilities (distinguishing agent lane vs personal screen). Never prompts,
+ * wakes sleeping machines, starts screens, or exposes personal contents.
+ */
+export async function runMachinesCapabilitiesCommand(
+  options: GlobalOptions,
+  args: { includeProjects: boolean },
+): Promise<{ output: string; exitCode: number }> {
+  const roster: Roster = underRemoteMcp()
+    ? { state: "ok", machines: [], note: null, cloudKeys: new Set<string>(), cloudHints: new Map(), cloudCanRun: [] }
+    : await readRoster(options, "list");
+  const capabilities = (await listDevices(options, "screen", roster)).machines ?? [];
+  const capByKey = new Map(capabilities.map(cap => [cap.machineKey, cap]));
+  const rosterMachines = roster.machines.map((machine) => {
+    const isCloud = isCloudMachine(roster, machine.key);
+    return {
+      machineKey: machine.key,
+      name: machine.name,
+      isThisMachine: machine.isThisMachine,
+      online: machine.online,
+      presence: machine.presence ?? (machine.online ? "online" : "offline"),
+      platform: machine.platform,
+      lastSeenAt: machine.lastSeenAt,
+      ...(args.includeProjects && machine.projects ? { projects: machine.projects } : {}),
+      ...(machine.note ? { note: machine.note } : {}),
+      ...(isCloud ? { cloud: true } : {}),
+      capabilities: capByKey.get(machine.key) ?? null,
+      ...(isCloud && !machine.isThisMachine ? { capabilitiesNote: `private to its ${BRAND.CLOUD_NAME} lane, so its screen is not read` } : {}),
+    };
+  });
+  const payload: JsonObject = {
+    state: roster.state,
+    ...(roster.note ? { message: roster.note } : {}),
+    machines: rosterMachines,
+    capabilities,
+    ...(roster.cloudCanRun.length ? { cloudCanRun: roster.cloudCanRun } : {}),
+  };
+  if (!options.text) {
+    return { output: formatOutput(payload, options, undefined), exitCode: 0 };
+  }
+  const sections: string[] = [];
+  if (roster.state === "ok" && rosterMachines.length) {
+    sections.push(formatMachinesRoster({
+      state: "ok",
+      machines: rosterMachines,
+      ...(roster.cloudCanRun.length ? { cloudCanRun: roster.cloudCanRun } : {}),
+    }));
+  } else if (roster.note) {
+    sections.push(roster.note);
+  }
+  sections.push(formatMachineCapabilitiesSection(capabilities));
+  return { output: `${sections.filter(Boolean).join("\n\n")}\n`, exitCode: 0 };
 }
 
 /* ── the command ───────────────────────────────────────────────────────── */
@@ -709,30 +981,52 @@ function choiceChat(): { chat: string } | { refusal: string } {
   return isAgentCliTerminal(chat) ? { refusal: AGENT_CLI_KEEPS_NO_CHOICE } : { chat };
 }
 
-async function useDevice(options: GlobalOptions, typed: string): Promise<{ value: JsonObject; text: string }> {
+async function useDevice(
+  options: GlobalOptions,
+  typed: string,
+  cloudOpts: { os?: string | null; size?: string | null } = {},
+): Promise<{ value: JsonObject; text: string }> {
   const owner = choiceChat();
   if ("refusal" in owner) throw new CliUsageError(owner.refusal);
   if (!typed.trim()) throw new CliUsageError("daex devices use <kind>@<source>, e.g. daex devices use \"ios@MacBook Pro\" (daex devices --text lists them).");
   const parsed = parseDeviceId(typed);
   if (!parsed.ok) throw new CliUsageError(parsed.error);
   const { kind, source } = parsed.id;
+  if (source.kind !== "cloud" && (cloudOpts.os != null || cloudOpts.size != null)) {
+    throw new CliUsageError("--os and --size apply only to daex devices use <kind>@cloud.");
+  }
   const single = thisMachineOnly(options);
   if (source.kind === "cloud") {
     const id = formatDeviceId(parsed.id);
-    if (kind !== "ios") throw new CliToolError(`${BRAND.CLOUD_NAME} has no ${DEVICE_KIND_NOUN[kind]}; ${id} is not a device.`, { id });
-    if (isAdeCloudMac()) throw new CliToolError(CLOUD_MAC_RUNS_ITS_OWN_SIMULATOR, { id });
-    const status = await readCloudIphoneStatus(single);
-    if (!status.ok && isCloudPhoneMissingAnswer(status.error)) throw new CliToolError(ADE_CLOUD_IPHONE_NEEDS_UPDATE, { id });
-    if (!status.ok) throw new CliToolError(`The ${BRAND.CLOUD_NAME} iPhone couldn't be read (${firstSentence(status.error)}).`, { id });
-    if (status.access !== "on") throw new CliToolError(status.reason ?? ADE_CLOUD_IPHONE_UNAVAILABLE, { id });
-    const sources = await chatDeviceAction(single, "setDeviceSource", { kind, source: { kind: "cloud" } });
-    // It draws from the account's credits: its minutes left are the credits left at its rate.
-    const minutes = status.minutes ? ` Your credits left this period run it about ${status.minutes.left} more ${status.minutes.left === 1 ? "minute" : "minutes"}.` : "";
-    // What this cloud iPhone does beyond the basics: an agent learns it here, where it picked the phone.
-    const able = cloudPhoneAbilityLines(status, Boolean(status.phoneState && status.phoneState !== "ended")).trim().replace(/\n/g, " ");
-    const text = `This chat's iPhone is the ${BRAND.CLOUD_NAME} iPhone from now on: later simulator commands drive it with no other flag and spend your ${BRAND.CLOUD_NAME} credits while it runs.${minutes}${able ? ` ${able}` : ""} daex devices use ios@here brings it back.`;
-    // The JSON answer says it too: an agent reading JSON switched every later command without a word.
-    return { value: { ok: true, id, sources, note: text }, text };
+    const spec = cloudRunnerSpecFor(kind, cloudOpts.os, cloudOpts.size);
+    if (!spec.ok) throw new CliUsageError(spec.error);
+    if (spec.kind === "iphone") {
+      if (isAdeCloudMac()) throw new CliToolError(CLOUD_MAC_RUNS_ITS_OWN_SIMULATOR, { id });
+      const status = await readCloudIphoneStatus(single);
+      if (!status.ok && isCloudPhoneMissingAnswer(status.error)) throw new CliToolError(ADE_CLOUD_IPHONE_NEEDS_UPDATE, { id });
+      if (!status.ok) throw new CliToolError(`The ${BRAND.CLOUD_NAME} iPhone couldn't be read (${firstSentence(status.error)}).`, { id });
+      if (status.access !== "on") throw new CliToolError(status.reason ?? ADE_CLOUD_IPHONE_UNAVAILABLE, { id });
+      const sources = await chatDeviceAction(single, "setDeviceSource", { kind, source: { kind: "cloud" } });
+      const minutes = status.minutes ? ` Your credits left this period run it about ${status.minutes.left} more ${status.minutes.left === 1 ? "minute" : "minutes"}.` : "";
+      const able = cloudPhoneAbilityLines(status, Boolean(status.phoneState && status.phoneState !== "ended")).trim().replace(/\n/g, " ");
+      const text = `This chat's iPhone is the ${BRAND.CLOUD_NAME} iPhone from now on: later simulator commands drive it with no other flag and spend your ${BRAND.CLOUD_NAME} credits while it runs.${minutes}${able ? ` ${able}` : ""} daex devices use ios@here brings it back.`;
+      return { value: { ok: true, id, sources, note: text }, text };
+    }
+    const { os, size } = spec;
+    const refusal = cloudRunnerSameOsRefusal(os);
+    if (refusal) {
+      const orBorrow = kind === "app" || kind === "screen" ? `, or pass ${refusal.borrowOther}` : "";
+      throw new CliUsageError(`${refusal.sentence} Use ${BRAND.CLI} devices use ${kind}@here for this computer${orBorrow}.`);
+    }
+    const sources = await chatDeviceAction(single, "setDeviceSource", {
+      kind,
+      source: { kind: "cloud", os, ...(size ? { size } : {}) },
+    });
+    const command = DEVICE_KIND_COMMAND[kind];
+    const noun = DEVICE_KIND_NOUN[kind];
+    const specLabel = os === "mac" ? "Mac" : (size ? `Linux (${size})` : "Linux (default size)");
+    const text = `This chat's ${noun} now runs on a borrowed ${BRAND.CLOUD_NAME} runner (${specLabel}): later \`daex ${command}\` commands boot/wake it on demand, stream into this chat's Work tools pane, and spend ${BRAND.CLOUD_NAME} credits while awake. daex devices use ${kind}@here brings it back; daex cloud runner stop sleeps it.`;
+    return { value: { ok: true, id, os, size: size ?? null, sources, note: text }, text };
   }
   let target: RosterMachine | null = null;
   if (source.kind === "machine") {
@@ -740,13 +1034,19 @@ async function useDevice(options: GlobalOptions, typed: string): Promise<{ value
     if (!roster.machines.length) throw new CliUsageError(roster.note ?? `No machines on your ${BRAND.NAME} account answered.`);
     const machine = matchMachine(roster.machines, source.machine);
     if (!machine.isThisMachine) {
-      // A cloud chat uses its own computer or the person's own machines, never another DAEX Cloud computer.
-      if (roster.cloudKeys === null) {
+      // A DAEX Cloud lane's computer is private to that lane: never a device target
+      // for any chat (local or cloud). On a cloud computer, fail closed when the
+      // cloud computer list couldn't be read.
+      if (roster.cloudKeys === null && isAdeCloudComputer()) {
         throw new CliToolError(`Couldn't check whether ${machine.name} is a ${BRAND.CLOUD_NAME} computer, so the choice was not kept. Run it again.`, { machine: machine.key });
       }
       const key = machine.key.toLowerCase();
-      if ([...roster.cloudKeys].some((cloudKey) => cloudKey.toLowerCase() === key)) {
-        throw new CliUsageError(`${machine.name} is another ${BRAND.CLOUD_NAME} computer. A chat on ${BRAND.CLOUD_NAME} uses its own computer (daex devices use ${kind}@here) or one of your own machines.`);
+      if (roster.cloudKeys && [...roster.cloudKeys].some((cloudKey) => cloudKey.toLowerCase() === key)) {
+        throw new CliUsageError(
+          isAdeCloudComputer()
+            ? `${machine.name} is another ${BRAND.CLOUD_NAME} computer. A chat on ${BRAND.CLOUD_NAME} uses its own computer (daex devices use ${kind}@here) or one of your own machines.`
+            : `${machine.name} is a private ${BRAND.CLOUD_NAME} computer: it belongs to one lane, or to the chat that borrowed it. Pick one of your own machines, or daex devices use ${kind}@cloud for a computer of this chat's own.`,
+        );
       }
       target = machine;
     }
@@ -781,16 +1081,22 @@ async function currentDevices(options: GlobalOptions): Promise<{ value: JsonObje
     ["kind", "device", "since"],
     DEVICE_KINDS.map((kind) => {
       const choice = sources[kind];
-      const id = formatDeviceId({
+      const baseId = formatDeviceId({
         kind,
         source: !choice ? { kind: "here" } : choice.kind === "cloud" ? { kind: "cloud" } : { kind: "machine", machine: deviceIdMachineSource({ name: choice.machineName, key: choice.machineKey }) },
       });
+      const id = choice?.kind === "cloud" && (choice.os || choice.size)
+        ? `${baseId} (${[choice.os, choice.size].filter(Boolean).join(", ")})`
+        : baseId;
       return [kind, id, choice ? new Date(choice.chosenAt).toLocaleString() : ""];
     }),
     "This chat's devices",
   );
-  const cloudHint = isAdeCloudMac() ? "" : `, or ios@cloud for the ${BRAND.CLOUD_NAME} iPhone`;
-  return { value: { chat: owner.chat, sources }, text: `${table}\nChange one: daex devices use <kind>@<machine|here>${cloudHint}.\n` };
+  const hostCloudOs = adeCloudComputerOs();
+  let cloudHint = `<kind>@cloud [--os linux|mac] [--size <size>] for ${BRAND.CLOUD_NAME}`;
+  if (hostCloudOs === "mac") cloudHint = `<kind>@cloud [--size <size>] for a ${BRAND.CLOUD_NAME} Linux runner`;
+  if (hostCloudOs === "linux") cloudHint = `<kind>@cloud --os mac (or ios@cloud) for ${BRAND.CLOUD_NAME}`;
+  return { value: { chat: owner.chat, sources }, text: `${table}\nChange one: daex devices use <kind>@<machine|here>, or ${cloudHint}.\n` };
 }
 
 export async function runDevicesCommand(parsed: ParsedCli): Promise<{ output: string; exitCode: number }> {
@@ -799,20 +1105,40 @@ export async function runDevicesCommand(parsed: ParsedCli): Promise<{ output: st
     throw new CliUsageError("daex devices already lists every machine; leave out --machine.");
   }
   // Global flags are already out of the command here.
-  const { sub, first, rest, kind, otherFlags } = devicesSubcommand(parsed.command.slice(1));
+  const { sub, first, rest, kind, os, size, why, change, recommend, otherFlags } = devicesSubcommand(parsed.command.slice(1));
   if (otherFlags.length) throw new CliUsageError(`daex devices does not take ${otherFlags[0]}. daex devices --help shows its options.`);
   const print = (value: unknown, text: string) => (options.text ? `${text.endsWith("\n") ? text : `${text}\n`}` : formatOutput(value, options, undefined));
+  // Before any command runs: `use` changes the chat's choice.
+  if (sub !== "ask" && (change || why != null || recommend != null)) throw new CliUsageError("--change, --why and --recommend apply only to daex devices ask <kind>.");
   if (sub === "use") {
     if (kind) throw new CliUsageError("daex devices use takes one device id, e.g. daex devices use android@here.");
-    const result = await useDevice(options, rest.join(" "));
+    const result = await useDevice(options, rest.join(" "), { os, size });
     return { output: print(result.value, result.text), exitCode: 0 };
   }
+  if (sub === "ask") {
+    const work = (rest[0] ?? kind ?? "").trim().toLowerCase();
+    if (!isDevicePickKind(work) || rest.length > 1) throw new CliUsageError(`daex devices ask takes one kind: ${DEVICE_PICK_KINDS.join(", ")}.`);
+    const chat = chatIdentity();
+    if (!chat) throw new CliUsageError("daex devices ask asks a chat's person, and this terminal has no chat. Name the machine on each command instead: --machine <name>.");
+    const plan: CliPlan & { kind: "execute" } = {
+      kind: "execute",
+      label: "devices ask",
+      steps: [actionStep("result", "chat", "askDevicePick", { sessionId: chat, kind: work, ...(change ? { change } : {}), ...(why?.trim() ? { why: why.trim() } : {}), ...(recommend?.trim() ? { recommend: recommend.trim() } : {}) })],
+      needsLiveRuntime: "a card in this chat",
+      shapeResult: (values) => values.result,
+    };
+    const value = unwrapActionEnvelope(await executePlan(plan, { ...thisMachineOnly(options), timeoutMs: Math.max(options.timeoutMs, DEVICE_ASK_TIMEOUT_MS) }));
+    const answer = isRecord(value) ? value : {};
+    // As `daex apple plan --ask`: 3 while nobody answered, never a refusal.
+    return { output: print(value, asString(answer.message) ?? "No answer."), exitCode: answer.state === "waiting" || answer.state === "closed" ? 3 : 0 };
+  }
+  if (os != null || size != null) throw new CliUsageError("--os and --size apply only to daex devices use <kind>@cloud.");
   if (sub === "current") {
     const result = await currentDevices(options);
     return { output: print(result.value, result.text), exitCode: 0 };
   }
   if (sub === null || rest.length) {
-    throw new CliUsageError(`daex devices: unknown command "${sub === null ? first : rest[0]}". Use daex devices [--kind <kind>], use <id> or current.`);
+    throw new CliUsageError(`daex devices: unknown command "${sub === null ? first : rest[0]}". Use daex devices [--kind <kind>], use <id>, ask <kind> or current.`);
   }
   const only = kind == null ? null : kind.trim().toLowerCase();
   if (only !== null && !isDeviceKind(only)) {

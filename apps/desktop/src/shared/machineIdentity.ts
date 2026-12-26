@@ -26,6 +26,9 @@ export const THIS_MACHINE_ID = "this-mac";
 /** Absolute display name for the machine ADE itself is running on. */
 export const THIS_MACHINE_NAME = "This computer";
 
+/** What a computer of the account is called while its name is not known. */
+export const UNNAMED_MACHINE_NAME = "Another computer";
+
 /** True when an id refers to the machine ADE is running on. */
 export function isThisMachineId(machineId: string | null | undefined): boolean {
   return machineId === THIS_MACHINE_ID;

@@ -15,7 +15,7 @@ import { LaneShareRightsPanel, LaneShareRiskSummary } from "./LaneShareRightsPan
 import { confirmHighRiskShare, useLaneShareDefaults } from "./laneShareDefaults";
 import { useLaneShareDefaultModels } from "./laneShareDefaultModels";
 import { laneShareProblem, laneShareRightsPreset, sameLaneShareRights, withLaneSharePreset } from "./laneShareModel";
-import { LaneShareAvatar, laneSharePerson, laneSharePresenceText, laneSharePresetOf, laneShareRoleOf } from "./laneShareIdentity";
+import { LaneShareAvatar, requireVisibleRecipient, laneSharePerson, laneSharePresenceText, laneSharePresetOf, laneShareRoleOf } from "./laneShareIdentity";
 import { LaneSharePrimaryWarning, laneShareStartsAgentWork } from "./laneShareUi";
 import { LaneShareReveal, LaneShareRoleSeg } from "./laneShareRoleSeg";
 
@@ -71,6 +71,7 @@ export function LaneShareCustomPane({
   }, [laneId, pinKey]);
 
   const save = async () => {
+    if (!requireVisibleRecipient(person.name)) return;
     const next = forHost({ ...rights, limits: { ...rights.limits, endsAt } });
     const level = laneShareRiskLevel(next).level;
     const wasHigh = entry.rights ? laneShareRiskLevel(entry.rights).level === "high" : false;

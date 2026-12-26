@@ -1,5 +1,9 @@
 import SwiftUI
 
+extension LaneShareGuestStore {
+  var visibleOwnerName: String { StreamerMode.participant(activeOwnerName) }
+}
+
 // A shared lane, open on the guest's phone (`4A`). Mirrors desktop
 // `LaneShareGuestPage.tsx`: the owner's chat with the composer the guest's
 // rights allow (read-only, drafts for the owner, or turns with the owner's
@@ -101,7 +105,7 @@ struct LaneShareGuestScreen: View {
       Button("Leave", role: .destructive) { Task { await leave() } }
       Button("Cancel", role: .cancel) {}
     } message: {
-      Text("You'll lose access until \(store.activeOwnerName) shares it again.")
+      Text("You'll lose access until \(store.visibleOwnerName) shares it again.")
     }
   }
 
@@ -180,7 +184,7 @@ struct LaneShareGuestScreen: View {
     } label: {
       HStack(spacing: 6) {
         LaneSharePresenceDot(live: ownerHere, tone: ownerHere ? nil : tone, size: 6)
-        Text(store.activeOwnerName)
+        Text(store.visibleOwnerName)
           .font(.system(size: 11.5, weight: .semibold))
           .foregroundStyle(ADEColor.textPrimary)
         Text(role?.title ?? store.activeEntry?.accessTitle ?? "Shared")
@@ -197,7 +201,7 @@ struct LaneShareGuestScreen: View {
       .contentShape(Capsule())
     }
     .buttonStyle(.plain)
-    .accessibilityLabel("\(store.activeOwnerName), \(role?.title ?? "shared access"). \(live ? (store.ownerPresence ? "Owner here" : "Connected") : "Not connected")")
+    .accessibilityLabel("\(store.visibleOwnerName), \(role?.title ?? "shared access"). \(live ? (store.ownerPresence ? "Owner here" : "Connected") : "Not connected")")
     .accessibilityHint("Shows your access")
   }
 
@@ -220,7 +224,7 @@ struct LaneShareGuestScreen: View {
         LaneShareGuestStateCard(
           symbol: "envelope.open",
           tint: ADEColor.accent,
-          title: "\(entry.ownerDisplayName) invited you",
+          title: "\(StreamerMode.participant(entry.ownerDisplayName)) invited you",
           message: "Accept to open \(entry.laneDisplayName)."
         ) {
           Button("Accept & open") {
@@ -248,7 +252,7 @@ struct LaneShareGuestScreen: View {
       LaneShareGuestStateCard(
         symbol: "pause.circle.fill",
         tint: ADEColor.warning,
-        title: "Paused by \(store.activeOwnerName)",
+        title: "Paused by \(store.visibleOwnerName)",
         message: "You'll reconnect when they resume sharing."
       ) {
         Button("Reconnect") { store.reconnectActiveLane() }
@@ -261,7 +265,7 @@ struct LaneShareGuestScreen: View {
         symbol: "hand.raised.fill",
         tint: ADEColor.textMuted,
         title: "Share ended",
-        message: problemMessage ?? "\(store.activeOwnerName) stopped sharing \(store.activeLaneName)."
+        message: problemMessage ?? "\(store.visibleOwnerName) stopped sharing \(store.activeLaneName)."
       ) {
         Button("Close") { close() }
           .buttonStyle(LaneShareTactileButtonStyle(prominent: true, wide: true))
@@ -295,12 +299,12 @@ struct LaneShareGuestScreen: View {
         .frame(width: 56, height: 56)
         .background(Circle().fill(ADEColor.accent.opacity(0.11)))
         .accessibilityHidden(true)
-      Text("Connecting to \(store.activeOwnerName)'s computer…")
+      Text("Connecting to \(store.visibleOwnerName)'s computer…")
         .font(.system(size: 15, weight: .medium))
         .foregroundStyle(ADEColor.textPrimary)
         .multilineTextAlignment(.center)
       if case .retrying(_, _, let message) = store.connectionState {
-        Text(message)
+        Text(StreamerMode.notice(message))
           .font(.system(size: 13))
           .foregroundStyle(ADEColor.textSecondary)
           .multilineTextAlignment(.center)
@@ -343,7 +347,7 @@ private struct LaneShareGuestStateCard<Actions: View>: View {
           .tracking(-0.3)
           .foregroundStyle(ADEColor.textPrimary)
           .multilineTextAlignment(.center)
-        Text(message)
+        Text(StreamerMode.notice(message))
           .font(.system(size: 14))
           .foregroundStyle(ADEColor.textSecondary)
           .multilineTextAlignment(.center)
@@ -372,7 +376,7 @@ private struct LaneShareGuestWakeCard: View {
     LaneShareGuestStateCard(
       symbol: "moon.zzz.fill",
       tint: ADEColor.purpleAccent,
-      title: "\(store.activeOwnerName)'s computer is asleep",
+      title: "\(store.visibleOwnerName)'s computer is asleep",
       message: store.wakeResponse?.message ?? hostMessage ?? "You'll connect once it wakes up.",
       breathes: true
     ) {
@@ -412,7 +416,7 @@ private struct LaneShareGuestWakeCard: View {
         ADEHaptics.success()
       case .asked:
         ADEHaptics.success()
-        toast = ADEToastMessage(text: "Asked \(store.activeOwnerName) to wake computer", kind: .info)
+        toast = ADEToastMessage(text: "Asked \(store.visibleOwnerName) to wake computer", kind: .info)
       case .notCloud, .refused:
         ADEHaptics.warning()
       }

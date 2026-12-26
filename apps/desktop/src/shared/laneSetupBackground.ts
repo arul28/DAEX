@@ -21,6 +21,12 @@ export type LaneBackgroundSetupSummary = {
 
 const FINISHED = new Set<LaneEnvInitStep["status"]>(["completed", "failed", "skipped"]);
 
+/** The step a finished setup failed at, in words. Null also when none failed: its lane is being deleted or archived, which stops the setup. */
+export function laneSetupFailure(progress: Pick<LaneEnvInitProgress, "overallStatus" | "steps">): string | null {
+  const step = progress.overallStatus === "failed" ? progress.steps.find((entry) => entry.status === "failed") : undefined;
+  return step ? `${step.label}: ${step.error ?? "failed"}` : null;
+}
+
 export function backgroundSetupSteps(steps: readonly LaneEnvInitStep[] | null | undefined): LaneEnvInitStep[] {
   return (steps ?? []).filter((step) => step.phase === "background");
 }

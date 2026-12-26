@@ -3,6 +3,7 @@ import { adeCloudBinding } from "../../../shared/adeCloud/binding";
 import { CLOUD_CONNECT_GITHUB_TITLE } from "../../../shared/adeCloud";
 import { BRAND } from "../../../shared/brand";
 import { githubRepoOf } from "../../../shared/cloudLaneLaunch";
+import { isDaexHostedRemote } from "../../../shared/codeHost";
 import { extractError } from "../../lib/format";
 import { noteAccountProjectChange } from "../../state/accountProjectListClient";
 import { AdeCloudTray } from "../chat/AdeCloudComposerParts";
@@ -19,6 +20,8 @@ import { homePickKey, sameProjectRow, type HomeExecutionPick, type HomePickerSel
 
 /** Run on's DAEX Cloud row for a project that has no cloud pick yet (not on the account, or not on GitHub). */
 export const HOME_CLOUD_OPTION_ID = "home-cloud";
+/** Run on's local computer row when creating a new project on Desktop. */
+export const HOME_NEW_LOCAL_OPTION_ID = "home-new-local";
 
 /** The Run-on choice, for one project. */
 export type HomeMachineChoice = { project: string; key: string };
@@ -30,19 +33,27 @@ export type HomeMachineChoice = { project: string; key: string };
  * runs there; one not on GitHub picks the row and is offered Publish.
  */
 export function useHomeCloudTarget(args: {
+  webMode: boolean;
   selected: HomePickerSelection | null;
   picks: HomeExecutionPick[];
   machine: HomeMachineChoice | null;
   setMachine: (next: HomeMachineChoice) => void;
 }) {
-  const { selected, picks, machine, setMachine } = args;
+  const { webMode, selected, picks, machine, setMachine } = args;
   const cloudPickOfProject = picks.find((candidate) => candidate.kind === "cloud") ?? null;
   const projectOrigin = selected?.kind === "project"
     ? selected.row.rp.gitOriginUrl ?? selected.row.rp.remote?.gitOriginUrl ?? null
     : null;
   const projectOnGithub = githubRepoOf(projectOrigin) != null;
+  const projectOnDaex = isDaexHostedRemote(projectOrigin);
+  const isNewProject = selected?.kind === "new";
+  // A new project runs on this computer unless DAEX Cloud is picked. The
+  // browser has no computer to create it on, so there DAEX Cloud is the only place.
+  const newProjectRunsOnCloud = isNewProject
+    && (webMode || (!selected.keepLocalOnly && machine?.project === selected.id && machine.key === HOME_CLOUD_OPTION_ID));
   const syntheticCloudChosen = selected != null
     && selected.kind !== "personal"
+    && !isNewProject
     && !cloudPickOfProject
     && machine?.project === selected.id
     && machine.key === HOME_CLOUD_OPTION_ID;
@@ -111,18 +122,21 @@ export function useHomeCloudTarget(args: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [addAttempt, projectOnGithub, projectOrigin, selectedId, syntheticCloudChosen]);
 
-  const pick = syntheticCloudChosen
-    ? accountCloudForSelection?.pick ?? undefined
-    : machine && machine.project === selected?.id
-      ? picks.find((candidate) => homePickKey(candidate) === machine.key)
-      : picks[0];
+  const pick = isNewProject
+    ? undefined
+    : syntheticCloudChosen
+      ? accountCloudForSelection?.pick ?? undefined
+      : machine && machine.project === selected?.id
+        ? picks.find((candidate) => homePickKey(candidate) === machine.key)
+        : picks[0];
   return {
     cloudPickOfProject,
     projectOrigin,
     projectOnGithub,
+    projectOnDaex,
     syntheticCloudChosen,
     pick,
-    isCloudTarget: pick?.kind === "cloud" || syntheticCloudChosen,
+    isCloudTarget: pick?.kind === "cloud" || syntheticCloudChosen || newProjectRunsOnCloud,
     accountAddError: accountCloudForSelection?.error ?? null,
     retryAccountAdd: () => setAddAttempt((count) => count + 1),
   };
@@ -189,8 +203,10 @@ function trayNotice(tone: AdeCloudTrayNotice["tone"], message: string, short: st
  */
 export function homeCloudGate(input: {
   isCloudTarget: boolean;
+  isNewProject?: boolean;
   syntheticCloudChosen: boolean;
   projectOnGithub: boolean;
+  projectOnDaex?: boolean;
   hasPick: boolean;
   githubHold: boolean;
   githubNeedsConnect: boolean;
@@ -198,14 +214,26 @@ export function homeCloudGate(input: {
   accountAddError: string | null;
 }): HomeCloudGate | null {
   if (!input.isCloudTarget) return null;
-  if (input.syntheticCloudChosen && !input.projectOnGithub) {
+  if (input.isNewProject) {
+    // New private-sync projects run on DAEX Cloud without GitHub; only a real server hold blocks.
+    if (input.githubHold) {
+      return { kind: "connect", blocked: CLOUD_CONNECT_GITHUB_TITLE };
+    }
+    return null;
+  }
+  if (input.syntheticCloudChosen && !input.projectOnGithub && !input.projectOnDaex) {
     return {
       kind: "notice",
-      notice: trayNotice("blocked", `${BRAND.CLOUD_NAME} gets your code from GitHub.`, "Publish to GitHub first.", ["publish"]),
-      blocked: `${BRAND.CLOUD_NAME} gets your code from GitHub. Publish this project first.`,
+      notice: trayNotice(
+        "blocked",
+        `Publish this local project to GitHub to run it on ${BRAND.CLOUD_NAME}.`,
+        "Publish to GitHub to use Cloud.",
+        ["publish"],
+      ),
+      blocked: `Publish this local project to GitHub to run it on ${BRAND.CLOUD_NAME}.`,
     };
   }
-  if (input.githubHold || input.githubNeedsConnect) {
+  if (input.githubHold || (input.githubNeedsConnect && !input.projectOnDaex)) {
     return { kind: "connect", blocked: input.githubHold ? CLOUD_CONNECT_GITHUB_TITLE : null };
   }
   if (input.access) {
@@ -219,8 +247,8 @@ export function homeCloudGate(input: {
     };
   }
   if (input.syntheticCloudChosen && !input.hasPick) {
-    const preparing = `Getting ${BRAND.CLOUD_NAME} ready for this project…`;
-    return { kind: "notice", notice: trayNotice("notice", preparing, "Getting it ready…"), blocked: preparing };
+    const preparing = `Getting ${BRAND.CLOUD_NAME} ready for this project...`;
+    return { kind: "notice", notice: trayNotice("notice", preparing, "Getting it ready..."), blocked: preparing };
   }
   return null;
 }
@@ -230,11 +258,14 @@ export function HomeCloudSlot({
   gate,
   accountNotice,
   sendHint,
+  sendHintRetries = false,
   onAction,
 }: {
   gate: HomeCloudGate | null;
   accountNotice: AdeCloudTrayNotice | null;
   sendHint: string | null;
+  /** The hint names a failed read: its Retry runs it again. */
+  sendHintRetries?: boolean;
   onAction: (action: AdeCloudTrayAction) => void;
 }) {
   if (gate?.kind === "connect") {
@@ -250,6 +281,6 @@ export function HomeCloudSlot({
       />
     );
   }
-  const notice = gate?.notice ?? accountNotice ?? (sendHint ? trayNotice("notice", sendHint, sendHint) : null);
+  const notice = gate?.notice ?? accountNotice ?? (sendHint ? trayNotice("notice", sendHint, sendHint, sendHintRetries ? ["retry"] : []) : null);
   return notice ? <AdeCloudTray notice={notice} entry="home_composer" onAction={onAction} /> : null;
 }

@@ -190,6 +190,8 @@ export type SponsoredReplySlotProps = {
   freeModelChat?: boolean;
   /** Pricing v3: the account's live or recently held cloud iPhone (`useCloudPhoneForAd`); else null. */
   phoneId?: string | null;
+  /** True when `instanceId` is a borrowed DAEX Cloud runner held by a local chat (tailors the `?` explainer). */
+  isRunner?: boolean;
   /** Optional chat title shown inside the "Why am I seeing this?" modal. */
   chatTitle?: string | null;
   /**
@@ -238,7 +240,7 @@ export function SponsoredReplySlot(props: SponsoredReplySlotProps) {
 }
 
 /** The chat's own cards: a reply's, and under timed cards a running turn's. */
-function SponsoredOwnSlot({ instanceId, sessionId, events, turnActive, paneVisible, freeModelChat = false, phoneId = null, chatTitle = null, tailDetached = false, account }: SponsoredReplySlotProps & { sessionId: string; account: CloudAccountState | null }) {
+function SponsoredOwnSlot({ instanceId, sessionId, events, turnActive, paneVisible, freeModelChat = false, phoneId = null, isRunner = false, chatTitle = null, tailDetached = false, account }: SponsoredReplySlotProps & { sessionId: string; account: CloudAccountState | null }) {
   const sponsored = account?.sponsored;
   const cardRules = account?.sponsoredCards ?? null;
   // The Free plan's cards on this ADE Cloud computer: the Index still hears that someone watches it.
@@ -251,6 +253,7 @@ function SponsoredOwnSlot({ instanceId, sessionId, events, turnActive, paneVisib
       <SponsoredReplySlotOn
         instanceId={instanceId}
         phoneId={phoneId}
+        isRunner={isRunner}
         chatTitle={chatTitle}
         viewerInstanceId={cloudCardsOn ? instanceId : null}
         sessionId={sessionId}
@@ -281,6 +284,7 @@ function SponsoredOwnSlot({ instanceId, sessionId, events, turnActive, paneVisib
       <SponsoredReplySlotOn
         instanceId={instanceId}
         phoneId={phoneId}
+        isRunner={isRunner}
         chatTitle={chatTitle}
         viewerInstanceId={instanceId}
         sessionId={sessionId}
@@ -306,6 +310,7 @@ function SponsoredOwnSlot({ instanceId, sessionId, events, turnActive, paneVisib
   return (
     <SponsoredReplySlotOn
       instanceId={instanceId}
+      isRunner={isRunner}
       chatTitle={chatTitle}
       viewerInstanceId={instanceId}
       sessionId={sessionId}
@@ -340,6 +345,7 @@ function SponsoredReplySlotOn({
   format,
   pausedRecovery = false,
   phoneId = null,
+  isRunner = false,
   chatTitle = null,
   pricingV3 = false,
   adsNotice = null,
@@ -797,8 +803,8 @@ function SponsoredReplySlotOn({
     void window.ade?.cloud?.sponsoredHide?.({ chatId: sessionId, turnId: timedAd.key }).catch(() => undefined);
   };
 
-  const replyWhy = whyContextFor({ freeModels: pausedRecovery, instanceId, phoneId, timed: false, chatTitle });
-  const timedWhy = whyContextFor({ freeModels: pausedRecovery, instanceId, phoneId, timed: true, chatTitle });
+  const replyWhy = whyContextFor({ freeModels: pausedRecovery, instanceId, phoneId, runner: isRunner, timed: false, chatTitle });
+  const timedWhy = whyContextFor({ freeModels: pausedRecovery, instanceId, phoneId, runner: isRunner, timed: true, chatTitle });
 
   let card: React.ReactNode = null;
   const gravityAd = ad?.ad.gravity;

@@ -1,0 +1,40 @@
+---
+title: "v1.2.151"
+description: "Release notes for DAEX v1.2.151, December 22, 2026"
+---
+
+DAEX 1.2.151 adds T3 Code project and chat import, Claude Opus 5.6 and Sonnet 5.6 support, remote and DAEX Cloud diagnostics, major brain freeze and chat continuity fixes, and iPhone dialog and pagination improvements.
+
+## New
+
+- Import your projects and chat history directly from T3 Code (#3637).
+- Use Claude Opus 5.6 and Sonnet 5.6 with the updated Claude Agent SDK (#3454).
+- Collect diagnostics from remote and DAEX Cloud computers with authenticated desktop uploads (#3635).
+- Recover external CLI agent sessions when their DAEX chat is missing (#3625).
+
+## Improved
+
+- Eliminated synchronous main-thread brain freezes across project root lookup, lane settings, heartbeats and executable probing, and cleaned up Sentry transport and expected-error noise (#3642).
+- Speed up DAEX Cloud lane backups by checking oversized untracked files before hashing, and harden SDK wait timers and socket paths (#3613).
+- Preserve inline review comments across model handoffs and replays, keep workstream groups across forks and handoffs, and delete subagents when you delete their main chat (#3615).
+- Page past full chat lists on desktop, web and iPhone, keep recently active chats on crowded remote Work pages and show which DAEX Cloud lane recovered after a pause (#3629, #3630, #3632).
+- Redact keys, passwords, machine keys and private text before exporting support diagnostics, copied provider notes, voice history or long analytics payloads (#3615, #3621, #3626, #3627).
+
+## Fixed
+
+- Keep the newest user message whole on long Antigravity replays, repair `daex apple share --dry-run`, detect covered simulator taps at any screen height and clarify remote Mac work-copy errors (#3641).
+- Keep failed messages when you already started typing the next one, keep streamed replies intact when opening long chats and restore clipped messages without replacing recovered chats (#3622, #3628, #3634).
+- Stop background requests for unused Grok and switched-off providers, and stop enabling a Codex account from replacing the base account or undoing a later sign-out (#3623, #3624).
+- Fix Apple release export-compliance checks, app-only `--bundle-id` overrides, fresh Apple Team ID lookup, safe `.pbxproj` parsing, simulator switch taps and Mac screen error reporting (#3616).
+- Fix App Control Electron launches with extra options or `prestart` scripts, Windows CRLF tools-manifest verification and sleeping DAEX Cloud computer update deferral (#3640).
+- Preserve Scout memory after resets and protect projects during test cleanup (#3620).
+
+## iOS
+
+- Keep chats following live activity and stop removed computers from sending alerts (#3618).
+- Make confirmation dialogs easier to read and use a dedicated sheet for Sign out and wipe (#3631).
+- Page past full chat lists on iPhone (#3632).
+
+## Windows
+
+- Add `--script-file` and `--stdin` to `daex shell start`, resolve `sh` and `bash` through Git Bash in `daex secrets exec`, allow Windows tests to start with DAEX installed and handle CRLF line endings in manifest checks (#3615, #3633, #3640).

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { captureError } from "../../../shared/sentry/capture";
 import { useLaneBackgroundSetups } from "../../state/chatLaunchStore";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
 import type { LaneDiffMode, OpenProjectBinding } from "../../../shared/types";
@@ -93,6 +94,7 @@ import { LANES_MACHINE_FILTER_ALL } from "../../state/laneMachineFilterIds";
 import { useLanesPageMachines } from "./useLanesPageMachines";
 import { laneCompareBase, laneRebaseLine, useLaneRebaseNeeds, type LaneRebaseLine, type LaneRebaseScanMachine } from "./laneRebaseNeeds";
 import { confirmForeignLaneDeleted, requestCrossMachineLanesForMachine } from "../../state/crossMachineLanes";
+import { cloudMachineKeyAtRest } from "../../state/cloudSavedChatsSync";
 import { deleteCloudLaneWithCheck, useCloudLaneDelete } from "../cloudLane/deleteCloudLane";
 import { RestingCloudLaneDetail } from "./RestingCloudLaneDetail";
 import { RemoteMachineUpdateGate } from "../remoteTargets/RemoteMachineUpdateGate";
@@ -283,6 +285,12 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     };
   }, [location.search]);
   const refreshLanes = useAppStore((s) => s.refreshLanes);
+  // The store exposes a failed read. A relay drop after a successful edit or
+  // delete must not also reject a detached callback.
+  const refreshLaneListInBackground = useCallback(
+    () => refreshLanes({ includeStatus: false }).catch(() => {}),
+    [refreshLanes],
+  );
   const setLaneInspectorTab = useAppStore((s) => s.setLaneInspectorTab);
   const clearLaneInspectorTab = useAppStore((s) => s.clearLaneInspectorTab);
   const setWorkViewState = useAppStore((s) => s.setWorkViewState);
@@ -1173,7 +1181,7 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     }, pin);
     const unsubChat = window.ade.agentChat.onEvent((event) => {
       if (shouldRefreshSessionListForChatEvent(event)) scheduleRefresh("lifecycle");
-    }, pin);
+    }, pin, { mode: "lifecycle" });
     const intervalId = window.setInterval(() => {
       if (document.visibilityState !== "visible") return;
       if (!hasActiveLaneRuntimeRef.current) return;
@@ -1315,8 +1323,9 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     }
     setLaneBulkMenu(null);
     const foreignRow = foreignRowByKey.get(laneId);
-    // Nothing on an unreachable machine can be acted on.
-    if (foreignRow && machineBlockedReason(foreignRow)) return;
+    // Nothing on an unreachable machine can be acted on, but a sleeping DAEX
+    // Cloud computer's lane is the account's to wake, free or delete.
+    if (foreignRow && machineBlockedReason(foreignRow) && !cloudMachineKeyAtRest(foreignRow.pin)) return;
     setLaneContextMenu({ laneId, x: event.clientX, y: event.clientY });
   }, [foreignRowByKey, multiSelectedLaneIds]);
 
@@ -1570,7 +1579,7 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     });
     const cloudLaneIds = new Set(cloudDeletes.map((entry) => entry.lane.id));
     // The brain still refuses a lane that turned dirty since the dialog.
-    const actionable = lanesToDelete(targets.filter((lane) => !cloudLaneIds.has(lane.id)), deleteForce);
+    const actionable = lanesToDelete(targets.filter((lane) => !cloudLaneIds.has(lane.id)), deleteForce, targets.length > 1);
 
     // Close the dialog and reset the transient delete UI before any async work.
     // The delete itself runs in the background: each lane's row shows the live
@@ -1594,11 +1603,13 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
             keepChats: options?.keepChats,
             onDeleted: () => {
               if (entry.machineId) requestCrossMachineLanesForMachine(entry.machineId);
-              else void refreshLanes({ includeStatus: false });
+              else void refreshLaneListInBackground();
             },
           });
         }
-      })();
+      })().catch((err) => {
+        setLaneActionError({ message: machineErrorText(err), kind: "failure" });
+      });
     }
     if (actionable.length === 0) return;
 
@@ -1958,12 +1969,16 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     if (urlLaneDeeplinks.action) return;
     if (urlLaneDeeplinks.laneIdsRaw) return;
 
-    const laneId = urlLaneDeeplinks.laneId?.trim();
+    const linkedLaneId = urlLaneDeeplinks.laneId?.trim();
     const commitSha = urlLaneDeeplinks.commitSha?.trim();
-    if (!laneId || !commitSha) {
+    if (!linkedLaneId || !commitSha) {
       consumedCommitDeepLinkSignatureRef.current = null;
       return;
     }
+    // A link that names another machine means that machine's lane (its row key).
+    const linkedMachineId = urlLaneDeeplinks.machineId?.trim() || null;
+    const foreign = linkedMachineId != null && linkedMachineId !== activeMachineId;
+    const laneId = foreign ? foreignLaneKey(linkedMachineId, linkedLaneId) : linkedLaneId;
     if (deletingLaneIds.has(laneId) || !lanesById.has(laneId)) return;
 
     const signature = `${laneId}:${commitSha}`;
@@ -1973,15 +1988,16 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     revealLanesUnderMachineFilter([laneId]);
     selectLane(laneId);
 
-    // A deep-linked lane id names a lane of the tab's copy.
-    const pin = tabLanePinRef.current;
+    // Any other deep-linked lane id names a lane of the tab's copy.
+    const target = foreign ? resolveLaneTarget(laneId) : null;
+    const pin = target ? (target.ok ? target.pin : null) : tabLanePinRef.current;
     if (!pin) {
       consumedCommitDeepLinkSignatureRef.current = null;
       return;
     }
     let cancelled = false;
     void window.ade.git
-      .listRecentCommits({ laneId, limit: 500 }, pin)
+      .listRecentCommits({ laneId: linkedLaneId, limit: 500 }, pin)
       .then((rows) => {
         if (cancelled) return;
         const requested = commitSha.toLowerCase();
@@ -2009,13 +2025,16 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     };
   }, [
     active,
+    activeMachineId,
     deletingLaneIds,
     lanesById,
+    resolveLaneTarget,
     selectLane,
     urlLaneDeeplinks.action,
     urlLaneDeeplinks.commitSha,
     urlLaneDeeplinks.laneId,
     urlLaneDeeplinks.laneIdsRaw,
+    urlLaneDeeplinks.machineId,
     revealLanesUnderMachineFilter,
   ]);
 
@@ -2224,11 +2243,17 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
   /* ---- Lanes on other machines: manage, archive, delete ---- */
 
   const foreignManageRow = foreignManageKey ? foreignRowByKey.get(foreignManageKey) ?? null : null;
+  const foreignManageMachineId = foreignManageRow?.machineId ?? null;
+  const foreignManageSessions = useRootAppStore((state) =>
+    foreignManageMachineId
+      ? (state.crossMachineLanesByMachineId[foreignManageMachineId]?.sessions ?? null)
+      : null,
+  );
   const foreignManageSessionCount = useMemo(() => {
     if (!foreignManageRow) return undefined;
-    const sessions = allMachineLanes.sessionsByMachineId.get(foreignManageRow.machineId) ?? [];
+    const sessions = foreignManageSessions ?? [];
     return sessions.filter((session) => session.laneId === foreignManageRow.lane.id && session.status === "running").length;
-  }, [allMachineLanes.sessionsByMachineId, foreignManageRow]);
+  }, [foreignManageRow, foreignManageSessions]);
   // The lane left its machine's list (deleted elsewhere, machine gone): close.
   useEffect(() => {
     if (foreignManageKey && !foreignManageRow && !laneActionBusy) setForeignManageKey(null);
@@ -2354,7 +2379,10 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
       .catch(async (error) => {
         // The answer was lost, not the delete: the row stays "deleting" while
         // that machine is checked, and a lane that left was deleted after all.
-        if (isRemoteOutcomeUnknownError(error) && await confirmForeignLaneDeleted(target.machineId, target.lane.id)) {
+        if (isRemoteOutcomeUnknownError(error) && await confirmForeignLaneDeleted(target.machineId, target.lane.id).catch((confirmError) => {
+          captureError(confirmError, { fingerprint: ["lanes", "confirm-foreign-delete"] });
+          return false;
+        })) {
           clearForeignSelection(target.key);
           return;
         }
@@ -2426,7 +2454,6 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     onClose: closeManageDialog,
   });
 
-  const refreshLaneAppearance = useCallback(() => refreshLanes({ includeStatus: false }).catch(() => {}), [refreshLanes]);
   const clearMultiSelection = useCallback(() => setMultiSelectedLaneIds(EMPTY_LANE_ID_SET), []);
   const closeContextMenu = useCallback(() => setLaneContextMenu(null), []);
   // Row keys across machines; batch manage splits them per machine.
@@ -2597,7 +2624,7 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
                 >
                   <div className="text-[13px] font-medium" style={{ color: COLORS.textPrimary }}>{laneDisplayName(detailForeignRow.lane)}</div>
                   <div className="text-[12px]" style={{ color: COLORS.textMuted }}>
-                    {machineBlockedReason(detailForeignRow)}. Its lane is shown as last reported and cannot be acted on.
+                    <span>{machineBlockedReason(detailForeignRow)}</span><span>. Its lane is shown as last reported and cannot be acted on.</span>
                   </div>
                 </div>
               ) : (
@@ -2655,7 +2682,7 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
               >
                 <div className="text-[13px] font-medium" style={{ color: COLORS.textPrimary }}>{laneDisplayName(detailLane)}</div>
                 <div className="text-[12px]" style={{ color: COLORS.textMuted }}>
-                  {machineBlockedReason(allMachineLanes.machines[0]) ?? "This lane's computer is not connected"}. Its lane is shown as last reported and cannot be acted on.
+                  <span>{machineBlockedReason(allMachineLanes.machines[0]) ?? "This lane's computer is not connected"}</span><span>. Its lane is shown as last reported and cannot be acted on.</span>
                 </div>
               </div>
             ) : (
@@ -2745,7 +2772,7 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
           onClose={closeContextMenu}
           onManage={openManageDialog}
           selectLane={selectDetailLane}
-          onAppearanceChanged={refreshLaneAppearance}
+          onAppearanceChanged={refreshLaneListInBackground}
           onStartChatInLane={startChatInLane}
           onOpenHistory={(id) => navigate(historyCommitsPath(id))}
         />
@@ -2763,6 +2790,7 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
           onStartChatInLane={(realLaneId) => startChatInLane(realLaneId, { machineId: contextMenuForeignRow.machineId })}
           onOpenHistory={(realLaneId) => navigate(historyCommitsPath(realLaneId, contextMenuForeignRow.machineId))}
           runtimePin={contextMenuForeignRow.pin}
+          online={contextMenuForeignRow.online}
         />
       ) : null}
 
@@ -2783,7 +2811,7 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
         laneActionKind={laneActionKind}
         onArchive={() => archiveManagedLanes().catch(() => false)}
         onDelete={(options) => { deleteManagedLanes(options).catch(() => {}); }}
-        onAppearanceChanged={refreshLaneAppearance}
+        onAppearanceChanged={refreshLaneListInBackground}
         initialTab={manageInitialTab}
         runtimePin={tabLanePin}
         cloudLaneIds={managedCloudLaneIds}

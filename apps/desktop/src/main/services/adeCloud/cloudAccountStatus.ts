@@ -8,29 +8,26 @@ import {
   cloudHoursLeftMilli,
   cloudPlanComputerLimitOf,
   cloudExtraHourCentsOf,
-  cloudLimitsPresetOf,
   cloudPlanFactsOf,
   cloudPlanIdOf,
   cloudPlanLabelOf,
-  cloudShapeFor,
-  cloudShapeWithin,
   describeCloudMachineSize,
   type CloudAccountState,
-  type CloudAgentLimits,
   type CloudCatalog,
   type CloudDiskUsage,
-  type CloudLimitsPreset,
   type CloudMachine,
   type CloudMachinesResult,
   type CloudPlanId,
 } from "../../../shared/adeCloud";
 import { cloudLaneStartBlock, type CloudLaneMachine } from "../../../shared/cloudLaneLaunch";
-import { cloudHoursOnSizesLine, cloudTierOfMachine, cloudTierUsesHours, cloudTiers, type CloudTier, type CloudTierId } from "../../../shared/cloudTiers";
+import { cloudAllSizes, cloudHoursOnSizesLine, cloudOfferedSize, cloudSizeListLabel, cloudTierOfMachine, cloudTierUsesHours, cloudTiers, type CloudSizeId, type CloudTier } from "../../../shared/cloudTiers";
 import { cloudUnitWords, type CloudUnitWords } from "../../../shared/cloudUnitWords";
 import {
   cloudAdsSentence,
   cloudAdsViewOf,
   cloudFullPriceReasonLine,
+  cloudPhoneFullPriceReasonLine,
+  cloudPhonePriceWords,
   cloudPricingOf,
   cloudPriceNowText,
   cloudRateText,
@@ -63,15 +60,11 @@ import { BRAND } from "../../../shared/brand";
 const CLOUD_CREDIT_DEFINITION = `A credit is an hour on a Medium computer or a minute on the ${BRAND.CLOUD_NAME} iPhone.`;
 /**
  * `cloud.status`: the whole ADE Cloud account in one read (plan, hours,
- * computers, each lane, the sizes, what agents may do, and whether a new lane
- * can start). The action (`cloudAgentActions.ts`) makes the reads; this
+ * computers, each lane, the sizes, and whether a new lane can start). The action (`cloudAgentActions.ts`) makes the reads; this
  * shapes the answer. Pricing v2: each plan has a number of cloud computers,
  * Small computers never use hours, and hours are Medium-hours. There is no
  * plan or account disk; each computer's own disk is in `lanes[].disk`.
  */
-
-/** Where a person changes how many new computers agents may start a day (Settings, the ADE Cloud card). */
-export const CLOUD_DAILY_LIMIT_SETTING = `Settings › Integrations › ${BRAND.CLOUD_NAME} › What agents may do › New computers a day`;
 
 /** `cloud.status` when the computers listed but the plan and hours didn't. */
 const CLOUD_ACCOUNT_UNKNOWN_MESSAGE =
@@ -98,9 +91,11 @@ export type CloudStatusComputer = {
   name: string | null;
   machineKey: string | null;
   lane: { id: string; name: string; projectOrigin: string | null } | null;
-  /** The ADE Cloud lane size it runs at, or null at a size the lane sizes don't cover (an older computer). */
-  size: { id: CloudTierId; label: string } | null;
-  /** "Large · full computer · 4 CPU · 8 GB" (the lane size), else what the computer is. */
+  /** The chat or CLI session that borrowed it; absent on any other computer. `title` is null for a chat this DAEX and the saved chats don't have. */
+  borrowedBy?: { chatId: string; title: string | null };
+  /** The size it runs at (offered for new lanes or not), or null at one the catalog doesn't list. */
+  size: { id: CloudSizeId; label: string } | null;
+  /** "Large · full computer · 4 CPU · 8 GB", "Standard · 4 CPU · 16 GB", else what the computer is. */
   sizeLabel: string;
   /** Hours of the plan per hour awake, from the account's catalog. */
   hoursRate: number | null;
@@ -137,6 +132,8 @@ export type CloudStatusComputer = {
   ratePerMinute?: number;
   /** The server can't wake it or send to it now (`computer_unavailable`): its sentence. */
   unavailable?: string;
+  /** It lost its DAEX sign-in, so nothing reaches it: `daex cloud sign-in <machine>` signs it in again. */
+  signedOut?: true;
 };
 
 /** `cloud.status`: the whole account in one read, with no wake and no spend. */
@@ -187,6 +184,8 @@ export type CloudAccountStatus = {
     /** The credits the iPhone used this period. */
     creditsUsed: number;
     resetsAt: string | null;
+    /** Both rates in the account's words when ads are available: "4 credits a minute with ads · 5 with no ads". */
+    rate?: string;
   } | null;
   /** Every plan ADE Cloud sells, cheapest first, with what each includes and costs; `current` is the account's. */
   plans: Array<{
@@ -241,24 +240,14 @@ export type CloudAccountStatus = {
   /** True when `lanesComputerDeleted` came from only the newest saved chats: a lane known only from older ones can be missing. */
   lanesComputerDeletedPartial?: boolean;
   /**
-   * The lane sizes ADE Cloud offers now, Small first; rates are the catalog's
-   * (hours of the plan per hour awake: 0 for Small, which never uses hours).
+   * The sizes DAEX Cloud offers now, Standard first and smallest first; rates
+   * are the catalog's (hours of the plan per hour awake: 0 for Small, which
+   * never uses hours). `shapeId` is the size's own id, `diskMaxGb` how far its
+   * disk may grow (null from an older server).
    */
-  sizes: Array<{ id: CloudTierId; label: string; kind: "standard" | "full"; cpu: number; memoryGb: number; hoursRate: number; usesHours: boolean; isDefault: boolean }>;
+  sizes: Array<{ id: CloudSizeId; shapeId: string; diskMaxGb: number | null; label: string; kind: "standard" | "full"; cpu: number; memoryGb: number; hoursRate: number; usesHours: boolean; isDefault: boolean }>;
   /** The size a new lane starts with when none is named; null when this ADE can't read the person's saved choice. */
-  defaultSize: CloudTierId | null;
-  agents: {
-    /** False: agents nobody watches (full-auto chats, automations, ADE MCP apps) may not start anything that uses hours. */
-    unattendedSpend: boolean;
-    newComputersPerDay: number;
-    newComputersToday: number;
-    newComputersLeftToday: number;
-    /** The lane sizes agents nobody watches may pick on their own. */
-    sizesAllowed: CloudTierId[];
-    preset: CloudLimitsPreset | "custom";
-    /** Where the person changes these. */
-    setting: string;
-  } | null;
+  defaultSize: CloudSizeId | null;
   /** A plain sentence when part of the picture couldn't be read, else null. */
   message: string | null;
   /**
@@ -284,18 +273,20 @@ export type CloudStatusPricing = {
     setting: string;
   };
   /** Each size's price a hour: "8 credits an hour with ads · 10 with no ads". */
-  sizes: Array<{ id: CloudTierId; price: string }>;
+  sizes: Array<{ id: CloudSizeId; price: string }>;
   /** Each computer's price now, and why it has the full price while ads are on. */
   computers: Array<{ instanceId: string; now: "ad" | "full"; price: string; creditsPerMinute?: number; reason: string | null; adUntil: string | null }>;
   /** The live iPhone's price now, or null when none runs. */
   iphone: { price: string; creditsPerMinute?: number; reason: string | null; adUntil: string | null } | null;
 };
 
-function pricingStatusOf(account: CloudAccountState | null, tiers: readonly CloudTier[], words: CloudUnitWords, macIds: ReadonlySet<string> = new Set()): CloudStatusPricing | null {
+function pricingStatusOf(account: CloudAccountState | null, tiers: readonly CloudTier[], words: CloudUnitWords, machines: readonly CloudLaneMachine[]): CloudStatusPricing | null {
   const pricing = cloudPricingOf(account);
   const view = cloudAdsViewOf(account);
   if (!pricing || !view) return null;
   const until = (ms: number | null) => (ms != null ? new Date(ms).toISOString() : null);
+  const macIds = new Set(machines.flatMap((box) => (box.os === "mac" ? [box.instanceId] : [])));
+  const cloudChatRunners = new Set(machines.flatMap((box) => (box.runnerChatInstanceIds?.length ? [box.instanceId] : [])));
   return {
     creditScale: words.scale,
     ads: {
@@ -312,11 +303,11 @@ function pricingStatusOf(account: CloudAccountState | null, tiers: readonly Clou
       // A Mac's rate comes an hour; it reads a minute.
       ...(macIds.has(price.instanceId) ? { creditsPerMinute: cloudMacPricePerMinute(price).rateMilli * words.scale / 1000 } : {}),
       price: macIds.has(price.instanceId) ? cloudPriceNowText(cloudMacPricePerMinute(price), view, words, "minute") : cloudPriceNowText(price, view, words),
-      reason: cloudFullPriceReasonLine(price, view),
+      reason: cloudFullPriceReasonLine(price, view, { cloudChatRunner: cloudChatRunners.has(price.instanceId) }),
       adUntil: until(price.adUntil),
     })),
     iphone: pricing.phone
-      ? { creditsPerMinute: pricing.phone.rateMilli * words.scale / 1000, price: cloudPriceNowText(pricing.phone, view, words, "minute"), reason: cloudFullPriceReasonLine(pricing.phone, view), adUntil: until(pricing.phone.adUntil) }
+      ? { creditsPerMinute: pricing.phone.rateMilli * words.scale / 1000, price: cloudPriceNowText(pricing.phone, view, words, "minute"), reason: cloudPhoneFullPriceReasonLine(pricing.phone, view), adUntil: until(pricing.phone.adUntil) }
       : null,
   };
 }
@@ -362,26 +353,29 @@ export function canStartLaneOf(result: CloudMachinesResult): CloudCanStartLane {
 
 /**
  * `cloud.status`'s answer from the reads it made: one list of the computers
- * (with the account), the agent limits (null when unread), the saved default
- * size and the agents' new computers today. Pure: it reads nothing more.
+ * (with the account) and the saved default size. Pure: it reads nothing more.
  */
 export function buildCloudAccountStatus(input: {
   result: CloudMachinesResult;
-  limits: CloudAgentLimits | null;
-  defaultSize: CloudTierId | null;
-  newComputersToday: number;
+  defaultSize: CloudSizeId | null;
+  /** The title of a chat that borrowed a computer, when it is known. */
+  chatTitle?: (chatId: string) => string | null;
 }): CloudAccountStatus {
-  const { result, limits, defaultSize, newComputersToday } = input;
+  const { result } = input;
   const canStartLane = canStartLaneOf(result);
   const account = result.state === "ok" ? result.account : null;
   const catalog = cloudCatalogOf(account);
   const tiers = cloudTiers(catalog);
+  const allSizes = cloudAllSizes(catalog);
+  const defaultSize = input.defaultSize && (cloudOfferedSize(catalog, input.defaultSize)?.id ?? null);
   const deletesAt = new Map((account?.dueForDeletion ?? []).map((entry) => [entry.instanceId, new Date(entry.deletesAt).toISOString()]));
   const offer = cloudMacOfferOf(account);
   const ad = offer?.adCreditMilliPerMinute;
   // A Mac always costs credits. Match cloudMacTimeAt for malformed discounts.
   const macOffer = offer && ad != null && !(ad > 0 && ad < offer.creditMilliPerMinute)
     ? { ...offer, adCreditMilliPerMinute: undefined } : offer;
+  const borrowedBy = (box: CloudMachine): Pick<CloudStatusComputer, "borrowedBy"> =>
+    box.runnerChatId ? { borrowedBy: { chatId: box.runnerChatId, title: input.chatTitle?.(box.runnerChatId) ?? null } } : {};
   const lanes: CloudStatusComputer[] = (result.machines as CloudLaneMachine[]).map((box) => {
     if (box.os === "mac") {
       const phase = cloudMacPhaseOf(box.mac, box.status);
@@ -391,6 +385,7 @@ export function buildCloudAccountStatus(input: {
         name: box.name,
         machineKey: box.machineKey,
         lane: box.lane ? { id: box.lane.laneId, name: box.lane.laneName, projectOrigin: box.lane.projectOrigin } : null,
+        ...borrowedBy(box),
         size: null,
         sizeLabel: macOffer ? `Mac · ${cloudMacShapeText(macOffer)}` : "Mac",
         hoursRate: null,
@@ -409,19 +404,19 @@ export function buildCloudAccountStatus(input: {
           unsupported: [...(box.unsupported ?? [])],
         },
         ...(box.unavailable ? { unavailable: box.unavailable } : {}),
+        ...(box.signedOut ? { signedOut: true as const } : {}),
       };
     }
-    const tier = cloudTierOfMachine(box, tiers);
+    const tier = cloudTierOfMachine(box, allSizes);
     return {
       instanceId: box.instanceId,
       name: box.name,
       machineKey: box.machineKey,
       lane: box.lane ? { id: box.lane.laneId, name: box.lane.laneName, projectOrigin: box.lane.projectOrigin } : null,
+      ...borrowedBy(box),
       size: tier ? { id: tier.id, label: tier.label } : null,
       // The lane size's own name: the older shape names call a full 4 CPU / 8 GB "Medium".
-      sizeLabel: tier
-        ? `${tier.label} · ${tier.type === "vm" ? "full computer" : "standard"} · ${tier.cpu} CPU · ${tier.memoryGb} GB`
-        : describeCloudMachineSize(box, catalog),
+      sizeLabel: tier ? cloudSizeListLabel(tier) : describeCloudMachineSize(box, catalog),
       hoursRate: tier ? tier.multiplierMilli / 1000 : box.hoursRate,
       state: box.state,
       lastUsedAt: box.lastActiveAtMs != null ? new Date(box.lastActiveAtMs).toISOString() : null,
@@ -431,6 +426,7 @@ export function buildCloudAccountStatus(input: {
         ? { image: box.update.image, channel: box.update.channel, target: box.update.target, state: box.update.state, error: box.update.error }
         : null,
       ...(box.unavailable ? { unavailable: box.unavailable } : {}),
+      ...(box.signedOut ? { signedOut: true as const } : {}),
     };
   }).sort((left, right) => Number(right.lane != null) - Number(left.lane != null));
   // A paid plan with a failed payment follows the free plan's rules until paid.
@@ -472,13 +468,16 @@ export function buildCloudAccountStatus(input: {
           unit: cloudSmallUsesHours(catalog) ? `${CLOUD_CREDIT_DEFINITION} ${cloudSmallHoursSentence(catalog, words)}` : CLOUD_CREDIT_UNIT_SENTENCE,
         }
       : null,
-    iphone: phone
-      ? {
-          access: "on",
-          creditsUsed: milliToHours(phone.creditsUsedMilli ?? 0),
-          resetsAt: part.billing ? new Date(part.billing.periodEnd).toISOString() : null,
-        }
-      : null,
+    iphone: (() => {
+      if (!phone) return null;
+      const rate = cloudPhonePriceWords(account, words, false)?.text;
+      return {
+        access: "on" as const,
+        creditsUsed: milliToHours(phone.creditsUsedMilli ?? 0),
+        resetsAt: part.billing ? new Date(part.billing.periodEnd).toISOString() : null,
+        ...(rate ? { rate } : {}),
+      };
+    })(),
     plans: plansOf(catalog, account ? cloudPlanIdOf(account) : null, macOffer, cloudAdsViewOf(account)),
     // Free with sponsored cards off (the server's `smallNeedsCards` rule): Small uses credits, as the catalog rates it.
     smallComputers: cloudSmallHoursSentence(catalog, words),
@@ -501,31 +500,18 @@ export function buildCloudAccountStatus(input: {
     lanes,
     sizes: tiers.map((tier) => ({
       id: tier.id,
+      shapeId: tier.shapeId,
       label: tier.label,
       kind: tier.type === "vm" ? "full" as const : "standard" as const,
       cpu: tier.cpu,
       memoryGb: tier.memoryGb,
+      diskMaxGb: tier.diskMaxGb,
       hoursRate: tier.multiplierMilli / 1000,
       usesHours: cloudTierUsesHours(tier),
       isDefault: tier.id === defaultSize,
     })),
     defaultSize,
-    agents: limits
-      ? {
-          unattendedSpend: limits.unattendedSpend,
-          newComputersPerDay: limits.machinesPerDay,
-          newComputersToday,
-          newComputersLeftToday: limits.unattendedSpend ? Math.max(0, limits.machinesPerDay - newComputersToday) : 0,
-          // The same test `approve()` makes: the tier's shape within the largest allowed.
-          sizesAllowed: tiers.filter((tier) => {
-            const shape = cloudShapeFor({ cpu: tier.cpu, memoryGb: tier.memoryGb });
-            return shape != null && cloudShapeWithin(shape.id, limits.maxShape);
-          }).map((tier) => tier.id),
-          preset: cloudLimitsPresetOf(limits) ?? "custom",
-          setting: CLOUD_DAILY_LIMIT_SETTING,
-        }
-      : null,
     message: result.state !== "ok" ? canStartLane.reason : !account ? CLOUD_ACCOUNT_UNKNOWN_MESSAGE : null,
-    pricing: pricingStatusOf(account, tiers, words, new Set(lanes.flatMap((lane) => (lane.mac ? [lane.instanceId] : [])))),
+    pricing: pricingStatusOf(account, tiers, words, result.machines as CloudLaneMachine[]),
   };
 }

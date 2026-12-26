@@ -50,6 +50,7 @@ const ICON_BY_STATUS: ReadonlyMap<string, Icon> = new Map([
   ["cross_machine_handoff_ended", ArrowsLeftRight],
   ["cross_machine_handoff_returned", ArrowsLeftRight],
   ["model_refusal_fallback", ArrowsLeftRight],
+  ["model_fallback", ArrowsLeftRight],
   ["waiting", Hourglass],
   ["completed", CheckCircle],
 ]);

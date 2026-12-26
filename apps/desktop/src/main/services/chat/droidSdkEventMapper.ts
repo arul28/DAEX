@@ -4,6 +4,8 @@ import type {
   AgentChatMissionProgressEntry,
 } from "../../../shared/types";
 import { detectCompactionSignalText } from "../../../shared/contextCompaction";
+import { readRecord } from "../../../shared/guards";
+import { parseMcpToolName } from "../../../shared/permissionPolicy";
 import { contextPercentage, liveContextUsageEvent } from "./liveContextUsageEvent";
 import { droidWebToolSourceRefs, isWebFetchToolName, isWebSearchToolName } from "./chatSourceAdapters";
 import {
@@ -82,6 +84,22 @@ function summarize(value: unknown): string {
   } catch {
     return String(value);
   }
+}
+
+const DROID_SHELL_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "execute",
+  "bash",
+  "shell",
+  "terminal",
+  "run_command",
+  "command",
+  "powershell",
+  "exec_command",
+  "run_shell_command",
+]);
+
+function isDroidShellTool(tool: string): boolean {
+  return DROID_SHELL_TOOL_NAMES.has(tool.trim().toLowerCase());
 }
 
 function extractCommand(args: unknown): string | null {
@@ -397,11 +415,15 @@ export function mapDroidSdkMessageToChatEvents(
       const toolUseId = readString(record.toolUseId) ?? `droid-tool-${Date.now()}`;
       const tool = readString(record.name) ?? readString(record.toolName) ?? "tool";
       const input = record.input ?? record.toolInput;
+      const mcp = parseMcpToolName(tool);
       meta.state.toolNamesByUseId.set(toolUseId, tool);
-      if (isWebSearchToolName(tool) || isWebFetchToolName(tool)) {
+      if (!mcp && (isWebSearchToolName(tool) || isWebFetchToolName(tool))) {
         (meta.state.webToolInputsByUseId ??= new Map()).set(toolUseId, input);
       }
-      const command = extractCommand(input);
+      // Only treat real shell tools as command rows; MCP tools such as
+      // `mcp_daex-cto_watchTerminal({ command })` carry a `command` field too
+      // and must stay `tool_call` rows with their `mcp` metadata intact.
+      const command = !mcp && isDroidShellTool(tool) ? extractCommand(input) : null;
       if (command) {
         const cwd = extractCwd(input, meta.cwd);
         (meta.state.runningCommandsByUseId ??= new Map()).set(toolUseId, { command, cwd });
@@ -415,7 +437,14 @@ export function mapDroidSdkMessageToChatEvents(
           status: "running",
         }];
       }
-      const toolCall: AgentChatEvent = { type: "tool_call", tool, args: input ?? {}, itemId: toolUseId, turnId };
+      const toolCall: AgentChatEvent = {
+        type: "tool_call",
+        tool,
+        args: input ?? {},
+        ...(mcp ? { mcp } : {}),
+        itemId: toolUseId,
+        turnId,
+      };
       if (tool === "TodoWrite") {
         // Droid's todo tool feeds the chat task list, as Claude's does. The tool
         // row stays, like Claude's TodoWrite row.
@@ -427,23 +456,33 @@ export function mapDroidSdkMessageToChatEvents(
     case "tool_progress": {
       const toolUseId = readString(record.toolUseId) ?? `droid-tool-${Date.now()}`;
       const tool = readString(record.toolName) ?? meta.state.toolNamesByUseId.get(toolUseId) ?? "tool";
-      const content = readString(record.content) ?? summarize(record.update);
+      const said = readString(record.content);
       const runningCommand = meta.state.runningCommandsByUseId?.get(toolUseId);
       if (runningCommand) {
         return [{
           type: "command",
           command: runningCommand.command,
           cwd: runningCommand.cwd,
-          output: content,
+          output: said ?? summarize(record.update),
           itemId: toolUseId,
           turnId,
           status: "running",
         }];
       }
+      // The SDK leaves `content` empty when the update has only an error, or
+      // (for a subagent) only the tool it uses now.
+      const update = readRecord(record.update);
+      const usedTool = readString(update?.toolName);
+      const progress = said ?? readString(update?.status) ?? readString(update?.details) ?? readString(update?.error)
+        ?? (usedTool ? `Using ${usedTool}` : null);
+      if (!progress) return [];
+      const mcp = parseMcpToolName(tool);
       return [{
         type: "tool_result",
         tool,
-        result: content,
+        result: progress,
+        progress: true,
+        ...(mcp ? { mcp } : {}),
         itemId: `${toolUseId}:progress`,
         logicalItemId: toolUseId,
         turnId,
@@ -467,15 +506,17 @@ export function mapDroidSdkMessageToChatEvents(
           status,
         }];
       }
+      const mcp = parseMcpToolName(tool);
       const webInput = meta.state.webToolInputsByUseId?.get(toolUseId);
       meta.state.webToolInputsByUseId?.delete(toolUseId);
-      const sources = status === "completed" && (isWebSearchToolName(tool) || isWebFetchToolName(tool))
+      const sources = !mcp && status === "completed" && (isWebSearchToolName(tool) || isWebFetchToolName(tool))
         ? droidWebToolSourceRefs(tool, webInput, record.content)
         : [];
       return [{
         type: "tool_result",
         tool,
         result: record.content,
+        ...(mcp ? { mcp } : {}),
         ...(sources.length ? { sources } : {}),
         itemId: toolUseId,
         turnId,

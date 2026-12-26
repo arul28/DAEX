@@ -108,6 +108,11 @@ Thread.detachNewThread {
             guard let line = String(data: lineData, encoding: .utf8) else { continue }
 
             let parsed = SimHelperCommandParser.parse(line: line)
+            // A live hinge or finger never waits behind a command, or for a slot.
+            if case let .success(command) = parsed, command.isLiveInput {
+                runtime.submitLive(command)
+                continue
+            }
             if case .success(.quit) = parsed {
                 drained.wait()
                 Task {

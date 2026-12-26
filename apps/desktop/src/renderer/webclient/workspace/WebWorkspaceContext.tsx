@@ -67,7 +67,10 @@ export type WebWorkspaceContextValue = {
   forgetEnvironment(targetId: string): Promise<void>;
 };
 
+const EMPTY_WEB_MACHINES: WebMachineEntry[] = [];
+
 const WebWorkspaceContext = createContext<WebWorkspaceContextValue | null>(null);
+const WebMachinesContext = createContext<WebMachineEntry[] | null>(null);
 
 export function WebWorkspaceProvider({
   value,
@@ -76,27 +79,42 @@ export function WebWorkspaceProvider({
   value: WebWorkspaceContextValue;
   children: React.ReactNode;
 }) {
-  // Each connection's account machine key, for the copies lists (the same
-  // computer from the account list and from a live connection is one computer).
-  const accountMachineKeys = useMemo(() => {
-    const machines = mergeWebMachines({
+  // Derive merged machine rows ONCE per snapshot/account change so every
+  // `useWebMachines()` consumer reads the memoized array in O(1) instead of
+  // re-running `mergeWebMachines()` per hook on every render.
+  const mergedMachines = useMemo(
+    () => mergeWebMachines({
       accountMachines: value.account.machines,
       snapshot: value.snapshot,
       relayBaseUrls: value.account.relayBaseUrls,
       forgottenMachines: value.account.forgotten,
       removedMachines: value.account.removed,
-    });
-    return new Map(machines.flatMap((machine) => (
+    }),
+    [
+      value.account.forgotten,
+      value.account.machines,
+      value.account.relayBaseUrls,
+      value.account.removed,
+      value.snapshot,
+    ],
+  );
+  // Each connection's account machine key, for the copies lists (the same
+  // computer from the account list and from a live connection is one computer).
+  const accountMachineKeys = useMemo(
+    () => new Map(mergedMachines.flatMap((machine) => (
       machine.environment?.envId && machine.accountMachine?.machineKey
         ? [[machine.environment.envId, machine.accountMachine.machineKey] as const]
         : []
-    )));
-  }, [value.account.forgotten, value.account.machines, value.account.relayBaseUrls, value.account.removed, value.snapshot]);
+    ))),
+    [mergedMachines],
+  );
   useEffect(() => publishWebAccountMachineKeys(accountMachineKeys), [accountMachineKeys]);
   return (
-    <WebWorkspaceContext.Provider value={value}>
-      {children}
-    </WebWorkspaceContext.Provider>
+    <WebMachinesContext.Provider value={mergedMachines}>
+      <WebWorkspaceContext.Provider value={value}>
+        {children}
+      </WebWorkspaceContext.Provider>
+    </WebMachinesContext.Provider>
   );
 }
 
@@ -120,16 +138,5 @@ export function useOptionalWebWorkspace(): WebWorkspaceContextValue | null {
  * cannot disagree about which machines exist or what state they are in.
  */
 export function useWebMachines(): WebMachineEntry[] {
-  const workspace = useOptionalWebWorkspace();
-  return useMemo(() => (
-    workspace
-      ? mergeWebMachines({
-          accountMachines: workspace.account.machines,
-          snapshot: workspace.snapshot,
-          relayBaseUrls: workspace.account.relayBaseUrls,
-          forgottenMachines: workspace.account.forgotten,
-          removedMachines: workspace.account.removed,
-        })
-      : []
-  ), [workspace]);
+  return useContext(WebMachinesContext) ?? EMPTY_WEB_MACHINES;
 }

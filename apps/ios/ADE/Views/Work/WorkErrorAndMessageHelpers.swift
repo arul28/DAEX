@@ -548,7 +548,7 @@ struct WorkChatMessageFold {
       // its sender's note in the text (desktop `hasMessageSource`).
       let fromSender = envelope.userMessageProvenance != nil
         || envelope.userMessageBotAuthor != nil
-        || envelope.userMessageSentThroughMcp
+        || envelope.userMessageCarriesSenderNote
         || envelope.userMessageAdeReason == "chat_wait"
         || envelope.userMessageAdeReason == "automation_message"
       let text = fromSender ? workWithoutMessageSourceNote(rawText) : rawText
@@ -574,7 +574,9 @@ struct WorkChatMessageFold {
       if envelope.userMessageAdeReason == "cto_child_report"
           || envelope.userMessageAdeReason == "cto_review"
           || envelope.userMessageAdeReason == "cto_reaction_action"
-          || envelope.userMessageAdeReason == "cto_reaction_wake" { return }
+          || envelope.userMessageAdeReason == "cto_reaction_wake"
+          // A take over or hand back told to the running turn: the hold's card shows it.
+          || envelope.userMessageAdeReason == "tool_hold" { return }
       if let steerId {
         consumedSettledSteerIds.insert(steerId)
         if hiddenSteerIds.contains(steerId) { return }
@@ -662,6 +664,8 @@ struct WorkChatMessageFold {
           scheduledWakeLine: envelope.userMessageScheduledWakeLine,
           guestAuthorName: envelope.userMessageGuestAuthorName,
           botAuthor: envelope.userMessageBotAuthor,
+          leadInternal: envelope.leadInternal,
+          leadUserUpdate: envelope.leadUserUpdate,
           provenance: envelope.userMessageProvenance,
           attachments: attachments
         ))
@@ -681,6 +685,8 @@ struct WorkChatMessageFold {
         messages[itemIndex].markdown = mergeWorkStreamingText(messages[itemIndex].markdown, text)
         messages[itemIndex].textPhase = messages[itemIndex].textPhase ?? textPhase
         messages[itemIndex].replyTo = messages[itemIndex].replyTo ?? envelope.assistantReplyTo
+        if envelope.leadInternal { messages[itemIndex].leadInternal = true }
+        if envelope.leadUserUpdate { messages[itemIndex].leadUserUpdate = true }
         messages[itemIndex].assistantPreview = nil
         metadataTurnKeys[itemIndex].append(metadataKey)
         assistantMessageId = messages[itemIndex].id
@@ -689,15 +695,21 @@ struct WorkChatMessageFold {
          messages[lastIndex].turnId == turnId,
          messages[lastIndex].itemId == itemId,
          assistantTextPhasesAllowMerge(messages[lastIndex].textPhase, textPhase),
+         messages[lastIndex].leadUserUpdate == envelope.leadUserUpdate,
+         messages[lastIndex].leadInternal == envelope.leadInternal,
          canMergeWithPreviousAssistant {
         messages[lastIndex].markdown = mergeWorkStreamingText(messages[lastIndex].markdown, text)
         messages[lastIndex].textPhase = messages[lastIndex].textPhase ?? textPhase
         messages[lastIndex].replyTo = messages[lastIndex].replyTo ?? envelope.assistantReplyTo
+        if envelope.leadInternal { messages[lastIndex].leadInternal = true }
+        if envelope.leadUserUpdate { messages[lastIndex].leadUserUpdate = true }
         messages[lastIndex].assistantPreview = nil
         assistantMessageId = messages[lastIndex].id
-      } else if let duplicate = duplicateAssistantFragment(turnId: turnId, textPhase: textPhase, incoming: text) {
+      } else if let duplicate = duplicateAssistantFragment(turnId: turnId, textPhase: textPhase, leadUserUpdate: envelope.leadUserUpdate, incoming: text) {
         messages[duplicate.index].markdown = duplicate.merged
         messages[duplicate.index].replyTo = messages[duplicate.index].replyTo ?? envelope.assistantReplyTo
+        if envelope.leadInternal { messages[duplicate.index].leadInternal = true }
+        if envelope.leadUserUpdate { messages[duplicate.index].leadUserUpdate = true }
         assistantMessageId = messages[duplicate.index].id
       } else {
         appendAssistant(WorkChatMessage(
@@ -708,6 +720,8 @@ struct WorkChatMessageFold {
           turnId: turnId,
           itemId: itemId,
           textPhase: textPhase,
+          leadInternal: envelope.leadInternal,
+          leadUserUpdate: envelope.leadUserUpdate,
           // A merged message keeps its first fragment's key, as on desktop.
           assistantReactionKey: envelope.assistantMessageReactionKey,
           threadCommentKey: envelope.threadCommentMessageKey,
@@ -918,12 +932,14 @@ struct WorkChatMessageFold {
 
   /// The newest same-turn assistant message the incoming text duplicates, and
   /// the merged text. Only messages of the same non-blank turn qualify.
-  private func duplicateAssistantFragment(turnId: String?, textPhase: String?, incoming: String) -> (index: Int, merged: String)? {
+  private func duplicateAssistantFragment(turnId: String?, textPhase: String?, leadUserUpdate: Bool, incoming: String) -> (index: Int, merged: String)? {
     guard let turnKey = assistantDuplicateTurnKey(turnId),
           let candidates = assistantIndicesByTurn[turnKey] else { return nil }
     for index in candidates.reversed() {
       // The full fold skips a phase-incompatible candidate and keeps looking.
       guard assistantTextPhasesAllowMerge(messages[index].textPhase, textPhase) else { continue }
+      // What a Lead tells the person never joins the notes it wrote to itself.
+      guard messages[index].leadUserUpdate == leadUserUpdate else { continue }
       if let merged = mergedDuplicateAssistantText(existing: messages[index].markdown, incoming: incoming) {
         return (index, merged)
       }
@@ -1662,7 +1678,7 @@ func workChatEnvelopeOrderedBefore(_ lhs: WorkChatEnvelope, _ rhs: WorkChatEnvel
 /// the open card already waits and the chat says Needs you, so it is not drawn.
 func isWaitingOnYouReminder(_ event: AgentChatEvent) -> Bool {
   switch event {
-  case .turnHealth(_, _, _, let reason, _, _, _, _, _, let supportedActions, _, _):
+  case .turnHealth(_, _, _, let reason, _, _, _, _, _, let supportedActions, _, _, _):
     return reason == "waiting_on_input" && supportedActions.isEmpty
   case .codexTurnStalled(_, _, let reason, _, let recoveryOptions, _, _, _, _, _):
     return reason == "waiting_on_input" && (recoveryOptions ?? []).isEmpty
@@ -1708,6 +1724,8 @@ func makeWorkChatEnvelope(from entry: AgentChatEventEnvelope) -> WorkChatEnvelop
     subagentSpawnDepth: entry.subagentSpawnDepth,
     subagentResourceLinks: entry.subagentResourceLinks ?? [],
     subagentResumed: entry.subagentResumed,
+    subagentStandby: entry.subagentStandby,
+    subagentChildMachineName: entry.subagentChildMachineName,
     subagentReadOnly: entry.subagentReadOnly,
     apiErrorStatus: entry.apiErrorStatus,
     isLegacySubagentCompletedFrame: entry.isLegacySubagentCompletedFrame,
@@ -1729,11 +1747,14 @@ func makeWorkChatEnvelope(from entry: AgentChatEventEnvelope) -> WorkChatEnvelop
   envelope.userMessageAdeReason = entry.userMessageAdeReason
   envelope.userMessageAdeReasonLabel = entry.userMessageAdeReasonLabel
   envelope.statusSilentTurn = entry.statusSilentTurn
+  envelope.statusOpenPendingInputItemIds = entry.statusOpenPendingInputItemIds
   envelope.doneQuiet = entry.doneQuiet
+  envelope.leadInternal = entry.leadInternal
+  envelope.leadUserUpdate = entry.leadUserUpdate
   envelope.userMessageGuestAuthorName = entry.userMessageGuestAuthorName
   envelope.userMessageBotAuthor = entry.userMessageBotAuthor
   envelope.userMessageProvenance = entry.userMessageProvenance
-  envelope.userMessageSentThroughMcp = entry.userMessageSentThroughMcp
+  envelope.userMessageCarriesSenderNote = entry.userMessageCarriesSenderNote
   envelope.userMessageIsRecoveryHandOff = entry.userMessageIsRecoveryHandOff
   envelope.userMessageIsRestartResume = entry.userMessageIsRestartResume
   envelope.userMessageIsCardAnswer = entry.userMessageIsCardAnswer
@@ -2105,6 +2126,8 @@ private func mergedWorkChatEnvelope(existing: WorkChatEnvelope, incoming: WorkCh
     merged.assistantMessageReactionKey = existing.assistantMessageReactionKey ?? incoming.assistantMessageReactionKey
     merged.assistantReplyTo = existing.assistantReplyTo ?? incoming.assistantReplyTo
     merged.threadCommentMessageKey = existing.threadCommentMessageKey ?? incoming.threadCommentMessageKey
+    merged.leadInternal = existing.leadInternal || incoming.leadInternal
+    merged.leadUserUpdate = existing.leadUserUpdate || incoming.leadUserUpdate
     return merged
   default:
     return incoming
@@ -2225,6 +2248,27 @@ struct WorkPendingSteerModel: Identifiable, Equatable {
   var attachments: [AgentChatFileRef]? = nil
   let turnId: String?
   let timestamp: String
+
+  /// The words the person typed; `text` can lead with a sent comment block.
+  var typedText: String { workTextWithoutLeadingThreadReview(text) }
+
+  /// What a queued row shows: the typed words, else how many comments it carries.
+  var displayText: String {
+    let typed = typedText.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard typed.isEmpty, let review = workParseThreadReviewBlock(text) else { return typed.isEmpty ? text : typed }
+    return workThreadCommentCountLabel(review.comments.count)
+  }
+
+  /// All of it, for reading and copying: each comment's quote and note, then the typed words.
+  var fullText: String {
+    guard let review = workParseThreadReviewBlock(text) else { return text }
+    let comments = review.comments.map { comment in
+      [comment.quote.isEmpty ? "" : "“\(comment.quote)”", comment.note]
+        .filter { !$0.isEmpty }
+        .joined(separator: "\n")
+    }
+    return (comments + [review.rest]).filter { !$0.isEmpty }.joined(separator: "\n\n")
+  }
 }
 
 func workJSONObject(from text: String?) -> [String: Any]? {
@@ -2311,6 +2355,23 @@ func workReadAgentCard(detail: String?) -> WorkAgentCardModel? {
       model.choiceQuestionId = optionalString(body["choiceQuestionId"])
     }
     model.denyNote = workBoolValue(body["denyNote"]) == true
+    if let about = body["about"] as? [String: Any], let kind = optionalString(about["kind"]) {
+      model.about = WorkApprovalAbout(kind: WorkApprovalAbout.Kind(rawValue: kind) ?? .agent, label: optionalString(about["label"]))
+    }
+    if let summary = body["summary"] as? [String: Any],
+       let label = optionalString(summary["label"]),
+       let text = optionalString(summary["text"]) {
+      model.summary = WorkAgentCardCommandSummary(label: label, text: text, note: optionalString(summary["note"]))
+      // The descriptor's copy of a very long command is cut; the request's is whole.
+      let input = metadata["input"] as? [String: Any]
+      var commands: [String] = []
+      for key in ["command", "cmd", "CommandLine"] {
+        guard let command = input?[key] as? String, command.contains(where: { !$0.isWhitespace }),
+              !commands.contains(command) else { continue }
+        commands.append(command)
+      }
+      if !commands.isEmpty { model.subjectVerbatim = commands.joined(separator: "\n") }
+    }
     if workBoolValue(body["allow"]) == false {
       model.allow = false
       model.allowForChatLabel = nil
@@ -2394,9 +2455,10 @@ func workPendingQuestionOption(from value: Any?) -> WorkPendingQuestionOption? {
     value: rawValue,
     description: optionalString(object["description"]),
     recommended: workBoolValue(object["recommended"]) ?? false,
-    preview: optionalString(object["preview"]),
+    // Untrimmed: a sketch's first line keeps its indent.
+    preview: optionalString(object["preview"]) == nil ? nil : stringValue(object["preview"]),
     previewFormat: optionalString(object["previewFormat"])
-  )
+  ).readingPickMark()
 }
 
 func workStringArrayValue(_ value: Any?) -> [String]? {
@@ -2447,7 +2509,8 @@ func workPendingQuestionEntry(
     defaultAssumption: defaultAssumption,
     impact: impact,
     multiSelect: multiSelect,
-    isSecret: isSecret
+    isSecret: isSecret,
+    placeholder: optionalString(object["placeholder"])
   )
 }
 
@@ -2558,7 +2621,8 @@ func pendingWorkQuestionFromApproval(
       dismissible: workReadIsDismissible([request]),
       isCloudApproval: workReadIsCloudApproval(request),
       cloudLaneApproval: workReadCloudLaneApproval(request),
-      applePlanCard: workReadApplePlanCard(request)
+      applePlanCard: workReadApplePlanCard(request),
+      scoutTextingCard: workReadScoutTextingCard(request)
     )
   }
 
@@ -3056,6 +3120,12 @@ final class WorkKeyedLastValueMemo<Key: Equatable, Value>: @unchecked Sendable {
     lock.unlock()
     return value
   }
+
+  func removeAll() {
+    lock.lock()
+    entries.removeAll()
+    lock.unlock()
+  }
 }
 
 private let normalizedWorkToolIdentityMemo = WorkPureStringMemo<String>(computeNormalizedWorkToolIdentity)
@@ -3315,9 +3385,70 @@ func pendingWorkInputItemIds(from transcript: [WorkChatEnvelope]) -> Set<String>
   workPendingInputSweepState(from: transcript).openItemIds
 }
 
+/// True when an approval/question card intentionally outlives a later parent
+/// turn start: non-blocking cards (Codex steering / async questions), subagent
+/// cards (scout-mirrored child cards with `turnId: nil` or background subagents),
+/// Apple plan cards (`applePlanChoice`), and purchase cards (`purchaseCard`).
+/// Mirrors `pendingInputRequestOutlivesTurnStart` in `chatPendingInputRetention.ts`.
+func workApprovalOutlivesTurnStart(detail: String?, parsedQuestion: WorkPendingQuestionModel?) -> Bool {
+  if let parsedQuestion, !parsedQuestion.blocking || parsedQuestion.applePlanCard != nil {
+    return true
+  }
+  if workPendingSubagent(detail: detail) != nil {
+    return true
+  }
+  guard let detailObject = workJSONObject(from: detail),
+        let request = detailObject["request"] as? [String: Any]
+  else {
+    return false
+  }
+  if workBoolValue(request["blocking"] ?? request["isBlocking"] ?? request["is_blocking"]) == false {
+    return true
+  }
+  if let meta = request["providerMetadata"] as? [String: Any] {
+    if meta["applePlanChoice"] is [String: Any] { return true }
+    if workBoolValue(meta["purchaseCard"]) == true { return true }
+  }
+  return false
+}
+
+/// True when the host keeps a non-blocking card open after a stopped or failed
+/// turn: a device-pick card (`applePlanChoice.where`), or a question whose
+/// answer goes out as an ordinary message (`responseMode: "message"`, a Codex
+/// or ACP async question). The host never names the second kind as
+/// `pendingInputItemId`, so nothing brings it back once it is swept.
+/// Mirrors `pendingInputRequestOutlivesStoppedTurn` in `chatPendingInputRetention.ts`.
+func workApprovalOutlivesStoppedTurn(detail: String?, parsedQuestion: WorkPendingQuestionModel?) -> Bool {
+  if let parsedQuestion, !parsedQuestion.blocking, parsedQuestion.applePlanCard?.asksWhere != nil {
+    return true
+  }
+  guard let detailObject = workJSONObject(from: detail),
+        let request = detailObject["request"] as? [String: Any],
+        workBoolValue(request["blocking"] ?? request["isBlocking"] ?? request["is_blocking"]) == false,
+        let meta = request["providerMetadata"] as? [String: Any]
+  else {
+    return false
+  }
+  if optionalString(meta["responseMode"]) == "message" { return true }
+  return (meta["applePlanChoice"] as? [String: Any])?["where"] is [String: Any]
+}
+
+/// True when a non-silent turn start (`status: started`) supersedes an earlier
+/// blocking card from a previous turn (different or missing `turnId`). Shared
+/// by `workPendingInputSweepState` and `ChatThreadTimelineFold.WorkPendingInputFold`.
+func workPendingInputSupersededByTurnStart(cardTurnId: String?, startedTurnId: String?) -> Bool {
+  let cardTrimmed = cardTurnId?.trimmingCharacters(in: .whitespacesAndNewlines)
+  let startedTrimmed = startedTurnId?.trimmingCharacters(in: .whitespacesAndNewlines)
+  let cardNonEmpty = (cardTrimmed?.isEmpty == false) ? cardTrimmed : nil
+  let startedNonEmpty = (startedTrimmed?.isEmpty == false) ? startedTrimmed : nil
+  return cardNonEmpty == nil || startedNonEmpty == nil || cardNonEmpty != startedNonEmpty
+}
+
 func workPendingInputSweepState(from transcript: [WorkChatEnvelope]) -> WorkPendingInputSweepState {
   var approvals: [String: String?] = [:]
   var questions: [String: String?] = [:]
+  var outlivesTurnStartItemIds = Set<String>()
+  var outlivesStoppedTurnItemIds = Set<String>()
   // Recorded, not applied. Cleared by a re-request under the same id (a fresh
   // ask is not a swept one) and by a receipt (which deletes outright).
   var swept = Set<String>()
@@ -3330,25 +3461,42 @@ func workPendingInputSweepState(from transcript: [WorkChatEnvelope]) -> WorkPend
   for envelope in sortedWorkChatEnvelopes(transcript) {
     switch envelope.event {
     case .approvalRequest(let description, let detail, let itemId, let turnId):
-      if pendingWorkQuestionFromApproval(description: description, detail: detail, itemId: itemId) != nil {
+      let parsedQuestion = pendingWorkQuestionFromApproval(description: description, detail: detail, itemId: itemId)
+      if parsedQuestion != nil {
         questions.updateValue(turnId, forKey: itemId)
       } else {
         approvals.updateValue(turnId, forKey: itemId)
       }
+      if workApprovalOutlivesTurnStart(detail: detail, parsedQuestion: parsedQuestion) {
+        outlivesTurnStartItemIds.insert(itemId)
+      } else {
+        outlivesTurnStartItemIds.remove(itemId)
+      }
+      if workApprovalOutlivesStoppedTurn(detail: detail, parsedQuestion: parsedQuestion) {
+        outlivesStoppedTurnItemIds.insert(itemId)
+      } else {
+        outlivesStoppedTurnItemIds.remove(itemId)
+      }
       swept.remove(itemId)
     case .structuredQuestion(_, _, let itemId, let turnId):
       questions.updateValue(turnId, forKey: itemId)
+      outlivesTurnStartItemIds.remove(itemId)
+      outlivesStoppedTurnItemIds.remove(itemId)
       swept.remove(itemId)
     case .toolCall(let tool, let argsText, let itemId, _, let turnId):
       if isQuestionInputToolName(tool),
          pendingWorkQuestionFromAskUserToolCall(argsText: argsText, itemId: itemId) != nil {
         questions.updateValue(turnId, forKey: itemId)
+        outlivesTurnStartItemIds.remove(itemId)
+        outlivesStoppedTurnItemIds.remove(itemId)
         swept.remove(itemId)
       }
     case .pendingInputResolved(let itemId, _, _):
       // A hard delete, not a sweep: this is an explicit receipt.
       approvals.removeValue(forKey: itemId)
       questions.removeValue(forKey: itemId)
+      outlivesTurnStartItemIds.remove(itemId)
+      outlivesStoppedTurnItemIds.remove(itemId)
       swept.remove(itemId)
     case .toolResult(_, _, let itemId, _, _, _, _, _),
          .command(_, _, _, _, let itemId, _, _, _),
@@ -3356,6 +3504,25 @@ func workPendingInputSweepState(from transcript: [WorkChatEnvelope]) -> WorkPend
       // A provider approval shares its tool call's itemId, so the tool resolving
       // moots it — but leaves no receipt, so this is evidence and not proof.
       sweep(itemId)
+    case .status(let turnStatus, _, let turnId):
+      // A later non-silent turn starting is evidence that any earlier turn's
+      // receiptless blocking card is over (older hosts could clear a
+      // restart-preserved wait without writing `pending_input_resolved`). Only
+      // a sweep — the host's `pendingInputItemId` still brings back any active
+      // card.
+      if turnStatus == "started", envelope.statusSilentTurn != true {
+        let openItemIds = Set(envelope.statusOpenPendingInputItemIds ?? [])
+        for (itemId, itemTurnId) in approvals where !outlivesTurnStartItemIds.contains(itemId) && !openItemIds.contains(itemId) {
+          if workPendingInputSupersededByTurnStart(cardTurnId: itemTurnId, startedTurnId: turnId) {
+            sweep(itemId)
+          }
+        }
+        for (itemId, itemTurnId) in questions where !outlivesTurnStartItemIds.contains(itemId) && !openItemIds.contains(itemId) {
+          if workPendingInputSupersededByTurnStart(cardTurnId: itemTurnId, startedTurnId: turnId) {
+            sweep(itemId)
+          }
+        }
+      }
     case .done(let status, _, _, let turnId, _, _, _):
       if status == "completed" {
         // Approvals only, and only this turn's; questions outlive their turn.
@@ -3373,8 +3540,8 @@ func workPendingInputSweepState(from transcript: [WorkChatEnvelope]) -> WorkPend
           sweep(itemId)
         }
       } else {
-        for itemId in approvals.keys { sweep(itemId) }
-        for itemId in questions.keys { sweep(itemId) }
+        for itemId in approvals.keys where !outlivesStoppedTurnItemIds.contains(itemId) { sweep(itemId) }
+        for itemId in questions.keys where !outlivesStoppedTurnItemIds.contains(itemId) { sweep(itemId) }
       }
     default:
       continue

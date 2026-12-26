@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AgentChatEvent, AgentChatEventEnvelope } from "./types";
+import { recordAgentChatLiveAppend } from "./chatHistoryMerge";
 import {
   boundChatSourceRefs,
   chatSourceInitial,
@@ -9,6 +10,21 @@ import {
   normalizeSourceUrl,
   webSourceRefsFromValue,
 } from "./chatSources";
+import {
+  collapseChatTranscriptEvents,
+  collapseChatTranscriptEventsIncrementalWithContext,
+  filterVisibleTranscriptRows,
+  groupChatTranscriptRows,
+} from "../renderer/components/chat/chatTranscriptRows";
+import { foldTurnFailureRows } from "../renderer/components/chat/turnFailureRows";
+import {
+  deriveSentSubagentAnswersIncremental,
+  deriveSettledQueueRecoveryIdsIncremental,
+  deriveStaleInterruptReceiptsIncremental,
+  detectTailOnlyTextGrowth,
+  isTailOnlyTextGroupedPatch,
+  patchTailRow,
+} from "../renderer/components/chat/chatTranscriptTailPatch";
 
 function envelope(event: AgentChatEvent, sequence = 1): AgentChatEventEnvelope {
   return {
@@ -371,5 +387,167 @@ describe("deriveChatSources", () => {
     ]).sources;
     expect(chatSourceInitial(web!)).toBe("Z");
     expect(chatSourceInitial({ title: "x", path: "/repo/readme.md" })).toBe("R");
+  });
+
+  it("matches full recompute across incremental tail text deltas, scenes, interrupts, queue recoveries, and sources", () => {
+    const emptySet = new Set<string>();
+    const receiptIdentity = (event: Extract<AgentChatEvent, { type: "interrupt_receipt" }>) =>
+      `${event.turnId ?? ""}:${event.recoveryId ?? ""}`;
+    const env = (event: AgentChatEvent, seq: number): AgentChatEventEnvelope => envelope(event, seq);
+
+    const initial: AgentChatEventEnvelope[] = [
+      env({ type: "user_message", turnId: "t1", text: "Investigate https://docs.example.com/a" }, 1),
+      env({ type: "tool_call", turnId: "t1", itemId: "tc1", tool: "Read", args: { file_path: "/a.ts" } }, 2),
+      env({ type: "tool_result", turnId: "t1", itemId: "tc1", tool: "Read", status: "completed", result: "ok" }, 3),
+      env({
+        type: "interrupt_receipt",
+        turnId: "t1",
+        recoveryId: "rec-1",
+        stillQueuedUuids: [],
+        known: [],
+      }, 4),
+      env({ type: "done", turnId: "t1", status: "interrupted" }, 5),
+      env({
+        type: "queue_recovery",
+        recoveryId: "rec-1",
+        state: "available",
+        messageCount: 1,
+        expiresAt: "2026-12-19T18:00:00.000Z",
+        stopMode: "stop_and_clear",
+      }, 6),
+      env({ type: "system_notice", noticeKind: "info", message: "Unsent subagent answer", status: "unsent_subagent_answer", detail: "answer-1" }, 7),
+      env({ type: "user_message", turnId: "t2", text: "Continue" }, 8),
+      env({ type: "text", turnId: "t2", text: "Initial reply" }, 9),
+    ];
+
+    let events = initial;
+    let collapsed = collapseChatTranscriptEventsIncrementalWithContext(events, [], [], null);
+    let grouped = foldTurnFailureRows(groupChatTranscriptRows(filterVisibleTranscriptRows(collapsed.rows), []));
+
+    const steps: Array<{ delta: AgentChatEventEnvelope; expectTailOnly: boolean }> = [
+      { delta: env({ type: "text", turnId: "t2", text: " with more tokens" }, 10), expectTailOnly: true },
+      { delta: env({ type: "text", turnId: "t2", text: " see [spec](https://spec.example.com/v2)" }, 11), expectTailOnly: true },
+      { delta: env({ type: "text", turnId: "t2", text: "\n```scene\n{}\n```" }, 12), expectTailOnly: false },
+      { delta: env({ type: "done", turnId: "t2", status: "completed" }, 13), expectTailOnly: false },
+      {
+        delta: env({
+          type: "queue_recovery",
+          recoveryId: "rec-1",
+          state: "restored",
+          messageCount: 1,
+          expiresAt: "2026-12-19T18:00:00.000Z",
+          stopMode: "stop_and_clear",
+        }, 14),
+        expectTailOnly: false,
+      },
+      { delta: env({ type: "user_message", turnId: "t3", text: "answer-1" }, 15), expectTailOnly: false },
+      { delta: env({ type: "text", turnId: "t3", text: "Starting t3" }, 16), expectTailOnly: false },
+      { delta: env({ type: "text", turnId: "t3", text: " streaming delta" }, 17), expectTailOnly: true },
+      { delta: env({ type: "text", turnId: "t3", text: "\n~~~ SCENE\n{}\n~~~" }, 18), expectTailOnly: false },
+    ];
+
+    for (const step of steps) {
+      const nextEvents = [...events, step.delta];
+      recordAgentChatLiveAppend(nextEvents, { base: events, appendedFrom: events.length, replacedIndexes: [] });
+      const nextCollapsed = collapseChatTranscriptEventsIncrementalWithContext(
+        nextEvents,
+        events,
+        collapsed.rows,
+        collapsed.context,
+      );
+      const isTail = detectTailOnlyTextGrowth(collapsed.rows, nextCollapsed.rows);
+      expect(isTail).toBe(step.expectTailOnly);
+
+      const fullGrouped = foldTurnFailureRows(
+        groupChatTranscriptRows(filterVisibleTranscriptRows(nextCollapsed.rows), grouped),
+      );
+      if (isTail) {
+        const patched = patchTailRow(grouped, nextCollapsed.rows[nextCollapsed.rows.length - 1]!);
+        expect(patched).not.toBeNull();
+        expect(isTailOnlyTextGroupedPatch(grouped, patched!)).toBe(true);
+        expect(patched).toEqual(fullGrouped);
+        grouped = patched!;
+      } else {
+        grouped = fullGrouped;
+      }
+
+      const freshCopy = nextEvents.slice();
+      expect(deriveChatSources(nextEvents)).toEqual(deriveChatSources(freshCopy));
+      expect(deriveStaleInterruptReceiptsIncremental(nextEvents, receiptIdentity)).toEqual(
+        deriveStaleInterruptReceiptsIncremental(freshCopy, receiptIdentity),
+      );
+      expect(deriveSentSubagentAnswersIncremental(nextEvents, "unsent_subagent_answer", emptySet)).toEqual(
+        deriveSentSubagentAnswersIncremental(freshCopy, "unsent_subagent_answer", emptySet),
+      );
+      expect(deriveSettledQueueRecoveryIdsIncremental(nextEvents, emptySet)).toEqual(
+        deriveSettledQueueRecoveryIdsIncremental(freshCopy, emptySet),
+      );
+
+      events = nextEvents;
+      collapsed = nextCollapsed;
+    }
+
+    expect(deriveStaleInterruptReceiptsIncremental(events, receiptIdentity).has("t1:rec-1")).toBe(true);
+    expect(deriveSentSubagentAnswersIncremental(events, "unsent_subagent_answer", emptySet).has("answer-1")).toBe(true);
+    expect(deriveSettledQueueRecoveryIdsIncremental(events, emptySet).has("rec-1")).toBe(true);
+  });
+
+  it("stitches same-messageId fragments across leaked Antigravity child rows without merging across completed parent tool splits", () => {
+    const childToolId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb:call_42";
+    const swarmRows = collapseChatTranscriptEvents([
+      envelope({ type: "user_message", turnId: "t-swarm", text: "/swarm audit" }, 1),
+      envelope({ type: "text", turnId: "t-swarm", messageId: "step-7", text: "Swarm **ro" }, 2),
+      envelope({ type: "command", turnId: "t-swarm", itemId: childToolId, command: "rg foo", cwd: "/repo", output: "", status: "completed" }, 3),
+      envelope({ type: "text", turnId: "t-swarm", messageId: "step-7", text: "uted/delegated** cleanly." }, 4),
+      envelope({ type: "done", turnId: "t-swarm", status: "completed" }, 5),
+    ]);
+    const swarmTexts = swarmRows.filter((row) => row.event.type === "text").map((row) => (row.event as Extract<AgentChatEvent, { type: "text" }>).text);
+    expect(swarmTexts).toEqual(["Swarm **routed/delegated** cleanly."]);
+
+    // A normal parent tool call keeps pre- and post-tool text distinct even
+    // when the pre-tool line lacks terminal punctuation and the post-tool
+    // reply begins with a lowercase word.
+    const parentRows = collapseChatTranscriptEvents([
+      envelope({ type: "user_message", turnId: "t-parent", text: "search docs" }, 1),
+      envelope({ type: "text", turnId: "t-parent", messageId: "msg-1", text: "Checking the config" }, 2),
+      envelope({ type: "web_search", turnId: "t-parent", itemId: "search-1", query: "daex", status: "completed" }, 3),
+      envelope({ type: "text", turnId: "t-parent", messageId: "msg-1", text: "found the issue." }, 4),
+      envelope({ type: "done", turnId: "t-parent", status: "completed" }, 5),
+    ]);
+    const parentTexts = parentRows.filter((row) => row.event.type === "text").map((row) => (row.event as Extract<AgentChatEvent, { type: "text" }>).text);
+    expect(parentTexts).toEqual(["Checking the config", "found the issue."]);
+
+    // Separate sentences around an approval prompt stay below the prompt rather
+    // than merging above it, while leaked child splits between finished
+    // sentences preserve a paragraph break.
+    const approvalRows = collapseChatTranscriptEvents([
+      envelope({ type: "user_message", turnId: "t-approval", text: "deploy" }, 1),
+      envelope({ type: "text", turnId: "t-approval", messageId: "msg-2", text: "Please approve the deploy." }, 2),
+      envelope({ type: "approval_request", turnId: "t-approval", itemId: "apr-1", kind: "command", description: "Run deploy" }, 3),
+      envelope({ type: "text", turnId: "t-approval", messageId: "msg-2", text: "All done." }, 4),
+      envelope({ type: "done", turnId: "t-approval", status: "completed" }, 5),
+    ]);
+    expect(approvalRows.filter((row) => row.event.type === "text").map((row) => (row.event as Extract<AgentChatEvent, { type: "text" }>).text))
+      .toEqual(["Please approve the deploy.", "All done."]);
+
+    const sentenceSwarmRows = collapseChatTranscriptEvents([
+      envelope({ type: "user_message", turnId: "t-swarm-2", text: "/swarm" }, 1),
+      envelope({ type: "text", turnId: "t-swarm-2", messageId: "step-8", text: "First step done." }, 2),
+      envelope({ type: "command", turnId: "t-swarm-2", itemId: childToolId, command: "ls", cwd: "/repo", output: "", status: "completed" }, 3),
+      envelope({ type: "text", turnId: "t-swarm-2", messageId: "step-8", text: "Next step ready." }, 4),
+      envelope({ type: "done", turnId: "t-swarm-2", status: "completed" }, 5),
+    ]);
+    expect(sentenceSwarmRows.filter((row) => row.event.type === "text").map((row) => (row.event as Extract<AgentChatEvent, { type: "text" }>).text))
+      .toEqual(["First step done.\n\nNext step ready."]);
+
+    const codeSwarmRows = collapseChatTranscriptEvents([
+      envelope({ type: "user_message", turnId: "t-swarm-3", text: "/swarm" }, 1),
+      envelope({ type: "text", turnId: "t-swarm-3", messageId: "step-9", text: "Use `obj." }, 2),
+      envelope({ type: "command", turnId: "t-swarm-3", itemId: childToolId, command: "ls", cwd: "/repo", output: "", status: "completed" }, 3),
+      envelope({ type: "text", turnId: "t-swarm-3", messageId: "step-9", text: "method()` next." }, 4),
+      envelope({ type: "done", turnId: "t-swarm-3", status: "completed" }, 5),
+    ]);
+    expect(codeSwarmRows.filter((row) => row.event.type === "text").map((row) => (row.event as Extract<AgentChatEvent, { type: "text" }>).text))
+      .toEqual(["Use `obj.method()` next."]);
   });
 });

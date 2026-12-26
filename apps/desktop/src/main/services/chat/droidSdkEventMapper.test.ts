@@ -198,6 +198,38 @@ describe("mapDroidSdkMessageToChatEvents — structured assistant content", () =
     }]);
   });
 
+  it("populates event.mcp for Droid mcp_<server>_<tool> calls and keeps MCP tools with command args as tool_call rows", () => {
+    const { map: mapWithState } = statefulMap();
+    const call = mapWithState({
+      type: "tool_call",
+      toolUseId: "cto-1",
+      name: "mcp_daex-cto_watchTerminal",
+      input: { command: "npm test", ptyId: "pty-1" },
+    });
+    expect(call).toEqual([{
+      type: "tool_call",
+      tool: "mcp_daex-cto_watchTerminal",
+      args: { command: "npm test", ptyId: "pty-1" },
+      mcp: { server: "daex-cto", tool: "watchTerminal" },
+      itemId: "cto-1",
+      turnId: "turn-1",
+    }]);
+    const result = mapWithState({
+      type: "tool_result",
+      toolUseId: "cto-1",
+      content: "watching",
+    });
+    expect(result).toEqual([{
+      type: "tool_result",
+      tool: "mcp_daex-cto_watchTerminal",
+      result: "watching",
+      mcp: { server: "daex-cto", tool: "watchTerminal" },
+      itemId: "cto-1",
+      turnId: "turn-1",
+      status: "completed",
+    }]);
+  });
+
   it("surfaces a terminal error with its provider message", () => {
     // The worker re-emits the failed `result`'s error as an `error` event so the
     // turn's cause reaches the transcript instead of only the done status.

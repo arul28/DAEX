@@ -8,7 +8,7 @@ import type {
   AppleSimulatorDeviceType,
 } from "../../../shared/types/iosSimulator";
 import { AppleNoInstalledSimulatorsError, AppleRuntimeNotInstalledError } from "./appleDeviceErrors";
-import { appleRuntimeScore } from "../../../shared/appleRuntimeVersions";
+import { compareAppleRuntimesNewestFirst } from "../../../shared/appleRuntimeVersions";
 
 /**
  * What `simctl` says this Mac has: runtimes, the device types each one runs,
@@ -35,10 +35,14 @@ export function appleDeviceFamily(input: { deviceTypeIdentifier?: string | null;
 }
 
 
-/** `com.apple.CoreSimulator.SimRuntime.iOS-26-3` → `iOS 26.3`, and the same for watchOS, tvOS, xrOS. */
+/**
+ * `com.apple.CoreSimulator.SimRuntime.iOS-26-3` → `iOS 26.3`, and the same for
+ * watchOS, tvOS, xrOS. A model-specific runtime's hardware suffix is not part
+ * of its name: `iOS-27-2-iPhone19-4` is `iOS 27.2`, as simctl names it.
+ */
 function appleRuntimeName(runtimeKey: string): string {
   const tail = runtimeKey.split(".").pop() ?? runtimeKey;
-  const match = /^([A-Za-z]+)-(.+)$/u.exec(tail);
+  const match = /^([A-Za-z]+)-(\d+(?:-\d+)*)(?:-|$)/u.exec(tail);
   return match ? `${match[1]} ${match[2]!.replace(/-/g, ".")}` : tail;
 }
 
@@ -125,6 +129,7 @@ export function appleInstalledSimulatorsFrom(devices: Map<string, SimctlListedDe
       udid: device.udid,
       name: device.name,
       runtime: device.runtime,
+      runtimeIdentifier: device.runtimeIdentifier,
       state: device.state,
       isAvailable: true,
       family: appleDeviceFamily({ deviceTypeIdentifier: device.deviceTypeIdentifier, name: device.name }),
@@ -145,7 +150,12 @@ type SimctlRuntimesJson = {
   }>;
 };
 
-/** `simctl list runtimes available --json` into the installed runtimes, iOS first and newest first. */
+/**
+ * `simctl list runtimes available --json` into the installed runtimes, iOS
+ * first and newest first. Two runtimes of one platform at the same version
+ * sort the one that runs more device types first, so "the newest" never
+ * depends on the order simctl happened to print them in.
+ */
 export function parseAppleInstalledRuntimes(stdout: string): AppleInstalledRuntime[] {
   const parsed = JSON.parse(stdout) as SimctlRuntimesJson;
   const runtimes: AppleInstalledRuntime[] = [];
@@ -168,11 +178,7 @@ export function parseAppleInstalledRuntimes(stdout: string): AppleInstalledRunti
       deviceTypes,
     });
   }
-  return runtimes.sort((a, b) => {
-    const byPlatform = Number(b.platform === "iOS") - Number(a.platform === "iOS");
-    if (byPlatform !== 0) return byPlatform;
-    return appleRuntimeScore(b.version || b.name) - appleRuntimeScore(a.version || a.name);
-  });
+  return runtimes.sort(compareAppleRuntimesNewestFirst);
 }
 
 /** `simctl list devicetypes -j`: the profile bundle of one device type, or null. */
@@ -229,10 +235,22 @@ export function matchesSimulatorName(device: { udid: string; name: string }, wan
 /**
  * The runtime and device type a new lane device is made from.
  *
- * Order: an explicit `runtime`/`deviceType`, then `from` (an installed
- * simulator whose model and runtime to copy — never its data), then the newest
- * installed iOS runtime with the device type this project used last, else the
- * first iPhone that runtime lists (CoreSimulator lists the newest first).
+ * The model: an explicit `deviceType`, else `from`'s model (an installed
+ * simulator whose model and runtime to copy, never its data), else the model
+ * the person chose for this project (`preferredDeviceType`, Settings or the
+ * plan card), else the model this project used last, else the first iPhone
+ * the chosen runtime lists (CoreSimulator lists the newest first). A chosen or
+ * last-used model no installed runtime runs is passed over, never an error.
+ *
+ * The runtime: an explicit `runtime`, else `from`'s runtime by its exact
+ * CoreSimulator identifier (its display name only when the identifier is
+ * unknown). An exact identifier match beats every name or version match; when
+ * more than one installed runtime answers to what was named, the first of them
+ * that runs the wanted model, else the first of them. With no runtime named,
+ * the newest iOS runtime that runs the wanted model; when none runs it, the
+ * newest iOS runtime. The wanted model is the explicit or `from`'s one, else
+ * the chosen one, else the remembered one (the first of them that a candidate
+ * runtime runs). `runtimes` must be in `parseAppleInstalledRuntimes` order.
  */
 export function pickAppleDeviceSpec(input: {
   runtimes: AppleInstalledRuntime[];
@@ -240,6 +258,8 @@ export function pickAppleDeviceSpec(input: {
   runtime?: string | null;
   deviceType?: string | null;
   from?: string | null;
+  /** The person's own pick for this project (the `sim_model` preference). */
+  preferredDeviceType?: string | null;
   lastDeviceType?: string | null;
 }): { runtime: AppleInstalledRuntime; deviceType: AppleSimulatorDeviceType } {
   const runtimes = input.runtimes.filter((runtime) => runtime.deviceTypes.length > 0);
@@ -255,23 +275,33 @@ export function pickAppleDeviceSpec(input: {
     if (!source) {
       throw new AdeExpectedError(`No installed simulator matches ${from}. Run device-list --installed to see what this Mac has.`, "user");
     }
-    wantedRuntime ??= source.runtime;
+    wantedRuntime ??= source.runtimeIdentifier?.trim() || source.runtime;
     wantedType ??= source.deviceTypeIdentifier;
   }
-  // With no runtime named, the newest iOS runtime that runs the model asked
-  // for. Point releases can be narrow: iOS 27.1 runs only the iPhone Duo, so
-  // "an iPad" means iOS 27.0 there.
   const runsType = (candidate: AppleInstalledRuntime, wanted: string) =>
     candidate.deviceTypes.some((type) => type.identifier === wanted || matchesName(type.name, wanted));
-  const iosRuntimes = runtimes.filter((candidate) => candidate.platform === "iOS");
-  const preferredType = wantedType;
-  const runtime = wantedRuntime
-    ? runtimes.find((candidate) => candidate.identifier === wantedRuntime
-      || matchesName(candidate.name, wantedRuntime)
-      || candidate.version === wantedRuntime)
-    : (preferredType ? iosRuntimes.find((candidate) => runsType(candidate, preferredType)) : undefined) ?? iosRuntimes[0];
-  if (!wantedRuntime && !runtime) throw new AppleNoInstalledSimulatorsError();
-  if (!runtime) throw new AppleRuntimeNotInstalledError(`Runtime ${wantedRuntime}`, runtimeNames);
+  // The person's choice first, then the last-used model: the first of them a
+  // runtime runs. One that none runs falls through to the next.
+  const remembered = [input.preferredDeviceType, input.lastDeviceType]
+    .map((value) => value?.trim() || null)
+    .filter((value): value is string => Boolean(value));
+  const named = (wanted: string) => {
+    const byIdentifier = runtimes.filter((candidate) => candidate.identifier === wanted);
+    return byIdentifier.length
+      ? byIdentifier
+      : runtimes.filter((candidate) => matchesName(candidate.name, wanted) || candidate.version === wanted);
+  };
+  const pool = wantedRuntime ? named(wantedRuntime) : runtimes.filter((candidate) => candidate.platform === "iOS");
+  // Point releases can be narrow (iOS 27.1 runs only the iPhone Duo), and two
+  // runtimes can answer to one name (`--runtime "iOS 27.2"`: the standard one
+  // and a Duo-only one), so a runtime that runs the model wins.
+  const modelToRun = wantedType ?? remembered.find((model) => pool.some((candidate) => runsType(candidate, model))) ?? null;
+  const runningModel = (candidates: AppleInstalledRuntime[]) =>
+    (modelToRun ? candidates.find((candidate) => runsType(candidate, modelToRun)) : undefined) ?? candidates[0];
+  const runtime = runningModel(pool);
+  if (!runtime) {
+    throw wantedRuntime ? new AppleRuntimeNotInstalledError(`Runtime ${wantedRuntime}`, runtimeNames) : new AppleNoInstalledSimulatorsError();
+  }
   const findType = (wanted: string) => runtime.deviceTypes.find((type) => type.identifier === wanted || matchesName(type.name, wanted));
   if (wantedType) {
     const type = findType(wantedType);
@@ -283,9 +313,7 @@ export function pickAppleDeviceSpec(input: {
     }
     return { runtime, deviceType: type };
   }
-  const last = input.lastDeviceType?.trim();
-  const remembered = last ? findType(last) : undefined;
-  const deviceType = remembered
+  const deviceType = remembered.map(findType).find(Boolean)
     ?? runtime.deviceTypes.find((type) => type.family === "iphone")
     ?? runtime.deviceTypes[0]!;
   return { runtime, deviceType };

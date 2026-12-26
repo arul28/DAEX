@@ -1,4 +1,8 @@
 import { appControlFrameEventLaneId } from "../../desktop/src/shared/appControlFrameDemand";
+import {
+  isChatLifecycleEdgeEvent,
+  readChatEnvelopeSessionId,
+} from "../../desktop/src/shared/chatEventFilter";
 import type { BufferedEvent } from "./eventBuffer";
 
 /**
@@ -79,4 +83,41 @@ export function passesPtyDataFilter(
   const inner = payload.event as Record<string, unknown> | null | undefined;
   const ptyId = inner && typeof inner === "object" && typeof inner.ptyId === "string" ? inner.ptyId : "";
   return !ptyId || ptyDataIds.has(ptyId);
+}
+
+const MAX_CHAT_EVENT_FILTER_IDS = 2_000;
+
+/**
+ * The chat sessions whose streaming deltas a client wants, from a
+ * `chatSessionIds` param: null when the client sent no list (fail-open
+ * wildcard: send every chat event).
+ *
+ * Lifecycle/meta/attention edge events always cross the tunnel regardless of
+ * this allow-list so sidebars, badges, chimes, and auth monitors stay current;
+ * only high-frequency streaming deltas for background chats are filtered out.
+ */
+export function readChatEventFilter(value: unknown): Set<string> | null {
+  if (!Array.isArray(value)) return null;
+  const ids = new Set<string>();
+  for (const item of value.slice(0, MAX_CHAT_EVENT_FILTER_IDS)) {
+    if (typeof item !== "string") continue;
+    const id = item.trim();
+    if (id && id.length <= 256) ids.add(id);
+  }
+  return ids;
+}
+
+/**
+ * False only for high-frequency streaming chat deltas of sessions outside
+ * `chatSessionIds`. Non-chat events and chat lifecycle edges always pass.
+ */
+export function passesChatEventFilter(
+  event: BufferedEvent,
+  chatSessionIds: ReadonlySet<string> | null,
+): boolean {
+  if (!chatSessionIds) return true;
+  const sessionId = readChatEnvelopeSessionId(event.payload);
+  if (!sessionId) return true;
+  if (isChatLifecycleEdgeEvent(event.payload)) return true;
+  return chatSessionIds.has(sessionId);
 }

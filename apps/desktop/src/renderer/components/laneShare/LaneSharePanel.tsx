@@ -1,3 +1,4 @@
+import { useStreamerMode } from "../../lib/streamerMode";
 import React from "react";
 import { useNavigate } from "react-router-dom";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
@@ -31,6 +32,7 @@ import { cn } from "../ui/cn";
 import { Z_LAYERS } from "../ui/zLayers";
 import { MENU_CONTENT_CLASS, MENU_ITEM_CLASS, MENU_SEPARATOR_CLASS } from "../ui/paneMenuTokens";
 import { confirmHighRiskShare, useLaneShareDefaults } from "./laneShareDefaults";
+import { laneTypeOnCheckouts } from "./laneShareRoutes";
 import { LANE_SHARE_UNDO_MS, removeLaneShareWithUndo, revokeGivenShares, undoLaneShareRemoval } from "./laneShareActions";
 import {
   formatLaneShareAgo,
@@ -56,6 +58,7 @@ import {
   laneSharePresenceText,
   laneSharePresetOf,
   laneShareRequester,
+  requireVisibleRecipient,
   laneShareRoleLabel,
   laneShareRoleOf,
   type LaneSharePerson,
@@ -113,7 +116,7 @@ export type LaneSharePanelProps = {
   focusGrantId?: string | null;
   /**
    * The lane is the main checkout: a guest's agents would run in the
-   * repository root on its current branch. Unset: read from this tab's lanes.
+   * repository root on its current branch. Unset: read from the lanes this window lists.
    */
   isPrimary?: boolean;
   onClose: () => void;
@@ -129,25 +132,12 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
   const requests = React.useMemo(() => allRequests.filter((request) => request.laneId === laneId), [allRequests, laneId]);
   const { defaults } = useLaneShareDefaults();
   const onCloud = useAdeCloudLaneForBinding(props.pin ?? null) != null;
-  const primaryFromStore = useAppStore((s) => {
-    if (props.isPrimary != null) return false;
-    const targetPinKey = props.pin?.key ?? null;
-    if (!targetPinKey || targetPinKey === s.projectBinding?.key) {
-      const own = s.lanes.find((lane) => lane.id === laneId);
-      if (own) return own.laneType === "primary";
-    }
-    const slices = Object.values(s.crossMachineLanesByMachineId);
-    if (targetPinKey) {
-      const matched = slices.find((slice) => slice.binding?.key === targetPinKey)?.lanes.find((lane) => lane.id === laneId);
-      if (matched) return matched.laneType === "primary";
-    }
-    for (const slice of slices) {
-      const found = slice.lanes.find((lane) => lane.id === laneId);
-      if (found) return found.laneType === "primary";
-    }
-    return s.lanes.find((lane) => lane.id === laneId)?.laneType === "primary";
+  const laneType = useAppStore((s) => {
+    const target = pin ?? s.projectBinding;
+    return target ? laneTypeOnCheckouts(laneId, [target], s) : null;
   });
-  const isPrimary = props.isPrimary ?? primaryFromStore;
+  // A lane no list names yet counts as the main checkout, so its warning is never missing.
+  const isPrimary = props.isPrimary ?? (laneType === null || laneType === "primary");
   const displayLaneName = laneDisplayName({ name: laneName, laneType: isPrimary ? "primary" : "worktree" });
   const [now] = React.useState(() => Date.now());
 
@@ -329,6 +319,7 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
     }
     const rights = forHost(withLaneSharePreset(defaults.rights, laneSharePresetOf(role), defaultModels));
     const who = "email" in target ? target.email : `@${target.github.login}`;
+    if (!requireVisibleRecipient(who)) return;
     const high = laneShareRiskLevel(rights).level === "high";
     setBusy("invite");
     setLine(null);
@@ -388,7 +379,7 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
   };
 
   const changeRole = async (share: LaneShareGivenEntry, next: LaneShareRole) => {
-    if (!share.local) return;
+    if (!share.local || !requireVisibleRecipient(laneSharePerson(share).name)) return;
     const preset = laneSharePresetOf(next);
     const rights = forHost(withLaneSharePreset(share.rights ?? defaults.rights, preset, defaultModels));
     const high = laneShareRiskLevel(rights).level === "high";
@@ -406,6 +397,7 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
   };
 
   const resend = async (share: LaneShareGivenEntry) => {
+    if (!requireVisibleRecipient(laneSharePerson(share).name)) return;
     setBusy(`resend:${share.grantId}`);
     try {
       const result = await window.ade.laneShare.resendInvite({ grantId: share.grantId }, requirePin(pin, NO_PIN));
@@ -428,6 +420,7 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
   };
 
   const decide = async (request: LaneShareGiverRequestView, approve: boolean, chosen?: LaneShareRole) => {
+    if (approve && !requireVisibleRecipient(laneShareRequester(request).name)) return;
     setBusy(`request:${request.id}`);
     setLine(null);
     try {
@@ -716,6 +709,7 @@ function PersonRow({
   onMove: (() => void) | null;
   onRemove: (() => void) | null;
 }) {
+  const streamerMode = useStreamerMode();
   const person = laneSharePerson(share);
   const here = share.state === "active" && share.connectedDevices > 0;
   const status = revokePending ? "Removing access…"
@@ -771,7 +765,7 @@ function PersonRow({
                 <DropdownMenu.Item
                   className={MENU_ITEM_CLASS}
                   onSelect={onMove}
-                  title={`${laneShareGuestShortName(share.receiverEmail)} picks one of their computers and accepts within 15 minutes.`}
+                  title={`${laneShareGuestShortName(streamerMode ? null : share.receiverEmail)} picks one of their computers and accepts within 15 minutes.`}
                 >
                   <ArrowSquareOut size={13} aria-hidden />Move chat to them…
                 </DropdownMenu.Item>

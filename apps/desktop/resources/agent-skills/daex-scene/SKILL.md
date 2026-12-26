@@ -63,9 +63,13 @@ The scene sits in your reply, on the chat's own background.
 
 1. Write the scene to a file (`/tmp/<name>.html`), body only or a whole fence.
 2. `daex scene preview /tmp/<name>.html --text`. It renders the scene exactly as
-   the chat will, in a hidden window, and prints a screenshot path and every
+   the chat will and prints a screenshot path and every
    problem: script errors, blocked requests, a scene that never settles, and
-   source mistakes the policy turns into blanks.
+   source mistakes the policy turns into blanks. Preview needs a live DAEX brain.
+   Without the desktop app the brain uses headless Chromium. Set `DAEX_CHROMIUM_PATH`
+   on that host to choose its executable. The PNG defaults to the project's
+   `.ade/cache/scene-previews` there. Use `--out <path>` for a chosen file in
+   your workspace or `--no-cache` to check without saving a cached PNG.
 3. Open the screenshot and look at it: `ok` only means nothing threw. Check
    the layout (columns lined up, nothing cut off or overlapping, text
    readable). Fix and preview again until it is right. Check `--theme light` if colors matter; `--width 980` for wide panes.

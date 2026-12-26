@@ -28,6 +28,8 @@ import type {
   DiagnosticsManualSendResult,
   DiagnosticsPrepareResult,
 } from "../../../shared/types/diagnostics";
+import type { DiagnosticRemoteTargetHint } from "../../../shared/remoteDiagnostics";
+import { withTimeout } from "../shared/withTimeout";
 import { randomUUID } from "node:crypto";
 
 /**
@@ -56,7 +58,7 @@ import { randomUUID } from "node:crypto";
 
 type ManualSendFailure = Extract<DiagnosticsManualSendResult, { ok: false }>["reason"];
 
-export type AutoDiagnosticsRequest = {
+export type AutoDiagnosticsRequest = DiagnosticRemoteTargetHint & {
   /** Short machine code, e.g. `brain_crash_looping`. Never free text. */
   failureCode: string;
   /** Which screen or subsystem produced it; matches the manual surfaces. */
@@ -96,17 +98,8 @@ export const MANUAL_DIAGNOSTICS_IPC_TIMEOUT_MS = DIAGNOSTICS_QUEUE_WAIT_MS + 40_
 type DiagnosticsJobKind = "auto" | "manual";
 
 /** Settles true when `done` settles first, false when `ms` passes first. The timer never outlives the wait. */
-function settlesWithin(done: Promise<void>, ms: number): Promise<boolean> {
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  return Promise.race([
-    done.then(() => true),
-    new Promise<boolean>((resolve) => {
-      timer = setTimeout(() => resolve(false), ms);
-      if (typeof timer.unref === "function") timer.unref();
-    }),
-  ]).finally(() => {
-    if (timer) clearTimeout(timer);
-  });
+async function settlesWithin(done: Promise<void>, ms: number): Promise<boolean> {
+  return (await withTimeout(done.then(() => true), ms)) === true;
 }
 
 export type PreparedSendAnswer = {
@@ -125,6 +118,7 @@ export type PreparedSendAnswer = {
 type PreparedManualReport = {
   built: AutoDiagnosticsReport;
   context: ManualDiagnosticsContext;
+  ownerId: string | null;
   expiresAtMs: number;
 };
 
@@ -151,6 +145,16 @@ export type AutoDiagnosticsServiceDeps = {
   logger?: AutoDiagnosticsLogger;
   /** A development build sends nothing on its own (`runAutoDiagnosticsSend`). */
   devBuild?: boolean;
+  /**
+   * Best-effort signed-in Clerk access token so reports file under `u-<userId>/`
+   * in R2 instead of `anon-<ip-hash>`. Bounded by a short timeout and falls
+   * back to anonymous if absent, slow, throwing, or rejected with 401.
+   */
+  getAccessToken?: () => Promise<string | null> | string | null;
+  /** Signed-in account owner id, used to invalidate prepared reports across account switches. */
+  getAccountOwnerId?: () => string | null;
+  /** Resolves the account directory base URL matching the active auth service (optional). */
+  resolveUploadBaseUrl?: () => string | null;
   /**
    * Test seams. `upload` is typed by what this service needs of an answer
    * rather than as `typeof uploadDiagnosticReport`, so a test can pass a plain
@@ -212,6 +216,54 @@ export function createAutoDiagnosticsService(
   const upload = deps.upload ?? uploadDiagnosticReport;
   const writeReportFile = deps.writeReportFile ?? writeDiagnosticReportFile;
   const env = deps.env ?? process.env;
+  const readBestEffortToken = async (): Promise<string | null> => {
+    if (!deps.getAccessToken) return null;
+    const outcome = await withTimeout(
+      Promise.resolve()
+        .then(() => deps.getAccessToken?.() ?? null)
+        .then((value) => ({ ok: true as const, value }))
+        .catch((error: unknown) => {
+          deps.logger?.warn?.("diagnostics.account_token_unavailable", {
+            reason: "error",
+            errorKind: error instanceof Error ? error.name : "unknown",
+          });
+          return { ok: false as const };
+        }),
+      2_000,
+    );
+    if (outcome === null) {
+      deps.logger?.warn?.("diagnostics.account_token_unavailable", { reason: "timeout" });
+      return null;
+    }
+    if (!outcome.ok) return null;
+    return typeof outcome.value === "string" && outcome.value.trim() ? outcome.value.trim() : null;
+  };
+  const uploadBuiltReport = async (
+    built: AutoDiagnosticsReport,
+    options: { auto: boolean; failureCode: string },
+  ): Promise<AutoDiagnosticsUploadResult> => {
+    const token = await readBestEffortToken();
+    const overrideUrl = (() => {
+      try {
+        return deps.resolveUploadBaseUrl?.() ?? env.ADE_ACCOUNT_DIRECTORY_URL;
+      } catch (error) {
+        deps.logger?.warn?.("diagnostics.upload_base_url_failed", {
+          errorKind: error instanceof Error ? error.name : "unknown",
+        });
+        return env.ADE_ACCOUNT_DIRECTORY_URL;
+      }
+    })();
+    return upload({
+      baseUrl: resolveDiagnosticsUploadBaseUrl(overrideUrl, env),
+      report: built.report,
+      ...(token ? { token } : {}),
+      installId: built.installId === "unknown" ? null : built.installId,
+      machineId: built.machineId ?? null,
+      appVersion: deps.appVersion,
+      auto: options.auto,
+      failureCode: options.failureCode,
+    });
+  };
   // One at a time. Two failures that fire together would otherwise race on the
   // budget file and, worse, run two report collections at once on a machine
   // that is already unwell. A job that meets a running one waits for it
@@ -263,16 +315,7 @@ export function createAutoDiagnosticsService(
         surface: request.surface,
         build: (failureCode) => deps.buildReport({ ...request, failureCode }),
         reportPathOf: (built) => (writeReportFile(built.filePath, built.report) ? built.filePath : null),
-        send: async (built, failureCode) =>
-          upload({
-            baseUrl: resolveDiagnosticsUploadBaseUrl(env.ADE_ACCOUNT_DIRECTORY_URL),
-            report: built.report,
-            installId: built.installId === "unknown" ? null : built.installId,
-            machineId: built.machineId ?? null,
-            appVersion: deps.appVersion,
-            auto: true,
-            failureCode,
-          }),
+        send: (built, failureCode) => uploadBuiltReport(built, { auto: true, failureCode }),
         onSent: deps.onSent,
         logger: deps.logger,
         capture: deps.capture,
@@ -330,7 +373,8 @@ export function createAutoDiagnosticsService(
       }
       const id = randomUUID();
       const expiresAtMs = now() + PREPARED_REPORT_TTL_MS;
-      prepared.set(id, { built, context: manualContext, expiresAtMs });
+      const ownerId = deps.getAccountOwnerId?.() ?? null;
+      prepared.set(id, { built, context: manualContext, ownerId, expiresAtMs });
       return {
         ok: true,
         id,
@@ -384,8 +428,12 @@ export function createAutoDiagnosticsService(
     const release = await acquire("manual");
     if (!release) return { result: { ok: false, reason: "failed" }, context };
     try {
-      // Cancel or a newer report may have dropped this one during the wait.
+      // Cancel, a newer report, or an account change during the wait invalidates this draft.
       if (prepared.get(id) !== entry) return { result: { ok: false, reason: "expired" }, context: null };
+      if (deps.getAccountOwnerId && deps.getAccountOwnerId() !== entry.ownerId) {
+        prepared.delete(id);
+        return { result: { ok: false, reason: "expired" }, context: null };
+      }
       const claim = claimManualDiagnosticsSend({
         filePath: deps.stateFilePath,
         source: "desktop",
@@ -412,14 +460,8 @@ export function createAutoDiagnosticsService(
 
       let result: AutoDiagnosticsUploadResult;
       try {
-        result = await upload({
-          baseUrl: resolveDiagnosticsUploadBaseUrl(env.ADE_ACCOUNT_DIRECTORY_URL),
-          report: built.report,
-          installId: built.installId === "unknown" ? null : built.installId,
-          machineId: built.machineId ?? null,
-          appVersion: deps.appVersion,
-          // `auto: false` is the whole point of the flag: server-side these have
-          // to stay separable from the reports nobody chose to file.
+        // `auto: false` keeps manual reports separable from automatic sends server-side.
+        result = await uploadBuiltReport(built, {
           auto: false,
           failureCode: MANUAL_DIAGNOSTICS_FAILURE_CODE,
         });

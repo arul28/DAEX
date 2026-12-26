@@ -27,15 +27,22 @@ access, credits and limits; clients only show the answer.
 | `apps/desktop/src/main/services/adeCloud/cloudPhoneRun.ts`, `cloudPhoneViewHost.ts` | Run bookkeeping and chat notices; the offscreen window that paints the provider's page for the desktop pane. |
 | `apps/ade-cli/src/cliCloudIphone.ts`, `cliDevices.ts` | `daex apple` verbs as `cloud_phone` actions; the `ios@cloud` device row. |
 | `apps/desktop/src/renderer/components/apple/CloudIphonePanel.tsx`, `useCloudPhoneFrames.ts`, `apps/desktop/src/renderer/state/cloudPhoneLive.ts` | The tools pane, its frames, and the live state the pane and top bar share. |
-| `apps/ios/ADE/Services/SyncService+CloudPhone.swift`, `apps/ios/ADE/Views/Cloud/CloudIphoneLiveViewer.swift`, `apps/ios/ADE/Views/Cloud/CloudPhoneSheet.swift`, `CloudIphoneCard.swift`, `CloudPhoneProviderPicker.swift` | The iPhone app's `LiveStage` viewer (`CloudIphoneLiveStore`), `CloudIphoneModel` lifecycle, Dusk hero/2x2 card, Keep on (`cloudPhone.keepAlive`), Phone inspector, and testers' provider pick. |
+| `apps/ios/ADE/Services/SyncService+CloudPhone.swift`, `apps/ios/ADE/Views/Cloud/CloudIphoneLiveViewer.swift`, `apps/ios/ADE/Views/Cloud/CloudPhoneSheet.swift`, `CloudIphoneCard.swift`, `CloudPhoneProviderPicker.swift` | The iPhone app's `LiveStage` viewer (`CloudIphoneLiveStore`): it opens watching, and its floating orb holds Take over, Placement, the device tiles, More and Exit viewer, like the simulator viewer's; `CloudIphoneModel` lifecycle, Dusk hero/2x2 card, Keep on (`cloudPhone.keepAlive`), Phone inspector, and testers' provider pick. |
 
 ## Gotchas / fragile areas
 
 - **Provider keys are Worker secrets.** `NOMAC_API_KEY` and
   `REVYL_PARTNER_API_KEY` never reach a brain, CLI or renderer.
 - **One phone per account.** Every chat that picked `ios@cloud` drives the same
-  phone. Every command but `status`, `build`, `release` and `build-log` starts a phone
-  (reads too), idle minutes count, and a phone stops after 2 idle minutes (`CLOUD_PHONE_IDLE_SECONDS`; Revyl's minimum is 5) or 2 hours
+  phone. A command that brings something (`start`, `launch`, `install`, `test`,
+  Expo, a tunnel, `open-url`, a restored state, a setting, `record start`) starts one. A command
+  that only reads or drives one (`snapshot`, `act`, `screenshot`, `logs`, `perf`, `network`,
+  `relaunch`, `state list`, `control storekit status`, …; `onlyRunning` in `ensure`) answers `phone_not_running`
+  with none up, and starts nothing: a new phone has no app of the person's. It asks the server with `attach`,
+  which never starts a phone, so one that ends at that moment is not replaced either, and it shows no
+  approval card. A phone that the server can't read just now (`unreadable`) is told as not answering, never as off,
+  and its tunnels stay open. An agent whose person moved iPhone work off the cloud can't use a running phone either.
+  Idle minutes count, and a phone stops after 2 idle minutes (`CLOUD_PHONE_IDLE_SECONDS`; Revyl's minimum is 5) or 2 hours
   (`CLOUD_PHONE_MAX_MINUTES`). Batch work.
 - **Not on a DAEX Cloud Mac.** That Mac runs its own simulator, so on it
   `daex devices use ios@cloud` and `daex apple --machine cloud` refuse
@@ -151,9 +158,9 @@ credits when that switch is on. Out of credits with extra off, a start answers
   nobody pays for.
 - **Free-use cap:** a free-plan start is refused (503, unexplained) once the
   month's free use reaches the owner's cap.
-- **Agents:** people and attended chats use it freely within credits. Unattended
-  agents (full-auto chat, automation, DAEX MCP app) only when the agent limits
-  allow spending (`unattendedSpend`); plan-mode chats never. The RPC server
+- **Agents:** a person starts it freely within credits. An agent's start asks the
+  person on a card, a full-auto chat's too, unless a saved always-allow rule for
+  the iPhone covers it. An automation starts it without asking; plan-mode chats never. The RPC server
   stamps the caller on `CLOUD_PHONE_SPEND_ACTIONS`; `cloudPhoneAgentGuard` in
   `registry.ts` checks it.
 - **What agents read:** `daex cloud status` carries `credits`, `iphone` (access,
@@ -178,11 +185,12 @@ credits when that switch is on. Out of credits with extra off, a start answers
   try instead (a Mac's simulator, a preview, launch arguments; `INSTEAD`), and
   that Free's iPhone does the rest. Needs no one phone does together answer 409
   `phone_lacks` and say to split them. A tester's pick never moves (409 when
-  it can't). A running phone is never swapped for a need: 409 `phone_lacks`
-  says to stop it and run the command again (on Free, the paid-plan answer
-  instead). The brain asks with the command's need (`withPhone`), so
-  `control orientation`, `perf`, `shake` or a `pinch` step on no running phone
-  starts one that can. `GET /cloud/phone` with no phone running adds
+  it can't). A running phone is never swapped for a need: 409 `phone_lacks`,
+  and the brain's sentence names the stop and the `launch --needs` that gets one that can
+  (on Free, the paid-plan answer instead). The brain asks with the command's need (`withPhone`), so
+  `control orientation` or `locale` on no running phone
+  starts one that can. `perf`, `shake` or a `pinch` step only uses a phone already up: its
+  refusal names the `launch --needs` that gets one. `GET /cloud/phone` with no phone running adds
   `onRequest` (what a start that needs it gets on this plan) and `paidOnly`. A free plan's
   refused start answers 503 `phone_busy`. A lost answer (5xx, timeout) is never
   retried elsewhere. Only providers this client can drive count (the brain names
@@ -248,7 +256,9 @@ credits when that switch is on. Out of credits with extra off, a start answers
   One build (`app_run`/`tests_run`) runs per phone at a time (`buildSlots` in
   the driver): a build takes the phone's slot before its request goes out, a
   newer one (another chat's too) waits for the older's job id and cancels it
-  first, and `stop` cancels it; a build whose cancel failed keeps its slot and
+  first, and `stop` cancels it. The same chat's same build (source and options:
+  `joinSameWork` in `cloudPhoneService.ts`) is no newer one: it waits for the build
+  under way and answers its result. A build whose cancel failed keeps its slot and
   the newer answers `build_busy`. NoMac builds Debug or Release only:
   `launch` refuses another configuration before a phone starts unless the
   build's tools (a recorded Metal need NoMac's hosts lack) send it to another
@@ -386,7 +396,10 @@ tools pane (CloudIphonePanel)   CLI (daex apple …)   any provider's agent
   `screenshot`, `launch`, `installApp`, `control`, `logs`, `record`, `runTests`,
   `perf`; `build` and `buildLog` (no phone, no credits, so agents use them
   without the spending guard); and `view` and `keepAlive` for the pane. `getStatus` carries
-  `lastActivityAt` (this brain's last call) for the idle countdown. When an agent
+  `lastActivityAt` (this brain's last call) for the idle countdown. With no live
+  phone it carries `lastEndReason` and `lastStoppedWhy`, and `daex apple status`
+  prints them ("last phone ended: …"), so a phone that died by itself does not
+  read as one that was stopped. When an agent
   chat's call starts a phone, that chat gets one notice, and another when the
   phone is found ended (`cloudPhoneRun.ts`).
 - **CLI.** `cliCloudIphone.ts` maps each `daex apple` verb to one `cloud_phone`

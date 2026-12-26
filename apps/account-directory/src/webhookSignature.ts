@@ -5,6 +5,7 @@
  * the signature header (space separated, so a key rotation can send two). The
  * timestamp must lie within five minutes of now.
  */
+import { constantTimeEqual } from "../../worker-common/src/crypto";
 
 /** Svix's own replay window. */
 const TIMESTAMP_TOLERANCE_SECONDS = 5 * 60;
@@ -29,13 +30,6 @@ function bytesToBase64(bytes: ArrayBuffer): string {
   let binary = "";
   for (const byte of new Uint8Array(bytes)) binary += String.fromCharCode(byte);
   return btoa(binary);
-}
-
-function constantTimeEqual(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let index = 0; index < a.length; index += 1) diff |= a.charCodeAt(index) ^ b.charCodeAt(index);
-  return diff === 0;
 }
 
 export async function verifyWebhookSignature(args: {

@@ -191,6 +191,19 @@ function copilotSdkRuntimePlatforms(platform: NodeJS.Platform, arch: string): st
   return [];
 }
 
+const MAX_BUNDLED_COPILOT_CACHE_ENTRIES = 32;
+const bundledCopilotSdkRuntimeCache = new Map<string, string | null>();
+
+function rememberBundledCopilotRuntime(key: string, value: string | null): string | null {
+  bundledCopilotSdkRuntimeCache.delete(key);
+  bundledCopilotSdkRuntimeCache.set(key, value);
+  if (bundledCopilotSdkRuntimeCache.size > MAX_BUNDLED_COPILOT_CACHE_ENTRIES) {
+    const oldest = bundledCopilotSdkRuntimeCache.keys().next().value;
+    if (oldest !== undefined) bundledCopilotSdkRuntimeCache.delete(oldest);
+  }
+  return value;
+}
+
 function bundledCopilotSdkRuntime(args?: {
   platform?: NodeJS.Platform;
   arch?: string;
@@ -203,6 +216,15 @@ function bundledCopilotSdkRuntime(args?: {
   // ESM (`tsx` from source) has no `__filename`; the script it runs is ADE's own.
   const script = process.argv[1];
   const fromFile = typeof __filename === "string" ? __filename : script && path.isAbsolute(script) ? script : null;
+  if (!resourcesPath && !fromFile) return null;
+
+  const cacheKey = `${platform}:${arch}:${resourcesPath ?? ""}:${fromFile ?? ""}:${process.env.NODE_PATH ?? ""}`;
+  if (bundledCopilotSdkRuntimeCache.has(cacheKey)) {
+    const cached = bundledCopilotSdkRuntimeCache.get(cacheKey) ?? null;
+    if (cached === null || isCopilotRuntime(cached, platform)) return cached;
+    bundledCopilotSdkRuntimeCache.delete(cacheKey);
+  }
+
   for (const runtimePlatform of copilotSdkRuntimePlatforms(platform, arch)) {
     const packageName = `copilot-sdk-${runtimePlatform}`;
     const roots: string[] = [];
@@ -224,10 +246,12 @@ function bundledCopilotSdkRuntime(args?: {
     }
     for (const root of roots) {
       const candidate = path.join(root, "prebuilds", runtimePlatform, wrapper);
-      if (isCopilotRuntime(candidate, platform)) return candidate;
+      if (isCopilotRuntime(candidate, platform)) {
+        return rememberBundledCopilotRuntime(cacheKey, candidate);
+      }
     }
   }
-  return null;
+  return rememberBundledCopilotRuntime(cacheKey, null);
 }
 
 /**

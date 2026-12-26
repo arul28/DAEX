@@ -7,6 +7,7 @@ import {
   hashAccountUserId,
   summarizeDiagnosticRemoteMachines,
   type DiagnosticLogTail,
+  type DiagnosticRemoteDiagnostics,
   type DiagnosticReportContext,
   type DiagnosticVolumeSpace,
 } from "../../../../../ade-cli/src/services/diagnostics/diagnosticReport";
@@ -26,6 +27,8 @@ import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/pro
 import { readVolumeSpace } from "../storage/volume";
 import { readLastFailure } from "../runtime/lastFailureStore";
 import { resolvePathWithinRoot } from "../shared/utils";
+import { withTimeout } from "../shared/withTimeout";
+import type { DiagnosticRemoteTargetHint } from "../../../shared/remoteDiagnostics";
 
 export {
   buildDiagnosticReport,
@@ -74,7 +77,7 @@ export function resolveRevealableDiagnosticReport(
   return allowed ? normalized : null;
 }
 
-export type DiagnosticReportRequest = DiagnosticReportContext & {
+export type DiagnosticReportRequest = DiagnosticReportContext & DiagnosticRemoteTargetHint & {
   /** Verbatim `UpdateTransactionResult` (or anything JSON) from the caller. */
   updateTransaction?: unknown;
   /**
@@ -83,6 +86,13 @@ export type DiagnosticReportRequest = DiagnosticReportContext & {
    * recognise and therefore did not collect project state for.
    */
   extraNotes?: readonly string[];
+};
+
+export type DiagnosticsRemoteReaders = {
+  getSnapshot: () => unknown;
+  collectRemote: (
+    hint: DiagnosticRemoteTargetHint & { surface: string },
+  ) => Promise<DiagnosticRemoteDiagnostics | null> | DiagnosticRemoteDiagnostics | null;
 };
 
 export type DiagnosticReportDeps = {
@@ -103,6 +113,8 @@ export type DiagnosticReportDeps = {
   getLocalRuntimeStatus?: () => Promise<unknown> | unknown;
   /** Raw snapshot is reduced to privacy-safe counts before report assembly. */
   getRemoteRuntimeSnapshot?: () => Promise<unknown> | unknown;
+  /** Collects privacy-safe remote/cloud machine context and (when connected) redacted brain logs. */
+  collectRemoteMachineDiagnostics?: DiagnosticsRemoteReaders["collectRemote"];
   diagnoseProject?: (projectRoot: string) => Promise<unknown>;
   /** Deadline for each optional step above. Test seam; defaults to 8s. */
   stepTimeoutMs?: number;
@@ -161,21 +173,7 @@ function bestEffortStep<T>(
   run: () => Promise<T> | T,
   timeoutMs = DIAGNOSTIC_STEP_TIMEOUT_MS,
 ): Promise<T | null> {
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  return Promise.race([
-    Promise.resolve()
-      .then(run)
-      .catch(() => null),
-    new Promise<null>((resolve) => {
-      // Unref'd so an outstanding step can never hold the process open.
-      timer = setTimeout(() => resolve(null), timeoutMs);
-      if (typeof timer.unref === "function") timer.unref();
-    }),
-    // Losing the race does not cancel the timer, so a step that answers first
-    // would otherwise leave a handle per report alive for the full deadline.
-  ]).finally(() => {
-    if (timer) clearTimeout(timer);
-  });
+  return withTimeout(Promise.resolve().then(run), timeoutMs);
 }
 
 /**
@@ -207,7 +205,16 @@ export async function collectDiagnosticReport(
   // often did not ask for. The Electron-only extras below are the only thing
   // this report adds.
   const machineLayout = resolveMachineAdeLayout(env);
-  const [sources, osProductVersion, localRuntimeStatus, remoteRuntimeSnapshot, recoveryDiagnosis, machineHealth, hardware] = await Promise.all([
+  const [
+    sources,
+    osProductVersion,
+    localRuntimeStatus,
+    remoteRuntimeSnapshot,
+    remoteDiagnostics,
+    recoveryDiagnosis,
+    machineHealth,
+    hardware,
+  ] = await Promise.all([
     collectMachineDiagnosticSourcesAsync({
       env,
       projectRoot,
@@ -217,6 +224,21 @@ export async function collectDiagnosticReport(
     (deps.readOsProductVersion ?? readMacProductVersion)().catch(() => null),
     bestEffortStep(() => deps.getLocalRuntimeStatus?.() ?? null, deps.stepTimeoutMs),
     bestEffortStep(() => deps.getRemoteRuntimeSnapshot?.() ?? null, deps.stepTimeoutMs),
+    deps.collectRemoteMachineDiagnostics
+      ? bestEffortStep(
+          () => deps.collectRemoteMachineDiagnostics?.({
+            surface: request.surface,
+            remoteTargetId: request.remoteTargetId ?? null,
+            remoteMachineKey: request.remoteMachineKey ?? null,
+            remoteProjectId: request.remoteProjectId ?? null,
+            ...(request.localOnly ? { localOnly: true } : {}),
+          }) ?? null,
+          // Keep headroom above the collector's 7.5 s inner RPC deadline so a
+          // slow remote brain degrades to `liveStatus = "timed_out"` instead of
+          // discarding all remote/cloud metadata.
+          deps.stepTimeoutMs ?? 10_000,
+        )
+      : Promise.resolve(null),
     projectRoot && deps.diagnoseProject
       ? bestEffortStep(() => deps.diagnoseProject?.(projectRoot) ?? null, deps.stepTimeoutMs)
       : Promise.resolve(null),
@@ -307,6 +329,7 @@ export async function collectDiagnosticReport(
       updateTransaction: request.updateTransaction ?? null,
     },
     remoteMachines: summarizeDiagnosticRemoteMachines(remoteRuntimeSnapshot),
+    remoteDiagnostics,
     storage: sources.storage,
     storageEnvironment: sources.storageEnvironment,
     logs,

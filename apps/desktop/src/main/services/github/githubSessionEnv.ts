@@ -101,14 +101,13 @@ export function createGithubSessionEnv(deps: {
   peekAccountGhToken?: () => string | null;
   /** The stored personal access token (local or synced from account), no request. */
   peekAccountPatToken?: () => string | null;
+  /** The person's GitHub sign-in for DAEX Upstream, asked for only when nothing else answers (githubUpstreamCredential.ts). */
+  readUpstreamToken?: (() => Promise<string | null>) | null;
   readGrant: AppGrantReader;
   /** The owner of the project's GitHub repository, or null. */
   readRepoOwner: () => Promise<string | null>;
-  /**
-   * The owner from the repository's own config file, no process started; null
-   * when it does not say. Lets the first chat of a project know the owner.
-   */
-  peekRepoOwner?: () => string | null;
+  /** The owner Git verified for the current config, if already available. */
+  peekRepoOwner?: (allowSessionHint?: boolean) => string | null;
   hasOwnGhLogin?: (env: NodeJS.ProcessEnv) => boolean;
   now?: () => number;
   /**
@@ -120,12 +119,11 @@ export function createGithubSessionEnv(deps: {
 }) {
   const now = deps.now ?? (() => Date.now());
   const hasOwnGhLogin = deps.hasOwnGhLogin ?? ghHasOwnGithubLogin;
-  let lastOwner: string | null = null;
   let warming: Promise<unknown> | null = null;
 
   /** The per-call shim for `owner` (or ownerless session when null), or null when the shim is off. */
   const shimFor = (env: NodeJS.ProcessEnv, owner: string | null): GithubSessionEnv | null => {
-    const shim = githubShellShimEnv(env, owner);
+    const shim = githubShellShimEnv(env, owner, process.platform, projectKey);
     if (!shim) return null;
     // A frozen token an older ADE parent left would outlive its renewal: empty it.
     if (env[GH_TOKEN_SOURCE_ENV] === GH_TOKEN_SOURCE_ACCOUNT_APP) {
@@ -153,6 +151,9 @@ export function createGithubSessionEnv(deps: {
       return null;
     }
   };
+  const upstreamToken = async (): Promise<string | null> => await deps.readUpstreamToken?.() ?? null;
+  /** A login the shim can answer with later, when it has none to show now. */
+  const mayAnswerLater = (): boolean => Boolean(accountPatToken() || deps.readUpstreamToken);
   /** The account App token when the owner's installation exists, with whether it can write git. */
   const appTokenGrantFor = async (owner: string): Promise<{ token: string; canWriteGit: boolean } | null> => {
     const token = await deps.readAccountAppToken();
@@ -184,9 +185,9 @@ export function createGithubSessionEnv(deps: {
     const currentFallback = fallback ? readFallback() : null;
     if (capability === "git") {
       if (appGrant?.canWriteGit) return appGrant.token;
-      return currentFallback ?? appGrant?.token ?? null;
+      return currentFallback ?? await upstreamToken() ?? appGrant?.token ?? null;
     }
-    return appGrant?.token ?? currentFallback;
+    return appGrant?.token ?? currentFallback ?? (accountPatToken() ? null : await upstreamToken());
   };
 
   /**
@@ -195,14 +196,15 @@ export function createGithubSessionEnv(deps: {
    * account's `gh` login copy (and for `git`, the saved PAT), else null (the
    * shim steps aside). Cached answers mostly: the token client and the grant
    * reader keep theirs, so a run costs no request. An upload gets only a
-   * non-App token (`gh` login copy or PAT), with no request at all.
+   * non-App token (`gh` login copy or PAT), with no request at all. DAEX
+   * Upstream's sign-in comes last everywhere.
    */
   const tokenForOwner = async (requestedOwner: string | null, options?: { use?: GithubShellTokenUse }): Promise<string | null> => {
-    if (options?.use === GH_TOKEN_USE_UPLOAD) return accountGhToken() ?? accountPatToken();
-    if (options?.use === GH_TOKEN_USE_GIT) return await appTokenOrCopy(requestedOwner ?? lastOwner, "git");
-    return await appTokenOrCopy(requestedOwner ?? lastOwner, "read");
+    if (options?.use === GH_TOKEN_USE_UPLOAD) return accountGhToken() ?? accountPatToken() ?? await upstreamToken();
+    const owner = requestedOwner ?? await deps.readRepoOwner().catch(() => null);
+    return await appTokenOrCopy(owner, options?.use === GH_TOKEN_USE_GIT ? "git" : "read");
   };
-  if (deps.answersShells !== false) setGithubShellTokenAnswer(tokenForOwner);
+  const projectKey = deps.answersShells !== false ? setGithubShellTokenAnswer(tokenForOwner) : null;
 
   const needsToken = (env: NodeJS.ProcessEnv): boolean => !envHasOwnGithubToken(env) && !hasOwnGhLogin(env);
 
@@ -211,13 +213,12 @@ export function createGithubSessionEnv(deps: {
     try {
       if (!needsToken(env)) return null;
       const owner = await deps.readRepoOwner();
-      lastOwner = owner;
       // No GitHub owner (no remote yet, or a scout workspace): still attach
       // the live shim when the account holds any git/gh credential, else
       // fall back to the frozen `gh` login copy.
       if (!owner) {
         const ghCopy = accountGhToken();
-        if (ghCopy || accountPatToken() || deps.peekAccountAppToken()) {
+        if (ghCopy || mayAnswerLater() || deps.peekAccountAppToken()) {
           const shim = shimFor(env, null);
           if (shim) return shim;
         }
@@ -225,7 +226,7 @@ export function createGithubSessionEnv(deps: {
       }
       const token = await appTokenOrCopy(owner);
       if (token) return envFor(token, env, owner);
-      return accountPatToken() ? shimFor(env, owner) : null;
+      return mayAnswerLater() ? shimFor(env, owner) : null;
     } catch {
       return null;
     }
@@ -242,22 +243,26 @@ export function createGithubSessionEnv(deps: {
    * For a synchronous environment build (a chat's): cached values only. With
    * the owner known but the token or the installation answer not cached, the
    * chat still gets the shim, which asks for the token on each run (and steps
-   * aside while ADE has none). With no owner yet, or the shim off, a cold
-   * cache answers null. Either way the cache fills itself for the next process.
+   * aside while ADE has none). The first chat can start before Git answers.
+   * In that case the shim resolves the owner for this project on first use.
    */
   const peekForSession = (env: NodeJS.ProcessEnv): GithubSessionEnv | null => {
     try {
       if (!needsToken(env)) return null;
-      if (!lastOwner) lastOwner = deps.peekRepoOwner?.() ?? null;
-      const owner = lastOwner;
+      let owner = deps.peekRepoOwner?.() ?? null;
       if (!owner) {
+        // A Windows standalone session has no live shim. If Git config has
+        // includes, use the last verified owner only to check a cached grant
+        // while refreshing it. Never use this hint to select a repository.
+        const hint = deps.peekRepoOwner?.(true);
         warm(env);
         const ghCopy = accountGhToken();
-        if (ghCopy || accountPatToken() || deps.peekAccountAppToken()) {
+        if (projectKey || ghCopy || accountPatToken() || deps.peekAccountAppToken()) {
           const shim = shimFor(env, null);
           if (shim) return shim;
         }
-        return ghCopy ? frozenEnv(ghCopy) : null;
+        if (!hint) return ghCopy ? frozenEnv(ghCopy) : null;
+        owner = hint;
       }
       const token = deps.peekAccountAppToken();
       const cached = token ? deps.readGrant.peek?.(owner, "account_app", token) ?? null : null;
@@ -269,7 +274,7 @@ export function createGithubSessionEnv(deps: {
       if (cached.stale) warm(env);
       const answer = cached.grant?.installed ? token : accountGhToken();
       if (answer) return envFor(answer, env, owner);
-      return accountPatToken() ? shimFor(env, owner) : null;
+      return mayAnswerLater() ? shimFor(env, owner) : null;
     } catch {
       return null;
     }

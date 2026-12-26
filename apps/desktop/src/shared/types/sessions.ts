@@ -28,8 +28,18 @@ import type { ModelId } from "./core";
 import type { LaneLinearIssue, LaneType } from "./lanes";
 import type { SessionBackgroundWork } from "../sessionCanonicalState";
 import type { SessionPrFollowUpVerdict, SessionWorkGroup, WorkGroupSummary } from "../workGroups";
+import type { LeadAvatarConfig, LeadAvatarMaterial, LeadAvatarSpec, LeadChildReportMode, SessionLeadConfig } from "../lead";
 
-export type { SessionPrFollowUpVerdict, SessionWorkGroup, WorkGroupSummary };
+export type {
+  SessionPrFollowUpVerdict,
+  SessionWorkGroup,
+  WorkGroupSummary,
+  LeadAvatarConfig,
+  LeadAvatarMaterial,
+  LeadAvatarSpec,
+  LeadChildReportMode,
+  SessionLeadConfig,
+};
 
 /**
  * Fixed activity labels for a live turn. ADE detects them from the turn's tool
@@ -105,6 +115,7 @@ export type TerminalToolType =
   | "claude-orchestrated"
   | "codex-orchestrated"
   | "opencode-orchestrated"
+  | "t3-chat"
   | "codex-chat"
   | "claude-chat"
   | "opencode-chat"
@@ -188,6 +199,16 @@ export function isTrackedAgentCliToolType(
     || toolType === "opencode-orchestrated";
 }
 
+/**
+ * Whether `toolType` represents an agent chat (Cursor or any `*-chat` tool);
+ * tracked CLIs and plain shells return false.
+ */
+export function isChatToolType(toolType: string | null | undefined): boolean {
+  if (!toolType) return false;
+  const normalized = toolType.trim().toLowerCase();
+  return normalized === "cursor" || normalized.endsWith("-chat");
+}
+
 export type TerminalRuntimeState = "running" | "waiting-input" | "idle" | "exited" | "killed";
 
 /** Explicit settle pin. Cleared on activity with `settled_at`. */
@@ -258,6 +279,12 @@ export type TerminalResumeTargetKind = "session" | "thread";
 export type TerminalResumeLaunchConfig = {
   permissionMode?: AgentChatPermissionMode | null;
   droidPermissionMode?: AgentChatDroidPermissionMode | null;
+  /**
+   * The highest mode a Droid session that an agent imported may run in. Droid
+   * opens a saved session in the mode saved with it, so each start sends this.
+   * A mode picked later replaces it.
+   */
+  droidPermissionCeiling?: AgentChatDroidPermissionMode | null;
   musePermissionMode?: AgentChatMusePermissionMode | null;
 
   devinPermissionMode?: AgentChatDevinPermissionMode | null;
@@ -447,6 +474,8 @@ export type TerminalSessionSummary = {
   statusNote?: string | null;
   /** Optional cross-lane / cross-machine workstream group metadata (`terminal_sessions.work_group_json`). */
   workGroup?: SessionWorkGroup | null;
+  /** Optional DAEX Lead coordinator configuration (`terminal_sessions.lead_json`). */
+  lead?: SessionLeadConfig | null;
   /** Optional in-memory Jev verdict for merged-PR follow-up triage (falls back to deterministic cues). */
   prFollowUpVerdict?: SessionPrFollowUpVerdict | null;
   /** Optional for older peers and project databases that predate this report. */
@@ -564,9 +593,9 @@ export type TerminalSessionSummary = {
   spawnKind?: AgentChatSpawnKind;
   /**
    * Host-computed count of settled same-lane nested subagents (including
-   * grandchildren flattened to this root parent) when a compact session list
-   * omits settled nested subagents (`excludeSettledSubagents: true`). Absent on
-   * older hosts or when 0.
+   * grandchildren flattened to this root parent, stopping below any non-root
+   * DAEX Lead) when a compact session list omits settled nested subagents
+   * (`excludeSettledSubagents: true`). Absent on older hosts or when 0.
    */
   settledSubagentCount?: number;
   /**
@@ -609,6 +638,16 @@ export type TerminalSessionSummary = {
   parentIdentityKey?: string | null;
   /** The scout whose chat started this one (`parentIdentityKey` is then `cto`); absent for a project's CTO. */
   parentBotId?: string | null;
+  /**
+   * What the chat itself is, when it is not a Work chat: a CTO's or scout's
+   * chat (`identityKey`, and `botId` for a scout) or a side chat. A terminal
+   * such a chat opened carries its chat's. A session list leaves these rows
+   * out; a read by id still answers, so it carries this and the reader can tell
+   * (`isHiddenFromWork`). Absent on every Work row.
+   */
+  identityKey?: string | null;
+  botId?: string | null;
+  sideChatParentSessionId?: string | null;
   /** Cursor Cloud agent id when this chat is a live view of a cloud agent. */
   cursorCloudAgentId?: string | null;
   /**
@@ -697,6 +736,26 @@ export function isTerminalSessionDone(
 ): boolean {
   return Boolean(row.settledAt) || Boolean(row.archivedAt)
     || row.status === "completed" || row.status === "failed" || row.status === "disposed";
+}
+
+/** Whose a hidden row is; see the same fields on `TerminalSessionSummary`. */
+export type HiddenChatMarker = Pick<TerminalSessionSummary, "identityKey" | "botId" | "sideChatParentSessionId">;
+
+/** The marker a chat gives its row (and its terminals' rows): null for a Work chat. */
+export function hiddenChatMarker(chat: HiddenChatMarker): HiddenChatMarker | null {
+  if (chat.identityKey) return { identityKey: chat.identityKey, ...(chat.botId ? { botId: chat.botId } : {}) };
+  return chat.sideChatParentSessionId ? { sideChatParentSessionId: chat.sideChatParentSessionId } : null;
+}
+
+/**
+ * A chat with a place of its own, never a Work row: a CTO's or scout's chat
+ * (its own page) or a side chat (inside its main chat). Also a terminal one of
+ * them opened, which may be an open tab but is never a row.
+ */
+export function isHiddenFromWork(
+  row: { identityKey?: string | null; sideChatParentSessionId?: string | null },
+): boolean {
+  return Boolean(row.identityKey || row.sideChatParentSessionId);
 }
 
 /**
@@ -1098,6 +1157,10 @@ export type ChatTerminalReadResult = {
   terminalId: string;
   data: string;
   nextSince: number;
+  /** True when output before or beyond this slice was truncated or dropped. */
+  truncated?: boolean;
+  /** UTF-16 code units skipped between the caller's cursor (or start) and the returned slice (same unit as `data.length` / `nextSince`). */
+  droppedBytes?: number;
   /** The terminal's state when read (older brains omit it). */
   status?: TerminalSessionStatus;
   /** Its exit code once it ended; null while it runs or when unknown. */
@@ -1226,7 +1289,15 @@ export type ChatTerminalPreviewResult = {
   capturedAt: string;
 };
 
+/**
+ * The session id of a `TerminalSessionChangedEvent` that names no session: ADE
+ * Web hears only that a machine's sessions changed, not which. No session has
+ * it, so a listener reads the machine's list instead of that session.
+ */
+export const SESSIONS_INVALIDATED_SESSION_ID = "__ade_web_invalidation__";
+
 export type TerminalSessionChangedEvent = {
+  /** A session, or `SESSIONS_INVALIDATED_SESSION_ID`. */
   sessionId: string;
   reason: "meta-updated" | "deleted" | "created";
 };
@@ -1282,6 +1353,10 @@ export type ListSessionsArgs = {
    * order `(settled_at desc, coalesce(last_output_at, started_at) desc, started_at desc, id desc)`.
    */
   settledBefore?: SettledSessionCursor;
+  /** Browse the whole Work roster independently of the activity-ranked first
+   * page. An empty object starts at the newest creation. The last wire row
+   * supplies the exclusive cursor, even if the client already has that row. */
+  workPage?: { before?: { startedAt: string; id: string } };
 };
 
 /**

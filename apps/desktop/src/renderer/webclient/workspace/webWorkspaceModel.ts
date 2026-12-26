@@ -174,34 +174,6 @@ export function webMachineRowStatusLine(machine: WebMachineEntry): string {
 }
 
 /**
- * Shared header copy for the connections chip and Your computers, so the two
- * surfaces cannot disagree about how many machines are on the account vs only
- * leftover in this browser.
- */
-export function webMachineRosterSummary(machines: readonly WebMachineEntry[]): string {
-  if (machines.length === 0) return "No computers on this account yet";
-  const onAccount = machines.filter((machine) => machine.accountMachine).length;
-  const remembered = machines.length - onAccount;
-  const live = machines.filter((machine) => machine.status === "live").length;
-  const parts: string[] = [];
-  parts.push(onAccount > 0 ? `${onAccount} on this account` : "None on this account");
-  if (remembered > 0) {
-    parts.push(`${remembered} remembered in this browser`);
-  }
-  if (live > 0) {
-    parts.push(`${live} connected in this tab`);
-  }
-  return parts.join(" · ");
-}
-
-/** Live or reconnecting rows hold a browser sync client toward the four-slot cap. */
-export function webMachineHeldSessionCount(machines: readonly WebMachineEntry[]): number {
-  return machines.filter((machine) => (
-    machine.status === "live" || machine.status === "connecting"
-  )).length;
-}
-
-/**
  * The real connection lifecycle, surfaced verbatim instead of one anonymous
  * spinner: the transport dials, then authenticates, then the host replays its
  * project catalog, and each of those can be the slow one.
@@ -255,9 +227,14 @@ function reachabilityCopy(status: WebMachineStatus, lastSeenAt: string | number 
 }
 
 function gitOriginUrl(project: SyncMobileProjectSummary): string | null {
-  return project.repoOwner && project.repoName
-    ? `https://github.com/${project.repoOwner}/${project.repoName}`
-    : null;
+  if (project.repoOwner && project.repoName) {
+    return `https://github.com/${project.repoOwner}/${project.repoName}`;
+  }
+  const scope = project.repoScopeKey?.trim();
+  if (scope?.startsWith("repo:") && scope.length > "repo:".length) {
+    return `https://${scope.slice("repo:".length)}`;
+  }
+  return null;
 }
 
 /** Extracts the relay machine key from a saved `machineKeyUrl` (`…/connect/<key>`), or null. */

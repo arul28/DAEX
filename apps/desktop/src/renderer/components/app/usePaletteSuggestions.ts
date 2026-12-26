@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { Dispatch, MutableRefObject, SetStateAction } from "react";
+import type { MutableRefObject } from "react";
 import type { OpenProjectBinding } from "../../../shared/types";
 import type {
   JevChoiceQuestion,
@@ -16,7 +16,6 @@ import {
   type PaletteSuggestionCommand,
   type PaletteSuggestionResult,
 } from "./commandPaletteSuggestions";
-import { shiftSelectedIndexForSuggestions } from "./commandPaletteSections";
 
 type UsePaletteSuggestionsArgs<C extends PaletteSuggestionCommand> = {
   open: boolean;
@@ -37,9 +36,6 @@ type UsePaletteSuggestionsArgs<C extends PaletteSuggestionCommand> = {
   focusedChatId: string | undefined;
   runtimePinKey: string | null;
   runtimePinRef: MutableRefObject<OpenProjectBinding | null>;
-  /** Rows of normal results, which the suggested rows shift in front of. */
-  normalFlatCountRef: MutableRefObject<number>;
-  setSelectedIdx: Dispatch<SetStateAction<number>>;
 };
 
 /**
@@ -62,8 +58,6 @@ export function usePaletteSuggestions<C extends PaletteSuggestionCommand>({
   focusedChatId,
   runtimePinKey,
   runtimePinRef,
-  normalFlatCountRef,
-  setSelectedIdx,
 }: UsePaletteSuggestionsArgs<C>): C[] {
   const [suggestionResult, setSuggestionResult] =
     useState<PaletteSuggestionResult | null>(null);
@@ -74,8 +68,6 @@ export function usePaletteSuggestions<C extends PaletteSuggestionCommand>({
     isFocusedChat ? `chat:${focusedChatId ?? "focused"}` : "no-chat",
     runtimePinKey ?? "unbound",
   ].join("\u001f");
-  const suggestionResultRef = useRef(suggestionResult);
-  suggestionResultRef.current = suggestionResult;
   const suggestedCommands = useMemo<C[]>(() => {
     if (
       !open ||
@@ -143,23 +135,6 @@ export function usePaletteSuggestions<C extends PaletteSuggestionCommand>({
           return;
         }
 
-        const previous = suggestionResultRef.current;
-        const alreadyVisible =
-          previous?.query === query &&
-          previous.context === suggestionContext &&
-          previous.commandIds.join("\u001f") === availableIds.join("\u001f");
-        if (!alreadyVisible) {
-          setSelectedIdx((current) =>
-            shiftSelectedIndexForSuggestions({
-              current,
-              previous,
-              query,
-              context: suggestionContext,
-              nextCount: availableIds.length,
-              normalCount: normalFlatCountRef.current,
-            }),
-          );
-        }
         setSuggestionResult({
           query,
           context: suggestionContext,
@@ -248,8 +223,6 @@ export function usePaletteSuggestions<C extends PaletteSuggestionCommand>({
     q,
     runtimePinKey,
     runtimePinRef,
-    normalFlatCountRef,
-    setSelectedIdx,
     selectedLaneName,
     suggestionContext,
   ]);

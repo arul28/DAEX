@@ -740,9 +740,10 @@ export function createProjectHealthService(deps: ProjectHealthServiceDeps) {
     if (!ctx.previousSpellings.length) return [];
     const [walked, tracked] = await Promise.all([
       listSymlinks(projectRoot, { prune: HEALTH_SYMLINK_PRUNE, timeoutMs: HEALTH_SYMLINK_SCAN_MS }).catch((error: unknown) => {
-        // Too big to walk in time: the check says it couldn't finish rather than "no links".
+        // Too big to walk in time, or a subfolder couldn't be read: surface the
+        // failure so the health check reports "couldn't check" instead of clean.
         if (isSymlinkListTimeout(error)) throw new Error(`Stopped after ${HEALTH_SYMLINK_SCAN_MS / 1000} s: too many files to look through.`);
-        return [] as string[];
+        throw error;
       }),
       // The walk skips folders by name; a link git tracks there (and restored
       // with its old target) is found from git's own list instead.
@@ -1163,7 +1164,7 @@ export function createProjectHealthService(deps: ProjectHealthServiceDeps) {
           area: "storage" as const,
           severity: "info" as const,
           title: `The old copy is still at ${record.originalParkedAt}`,
-          detail: `${record.originalBytes ? `${formatBytes(record.originalBytes)} you can free. ` : ""}Delete it from Settings → Location once the project works here.`,
+          detail: `${record.originalBytes ? `${formatBytes(record.originalBytes)} you can free. ` : ""}Delete it from Settings → This project once the project works here.`,
         }));
       }),
       run("network-share", "The project is on this computer's own drive", async () => {
@@ -1426,8 +1427,9 @@ export function createProjectHealthService(deps: ProjectHealthServiceDeps) {
         }
         case "relink-symlinks": {
           needsMove();
-          const count = await relinkAbsoluteSymlinks({ copyRoot: projectRoot, finalRoot: projectRoot, oldSpellings: ctx.previousSpellings });
-          done.push(`Repointed ${plural(count, "link")}.`);
+          const result = await relinkAbsoluteSymlinks({ copyRoot: projectRoot, finalRoot: projectRoot, oldSpellings: ctx.previousSpellings });
+          done.push(`Repointed ${plural(result.count, "link")}.`);
+          problems.push(...result.failed.map((item) => `Couldn't repoint ${path.relative(projectRoot, item.link) || item.link}: ${item.error}`));
           break;
         }
         case "carry-trust": {

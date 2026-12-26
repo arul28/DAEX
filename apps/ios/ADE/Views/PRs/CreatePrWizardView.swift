@@ -269,7 +269,7 @@ struct CreatePrWizardView: View {
         if !isSubmitting,
            let displayedError = (externalErrorMessage ?? errorMessage),
            displayedError != clearedErrorMessage,
-           !syncService.connectionState.isHostUnreachable {
+           !syncService.presentedConnectionState.isHostUnreachable {
           let isGitHubAuth = isGitHubAuthErrorMessage(displayedError)
           VStack(alignment: .leading, spacing: 8) {
             ADENoticeCard(

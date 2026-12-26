@@ -1,20 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
-import {
-  ArrowLeft,
-  ArrowRight,
-  CircleNotch,
-  DotsThree,
-  GithubLogo,
-  Question,
-  SignOut,
-  Trash,
-  UserCircle,
-  WarningCircle,
-  X,
-} from "@phosphor-icons/react";
-import type { CSSProperties } from "react";
-import type { GitHubStatus } from "../../../shared/types";
+import { useCallback, useMemo, type CSSProperties } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
+import { ArrowLeft, ArrowRight, CircleNotch, Question, WarningCircle } from "@phosphor-icons/react";
 import {
   COLORS,
   RADII,
@@ -24,79 +10,36 @@ import {
   primaryButton,
 } from "../lanes/laneDesignTokens";
 import {
-  accountAvatarImage,
   accountProviderCaption,
   accountSessionState,
   accountSessionTitle,
   fetchAccountStatus,
-  providerTint,
-  publishAccountStatus,
   useAccountStatus,
   type AdeAccountSessionState,
-  type AdeAccountStatus,
 } from "../../lib/account";
+import { isWebClientMode } from "../../lib/webClientMode";
 import { openExternalUrl } from "../../lib/openExternal";
-import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
-import { ipcErrorMessage } from "../../lib/format";
+import { useAppStore } from "../../state/appStore";
+import { useProjectMachines } from "../../state/projectMachines";
 import { docs } from "../../onboarding/docsLinks";
 import { BrainRepairButton } from "../settings/BrainRepairButton";
-import { ConfirmSheet, YourMacsCard } from "./YourMacsCard";
 import { SmartTooltip } from "../ui/SmartTooltip";
-import { settingsRouteFor } from "../settings/settingsManifest";
-import { ModernPage, ModernSection } from "../settings/primitives";
-import { AccountHero } from "./AccountHero";
-import { OtherMachinesUpdateSection } from "../settings/OtherMachinesUpdateSection";
-import "./accountPage.css";
+import { YouSky } from "../settings/general/YouSky";
+import {
+  SettingsMachinesContext,
+  settingsMachineNames,
+  type SettingsMachinesValue,
+} from "../settings/machines/settingsMachinesContext";
+import { resolveSettingsTab } from "../settings/settingsManifest";
+import { ModernPage, SettingsMore } from "../settings/primitives";
+import { AccountDetailsRows } from "./AccountDetailsRows";
 import { AnotherDeviceSignInPanel } from "./AnotherDeviceSignInPanel";
+import { phoneScreenDisclosure } from "../../lib/accountLogin";
 import { useSignInFlow } from "./useSignInFlow";
-import { Banner } from "../ui/notice";
+import { YourMacsCard } from "./YourMacsCard";
 import { AdeWordmark } from "../ui/AdeWordmark";
-import { useCloudAccount } from "../../state/cloudAccountStore";
-import { AccountInviteFact } from "../settings/cloudDashboard/CloudInvite";
-import { ContextMenu, type ContextMenuState } from "../ui/ContextMenu";
-import { promptDialog } from "../ui/dialog";
-import { showToast } from "../app/toast/toastStore";
 import { BRAND } from "../../../shared/brand";
-
-export { describeThisComputerMissing } from "./YourMacsCard";
-
-const REPO_BRIDGE_DISMISS_KEY = "ade.account.repoBridgeDismissed.v1";
-
-type AccountBridge = {
-  signOut: () => Promise<AdeAccountStatus>;
-  deleteAccount: () => Promise<AdeAccountStatus>;
-};
-
-/**
- * "Delete account": asks for the word "delete", saying what goes and what
- * stays. Resolves true once it was typed.
- */
-async function confirmAccountDeletion(): Promise<boolean> {
-  const answer = await promptDialog({
-    title: `Delete your ${BRAND.NAME} account?`,
-    message: (
-      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-        <span>This deletes your account for good. It cannot be undone. These go with it:</span>
-        <ul style={{ margin: 0, paddingLeft: 18, display: "flex", flexDirection: "column", gap: 2 }}>
-          <li>Your {BRAND.CLOUD_NAME} computers and the work saved on them</li>
-          <li>Your saved chats</li>
-          <li>Your Passwords &amp; Secrets vault</li>
-          <li>Your project list</li>
-        </ul>
-        <span>Local projects on this computer stay here. Type <strong>delete</strong> to confirm.</span>
-      </div>
-    ),
-    placeholder: "delete",
-    confirmLabel: "Delete account",
-    tone: "error",
-    validate: (value) => (value.trim().toLowerCase() === "delete" ? null : "Type delete to confirm."),
-  });
-  return answer !== null && answer.trim().toLowerCase() === "delete";
-}
-
-function accountBridge(): Partial<AccountBridge> | undefined {
-  return (window.ade as typeof window.ade & { account?: Partial<AccountBridge> }).account;
-}
+import "./accountPage.css";
 
 function accountReturnRoute(state: unknown): string {
   if (!state || typeof state !== "object" || !("returnTo" in state)) return "/work";
@@ -111,24 +54,6 @@ function accountReturnRoute(state: unknown): string {
   }
   return returnTo;
 }
-
-function readDismissed(key: string): boolean {
-  try {
-    return window.localStorage.getItem(key) === "1";
-  } catch {
-    return false;
-  }
-}
-
-function writeDismissed(key: string): void {
-  try {
-    window.localStorage.setItem(key, "1");
-  } catch {
-    // localStorage may be unavailable in hardened contexts.
-  }
-}
-
-
 
 // ---------------------------------------------------------------------------
 // Signed-out: the rich sign-in card.
@@ -151,6 +76,7 @@ export function SignInCard({
    */
   sessionState?: AdeAccountSessionState;
 }) {
+  const phoneAccess = phoneScreenDisclosure();
   const { phase, error, beginLogin, cancel, busy, unreadable, expired, notice, repair, signInLabel, otherDevice } = useSignInFlow({
     onSignedIn,
     sessionState,
@@ -188,6 +114,11 @@ export function SignInCard({
             */}
             {unreadable || expired ? accountSessionTitle(sessionState) : `Sign in to ${BRAND.NAME}`}
           </div>
+          {phoneAccess && (
+            <div style={{ marginTop: 8, fontSize: 12.5, lineHeight: 1.5, color: COLORS.textSecondary }}>
+              {phoneAccess}
+            </div>
+          )}
           {notice ? (
             <div
               style={{
@@ -366,353 +297,92 @@ export function SignInCard({
 
 
 // ---------------------------------------------------------------------------
-// Signed-in: the account's own details, and sign out (this computer only).
-// ---------------------------------------------------------------------------
-
-function AccountDetailsSection({
-  showRepoBridge,
-  onDismissRepoBridge,
-  onConnectGithub,
-  onSignOut,
-  signingOut,
-  onDeleteAccount,
-  deleting,
-}: {
-  showRepoBridge: boolean;
-  onDismissRepoBridge: () => void;
-  onConnectGithub: () => void;
-  onSignOut: () => void;
-  signingOut: boolean;
-  /** Absent where the account cannot be deleted from here. */
-  onDeleteAccount?: () => void;
-  deleting?: boolean;
-}) {
-  const [confirming, setConfirming] = useState(false);
-  // The danger zone: "Delete account" in a menu, out of the way.
-  const [menu, setMenu] = useState<ContextMenuState>(null);
-  const menuButtonRef = useRef<HTMLButtonElement>(null);
-  // ADE Cloud's account (null without access), for the invite box.
-  const cloudAccount = useCloudAccount();
-  const [searchParams] = useSearchParams();
-  const inviteParam = searchParams.get("invite");
-  return (
-    <ModernSection
-      group="Account"
-      anchor="account-profile"
-      title="Account"
-      icon={<UserCircle size={15} weight="bold" />}
-      tone="violet"
-    >
-      <AccountInviteFact account={cloudAccount} inviteParam={inviteParam} />
-      {/* Email, its sign-in method and the account ID are in the banner above (ADE-227). */}
-      {showRepoBridge ? (
-        <dl className="ade-acct-facts">
-          <div className="ade-acct-fact">
-            <dt><GithubLogo size={13} weight="fill" />GitHub</dt>
-            <dd>
-              <span className="ade-acct-fact-note">Not connected. Lanes, pull requests and checks need it.</span>
-              <button type="button" className="ade-acct-btn" onClick={onConnectGithub}>Connect GitHub</button>
-              <SmartTooltip content={{ label: "Dismiss", description: "Hide this suggestion." }}>
-                <button type="button" onClick={onDismissRepoBridge} aria-label="Dismiss" className="ade-acct-btn ade-acct-icon-btn" data-variant="ghost">
-                  <X size={13} weight="bold" />
-                </button>
-              </SmartTooltip>
-            </dd>
-          </div>
-        </dl>
-      ) : null}
-      <div className="ade-acct-signout">
-        <span className="ade-acct-fact-note">Signing out only affects this computer. Your other computers and phones stay signed in.</span>
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-        <button
-          type="button"
-          className="ade-acct-btn"
-          data-tone="danger"
-          disabled={signingOut}
-          onClick={() => setConfirming(true)}
-        >
-          {signingOut ? <CircleNotch size={13} weight="bold" className="animate-spin" /> : <SignOut size={13} weight="bold" />}
-          Sign out of this computer
-        </button>
-        {onDeleteAccount ? (
-          <SmartTooltip content={{ label: "More account options", description: `Delete your ${BRAND.NAME} account.` }}>
-            <button
-              ref={menuButtonRef}
-              type="button"
-              className="ade-acct-btn ade-acct-icon-btn"
-              data-variant="ghost"
-              aria-label="More account options"
-              aria-haspopup="menu"
-              aria-expanded={menu != null}
-              disabled={deleting}
-              onClick={() => {
-                const rect = menuButtonRef.current?.getBoundingClientRect();
-                setMenu(rect ? { x: rect.left, y: rect.bottom + 4 } : null);
-              }}
-            >
-              {deleting ? <CircleNotch size={13} weight="bold" className="animate-spin" /> : <DotsThree size={14} weight="bold" />}
-            </button>
-          </SmartTooltip>
-        ) : null}
-        </span>
-      </div>
-      {onDeleteAccount ? (
-        <ContextMenu
-          menu={menu}
-          onClose={() => setMenu(null)}
-          label="Account options"
-          portal
-          entries={[{
-            kind: "item",
-            key: "delete-account",
-            label: "Delete account…",
-            icon: Trash,
-            danger: true,
-            onSelect: onDeleteAccount,
-          }]}
-        />
-      ) : null}
-      {confirming ? (
-        <ConfirmSheet
-          title={`Sign out of ${BRAND.NAME}?`}
-          body="Signing out removes this computer's access to your account and its account-connected machines. Devices paired directly with a code stay connected."
-          confirmLabel="Sign out"
-          danger
-          busy={signingOut}
-          onConfirm={() => {
-            setConfirming(false);
-            onSignOut();
-          }}
-          onCancel={() => setConfirming(false)}
-        />
-      ) : null}
-    </ModernSection>
-  );
-}
-
-// ---------------------------------------------------------------------------
 // Page.
 // ---------------------------------------------------------------------------
 
 /**
- * The account: who you are, your Macs, and sign out; or the sign-in card.
- *
- * `embedded` renders it as a Settings section: no page scroll, no width cap,
- * no Back button. The standalone page (no project open) keeps all three.
+ * The account with no project open: sign in, or who you are, your computers
+ * and sign out. With a project open this is the top page of Settings
+ * (`GeneralPage`), built from the same parts.
  */
-export function AccountPage({ embedded = false }: { embedded?: boolean } = {}) {
+export function AccountPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const { status, refresh } = useAccountStatus();
-  const accountApp = useGithubAccountApp();
-  const [githubStatus, setGithubStatus] = useState<GitHubStatus | null>(null);
-  const [githubStatusLoaded, setGithubStatusLoaded] = useState(() => typeof window.ade?.github?.getStatus !== "function");
-  const [signingOut, setSigningOut] = useState(false);
-  const [signOutError, setSignOutError] = useState<string | null>(null);
-  const [avatarBroken, setAvatarBroken] = useState(false);
-  const [repoBridgeDismissed, setRepoBridgeDismissed] = useState(() => readDismissed(REPO_BRIDGE_DISMISS_KEY));
-  const backRef = useRef<HTMLButtonElement>(null);
+  const { machines, thisMachineDeviceName } = useProjectMachines(status.signedIn && !isWebClientMode(), { ownOnly: true });
 
-  useEffect(() => {
-    const getStatus = window.ade?.github?.getStatus;
-    let cancelled = false;
-    if (typeof getStatus === "function") {
-      void getStatus()
-        .then((next) => {
-          if (!cancelled) {
-            setGithubStatus(next);
-            setGithubStatusLoaded(true);
-          }
-        })
-        .catch(() => {
-          if (!cancelled) setGithubStatusLoaded(true);
-        });
-    } else {
-      setGithubStatusLoaded(true);
-    }
-    const unsubscribe = window.ade?.github?.onStatusChanged?.((next) => {
-      setGithubStatus(next);
-      setGithubStatusLoaded(true);
-    });
-    return () => {
-      cancelled = true;
-      unsubscribe?.();
-    };
-  }, []);
-
-  const githubConnected = Boolean(
-    githubStatus?.connected
-    || githubStatus?.accountApp?.connected
-    || accountApp.connected,
-  );
-  const githubLoaded = githubStatusLoaded && accountApp.loaded;
-  const avatarImage = accountAvatarImage(status, githubStatus?.userLogin ?? accountApp.status?.githubLogin ?? null);
-  const ringTint = providerTint(status, githubConnected);
-  const providerCaption = accountProviderCaption(status);
-
-  // A new avatar URL deserves a fresh load attempt after a prior one failed.
-  useEffect(() => {
-    setAvatarBroken(false);
-  }, [avatarImage]);
-
-  const handleSignedIn = useCallback(() => {
-    void refresh();
-  }, [refresh]);
-
-  const handleSignOut = useCallback(async () => {
-    const api = accountBridge();
-    if (!api?.signOut) return;
-    setSigningOut(true);
-    setSignOutError(null);
-    try {
-      const next = await api.signOut();
-      publishAccountStatus(next);
-    } catch (err) {
-      setSignOutError(ipcErrorMessage(err) || `Couldn't sign out of your ${BRAND.NAME} account.`);
-    } finally {
-      setSigningOut(false);
-    }
-  }, []);
-
-  const [deleting, setDeleting] = useState(false);
-  const canDeleteAccount = typeof accountBridge()?.deleteAccount === "function";
-  const handleDeleteAccount = useCallback(async () => {
-    const api = accountBridge();
-    if (!api?.deleteAccount || !(await confirmAccountDeletion())) return;
-    setDeleting(true);
-    try {
-      const next = await api.deleteAccount();
-      publishAccountStatus(next);
-      showToast({
-        tone: "success",
-        title: `Your ${BRAND.NAME} account is deleted`,
-        message: "You are signed out. Local projects on this computer stay here.",
-      });
-    } catch (err) {
-      showToast({
-        tone: "error",
-        title: "Your account was not deleted",
-        message: ipcErrorMessage(err) || "Try again.",
-        report: { surface: "account_delete", code: "account_delete_failed" },
-      });
-    } finally {
-      setDeleting(false);
-    }
-  }, []);
-
-  const dismissRepoBridge = useCallback(() => {
-    writeDismissed(REPO_BRIDGE_DISMISS_KEY);
-    setRepoBridgeDismissed(true);
-  }, []);
+  const machinesValue = useMemo<SettingsMachinesValue>(() => ({
+    machines,
+    thisMachineName: thisMachineDeviceName,
+    machineNames: settingsMachineNames(machines, thisMachineDeviceName),
+    openMachine: (machineId, tab = "machines", page) => {
+      const params = new URLSearchParams({ tab });
+      if (machineId) params.set("machine", machineId);
+      if (page?.provider) params.set("provider", page.provider);
+      if (page?.from) params.set("from", page.from);
+      if (page?.addAccount) params.set("add", "1");
+      if (page?.back) params.set("back", page.back);
+      useAppStore.getState().setStandaloneSettingsOpen(true);
+      navigate({ pathname: "/settings", search: `?${params.toString()}` });
+    },
+    openTab: (tab, anchor) => {
+      const resolved = resolveSettingsTab(tab);
+      if (!resolved) return;
+      useAppStore.getState().setStandaloneSettingsOpen(true);
+      navigate({ pathname: "/settings", search: `?tab=${encodeURIComponent(resolved)}`, hash: anchor ? `#${anchor}` : "" });
+    },
+  }), [machines, thisMachineDeviceName, navigate]);
 
   const goBack = useCallback(() => {
     navigate(accountReturnRoute(location.state), { replace: true });
   }, [location.state, navigate]);
 
-  const showRepoBridge = useMemo(
-    () => status.signedIn && githubLoaded && !githubConnected && !repoBridgeDismissed,
-    [status.signedIn, githubLoaded, githubConnected, repoBridgeDismissed],
-  );
-
-  const backButton = embedded ? null : (
+  const backButton = (
     <button
-      ref={backRef}
       type="button"
       onClick={goBack}
-      style={outlineButton({
-        alignSelf: "flex-start",
-        height: 30,
-        padding: "0 9px",
-        background: "transparent",
-        border: "none",
-      })}
+      style={outlineButton({ alignSelf: "flex-start", height: 30, padding: "0 9px", background: "transparent", border: "none" })}
     >
       <ArrowLeft size={14} weight="bold" />
       Back
     </button>
   );
 
-  const signedInContent = (
-    <ModernPage>
-      <AccountHero
-        status={status}
-        avatarImage={avatarImage}
-        avatarBroken={avatarBroken}
-        onAvatarError={() => setAvatarBroken(true)}
-        tint={ringTint}
-        providerCaption={providerCaption}
-      />
-      <YourMacsCard between={<OtherMachinesUpdateSection group="Account" compact />} />
-      <AccountDetailsSection
-        showRepoBridge={showRepoBridge}
-        onDismissRepoBridge={dismissRepoBridge}
-        onConnectGithub={() => navigate(settingsRouteFor("integrations.github"))}
-        onSignOut={() => void handleSignOut()}
-        signingOut={signingOut}
-        onDeleteAccount={canDeleteAccount ? () => void handleDeleteAccount() : undefined}
-        deleting={deleting}
-      />
-      {signOutError ? (
-        <Banner
-          layout="inline"
-          model={{
-            id: "account-sign-out-error",
-            tone: "error",
-            title: signOutError,
-            report: { surface: "account_sign_out" },
-            dismiss: { onDismiss: () => setSignOutError(null) },
-          }}
-        />
-      ) : null}
-    </ModernPage>
-  );
-
-  const content = !status.signedIn ? (
-    <div
-      style={embedded
-        ? { display: "flex", flexDirection: "column", gap: 16 }
-        : {
-          maxWidth: 920,
-          margin: "0 auto",
-          padding: "36px clamp(20px, 5vw, 40px) 64px",
-          display: "flex",
-          flexDirection: "column",
-          gap: 16,
-          minHeight: "100%",
-        }}
-    >
-      {backButton}
-      <div
-        style={{
-          display: "flex",
-          flexDirection: "column",
-          alignItems: "center",
-          justifyContent: "center",
-          flex: 1,
-          gap: 16,
-          padding: embedded ? "32px 0" : undefined,
-        }}
-      >
-        <SignInCard
-          configured={status.configured !== false}
-          onSignedIn={handleSignedIn}
-          sessionState={accountSessionState(status)}
-        />
-      </div>
-    </div>
-  ) : embedded ? (
-    signedInContent
-  ) : (
-    <div className="ade-acct-standalone">
-      {backButton}
-      {signedInContent}
-    </div>
-  );
-
-  if (embedded) return content;
   return (
     <div style={{ height: "100%", width: "100%", overflowY: "auto", background: COLORS.pageBg }}>
-      {content}
+      {status.signedIn ? (
+        <div className="ade-acct-standalone">
+          {backButton}
+          <SettingsMachinesContext.Provider value={machinesValue}>
+            <ModernPage>
+              <YouSky status={status} line={accountProviderCaption(status)} />
+              <YourMacsCard />
+              <SettingsMore title="Account"><AccountDetailsRows status={status} /></SettingsMore>
+            </ModernPage>
+          </SettingsMachinesContext.Provider>
+        </div>
+      ) : (
+        <div
+          style={{
+            maxWidth: 920,
+            margin: "0 auto",
+            padding: "36px clamp(20px, 5vw, 40px) 64px",
+            display: "flex",
+            flexDirection: "column",
+            gap: 16,
+            minHeight: "100%",
+          }}
+        >
+          {backButton}
+          <div style={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", flex: 1, gap: 16 }}>
+            <SignInCard
+              configured={status.configured !== false}
+              onSignedIn={() => void refresh()}
+              sessionState={accountSessionState(status)}
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -23,6 +23,7 @@ export const CHECK_LABELS: Readonly<Record<AppleReleasePreflightCheck["id"], str
   appRecord: "App in App Store Connect",
   version: "Version and build",
   developmentTeam: "Developer team",
+  signingKeychain: "Signing keychain",
   infoPlist: "Info.plist",
   appIcon: "App icon",
   exportCompliance: "Export compliance",

@@ -9,7 +9,7 @@
     "test": "npm run test:unit && npm run test:workerd",
     "test:unit": "vitest run --config vitest.unit.config.ts",
     "test:workerd": "vitest run --config vitest.workerd.config.ts",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "typecheck": "node ../../scripts/run-ts7-sized.mjs -p tsconfig.json --noEmit"
   },
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "0.23.0",

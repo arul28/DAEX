@@ -8,7 +8,7 @@ final class SyncRecoveryPolicyTests: XCTestCase {
     "ade.sync.connectionDraft",
     "ade.sync.autoReconnectPausedByUser",
     "ade.sync.activeProjectHostIdentity",
-    "ade.sync.remoteCommandDescriptors",
+    "ade.sync.remoteCommandDescriptors", "ade.sync.accountSessionEdits.v1",
   ]
 
   private func snapshotDefaults(keys: [String]) -> [String: Any] {
@@ -2104,6 +2104,7 @@ final class SyncRecoveryPolicyTests: XCTestCase {
       snoozedUntil: hostUntil,
       snoozedAt: hostBaseline
     )
+    service.showAccountEdit(.snoozedUntil("2100-01-01T00:00:00.000Z"), for: "session-1", on: "m1") // Taken while it slept.
 
     // Capture only from here so a post-hello hydration read cannot be mistaken
     // for the lifecycle command.
@@ -2133,6 +2134,7 @@ final class SyncRecoveryPolicyTests: XCTestCase {
     XCTAssertEqual(row.snoozedAt, hostBaseline, "A no-op wake must not clear the early-wake baseline.")
     XCTAssertNil(row.wokeAt, "A no-op wake must not leave a woke marker the machine never wrote.")
     XCTAssertNil(row.wokeReason, "A no-op wake must not leave a wake reason the machine never wrote.")
+    XCTAssertEqual(service.localSession(id: "session-1")?.snoozedUntil, "2100-01-01T00:00:00.000Z", "Nor hide the snooze the account took.")
   }
 
   // MARK: - Result-shape normalization (desktop `sessionLifecycleApplied` parity)

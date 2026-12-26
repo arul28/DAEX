@@ -9,7 +9,7 @@ Use `daex browser` (always via `"$DAEX_CLI_PATH"`, or `& "$env:DAEX_CLI_PATH"` i
 
 ## Golden Loop
 1. **Check & reuse a tab** (`status` / `tabs` → reuse `this chat`'s tab; pin `--tab <id>` or start a `session`). Never claim another chat's tab unless the user attached it; never close user/kept tabs.
-2. **Observe & verify handle + row context** (`observe --tab <id>` or `--diff`; `--full` for full list — fresh `--handle` verifies URL, `timeOrigin`, row/container `context`, and overlay coverage).
+2. **Observe & verify handle + row context** (`observe --tab <id>` or `--diff`; `--full` for the whole page, also below the fold — fresh `--handle` verifies URL, `timeOrigin`, row/container `context`, and overlay coverage).
 3. **Act or batch** (`click`, `fill`, `drag --path`, unified `batch` with `settle`, or multi-step local `do "<clauses>"`).
 4. **Settle & verify** (`hit:`/`effect:`, `batch` `settle`, `wait --load-state network-idle`, `text`, `console`, `network`).
 5. **Proof & cleanup** (`proof --caption` / `record start|stop` per **daex-proof-artifacts**; close only tabs you opened, including `--profile`/`--isolated` test tabs).
@@ -25,7 +25,7 @@ daex browser text --tab <id> --text
 
 For a local HTML page use `daex browser open --file <path>` on the desktop with the worktree. It serves the page and relative assets below its directory on a temporary loopback URL. Close the tab when done. Direct `file://` navigation is blocked.
 
-For touch emulation, `click` and its alias `tap` send a touch tap for a single left click. For tests that need continuous animation frames, open with `--keep-rendering` or show the tab with `--panel`. Idle hidden tabs normally stop drawing after three seconds. Close the tab or reopen without the flag to save CPU.
+For touch emulation, `click` and its alias `tap` send a touch tap for a single left click. For tests that need continuous animation frames, open with `--keep-rendering` or show the tab with `--panel`. Idle hidden tabs normally stop drawing after three seconds. The tab keeps rendering through later opens until you close it.
 
 For sign-ins try `signin --tab <id>` first; never ask for passwords in chat. Hand off CAPTCHAs/private steps with blocking `handoff --tab <id> --reason "…"` (waits until hand-back; don't use `daex ui wait` for `handoff_active`). On `human_hold_active` wait via `daex ui wait --text`, then re-observe. Use `--profile <name>` or `--isolated` for test accounts. Use `attach` for the user's own browser **only** when explicitly asked, name machine + tab, and `detach` afterward.
 

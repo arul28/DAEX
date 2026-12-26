@@ -64,6 +64,7 @@ export function useChatLaunchPaneLifecycle({
   seedComposer,
   optimisticSessionIdsRef,
   knownSessionIdsRef,
+  onReservedSessionId,
 }: {
   chatLaunch: ChatLaunchSnapshot | null;
   launchAwaitingSession: boolean;
@@ -79,6 +80,7 @@ export function useChatLaunchPaneLifecycle({
   seedComposer?: (launch: ChatLaunchSnapshot) => boolean;
   optimisticSessionIdsRef: MutableRefObject<Set<string>>;
   knownSessionIdsRef: MutableRefObject<Set<string>>;
+  onReservedSessionId?: (sessionId: string) => void;
 }): void {
   // The launch's chat now exists on the host: read its summary so the header,
   // model and turn state come from the real session, in this same pane.
@@ -115,10 +117,13 @@ export function useChatLaunchPaneLifecycle({
 
   // Accept live events for the reserved id before the summary lists it.
   const reservedSessionId = chatLaunch?.sessionId ?? null;
+  const onReservedSessionIdRef = useRef(onReservedSessionId);
+  onReservedSessionIdRef.current = onReservedSessionId;
   useEffect(() => {
     if (!reservedSessionId) return;
     optimisticSessionIdsRef.current.add(reservedSessionId);
     knownSessionIdsRef.current.add(reservedSessionId);
+    onReservedSessionIdRef.current?.(reservedSessionId);
   }, [knownSessionIdsRef, optimisticSessionIdsRef, reservedSessionId]);
 }
 

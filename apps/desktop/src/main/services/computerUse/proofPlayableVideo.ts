@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { resolveExecutableFromKnownLocations } from "../ai/cliExecutableResolver";
+import { resolveExecutableFromKnownLocationsAsync } from "../ai/cliExecutableResolver";
 import { ensureFfmpegTools, ffmpegDownloadable, resolveFfmpegTools, runFfmpeg } from "../demoVideo/ffmpegDemoEngine";
 import type { Logger } from "../logging/logger";
 import { getErrorMessage } from "../shared/utils";
@@ -62,7 +62,7 @@ export async function ffmpegHasEncoder(ffmpegPath: string, encoderName: string):
  * ADE's pinned copy, downloaded on first use where ADE ships one.
  */
 async function ffmpegPath(): Promise<string | null> {
-  const local = resolveExecutableFromKnownLocations("ffmpeg")?.path;
+  const local = (await resolveExecutableFromKnownLocationsAsync("ffmpeg"))?.path;
   if (local && await ffmpegHasEncoder(local, "libx264")) return local;
   const found = resolveFfmpegTools();
   if (found) return found.ffmpegPath;
@@ -108,7 +108,7 @@ export async function ensurePlayableVideo(args: {
     // Probed with any ffmpeg here (any build reads a codec), else the one
     // conversion would use, downloaded where ADE ships one. With none at
     // all (a Mac without ffmpeg) it passes as it is.
-    const probe = resolveExecutableFromKnownLocations("ffmpeg")?.path
+    const probe = (await resolveExecutableFromKnownLocationsAsync("ffmpeg"))?.path
       ?? await ffmpegPath().catch((error) => {
         logger?.warn("proof.video_convert_ffmpeg_unavailable", { error: getErrorMessage(error) });
         return null;

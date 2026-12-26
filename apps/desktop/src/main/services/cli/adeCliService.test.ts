@@ -3,6 +3,14 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createAdeCliService } from "./adeCliService";
+import {
+  cleanupWindowsCliLauncherLeftovers,
+  electronCliLaunchSpec,
+  installWindowsCliLauncher,
+  readAdeLaunchFile,
+} from "./windowsCliLauncher";
+import * as sentryCapture from "../../../shared/sentry/capture";
+import * as sharedUtils from "../shared/utils";
 import { createTestDirectoryLink } from "../../../test/symlinks";
 import {
   ADE_AGENT_SKILLS_DIRS_ENV,
@@ -771,5 +779,228 @@ describe("createAdeCliService", () => {
     expect(result.ok).toBe(true);
     expect(result.status.command).toBe("ade-dev");
     expect(fs.existsSync(path.join(root, "home", ".local", "bin", "ade-dev"))).toBe(true);
+  });
+
+  it("renames a locked Windows launcher exe aside on upgrade, restores on swap failure, and sweeps leftovers", () => {
+    const root = makeTempRoot();
+    const binDir = path.join(root, "bin");
+    const sourceV1 = path.join(root, "v1-launcher.exe");
+    const sourceV2 = path.join(root, "v2-launcher.exe");
+    const sourceV3 = path.join(root, "v3-launcher.exe");
+    fs.writeFileSync(sourceV1, "MZ launcher v1");
+    fs.writeFileSync(sourceV2, "MZ launcher v2 (newer)");
+    fs.writeFileSync(sourceV3, "MZ launcher v3 (failed swap)");
+
+    const spec = (cliPath: string) => electronCliLaunchSpec({
+      execPath: "C:\\Programs\\ADE\\ADE.exe",
+      entryPath: cliPath,
+      nodeModulePaths: ["C:\\Programs\\ADE\\resources\\app.asar.unpacked\\node_modules"],
+      brainDefaults: [],
+      adeHome: "C:\\Users\\test\\.daex",
+    });
+
+    const initial = installWindowsCliLauncher({
+      launcherSource: sourceV1,
+      dir: binDir,
+      spec: spec("C:\\Programs\\ADE\\resources\\ade-cli\\cli.cjs"),
+      name: "daex",
+      preserveForeign: true,
+    });
+    expect(initial.reason).toBeNull();
+    expect(initial.exePath).toBe(path.join(binDir, "daex.exe"));
+
+    // Simulate a running daex.exe: direct overwrite throws EBUSY, and deleting
+    // the renamed-aside file also throws EBUSY while the process stays open.
+    const realRename = fs.renameSync.bind(fs);
+    const realRm = fs.rmSync.bind(fs);
+    const daexExe = path.join(binDir, "daex.exe");
+    vi.spyOn(fs, "renameSync").mockImplementation((oldPath, newPath) => {
+      if (String(newPath) === daexExe && String(oldPath).endsWith(".tmp") && fs.existsSync(daexExe)) {
+        const err = Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+        throw err;
+      }
+      return realRename(oldPath, newPath);
+    });
+    vi.spyOn(fs, "rmSync").mockImplementation((target, options) => {
+      if (/daex\.exe\.old\./.test(String(target))) {
+        throw Object.assign(new Error("EBUSY: still running"), { code: "EBUSY" });
+      }
+      return realRm(target, options);
+    });
+
+    const upgraded = installWindowsCliLauncher({
+      launcherSource: sourceV2,
+      dir: binDir,
+      spec: spec("C:\\Programs\\ADE-v2\\resources\\ade-cli\\cli.cjs"),
+      name: "daex",
+      preserveForeign: true,
+    });
+    expect(upgraded.reason).toBeNull();
+    if (upgraded.exePath === null) throw new Error("expected upgraded exePath");
+    expect(upgraded.swappedLocked).toBe(true);
+    expect(fs.readFileSync(daexExe, "utf8")).toBe("MZ launcher v2 (newer)");
+    expect(readAdeLaunchFile(path.join(binDir, "daex.launch"))?.args[0]).toBe("C:\\Programs\\ADE-v2\\resources\\ade-cli\\cli.cjs");
+    const leftovers = fs.readdirSync(binDir).filter((entry) => entry.startsWith("daex.exe.old."));
+    expect(leftovers.length).toBe(1);
+    expect(fs.readFileSync(path.join(binDir, leftovers[0]!), "utf8")).toBe("MZ launcher v1");
+
+    // Once the old process exits, startup/later-install cleanup removes only
+    // this command's leftovers and leaves other channels' files alone.
+    vi.restoreAllMocks();
+    const betaLeftover = path.join(binDir, "daex-beta.exe.old.42.1");
+    fs.writeFileSync(betaLeftover, "MZ beta old");
+    const swept = cleanupWindowsCliLauncherLeftovers(binDir, ["daex", "ade"]);
+    expect(swept.removed.some((removedPath) => removedPath.endsWith(leftovers[0]!))).toBe(true);
+    expect(fs.existsSync(path.join(binDir, leftovers[0]!))).toBe(false);
+    expect(fs.existsSync(betaLeftover)).toBe(true);
+
+    // If promoting the new exe fails after renaming the old one aside, the old
+    // exe is restored so PATH never points at nothing.
+    let failedSecondRename = false;
+    vi.spyOn(fs, "renameSync").mockImplementation((oldPath, newPath) => {
+      if (String(newPath) === daexExe && String(oldPath).endsWith(".tmp")) {
+        failedSecondRename = true;
+        throw Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
+      }
+      return realRename(oldPath, newPath);
+    });
+    const failed = installWindowsCliLauncher({
+      launcherSource: sourceV3,
+      dir: binDir,
+      spec: spec("C:\\Programs\\ADE-v3\\resources\\ade-cli\\cli.cjs"),
+      name: "daex",
+      preserveForeign: true,
+    });
+    expect(failedSecondRename).toBe(true);
+    expect(failed.exePath).toBeNull();
+    expect(failed.reasonCode).toBe("copy_failed");
+    expect(fs.readFileSync(daexExe, "utf8")).toBe("MZ launcher v2 (newer)");
+  });
+
+  it("installs channel-separated Windows Terminal launchers and falls back to .cmd with Sentry capture when missing", async () => {
+    setPlatform("win32");
+    const root = makeTempRoot();
+    const localAppData = path.join(root, "LocalAppData");
+    const userProfile = path.join(root, "UserProfile");
+    const terminalBin = path.join(localAppData, "ADE", "bin");
+    fs.mkdirSync(terminalBin, { recursive: true });
+    fs.mkdirSync(userProfile, { recursive: true });
+
+    const makePackagedApp = (dirName: string, appExeName: string, channel: "stable" | "beta", withLauncher: boolean) => {
+      const appDir = path.join(root, dirName);
+      const resourcesPath = path.join(appDir, "resources");
+      const cliRoot = path.join(resourcesPath, "ade-cli");
+      const binDir = path.join(cliRoot, "bin");
+      const cmdName = channel === "stable" ? "ade.cmd" : `ade-${channel}.cmd`;
+      writeExecutable(path.join(binDir, cmdName), "@echo off\r\nexit /b 0\r\n");
+      writeExecutable(path.join(cliRoot, "install-path.cmd"), "@echo off\r\nexit /b 0\r\n");
+      fs.writeFileSync(path.join(cliRoot, "cli.cjs"), "console.log('cli')\n");
+      if (channel !== "stable") fs.writeFileSync(path.join(cliRoot, "channel"), `${channel}\n`);
+      if (withLauncher) {
+        fs.mkdirSync(path.join(resourcesPath, "native"), { recursive: true });
+        fs.writeFileSync(path.join(resourcesPath, "native", "ade-cli-launcher.exe"), `MZ launcher ${channel}`);
+      }
+      return { appDir, resourcesPath, appExe: path.join(appDir, appExeName), cliJs: path.join(cliRoot, "cli.cjs") };
+    };
+
+    const stableApp = makePackagedApp("Programs-ADE", "ADE.exe", "stable", true);
+    const betaApp = makePackagedApp("Programs-ADE-Beta", "ADE Beta.exe", "beta", true);
+    const noLauncherApp = makePackagedApp("Programs-ADE-Missing", "ADE.exe", "stable", false);
+
+    // Stub the cmd installer execution on POSIX/Windows hosts so the contract
+    // test exercises adeCliService's real launcher install + fallback path.
+    vi.spyOn(sharedUtils, "spawnAsync").mockImplementation(async (_cmd, spawnArgs) => {
+      const target = spawnArgs[0];
+      if (target) {
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, '@echo off\r\n"C:\\ADE\\resources\\ade-cli\\bin\\ade.cmd" %*\r\n');
+        const stem = path.basename(target, ".cmd");
+        if (stem === "ade" || stem.startsWith("ade-")) {
+          const alias = `daex${stem.slice(3)}.cmd`;
+          fs.writeFileSync(path.join(path.dirname(target), alias), '@echo off\r\n"C:\\ADE\\resources\\ade-cli\\bin\\ade.cmd" %*\r\n');
+        }
+      }
+      return { status: 0, stdout: "", stderr: "", error: undefined, notFound: false, timedOut: false };
+    });
+
+    const baseEnv = {
+      LOCALAPPDATA: localAppData,
+      USERPROFILE: userProfile,
+      Path: `${terminalBin};C:\\Windows\\System32`,
+      PATHEXT: ".EXE;.CMD",
+    };
+
+    const stableService = createAdeCliService({
+      isPackaged: true,
+      resourcesPath: stableApp.resourcesPath,
+      userDataPath: path.join(root, "user-data-stable"),
+      appExecutablePath: stableApp.appExe,
+      env: baseEnv,
+      logger: logger() as any,
+    });
+    const betaService = createAdeCliService({
+      isPackaged: true,
+      resourcesPath: betaApp.resourcesPath,
+      userDataPath: path.join(root, "user-data-beta"),
+      appExecutablePath: betaApp.appExe,
+      env: baseEnv,
+      logger: logger() as any,
+    });
+
+    const stableResult = await stableService.installForUser();
+    const betaResult = await betaService.installForUser();
+
+    expect(stableResult.ok).toBe(true);
+    expect(betaResult.ok).toBe(true);
+    // PATHEXT resolves `.EXE` before `.CMD` for both channels.
+    expect(stableResult.status.terminalCommandPath?.toLowerCase()).toBe(path.join(terminalBin, "ade.exe").toLowerCase());
+    expect(stableResult.status.terminalAliasCommandPath?.toLowerCase()).toBe(path.join(terminalBin, "daex.exe").toLowerCase());
+    expect(betaResult.status.command).toBe("ade-beta");
+    expect(betaResult.status.terminalCommandPath?.toLowerCase()).toBe(path.join(terminalBin, "ade-beta.exe").toLowerCase());
+    expect(betaResult.status.terminalAliasCommandPath?.toLowerCase()).toBe(path.join(terminalBin, "daex-beta.exe").toLowerCase());
+    // Stable and Beta point at their own apps and never overwrite each other.
+    expect(readAdeLaunchFile(path.join(terminalBin, "daex.launch"))?.exe).toBe(stableApp.appExe);
+    expect(readAdeLaunchFile(path.join(terminalBin, "daex.launch"))?.args[0]).toBe(stableApp.cliJs);
+    expect(readAdeLaunchFile(path.join(terminalBin, "daex-beta.launch"))?.exe).toBe(betaApp.appExe);
+    expect(readAdeLaunchFile(path.join(terminalBin, "daex-beta.launch"))?.args[0]).toBe(betaApp.cliJs);
+    expect(fs.readFileSync(path.join(terminalBin, "daex-beta.launch"), "utf8")).toContain("ADE_PACKAGE_CHANNEL=beta");
+    expect(fs.readFileSync(path.join(terminalBin, "daex.launch"), "utf8")).not.toContain("ADE_PACKAGE_CHANNEL=beta");
+
+    // Missing launcher: install still succeeds with `.cmd` only, logs why, and
+    // reports the silent fallback to Sentry with a closed reason_code fingerprint.
+    const fallbackBin = path.join(root, "LocalAppDataFallback", "ADE", "bin");
+    const fallbackLog = logger();
+    const captureProblemSpy = vi.spyOn(sentryCapture, "captureProblem");
+    const fallbackService = createAdeCliService({
+      isPackaged: true,
+      resourcesPath: noLauncherApp.resourcesPath,
+      userDataPath: path.join(root, "user-data-fallback"),
+      appExecutablePath: noLauncherApp.appExe,
+      env: {
+        LOCALAPPDATA: path.join(root, "LocalAppDataFallback"),
+        USERPROFILE: userProfile,
+        Path: `${fallbackBin};C:\\Windows\\System32`,
+        PATHEXT: ".EXE;.CMD",
+      },
+      logger: fallbackLog as any,
+    });
+    const fallbackResult = await fallbackService.installForUser();
+    expect(fallbackResult.ok).toBe(true);
+    expect(fallbackResult.message).toMatch(/\.cmd wrappers only/i);
+    expect(fallbackResult.status.terminalCommandPath?.toLowerCase()).toBe(path.join(fallbackBin, "ade.cmd").toLowerCase());
+    expect(fallbackResult.status.terminalAliasCommandPath?.toLowerCase()).toBe(path.join(fallbackBin, "daex.cmd").toLowerCase());
+    expect(fs.existsSync(path.join(fallbackBin, "daex.exe"))).toBe(false);
+    expect(fallbackLog.warn).toHaveBeenCalledWith(
+      "ade_cli.terminal_windows_launcher_fallback",
+      expect.objectContaining({ reasonCode: "launcher_missing" }),
+    );
+    expect(captureProblemSpy).toHaveBeenCalledWith(
+      "ade_cli.terminal_windows_launcher_fallback",
+      expect.objectContaining({
+        level: "warning",
+        fingerprint: ["ade_cli", "terminal_windows_launcher_fallback", "launcher_missing"],
+        tags: expect.objectContaining({ area: "ade_cli", platform: "win32", reason_code: "launcher_missing" }),
+      }),
+    );
   });
 });

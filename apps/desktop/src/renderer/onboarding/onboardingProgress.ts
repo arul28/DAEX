@@ -52,6 +52,8 @@ export type OnboardingTourProgress = {
   completedAt?: number;
   /** The tour wrote its first question into a new chat's prompt box. Never again on this computer: the draft keeps it. */
   firstChatFilled?: true;
+  /** Automatic first-reply entry (`after-reply`) vs manual replay (`full`). */
+  entry?: "after-reply" | "full";
 };
 
 export type OnboardingProgress = {
@@ -93,6 +95,7 @@ function parseProgress(stored: unknown): OnboardingProgress {
       step: typeof rawTour.step === "string" && rawTour.step ? rawTour.step : undefined,
       completedAt: finiteNumber(rawTour.completedAt),
       ...(rawTour.firstChatFilled === true ? { firstChatFilled: true as const } : {}),
+      ...(rawTour.entry === "after-reply" || rawTour.entry === "full" ? { entry: rawTour.entry } : {}),
     },
     hints,
   };
@@ -182,8 +185,27 @@ export function skipOnboarding(): void {
  */
 export function showMeAroundAgain(): void {
   const now = Date.now();
-  writeOnboardingProgress({ resetAt: now, startedAt: now, tour: {}, hints: {} });
+  writeOnboardingProgress({ resetAt: now, startedAt: now, tour: { entry: "full" }, hints: {} });
   window.dispatchEvent(new Event(ADE_WELCOME_VIDEO_REPLAY_EVENT));
+}
+
+/**
+ * Fresh automatic onboarding waits for the first visible assistant reply so it
+ * never interrupts message #1. Manual replay (`entry: "full"` or `resetAt`)
+ * starts immediately on step 1.
+ */
+export function isTourAwaitingFirstReply(progress: OnboardingProgress = readOnboardingProgress()): boolean {
+  if (!isTourOpen(progress)) return false;
+  if (progress.tour.entry === "full" || progress.resetAt != null) return false;
+  return !progress.tour.step;
+}
+
+/** Start the compact post-reply tour (`sidebar` -> `tools` -> `finish`) once the first visible reply lands. */
+export function beginPostReplyTour(startStepId = "sidebar"): void {
+  update((draft) => {
+    if (draft.tour.completedAt || draft.skippedAt || draft.tour.step) return;
+    draft.tour = { ...draft.tour, entry: "after-reply", step: startStepId };
+  });
 }
 
 /** The tour moved to `step`. */

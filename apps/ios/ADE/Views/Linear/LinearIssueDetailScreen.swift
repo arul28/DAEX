@@ -1,7 +1,8 @@
 import SwiftUI
 
 /// Issue detail: description, labels, properties, sub-issues, comments, and the
-/// primary "Launch" action. Comments load lazily on appear.
+/// primary "Launch" action. Comments load on appear; an issue opened before
+/// shows the ones it had meanwhile.
 struct LinearIssueDetailScreen: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
@@ -13,9 +14,17 @@ struct LinearIssueDetailScreen: View {
   let issue: NormalizedLinearIssue
   let hasLane: Bool
 
-  @State private var comments: [LinearIssueComment] = []
-  @State private var commentsPhase: LinearPaneStore.Phase = .idle
+  @State private var comments: [LinearIssueComment]
+  @State private var commentsPhase: LinearPaneStore.Phase
   @State private var commentsAttempt = 0
+
+  init(issue: NormalizedLinearIssue, hasLane: Bool) {
+    self.issue = issue
+    self.hasLane = hasLane
+    let known = LinearPaneMemory.shared(scope: SyncMenuSafePublisher.shared.service.linearMemoryScope).comments(issueId: issue.id)
+    _comments = State(initialValue: known ?? [])
+    _commentsPhase = State(initialValue: known == nil ? .idle : .loaded)
+  }
 
   var body: some View {
     ScrollView {
@@ -83,7 +92,7 @@ struct LinearIssueDetailScreen: View {
             .foregroundStyle(ADEColor.accentText)
         }
       }
-      Text(issue.title)
+      issueTitleText(issue.title)
         .font(.title2.weight(.semibold))
         .foregroundStyle(ADEColor.textPrimary)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -227,7 +236,7 @@ struct LinearIssueDetailScreen: View {
                 Text(related.identifier)
                   .font(.caption.weight(.semibold))
                   .foregroundStyle(ADEColor.textMuted)
-                Text(related.title)
+                issueTitleText(related.title)
                   .font(.footnote)
                   .foregroundStyle(ADEColor.textPrimary)
                   .lineLimit(2)
@@ -319,14 +328,19 @@ struct LinearIssueDetailScreen: View {
   }
 
   private func loadComments() async {
-    commentsPhase = .loading
+    let shown = commentsPhase == .loaded
+    if !shown { commentsPhase = .loading }
+    let scope = syncService.linearMemoryScope
     do {
       let result = try await syncService.fetchLinearIssueComments(issueId: issue.id)
+      if syncService.linearMemoryScope == scope {
+        LinearPaneMemory.shared(scope: scope).remember(comments: result, issueId: issue.id)
+      }
       guard !Task.isCancelled else { return }
-      comments = result
+      if comments != result { comments = result }
       commentsPhase = .loaded
     } catch {
-      guard !Task.isCancelled else { return }
+      guard !Task.isCancelled, !shown else { return }
       commentsPhase = .failed
     }
   }

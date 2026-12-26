@@ -627,6 +627,17 @@ describe("ADE MCP across the account's computers", () => {
     }, key);
     expect(hoisted.body?.result.isError).not.toBe(true);
     expect(forwarded).toEqual([{ name: "ade", arguments: { args: ["chat", "models", "--text"] } }]);
+
+    const copy = { method: "tools/call", params: { name: "daex", arguments: {
+      args: ["lanes", "list", "--machine", SECOND.name, "--project", "example/app", "--clone", "--clone-dir", "~/Code"],
+    } } };
+    const readOnly = studio.createToken({ label: "Reader", scope: "read" });
+    expect((await mcp(Object.assign(studio, { vault, settings }), readOnly.token, copy, key)).body?.result.isError).toBe(true);
+    expect(forwarded).toHaveLength(1);
+    await mcp(Object.assign(studio, { vault, settings }), token, copy, key);
+    expect(forwarded[1]).toEqual({ name: "ade", arguments: {
+      args: ["lanes", "list"], project: "https://github.com/example/app.git", clone: true, cloneDir: "~/Code",
+    } });
   });
 
   it("saves and clears an owner-configured bearer push webhook without exposing the secret", async () => {
@@ -650,6 +661,32 @@ describe("ADE MCP across the account's computers", () => {
     const status = await studio.getStatus();
     expect(JSON.stringify(status)).not.toContain(bearerFixture);
     expect(status.connections[0]?.webhook?.host).toBe("hooks.example.com");
+
+    // Re-saving the same URL and authMode with no secret keeps the saved secret,
+    // while switching authMode on the same URL never reuses the old secret across modes.
+    expect(studio.setConnectionWebhook({
+      id: connection.id,
+      url: "https://hooks.example.com/daex",
+      authMode: "bearer",
+    }).webhook).toEqual(saved.webhook);
+    expect(() => studio.setConnectionWebhook({
+      id: connection.id,
+      url: "https://hooks.example.com/daex",
+      authMode: "standard_webhooks",
+    })).toThrow(/whsec_/i);
+
+    const signingFixture = `whsec_${randomBytes(32).toString("base64")}`;
+    expect(studio.setConnectionWebhook({
+      id: connection.id,
+      url: "https://hooks.example.com/daex",
+      authMode: "standard_webhooks",
+      secret: signingFixture,
+    }).webhook).toMatchObject({ authMode: "standard_webhooks", hasSecret: true });
+    expect(() => studio.setConnectionWebhook({
+      id: connection.id,
+      url: "https://hooks.example.com/daex",
+      authMode: "bearer",
+    })).toThrow(/Bearer token/i);
 
     const cleared = studio.setConnectionWebhook({ id: connection.id, url: null });
     expect(cleared.webhook).toBeNull();

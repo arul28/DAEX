@@ -44,6 +44,8 @@ const SOURCES = {
   dashboards: ["scripts", "posthog", "dashboard-spec.mjs"],
 };
 
+const EVENT_LITERAL_NEEDLE = Buffer.from("event:");
+
 const EVENT_NAME = /^(?:(?:ade|cua|copilot)_[a-z0-9_]+|\$[a-z_]+|survey (?:shown|dismissed|sent))$/;
 
 function quoted(text) {
@@ -131,7 +133,12 @@ export async function checkTrackingPlan() {
   const files = [];
   for (const root of SOURCES.desktopRoots) walk(rel(...root), files);
   const captured = new Set();
-  for (const file of files) for (const name of capturedEventLiterals(fs.readFileSync(file, "utf8"))) captured.add(name);
+  for (const file of files) {
+    // An ASCII needle cannot hide inside a UTF-8 sequence, so decode only on a hit.
+    const bytes = fs.readFileSync(file);
+    if (!bytes.includes(EVENT_LITERAL_NEEDLE)) continue;
+    for (const name of capturedEventLiterals(bytes.toString("utf8"))) captured.add(name);
+  }
   for (const [name, source] of fired) {
     if (source === "desktop_policy" && !captured.has(name)) {
       problems.push(`"${name}" is declared in PRODUCT_ANALYTICS_EVENTS but no desktop or brain source captures it (\`event: "${name}"\`). Remove it or emit it.`);

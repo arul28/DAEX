@@ -195,4 +195,17 @@ describe("lane share rights store", () => {
     expect(store.laneState("lane-1")).toBe(state);
     expect(store.laneState("lane-gone")).toBe("missing");
   });
+
+  it("keeps holdItem/settleItem idempotent when an item retry returns an existing item id", () => {
+    const store = createLaneShareRightsStore({ db: openDb().db });
+    const firstHold = store.holdItem(GRANT, "comment", "s1", 2, true);
+    expect(firstHold).toBeTruthy();
+    store.settleItem(GRANT, "comment", firstHold!, "comment-1");
+
+    const retryHold = store.holdItem(GRANT, "comment", "s1", 2, true);
+    expect(retryHold).toBeTruthy();
+    // Settling the retry hold onto the already-recorded item id deletes the duplicate hold instead of throwing PK conflict.
+    expect(() => store.settleItem(GRANT, "comment", retryHold!, "comment-1")).not.toThrow();
+    expect(store.listItems(GRANT, "comment")).toEqual([{ itemId: "comment-1", sessionId: "s1" }]);
+  });
 });

@@ -2,6 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { runGit } from "../git/git";
+import { isWindowsTransientLockError } from "../shared/layers/layerFileIo";
+import { releaseLockFile, tryClaimLockFile } from "../shared/lockFile";
 import { isPathInside, pathKey } from "../shared/pathCompare";
 import { writeFileAtomicAsync } from "../state/durableFile";
 import type { Logger } from "../logging/logger";
@@ -53,7 +55,6 @@ const LOCK_NAME = ".daex-asc-skills.lock";
 const EXCLUDE_MARKER = "# DAEX: App Store Connect agent skills (daex asc)";
 const COMPLETE_SENTINEL = ".complete";
 const GIT_FETCH_TIMEOUT_MS = 120_000;
-const LOCK_STALE_MS = 2 * 60_000;
 const LOCK_ACQUIRE_TIMEOUT_MS = 15_000;
 
 type Manifest = {
@@ -198,72 +199,25 @@ function writeManifest(
   );
 }
 
-function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err: unknown) {
-    return (err as NodeJS.ErrnoException | undefined)?.code === "EPERM";
-  }
+function isSkillsLockContention(error: unknown): boolean {
+  // On Windows, opening a delete-pending lock file fails with a transient lock error.
+  return (error as NodeJS.ErrnoException).code === "EEXIST" || isWindowsTransientLockError(error);
 }
 
-function isSkillsLockContention(code: string | undefined): boolean {
-  if (code === "EEXIST") return true;
-  // On Windows, opening a delete-pending lock file fails with EPERM/EACCES/EBUSY.
-  return process.platform === "win32" && (code === "EPERM" || code === "EACCES" || code === "EBUSY");
-}
-
-async function acquireSkillsLock(skillsDir: string, signal?: AbortSignal): Promise<() => Promise<void>> {
+async function acquireSkillsLock(skillsDir: string, signal?: AbortSignal): Promise<() => void> {
   const lockPath = path.join(skillsDir, LOCK_NAME);
   const deadline = Date.now() + LOCK_ACQUIRE_TIMEOUT_MS;
   while (true) {
     if (signal?.aborted) throw new Error("App Store Connect skills sync aborted.");
-    try {
-      const handle = await fs.promises.open(lockPath, "wx", 0o600);
-      await handle.writeFile(JSON.stringify({ pid: process.pid, createdAt: Date.now() }));
-      await handle.close();
-      return async () => {
-        await fs.promises.rm(lockPath, { force: true }).catch(() => undefined);
-      };
-    } catch (err: unknown) {
-      const code = (err as NodeJS.ErrnoException | undefined)?.code;
-      if (!isSkillsLockContention(code)) throw err;
-      // Reclaim lock ONLY when the owning PID is dead, or when the lock file is
-      // corrupt/unreadable AND older than LOCK_STALE_MS. Never reclaim from a live PID.
-      let stale = false;
-      try {
-        const stat = await fs.promises.lstat(lockPath);
-        const raw = await fs.promises.readFile(lockPath, "utf8").catch(() => "");
-        let ownerPid: number | null = null;
-        try {
-          const parsed = JSON.parse(raw) as { pid?: unknown };
-          if (typeof parsed?.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0) {
-            ownerPid = parsed.pid;
-          }
-        } catch {
-          ownerPid = null;
-        }
-        if (ownerPid !== null) {
-          stale = ownerPid !== process.pid && !isPidAlive(ownerPid);
-        } else if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
-          stale = true;
-        }
-      } catch {
-        stale = false;
-      }
-      if (stale) {
-        await fs.promises.rm(lockPath, { force: true }).catch(() => undefined);
-        continue;
-      }
-      if (Date.now() >= deadline) {
-        throw new Error("Timed out waiting for another App Store Connect skills sync to finish.");
-      }
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 100);
-        timer.unref?.();
-      });
+    const attempt = tryClaimLockFile(lockPath, isSkillsLockContention);
+    if (!("heldError" in attempt)) return () => releaseLockFile(attempt);
+    if (Date.now() >= deadline) {
+      throw new Error("Timed out waiting for another App Store Connect skills sync to finish.");
     }
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, 100);
+      timer.unref?.();
+    });
   }
 }
 

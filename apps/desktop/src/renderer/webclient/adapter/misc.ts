@@ -1,3 +1,4 @@
+import type { WorkToolShowAck, WorkToolShowRequest } from "../../../shared/types/workToolShow";
 import { markExpected } from "../../../shared/expectedError";
 import { WEB_PASSWORDS_SENTENCE } from "../../../shared/adeCloud/accountCalls";
 import type { CtoAccountCopyStatus, CtoAdoptAccountCopyArgs, CtoAdoptAccountCopyResult } from "../../../shared/ctoAccountCopy";
@@ -69,9 +70,12 @@ import { forwardLogToSentry } from "../../../shared/sentry/logBridge";
 import { isPageHidden, observePageVisibility } from "../../lib/pageVisibility";
 import { appleEndpointReader, createAppleDeviceNamespace } from "./appleDevice";
 import { createAndroidDeviceNamespace } from "./androidDevice";
+import { createSurfaceStreamMembers } from "./surfaceStream";
 import { createComputerUseNamespace } from "./computerUse";
-import { createGithubNamespace, githubDisconnectedStatus } from "./githubStub";
+import { createGithubNamespace, githubUnknownStatus } from "./githubStub";
+import { createLinearSignInMembers, disconnectLinear } from "./linearSignIn";
 import { createProviderAccountsNamespace } from "./providerAccounts";
+import { scoutAwareToolCommands } from "./scoutToolCommands";
 import type { AdapterInfra, AdeNamespace, MiscCall } from "./types";
 import { assertProjectCtoScout } from "../../../main/services/bots/botRegistryWrites";
 import { assertWebRuntimePinRoutable, guardPinnedMembers, type RuntimePinArg, type RuntimePinScope } from "./runtimePinGuard";
@@ -319,9 +323,10 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
 
   infra.addDispose(
     events.on("githubInvalidated", async () => {
+      if (!events.hasListeners("githubStatusChanged")) return;
       // A computer that is reconnecting, or a project switch, ends the read;
       // the status shown stays until the next invalidation reads it again.
-      const status = await call("github.getStatus", {}, githubDisconnectedStatus()).catch((error: unknown) => {
+      const status = await call("github.getStatus", {}, githubUnknownStatus()).catch((error: unknown) => {
         forwardLogToSentry("warn", "web.github_status_reread_failed", {
           message: error instanceof Error ? error.message : String(error),
         });
@@ -697,7 +702,9 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     getOpenCodeRuntimeDiagnostics: async () => ({ installed: false, available: false, diagnostics: [] }),
     isOpenCodeInstalled: async (pin?: RuntimePinArg) => {
       assertWebRuntimePinRoutable("ai.isOpenCodeInstalled", pin, infra);
-      return { installed: false, source: "missing" };
+      // The host has no such check to ask: only its full status says it
+      // (`getStatus`). "Not installed" here would win over that status.
+      throw new Error("DAEX Web can't check for OpenCode on its own.");
     },
     // Like the tools cache below: the pinned Muse binary belongs to a desktop
     // install, and the provider settings page that downloads it is hidden on
@@ -1119,7 +1126,7 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     zoom: zoom as AdeNamespace<"zoom">,
     layout: localNamespaces.layout as AdeNamespace<"layout">,
     tilingTree: localNamespaces.tilingTree as AdeNamespace<"tilingTree">,
-    workTools: createWorkToolsNamespace(call),
+    workTools: createWorkToolsNamespace(infra),
     rebase: rebase as AdeNamespace<"rebase">,
     history: history as AdeNamespace<"history">,
     cto: createCtoNamespace(call, infra, commands),
@@ -1154,7 +1161,7 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     tests: createTestStubs() as AdeNamespace<"tests">,
     computerUse: createComputerUseNamespace(infra),
     iosSimulator: guardPinnedMembers(createAppleDeviceNamespace(call, appleEndpointReader(client)),
-      "iosSimulator", { clearSpendConsent: 1 }, infra),
+      "iosSimulator", { controlGrant: 1, clearSpendConsent: 1, getPlanPreferences: 1, setPlanPreference: 1, clearPlanPreference: 1 }, infra),
     androidEmulator: createAndroidDeviceNamespace(call, appleEndpointReader(client)),
     builtInBrowser: {
       ...createNativeUnavailableNamespace(),
@@ -1190,21 +1197,75 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
  * privilege of the surface that actually has one open, and a web tab echoing
  * its own picker would overwrite the desktop's truth on every phone.
  */
-function createWorkToolsNamespace(call: MiscCall): AdeNamespace<"workTools"> {
+function createWorkToolsNamespace(infra: AdapterInfra): AdeNamespace<"workTools"> {
+  const { client, commands, state } = infra;
+  // The same calls for a lane's tools and, through its home's bots scope, a scout's.
+  const tools = scoutAwareToolCommands(infra);
+  const call = <T>(action: string, args: unknown, fallback: T): Promise<T> => tools.call<T>(action, asRecord(args), { fallback });
+  const listeners = new Map<(request: WorkToolShowRequest) => void, string>();
+  let live: { projectId: string; subscriptionId: string; off: () => void } | null = null;
+
+  function detach() {
+    if (!live) return;
+    const { projectId, subscriptionId, off } = live;
+    live = null;
+    off();
+    if (client.getStatus().state === "connected") {
+      void client.sendCommand("workTools.unsubscribeShow", { subscriptionId }, { projectId }).catch(() => {});
+    }
+  }
+
+  function reconcile() {
+    const projectId = state.getProjectId();
+    if (client.getStatus().state !== "connected" || !projectId || ![...listeners.values()].includes(projectId)
+      || !["subscribeShow", "unsubscribeShow", "acknowledgeShow"].every((name) => commands.hasAction(`workTools.${name}`))) {
+      detach();
+      return;
+    }
+    if (live?.projectId === projectId) return;
+    detach();
+    const subscriptionId = crypto.randomUUID();
+    const off = client.onShowRequest(projectId, subscriptionId, (request) => {
+      if (state.getProjectId() !== projectId) return;
+      for (const [listener, project] of listeners) {
+        if (project === projectId) listener(request);
+      }
+    });
+    live = { projectId, subscriptionId, off };
+    void commands.call("workTools.subscribeShow", { subscriptionId }, { idempotent: false }).catch(() => {
+      if (live?.subscriptionId === subscriptionId) detach();
+    });
+  }
+  infra.addDispose(client.subscribe(reconcile));
+  infra.addDispose(infra.events.on("projectBoundary", reconcile));
+  infra.addDispose(infra.events.on("projectChanged", reconcile));
+  infra.addDispose(() => { listeners.clear(); detach(); });
+
   return {
     getLaneState: (laneId: string) => call("workTools.getLaneState", { laneId }, null),
     setActiveTool: async () => {},
     readObservationPreview: (observationPath: string) =>
       call("workTools.readObservationPreview", { path: observationPath }, null),
-    // The web client has no tools pane to show, so it never answers `ade ui
-    // show`; a desktop that has the chat open does.
-    onShowRequest: () => () => {},
-    acknowledgeShow: async () => ({ ok: false }),
+    onShowRequest: (listener: (request: WorkToolShowRequest) => void, pin) => {
+      assertWebRuntimePinRoutable("workTools.onShowRequest", pin, infra);
+      const project = state.getProjectId();
+      if (!project) return () => {};
+      listeners.set(listener, project);
+      reconcile();
+      return () => { listeners.delete(listener); reconcile(); };
+    },
+    acknowledgeShow: async (ack: WorkToolShowAck, pin) => {
+      assertWebRuntimePinRoutable("workTools.acknowledgeShow", pin, infra);
+      if (!live || live.projectId !== state.getProjectId()) return { ok: false };
+      return commands.call<{ ok: boolean }>("workTools.acknowledgeShow",
+        { ...ack, subscriptionId: live.subscriptionId }, { idempotent: false });
+    },
     // Watching (and driving) a browser tab on the connected machine, through
     // the same commands the phone uses. A viewer that is not a controller
     // still reads frames; its input and layout size are refused there.
     readBrowserTabFrame: (args: unknown) => call("workTools.readBrowserTabFrame", args, null),
     sendBrowserTabInput: (args: unknown) => call("workTools.sendBrowserTabInput", args, { ok: false }),
+    ...createSurfaceStreamMembers(tools, appleEndpointReader(client)),
     noteWatching: async (_pin: unknown, tool?: string) => { await call("workTools.noteWatching", { tool }, null); },
     // Take over and hand back, through the same commands the phone uses. The
     // web client hears a hold change through the chat's hand-off card, so it
@@ -1253,12 +1314,12 @@ function createLocalPersistenceNamespaces(localState: AdapterInfra["localState"]
 }
 
 
-// Wired method-by-method on purpose. The host registers every `cto.*` action as
-// viewerAllowed, including `setLinearToken`/`clearLinearToken`, so completing
-// this namespace mechanically would hand any connected browser write access to
-// the host's Linear credential store. Credential writes stay with the fallback
-// proxy; the agent and issue-tracker actions below use their scoped action
-// domains, whose policy explicitly controls their reads and writes.
+// Wired method-by-method on purpose. `cto.setLinearToken` takes any secret, so
+// the host refuses it from every paired device and it stays with the fallback
+// proxy here. The browser sign-in (`linearSignIn.ts`) is open to one: Linear
+// mints that token for a session the host made. The person's own browser may
+// also disconnect. The agent and issue-tracker actions below use their scoped
+// action domains, whose policy explicitly controls their reads and writes.
 // The CTO page passes its home machine's pin (preload/global.d.ts `cto`): a
 // pin naming another machine must refuse, not read or create a CTO session on
 // this one. Values are the pin's argument position.
@@ -1443,6 +1504,8 @@ function createCtoNamespace(
       message: "Linear status is unavailable while disconnected from this machine.",
       checkedAt: new Date().toISOString(),
     }),
+    ...createLinearSignInMembers({ commands }),
+    clearLinearToken: (pin?: RuntimePinArg) => disconnectLinear(commands, pin),
     getLinearProjects: () => call("cto.getLinearProjects", {}, []),
     getLinearQuickView: () => call("cto.getLinearQuickView", {}, null),
     getLinearIssuePickerData: () => call("cto.getLinearIssuePickerData", {}, null),
@@ -1892,8 +1955,9 @@ function projectConfigSnapshot(rootPath: string): Record<string, unknown> {
     validation: { ok: true, errors: [], warnings: [] },
     trust: { sharedHash: "", localHash: "" },
     paths: {
-      sharedPath: rootPath ? `${rootPath}/.ade/config.json` : "",
-      localPath: rootPath ? `${rootPath}/.ade/local.json` : "",
+      // The settings files are in DAEX's home on that computer, which this page cannot name.
+      sharedPath: "",
+      localPath: "",
     },
   };
 }

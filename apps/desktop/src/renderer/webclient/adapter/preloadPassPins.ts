@@ -251,6 +251,8 @@ export const PRELOAD_PASS_PINNED_MEMBERS: Record<string, Record<string, number>>
     rebuildIndex: 0,
   },
   sessions: {
+    generateLeadAvatar: 1,
+    setLead: 1,
     snoozeSessions: 2,
     wakeSessions: 2,
   },
@@ -296,6 +298,8 @@ export const PRELOAD_PASS_PINNED_MEMBERS: Record<string, Record<string, number>>
     setModelPriceOverride: 1,
   },
   workTools: {
+    onShowRequest: 1,
+    acknowledgeShow: 1,
     getLaneState: 1,
     handBack: 1,
     listHolds: 1,
@@ -304,6 +308,8 @@ export const PRELOAD_PASS_PINNED_MEMBERS: Record<string, Record<string, number>>
     readBrowserTabFrame: 1,
     readObservationPreview: 1,
     sendBrowserTabInput: 1,
+    surfaceControlGrant: 1,
+    surfaceStreamTicket: 1,
   },
 };
 

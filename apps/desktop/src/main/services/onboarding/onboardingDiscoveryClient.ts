@@ -22,6 +22,7 @@
  * runs past its ceiling is killed and setup gets an empty answer: running the
  * same stuck read here would freeze the app.
  */
+import type { T3Read, T3Plan, T3Page } from "./t3Source";
 import path from "node:path";
 import type { OnboardingProjectChat, OnboardingProjectDiscovery } from "../../../shared/types";
 import { resolveDeviceDisplayNameSettled } from "../../../../../ade-cli/src/services/sync/deviceRegistryService";
@@ -75,8 +76,8 @@ type WorkerOutcome =
   /** The child ran and failed, hung, or answered garbage: do not run it again here. */
   | { kind: "failed"; reason: string };
 
-async function runInChild(request: OnboardingDiscoveryRequest): Promise<WorkerOutcome> {
-  const outcome = await runJsonChildProcess({
+function runDiscoveryChild(request: OnboardingDiscoveryRequest | { kind: "t3"; request: T3Read }) {
+  return runJsonChildProcess({
     workerPath: resolveJsonChildWorkerPath({
       envVar: "ADE_ONBOARDING_DISCOVERY_WORKER_PATH",
       baseDir: __dirname,
@@ -86,9 +87,25 @@ async function runInChild(request: OnboardingDiscoveryRequest): Promise<WorkerOu
     verifiedEntryName: ONBOARDING_DISCOVERY_WORKER_FILE,
     request,
     live: liveWorkers,
-    timeoutMs: WORKER_TIMEOUT_MS[request.kind],
+    timeoutMs: request.kind === "t3" ? 30_000 : WORKER_TIMEOUT_MS[request.kind],
     maxOutputBytes: WORKER_MAX_OUTPUT_BYTES,
   });
+}
+
+/** A failed import read must never fall back to scanning SQLite on Electron main. */
+export async function readT3InChild(request: T3Read): Promise<T3Plan | T3Page> {
+  const result = await runDiscoveryChild({ kind: "t3", request });
+  if (result.kind === "answered" && result.value && typeof result.value === "object") {
+    const value = result.value as T3Plan | T3Page;
+    if (request.mode === "preview" && "projects" in value && Array.isArray(value.projects)) return value;
+    if (request.mode === "page" && "histories" in value && Array.isArray(value.histories)) return value;
+  }
+  const detail = result.kind === "answered" ? (result.value as { error?: unknown } | null)?.error : result.reason;
+  throw new Error(`Cannot read the T3 Code database${typeof detail === "string" && detail ? `: ${detail}` : "."}`);
+}
+
+async function runInChild(request: OnboardingDiscoveryRequest): Promise<WorkerOutcome> {
+  const outcome = await runDiscoveryChild(request);
   if (outcome.kind !== "answered") return outcome;
   const response = parseOnboardingDiscoveryResponse(outcome.value);
   return response ? { kind: "answered", response } : { kind: "failed", reason: "unreadable answer" };

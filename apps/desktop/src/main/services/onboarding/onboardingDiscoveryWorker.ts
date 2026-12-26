@@ -1,3 +1,4 @@
+import { readT3Source } from "./t3Source";
 import {
   isExternalSessionProvider,
   type OnboardingProjectCandidate,
@@ -185,7 +186,13 @@ async function readStdin(): Promise<string> {
 export async function runOnboardingDiscoveryWorkerEntrypoint(): Promise<number> {
   let response: OnboardingDiscoveryResponse;
   try {
-    response = await runOnboardingDiscoveryRequest(parseOnboardingDiscoveryRequest(JSON.parse(await readStdin())));
+    const input = JSON.parse(await readStdin());
+    if (input?.kind === "t3") {
+      const result = readT3Source(input.request);
+      await new Promise<void>((resolve) => process.stdout.write(JSON.stringify(result), () => resolve()));
+      return 0;
+    }
+    response = await runOnboardingDiscoveryRequest(parseOnboardingDiscoveryRequest(input));
   } catch (error) {
     response = { ok: false, error: error instanceof Error ? error.message : String(error), logs: [] };
   }

@@ -81,7 +81,7 @@ export type DraftLaneStartPopoverProps = {
   overridden: boolean;
   /** A pick for this draft only. Never writes the project's defaults. */
   onChange: (start: LaneStart) => void;
-  /** Saves `start` as the project's default (Settings › Lanes › New lanes). */
+  /** Saves `start` as the project's default (Settings › Lanes & pull requests). */
   onMakeDefault?: () => void;
   /**
    * The lane starts on a cloud computer (DAEX Cloud, Cursor Cloud, Devin

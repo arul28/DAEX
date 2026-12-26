@@ -106,6 +106,7 @@ type Holder = {
    * service takes it once (`takeCarriedCliSessionsToReopen`).
    */
   carriedLists: Map<string, CliReopenEntry[]>;
+  watches: Map<string, Set<string>>;
   turns: Map<string, Set<string>>;
   writing: boolean;
   dirty: boolean;
@@ -152,6 +153,7 @@ function holder(): Holder {
       plannedCliSources: new Map(),
       plannedRecordedRoots: new Set(),
       carriedLists: new Map(),
+      watches: new Map(),
       turns: new Map(),
       writing: false,
       dirty: false,
@@ -183,7 +185,7 @@ async function flush(): Promise<void> {
       state.dirty = false;
       const filePath = state.filePath;
       if (!filePath) return;
-      const projects = [...state.turns.keys()].slice(0, MAX_PROJECTS);
+      const projects = [...new Set([...state.turns.keys(), ...state.watches.keys()])].slice(0, MAX_PROJECTS);
       if (projects.length === 0) {
         await fs.promises.rm(filePath, { force: true });
         continue;
@@ -218,7 +220,7 @@ export function enableLiveTurnProjectsRecord(args: { runtimeDir: string; socketP
   const state = holder();
   state.filePath = path.join(recordDir(args.runtimeDir), `${brainRunEndpointKey(args.socketPath)}.${process.pid}.json`);
   state.forGoodPath = forGoodPath(args.runtimeDir, args.socketPath);
-  if (state.turns.size > 0) void flush();
+  if (state.turns.size || state.watches.size) void flush();
 }
 
 function forGoodPathForKey(runtimeDir: string, key: string): string {
@@ -445,7 +447,7 @@ export function recordPlannedBrainStop(args: {
   const acceptedUpdate = intent === "accepted_update";
   const summary: PlannedBrainStopSummary = { intent, projects: 0, chats: 0, midTurnClis: 0, failed: 0 };
   const roots = new Set<string>([...state.turns.keys(), ...state.plannedCliSources.keys()]);
-  const toOpen = new Set<string>(state.pending?.roots ?? []);
+  const toOpen = new Set<string>([...(state.pending?.roots ?? []), ...state.watches.keys()]);
   // The lists this brain still carried for projects it had not opened yet.
   const carried = new Map<string, CliReopenEntry[]>(state.carriedLists);
   for (const root of roots) {
@@ -500,6 +502,7 @@ export function recordPlannedBrainStop(args: {
   state.filePath = null;
   state.pending = null;
   state.turns.clear();
+  state.watches.clear();
   state.carriedLists.clear();
   if (projects.length > 0) {
     const stoppedPath = filePath.replace(/\.json$/, ".stopped.json");
@@ -606,6 +609,7 @@ export function closeLiveTurnProjectsRecord(): void {
   state.filePath = null;
   state.pending = null;
   state.turns.clear();
+  state.watches.clear();
   state.carriedLists.clear();
   // The stops for good stay on disk; this process applies none after its stop.
   state.forGood.clear();
@@ -622,22 +626,31 @@ export function closeLiveTurnProjectsRecord(): void {
  * turn's session. A no-op until the brain enables the record.
  */
 export function noteLiveTurn(projectRoot: string, key: string, live: boolean): void {
+  noteProjectActivity(holder().turns, projectRoot, key, live);
+}
+
+/** Reopen the project for its services, without creating a chat or CLI continuation. */
+export function noteProjectWatch(projectRoot: string, kind: "pr" | "terminal", active: boolean): void {
+  noteProjectActivity(holder().watches, projectRoot, kind, active);
+}
+
+function noteProjectActivity(projects: Map<string, Set<string>>, projectRoot: string, key: string, live: boolean): void {
   const state = holder();
   const root = path.resolve(projectRoot);
-  let keys = state.turns.get(root);
-  const before = state.turns.size;
+  let keys = projects.get(root);
+  const before = projects.size;
   if (live) {
     if (keys?.has(key)) return;
     if (!keys) {
       keys = new Set();
-      state.turns.set(root, keys);
+      projects.set(root, keys);
     }
     keys.add(key);
   } else {
     if (!keys?.delete(key)) return;
-    if (keys.size === 0) state.turns.delete(root);
+    if (keys.size === 0) projects.delete(root);
   }
-  if (state.filePath && state.turns.size !== before) void flush();
+  if (state.filePath && projects.size !== before) void flush();
 }
 
 /** The project's services are closing: its turns end with them. */

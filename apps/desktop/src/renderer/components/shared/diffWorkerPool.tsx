@@ -7,6 +7,9 @@ import {
 } from "@pierre/diffs/worker";
 import PierreDiffWorker from "@pierre/diffs/worker/worker.js?worker";
 import { captureError } from "../../../shared/sentry/capture";
+import { attachWorkerErrorHandlers, isOpaqueWorkerLoadError } from "../../lib/workerErrors";
+import { isExpectedChunkReloadError } from "../../lib/staleChunkReload";
+import { isWebClientMode } from "../../lib/webClientMode";
 
 export const DIFF_THEMES = {
   dark: "pierre-dark",
@@ -50,7 +53,13 @@ function scheduleIdleTeardown(): void {
 }
 
 function reportWorkerInitFailure(error: unknown): void {
-  if (reportedWorkerInitFailure) return;
+  if (
+    reportedWorkerInitFailure
+    || (isWebClientMode() && isOpaqueWorkerLoadError(error))
+    || isExpectedChunkReloadError(error)
+  ) {
+    return;
+  }
   reportedWorkerInitFailure = true;
   captureError(error, {
     fingerprint: ["diff_viewer", "worker_pool", "init"],
@@ -91,15 +100,9 @@ function createDiffWorker(): Worker {
     disableWorkerPool(error);
     throw error;
   }
-  const onPreReadyError = (event: ErrorEvent) => {
-    if (activePoolReady) {
-      worker.removeEventListener("error", onPreReadyError);
-      return;
-    }
-    disableWorkerPool(event.error ?? new Error(event.message || "Diff highlighter worker failed to start"));
-  };
-  worker.addEventListener("error", onPreReadyError);
-  return worker;
+  return attachWorkerErrorHandlers(worker, "Diff highlighter worker", (error) => {
+    disableWorkerPool(error);
+  });
 }
 
 function acquireWorkerPool(): WorkerPoolManager | undefined {

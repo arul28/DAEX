@@ -70,9 +70,9 @@ function Stats() {
 
 /** The free section's three facts, beside the real picker capture. */
 const FREE_FACTS: Array<{ title: string; line: string; Icon: typeof Bot }> = [
-  { title: "A fresh allowance every day", line: "One bar for every free model.", Icon: RefreshCw },
+  { title: "A fresh allowance every day", line: "Connect GitHub for the full amount.", Icon: RefreshCw },
   { title: "Cheaper models last longer", line: "GLM and DeepSeek use the least.", Icon: Gauge },
-  { title: "Paid for by ads", line: "Free to you. US and Canada for now.", Icon: Gift },
+  { title: "Free to use", line: "Available in the US, Canada, the UK and Australia.", Icon: Gift },
 ];
 
 function FreeModelList() {
@@ -196,7 +196,7 @@ export function ModelsPage() {
               lines={["No AI account, no key.", "Free Models."]}
               line={
                 <>
-                  <span>GPT-6, DeepSeek, GLM and Muse.</span>
+                  <span>GPT-6, DeepSeek and GLM.</span>
                   <span>Start coding right away.</span>
                 </>
               }

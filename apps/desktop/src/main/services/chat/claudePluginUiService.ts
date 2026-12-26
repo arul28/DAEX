@@ -18,6 +18,7 @@ import {
   type ClaudePluginUiTarget,
   type ClaudePluginUiToast,
 } from "../../../shared/claudePluginUi";
+import { isRecord } from "../../../shared/guards";
 
 /**
  * Claude mod UI, per chat: the status lines, the latest toast, the band above
@@ -90,10 +91,6 @@ const panePropsFor = (title: string) => ({
   placement: "inline",
   scroll: { offset: 0, bodyRows: CLAUDE_PLUGIN_UI_PANE_ROWS },
 });
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 /** The SDK `Query`'s control-request sender, when this SDK build has one. */
 function controlRequestOf(query: object): ControlRequest | null {

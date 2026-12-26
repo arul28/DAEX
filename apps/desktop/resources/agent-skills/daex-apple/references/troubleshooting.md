@@ -19,7 +19,8 @@
 - `APPLE_DEVICE_EXISTS` — lane already owns a device. Use it, remove it, or add a second model with `device-create --extra`.
 - `APPLE_EXTRA_DEVICE_LIMIT` — lane already has 2 extra devices. Remove one with `device-delete --device <udid>`.
 - `APPLE_DEVICE_IS_EXTRA` — command requires the lane's primary device. Use `install --device <udid> --launch` or `device-promote --device <udid>`.
-- `APPLE_LANE_DEVICE_BUSY` — `device-promote` found the lane device streaming, recording, testing, launching, or leased. Finish/stop that first.
+- `APPLE_LANE_DEVICE_BUSY` — `device-promote` found tests, a launch, an install, another chat's lease, or a recording someone wants on the lane device. The error lists every reason with the command that ends it; do them all, then retry. The live view and this chat's automatic recording are not reasons: `device-promote` ends them itself and reports them as `stopped`.
+- Device still in use after `apple shutdown` — the answer's `stillBusy` lists what uses it, each with its `nextAction`.
 - `APPLE_RUNTIME_NOT_INSTALLED` — requested runtime/model isn't installed; error lists installed ones (DAEX never auto-downloads).
 - `APPLE_RUNTIME_ALREADY_INSTALLED` — `runtimes install --version` named an already-installed runtime; error names the version missing models actually need.
 - `APPLE_BUILD_BUSY` — another launch/test/install is building in lane DerivedData. Wait and retry.

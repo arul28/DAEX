@@ -100,7 +100,7 @@ export type ReconnectActionView = {
  * idle button again with the reason as the detail.
  */
 export function reconnectActionView(
-  flow: { reconnecting: boolean; signInPrompt: AccountDeviceLoginPrompt | null; outcome: ReconnectOutcome | null },
+  flow: { reconnecting: boolean; signInPrompt: AccountDeviceLoginPrompt | null; outcome: ReconnectOutcome | null; streamerMode?: boolean },
   idle: { label: string; detail?: string },
   handlers: { reconnect: () => void; cancel: () => void },
 ): ReconnectActionView {
@@ -109,7 +109,9 @@ export function reconnectActionView(
       label: "Cancel",
       onClick: handlers.cancel,
       disabled: false,
-      detail: reconnectBrowserPromptText(flow.signInPrompt.userCode),
+      detail: flow.streamerMode
+        ? "Confirm in your browser. Streamer mode hides the sign-in code."
+        : reconnectBrowserPromptText(flow.signInPrompt.userCode),
       busy: true,
       cancels: true,
     };

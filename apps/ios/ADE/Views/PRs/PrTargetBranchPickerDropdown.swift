@@ -159,6 +159,7 @@ private struct PrTargetBranchPickerMenu: View {
         }
         .padding(4)
       }
+      .scrollIndicators(.hidden)
       .frame(maxHeight: 260)
     }
     .background(ADEKit.surface)

@@ -3,7 +3,8 @@ import {
   readCloudMentionSnapshot,
   type CloudMentionSnapshot,
 } from "../../../desktop/src/shared/cloudMentionSnapshot";
-import { CLOUD_PATHS } from "./contract";
+import { compactCloudSavedModels } from "../../../desktop/src/shared/cloudSavedModels";
+import { CLOUD_MENTIONS_PART_QUERY, CLOUD_PATHS, type CloudMentionModelsAnswer } from "./contract";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json } from "./http";
 import { projectKeysOf } from "./repositoryAddresses";
 import { openText, sealText, userKeys } from "./seal";
@@ -16,7 +17,7 @@ import { logCloud, reportCloudFailure, type CloudEnv } from "./store";
  * computer sleeps (README, "The @ menu while a computer rests").
  *
  *   PUT /cloud/mentions/:machine   {instanceId, projectKey, snapshot, partial?}   the computer itself
- *   GET /cloud/mentions/:machine?project=&lane=&since=                  any of the person's clients
+ *   GET /cloud/mentions/:machine?project=&lane=&since=&part=            any of the person's clients
  *
  * One copy per (computer, project). Names and file paths are the person's:
  * the copy is gzipped, then sealed with the account's key. A save replaces
@@ -30,7 +31,9 @@ import { logCloud, reportCloudFailure, type CloudEnv } from "./store";
  * (the column is `collate nocase`); the copy is sealed under the key as
  * stored. A read with
  * `since` equal to the saved time answers `{ unchanged: true }`, so a client
- * downloads the copy once per sleep; `lane` keeps only that lane's files.
+ * downloads the copy once per sleep; `lane` keeps only that lane's files, and
+ * `part=models` answers only the models, in their compact form
+ * (`cloudSavedModels.ts`): a few KB, for the model picker.
  * A computer keeps its newest `MAX_PROJECTS_PER_COMPUTER` copies. A deleted
  * saved chat leaves the copies that list it, and a deleted computer (lane not
  * kept) takes its copies with it.
@@ -134,6 +137,9 @@ async function handleGet(url: URL, env: CloudEnv, userId: string, namedMachineKe
   if (!snapshot) {
     logCloud("cloud.mention_snapshot_unreadable", { userId, machineKey: row.machine_key });
     return fail("snapshot_unreadable", "This saved menu can't be read right now.", 503);
+  }
+  if (url.searchParams.get(CLOUD_MENTIONS_PART_QUERY) === "models") {
+    return json({ savedAt: snapshot.savedAt, models: compactCloudSavedModels(snapshot) } satisfies CloudMentionModelsAnswer);
   }
   const laneId = url.searchParams.get("lane")?.trim();
   if (laneId) snapshot = { ...snapshot, files: snapshot.files[laneId] ? { [laneId]: snapshot.files[laneId]! } : {} };

@@ -42,6 +42,10 @@ import {
   reportMachineSignedOut,
 } from "./accountMachineSignOut";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { markExpected } from "../../../../desktop/src/shared/expectedError";
+
+/** Upper bound on token lookup/refresh inside `listMachines()` so wake-time stalls degrade cleanly instead of hitting the 30 s IPC timeout. */
+const ACCOUNT_LIST_MACHINES_TOKEN_TIMEOUT_MS = 12_000;
 
 type AccountMachinePairer = {
   pairWithAccountMachine(
@@ -56,7 +60,31 @@ type AccountMachinePairer = {
   get?(hostDeviceIdOrMachineKey: string): DesktopPairedMachineCredentials | null;
   save?(credentials: DesktopPairedMachineCredentials): DesktopPairedMachineCredentials;
   remove?(hostDeviceIdOrMachineKey: string): boolean;
+  removeMany?(hostDeviceIdsOrMachineKeys: Iterable<string>): boolean;
 };
+
+type PairedMachineRemover =
+  & Pick<DesktopPairedMachineStore, "remove">
+  & Partial<Pick<DesktopPairedMachineStore, "removeMany">>;
+
+function removePairedMachineIds(
+  pairedStore: PairedMachineRemover,
+  ids: Iterable<string>,
+): void {
+  const uniqueIds = new Set<string>();
+  for (const raw of ids) {
+    const id = raw.trim();
+    if (id) uniqueIds.add(id);
+  }
+  if (uniqueIds.size === 0) return;
+  if (typeof pairedStore.removeMany === "function") {
+    pairedStore.removeMany(uniqueIds);
+    return;
+  }
+  for (const id of uniqueIds) {
+    pairedStore.remove(id);
+  }
+}
 
 type AccountMachineCredentialPruner = Pick<
   DesktopPairedMachineStore,
@@ -136,7 +164,7 @@ export function reconcileAccountOwnedMachineTrust(
 export function pruneLocalTargetsForDroppedMachines(
   dropped: ReadonlyArray<{ machineKey?: string | null; deviceId?: string | null }>,
   options: {
-    pairedStore?: Pick<DesktopPairedMachineStore, "remove">;
+    pairedStore?: PairedMachineRemover;
     targetRegistry?: Pick<RemoteTargetRegistry, "list" | "remove">;
   } = {},
 ): string[] {
@@ -157,6 +185,7 @@ export function pruneLocalTargetsForDroppedMachines(
   const pairedStore = options.pairedStore ?? new DesktopPairedMachineStore();
   const targetRegistry = options.targetRegistry ?? new RemoteTargetRegistry();
   const removedTargetIds: string[] = [];
+  const pairedIdsToRemove = new Set<string>();
   for (const target of targetRegistry.list()) {
     const paired = target.pairedMachine;
     if (!paired) continue;
@@ -164,11 +193,12 @@ export function pruneLocalTargetsForDroppedMachines(
     const deviceMatch = Boolean(paired.hostIdentity && deviceIds.has(paired.hostIdentity.trim()));
     if (!keyMatch && !deviceMatch) continue;
     if (targetRegistry.remove(target.id)) removedTargetIds.push(target.id);
-    if (paired.hostIdentity) pairedStore.remove(paired.hostIdentity);
-    if (paired.machineKey) pairedStore.remove(paired.machineKey);
+    if (paired.hostIdentity) pairedIdsToRemove.add(paired.hostIdentity);
+    if (paired.machineKey) pairedIdsToRemove.add(paired.machineKey);
   }
-  for (const key of rawKeys) pairedStore.remove(key);
-  for (const deviceId of deviceIds) pairedStore.remove(deviceId);
+  for (const key of rawKeys) pairedIdsToRemove.add(key);
+  for (const deviceId of deviceIds) pairedIdsToRemove.add(deviceId);
+  removePairedMachineIds(pairedStore, pairedIdsToRemove);
   return removedTargetIds;
 }
 
@@ -201,7 +231,7 @@ export function findHandAddedLocalTargets(
 export function removeHandAddedLocalTarget(
   selectorValue: string,
   options: {
-    pairedStore?: Pick<DesktopPairedMachineStore, "remove">;
+    pairedStore?: PairedMachineRemover;
     targetRegistry?: Pick<RemoteTargetRegistry, "list" | "remove">;
   } = {},
 ): RemoteRuntimeTarget | null {
@@ -211,8 +241,10 @@ export function removeHandAddedLocalTarget(
   if (matches.length !== 1) return null;
   const target = matches[0]!;
   targetRegistry.remove(target.id);
-  if (target.pairedMachine?.hostIdentity) pairedStore.remove(target.pairedMachine.hostIdentity);
-  if (target.pairedMachine?.machineKey) pairedStore.remove(target.pairedMachine.machineKey);
+  const ids: string[] = [];
+  if (target.pairedMachine?.hostIdentity) ids.push(target.pairedMachine.hostIdentity);
+  if (target.pairedMachine?.machineKey) ids.push(target.pairedMachine.machineKey);
+  removePairedMachineIds(pairedStore, ids);
   return target;
 }
 
@@ -269,6 +301,7 @@ export class AccountMachineDirectoryAnswerError extends Error {
   ) {
     super(message);
     this.name = "AccountMachineDirectoryAnswerError";
+    markExpected(this, "user");
   }
 }
 
@@ -394,9 +427,49 @@ export class AccountMachineDirectoryService {
       }
       return { state: "signed_out", machines: [], message: null };
     }
+    const tokenTimeoutMs = typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.min(ACCOUNT_LIST_MACHINES_TOKEN_TIMEOUT_MS, options.timeoutMs)
+      : ACCOUNT_LIST_MACHINES_TOKEN_TIMEOUT_MS;
+    const makeTokenTimeoutError = (): Error & { retryableRefreshTimeout: true } =>
+      Object.assign(
+        new Error(`${BRAND.NAME} couldn't refresh your account sign-in in time. Try again in a moment.`),
+        { retryableRefreshTimeout: true as const },
+      );
+    const boundedGetAccessToken = async (tokenOptions?: { forceRefresh?: boolean }): Promise<string> => {
+      if (options.signal?.aborted) {
+        throw makeTokenTimeoutError();
+      }
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      let onAbort: (() => void) | null = null;
+      const tokenPromise = tokenOptions
+        ? this.account.getAccessToken(tokenOptions)
+        : this.account.getAccessToken();
+      // Avoid unhandled rejection if the timeout/abort settles before the token lookup rejects.
+      void tokenPromise.catch(() => undefined);
+      try {
+        return await Promise.race([
+          tokenPromise,
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => {
+              reject(makeTokenTimeoutError());
+            }, tokenTimeoutMs);
+            timer.unref?.();
+            if (options.signal) {
+              onAbort = () => {
+                reject(makeTokenTimeoutError());
+              };
+              options.signal.addEventListener("abort", onAbort, { once: true });
+            }
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+        if (options.signal && onAbort) options.signal.removeEventListener("abort", onAbort);
+      }
+    };
     let token: string;
     try {
-      token = await this.account.getAccessToken();
+      token = await boundedGetAccessToken();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       return /not signed in|session expired/i.test(message)
@@ -410,7 +483,7 @@ export class AccountMachineDirectoryService {
         ),
       ),
       accessToken: token,
-      refreshAccessToken: () => this.account.getAccessToken({ forceRefresh: true }),
+      refreshAccessToken: () => boundedGetAccessToken({ forceRefresh: true }),
       fetchImpl: this.options.fetchImpl,
       signal: options.signal,
       timeoutMs: options.timeoutMs,
@@ -429,8 +502,13 @@ export class AccountMachineDirectoryService {
       });
       if (!this.options.skipLocalTargetPrune && dropped.length > 0) {
         try {
-          const pairedRemove = this.options.pairedStore?.remove
-            ? { remove: this.options.pairedStore.remove.bind(this.options.pairedStore) }
+          const pairedRemove: PairedMachineRemover | undefined = this.options.pairedStore?.remove
+            ? {
+              remove: this.options.pairedStore.remove.bind(this.options.pairedStore),
+              ...(typeof this.options.pairedStore.removeMany === "function"
+                ? { removeMany: this.options.pairedStore.removeMany.bind(this.options.pairedStore) }
+                : {}),
+            }
             : undefined;
           const registry = this.options.targetRegistry as Partial<Pick<RemoteTargetRegistry, "list" | "remove">> | undefined;
           const hasFullRegistry = Boolean(
@@ -446,13 +524,16 @@ export class AccountMachineDirectoryService {
             });
           } else if (pairedRemove) {
             // Bridge directory instances (agent / CTO pools) supply a pairing
-            // store without a saved-target registry; prune their pairings directly.
+            // store without a saved-target registry; prune their pairings directly
+            // in one batched store pass.
+            const ids: string[] = [];
             for (const entry of dropped) {
               const key = entry.machineKey.trim();
-              if (key) pairedRemove.remove(key);
+              if (key) ids.push(key);
               const deviceId = entry.deviceId?.trim();
-              if (deviceId) pairedRemove.remove(deviceId);
+              if (deviceId) ids.push(deviceId);
             }
+            removePairedMachineIds(pairedRemove, ids);
           }
         } catch {
           // Best-effort local cache cleanup; never fail a directory list.

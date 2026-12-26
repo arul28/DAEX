@@ -18,6 +18,7 @@ import {
   type WebRelayAccess,
 } from "../sync";
 import { BRAND } from "../../../shared/brand";
+import { markExpected } from "../../../shared/expectedError";
 
 /**
  * Live machine connections one browser tab holds at once (decision 10 of the
@@ -78,9 +79,14 @@ type SessionRecord = {
   environment: WebClientEnvironmentRecord;
   client: AdeSyncClient | null;
   lastStatus: AdeSyncClientStatus;
+  lastProjectedSignature: string;
   projects: SyncMobileProjectSummary[];
   lastUsedAt: number;
   parked: boolean;
+  /** A cloud computer that announced its rest; ends when it answers or a person connects it. */
+  resting: boolean;
+  /** The next look at a resting computer; null when none is left. */
+  restTimer: ReturnType<typeof setTimeout> | null;
   /** When this session's last connection ended in this page; null while connected or never connected. */
   disconnectedAt: number | null;
   disposers: Array<() => void>;
@@ -123,6 +129,15 @@ function writeUserDisconnected(entries: ReadonlyMap<string, number | null>): voi
 }
 
 /**
+ * A cloud computer that announced its rest is dialed again after each of these.
+ * The server can still refuse the sleep, and the computer's link is then open
+ * again within seconds: the first look comes before its tabs leave it
+ * (`useWebTabsFollowComputers`). After the last one, a computer that woke is
+ * found the way any unconnected one is: through the account, or by a person.
+ */
+const REST_LOOK_DELAYS_MS = [2_000, 15_000, 90_000] as const;
+
+/**
  * How a connect behaves.
  * - `activate` false: connect without moving the machine on screen.
  * - `background` true: nobody asked for this machine (a repository tab
@@ -141,10 +156,12 @@ function afterFlight<T>(flight: ConnectFlight | undefined, next: () => Promise<T
 
 /** A background connect that did not run, and why. Not a failure of the machine. */
 export class WebMachineConnectSkipped extends Error {
-  constructor(readonly reason: "user_disconnected" | "no_room") {
-    super(reason === "user_disconnected"
-      ? "You disconnected this computer. Connect it again to see its work here."
-      : `This browser already holds ${WEB_MACHINE_SESSION_LIMIT} computer connections.`);
+  constructor(readonly reason: "user_disconnected" | "no_room" | "asleep") {
+    super({
+      user_disconnected: "You disconnected this computer. Connect it again to see its work here.",
+      no_room: `This browser already holds ${WEB_MACHINE_SESSION_LIMIT} computer connections.`,
+      asleep: "This computer is asleep.",
+    }[reason]);
     this.name = "WebMachineConnectSkipped";
   }
 }
@@ -159,6 +176,8 @@ function connectionState(
   if (!session.client) return "offline";
   const state = session.client.getStatus().state;
   if (state === "connected") return "live";
+  // Asleep until a dial proves otherwise: a look at it is not a reconnect.
+  if (session.resting) return "offline";
   if (state === "connecting" || state === "reconnecting" || state === "restoring") {
     return "reconnecting";
   }
@@ -202,9 +221,12 @@ function remoteTarget(
 }
 
 function remoteProject(project: SyncMobileProjectSummary): RemoteRuntimeProjectRecord {
+  const scope = project.repoScopeKey?.trim();
   const gitOriginUrl = project.repoOwner && project.repoName
     ? `https://github.com/${project.repoOwner}/${project.repoName}`
-    : null;
+    : scope?.startsWith("repo:") && scope.length > "repo:".length
+      ? `https://${scope.slice("repo:".length)}`
+      : null;
   return {
     projectId: project.id,
     rootPath: project.rootPath ?? `remote:${project.id}`,
@@ -222,6 +244,8 @@ function remoteProject(project: SyncMobileProjectSummary): RemoteRuntimeProjectR
     // account id the web could not tell that two machines hold one project.
     ...(project.accountProjectId ? { accountProjectId: project.accountProjectId } : {}),
     ...(typeof project.githubRepoId === "number" ? { githubRepoId: project.githubRepoId } : {}),
+    // A host that does not say the folder was deleted may still get it back with its drive.
+    ...(project.exists === false ? { exists: false } : project.isAvailable === false ? { folderState: "driveMissing" as const } : {}),
     ...(project.isMain ? { isMain: true } : {}),
     ...(project.holdsCto ? { holdsCto: true } : {}),
   };
@@ -242,6 +266,7 @@ export class WebMachineSessionManager {
   private protectedTargetId: string | null = null;
   private relayAccess: WebRelayAccess = { kind: "signed_out" };
   private updatedAt = Date.now();
+  private emitPending = false;
   private readonly allClients = new Set<AdeSyncClient>();
   private readonly availableClients: AdeSyncClient[] = [];
   private readonly authCleanupInFlight = new Set<string>();
@@ -368,6 +393,7 @@ export class WebMachineSessionManager {
 
   setProtectedTargetId(targetId: string | null): void {
     this.protectedTargetId = targetId;
+    this.syncBackgroundReconnectFlags();
   }
 
   subscribe(listener: (snapshot: WebMachineWorkspaceSnapshot) => void): () => void {
@@ -482,6 +508,9 @@ export class WebMachineSessionManager {
   ): Promise<WebMachineSessionSnapshot> {
     // The person's connect clears their earlier Disconnect at the click.
     if (options.background !== true) this.acceptUserConnect(targetId);
+    // Nobody asked, and nothing says it is awake (`connectAccountMachine` is
+    // for a computer the account lists as running): a read does not dial it.
+    else if (this.sessions.get(targetId)?.resting) throw new WebMachineConnectSkipped("asleep");
     return await this.connectAcceptedEnvironment(targetId, options);
   }
 
@@ -498,6 +527,7 @@ export class WebMachineSessionManager {
     if (background && this.userDisconnected.has(targetId)) {
       throw new WebMachineConnectSkipped("user_disconnected");
     }
+    if (!background) this.endRest(this.sessions.get(targetId));
     const inFlight = this.environmentConnects.get(targetId);
     if (inFlight && !(inFlight.background && !background)) {
       const snapshot = await inFlight.promise;
@@ -534,7 +564,7 @@ export class WebMachineSessionManager {
     background = false,
   ): Promise<WebMachineSessionSnapshot> {
     const environment = this.environments.get(targetId);
-    if (!environment) throw new Error("That machine is no longer saved in this browser.");
+    if (!environment) throw markExpected(new Error("That machine is no longer saved in this browser."), "environment");
     const session = await this.withAdmission(async () => {
       const existing = this.sessions.get(targetId);
       if (existing && connectionState(existing) === "live") {
@@ -773,11 +803,51 @@ export class WebMachineSessionManager {
   async park(targetId: string): Promise<void> {
     const session = this.sessions.get(targetId);
     if (!session || session.parked) return;
+    this.endRest(session);
     this.releaseClient(session);
     session.parked = true;
     if (this.activeTargetId === targetId) this.activeTargetId = null;
     this.bindRecoveryToActiveSession();
     this.emit();
+  }
+
+  /**
+   * The cloud computer announced its rest: its slot is free at once and it
+   * reads as asleep, not as coming back. It stays the active machine until a
+   * look fails, so a refused sleep leaves the screen's machine as it was.
+   */
+  private rest(session: SessionRecord): void {
+    this.releaseClient(session);
+    this.bindRecoveryToActiveSession();
+    this.endRest(session);
+    session.resting = true;
+    this.scheduleRestLook(session, 0);
+    this.emit();
+  }
+
+  private scheduleRestLook(session: SessionRecord, look: number): void {
+    const delayMs = REST_LOOK_DELAYS_MS[look];
+    if (delayMs === undefined) {
+      session.restTimer = null;
+      return;
+    }
+    const timer = setTimeout(() => {
+      void this.connectAcceptedEnvironment(session.targetId, { background: true }).then(
+        () => this.bindRecoveryToActiveSession(),
+        () => undefined,
+      ).finally(() => {
+        // A connect, a Disconnect or a newer rest meanwhile ended this one.
+        if (session.restTimer === timer) this.scheduleRestLook(session, look + 1);
+      });
+    }, delayMs);
+    session.restTimer = timer;
+  }
+
+  private endRest(session: SessionRecord | undefined): void {
+    if (!session) return;
+    session.resting = false;
+    if (session.restTimer) clearTimeout(session.restTimer);
+    session.restTimer = null;
   }
 
   async forgetEnvironment(targetId: string): Promise<void> {
@@ -823,9 +893,12 @@ export class WebMachineSessionManager {
       environment,
       client,
       lastStatus: client.getStatus(),
+      lastProjectedSignature: "",
       projects: [],
       lastUsedAt: Date.now(),
       parked: false,
+      resting: false,
+      restTimer: null,
       disconnectedAt: null,
       disposers: [],
     };
@@ -837,12 +910,25 @@ export class WebMachineSessionManager {
   private attachClient(session: SessionRecord, client: AdeSyncClient): void {
     session.client = client;
     session.lastStatus = client.getStatus();
+    session.lastProjectedSignature = this.sessionProjectedSignature(session);
+    this.syncBackgroundReconnectFlags();
     session.disposers.push(
       client.subscribe(() => {
         if (session.client !== client) return;
         this.recordStatus(session, client.getStatus());
+        if (session.lastStatus.state === "connected") this.endRest(session);
+        // The client stopped dialing (`dropForHostGoingAway`); any other
+        // computer that goes away dials again and reads as coming back.
+        else if (session.lastStatus.state === "disconnected" && client.getHostGoingAway?.()?.reason === "cloud_rest") {
+          this.rest(session);
+          return;
+        }
         this.touch(session, false);
-        this.emit();
+        const nextSignature = this.sessionProjectedSignature(session);
+        if (nextSignature !== session.lastProjectedSignature) {
+          session.lastProjectedSignature = nextSignature;
+          this.emit();
+        }
         if (
           session.lastStatus.state === "auth_failed"
           && !this.authCleanupInFlight.has(session.targetId)
@@ -962,6 +1048,7 @@ export class WebMachineSessionManager {
   private disposeSession(targetId: string): void {
     const session = this.sessions.get(targetId);
     if (!session) return;
+    this.endRest(session);
     this.releaseClient(session);
     this.sessions.delete(targetId);
     if (this.activeTargetId === targetId) this.activeTargetId = null;
@@ -979,6 +1066,54 @@ export class WebMachineSessionManager {
       ? this.sessions.get(this.activeTargetId)?.client ?? null
       : null;
     bindProjectHostRecoveryClient(client);
+    this.syncBackgroundReconnectFlags();
+  }
+
+  /**
+   * Active/displayed machines reconnect at 0 ms on `visibilitychange`, while
+   * background machines stagger (0-250 ms) to avoid thundering-herd Relay dials.
+   */
+  private syncBackgroundReconnectFlags(): void {
+    for (const session of this.sessions.values()) {
+      const client = session.client;
+      if (!client || typeof client.setBackgroundReconnect !== "function") continue;
+      const isForeground = session.targetId === this.activeTargetId || session.targetId === this.protectedTargetId;
+      client.setBackgroundReconnect(!isForeground);
+    }
+  }
+
+  /**
+   * Projected key of every field exposed by `snapshotSession` and
+   * `getConnectionSnapshot`, ignoring high-frequency heartbeat fields such as
+   * `lastSeenAt` so unchanged status pings never trigger full React cascades.
+   */
+  private sessionProjectedSignature(session: SessionRecord): string {
+    const status = session.lastStatus;
+    const client = session.client;
+    const hostUpdating = client?.getHostUpdating?.() ?? null;
+    const hostUpdateBlock = client?.getHostUpdateBlock?.() ?? null;
+    const hostGoingAway = client?.getHostGoingAway?.() ?? null;
+    const descriptors = client?.getCommandDescriptors?.() ?? [];
+    const hasRemoteUpdate = descriptors.some((descriptor) => descriptor.action === "machine.updateAndRestart");
+    return [
+      connectionState(session),
+      status.state,
+      status.readiness,
+      status.activeProjectId ?? "",
+      status.endpoint ?? "",
+      status.error ?? "",
+      status.hostName ?? "",
+      status.hostDeviceId ?? "",
+      status.selectedEnvId ?? "",
+      status.connectedAt ?? "",
+      session.disconnectedAt ?? "",
+      client?.getBrainAppVersion?.() ?? "",
+      descriptors.length,
+      hasRemoteUpdate ? "1" : "0",
+      hostUpdating ? JSON.stringify(hostUpdating) : "",
+      hostUpdateBlock ? JSON.stringify(hostUpdateBlock) : "",
+      hostGoingAway ? JSON.stringify(hostGoingAway) : "",
+    ].join("\u0000");
   }
 
   /** Takes a new status, and notes when a connection ends ("Last seen"). */
@@ -996,6 +1131,7 @@ export class WebMachineSessionManager {
     if (session.disconnectedAt == null && session.lastStatus.state === "connected") session.disconnectedAt = Date.now();
     for (const dispose of session.disposers.splice(0)) dispose();
     session.client = null;
+    session.lastProjectedSignature = this.sessionProjectedSignature(session);
     this.releaseUnusedClient(client);
   }
 
@@ -1006,7 +1142,13 @@ export class WebMachineSessionManager {
 
   private emit(): void {
     this.updatedAt = Date.now();
-    const snapshot = this.getSnapshot();
-    for (const listener of this.listeners) listener(snapshot);
+    if (this.emitPending) return;
+    this.emitPending = true;
+    queueMicrotask(() => {
+      this.emitPending = false;
+      if (this.listeners.size === 0) return;
+      const snapshot = this.getSnapshot();
+      for (const listener of this.listeners) listener(snapshot);
+    });
   }
 }

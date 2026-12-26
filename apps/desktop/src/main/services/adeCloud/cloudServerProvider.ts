@@ -10,7 +10,7 @@
 
 import { bumpSharedCloudWriteEpoch, getSharedCloudApiEtagCache, getSharedCloudWriteEpoch } from "../../../shared/cloudApiClient";
 import { cloudClientHeaders } from "../../../shared/cloudClientHeaders";
-import { InFlightGetCoalescer, jwtSubjectScope, type ConditionalEtagLookup } from "../../../shared/conditionalEtagCache";
+import { cloneConditionalCacheValue, InFlightGetCoalescer, jwtSubjectScope, type ConditionalEtagLookup } from "../../../shared/conditionalEtagCache";
 import { CLOUD_COMPUTER_LIMIT_CODE, readCloudComputerLimitDetail, readCloudInviteRedeemResult, readCloudPlanCleanup, readCloudReferralSummary, type CloudAccountState, type CloudComputerLimitDetail, type CloudComputerStatus, type CloudFreeUnlockResult } from "../../../shared/adeCloud";
 import {
   CLOUD_COMPUTER_FEATURES,
@@ -36,6 +36,8 @@ import {
   type CloudPhoneTunnelControlResponse,
   type CloudPhoneView,
   type CloudReferralSummary,
+  type CloudRunnerChatMoveRequest,
+  type CloudRunnerChatMoveResponse,
   readCloudSponsoredPick,
   isCloudRefusalCode,
   type CloudSponsoredIndexAnswer,
@@ -46,7 +48,9 @@ import {
   type CloudSurveyRewardRequest,
   type CloudSurveyRewardResult,
   type CloudSurveyRewardStatus,
+  type CloudComputerSignInAnswer,
 } from "../../../../../account-directory/src/cloud/contract";
+import type { CloudSignInAsk } from "../../../shared/cloudMachineActions";
 import {
   CLOUD_ACCESS_REFUSED,
   CloudProviderError,
@@ -59,7 +63,7 @@ import {
   type CloudUpdateCheck,
   type CloudStartOptions,
 } from "./cloudProvider";
-import { cloudSavedChatLaneUrl, cloudSavedChatUrl, cloudSavedChatsUrl, type CloudSavedChatList, type CloudSavedChatPage } from "../../../shared/cloudSavedChats";
+import { cloudChatsEndedSuffix, cloudSavedChatLaneUrl, cloudSavedChatUrl, cloudSavedChatsUrl, type CloudSavedChatList, type CloudSavedChatPage } from "../../../shared/cloudSavedChats";
 import { markExpected } from "../../../shared/expectedError";
 import { BRAND } from "../../../shared/brand";
 import { cloudMacViewLinkOf } from "../../../shared/cloudMac";
@@ -118,6 +122,9 @@ export type CloudDeleteContext = {
 };
 
 const BAD_RESPONSE = `${BRAND.CLOUD_NAME} answered with something ${BRAND.NAME} could not read.`;
+
+/** An answer with when its own HTTP request went out, the same for everyone who shared it. */
+type CloudReply = { body: unknown; startedAt: number; readSeq: number };
 
 function instancePath(id: string, action?: string): string {
   const base = `${INSTANCES}/${encodeURIComponent(id)}`;
@@ -185,6 +192,15 @@ function statusOf(body: unknown, fallback: string): string {
 export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudProvider {
   const fetcher: FetchLike = deps.fetch ?? ((input, init) => fetch(input, init));
   const coalescer = new InFlightGetCoalescer();
+  let instancesCache: { instances: CloudInstance[]; fetchedAt: number; readSeq: number; writeEpoch: number } | null = null;
+  let lastReadSeq = 0;
+  const combinedWriteEpoch = (): number => coalescer.currentWriteEpoch() + getSharedCloudWriteEpoch();
+  const invalidateWriteCaches = (clearEtag = false): void => {
+    instancesCache = null;
+    bumpSharedCloudWriteEpoch();
+    coalescer.invalidateWrites();
+    if (clearEtag) getSharedCloudApiEtagCache().clear();
+  };
 
   const assertSameAccount = (): void => {
     if (deps.signedInAccount && deps.signedInAccount() !== deps.account) {
@@ -204,21 +220,23 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     return token;
   }
 
-  async function request(
-    method: string,
-    path: string,
-    init: {
-      body?: unknown;
-      timeoutMs?: number;
-      signal?: AbortSignal;
-      conditional?: boolean;
-      coalesce?: boolean;
-      validate?: (body: unknown) => boolean;
-    } = {},
-  ): Promise<unknown> {
+  type RequestInitOptions = {
+    body?: unknown;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    conditional?: boolean;
+    coalesce?: boolean;
+    /** Aborts when the caller stops counting on a shared read: nobody joins it after that. */
+    overdue?: AbortSignal;
+    validate?: (body: unknown) => boolean;
+  };
+
+  const request = async (method: string, path: string, init?: RequestInitOptions): Promise<unknown> =>
+    (await send(method, path, init)).body;
+
+  async function send(method: string, path: string, init: RequestInitOptions = {}): Promise<CloudReply> {
     if (method !== "GET") {
-      bumpSharedCloudWriteEpoch();
-      coalescer.invalidateWrites();
+      invalidateWriteCaches();
     }
     const base = deps.baseUrl()?.replace(/\/+$/, "");
     if (!base) throw new CloudProviderError(`${BRAND.NAME}'s account service isn't set up on this computer.`, "network", 0);
@@ -226,14 +244,13 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     const sharedEtag = getSharedCloudApiEtagCache();
     const etagCache = init.conditional && method === "GET" ? sharedEtag : null;
     const conditionalStartEpoch = sharedEtag.currentEpoch();
-    const combinedWriteEpoch = () => coalescer.currentWriteEpoch() + getSharedCloudWriteEpoch();
     const startWriteEpoch = combinedWriteEpoch();
     const token = await accountToken();
     const conditionalSubject = etagCache ? jwtSubjectScope(token) : null;
     const conditionalLookup: ConditionalEtagLookup<unknown> | null = etagCache && conditionalSubject
       ? etagCache.lookup(conditionalSubject, url)
       : null;
-    const execute = async (): Promise<unknown> => {
+    const execute = async (): Promise<CloudReply> => {
       // Cached after the first read: one OS probe per process. Not on the access
       // check, which every signed-in account polls: the id goes only to an
       // account ADE Cloud lets in.
@@ -249,6 +266,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       // The timer covers the body too: a server that sends headers and then
       // stalls would otherwise hang the read with no timeout at all.
       const timer = setTimeout(() => controller.abort(), init.timeoutMs ?? REQUEST_TIMEOUT_MS);
+      const sent = { startedAt: Date.now(), readSeq: ++lastReadSeq };
       let response: Response;
       let body: unknown;
       try {
@@ -281,7 +299,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
         // account's data, while never discarding a committed POST/DELETE reply.
         if (method === "GET") assertSameAccount();
         if (response.status === 304 && conditionalLookup && etagCache) {
-          return etagCache.touch(conditionalLookup);
+          return { ...sent, body: etagCache.touch(conditionalLookup) };
         }
         body = response.status === 204
           ? null
@@ -318,13 +336,11 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
         throw failure;
       }
       if (method !== "GET") {
-        bumpSharedCloudWriteEpoch();
-        coalescer.invalidateWrites();
-        sharedEtag.clear();
+        invalidateWriteCaches(true);
       } else if (etagCache && conditionalSubject && body !== null && startWriteEpoch === combinedWriteEpoch() && (!init.validate || init.validate(body))) {
         etagCache.store(conditionalSubject, url, response.headers?.get?.("etag"), body, conditionalStartEpoch);
       }
-      return body;
+      return { ...sent, body };
     };
     const coalesceKey = method === "GET" && init.coalesce && !init.signal
       ? `${deps.account}\0${url}`
@@ -334,8 +350,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
         try {
           return await execute();
         } finally {
-          bumpSharedCloudWriteEpoch();
-          coalescer.invalidateWrites();
+          invalidateWriteCaches();
         }
       }
       return await execute();
@@ -344,7 +359,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       coalesceKey,
       { etagEpoch: sharedEtag.currentEpoch(), writeEpoch: combinedWriteEpoch() },
       execute,
-      assertSameAccount,
+      { afterReuse: assertSameAccount, overdue: init.overdue },
     );
   }
 
@@ -374,12 +389,57 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       return account as CloudAccountState;
     },
 
-    async listInstances(): Promise<CloudInstance[]> {
-      const data = record(await request("GET", INSTANCES, { coalesce: true }))?.data;
+    async listInstances(options?: { maxAgeMs?: number; overdue?: AbortSignal }): Promise<CloudInstance[]> {
+      assertSameAccount();
+      const maxAgeMs = typeof options?.maxAgeMs === "number" && Number.isFinite(options.maxAgeMs)
+        ? Math.max(0, options.maxAgeMs)
+        : 0;
+      const readWriteEpoch = combinedWriteEpoch();
+      if (
+        maxAgeMs > 0
+        && instancesCache
+        && instancesCache.writeEpoch === readWriteEpoch
+        && Date.now() - instancesCache.fetchedAt < maxAgeMs
+      ) {
+        return cloneConditionalCacheValue(instancesCache.instances);
+      }
+      const { body, startedAt, readSeq } = await send("GET", INSTANCES, {
+        conditional: true,
+        coalesce: true,
+        overdue: options?.overdue,
+        validate: (candidate) => Array.isArray(record(candidate)?.data),
+      });
+      const data = record(body)?.data;
       // An unreadable reply is a failed read, never "no computers": a caller
       // that reads absence as deleted (a launch's gone-computer check) must not.
       if (!Array.isArray(data)) throw new Error(`${BRAND.CLOUD_NAME} sent a list of computers ${BRAND.NAME} couldn't read.`);
-      return data.map(readInstance);
+      const instances = data.map(readInstance);
+      // A slow read can answer after a later one: its older list never replaces the newer.
+      const newerKept = instancesCache?.writeEpoch === readWriteEpoch && instancesCache.readSeq > readSeq;
+      if (combinedWriteEpoch() === readWriteEpoch && !newerKept) {
+        instancesCache = {
+          instances: cloneConditionalCacheValue(instances),
+          fetchedAt: startedAt,
+          readSeq,
+          writeEpoch: readWriteEpoch,
+        };
+      }
+      return instances;
+    },
+
+    async listCloudMachineKeys(options?: { overdue?: AbortSignal }): Promise<Set<string>> {
+      const body = record(await request("GET", `${CLOUD_PATHS.bootstrap}?instances=0`, { coalesce: true, overdue: options?.overdue }));
+      const machines = record(body?.machines)?.machines;
+      if (!Array.isArray(machines)) {
+        throw new Error(`${BRAND.CLOUD_NAME} sent a machine list ${BRAND.NAME} couldn't read.`);
+      }
+      const keys = new Set<string>();
+      for (const entry of machines) {
+        const row = record(entry);
+        const key = typeof row?.machineKey === "string" ? row.machineKey.trim().toLowerCase() : "";
+        if (key && record(row?.cloud)) keys.add(key);
+      }
+      return keys;
     },
 
     async getInstance(id: string): Promise<CloudInstance> {
@@ -403,6 +463,12 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
           ...(typeof context?.onlyIfRestedAt === "number" ? { onlyIfRestedAt: context.onlyIfRestedAt } : {}),
         },
       });
+    },
+
+    async moveRunnerChat(ask: CloudRunnerChatMoveRequest): Promise<CloudRunnerChatMoveResponse> {
+      const moved = record(await request("POST", CLOUD_PATHS.runnerChat, { body: ask }))?.moved;
+      if (typeof moved !== "number") throw new CloudProviderError(BAD_RESPONSE, "bad_response", 200);
+      return { ok: true, moved };
     },
 
     async listLanesWithoutComputer(): Promise<CloudLaneWithoutComputer[]> {
@@ -453,6 +519,14 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
         ...(options?.cause ? { cause: options.cause } : {}),
       };
       return statusOf(await request("POST", instancePath(id, "start"), { body, timeoutMs: LIFECYCLE_TIMEOUT_MS }), "running");
+    },
+
+    async signInInstance(id: string, ask: CloudSignInAsk): Promise<CloudComputerSignInAnswer> {
+      const body = record(await request("POST", instancePath(id, "sign-in"), { body: ask, timeoutMs: LIFECYCLE_TIMEOUT_MS }));
+      const state = body?.state;
+      if (state === "needs_approval" && typeof body?.approvalUrl === "string") return { state, approvalUrl: body.approvalUrl };
+      // A state from a newer server is one to wait on.
+      return { state: state === "done" || state === "signing_in" ? state : "waking" };
     },
 
     async stopInstance(id: string): Promise<string> {
@@ -506,7 +580,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     },
 
     async reportComputerUse(id): Promise<void> {
-      await request("POST", instancePath(id, "use"), { body: {} });
+      await request("POST", instancePath(id, "use"), { body: { busy: true } });
     },
 
     async resizeInstance(id, resources, options): Promise<string> {
@@ -688,6 +762,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       const query = new URLSearchParams();
       if (args.machineKey) query.set("machine", args.machineKey);
       if (args.projectKey) query.set("project", args.projectKey);
+      if (args.laneId) query.set("lane", args.laneId);
       if (args.limit) query.set("limit", String(args.limit));
       if (args.cursor) query.set("cursor", args.cursor);
       try {
@@ -707,6 +782,8 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       try {
         return await request("GET", `${cloudSavedChatUrl("", args.machineKey, args.chatId)}${suffix ? `?${suffix}` : ""}`) as CloudSavedChatPage;
       } catch (error) {
+        // 404 means this chat has no saved copy yet: not a failure.
+        if (error instanceof CloudProviderError && error.status === 404) return null;
         if (error instanceof CloudProviderError && error.status > 0) {
           deps.logger?.warn("cloud.saved_chat_read_failed", { status: error.status });
           return null;
@@ -716,11 +793,11 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     },
 
     async deleteSavedChat(args): Promise<void> {
-      await request("DELETE", cloudSavedChatUrl("", args.machineKey, args.chatId));
+      await request("DELETE", `${cloudSavedChatUrl("", args.machineKey, args.chatId)}${cloudChatsEndedSuffix(args.ended)}`);
     },
 
     async deleteSavedChatsForLane(args): Promise<void> {
-      await request("DELETE", cloudSavedChatLaneUrl("", args.machineKey, args.laneId));
+      await request("DELETE", `${cloudSavedChatLaneUrl("", args.machineKey, args.laneId)}${cloudChatsEndedSuffix(args.ended)}`);
     },
 
     async settleSavedChats(args): Promise<{ ok: true; chatIds: string[]; settledAt: string | null }> {

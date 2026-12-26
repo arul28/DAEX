@@ -9,15 +9,17 @@ struct MediaError: Error, CustomStringConvertible {
     init(_ message: String) { self.message = message }
     var description: String { message }
 
-    /// An AVFoundation error, with the underlying reason when it has one: the
-    /// top-level text alone is often just "The operation could not be completed".
+    /// An AVFoundation/CoreMedia error with top-level and underlying domain/code
+    /// tokens: the localized text alone is often just "The operation could not be
+    /// completed", and `demoRenderService` reads these closed tokens for telemetry.
     static func describing(_ error: Error?, context: String) -> MediaError {
         guard let error else { return MediaError(context) }
         let nsError = error as NSError
         var parts = [nsError.localizedDescription]
         if let reason = nsError.localizedFailureReason, !parts.contains(reason) { parts.append(reason) }
+        parts.append("[\(nsError.domain) \(nsError.code)]")
         if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError {
-            parts.append("\(underlying.domain) \(underlying.code)")
+            parts.append("(underlying \(underlying.domain) \(underlying.code))")
         }
         return MediaError("\(context): \(parts.joined(separator: " "))")
     }
@@ -97,7 +99,14 @@ final class MediaSource {
         guard let track = tracks.first else {
             throw MediaError("The input has no video track: \(url.lastPathComponent)")
         }
-        let (naturalSize, transform, timeRange) = try await track.load(.naturalSize, .preferredTransform, .timeRange)
+        let naturalSize: CGSize
+        let transform: CGAffineTransform
+        let timeRange: CMTimeRange
+        do {
+            (naturalSize, transform, timeRange) = try await track.load(.naturalSize, .preferredTransform, .timeRange)
+        } catch {
+            throw MediaError.describing(error, context: "Could not read video track properties (\(url.lastPathComponent))")
+        }
         let duration = (try? await asset.load(.duration)) ?? .invalid
         guard naturalSize.width >= 1, naturalSize.height >= 1 else {
             throw MediaError("The input's video track has no picture size: \(url.lastPathComponent)")

@@ -11,7 +11,7 @@ import {
   completeDeviceLogin,
   DIRECTORY_AUTH_SECRET,
   deviceConfirmationRequest,
-  FakeD1Database,
+  DirectoryD1,
   ISSUER,
   makeEnv,
   mintFreshAuthToken,
@@ -507,7 +507,7 @@ describe("machine directory", () => {
   it("returns only the 500 most recently seen machines", async () => {
     const env = makeEnv();
     const token = await mintToken({ sub: "user_1" });
-    env.DB.rows = Array.from({ length: 501 }, (_, index) => ({
+    Array.from({ length: 501 }, (_, index) => env.DB.insert("machines", {
       user_id: "user_1",
       machine_key: `machine-${index}`,
       device_id: `device-${index}`,
@@ -702,7 +702,7 @@ describe("machine directory", () => {
     const relay = activityRelayStub();
     await handleRequest(request("DELETE", "/account/machines/machine-a", token), env, relay.options);
     for (let index = 0; index < 500; index += 1) {
-      env.DB.rows.push({ ...template, machine_key: `filler-${index}`, device_id: `device-filler-${index}` });
+      env.DB.insert("machines", { ...template, machine_key: `filler-${index}`, device_id: `device-filler-${index}` });
     }
     relay.calls.length = 0;
 
@@ -934,7 +934,11 @@ describe("machine directory", () => {
 
     const firstList = await handleRequest(request("GET", "/account/machines", firstToken), env);
     const secondList = await handleRequest(request("GET", "/account/machines", secondToken), env);
-    expect(await firstList.json()).toEqual({ machines: [], forgotten: [] });
+    expect(await firstList.json()).toEqual({
+      machines: [],
+      forgotten: [],
+      removed: [{ machineKey: "shared-machine", deviceId: "device-shared-machine", revokedAt: expect.any(Number) }],
+    });
     expect(await secondList.json()).toEqual({
       machines: [expect.objectContaining({ machineKey: "shared-machine" })],
       forgotten: [],
@@ -995,7 +999,7 @@ describe("refusal observability", () => {
   }
 
   async function removedLongKeyMachine(
-    env: Env & { DB: FakeD1Database },
+    env: Env & { DB: DirectoryD1 },
     token: string,
   ): Promise<ReturnType<typeof activityRelayStub>> {
     await handleRequest(correlatedRegister(token, {}), env);
@@ -1120,7 +1124,7 @@ describe("refusal observability", () => {
 
 describe("machine power and sleep state", () => {
   async function registerWithPower(
-    env: Env & { DB: FakeD1Database },
+    env: Env & { DB: DirectoryD1 },
     token: string,
     machineKey: string,
     extra: Record<string, unknown>,
@@ -1306,11 +1310,8 @@ describe("machine update state", () => {
 
   const cleared = { updateState: null, updateTargetVersion: null, updateStateAt: null };
 
-  it.each([
-    ["the fake D1", () => makeEnv()],
-    ["the real schema", () => ({ ...makeEnv(), DB: sqliteD1().DB })],
-  ])("stamps an install with the server clock and clears it on the next beat (%s)", async (_label, build) => {
-    const env = build() as Env;
+  it("stamps an install with the server clock and clears it on the next beat", async () => {
+    const env = makeEnv();
     const token = await mintToken({ sub: "user_1" });
 
     const installing = await registerAt(env, token, "laptop", T0, {
@@ -1371,9 +1372,7 @@ describe("machine update state", () => {
     const token = await mintToken({ sub: "user_1" });
     await registerAt(env, token, "laptop", T0, { platform: "darwin", updateState: "installing" });
     // The stored row as a later sleep beat that still carried the install would leave it.
-    const row = (env as unknown as { DB: FakeD1Database }).DB.rows[0]!;
-    row.sleep_state = "asleep";
-    row.sleep_state_at = T0 + 5_000;
+    env.DB.write("update machines set sleep_state = 'asleep', sleep_state_at = ?", T0 + 5_000);
 
     expect((await listAt(env, token, T0 + 10_000))[0]).toEqual(expect.objectContaining(cleared));
   });

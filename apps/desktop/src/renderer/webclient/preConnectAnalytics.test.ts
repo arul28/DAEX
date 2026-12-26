@@ -280,6 +280,39 @@ describe("preConnectAnalytics sign-up attribution", () => {
     expect(window.history.replaceState).toHaveBeenCalledWith(null, "", "/?keep=1");
   });
 
+  it("preserves daex_src, daex_entry, daex_campaign, and utm_* params across webBrowserHandoffHref after replaceState strips them", async () => {
+    installFakeBrowser(VALID_UA);
+    (window.location as { href: string }).href =
+      "https://app.ade-app.dev/?daex_src=x&daex_entry=hero&daex_campaign=surge-13&utm_source=twitter&utm_medium=social&utm_campaign=launch";
+    const mod = await import("./preConnectAnalytics");
+    mod.rememberSignupSourceFromUrl();
+    // Simulate replaceState having stripped the query string from location.href.
+    (window.location as { href: string }).href = "https://app.ade-app.dev/";
+
+    const handoff = new URL(mod.webBrowserHandoffHref()).searchParams;
+    expect(handoff.get("daex_src")).toBe("x");
+    expect(handoff.get("daex_entry")).toBe("hero");
+    expect(handoff.get("daex_campaign")).toBe("surge-13");
+    expect(handoff.get("utm_source")).toBe("twitter");
+    expect(handoff.get("utm_medium")).toBe("social");
+    expect(handoff.get("utm_campaign")).toBe("launch");
+
+    // Also survives when localStorage.getItem succeeds (returning null) while setItem throws QuotaExceededError.
+    vi.resetModules();
+    const { localStorage: quotaStore } = installFakeBrowser(VALID_UA);
+    vi.spyOn(quotaStore, "setItem").mockImplementation(() => { throw new Error("QuotaExceededError"); });
+    (window.location as { href: string }).href =
+      "https://app.ade-app.dev/?daex_src=x&daex_entry=hero&daex_campaign=surge-13&utm_source=twitter";
+    const quotaMod = await import("./preConnectAnalytics");
+    quotaMod.rememberSignupSourceFromUrl();
+    (window.location as { href: string }).href = "https://app.ade-app.dev/";
+    const quotaHandoff = new URL(quotaMod.webBrowserHandoffHref()).searchParams;
+    expect(quotaHandoff.get("daex_src")).toBe("x");
+    expect(quotaHandoff.get("daex_entry")).toBe("hero");
+    expect(quotaHandoff.get("daex_campaign")).toBe("surge-13");
+    expect(quotaHandoff.get("utm_source")).toBe("twitter");
+  });
+
   // Privacy policy, Ads section: a Gravity click is kept only in the US or Canada, and daex.dev's "no" drops it.
   it("keeps a Gravity ad click only once /_r says the US or Canada, drops it elsewhere, and drops a kept one when daex.dev passes a no", async () => {
     const click = "grclid=3f2b8c1e-5d4a-4b7e-9c1f-2a6d8e0b7c45&grcpid=camp-1&grsig=c2lnbmF0dXJl";
@@ -302,9 +335,15 @@ describe("preConnectAnalytics sign-up attribution", () => {
 
     const us = await land(click, "1");
     expect(us.webGravityAttribution()).toEqual(expect.any(String));
+    // "Open in Chrome" and "Copy link" from an in-app browser: the click goes along only where it may be kept, and a "no" goes instead.
+    const handoff = (mod: typeof us) => new URL(mod.webBrowserHandoffHref()).searchParams;
+    expect([handoff(us).get("daex_gr"), handoff(us).has("daex_gm")]).toEqual([us.webGravityAttribution(), false]);
+    window.sessionStorage.setItem("ade:web-gravity-measure-region", "0");
+    expect([...handoff(us).keys()].filter((key) => key.startsWith("daex_"))).toEqual([]);
     // daex.dev's "no" (website analytics off or GPC) drops the kept click and stops measuring.
     const off = await land("daex_gm=0", "1", false);
     expect([off.webGravityAttribution(), off.webGravityMeasure(), window.localStorage.getItem("ade:web-gravity-attribution")]).toEqual([null, false, null]);
+    expect([handoff(off).get("daex_gr"), handoff(off).get("daex_gm")]).toEqual([null, "0"]);
     // A link daex.dev made before that "no" (saved, reopened) keeps it; one made after (analytics back on there) lifts it.
     const carried = encodeGravityAttribution({ click: { grclid: "9a1b2c3d-0000-4000-8000-000000000001" }, capturedAt: Date.now() - 120_000 });
     const old = await land(`daex_gr=${carried}&daex_gt=${Date.now() - 60_000}`, "1", false);

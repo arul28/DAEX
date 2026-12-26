@@ -37,6 +37,7 @@ func workChatLaunchOptimisticSession(_ entry: ChatLaunchEntry) -> TerminalSessio
   )
   session.statusNote = chatLaunchStatusLine(snapshot)
   session.launchRail = chatLaunchRailSegments(snapshot.stages)
+  session.workGroup = snapshot.workGroup
   if failed {
     // A failed setup has no live turn: "running" would read as a turn in
     // flight and hold the row under Working while it says "Setup failed".
@@ -155,6 +156,7 @@ func hubRosterOverlayingChatLaunches(
           archived: false,
           lastActivityAt: activity,
           preview: chatLaunchStatusLine(snapshot),
+          workGroup: snapshot.workGroup,
           launchRail: chatLaunchRailSegments(snapshot.stages)
         ),
         at: 0

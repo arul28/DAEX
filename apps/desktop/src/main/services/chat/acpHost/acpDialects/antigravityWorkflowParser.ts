@@ -171,7 +171,7 @@ export function withReadOnlyStepsDb<T>(file: string | null, read: (db: DatabaseS
   }
   let db: DatabaseSyncType | null = null;
   try {
-    db = openReadOnlyDatabase(file);
+    db = openReadOnlyDatabase(file, { leaveNoFiles: true });
     db.exec("PRAGMA busy_timeout = 50");
     if (!hasTable(db, "steps")) return undefined;
     const hasErrorDetails = db

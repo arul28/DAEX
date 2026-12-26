@@ -1,4 +1,5 @@
 import { createRequire } from "node:module";
+import type * as KoffiModule from "koffi";
 import type * as Mp4MuxerModule from "mp4-muxer";
 import type * as NodeCronModule from "node-cron";
 import type * as NodePtyModule from "node-pty";
@@ -30,6 +31,11 @@ const loadPackage: NodeRequire = (() => {
     return createRequire(`${process.cwd()}/`);
   }
 })();
+
+/** The file service needs the OS exchange API only on a disconnected save. */
+export function loadKoffi(): typeof KoffiModule {
+  return loadPackage("koffi");
+}
 
 let yamlModule: typeof YamlModule | null = null;
 let nodeCronModule: typeof NodeCronModule | null = null;

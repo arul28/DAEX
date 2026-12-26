@@ -49,13 +49,14 @@ import { hasTable, openReadOnlyDatabase } from "../../../projects/readOnlySqlite
 import { antigravityCliDir } from "../../../ai/antigravityAuth";
 import { getMachineMainLogger } from "../../../logging/machineLogger";
 import { pathKey } from "../../../shared/pathCompare";
+import type { AgentChatProviderRetry } from "../../../../../shared/types";
+import { SESSION_STALE_AFTER_MS } from "../../../../../shared/sessionCanonicalState";
 import { isAgentConversationId } from "../../../../../shared/types/teamBoard";
 
 /** One step's payload is read up to this many bytes. */
 const MAX_PAYLOAD_BYTES = 256 * 1024;
 /** The longest text read from one field; a longer one is cut here. */
-export const ANTIGRAVITY_TEXT_LIMIT = 32_000;
-const TEXT_LIMIT = ANTIGRAVITY_TEXT_LIMIT;
+const TEXT_LIMIT = 32_000;
 
 export type AntigravityToolCall = { id: string; name: string; args: string };
 
@@ -90,6 +91,13 @@ export type AntigravityStepStatus = "done" | "cancelled" | "failed" | "waiting" 
 
 function stepStatus(value: unknown): AntigravityStepStatus {
   switch (value) {
+    // Known active statuses (PENDING=1, RUNNING=2, GENERATING=8, QUEUED=11).
+    case 1:
+    case 2:
+    case 8:
+    case 11:
+      return "running";
+    case 9: return "waiting";
     case 3: return "done";
     // CLEARED: finished, then dropped from the agent's context.
     case 5: return "done";
@@ -97,8 +105,9 @@ function stepStatus(value: unknown): AntigravityStepStatus {
     // INTERRUPTED: stopped mid-run and never resumed.
     case 12: return "cancelled";
     case 7: return "failed";
-    case 9: return "waiting";
-    default: return "running";
+    // Fail closed on unknown/future enum values so an unrecognized terminal
+    // status never pins a chat as busy for hours.
+    default: return "done";
   }
 }
 
@@ -127,11 +136,19 @@ const MAX_SWARM_ROSTER_BYTES = 1024 * 1024;
 
 export type AntigravitySwarmMemberState = "working" | "parked" | "stopped" | "killed";
 
+/** What `members.json` says about one worker. Never says "working" by itself: see `antigravitySwarmWorkerState`. */
+export type AntigravitySwarmMemberRecord = {
+  /** The coordinator took it off the swarm, or its run was stopped. */
+  removed: "killed" | "stopped" | null;
+  /** It waits for a board message (used only while its own log cannot be read). */
+  waits: boolean;
+};
+
 export type AntigravitySwarmMember = {
   name: string;
   conversationId: string;
   role: string;
-  state: AntigravitySwarmMemberState;
+  record: AntigravitySwarmMemberRecord;
 };
 
 export type AntigravitySwarmRoster = {
@@ -154,17 +171,47 @@ export function antigravitySwarmMembersFile(sessionId: string, cliDir = antigrav
   return path.join(cliDir, "brain", sessionId, ".system_generated", "swarm", "members.json");
 }
 
-function classifySwarmMemberState(member: Record<string, unknown>): AntigravitySwarmMemberState {
-  const desired = typeof member.desired_state === "string" ? member.desired_state.trim().toUpperCase() : "";
-  const phase = typeof member.phase === "string" ? member.phase.trim().toUpperCase() : "";
-  const wakeMode = typeof member.wake_mode === "string" ? member.wake_mode.trim().toLowerCase() : "";
-  if (member.killed === true || desired === "KILLED" || phase === "KILLED") return "killed";
-  if (desired === "STOPPED" || phase === "STOPPED") return "stopped";
-  // An explicit active phase overrides a persisted wake policy (a worker
-  // parked with `wake_mode: "mentions"` keeps that policy when woken).
-  if (phase === "WORKING" || phase === "RUNNING" || phase === "ACTIVE") return "working";
-  if (phase === "WAITING" || wakeMode === "mentions" || wakeMode === "anything") return "parked";
-  return "working";
+export function antigravitySwarmMemberRecord(member: Record<string, unknown>): AntigravitySwarmMemberRecord {
+  const word = (value: unknown) => (typeof value === "string" ? value.trim().toUpperCase() : "");
+  const desired = word(member.desired_state);
+  const phase = word(member.phase);
+  const wake = word(member.wake_mode);
+  return {
+    removed: member.killed === true || desired === "KILLED" || phase === "KILLED"
+      ? "killed"
+      : desired === "STOPPED" || phase === "STOPPED" ? "stopped" : null,
+    // What would wake it says nothing about one agy has just started.
+    waits: phase === "WAITING" || (phase !== "RUNNING" && (wake === "MENTIONS" || wake === "ANYTHING")),
+  };
+}
+
+/**
+ * A helper with no new step for this long is not counted as working. One inside
+ * a tool writes nothing until that tool ends, so it gets as long as a command.
+ */
+export function antigravityHelperSilenceLimitMs(inTool: boolean): number {
+  return inTool ? SESSION_STALE_AFTER_MS : 30 * 60_000;
+}
+
+/**
+ * The one answer to "is this swarm worker really working", for the chat's
+ * cards, the counts, keep-awake and the Team panel.
+ *
+ * `phase: "RUNNING"` in the roster does not mean working: agy keeps it on a
+ * worker parked in `swarm_wait` (seen 1.5.32: six parked workers, all RUNNING).
+ * So the worker's own log decides (`readAntigravityRunState`), and the roster
+ * only while there is no log. `silentMs` is how long ago the worker last did
+ * something in the process that runs it now, null when it did nothing there: a
+ * worker cut off by a restart ends its log mid-work for good.
+ */
+export function antigravitySwarmWorkerState(
+  record: AntigravitySwarmMemberRecord,
+  run: AntigravityRunState | null,
+  silentMs: number | null,
+): AntigravitySwarmMemberState {
+  if (record.removed) return record.removed;
+  if (run ? run.state === "waiting" : record.waits) return "parked";
+  return silentMs !== null && silentMs <= antigravityHelperSilenceLimitMs(run?.toolRunning === true) ? "working" : "parked";
 }
 
 /**
@@ -207,7 +254,7 @@ export function readAntigravitySwarmRoster(sessionId: string, cliDir?: string): 
       name: name.trim().replace(/^@/, "") || conversationId.slice(0, 8),
       conversationId,
       role,
-      state: classifySwarmMemberState(item),
+      record: antigravitySwarmMemberRecord(item),
     });
   }
   return { title, members };
@@ -223,14 +270,14 @@ type Field = readonly [number, Uint8Array | number];
  * field: that field keeps the bytes that are there, and the fields before it
  * are kept, so a long message is shortened rather than lost.
  */
-function fields(bytes: Uint8Array): Field[] {
+function fields(bytes: Uint8Array, strict = false): Field[] {
   const out: Field[] = [];
   let offset = 0;
   const varint = (): number => {
     let value = 0;
     for (let shift = 0; shift < 64; shift += 7) {
       const byte = bytes[offset++];
-      if (byte === undefined) throw new Error("truncated");
+      if (byte === undefined || (strict && shift === 63 && byte > 1)) throw new Error("invalid varint");
       value += (byte & 0x7f) * 2 ** shift;
       if (byte < 0x80) return value;
     }
@@ -241,6 +288,7 @@ function fields(bytes: Uint8Array): Field[] {
       const key = varint();
       const wire = key % 8;
       const field = Math.floor(key / 8);
+      if (strict && (!field || field > 0x1fffffff)) throw new Error("invalid field");
       if (wire === 0) out.push([field, varint()]);
       else if (wire === 1) offset += 8;
       else if (wire === 5) offset += 4;
@@ -249,8 +297,10 @@ function fields(bytes: Uint8Array): Field[] {
         out.push([field, bytes.subarray(offset, Math.min(bytes.length, offset + length))]);
         offset += length;
       } else throw new Error("wire");
+      if (strict && offset > bytes.length) throw new Error("truncated field");
     }
-  } catch {
+  } catch (error) {
+    if (strict) throw error;
     // Cut or unreadable from here on: keep what came before.
   }
   return out;
@@ -427,7 +477,7 @@ function withLog<T>(file: string, read: (db: DatabaseSyncType) => T): T | undefi
   if (!stat.isFile()) return undefined;
   let db: DatabaseSyncType | null = null;
   try {
-    db = openReadOnlyDatabase(file);
+    db = openReadOnlyDatabase(file, { leaveNoFiles: true });
     db.exec("PRAGMA busy_timeout = 50");
     return hasTable(db, "steps") ? read(db) : undefined;
   } catch (error) {
@@ -440,6 +490,31 @@ function withLog<T>(file: string, read: (db: DatabaseSyncType) => T): T | undefi
       // Already closed.
     }
   }
+}
+
+/** Only for explicit recovery. Read one complete prompt or answer, never tool
+ * arguments, reasoning or arbitrary caller-supplied text. Keep live reads capped. */
+export function readOriginalAntigravityMessage(
+  file: string, idx: number, role: "user_message" | "text",
+): { imported: string; full: string } | "oversize" | null {
+  return withLog(file, (db) => {
+    const row = db.prepare(
+      "SELECT length(step_payload) AS size, CASE WHEN length(step_payload) <= 1048576 THEN step_payload END AS payload FROM steps WHERE idx = ? AND step_type = ?",
+    ).get<{ size: number; payload: unknown }>(idx, role === "user_message" ? 14 : 15);
+    if (row && row.size > 1048576) return "oversize" as const;
+    if (!(row?.payload instanceof Uint8Array)) return null;
+    const path = role === "user_message" ? [19, 2] : [20, 1];
+    // Reproduce the capped import, but never treat a partial protobuf as the original.
+    const imported = text(row.payload.subarray(0, MAX_PAYLOAD_BYTES), ...path);
+    let value: Uint8Array = row.payload;
+    for (const number of path) {
+      const matches = fields(value, true).filter(([field]) => field === number);
+      const next = matches[0]?.[1];
+      if (matches.length !== 1 || !(next instanceof Uint8Array)) return null;
+      value = next;
+    }
+    return { imported, full: new TextDecoder("utf-8", { fatal: true }).decode(value) };
+  }) ?? null;
 }
 
 /** The log's last step index, -1 for an empty log, `undefined` when unreadable. */
@@ -465,6 +540,100 @@ export function readAntigravitySteps(file: string, afterIdx: number, limit = 200
       .all<StepRow>(MAX_PAYLOAD_BYTES, afterIdx, limit)
       .flatMap(stepFromRow);
   });
+}
+
+/** The newest `limit` steps, oldest first. */
+export function readAntigravityTail(file: string, limit = ANTIGRAVITY_RUN_STATE_STEPS): AntigravityStep[] | undefined {
+  return readAntigravityStepsBefore(file, null, limit)?.rows.map((row) => row.step).reverse();
+}
+
+/** Whether a conversation's run goes on or has stopped, from the newest steps of its log. */
+export type AntigravityRunState = {
+  state: "working" | "waiting";
+  /** The newest step's own time; null when none of the steps read carries one. */
+  atMs: number | null;
+  /** The same without the steps that only wait (`swarm_wait`): when it last did something. */
+  workedAtMs: number | null;
+  /** It is inside a tool call: no new step comes until that call ends. */
+  toolRunning?: true;
+};
+
+/** The newest steps that say whether a run stopped. */
+export const ANTIGRAVITY_RUN_STATE_STEPS = 6;
+/** agy's last word on a run it gave up. Its other error steps are tries it repeats by itself. */
+const RUN_ENDED_ERROR = /Agent execution terminated/;
+
+/** The step's own time; null for the kinds that carry none. */
+export function antigravityStepAtMs(step: AntigravityStep): number | null {
+  return "atMs" in step ? step.atMs : null;
+}
+
+/** Null when the log cannot be read or is empty. */
+export function readAntigravityRunState(file: string): AntigravityRunState | null {
+  return antigravityRunStateOf(readAntigravityTail(file) ?? []);
+}
+
+/** The same, from the log's newest steps (`ANTIGRAVITY_RUN_STATE_STEPS`), oldest first. */
+export function antigravityRunStateOf(steps: readonly AntigravityStep[]): AntigravityRunState | null {
+  if (!steps.length) return null;
+  const newestAt = (of: readonly AntigravityStep[]) => of.reduce<number | null>((newest, step) => {
+    const at = antigravityStepAtMs(step);
+    return at != null && (newest == null || at > newest) ? at : newest;
+  }, null);
+  const times = {
+    atMs: newestAt(steps),
+    workedAtMs: newestAt(steps.filter((step) => step.kind !== "tool" || step.toolCall.name !== "swarm_wait")),
+  };
+  const newest = steps.at(-1)!;
+  if (newest.kind === "reply") {
+    const closed = newest.status === "done" && !newest.toolCalls.length && Boolean(newest.text.trim());
+    return { state: closed ? "waiting" : "working", ...times };
+  }
+  if (newest.kind === "tool") {
+    // The results of the turn's last tool batch: a turn that parked in
+    // `swarm_wait` waits; a tool left running in the background does not hold it.
+    let parked = false;
+    let toolRunning = false;
+    for (let i = steps.length - 1; i >= 0; i--) {
+      const step = steps[i]!;
+      if (step.kind !== "tool") break;
+      if (step.toolCall.name === "swarm_wait" && (step.status === "done" || step.status === "running")) parked = true;
+      if (step.status === "running") toolRunning = true;
+    }
+    if (parked) return { state: "waiting", ...times };
+    return { state: "working", ...times, ...(toolRunning ? { toolRunning } : {}) };
+  }
+  if (newest.kind === "error" && RUN_ENDED_ERROR.test(newest.text)) return { state: "waiting", ...times };
+  return { state: "working", ...times };
+}
+
+// No word boundary before it: the length byte in front can read as a letter.
+const RETRY_ERROR = /API error \(attempt (\d+)\): ([^\n]*)/;
+const RETRY_LOOKBACK_STEPS = 12;
+
+/**
+ * The retry agy is in the middle of, and the failed try's step, or null. Each failed try is an error step
+ * ("API error (attempt 1): request failed: stream idle timeout (5m0s)…", seen
+ * 1.5.32) in this conversation's own log, so it is never another chat's. Only
+ * a try with nothing finished after it counts: an answer or a tool ends it, a
+ * user message starts a request of its own, and any other error ("Agent
+ * execution terminated…") is agy giving up.
+ */
+export function readAntigravityRetry(file: string): { idx: number; retry: AgentChatProviderRetry } | null {
+  const steps = readAntigravityTail(file, RETRY_LOOKBACK_STEPS) ?? [];
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const step = steps[i]!;
+    if (step.kind === "error") {
+      const match = RETRY_ERROR.exec(step.text);
+      if (!match) return null;
+      return { idx: step.idx, retry: { attempt: Number(match[1]), cause: /\bidle timeout\b/i.test(match[2]!) ? "silent" : "error" } };
+    }
+    // The next try, with nothing said yet. Once it has words, the model answers again.
+    if (step.kind === "reply" && step.status === "running" && !step.text.trim() && !step.thinking.trim()) continue;
+    if (step.kind === "message" || step.kind === "other") continue;
+    return null;
+  }
+  return null;
 }
 
 /**
@@ -579,9 +748,18 @@ export type AntigravityConversationMeta = {
   systemPrompt: string | null;
   /** True for a subagent's conversation: it opens with its parent's message. */
   isSubagent: boolean;
+  /**
+   * The conversation that started this one: agy's own parent fields, else the
+   * sender of its opening message. Null when agy recorded only that it is a
+   * subagent (a hidden conversation, or a bare `source_metadata` id).
+   */
+  parentConversationId: string | null;
+  /** What a subagent's parent asked it, from the opening message; null for any other conversation. */
+  openingMessage: string | null;
 };
 
-function workspacePath(url: string): string | null {
+/** The local path of agy's `file://` workspace URL. */
+export function antigravityWorkspacePath(url: string): string | null {
   if (!url.startsWith("file://")) return null;
   try {
     return fileURLToPath(url);
@@ -607,35 +785,57 @@ function keyedText(bytes: Uint8Array, key: string, depth: number): string | null
 }
 
 export function readAntigravityConversationMeta(file: string): AntigravityConversationMeta | undefined {
-  return withLog(file, (db) => {
-    const first = db.prepare("SELECT step_type AS type FROM steps ORDER BY idx LIMIT 1").get<{ type?: unknown }>();
-    const isSubagentStep = first?.type === STEP_TYPE_MESSAGE;
-    if (!hasTable(db, "trajectory_metadata_blob")) {
-      return { workspace: null, createdAtMs: null, systemPrompt: null, isSubagent: isSubagentStep };
-    }
-    const row = db
-      .prepare("SELECT substr(data, 1, ?) AS data FROM trajectory_metadata_blob LIMIT 1")
-      .get<{ data?: unknown }>(MAX_PAYLOAD_BYTES);
-    const blob = row?.data instanceof Uint8Array ? row.data : undefined;
-    const seconds = varintAt(sub(blob, 2), 1);
-    // Workflow agents (`run_workflow`) open with a user step (14) rather than
-    // a parent message (101); agy links them via `source_metadata` (12: tool
-    // parent conversation 12.1.1, direct conversation_id 12.4, or
-    // hide_from_conversation_list 12.3 = 1) and, since 1.5.22,
-    // `parent_conversation_id` (5). Top-level conversations set none of those.
-    const hasParentLink = Boolean(
-      text(blob, 5)
-      || text(blob, 12, 1, 1)
-      || text(blob, 12, 4)
-      || varintAt(sub(blob, 12), 3) === 1,
-    );
+  return withLog(file, antigravityMetaFromDb);
+}
+
+/** The same, from a log the caller already opened. */
+export function antigravityMetaFromDb(db: DatabaseSyncType): AntigravityConversationMeta {
+  const first = db
+    .prepare(
+      `SELECT step_type AS type, CASE WHEN step_type = ${STEP_TYPE_MESSAGE} THEN substr(step_payload, 1, ?) END AS payload FROM steps ORDER BY idx LIMIT 1`,
+    )
+    .get<{ type?: unknown; payload?: unknown }>(MAX_PAYLOAD_BYTES);
+  const isSubagentStep = first?.type === STEP_TYPE_MESSAGE;
+  const opening = isSubagentStep && first?.payload instanceof Uint8Array
+    ? parseAntigravityStep(0, STEP_TYPE_MESSAGE, first.payload)
+    : null;
+  const sender = opening?.kind === "message" ? opening.senderId : null;
+  const senderId = sender && isAgentConversationId(sender) ? sender : null;
+  const openingMessage = opening?.kind === "message" ? opening.content || opening.title || null : null;
+  if (!hasTable(db, "trajectory_metadata_blob")) {
     return {
-      workspace: workspacePath(text(blob, 1, 1)) ?? workspacePath(text(blob, 7)),
-      createdAtMs: seconds && seconds > 0 ? seconds * 1000 : null,
-      systemPrompt: blob ? keyedText(blob, SYSTEM_PROMPT_KEY, META_SEARCH_DEPTH) : null,
-      isSubagent: isSubagentStep || hasParentLink,
+      workspace: null,
+      createdAtMs: null,
+      systemPrompt: null,
+      isSubagent: isSubagentStep,
+      parentConversationId: senderId,
+      openingMessage,
     };
-  });
+  }
+  const row = db
+    .prepare("SELECT substr(data, 1, ?) AS data FROM trajectory_metadata_blob LIMIT 1")
+    .get<{ data?: unknown }>(MAX_PAYLOAD_BYTES);
+  const blob = row?.data instanceof Uint8Array ? row.data : undefined;
+  const seconds = varintAt(sub(blob, 2), 1);
+  // Workflow agents (`run_workflow`) open with a user step (14) rather than
+  // a parent message (101); agy links them via `source_metadata` (12: tool
+  // parent conversation 12.1.1, direct conversation_id 12.4, or
+  // hide_from_conversation_list 12.3 = 1) and, since 1.5.22,
+  // `parent_conversation_id` (5). Top-level conversations set none of those.
+  const hasParentLink = Boolean(
+    text(blob, 5)
+    || text(blob, 12, 1, 1)
+    || text(blob, 12, 4)
+    || varintAt(sub(blob, 12), 3) === 1,
+  );
+  return {
+    workspace: antigravityWorkspacePath(text(blob, 1, 1)) ?? antigravityWorkspacePath(text(blob, 7)),
+    createdAtMs: seconds && seconds > 0 ? seconds * 1000 : null,
+    systemPrompt: blob ? keyedText(blob, SYSTEM_PROMPT_KEY, META_SEARCH_DEPTH) : null,
+    isSubagent: isSubagentStep || hasParentLink,
+    parentConversationId: text(blob, 5) || text(blob, 12, 1, 1) || senderId,
+    openingMessage,
+  };
 }
 
 /**
@@ -717,27 +917,43 @@ export type AntigravityMessageWindow = {
 
 const WINDOW_PAYLOAD_BYTES = 64 * 1024;
 
+const WINDOW_HEAD_STEPS = 20;
+const WINDOW_TAIL_STEPS = 40;
+
 /** The user's messages and the agent's replies at both ends of a conversation, bounded. */
-export function readAntigravityMessageWindow(
-  file: string,
-  size: { head: number; tail: number } = { head: 20, tail: 40 },
-): AntigravityMessageWindow | undefined {
-  return withLog(file, (db) => {
-    const messages = (order: "ASC" | "DESC", limit: number) => db
-      .prepare(
-        `SELECT idx, step_type AS type, substr(step_payload, 1, ?) AS payload FROM steps WHERE step_type IN (14, 15) ORDER BY idx ${order} LIMIT ?`,
-      )
-      .all<{ idx?: unknown; type?: unknown; payload?: unknown }>(WINDOW_PAYLOAD_BYTES, limit)
-      .flatMap((row) => {
-        if (typeof row.idx !== "number" || typeof row.type !== "number") return [];
-        const step = parseAntigravityStep(row.idx, row.type, row.payload instanceof Uint8Array ? row.payload : null);
-        return step.kind === "user" || step.kind === "reply" ? [step] : [];
-      });
-    const count = db.prepare("SELECT count(*) AS count FROM steps WHERE step_type = 14").get<{ count?: unknown }>()?.count;
-    return {
-      userMessageCount: typeof count === "number" ? count : 0,
-      head: messages("ASC", size.head),
-      tail: messages("DESC", size.tail).reverse(),
-    };
-  });
+export function antigravityWindowFromDb(db: DatabaseSyncType): AntigravityMessageWindow {
+  const messages = (order: "ASC" | "DESC", limit: number) => db
+    .prepare(
+      `SELECT idx, step_type AS type, substr(step_payload, 1, ?) AS payload FROM steps WHERE step_type IN (14, 15) ORDER BY idx ${order} LIMIT ?`,
+    )
+    .all<{ idx?: unknown; type?: unknown; payload?: unknown }>(WINDOW_PAYLOAD_BYTES, limit)
+    .flatMap((row) => {
+      if (typeof row.idx !== "number" || typeof row.type !== "number") return [];
+      const step = parseAntigravityStep(row.idx, row.type, row.payload instanceof Uint8Array ? row.payload : null);
+      return step.kind === "user" || step.kind === "reply" ? [step] : [];
+    });
+  const count = db.prepare("SELECT count(*) AS count FROM steps WHERE step_type = 14").get<{ count?: unknown }>()?.count;
+  return {
+    userMessageCount: typeof count === "number" ? count : 0,
+    head: messages("ASC", WINDOW_HEAD_STEPS),
+    tail: messages("DESC", WINDOW_TAIL_STEPS).reverse(),
+  };
+}
+
+/** The model id sits in the first KB of a `gen_metadata` row; a whole row can pass 1 MB. */
+const GEN_METADATA_BYTES = 4096;
+
+/**
+ * The model of the last answer (`gen_metadata.data` 3.28). agy records a full
+ * id (`gemini-4-neon-high`): the model DAEX lists plus the thinking level.
+ */
+export function antigravityLaunchFromDb(db: DatabaseSyncType): { model: string; reasoningEffort?: string } | null {
+  if (!hasTable(db, "gen_metadata")) return null;
+  const row = db
+    .prepare("SELECT substr(data, 1, ?) AS data FROM gen_metadata ORDER BY idx DESC LIMIT 1")
+    .get<{ data?: unknown }>(GEN_METADATA_BYTES);
+  const fullId = text(row?.data instanceof Uint8Array ? row.data : undefined, 3, 28).trim();
+  if (!/^[\w.-]+$/u.test(fullId)) return null;
+  const [, model, reasoningEffort] = /^(.+)-(minimal|low|medium|high|xhigh|max)$/u.exec(fullId) ?? [];
+  return model && reasoningEffort ? { model, reasoningEffort } : { model: fullId };
 }

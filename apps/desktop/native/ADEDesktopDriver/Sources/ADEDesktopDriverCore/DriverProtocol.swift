@@ -87,7 +87,8 @@ extension JSONValue {
     public var intValue: Int? {
         switch self {
         case .int(let value): return value
-        case .double(let value): return Int(value)
+        // A number that no `Int` holds is none; the plain conversion ends the driver.
+        case .double(let value): return Int(exactly: value.rounded(.towardZero))
         default: return nil
         }
     }
@@ -328,6 +329,29 @@ public struct DriverRequest: Equatable, Sendable {
         return value
     }
 
+    /// The window that a request names, or nil when it names none.
+    public func windowId() throws -> UInt32? { try id("windowId") }
+
+    public func requireWindowId() throws -> UInt32 {
+        guard let id = try windowId() else {
+            throw DriverError(code: DriverErrorCode.invalidArgument, message: "\(op) needs a numeric \"windowId\".")
+        }
+        return id
+    }
+
+    /// The process that a request names, or nil when it names none.
+    public func pid() throws -> Int32? { try id("pid") }
+
+    /// A number that no window or process can have is an error of the caller. The plain
+    /// conversion of it ended the driver, with the screens of every lane.
+    private func id<ID: FixedWidthInteger>(_ key: String) throws -> ID? {
+        guard let field = fields[key], !field.isNull else { return nil }
+        guard let id = field.intValue.flatMap(ID.init(exactly:)), id > 0 else {
+            throw DriverError(code: DriverErrorCode.invalidArgument, message: "\(op) got a \"\(key)\" that is no id.")
+        }
+        return id
+    }
+
     public func requireDouble(_ key: String) throws -> Double {
         guard let value = double(key) else {
             throw DriverError(
@@ -508,6 +532,7 @@ public enum StreamRecord {
     public static let headerBytes = 12
     public static let typeConfig: UInt8 = 1
     public static let typeAccessUnit: UInt8 = 2
+    public static let typeSystemAudio: UInt8 = 3
     public static let flagKeyframe: UInt8 = 1
 
     public static func header(type: UInt8, flags: UInt8, payloadLength: Int) -> Data {

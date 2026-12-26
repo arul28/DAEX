@@ -14,65 +14,10 @@
 
 import { Buffer } from "node:buffer";
 import fs from "node:fs";
-import { createRequire } from "node:module";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 
-import {
-  CURSOR_WINDOWS_ARM_BLOCKER,
-  isCursorProviderSupported,
-} from "../../desktop/src/shared/providerPlatformSupport";
+import { loadCursorSdk, type CursorSdkModule } from "../../desktop/src/main/services/ai/cursorSdkLoader";
 import { BRAND } from "../../desktop/src/shared/brand";
-
-type CursorSdk = typeof import("@cursor/sdk");
-
-const requireFromRuntime = createRequire(
-  typeof __filename === "string" ? __filename : fileURLToPath(import.meta.url),
-);
-let sdkModulePromise: Promise<CursorSdk> | null = null;
-
-function cursorSdkLoadErrorText(error: unknown): string {
-  if (error instanceof Error) return `${error.name}: ${error.message}`;
-  return String(error);
-}
-
-function isCursorSdkResolutionError(error: unknown): boolean {
-  const code = error && typeof error === "object"
-    ? String((error as { code?: unknown }).code ?? "")
-    : "";
-  const message = cursorSdkLoadErrorText(error);
-  return code === "ERR_MODULE_NOT_FOUND"
-    || code === "MODULE_NOT_FOUND"
-    || /Cannot find package ['"]@cursor\/sdk['"]/i.test(message)
-    || /Cannot find module ['"]@cursor\/sdk['"]/i.test(message);
-}
-
-async function getSdk(): Promise<CursorSdk> {
-  // @cursor/sdk publishes no win32-arm64 runtime, so this import can never
-  // succeed on Windows on ARM. Fail with the reason instead of a bare
-  // ERR_MODULE_NOT_FOUND. See desktop/src/shared/providerPlatformSupport.ts.
-  if (!isCursorProviderSupported(process.platform, process.arch)) {
-    throw new Error(CURSOR_WINDOWS_ARM_BLOCKER);
-  }
-  if (!sdkModulePromise) {
-    sdkModulePromise = import("@cursor/sdk")
-      .catch((error) => {
-        if (!isCursorSdkResolutionError(error)) throw error;
-        try {
-          return requireFromRuntime("@cursor/sdk") as CursorSdk;
-        } catch (fallbackError) {
-          throw new Error(
-            `Failed to load @cursor/sdk via dynamic import or packaged runtime resolution. import=${cursorSdkLoadErrorText(error)} require=${cursorSdkLoadErrorText(fallbackError)}`,
-          );
-        }
-      })
-      .catch((error) => {
-        sdkModulePromise = null;
-        throw error;
-      });
-  }
-  return sdkModulePromise;
-}
 
 export class CursorCloudUsageError extends Error {}
 export class CursorCloudExecutionError extends Error {
@@ -355,7 +300,7 @@ export async function runCursorCloud(args: Args, outputMode: CursorOutputMode): 
 }
 
 async function runAgentsGroup(sub: string, rest: Args, opts: CursorCloudOptions): Promise<CursorCloudExecutionResult> {
-  const { Agent } = await getSdk();
+  const { Agent } = await loadCursorSdk();
   if (sub === "list" || sub === "ls") {
     const includeArchived = readFlag(rest, ["--archived", "--include-archived"]);
     const limit = readIntOption(rest, ["--limit"]);
@@ -465,7 +410,7 @@ async function runAgentsGroup(sub: string, rest: Args, opts: CursorCloudOptions)
 }
 
 async function runRunsGroup(sub: string, rest: Args, opts: CursorCloudOptions): Promise<CursorCloudExecutionResult> {
-  const { Agent } = await getSdk();
+  const { Agent } = await loadCursorSdk();
   if (sub === "list" || sub === "ls") {
     const agentId = requireValue(readValue(rest, ["--agent", "--agent-id"]), "--agent");
     const limit = readIntOption(rest, ["--limit"]);
@@ -511,7 +456,7 @@ async function runRunsGroup(sub: string, rest: Args, opts: CursorCloudOptions): 
 }
 
 async function runArtifactsGroup(sub: string, rest: Args, opts: CursorCloudOptions): Promise<CursorCloudExecutionResult> {
-  const { Agent } = await getSdk();
+  const { Agent } = await loadCursorSdk();
   if (sub === "list" || sub === "ls") {
     const agentId = requireValue(readValue(rest, ["--agent", "--agent-id"]), "--agent");
     const agent = await Agent.resume(agentId, { apiKey: opts.apiKey });
@@ -559,7 +504,7 @@ async function runArtifactsGroup(sub: string, rest: Args, opts: CursorCloudOptio
 }
 
 async function runReposGroup(sub: string, rest: Args, opts: CursorCloudOptions): Promise<CursorCloudExecutionResult> {
-  const { Cursor } = await getSdk();
+  const { Cursor } = await loadCursorSdk();
   if (sub === "list" || sub === "ls") {
     void rest; // no extra flags supported today
     const items = await Cursor.repositories.list({ apiKey: opts.apiKey });
@@ -575,7 +520,7 @@ async function runReposGroup(sub: string, rest: Args, opts: CursorCloudOptions):
 }
 
 async function runModelsGroup(sub: string, rest: Args, opts: CursorCloudOptions): Promise<CursorCloudExecutionResult> {
-  const { Cursor } = await getSdk();
+  const { Cursor } = await loadCursorSdk();
   if (sub === "list" || sub === "ls") {
     void rest;
     const items = await Cursor.models.list({ apiKey: opts.apiKey });
@@ -596,7 +541,7 @@ async function runModelsGroup(sub: string, rest: Args, opts: CursorCloudOptions)
 
 async function runMe(rest: Args, opts: CursorCloudOptions): Promise<CursorCloudExecutionResult> {
   void rest;
-  const { Cursor } = await getSdk();
+  const { Cursor } = await loadCursorSdk();
   const me = await Cursor.me({ apiKey: opts.apiKey });
   if (opts.output === "text") {
     const lines = ["Cursor cloud account"];
@@ -609,7 +554,7 @@ async function runMe(rest: Args, opts: CursorCloudOptions): Promise<CursorCloudE
 }
 
 /** Streams a run, prints text deltas to stderr, and returns a terse summary. */
-async function streamRun(run: Awaited<ReturnType<Awaited<ReturnType<CursorSdk["Agent"]["create"]>>["send"]>>, opts: CursorCloudOptions): Promise<{ status: string; durationMs?: number; resultText?: string }> {
+async function streamRun(run: Awaited<ReturnType<Awaited<ReturnType<CursorSdkModule["Agent"]["create"]>>["send"]>>, opts: CursorCloudOptions): Promise<{ status: string; durationMs?: number; resultText?: string }> {
   const printText = opts.output === "text";
   try {
     for await (const event of run.stream()) {

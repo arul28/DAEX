@@ -1762,7 +1762,7 @@ async function copyAdoptedApiKeyToVault(storageKey: string, value: string): Prom
 }
 
 /**
- * Take a provider API key found in plain text (`.ade/local.yaml`) into this
+ * Take a provider API key found in plain text (`local.yaml`) into this
  * machine's key store, without replacing anything that is already there.
  *
  * Only the provider's default credential counts: it is the one the project

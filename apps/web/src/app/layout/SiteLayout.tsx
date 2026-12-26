@@ -2,9 +2,9 @@ import type { ReactNode } from "react";
 import { useLocation } from "react-router-dom";
 import { DxNav } from "../../components/dx/DxNav";
 import { DxFooter } from "../../components/dx/DxFooter";
-import { PRODUCT_ROUTES } from "../pages/product/pages";
+import { PRODUCT_ROUTE_META } from "../pages/product/routeMeta";
 
-const PRODUCT_PATHS = new Set(PRODUCT_ROUTES.map((route) => route.path));
+const PRODUCT_PATHS = new Set<string>(PRODUCT_ROUTE_META.map((route) => route.path));
 
 /** Pages in the light editorial system (`styles/redesign.css`); the rest keep the dark one. */
 export function isLightPage(pathname: string): boolean {

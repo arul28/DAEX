@@ -16,6 +16,7 @@
 import type { AgentChatUsageAccount } from "./types/chat";
 import type { BudgetCapConfig } from "./types/usage";
 import { isKnownTimeZone, zonedWallParts, zoneFormatter } from "./timeZones";
+import { isRecord } from "./guards";
 
 
 /** The account settings row (repo scope, and `all` for every project). */
@@ -369,10 +370,6 @@ export function spendPeriodStart(period: "day" | "week", nowMs: number, timeZone
 
 const KINDS: readonly SpendCapKind[] = ["usd-per-day", "usd-per-week", "five-hour-percent", "weekly-percent", "monthly-percent", "usd-per-run"];
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
 function choice(value: unknown, fallback: SpendCapChoice): SpendCapChoice {
   return value === "block" || value === "warn" ? value : fallback;
 }
@@ -432,7 +429,7 @@ export function normalizeSpendCapSettings(value: unknown): SpendCapSettings | nu
 }
 
 // ---------------------------------------------------------------------------
-// The old cap in `.ade/local.yaml`
+// The old cap in `local.yaml`
 // ---------------------------------------------------------------------------
 
 const LEGACY_SCOPES = new Set(["global", "automation-rule"]);
@@ -441,7 +438,7 @@ const LEGACY_ACTIONS = new Set(["pause", "warn", "block"]);
 const LEGACY_PROVIDERS = new Set(["claude", "codex", "any"]);
 
 /**
- * The `usage` block of `.ade/local.yaml` as the file keeps it: the old cap's
+ * The `usage` block of `local.yaml` as the file keeps it: the old cap's
  * fields as written (for older versions) and this computer's own cap in the
  * new shape (`spendCap`). Undefined when it holds nothing.
  */

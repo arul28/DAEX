@@ -18,9 +18,16 @@ registerAccountOwnedCache("botsTabMemory", () => {
   lastPath = null;
 });
 
-/** Notes the tab's location; plain `/bots` (the chats home) has nothing to bring back. */
+/**
+ * Notes the tab's location; plain `/bots` (the chats home) has nothing to
+ * bring back. A call link's `call` stays out: coming back to the tab must
+ * never open the microphone.
+ */
 export function rememberBotsTabPath(pathname: string, search: string): void {
-  lastPath = pathname === "/bots" || pathname === "/bots/" ? null : `${pathname}${search}`;
+  const params = new URLSearchParams(search);
+  params.delete("call");
+  const kept = params.toString();
+  lastPath = pathname === "/bots" || pathname === "/bots/" ? null : `${pathname}${kept ? `?${kept}` : ""}`;
 }
 
 export function readBotsTabPath(): string | null {

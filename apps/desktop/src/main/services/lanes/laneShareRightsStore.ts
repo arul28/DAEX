@@ -539,15 +539,15 @@ export function createLaneShareRightsStore(options: {
       return held ? holdId : null;
     },
 
-    /** The hold becomes the item `itemId`, or goes away when it is null (the item was not made). */
+    /** The hold becomes the item `itemId`, or goes away when it is null (or already recorded by an earlier attempt). */
     settleItem(grantId: string, kind: LaneShareGuestItemKind, holdId: string, itemId: string | null): void {
       if (itemId) {
         db.run(
-          `update ${LANE_SHARE_GUEST_ITEMS_TABLE} set item_id = ? where grant_id = ? and kind = ? and item_id = ?`,
+          `update or ignore ${LANE_SHARE_GUEST_ITEMS_TABLE} set item_id = ? where grant_id = ? and kind = ? and item_id = ?`,
           [itemId, grantId, kind, holdId],
         );
-        return;
       }
+      // Nothing left to delete once the hold is the item.
       db.run(`delete from ${LANE_SHARE_GUEST_ITEMS_TABLE} where grant_id = ? and kind = ? and item_id = ?`, [grantId, kind, holdId]);
     },
 

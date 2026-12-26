@@ -39,7 +39,7 @@ vi.mock("node:child_process", async (importOriginal) => {
     },
     spawn: (command: string, args: string[], options: { env: NodeJS.ProcessEnv }) => {
       machine.spawnCalls.push({ command, args, env: options.env });
-      const child = Object.assign(new EventEmitter(), { pid: 4242, exitCode: null, signalCode: null, kill: () => true });
+      const child = Object.assign(new EventEmitter(), { pid: undefined, exitCode: null, signalCode: null, kill: () => true });
       setImmediate(() => child.emit("exit", machine.installerExit));
       return child;
     },

@@ -8,7 +8,7 @@ import type { AdeDb } from "../state/kvDb";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import type { createPtyService } from "../pty/ptyService";
 import { createSessionService } from "./sessionService";
-import { listSessionsWithChatProjection } from "./chatSessionProjection";
+import { getSessionWithChatProjection, listSessionsWithChatProjection, withoutHiddenChats } from "./chatSessionProjection";
 import { deleteTerminalSessionWithRuntimeCleanup } from "./deleteTerminalSession";
 import { writeCarriesTypedInput } from "./agentShellCleanup";
 
@@ -287,12 +287,14 @@ describe("sessionService resume metadata", () => {
           provider: "droid",
           targetKind: "session",
           targetId: "1fb9028f-cfac-47b9-b6ec-bfa8fa986c68",
-          launch: { routeHomeId },
+          launch: { routeHomeId, droidPermissionCeiling: "auto-low" },
         },
       });
     }
     expect(service.get("session-route-home")?.resumeMetadata?.launch.routeHomeId).toBe("r0123456789abcdef");
     expect(service.get("session-route-escape")?.resumeMetadata?.launch).not.toHaveProperty("routeHomeId");
+    // An agent's Droid import stays held to its access on every later start.
+    expect(service.get("session-route-home")?.resumeMetadata?.launch.droidPermissionCeiling).toBe("auto-low");
 
     activeDisposers.push(async () => db.close());
   });
@@ -543,13 +545,13 @@ describe("sessionService resume metadata", () => {
       transcriptPath: "/tmp/session-delete.log",
       toolType: "opencode-chat",
     });
-
     expect(service.get("session-delete")?.id).toBe("session-delete");
     service.setStatusNote("session-delete", "working on delete");
     expect(service.getStatusNoteUpdatedAt("session-delete")).toBeTruthy();
-    expect(service.getStatusNoteUpdatedAt(" session-delete ")).toBe(
-      service.getStatusNoteUpdatedAt("session-delete"),
-    );
+    expect(service.getStatusNoteUpdatedAt(" session-delete ")).toBe(service.getStatusNoteUpdatedAt("session-delete"));
+    service.setStatusNote("session-delete", null, { recordUpdatedAt: false });
+    expect(service.getStatusNoteUpdatedAt("session-delete")).toBeNull();
+    service.setStatusNote("session-delete", "again");
     expect(service.deleteSession("session-delete")).toBe(true);
     expect(service.get("session-delete")).toBeNull();
     expect(service.getStatusNoteUpdatedAt("session-delete")).toBeNull();
@@ -869,8 +871,8 @@ describe("sessionService resume metadata", () => {
 
   it.each([
     ["any tool", {}],
-    ["chats only", { toolTypes: ["codex-chat" as const] }],
-  ])("settledLimit keeps an older working chat ahead of newer settled ones (%s)", async (_label, filter) => {
+    ["chats only", { toolTypes: ["codex-chat" as const, "claude-chat" as const] }],
+  ])("settledLimit keeps an older working chat ahead of newer settled or idle ones (%s)", async (_label, filter) => {
     const projectRoot = makeProjectRoot("ade-session-service-");
     const dbPath = path.join(projectRoot, ".ade", "ade.db");
     const db = await openFreshKvDb(dbPath, createLogger() as any);
@@ -901,6 +903,19 @@ describe("sessionService resume metadata", () => {
     // The settled cap holds on its own when the page has room.
     expect(service.list({ ...filter, limit: 10, settledLimit: 2, includeArchived: false }).map((row) => row.id))
       .toEqual(["newest-live", "settled-3", "settled-2", "coordinator"]);
+
+    // Idle imports have no settled timestamp. Exercise both the per-tool
+    // cutoff and the second cutoff after merging different tools.
+    chat("idle", "2026-03-17T04:00:00.000Z");
+    chat("other-provider", "2026-03-17T05:00:00.000Z");
+    db.run("update terminal_sessions set tool_type = 'claude-chat' where id = 'other-provider'");
+    db.run("update terminal_sessions set last_output_at = ? where id = 'coordinator'", ["2026-03-17T06:00:00.000Z"]);
+    const page = { ...filter, limit: 2, includeArchived: false };
+    expect(service.list(page).map((row) => row.id)).toEqual(["other-provider", "idle"]);
+    expect(service.list({ ...page, excludeSettledSubagents: true }).map((row) => row.id))
+      .toEqual(["other-provider", "idle"]);
+    expect(service.list({ ...page, settledLimit: 1, excludeSettledSubagents: true }).map((row) => row.id))
+      .toEqual(["other-provider", "coordinator"]);
 
     activeDisposers.push(async () => db.close());
   });
@@ -973,9 +988,7 @@ describe("sessionService resume metadata", () => {
             .map((id) => chatById.get(id))
             .filter(Boolean),
           getSessionSummary: async (id) => chatById.get(id) ?? null,
-          getSessionIdentityKey: async () => null,
-          getSessionSideChatParentId: async () => null,
-          isSessionHiddenFromList: async () => false,
+          getHiddenChatMarker: async () => null,
         },
         logger: createLogger() as any,
       },
@@ -1041,6 +1054,7 @@ describe("sessionService resume metadata", () => {
     seedChat("orphan-sub", "lane-1", "2026-03-17T07:10:00.000Z", "2026-03-17T10:01:00.000Z");
     // Hidden CTO parent on lane-1: its settled subagent must stay visible (never hidden under an invisible parent)
     seedChat("cto-hidden", "lane-1", "2026-03-17T05:00:00.000Z", null);
+    service.create({ sessionId: "cto-shell", laneId: "lane-1", ptyId: null, tracked: true, toolType: "shell", title: "cto-shell", startedAt: "2026-03-17T05:01:00.000Z", transcriptPath: "/tmp/cto-shell.log", chatSessionId: "cto-hidden" });
     seedChat("cto-child-settled", "lane-1", "2026-03-17T06:30:00.000Z", "2026-03-17T09:30:00.000Z");
     // Hidden settled side chat must be excluded BEFORE SQL LIMIT so it never steals a page slot or triggers a short page.
     seedChat("side-chat-hidden", "lane-1", "2026-03-17T09:50:00.000Z", "2026-03-17T10:04:00.000Z");
@@ -1064,9 +1078,8 @@ describe("sessionService resume metadata", () => {
       agentChatService: {
         listSessions: async () => [],
         getSessionSummary: async () => null,
-        getSessionIdentityKey: async () => null,
-        getSessionSideChatParentId: async () => null,
-        isSessionHiddenFromList: async () => false,
+        getHiddenChatMarker: async (id: string) => id === "cto-hidden" ? { identityKey: "cto" }
+          : id === "side-chat-hidden" ? { sideChatParentSessionId: "parent-a" } : null,
         readSpawnLineage: (ids: readonly string[]) => ids.map((id) => ({
           sessionId: id,
           orchestrationParentSessionId: lineageById.get(id)?.orchestrationParentSessionId ?? null,
@@ -1078,56 +1091,74 @@ describe("sessionService resume metadata", () => {
     };
 
     // Page 1: limit 2 top-level settled rows + all active rows
-    const page1 = await listSessionsWithChatProjection(chatServices, {
-      limit: 50,
-      settledLimit: 2,
-      includeArchived: false,
-      excludeSettledSubagents: true,
-    });
+    const page1 = await listSessionsWithChatProjection(chatServices, { limit: 50, settledLimit: 2, includeArchived: false, excludeSettledSubagents: true });
     const page1Ids = page1.map((row) => row.id);
     // Live subagent stays visible; settled same-lane subagents (sub-a1, sub-a2, grandchild-a1) do NOT eat settled slots.
     expect(page1Ids).toContain("live-sub-a");
     expect(page1Ids).toContain("parent-a");
     expect(page1Ids).toContain("cross-lane-sub");
-    expect(page1Ids).not.toContain("side-chat-hidden");
-    expect(page1Ids).not.toContain("cto-hidden");
+    const isHiddenId = (id: string) => /hidden|cto-shell/.test(id);
+    expect(page1Ids.filter(isHiddenId)).toEqual([]);
+    expect(withoutHiddenChats(chatServices, service.list({})).filter((row) => isHiddenId(row.id))).toEqual([]);
+    // A read by id still answers for them, so the row says what it is. #3488 kept one in Work.
+    for (const id of ["cto-hidden", "cto-shell"]) expect(await getSessionWithChatProjection(chatServices, id)).toMatchObject({ identityKey: "cto" });
+    expect(await getSessionWithChatProjection(chatServices, "side-chat-hidden")).toMatchObject({ sideChatParentSessionId: "parent-a" });
     expect(page1Ids).not.toContain("sub-a1");
     expect(page1Ids).not.toContain("sub-a2");
     expect(page1Ids).not.toContain("grandchild-a1");
     expect(page1.find((row) => row.id === "parent-a")?.settledSubagentCount).toBe(3);
     expect(service.get("parent-a")?.settledSubagentCount).toBe(3);
+    // Cross-lane live attached CLI rescues even a non-Lead settled parent (while an ended CLI does not);
+    // promoting `sub-a1` to a Lead stops `parent-a`'s CTE recursion (2 / 1), pinning lifts it out (1) and makes a pinned settled parent active in `parent_quiet`.
+    const metaUpdates: string[] = [];
+    const unsubMeta = service.onChanged((ev) => { if (ev.reason === "meta-updated" && ev.sessionId) metaUpdates.push(ev.sessionId); });
+    const compactPage = () => listSessionsWithChatProjection(chatServices, { limit: 50, settledLimit: 2, includeArchived: false, excludeSettledSubagents: true });
+    service.create({ sessionId: "lead-cli-live", laneId: "lane-2", ptyId: null, tracked: true, toolType: "claude", title: "lead-cli-live", startedAt: "2026-03-17T09:06:00.000Z", transcriptPath: "/tmp/lead-cli.log", chatSessionId: "sub-a1" });
+    expect((await compactPage()).map((r) => r.id)).toContain("sub-a1");
+    db.run("update terminal_sessions set status = 'completed' where id = ?", ["lead-cli-live"]);
+    expect((await compactPage()).map((r) => r.id)).not.toContain("sub-a1");
+    service.deleteSession("lead-cli-live");
+    service.setLead("sub-a1", { v: 1, promotedAt: "2026-03-17T09:05:00.000Z", avatar: { definition: null, color: "#ff6a1a", material: "flat" }, quietBackgroundWakes: true, childReportMode: "on_milestone" });
+    expect({ notified: metaUpdates.includes("parent-a"), parent: service.get("parent-a")?.settledSubagentCount, lead: service.get("sub-a1")?.settledSubagentCount }).toEqual({ notified: true, parent: 2, lead: 1 });
+    metaUpdates.length = 0;
+    service.updateMeta({ sessionId: "sub-a1", pinned: true });
+    expect({ notified: metaUpdates.includes("parent-a"), parent: service.get("parent-a")?.settledSubagentCount, listed: (await compactPage()).map((r) => r.id).includes("sub-a1") }).toEqual({ notified: true, parent: 1, listed: true });
+    service.create({ sessionId: "grandchild-under-live", laneId: "lane-1", ptyId: null, tracked: true, toolType: "claude-chat", title: "grandchild-under-live", startedAt: "2026-03-17T09:03:30.000Z", transcriptPath: "/tmp/gcl.log" });
+    db.run("update terminal_sessions set settled_at = ?, last_output_at = ? where id = ?", ["2026-03-17T09:03:30.000Z", "2026-03-17T09:03:30.000Z", "grandchild-under-live"]);
+    service.upsertSpawnLineage([{ sessionId: "grandchild-under-live", orchestrationParentSessionId: "live-sub-a", spawnKind: "subagent", isHidden: false }]);
+    expect(service.get("parent-a")?.settledSubagentCount).toBe(1);
+    service.updateMeta({ sessionId: "parent-a", pinned: true });
+    expect(service.get("parent-a")?.settledSubagentCount).toBe(2);
+    service.updateMeta({ sessionId: "parent-a", pinned: false }); service.deleteSession("grandchild-under-live");
+    unsubMeta(); service.updateMeta({ sessionId: "sub-a1", pinned: false }); service.setLead("sub-a1", null);
 
     // Page 2 via keyset cursor walks the remaining top-level settled rows (orphan-sub + cto-child-settled) with no duplicates.
     const cursorRow = page1.find((row) => row.id === "cross-lane-sub")!;
     const page2 = await listSessionsWithChatProjection(chatServices, {
-      limit: 50,
-      settledLimit: 2,
-      includeArchived: false,
-      excludeSettledSubagents: true,
-      settledOnly: true,
-      settledBefore: {
-        settledAt: cursorRow.settledAt!,
-        lastActivityAt: cursorRow.lastActivityAt ?? null,
-        startedAt: cursorRow.startedAt,
-        id: cursorRow.id,
-      },
+      limit: 50, settledLimit: 2, includeArchived: false, excludeSettledSubagents: true, settledOnly: true,
+      settledBefore: { settledAt: cursorRow.settledAt!, lastActivityAt: cursorRow.lastActivityAt ?? null, startedAt: cursorRow.startedAt, id: cursorRow.id },
     });
     expect(page2.map((row) => row.id)).toEqual(["orphan-sub", "cto-child-settled"]);
     const cursorRow2 = page2[page2.length - 1]!;
     const page3 = await listSessionsWithChatProjection(chatServices, {
-      limit: 50,
-      settledLimit: 2,
-      includeArchived: false,
-      excludeSettledSubagents: true,
-      settledOnly: true,
-      settledBefore: {
-        settledAt: cursorRow2.settledAt!,
-        lastActivityAt: cursorRow2.lastActivityAt ?? null,
-        startedAt: cursorRow2.startedAt,
-        id: cursorRow2.id,
-      },
+      limit: 50, settledLimit: 2, includeArchived: false, excludeSettledSubagents: true, settledOnly: true,
+      settledBefore: { settledAt: cursorRow2.settledAt!, lastActivityAt: cursorRow2.lastActivityAt ?? null, startedAt: cursorRow2.startedAt, id: cursorRow2.id },
     });
     expect(page3.map((row) => row.id)).toEqual(["older-top"]);
+
+    // The activity-ranked head is not a history cursor. Traverse by creation,
+    // including an unsettled child and its older parent on different pages.
+    // A batch import can create many rows with exactly the same timestamp.
+    seedChat("another-chat", "lane-1", "2026-03-17T09:04:00.000Z", null);
+    const history = { limit: 2, includeArchived: false, excludeSettledSubagents: true };
+    const first = await listSessionsWithChatProjection(chatServices, { ...history, workPage: {} });
+    expect(first.map((row) => row.id)).toEqual(["cross-lane-sub", "live-sub-a"]);
+    const before = { id: first[1]!.id, startedAt: first[1]!.startedAt };
+    db.run("update terminal_sessions set archived_at = ? where id = ?", ["2026-03-17T10:10:00.000Z", before.id]);
+    const next = await listSessionsWithChatProjection(chatServices, { ...history, workPage: { before } });
+    expect(next.map((row) => row.id)).toEqual(["another-chat", "parent-a"]);
+    expect(() => service.list({ ...history, laneId: "lane-1", workPage: {} })).toThrow("unfiltered");
+    db.run("update terminal_sessions set archived_at = null where id = ?", [before.id]);
 
     // Single-lane read (used by ChatSubagentsPanel / Chat Info) always returns every subagent in that lane.
     const lane1All = service.list({ laneId: "lane-1", includeArchived: false, excludeSettledSubagents: true, limit: null });

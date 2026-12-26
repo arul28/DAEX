@@ -1,5 +1,8 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { captureError } from "../../../../shared/sentry/capture";
 import type { BotAvatarState, BotLook } from "../../../../shared/types/bots";
+import { isWebClientMode } from "../../../lib/webClientMode";
+import { isChunkLoadFailure } from "../../../lib/staleChunkReload";
 import { cn } from "../../ui/cn";
 import {
   BOT_AVATAR_STILL_MAX_SIZE,
@@ -13,10 +16,17 @@ import {
   isBotOneShotClip,
   loadBotSheet,
   watchBotMotion,
+  type BotAvatarAnimal,
   type BotClip,
   type BotSheet,
 } from "./botSprites";
-import { botSkinHue, loadSkinnedUrl, peekSkinnedUrl } from "./botSkinArt";
+import {
+  botSkinHue,
+  invalidateSkinnedSheetUrl,
+  loadSkinnedUrl,
+  peekSkinnedUrl,
+  retainSkinnedSheetUrl,
+} from "./botSkinArt";
 import "./botAvatar.css";
 
 /**
@@ -36,7 +46,8 @@ import "./botAvatar.css";
  * - Loops (idle, thinking) run while `state` asks for them; one-shots
  *   (signature, done, failed) play once each time `state` becomes one, or
  *   when `playKey` changes, then hand back to the steady state. A change away
- *   from a loop waits for its next frame 0, so the face never jumps.
+ *   from a loop waits for its next frame 0, so the face never jumps. A new
+ *   `playKey` or a pointer is somebody who waits for an answer: it starts now.
  * - Only one avatar moves at a time per `playbackGroup` (default: the whole
  *   window); `claimBotPlayback` enforces it, newest wins.
  * - Off screen, in a hidden window, under reduced motion (the system's or
@@ -47,8 +58,11 @@ import "./botAvatar.css";
  *   sheet only when it is about to play. `natural` draws the shipped files.
  */
 
+/** What an avatar can draw: a scout's look, or one with Upstream's otter. */
+export type BotAvatarLook = Omit<BotLook, "animal"> & { animal: BotAvatarAnimal };
+
 export type BotAvatarProps = {
-  look: BotLook;
+  look: BotAvatarLook;
   /** Width and height in CSS px. Use whole numbers: a sheet frame is stepped by its own width. */
   size: number;
   /**
@@ -82,7 +96,7 @@ export type BotAvatarProps = {
 const DEFAULT_GROUP = "window";
 
 /** The animals dark enough to lose their outline on a dark surface (`botAvatar.css` gives them a faint rim). */
-const DARK_ANIMALS: ReadonlySet<BotLook["animal"]> = new Set(["bear"]);
+const DARK_ANIMALS: ReadonlySet<BotAvatarAnimal> = new Set(["bear"]);
 
 function rootStyle(size: number): React.CSSProperties {
   return { width: size, height: size };
@@ -103,7 +117,7 @@ function a11y(title: string | undefined) {
  * React Compiler never memoizes a stale `null` from `peekSkinnedUrl` across
  * the async recolouring step.
  */
-function useSkinnedStillUrl(url: string, hue: number): string | null {
+export function useSkinnedStillUrl(url: string, hue: number): string | null {
   const key = `${hue}|${url}`;
   const [resolved, setResolved] = useState<{ key: string; src: string } | null>(() => {
     const hit = peekSkinnedUrl(url, hue, "still");
@@ -143,8 +157,8 @@ function SkinnedStill({ url, hue, size }: { url: string; hue: number; size: numb
 }
 
 /** The still image: a plain `<img>` for `natural`, the recoloured copy for any other skin. */
-function StillImage({ look, size }: { look: BotLook; size: number }) {
-  const url = botStillUrl(look.animal, size);
+function StillImage({ look, size }: { look: BotAvatarLook; size: number }) {
+  const url = botStillUrl(look.animal, size, typeof window === "undefined" ? 1 : window.devicePixelRatio);
   const hue = botSkinHue(look.skin);
   if (hue === 0) return <img className="bot-av-still" src={url} width={size} height={size} alt="" draggable={false} decoding="async" />;
   return <SkinnedStill url={url} hue={hue} size={size} />;
@@ -183,10 +197,33 @@ type Active = {
   /** The one-shot request this plays, or null for a loop. */
   oneShotId: number | null;
   sheet: BotSheet | null;
+  /** The unskinned source sheet URL, kept for cache invalidation on a blob decode retry. */
+  sourceUrl: string | null;
+  animal: BotAvatarAnimal;
+  skinHue: number;
+  tier: ReturnType<typeof botSheetTierFor>;
   /** The sheet is decoded and its keyframes are applied. */
   running: boolean;
   delayMs: number;
 };
+
+function isImageEncodingError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const name = (error as { name?: unknown }).name;
+  const message = (error as { message?: unknown }).message;
+  return name === "EncodingError"
+    || (typeof message === "string" && /source image cannot be decoded/i.test(message));
+}
+
+/**
+ * Stale hashed `/assets/*.webp` sheets or chunks after a Web deploy reject
+ * `image.decode()` with `EncodingError` or a chunk-load error; resting on the
+ * still image is the expected fallback rather than a Sentry error.
+ */
+function shouldReportBotAvatarError(error: unknown): boolean {
+  if (isWebClientMode() && (isChunkLoadFailure(error) || isImageEncodingError(error))) return false;
+  return true;
+}
 
 type Gate = "unknown" | "yes" | "no";
 
@@ -208,17 +245,18 @@ function BotAvatarLive({
 }: BotAvatarProps) {
   const rootRef = useRef<HTMLSpanElement | null>(null);
   const sheetRef = useRef<HTMLImageElement | null>(null);
-  const tier = botSheetTierFor(size, typeof window === "undefined" ? 1 : window.devicePixelRatio);
+  const tier = botSheetTierFor(size, typeof window === "undefined" ? 1 : window.devicePixelRatio, look.animal);
   const skinHue = botSkinHue(look.skin);
 
   /* ── What is asked for ── */
 
-  const [oneShot, setOneShot] = useState<{ clip: BotClip; id: number } | null>(null);
+  /** `now`: somebody asked for it, so it does not wait for a loop to end. */
+  const [oneShot, setOneShot] = useState<{ clip: BotClip; id: number; now: boolean } | null>(null);
   const oneShotRef = useRef(oneShot);
   oneShotRef.current = oneShot;
-  const playOnce = useCallback((clip: BotClip) => {
+  const playOnce = useCallback((clip: BotClip, now = false) => {
     if (botMotionReduced()) return;
-    setOneShot({ clip, id: nextPlaybackId++ });
+    setOneShot({ clip, id: nextPlaybackId++, now });
   }, []);
 
   const lastTriggerRef = useRef<{ state: BotAvatarState; playKey: unknown } | null>(null);
@@ -227,7 +265,7 @@ function BotAvatarLive({
     lastTriggerRef.current = { state, playKey };
     if (!isBotOneShotClip(state)) return;
     if (previous && previous.state === state && previous.playKey === playKey) return;
-    playOnce(state);
+    playOnce(state, previous != null && previous.playKey !== playKey);
   }, [state, playKey, playOnce]);
 
   const [entering, setEntering] = useState(() => entrance === "birth" && !botMotionReduced());
@@ -292,7 +330,8 @@ function BotAvatarLive({
   const canSee = granted && gate === "yes";
   const desired: BotClip | null = canSee ? wanted : null;
   const desiredOneShotId = desired && oneShot?.clip === desired ? oneShot.id : null;
-  const desiredKey = desired ? `${desired}:${desiredOneShotId ?? "loop"}` : null;
+  const desiredNow = desiredOneShotId != null && oneShot?.now === true;
+  const desiredKey = desired ? `${desired}:${desiredOneShotId ?? "loop"}:${look.animal}:${skinHue}:${tier}` : null;
 
   /* ── What plays ── */
 
@@ -301,60 +340,97 @@ function BotAvatarLive({
     const current = activeRef.current;
     const start = () => {
       activeKeyRef.current = desiredKey;
-      setActive(desired ? { id: nextPlaybackId++, clip: desired, oneShotId: desiredOneShotId, sheet: null, running: false, delayMs: 0 } : null);
+      setActive(desired
+        ? {
+            id: nextPlaybackId++,
+            clip: desired,
+            oneShotId: desiredOneShotId,
+            sheet: null,
+            sourceUrl: null,
+            animal: look.animal,
+            skinHue,
+            tier,
+            running: false,
+            delayMs: 0,
+          }
+        : null);
     };
     if (activeKeyRef.current === desiredKey) return undefined;
     // Nothing playing, or it may no longer be seen (off screen, hidden,
-    // reduced motion, another avatar's turn): change at once.
-    if (!current || !canSee) {
+    // reduced motion, another avatar's turn), or the look itself changed:
+    // switch at once so a skin/animal change never waits on the old sheet.
+    const lookChanged = current != null && (current.animal !== look.animal || current.skinHue !== skinHue || current.tier !== tier);
+    if (!current || !canSee || lookChanged) {
       start();
       return undefined;
     }
     // A one-shot always finishes; its animationend hands over.
     if (!isBotLoopClip(current.clip)) return undefined;
     // A loop hands over on its next frame 0, so the face never jumps.
-    if (!current.running || !current.sheet) {
+    if (desiredNow || !current.running || !current.sheet) {
       start();
       return undefined;
     }
     const wait = botLoopMsToFrameZero(sheetRef.current?.getAnimations()[0], current.sheet.durationMs);
     const timer = window.setTimeout(start, Math.max(0, wait));
     return () => window.clearTimeout(timer);
-  }, [canSee, desired, desiredKey, desiredOneShotId, active]);
+  }, [canSee, desired, desiredKey, desiredNow, desiredOneShotId, look.animal, skinHue, tier, active]);
 
   // Load the sheet for what plays (the URL table chunk on the first playback).
   const activeId = active?.id ?? null;
   const activeClip = active?.clip ?? null;
+  const activeAnimal = active?.animal ?? look.animal;
+  const activeSkinHue = active?.skinHue ?? skinHue;
+  const activeTier = active?.tier ?? tier;
+  const [sheetRetryNonce, setSheetRetryNonce] = useState(0);
+  const retriedPlaybackIdRef = useRef<number | null>(null);
   useEffect(() => {
     if (activeId == null || !activeClip) return undefined;
     let cancelled = false;
-    loadBotSheet(look.animal, activeClip, tier)
+    let releaseRetainedUrl: (() => void) | null = null;
+    loadBotSheet(activeAnimal, activeClip, activeTier)
       .then(async (sheet) => {
         if (cancelled) return;
         if (!sheet) throw new Error("missing sheet");
         // A skin plays its own recoloured sheet, made the first time it plays
         // in this window; a failed recolour plays nothing (never the wrong colours).
-        const url = skinHue === 0 ? sheet.url : await loadSkinnedUrl(sheet.url, skinHue, "sheet");
+        const url = activeSkinHue === 0 ? sheet.url : await loadSkinnedUrl(sheet.url, activeSkinHue, "sheet");
         if (cancelled) return;
-        setActive((current) => (current && current.id === activeId ? { ...current, sheet: { ...sheet, url } } : current));
+        releaseRetainedUrl = retainSkinnedSheetUrl(url);
+        setActive((current) => (current && current.id === activeId
+          ? { ...current, sheet: { ...sheet, url }, sourceUrl: sheet.url, running: false, delayMs: 0 }
+          : current));
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (cancelled) return;
-        activeKeyRef.current = null;
+        // Keep `activeKeyRef.current` set to the failed key so a loop clip does not
+        // re-trigger an infinite retry loop until state, look, or visibility changes.
+        if (shouldReportBotAvatarError(error)) {
+          captureError(error, { tags: { area: "bot-avatar", action: "sheet-load", animal: activeAnimal, clip: activeClip, tier: String(activeTier) }, fingerprint: ["bot-avatar", "sheet-load"], handled: true });
+        } else {
+          console.warn("[BotAvatar] falling back to still after expected sheet load failure", error);
+        }
         setActive((current) => (current && current.id === activeId ? null : current));
         setOneShot(null);
       });
     return () => {
       cancelled = true;
+      releaseRetainedUrl?.();
+      releaseRetainedUrl = null;
     };
-  }, [activeId, activeClip, look.animal, skinHue, tier]);
+  }, [activeId, activeClip, activeAnimal, activeSkinHue, activeTier, sheetRetryNonce]);
 
   // Decode before it shows: the keyframes go on only once the image is ready.
+  // Keyed strictly on `[sheetUrl, activeId]` so look/skin changes mint a fresh
+  // `activeId` with `sheet: null` instead of synchronously re-decoding an old sheet.
   const sheetUrl = active?.sheet?.url ?? null;
   useLayoutEffect(() => {
     const image = sheetRef.current;
-    if (!image || !sheetUrl || activeId == null) return undefined;
+    const snapshot = activeRef.current;
+    if (!image || !sheetUrl || activeId == null || !snapshot || snapshot.id !== activeId) return undefined;
     let cancelled = false;
+    // Restore `src` if a prior Suspense re-suspend or cleanup cleared it.
+    if (image.getAttribute("src") !== sheetUrl) image.setAttribute("src", sheetUrl);
     image
       .decode()
       .then(() => {
@@ -364,10 +440,34 @@ function BotAvatarLive({
           return { ...current, running: true, delayMs: current.sheet.loop ? botLoopDelayMs(current.sheet.durationMs) : 0 };
         });
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (cancelled) return;
-        activeKeyRef.current = null;
+        // If a recoloured `blob:` sheet failed to decode, drop its cache entry
+        // and regenerate it once cleanly before falling back to the still.
+        if (
+          sheetUrl.startsWith("blob:")
+          && snapshot.sourceUrl
+          && snapshot.skinHue !== 0
+          && isImageEncodingError(error)
+          && retriedPlaybackIdRef.current !== activeId
+        ) {
+          retriedPlaybackIdRef.current = activeId;
+          invalidateSkinnedSheetUrl(snapshot.sourceUrl, snapshot.skinHue, sheetUrl);
+          setActive((current) => (current && current.id === activeId
+            ? { ...current, sheet: null, running: false, delayMs: 0 }
+            : current));
+          setSheetRetryNonce((nonce) => nonce + 1);
+          return;
+        }
+        // Keep `activeKeyRef.current` set so a failed decode does not spin in a loop,
+        // and clear any failed one-shot so the avatar can resume normal animation / hovers.
+        if (shouldReportBotAvatarError(error)) {
+          captureError(error, { tags: { area: "bot-avatar", action: "sheet-decode", animal: snapshot.animal, clip: snapshot.clip, tier: String(snapshot.tier) }, fingerprint: ["bot-avatar", "sheet-decode"], handled: true });
+        } else {
+          console.warn("[BotAvatar] falling back to still after expected sheet decode failure", error);
+        }
         setActive((current) => (current && current.id === activeId ? null : current));
+        setOneShot(null);
       });
     return () => {
       cancelled = true;
@@ -416,7 +516,7 @@ function BotAvatarLive({
 
   const onPointerEnter = hoverPlays
     ? () => {
-      if (!oneShotRef.current && !offline && !exiting) playOnce("signature");
+      if (!oneShotRef.current && !offline && !exiting) playOnce("signature", true);
     }
     : undefined;
 
@@ -443,6 +543,7 @@ function BotAvatarLive({
         {sheet ? (
           <span className="bot-av-window">
             <img
+              key={sheet.url}
               ref={sheetRef}
               className="bot-av-sheet"
               src={sheet.url}

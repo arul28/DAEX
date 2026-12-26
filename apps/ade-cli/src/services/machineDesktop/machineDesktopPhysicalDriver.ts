@@ -1,6 +1,6 @@
 /**
- * One process of the Mac helper's physical-screen mode
- * (`ade-desktop-driver --physical-screen`, `PhysicalScreenMode.swift`).
+ * One process of the desktop helper's physical-screen mode
+ * (`ade-desktop-driver --physical-screen`, `PhysicalScreenMode.swift` or `physical.cpp`).
  *
  * Separate from the lane screens' driver client on purpose: another process,
  * another op list, no restart. When this process ends, sharing has ended. The
@@ -12,8 +12,8 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Readable } from "node:stream";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
-import { resolveMacDesktopDriverBinary } from "../../../../desktop/src/main/services/native/nativeHelperPaths";
-import { physicalConsentPath } from "./machineDesktopPhysicalConsent";
+import { physicalDriverBinary } from "../../../../desktop/src/main/services/shared/shareScreen";
+import { physicalConsentPath, rememberPhysicalConsent } from "./machineDesktopPhysicalConsent";
 
 const REQUEST_TIMEOUT_MS = 20_000;
 /** How long a closed helper may take to lift buttons and leave before it is killed. */
@@ -31,6 +31,10 @@ export class PhysicalDriverError extends Error {
 export type PhysicalDriverEvent = { event: string } & Record<string, unknown>;
 
 export type PhysicalDriver = {
+  /** Startup snapshot only. Query physical.hello again on an existing session. */
+  initialHello?: Record<string, unknown>;
+  canSetCursor?: boolean;
+  liveDrag?: boolean;
   request(op: string, fields?: Record<string, unknown>): Promise<Record<string, unknown>>;
   onEvent(listener: (event: PhysicalDriverEvent) => void): void;
   onExit(listener: () => void): void;
@@ -68,20 +72,15 @@ function ownCopy(source: string, adeDir: string): string {
   return target;
 }
 
-/** The helper, or null when this computer has none that can share its screen. */
-export function physicalDriverBinary(platform: NodeJS.Platform = process.platform): string | null {
-  if (platform !== "darwin") return null;
-  const binary = resolveMacDesktopDriverBinary({ platform });
-  return binary && fs.existsSync(binary) ? binary : null;
-}
-
+/** Start the native screen helper only after preserving the local sharing decision. */
 export async function startPhysicalDriver(env: PhysicalDriverEnv): Promise<PhysicalDriver> {
   const source = physicalDriverBinary();
   if (!source) throw new PhysicalDriverError("unsupported", "This computer has no screen sharing helper.");
+  rememberPhysicalConsent(env.adeDir);
   const child = spawn(
-    ownCopy(source, env.adeDir),
+    process.platform === "win32" ? source : ownCopy(source, env.adeDir),
     ["--physical-screen", "--consent-file", physicalConsentPath(env.adeDir)],
-    { stdio: ["pipe", "pipe", "pipe", "pipe"] },
+    { stdio: ["pipe", "pipe", "pipe", "pipe"], windowsHide: true },
   );
   const pending = new Map<string, { resolve: (value: Record<string, unknown>) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
   const events: Array<(event: PhysicalDriverEvent) => void> = [];
@@ -182,11 +181,14 @@ export async function startPhysicalDriver(env: PhysicalDriverEnv): Promise<Physi
     // A helper from before this mode ignores the flag and would answer as the
     // lane driver: it does not know this op, so it is closed, not used.
     const hello = await driver.request("physical.hello");
+    driver.canSetCursor = hello.canSetCursor === true;
+    driver.liveDrag = hello.liveDrag === true;
     if (hello.protocol !== 1) throw new PhysicalDriverError("unknown_op", "protocol");
+    driver.initialHello = hello;
   } catch (error) {
     await driver.close();
     if (error instanceof PhysicalDriverError && error.code === "unknown_op") {
-      throw new PhysicalDriverError("unsupported", "This version of the Mac helper cannot share the screen. Update DAEX on this computer.");
+      throw new PhysicalDriverError("unsupported", "This version of the desktop helper cannot share the screen. Update DAEX on this computer.");
     }
     throw error;
   }

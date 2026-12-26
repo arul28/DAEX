@@ -1,0 +1,386 @@
+/*
+ * DAEX Upstream: the page, and the issues beside each other.
+ *
+ * The dashboard on Upstream's own picture. Its widgets are the Home page's
+ * (card head, rows, contributions chart), and the issue list, the viewer and
+ * the pickers are DAEX's too; each brings its own look. The page is a
+ * container, so it lays itself out by the room beside the sidebar.
+ */
+
+.up-root { --otter: #ff9d4d; position: relative; height: 100%; min-height: 0; color: var(--color-fg); --ade-chat-scene-canvas: transparent; }
+.up-frame { position: relative; height: 100%; container: up / size; overflow-y: auto; overflow-x: hidden; }
+
+.up-home, .up-page { box-sizing: border-box; width: 100%; max-width: 1280px; margin: 0 auto; }
+.up-page { display: flex; flex-direction: column; height: 100%; gap: 10px; padding: 20px 24px 28px; }
+.up-home {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(300px, 360px);
+  grid-template-rows: minmax(162px, auto) 308px;
+  grid-template-areas: "start merged" "chart working";
+  align-content: center;
+  gap: 16px;
+  position: relative;
+  min-height: 100%;
+  max-width: 1180px;
+  padding: 64px 40px 40px;
+}
+
+/* ---- words on the picture ---- */
+
+/* The picture is always this one, a dark valley, so what lies on it is light in every theme. */
+.up-root > .ade-scene-layer .ade-scene-veil {
+  background:
+    linear-gradient(to bottom, color-mix(in srgb, var(--color-bg) 55%, transparent) 0, transparent 120px),
+    linear-gradient(to bottom, transparent 30%, rgb(4 11 15 / 42%)),
+    radial-gradient(70% 60% at 12% 18%, rgb(4 11 15 / 38%), transparent);
+}
+html[data-theme="light"] .up-root > .ade-scene-layer .ade-scene-veil {
+  background: radial-gradient(80% 70% at 12% 14%, rgb(4 11 15 / 46%), transparent), rgb(4 11 15 / 10%);
+}
+/* A talk on the picture: the otter says one thing, and the buttons are the person's answers. The otter
+   is the one warm thing in a cold valley, so the first answer has its colour. The words are the
+   title of the page, in a bubble as Messages draws one. Things move once, when they arrive. */
+.up-hero { grid-area: start; display: flex; align-items: flex-end; gap: 18px; min-width: 0; padding-bottom: 4px; }
+/* The picture of the face has room around it for its moves. */
+.up-otter { position: relative; flex: none; margin: -24px 0 -18px -22px; padding: 0; border: 0; background: none; cursor: pointer; animation: up-otter-in 620ms cubic-bezier(0.22, 1.4, 0.36, 1) both; }
+.up-otter > .bot-av { transition: scale 220ms cubic-bezier(0.22, 1.6, 0.36, 1); }
+.up-otter:active > .bot-av { scale: 1.05 0.93; transition-duration: 60ms; }
+/* A shadow drawn once: a filter would be computed again for each move of the face. */
+.up-otter::before { content: ""; position: absolute; inset: 34% -14% -16%; background: radial-gradient(50% 50% at 50% 50%, rgb(2 8 11 / 62%), transparent); pointer-events: none; }
+.up-otter > * { position: relative; }
+.up-otter > .up-confetti { position: absolute; }
+.up-talk { display: flex; flex-direction: column; align-items: flex-start; gap: 16px; min-width: 0; padding-bottom: 6px; }
+.up-says {
+  --bubble: #fbfdfc;
+  position: relative;
+  isolation: isolate;
+  box-sizing: border-box;
+  max-width: 100%;
+  display: flex;
+  align-items: center;
+  min-height: 72px;
+  margin: 0;
+  padding: 16px 28px 18px;
+  border-radius: 30px;
+  background: var(--bubble);
+  color: #0a1417;
+  font-size: clamp(22px, 2.9cqw, 34px);
+  font-weight: 650;
+  line-height: 1.14;
+  letter-spacing: -0.034em;
+  text-wrap: balance;
+  transform-origin: 0 100%;
+  box-shadow: 0 18px 40px rgb(2 8 11 / 34%);
+  animation: up-pop 480ms cubic-bezier(0.22, 1.5, 0.36, 1) both;
+}
+/* The tail Messages draws under the corner of a bubble. It runs under the whole curve, so no edge shows. */
+.up-tail { position: absolute; z-index: -1; bottom: 0; left: -8px; width: 40px; height: 27px; color: var(--bubble); }
+.up-dots { display: inline-flex; gap: 8px; padding: 0 4px; }
+.up-dots > i { width: 12px; height: 12px; border-radius: 50%; background: #7f8b8f; animation: up-dot 1s ease-in-out infinite; }
+.up-dots > i:nth-child(2) { animation-delay: 160ms; }
+.up-dots > i:nth-child(3) { animation-delay: 320ms; }
+.up-replies { display: flex; flex-wrap: wrap; gap: 10px; }
+.up-reply {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 48px;
+  padding: 0 22px;
+  border: 0;
+  border-radius: 24px;
+  background: var(--otter);
+  color: #221004;
+  font: inherit;
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.014em;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms ease, transform 120ms ease;
+}
+.up-reply:hover { background: #ffb06e; }
+.up-reply:active { transform: scale(0.97); }
+.up-reply[data-quiet] { background: rgb(8 17 21 / 62%); color: #f6f8f7; font-weight: 550; box-shadow: inset 0 0 0 1px rgb(246 248 247 / 20%); }
+.up-reply[data-quiet]:hover { background: rgb(8 17 21 / 82%); }
+.up-reply:disabled { opacity: 0.5; cursor: default; transform: none; }
+.up-reply:focus-visible { outline: 2px solid #f6f8f7; outline-offset: 2px; }
+.up-confetti { position: absolute; left: 50%; bottom: 55%; z-index: 1; pointer-events: none; }
+.up-confetti > i { position: absolute; width: 10px; height: 17px; border-radius: 3px; animation: up-confetti 2000ms cubic-bezier(0.12, 0.8, 0.3, 1) both; }
+.up-confetti > i:nth-child(3n) { width: 12px; height: 12px; border-radius: 50%; }
+@keyframes up-otter-in { from { transform: translateY(26px) scale(0.72); opacity: 0; } to { transform: none; opacity: 1; } }
+@keyframes up-pop { from { transform: scale(0.55); opacity: 0; } 55% { opacity: 1; } to { transform: none; opacity: 1; } }
+@keyframes up-dot { 0%, 60%, 100% { transform: none; opacity: 0.45; } 30% { transform: translateY(-5px); opacity: 1; } }
+@keyframes up-confetti {
+  from { transform: none; opacity: 1; }
+  60% { opacity: 1; }
+  to { transform: translate(var(--x), calc(var(--y) + 80px)) rotate(var(--turn)); opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .up-confetti { display: none; }
+  .up-otter, .up-says, .up-dots > i { animation: none; }
+}
+html[data-motion="reduced"] .up-confetti { display: none; }
+html[data-motion="reduced"] :is(.up-otter, .up-says, .up-dots > i) { animation: none; }
+
+/* ---- shared pieces ---- */
+
+.up-card { border-radius: 18px; }
+/* People read here: the picture is a hint of colour in the card, not a pattern behind the words. */
+.up-frame .up-card:has(> .ade-scene-frost) {
+  --scene-frost-tint: color-mix(in srgb, var(--color-bg) 84%, transparent);
+}
+/* The valley is dark: a light card needs more of its own ground, or it turns grey. */
+html[data-theme="light"] .up-frame .up-card:has(> .ade-scene-frost) { --scene-frost-tint: color-mix(in srgb, var(--color-bg) 93%, transparent); }
+
+.up-back { flex: none; align-self: flex-start; display: inline-flex; align-items: center; gap: 5px; height: 28px; margin-left: -4px; padding: 0 12px 0 8px; border-radius: 9px; background: rgb(8 17 21 / 52%); font-size: 13px; color: #f6f8f7; text-decoration: none; }
+.up-back:hover { background: rgb(8 17 21 / 74%); }
+.up-back:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--color-fg) 55%, transparent);
+  outline-offset: 1px;
+}
+
+.up-page-head { flex: none; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 10px; }
+.up-page-head-end, .up-home-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
+.up-add-link { margin: 0; padding: 0 12px 0 10px; }
+.up-home > .up-home-top { position: absolute; top: 20px; left: 40px; right: 40px; pointer-events: none; }
+.up-home > .up-home-top > * { pointer-events: auto; }
+
+/* ---- free Upstream cloud credits ---- */
+
+.up-credits-pill { margin: 0; padding: 0 10px; gap: 6px; border: 0; font: inherit; font-size: 12.5px; cursor: pointer; }
+.up-credits-pill[data-empty] { opacity: 0.8; }
+.up-credits-icon { flex: none; color: var(--otter); }
+.up-credits-pill[data-empty] .up-credits-icon { color: rgb(246 248 247 / 55%); }
+.up-credits-dock[data-empty] .up-credits-icon { color: var(--kit-text-3); }
+.up-credits-label { display: inline-flex; align-items: baseline; gap: 3px; white-space: nowrap; }
+.up-credits-label b { font-weight: 600; }
+.up-credits-of { opacity: 0.65; }
+.up-credits-bar { width: 32px; height: 4px; border-radius: 999px; background: rgb(255 255 255 / 18%); overflow: hidden; flex: none; }
+.up-credits-bar > span { display: block; height: 100%; border-radius: inherit; background: var(--otter); transition: width 180ms ease; }
+.up-credits-dock {
+  display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 10px;
+  border: 1px solid color-mix(in srgb, var(--otter) 26%, var(--kit-rule)); border-radius: 999px;
+  background: color-mix(in srgb, var(--otter) 10%, transparent);
+  color: var(--color-fg); font: inherit; font-size: 12px; cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.up-credits-dock:hover { background: color-mix(in srgb, var(--otter) 16%, transparent); border-color: color-mix(in srgb, var(--otter) 42%, var(--kit-rule)); }
+.up-credits-dock[data-empty] { border-color: var(--kit-rule); background: transparent; color: var(--kit-text-2); }
+.up-credits-dock:focus-visible { outline: 2px solid color-mix(in srgb, var(--color-fg) 55%, transparent); outline-offset: 1px; }
+.up-credits-popover {
+  --otter: #ff9d4d;
+  --otter-ink: #ff9d4d;
+  width: 300px; max-width: calc(100vw - 24px); padding: 14px 16px; border-radius: 14px;
+  border: 1px solid var(--work-popover-border, var(--kit-rule)); background: var(--work-popover-bg, var(--color-bg));
+  color: var(--color-fg); box-shadow: var(--work-popover-shadow);
+}
+html[data-theme="light"] .up-credits-popover { --otter-ink: #a9500e; }
+.up-credits-pop-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.up-credits-pop-title { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; }
+.up-credits-pop-badge {
+  padding: 2px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 600; letter-spacing: 0.02em;
+  background: color-mix(in srgb, var(--otter) 16%, transparent); color: var(--otter-ink);
+}
+.up-credits-pop-stat { display: flex; align-items: baseline; gap: 6px; margin-top: 10px; font-size: 12px; color: var(--kit-text-2); }
+.up-credits-pop-stat b { font-size: 24px; line-height: 1; font-weight: 650; letter-spacing: -0.03em; color: var(--color-fg); }
+.up-credits-pop-track { height: 6px; margin-top: 8px; border-radius: 999px; background: color-mix(in srgb, var(--color-fg) 10%, transparent); overflow: hidden; }
+.up-credits-pop-track > span { display: block; height: 100%; border-radius: inherit; background: var(--otter); transition: width 180ms ease; }
+.up-credits-pop-notes { margin: 12px 0 0; padding: 10px 0 0; border-top: 1px solid var(--kit-rule); list-style: none; display: flex; flex-direction: column; gap: 6px; font-size: 12px; line-height: 1.45; color: var(--kit-text-2); }
+.up-credits-pop-notes li { margin: 0; }
+
+/* ---- add your project: the website's form, in the app's colours ---- */
+
+.up-add { flex: 1 1 auto; min-height: 0; }
+.up-add-scroll { height: 100%; box-sizing: border-box; overflow-y: auto; padding: 32px 40px 24px; }
+.up-add-scroll > header { max-width: 440px; margin-bottom: 30px; }
+.up-add h1 { margin: 0; font-size: 26px; font-weight: 650; letter-spacing: -0.028em; line-height: 1.2; }
+.up-add-scroll > header p { margin: 6px 0 0; font-size: 15px; line-height: 1.5; color: var(--kit-text-2); text-wrap: balance; }
+.up-add {
+  --uj-ink: var(--color-fg); --uj-ink-2: var(--kit-text-2); --uj-line: color-mix(in srgb, var(--color-fg) 16%, transparent);
+  --uj-field: color-mix(in srgb, var(--color-fg) 6%, transparent); --uj-accent: var(--otter); --uj-on-accent: #221004;
+  --uj-bubble: #fbfdfc; --uj-on-bubble: #0a1417; --uj-unit: 15px; --uj-top: 0px;
+}
+html[data-theme="light"] .up-add { --uj-field: #fff; --uj-link: #a9500e; --uj-bubble: #17333a; --uj-on-bubble: #fff; }
+
+.up-avatar { flex: none; display: inline-grid; place-items: center; overflow: hidden; border-radius: 26%; background: color-mix(in srgb, var(--color-fg) 12%, transparent); color: var(--kit-text-2); font-weight: 600; line-height: 1; }
+.up-avatar img { width: 100%; height: 100%; object-fit: cover; }
+
+.up-loading { display: grid; place-items: center; height: 100%; font-size: 13px; color: #f6f8f7; text-shadow: 0 1px 2px rgb(2 8 11 / 45%); }
+.up-message { flex: 1 1 auto; display: grid; place-items: center; min-height: 100%; padding: 24px; box-sizing: border-box; }
+.up-message-body { display: flex; flex-direction: column; align-items: center; gap: 12px; max-width: 400px; padding: 34px 38px; text-align: center; }
+.up-message-body h1 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: -0.015em; }
+.up-message-body p { margin: 0; font-size: 14px; line-height: 1.5; color: var(--kit-text-2); }
+
+/* ---- the widgets ---- */
+
+.up-working { grid-area: working; }
+.up-merged { grid-area: merged; }
+.up-contributions { grid-area: chart; }
+
+.up-item { width: 100%; min-height: 46px; text-align: left; }
+/* The words beside a long line stay with its title. */
+.up-active { align-items: flex-start; padding-top: 8px; padding-bottom: 8px; }
+.up-active > .ade-welcome-item-glyph { height: 17px; }
+.up-active > .ade-welcome-item-state { line-height: 17px; }
+.up-said { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; margin-top: 3px; font-size: 12px; line-height: 1.45; color: var(--kit-text-2); text-wrap: pretty; }
+.up-pick .ade-welcome-item-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-height: 1.35; white-space: normal; text-wrap: pretty; }
+.up-note { flex: none; margin: 2px 8px 6px; font-size: 12.5px; line-height: 1.5; color: var(--kit-text-2); }
+.up-note b { font-weight: 550; color: var(--color-fg); }
+.up-note[data-below] { margin-top: 6px; padding-top: 10px; border-top: 1px solid var(--kit-rule); }
+.up-browse-all { flex: none; margin: 8px; }
+
+/* The number and who it is for, side by side. */
+.up-merged > .kit-card-body:has(> .up-total) { flex-direction: row; align-items: center; gap: 22px; }
+.up-total { flex: none; min-width: 92px; margin: 0; font-size: 12.5px; color: var(--kit-text-2); }
+.up-total b { display: block; margin-bottom: 8px; font-size: 52px; line-height: 0.9; font-weight: 600; letter-spacing: -0.04em; color: var(--color-fg); }
+.up-helped { flex: 1 1 0; min-width: 0; min-height: 86px; display: flex; flex-direction: column; justify-content: center; gap: 10px; margin: 0; padding: 0 0 0 22px; border-left: 1px solid var(--kit-rule); list-style: none; font-size: 12.5px; }
+.up-helped li { display: flex; align-items: center; gap: 10px; }
+.up-helped li > span:not(.up-avatar) { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.up-helped li > b { font-weight: 500; color: var(--kit-text-2); }
+.up-merged-none { flex: none; padding: 10px 14px 12px; font-size: 13px; color: var(--kit-text-2); }
+.up-merged-none b { font-weight: 600; color: var(--color-fg); }
+.up-merged-waiting-section { flex: none; border-top: 1px solid var(--kit-rule); }
+.up-merged-waiting-list { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; padding: 6px 6px 4px; }
+.up-merged-subhead { display: flex; align-items: center; gap: 6px; padding: 4px 8px 6px; font-size: 11px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--kit-text-3); }
+.up-merged-subcount { margin-left: auto; padding: 1px 6px; border-radius: 999px; font-size: 10.5px; font-weight: 550; background: color-mix(in srgb, var(--color-fg) 7%, transparent); color: var(--kit-text-2); }
+.up-waiting { flex: none; width: calc(100% - 12px); min-height: 38px; margin: 4px 6px 6px; padding: 0 10px; gap: 10px; font-size: 12.5px; text-align: left; color: var(--kit-text-2); }
+.up-waiting > span { flex: 1 1 auto; }
+.up-waiting b { font-weight: 550; color: var(--color-fg); }
+
+.up-chart-view { margin-left: auto; }
+.up-chart-foot { flex: none; }
+.up-chart-empty { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 10px; border-top: 1px solid var(--kit-rule); }
+.up-chart-empty p { margin: 0; font-size: 12.5px; line-height: 1.4; color: var(--kit-text-2); }
+.up-chart-empty b { font-weight: 550; color: var(--color-fg); }
+
+.up-nothing { gap: 14px; }
+.up-nothing p { max-width: 250px; margin: 0; font-size: 12.5px; line-height: 1.5; color: var(--kit-text-2); text-wrap: balance; }
+.up-nothing b { display: block; margin-bottom: 2px; font-size: 14px; font-weight: 600; letter-spacing: -0.01em; color: var(--color-fg); }
+
+/* ---- the issues: the list and the issue, as in the GitHub Issues pane ---- */
+
+.up-browse { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: minmax(280px, 340px) minmax(0, 1fr); }
+.up-browse-list { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--kit-rule); }
+.up-random { flex: 1 1 140px; height: 28px; }
+/* The list scrolls over the frost: each on a layer of its own, so a scroll does not draw the blur again. */
+.up-browse > .ade-scene-frost { will-change: transform; contain: strict; }
+.up-issues { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 0 6px; will-change: scroll-position; contain: strict; }
+.up-browse-issue { min-width: 0; min-height: 0; }
+/* The list is beside the issue: no way back to it is needed. */
+.up-browse-issue .kit-card-head-action { display: none; }
+.up-dock { flex-wrap: wrap; }
+.up-dock-notices { flex: 1 0 100%; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+/* A prompt box's tab, with no prompt box under it. */
+.up-dock-notices > .adec-tray { margin: 0; border: 1px solid color-mix(in srgb, currentColor 16%, transparent); border-radius: 12px; }
+.up-dock-github { order: 1; flex: 1 0 100%; margin: 0; font-size: 12px; line-height: 1.4; text-align: right; color: var(--kit-text-2); }
+.up-dock-actions { display: flex; align-items: center; gap: 2px; margin-left: auto; }
+.kit-input.up-message-edit { width: 100%; box-sizing: border-box; min-height: 340px; padding: 12px 14px; font-size: 13.5px; line-height: 1.55; }
+
+/* ---- a chat of a task: the tasks, and DAEX's chat with its tools ---- */
+
+.up-chat { height: 100%; display: grid; grid-template-columns: 300px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+.up-chat-list { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--kit-rule); background: var(--color-bg); }
+.up-chat-head { flex: none; display: flex; align-items: center; justify-content: space-between; box-sizing: border-box; height: var(--ade-work-chrome-rail-h); padding: 0 8px; border-bottom: 1px solid var(--ade-work-chrome-rail-border); }
+.up-chat-head .up-back { align-self: center; margin: 0; background: none; color: var(--color-fg); font-weight: 600; }
+.up-chat-head .up-back:hover { background: var(--kit-hover); }
+/* The tasks end where the valley starts: no card lies on the picture. */
+.up-chat-tasks { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 4px; overflow-y: auto; padding: 8px 8px 20px; mask-image: linear-gradient(to bottom, #000 calc(100% - 20px), transparent); }
+/* The whole card opens the chat; the two numbers on it are links of their own. No left accent stripe here. */
+.up-chat-tasks > .activity-card { flex: none; }
+.up-chat-tasks > .activity-card::before { display: none; }
+.up-chat-tasks > .activity-card[data-selected="true"] {
+  background: color-mix(in srgb, var(--color-fg) 8%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-fg) 10%, transparent);
+}
+.up-task-open { position: absolute; inset: 0; border: 0; border-radius: 8px; background: none; cursor: pointer; }
+.up-task-open:focus-visible { outline: none; box-shadow: 0 0 0 1px color-mix(in srgb, var(--tone-color) 55%, transparent); }
+.up-task-lines { position: relative; pointer-events: none; }
+.up-task-lines [role="link"], .up-task-lines [role="button"] { pointer-events: auto; }
+.up-task-lines :is([role="link"], [role="button"]):focus-visible { outline: 2px solid color-mix(in srgb, var(--color-fg) 55%, transparent); outline-offset: 1px; }
+.up-chat-shelf {
+  flex: none; display: flex; align-items: center; gap: 6px; width: 100%; height: 26px;
+  margin-top: 10px; padding: 0 6px; border: 0; border-radius: 7px; background: none;
+  color: var(--kit-text-3); font: inherit; text-align: left; cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.up-chat-shelf:first-child { margin-top: 2px; }
+.up-chat-shelf:hover { background: color-mix(in srgb, var(--color-fg) 4.5%, transparent); color: var(--kit-text-2); }
+.up-chat-shelf:focus-visible { outline: 2px solid color-mix(in srgb, var(--color-fg) 55%, transparent); outline-offset: -2px; }
+.up-chat-shelf-caret { flex: none; opacity: 0.7; transition: transform 150ms ease-out; }
+.up-chat-shelf[aria-expanded="true"] > .up-chat-shelf-caret { transform: rotate(90deg); }
+.up-chat-shelf-name { flex: none; font-size: 10.5px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; }
+.up-chat-shelf-rule { flex: 1 1 auto; height: 1px; background: var(--kit-rule); opacity: 0.65; }
+.up-chat-shelf-count {
+  flex: none; padding: 1px 6px; border-radius: 999px; font-size: 10.5px; font-weight: 550; line-height: 1.3;
+  background: color-mix(in srgb, var(--color-fg) 6%, transparent); color: var(--kit-text-2);
+}
+.up-chat-valley { position: relative; isolation: isolate; flex: none; box-sizing: border-box; height: clamp(150px, 30%, 280px); display: flex; align-items: flex-end; gap: 12px; padding: 0 16px 20px; }
+.up-chat-valley > img { position: absolute; z-index: -1; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: 92% 20%; mask-image: linear-gradient(to bottom, transparent, #000 52%); pointer-events: none; }
+.up-chat-valley > .bot-av { margin: 0 -4px -17px -10px; }
+.up-chat-valley .up-reply { flex: 1 1 auto; justify-content: center; height: 42px; padding: 0 16px; font-size: 14.5px; }
+/* The chat has its own ground, as in Work: the picture belongs to the list. */
+.up-chat-main { --ade-chat-scene-canvas: var(--chat-canvas-bg); position: relative; min-width: 0; min-height: 0; background: var(--chat-canvas-bg); }
+.up-root .up-chat-main .ade-chat-timeline-pane { background: var(--chat-canvas-bg); }
+.up-chat-wait { height: 100%; display: flex; align-items: center; justify-content: center; gap: 10px; font-size: 13px; color: var(--kit-text-2); }
+.up-chat-wait p { max-width: 340px; margin: 0; line-height: 1.5; text-align: center; text-wrap: balance; }
+.up-chat-wait b { display: block; font-weight: 600; color: var(--color-fg); }
+.up-chat-wait[role="alert"] { flex-direction: column; }
+
+/* ---- less room ---- */
+
+@container up (max-width: 980px) {
+  .up-chat { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .up-chat-list { border-right: 0; }
+  .up-chat-tasks, .up-chat-valley { display: none; }
+}
+
+@container up (max-width: 780px) {
+  .up-browse { grid-template-columns: minmax(0, 1fr); }
+  .up-browse-list { border-right: 0; }
+  .up-browse-issue .kit-card-head-action { display: inline-flex; }
+  .up-page[data-issue] .up-browse-list, .up-page:not([data-issue]) .up-browse-issue { display: none; }
+}
+@container up (min-width: 861px) and (max-width: 1080px) {
+  .up-otter { zoom: 0.76; }
+  .up-reply { height: 44px; padding: 0 16px; font-size: 15px; }
+}
+@container up (max-width: 860px) {
+  .up-home {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-rows: auto minmax(248px, auto) 340px;
+    grid-template-areas: "start start" "merged working" "chart chart";
+    padding: 60px 24px 36px;
+  }
+  .up-home > .up-home-top { left: 24px; right: 24px; }
+  .up-hero { padding: 24px 0 14px; }
+}
+@container up (max-width: 600px) {
+  .up-home {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: none;
+    grid-template-areas: "start" "working" "merged" "chart";
+    grid-auto-rows: auto;
+    padding: 56px 14px 28px;
+  }
+  .up-home > .up-home-top { top: 14px; left: 14px; right: 14px; }
+  .up-page { padding-left: 14px; padding-right: 14px; }
+  .up-add-scroll { padding: 24px 18px 28px; }
+  .up-hero { gap: 14px; }
+  .up-otter { zoom: 0.6; }
+  .up-says { min-height: 56px; padding: 12px 20px 13px; border-radius: 24px; }
+  .up-replies { gap: 8px; }
+  .up-reply { height: 44px; padding: 0 16px; font-size: 15px; }
+  .up-working { height: 290px; }
+  .up-merged { min-height: 230px; }
+  .up-contributions { height: 320px; }
+}
+@container up (max-width: 480px) {
+  .up-credits-bar, .up-credits-of { display: none; }
+}
+/* The frost has only one window of picture, so on a page that scrolls the cards are almost solid. */
+@container up (max-width: 640px) or (max-height: 640px) {
+  .up-frame .up-card:has(> .ade-scene-frost) {
+    --scene-frost-tint: color-mix(in srgb, var(--color-bg) 96%, transparent);
+  }
+  .up-card > .ade-scene-frost > .ade-scene-frost-blur { display: none; }
+}

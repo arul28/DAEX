@@ -512,7 +512,7 @@ export function DraftMachinePicker({
             {connectRowsAt === machines.length ? renderConnectRows() : null}
           </DropdownMenu.RadioGroup>
           {showSettingsFooter ? (
-            <MenuSettingsFooter variant="dropdown" entryId="account.computers" label="Manage computers…" />
+            <MenuSettingsFooter variant="dropdown" entryId="machines.list" label="Manage computers…" />
           ) : null}
         </DropdownMenu.Content>
       </DropdownMenu.Portal>

@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 
 struct SettingsPinSheet: View {
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   @Environment(\.dismiss) private var dismiss
 
   let preset: PinPreset
@@ -194,7 +195,8 @@ struct SettingsPinSheet: View {
 
   private func digit(at index: Int) -> String {
     let chars = Array(pin)
-    return index < chars.count ? String(chars[index]) : ""
+    guard index < chars.count else { return "" }
+    return streamerMode ? "•" : String(chars[index])
   }
 
   private func appendDigit(_ digit: String) {

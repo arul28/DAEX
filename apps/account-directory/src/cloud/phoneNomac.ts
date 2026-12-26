@@ -12,7 +12,7 @@
 import { CLOUD_PHONE_IDLE_SECONDS } from "../../../desktop/src/shared/cloudPhone";
 import type { CloudEnv } from "./store";
 import { CLOUD_PHONE_DEFAULT_SLOT, CLOUD_PHONE_SLOT_PATTERN, withoutPhoneProviderNames, type CloudPhoneNomacTunnelAccess } from "./contract";
-import { sha256Hex } from "../sinkUtils";
+import { constantTimeEqual, sha256Hex, toHex } from "../../../worker-common/src/crypto";
 import { fail } from "./http";
 import { cachedHmacSha256Key } from "./seal";
 import { reportCloudFailure } from "./store";
@@ -337,8 +337,6 @@ export async function nomacViewLink(
   return { ok: true, url: signs ? `${url}#visitor=${await signNomacVisitor(signs.secret, sessionId, signs.visitor, now)}` : url, expiresAt };
 }
 
-const hexOf = (bytes: ArrayBuffer): string => [...new Uint8Array(bytes)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-
 /** `nomac-signature: t=<unix>,v1=<hex HMAC-SHA256 of "t.body">`, fresh and matching, compared in constant time. */
 export async function nomacSignatureValid(secret: string, header: string | null, raw: string, now: number): Promise<boolean> {
   if (!header) return false;
@@ -350,10 +348,8 @@ export async function nomacSignatureValid(secret: string, header: string | null,
   const given = parts.get("v1") ?? "";
   if (!Number.isFinite(t) || Math.abs(now / 1000 - t) > WEBHOOK_TOLERANCE_SECONDS || !/^[0-9a-f]{64}$/i.test(given)) return false;
   const key = await cachedHmacSha256Key(secret);
-  const expected = hexOf(await crypto.subtle.sign("HMAC", key, nomacEncoder.encode(`${parts.get("t")}.${raw}`)));
-  let diff = 0;
-  for (let index = 0; index < expected.length; index += 1) diff |= expected.charCodeAt(index) ^ given.toLowerCase().charCodeAt(index);
-  return diff === 0;
+  const expected = toHex(await crypto.subtle.sign("HMAC", key, nomacEncoder.encode(`${parts.get("t")}.${raw}`)));
+  return constantTimeEqual(expected, given.toLowerCase());
 }
 
 /**

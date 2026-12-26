@@ -14,6 +14,8 @@ import type {
   AndroidSdkStatus,
 } from "../../../shared/types/androidEmulator";
 import { androidCliArgs, androidCliDownloadUrl, androidCliInstallPath, locateAndroidCli, readAndroidCliVersion } from "./androidCli";
+import { errorCodeOf } from "../shared/layers/layerFileIo";
+import { releaseLockFile, tryClaimLockFile, type LockFileClaim } from "../shared/lockFile";
 import { getErrorMessage } from "../shared/utils";
 import { AndroidEmulatorFailure } from "./androidEmulatorErrors";
 import {
@@ -54,8 +56,6 @@ const STAGING_DIR = ".ade-staging";
 const LOCK_FILE = ".ade-install.lock";
 /** DAEX's record of accepted licenses, inside the SDK root it installed (a fixed name the SDK keeps; not the project data folder). */
 const CONSENT_FILE = path.join(".ade", "license-consents.json");
-/** A lock older than this whose process is gone is stale. */
-const LOCK_STALE_MS = 6 * 60 * 60_000;
 const DOWNLOAD_ATTEMPTS = 4;
 const PROGRESS_INTERVAL_MS = 250;
 
@@ -579,7 +579,7 @@ class AndroidSdkInstaller {
             // Not empty, or not there.
           }
         }
-        lock.release();
+        releaseLockFile(lock);
         this.job = null;
         try {
           args.onFinished(this.state);
@@ -622,54 +622,19 @@ export function androidSdkInstaller(): AndroidSdkInstaller {
 
 /* ---------- lock ---------- */
 
-function pidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
-
 /**
- * `<sdk>/.ade-install.lock` holds the pid of the process that installs. A
- * second ADE process on the machine (the desktop's own runtime, another
- * brain) is refused while that pid lives.
+ * Takes `<sdk>/.ade-install.lock` for the whole install. A second ADE process
+ * on the machine (the desktop's own runtime, another brain) is refused while
+ * this one runs.
  */
-function acquireInstallLock(sdkRoot: string): { release(): void } {
+function acquireInstallLock(sdkRoot: string): LockFileClaim {
   fs.mkdirSync(sdkRoot, { recursive: true });
-  const lockPath = path.join(sdkRoot, LOCK_FILE);
-  const body = JSON.stringify({ pid: process.pid, at: new Date().toISOString() });
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      fs.writeFileSync(lockPath, body, { flag: "wx" });
-      return {
-        release() {
-          try {
-            const held = JSON.parse(fs.readFileSync(lockPath, "utf8")) as { pid?: number };
-            if (held.pid === process.pid) fs.rmSync(lockPath, { force: true });
-          } catch {
-            // Already gone.
-          }
-        },
-      };
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      let held: { pid?: number; at?: string } = {};
-      try {
-        held = JSON.parse(fs.readFileSync(lockPath, "utf8")) as typeof held;
-      } catch {
-        // Unreadable lock: treat as stale.
-      }
-      const age = held.at ? Date.now() - Date.parse(held.at) : Number.POSITIVE_INFINITY;
-      if (held.pid && held.pid !== process.pid && pidAlive(held.pid) && age < LOCK_STALE_MS) {
-        throw new AndroidEmulatorFailure("ANDROID_SDK_INSTALL_BUSY", `Another ${BRAND.NAME} process (pid ${held.pid}) installs into ${sdkRoot}.`);
-      }
-      fs.rmSync(lockPath, { force: true });
-    }
-  }
-  throw new AndroidEmulatorFailure("ANDROID_SDK_INSTALL_BUSY", `${BRAND.NAME} could not lock ${sdkRoot} for the install.`);
+  // EPERM and EACCES are not "held": a folder that Windows refuses must show its own error.
+  const isHeld = (error: unknown): boolean =>
+    errorCodeOf(error) === "EEXIST" || (process.platform === "win32" && errorCodeOf(error) === "EBUSY");
+  const attempt = tryClaimLockFile(path.join(sdkRoot, LOCK_FILE), isHeld);
+  if (!("heldError" in attempt)) return attempt;
+  throw new AndroidEmulatorFailure("ANDROID_SDK_INSTALL_BUSY", `Another ${BRAND.NAME} process installs into ${sdkRoot}.`);
 }
 
 /* ---------- download ---------- */
@@ -722,18 +687,19 @@ async function downloadVerified(args: {
           continue;
         }
         if (!response.ok || !response.body) throw new Error(`the server answered ${response.status}`);
-        const sink = fs.createWriteStream(part, { flags: have > 0 ? "a" : "w" });
+        // A write that fails (a full disk) throws here, and the next attempt goes on from what is there.
+        const file = await fs.promises.open(part, have > 0 ? "a" : "w");
         let done = have;
         try {
           for await (const chunk of Readable.fromWeb(response.body as WebReadableStream<Uint8Array>, { signal: args.signal })) {
             const buffer = chunk as Buffer;
             hash.update(buffer);
             done += buffer.length;
-            if (!sink.write(buffer)) await new Promise<void>((resolve) => sink.once("drain", resolve));
+            await file.appendFile(buffer);
             args.onProgress(done, args.size || done);
           }
         } finally {
-          await new Promise<void>((resolve) => sink.end(resolve));
+          await file.close();
         }
       }
       const digest = hash.digest("hex");

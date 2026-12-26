@@ -136,7 +136,7 @@ let hubStatusBandMinimumWidth: CGFloat = 180
 
 // MARK: - Sharing action pill
 
-/// A Liquid Glass pill at the top of the Hub's list, only while lane sharing
+/// A Liquid Glass pill under the Hub's list, only while lane sharing
 /// needs this person: an invite to accept, or someone asking to join one of
 /// their lanes. Never for a request they sent themselves; nothing at all when
 /// quiet. "Harris invited you to Finance", "1 invite and 1 request",
@@ -182,7 +182,7 @@ struct HubSharingActionPill: View {
         .buttonStyle(.plain)
         .accessibilityLabel("\(summary(count: count)). Review in Settings › Sharing.")
         .accessibilityIdentifier("hub-sharing-action-pill")
-        .transition(.move(edge: .top).combined(with: .opacity))
+        .transition(.move(edge: .bottom).combined(with: .opacity))
       }
     }
     .animation(reduceMotion ? .easeInOut(duration: 0.15) : .spring(response: 0.38, dampingFraction: 0.82), value: count)
@@ -192,14 +192,14 @@ struct HubSharingActionPill: View {
     let invites = store.pendingInvites
     let requests = store.pendingIncomingRequests
     if count == 1, let invite = invites.first {
-      return "\(invite.ownerDisplayName) invited you to \(invite.laneDisplayName)"
+      return "\(StreamerMode.participant(invite.ownerDisplayName)) invited you to \(invite.laneDisplayName)"
     }
     if count == 1, let request = requests.first {
       let lane = request.laneLabel?.trimmingCharacters(in: .whitespaces)
       switch request.kind {
-      case "wake": return "\(request.who) asks to wake \(lane ?? "a lane")"
-      case "upgrade": return "\(request.who) asks for more access"
-      default: return "\(request.who) asks to join \(lane ?? "your lane")"
+      case "wake": return "\(request.participantLabel) asks to wake \(lane ?? "a lane")"
+      case "upgrade": return "\(request.participantLabel) asks for more access"
+      default: return "\(request.participantLabel) asks to join \(lane ?? "your lane")"
       }
     }
     func plural(_ count: Int, _ noun: String) -> String { "\(count) \(noun)\(count == 1 ? "" : "s")" }

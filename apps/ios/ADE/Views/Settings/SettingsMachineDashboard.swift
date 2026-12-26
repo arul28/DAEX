@@ -29,7 +29,7 @@ extension SettingsMachine {
       case .connecting: return .connecting
       case .offline: return isAsleep ? .asleep : .problem
       case .needsUpdate, .needsAttention: return .problem
-      case .paused, .inactive: return .ready
+      case .paused: return .ready
       }
     case .available:
       if isAsleep { return .asleep }
@@ -484,13 +484,12 @@ private struct SettingsMachineLimitDialog: ViewModifier {
   @ObservedObject var controller: SettingsMachineController
 
   func body(content: Content) -> some View {
-    content.confirmationDialog(
+    content.alert(
       controller.limitPrompt.map { "Connect \($0.target.name)?" } ?? "",
       isPresented: Binding(
         get: { controller.limitPrompt != nil },
         set: { if !$0 { controller.limitPrompt = nil } }
       ),
-      titleVisibility: .visible,
       presenting: controller.limitPrompt
     ) { prompt in
       ForEach(prompt.candidates, id: \.key) { candidate in

@@ -14,7 +14,7 @@ import { getSessionInfo, getSessionMessages, getSubagentMessages, query, renameS
 import { resolveClaudeCodeExecutable } from "../ai/claudeCodeExecutable";
 import { codexComputerUseClientCandidates } from "../../utils/codexComputerUse";
 
-import { loadExternalSessionEvents } from "../externalSessions/events";
+import { loadExternalSessionEvents, loadWholeExternalSessionHistory } from "../externalSessions/events";
 import { createMockAcpAgent, respondWithSession, type MockAcpAgent } from "./acpHost/mockAcpAgent";
 import { createAcpSessionPool } from "./acpHost/acpSessionPool";
 import type { AcpSessionUpdate } from "./acpHost/acpProtocolTypes";
@@ -371,8 +371,8 @@ vi.mock("node:child_process", () => ({
     if (command === "/usr/bin/security") {
       // The Claude keychain check. No pid, so the reaper signals no real group.
       const proc = Object.assign(new EventEmitter(), {
-        stdout: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
-        stderr: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
+        stdout: Object.assign(new EventEmitter(), { destroy: vi.fn(), resume: vi.fn() }),
+        stderr: Object.assign(new EventEmitter(), { destroy: vi.fn(), resume: vi.fn() }),
         pid: undefined,
         kill: vi.fn(),
       });
@@ -389,8 +389,8 @@ vi.mock("node:child_process", () => ({
     }
     if (command === "/usr/bin/osascript" && args.some((a) => a.includes("SecKeychainGetStatus"))) {
       const proc = Object.assign(new EventEmitter(), {
-        stdout: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
-        stderr: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
+        stdout: Object.assign(new EventEmitter(), { destroy: vi.fn(), resume: vi.fn() }),
+        stderr: Object.assign(new EventEmitter(), { destroy: vi.fn(), resume: vi.fn() }),
         pid: undefined,
         kill: vi.fn(),
       });
@@ -411,7 +411,7 @@ vi.mock("node:child_process", () => ({
       proc.stdin = null;
       proc.stdout = stdout;
       proc.stderr = stderr;
-      proc.pid = 99998;
+      proc.pid = undefined;
       proc.exitCode = null;
       proc.signalCode = null;
       proc.kill = vi.fn();
@@ -553,7 +553,12 @@ vi.mock("node:child_process", () => ({
         return proc;
       }),
       kill: vi.fn(),
-      pid: 99999,
+      // Only the tree-signal tests stub process.kill. A bare spy still calls
+      // the OS, and the exit hook can run after the stub has been restored.
+      get pid() {
+        const kill = process.kill;
+        return vi.isMockFunction(kill) && kill.getMockImplementation() ? 99999 : undefined;
+      },
     };
     return proc;
   }),
@@ -606,18 +611,26 @@ vi.mock("@opencode/client", () => ({
         integration: { list: vi.fn(async () => ({ data: [] })) },
         plugin: { list: vi.fn(async () => ({ data: [{ id: "builtin" }] })) },
         event: {
-          subscribe: vi.fn(async function* ({ signal }: { signal?: AbortSignal } = {}) {
+          subscribe: vi.fn(async function* ({ signal, onActivity }: { signal?: AbortSignal; onActivity?: () => void } = {}) {
+            // Like the real client: a stream that never reports activity is
+            // reconnected after 10 s, which a slow run of a test file reaches.
+            onActivity?.();
             yield { type: "server.connected", data: {} };
             while (!signal?.aborted) {
               const event = eventQueue.length > 0
                 ? eventQueue.shift()
                 : await new Promise<any>((resolve) => {
-                  const onAbort = () => resolve(null);
-                  signal?.addEventListener("abort", onAbort, { once: true });
-                  eventWaiters.push((next) => {
+                  const waiter = (next: any) => {
                     signal?.removeEventListener("abort", onAbort);
                     resolve(next);
-                  });
+                  };
+                  // A closed stream must not take an event the next one needs.
+                  const onAbort = () => {
+                    eventWaiters.splice(eventWaiters.indexOf(waiter), 1);
+                    resolve(null);
+                  };
+                  signal?.addEventListener("abort", onAbort, { once: true });
+                  eventWaiters.push(waiter);
                 });
               if (!event) return;
               yield event;
@@ -799,6 +812,7 @@ vi.mock("../externalSessions/events", () => ({
     olderCursor: null,
     truncated: false,
   })),
+  loadWholeExternalSessionHistory: vi.fn(async () => ({ events: [], partial: null })),
 }));
 
 
@@ -855,6 +869,7 @@ vi.mock("../ai/tools/ctoOperatorTools", async () => {
 });
 
 vi.mock("../ai/tools/systemPrompt", () => ({
+  resolveCodeHostKindForCwd: () => "github",
   buildCodingAgentSystemPrompt: vi.fn(() => "system prompt"),
   buildNativeSubagentRoutingGuidance: vi.fn(() => "native subagent routing"),
   composeSystemPrompt: vi.fn(() => "system prompt"),
@@ -939,13 +954,14 @@ vi.mock("../ai/localModelDiscovery", () => ({}));
 
 vi.mock("../git/git", () => {
   const runGit = vi.fn(async (_args: string[], _options?: unknown) => ({ stdout: "", stderr: "", exitCode: 0 }));
+  const gitStdoutOrThrow = (result: { stdout: string; stderr: string; exitCode: number }, args: string[]): string => {
+    if (result.exitCode !== 0) throw new Error(result.stderr.trim() || result.stdout.trim() || `git ${args.join(" ")} failed`);
+    return result.stdout;
+  };
   return {
     runGit,
-    runGitOrThrow: vi.fn(async (args: string[], options: unknown) => {
-      const result = await runGit(args, options as never);
-      if (result.exitCode !== 0) throw new Error(result.stderr.trim() || result.stdout.trim() || `git ${args.join(" ")} failed`);
-      return result.stdout;
-    }),
+    gitStdoutOrThrow,
+    runGitOrThrow: vi.fn(async (args: string[], options: unknown) => gitStdoutOrThrow(await runGit(args, options as never), args)),
   };
 });
 
@@ -972,10 +988,14 @@ vi.mock("./permissionMapping", () => ({
   })),
 }));
 
-vi.mock("../../../shared/chatTranscript", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../../shared/chatTranscript")>()),
-  parseAgentChatTranscript: vi.fn(() => []),
-}));
+vi.mock("../../../shared/chatTranscript", async (importOriginal) => {
+  const parse = vi.fn((_raw: string, _options?: unknown) => []);
+  return {
+    ...(await importOriginal<typeof import("../../../shared/chatTranscript")>()),
+    parseAgentChatTranscript: parse,
+    parseAgentChatTranscriptAsync: async (raw: string, options?: unknown) => parse(raw, options),
+  };
+});
 
 vi.mock("./cursorSdkPool", () => ({
   sanitizeCursorSdkWorkerBaseEnv: vi.fn((baseEnv: NodeJS.ProcessEnv) => {
@@ -1699,6 +1719,7 @@ function createMockLaneService() {
     },
   ];
   return {
+    getPrimaryLane: () => ({ laneId: "lane-1", worktreePath: tmpRoot, branchRef: "main" }),
     getLaneBaseAndBranch: vi.fn((laneId: string) => {
       const lane = lanes.find((entry) => entry.id === laneId);
       if (lane) {
@@ -1775,6 +1796,7 @@ function createMockLaneService() {
 function createMockSessionService() {
   const sessions = mockState.sessions;
   const claudePointers = new Map<string, any>();
+  const statusNoteUpdatedAt = new Map<string, string>();
   return {
     create: vi.fn((args: any) => {
       sessions.set(args.sessionId, {
@@ -1786,6 +1808,7 @@ function createMockSessionService() {
         toolType: args.toolType ?? "opencode-chat",
         status: "running",
         startedAt: args.startedAt ?? new Date().toISOString(),
+        lastActivityAt: args.lastActivityAt ?? null,
         endedAt: null,
         archivedAt: null,
         transcriptPath: args.transcriptPath ?? "",
@@ -1881,16 +1904,47 @@ function createMockSessionService() {
         if (args.toolType !== undefined) row.toolType = args.toolType;
         if (args.resumeCommand !== undefined) row.resumeCommand = args.resumeCommand;
       }
+      return row ?? null;
     }),
-    setStatusNote: vi.fn((sessionId: string, note: string | null) => {
+    setLead: vi.fn((sessionId: string, lead: any) => {
+      const row = sessions.get(sessionId);
+      if (!row) return null;
+      row.lead = lead ?? null;
+      return row;
+    }),
+    setStatusNote: vi.fn((sessionId: string, note: string | null, options?: { recordUpdatedAt?: boolean }) => {
       const row = sessions.get(sessionId);
       if (row) row.statusNote = note;
+      if (options?.recordUpdatedAt === false) statusNoteUpdatedAt.delete(sessionId);
+      else statusNoteUpdatedAt.set(sessionId, new Date().toISOString());
       return Boolean(row);
     }),
-    getStatusNoteUpdatedAt: vi.fn(() => null),
+    getStatusNoteUpdatedAt: vi.fn((sessionId: string) => statusNoteUpdatedAt.get(sessionId) ?? null),
     setHeadShaStart: vi.fn(),
     setHeadShaEnd: vi.fn(),
-    setLastOutputPreview: vi.fn(),
+    setImportedTimestamps: vi.fn((sessionId: string, timestamps: {
+      startedAt?: string | null;
+      lastActivityAt?: string | null;
+      lastOutputPreview?: string | null;
+    }) => {
+      const row = sessions.get(sessionId);
+      if (!row) return;
+      if (timestamps.startedAt) row.startedAt = timestamps.startedAt;
+      if (timestamps.lastActivityAt) row.lastActivityAt = timestamps.lastActivityAt;
+      if (timestamps.lastOutputPreview !== undefined) row.lastOutputPreview = timestamps.lastOutputPreview;
+    }),
+    touchSessionActivity: vi.fn((sessionId: string, at: string = new Date().toISOString()) => {
+      const row = sessions.get(sessionId);
+      if (row) row.lastActivityAt = at;
+    }),
+    notifyChanged: vi.fn(),
+    setLastOutputPreview: vi.fn((sessionId: string, preview: string) => {
+      const row = sessions.get(sessionId);
+      if (row) {
+        row.lastOutputPreview = preview;
+        row.lastActivityAt = new Date().toISOString();
+      }
+    }),
     clearAttentionRequest: vi.fn((sessionId: string, expectedSource?: string, notAfter?: string) => {
       const row = sessions.get(sessionId);
       if (!row) return false;
@@ -2788,6 +2842,7 @@ export {
   legacyClaudeSendPayload,
   loadExternalSessionEvents,
   loadQwenUserSettings,
+  loadWholeExternalSessionHistory,
   makeDefaultClaudeSession,
   makeLaneLinearIssue,
   makeLinearIssueContextAttachment,

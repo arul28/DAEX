@@ -76,6 +76,43 @@ struct ObservedElement {
         ]
     }
 
+    /// The position of the element that keys go to, of `pid` when it is given.
+    ///
+    /// The walk goes front to back, a sheet before the window it blocks, so the
+    /// first focused element names the app, and a sheet that has it keeps it.
+    /// Every other window of an app that is not in front can report a focused
+    /// element, and keys go to the key window, so that window's comes first.
+    /// A clicked web page also reports its scroll area and its web area as
+    /// focused, above the field that has the caret. So the innermost focused
+    /// element is the answer: the first one alone was the scroll area, and
+    /// typing into that took the caret away.
+    static func keyboardFocus(
+        in records: [ObservedElement],
+        pid: pid_t? = nil,
+        keyWindow: (pid_t) -> CGWindowID?
+    ) -> Int? {
+        let focused = records.indices.filter { records[$0].focused && (pid == nil || records[$0].pid == pid) }
+        guard var found = focused.first else { return nil }
+        let offsets = Dictionary(records.enumerated().map { ($1.index, $0) }, uniquingKeysWith: { first, _ in first })
+        /// The element, then everything it is in, up to its window.
+        func path(_ offset: Int) -> [Int] {
+            var path = [offset]
+            while path.count <= records.count, let parent = records[path[path.count - 1]].parentIndex.flatMap({ offsets[$0] }) {
+                path.append(parent)
+            }
+            return path
+        }
+        let app = records[found].pid
+        if !path(found).contains(where: { records[$0].role == kAXSheetRole }), let key = keyWindow(app) {
+            found = focused.first { records[$0].pid == app && records[$0].windowId == key } ?? found
+        }
+        // The walk lists a parent before its children, so one pass goes inwards.
+        for offset in focused where offset > found && path(offset).contains(found) {
+            found = offset
+        }
+        return found
+    }
+
     /// What `text` targeting matches against.
     func matches(text: String) -> Bool {
         let needle = text.lowercased()
@@ -94,17 +131,30 @@ struct ObservedElement {
         }
     }
 
-    /// The offset `text` targeting picks: an exact name with an action, then
-    /// any match with an action (the Windows driver's order), then, with no
-    /// action anywhere, an exact name before a partial one; walk order breaks
-    /// ties. A window titled "Save Probe" comes before its own "Save" button in
-    /// the walk, and a click on "Save" must reach the button.
+    /// Roles a person types into: as good a target as a button, whatever
+    /// actions they list.
+    static let typedRoles: Set<String> = [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole, "AXSearchField"]
+    private static let pressActions: Set<String> = ["AXPress", "AXConfirm", "AXOpen", "AXPick"]
+
+    /// Something a click or typing is for. Any element of a web page lists
+    /// `AXShowMenu` and `AXScrollToVisible`, so an action alone says nothing.
+    var isControl: Bool {
+        Self.typedRoles.contains(role) || actions.contains(where: Self.pressActions.contains)
+    }
+
+    /// The offset `text` targeting picks: a control with exactly that name,
+    /// then any control that matches (the Windows driver's order), then the
+    /// same for an element with another action, then, with no action anywhere,
+    /// an exact name before a partial one; walk order breaks ties. A window
+    /// titled "Save Probe" comes before its own "Save" button in the walk, and
+    /// a form named "Login" before its "Login" button; a click on the name must
+    /// reach the button.
     static func bestTextMatch(in records: [ObservedElement], text: String) -> Int? {
         var best: (offset: Int, rank: Int)? = nil
         for (offset, record) in records.enumerated() {
             let exact = record.matchesExactly(text: text)
             guard exact || record.matches(text: text) else { continue }
-            let rank = (record.actions.isEmpty ? 2 : 0) + (exact ? 0 : 1)
+            let rank = (record.isControl ? 0 : record.actions.isEmpty ? 4 : 2) + (exact ? 0 : 1)
             if best.map({ rank < $0.rank }) ?? true { best = (offset, rank) }
             if rank == 0 { break }
         }
@@ -123,7 +173,22 @@ struct ObservationResult {
     /// Apps that stopped answering during this walk, or were skipped because
     /// they had stopped answering just before it.
     let stalledApps: [String]
+    /// Windows on the display that gave no elements, other than those of a
+    /// stalled app.
+    let unreadWindows: [UnreadWindow]
     let walkMs: Int
+}
+
+/// Where a pointer click at a point goes now.
+struct PointerHit {
+    let windowId: CGWindowID
+    /// Every window that can be seen at the same moment.
+    let onScreen: Set<CGWindowID>
+    /// The process that draws the window at the point.
+    let drawnBy: pid_t
+    /// Whether the click goes past another window of its app, such as the popover of
+    /// another lane. See `WindowHitTest.isBehindItsApp`.
+    var isBehindItsApp = false
 }
 
 /// One walk's attribute reads: a memory of whether any read timed out, and
@@ -235,6 +300,10 @@ struct AXWalkReader {
         copy(element, attribute) as? String
     }
 
+    mutating func element(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
+        copy(element, attribute).flatMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil }
+    }
+
     mutating func bool(_ element: AXUIElement, _ attribute: String) -> Bool? {
         (copy(element, attribute) as? NSNumber)?.boolValue
     }
@@ -307,8 +376,43 @@ struct AXWalkReader {
         return CGRect(origin: origin, size: extent)
     }
 
-    mutating func children(_ element: AXUIElement) -> [AXUIElement] {
-        slot(Self.childrenIndex, element: element, attribute: kAXChildrenAttribute) as? [AXUIElement] ?? []
+    mutating func children(_ element: AXUIElement, role: String? = nil) -> [AXUIElement] {
+        let all = slot(Self.childrenIndex, element: element, attribute: kAXChildrenAttribute) as? [AXUIElement] ?? []
+        let isLongList = all.count > 100
+            || role == kAXTableRole
+            || role == kAXOutlineRole
+            || role == kAXListRole
+        guard isLongList else { return all }
+        // Read visible rows/children first on long lists so node caps and time
+        // budgets spend themselves on on-screen items before off-screen ones,
+        // while keeping the remaining children in O(n) order so `observe`
+        // accurately marks `truncated` if budgets run out.
+        var prioritized: [AXUIElement] = []
+        if let header = copy(element, kAXHeaderAttribute),
+           CFGetTypeID(header) == AXUIElementGetTypeID() {
+            prioritized.append(header as! AXUIElement)
+        }
+        if let visibleRows = copy(element, kAXVisibleRowsAttribute) as? [AXUIElement], !visibleRows.isEmpty {
+            prioritized.append(contentsOf: visibleRows)
+        } else if let visibleChildren = copy(element, kAXVisibleChildrenAttribute) as? [AXUIElement], !visibleChildren.isEmpty {
+            prioritized.append(contentsOf: visibleChildren)
+        }
+        guard !prioritized.isEmpty else { return all }
+        var seenByHash: [CFHashCode: [AXUIElement]] = [:]
+        seenByHash.reserveCapacity(prioritized.count)
+        var ordered: [AXUIElement] = []
+        ordered.reserveCapacity(all.count)
+        func appendUnique(_ child: AXUIElement) {
+            let h = CFHash(child)
+            if let bucket = seenByHash[h], bucket.contains(where: { CFEqual($0, child) }) {
+                return
+            }
+            seenByHash[h, default: []].append(child)
+            ordered.append(child)
+        }
+        for child in prioritized { appendUnique(child) }
+        for child in all { appendUnique(child) }
+        return ordered
     }
 }
 
@@ -326,14 +430,29 @@ final class AccessibilityDriver {
 
     private let handles: HandleRegistry
     private let log: (String) -> Void
+    /// The clock of `windowIds(around:at:rows:)`. The reads of an element use the real one.
+    private let now: () -> Date
+    /// What Accessibility finds at a point in an app. Throws when the app does not answer.
+    private let hitTest: (pid_t, CGPoint) throws -> AXUIElement?
     private var elementsByObservation: [String: [AXUIElement]] = [:]
+    /// The page field of each app that `type` or a click last gave the
+    /// keyboard; see `pageFocus`. When it is not ready, the field did not get
+    /// it: a pointer click still can, and then its page shows the focus.
+    private var lastPageFields: [pid_t: (element: AXUIElement, isReady: Bool)] = [:]
     private var recordsByObservation: [String: [ObservedElement]] = [:]
     private let lock = NSRecursiveLock()
     private var sequence = 0
 
-    init(handles: HandleRegistry, log: @escaping (String) -> Void) {
+    init(
+        handles: HandleRegistry,
+        log: @escaping (String) -> Void,
+        now: @escaping () -> Date = Date.init,
+        hitTest: @escaping (pid_t, CGPoint) throws -> AXUIElement? = AccessibilityDriver.element(pid:at:)
+    ) {
         self.handles = handles
         self.log = log
+        self.now = now
+        self.hitTest = hitTest
     }
 
     // -----------------------------------------------------------------------
@@ -349,6 +468,7 @@ final class AccessibilityDriver {
     /// with `truncatedReason` saying so. Breadth-first, so what is cut is the
     /// deepest part of the tree, not a whole window.
     func observe(
+        laneId: String,
         windows: [DesktopWindow],
         limit: Int,
         windowControl: WindowControl,
@@ -372,7 +492,8 @@ final class AccessibilityDriver {
         // walk then skips it, or every one of its elements would appear twice.
         var walkedSheets: [AXUIElement] = []
         // Reuse `kAXWindowsAttribute` reads across multiple windows of the same app.
-        var axWindowsByPid: [pid_t: [AXUIElement]?] = [:]
+        var axWindowsByPid: [pid_t: AXWindowsRead] = [:]
+        var unread: [UnreadWindow] = []
 
         windowLoop: for window in windows {
             if budget.remaining(now: Date()) <= 0 {
@@ -384,18 +505,25 @@ final class AccessibilityDriver {
                 budget.noteStall(pid: window.pid, appName: window.appName)
                 continue
             }
-            let cachedElements: [AXUIElement]?
-            if let existing = axWindowsByPid[window.pid] {
-                cachedElements = existing
-            } else {
-                let fetched = windowControl.axWindowElements(pid: window.pid)
-                axWindowsByPid[window.pid] = fetched
-                cachedElements = fetched
+            let listing = axWindowsByPid[window.pid] ?? windowControl.readAXWindows(pid: window.pid)
+            axWindowsByPid[window.pid] = listing
+            let listed: [AXUIElement]
+            switch listing {
+            case .listed(let elements):
+                listed = elements
+            case .stalled:
+                budget.noteStall(pid: window.pid, appName: window.appName)
+                continue
+            case .refused(let code):
+                unread.append(UnreadWindow(appName: window.appName, title: window.title, reason: .refused(code)))
+                continue
             }
-            guard let root = windowControl.axWindow(for: window, cachedElements: cachedElements) else {
+            guard let root = windowControl.axWindow(for: window, cachedElements: listed) else {
                 // The lookup itself is where a stalled app is usually found.
                 if windowControl.stalls.isStalled(pid: window.pid) {
                     budget.noteStall(pid: window.pid, appName: window.appName)
+                } else {
+                    unread.append(UnreadWindow(appName: window.appName, title: window.title, reason: .notListed))
                 }
                 continue
             }
@@ -423,7 +551,7 @@ final class AccessibilityDriver {
                     pid: node.pid
                 )
                 let children = described != nil && node.depth < Self.maxDepth
-                    ? reader.children(node.element)
+                    ? reader.children(node.element, role: described?.role)
                     : []
                 if reader.outOfTime || (reader.timedOut && !timeout.isFull) {
                     budget.expire()
@@ -437,7 +565,12 @@ final class AccessibilityDriver {
                     windowControl.noteStall(pid: node.pid, during: "an observation walk")
                     continue
                 }
-                guard let record = described else { continue }
+                guard let record = described else {
+                    if node.depth == 0 {
+                        unread.append(UnreadWindow(appName: window.appName, title: window.title, reason: .noElements))
+                    }
+                    continue
+                }
                 // Elide only inert wrappers, never their children. Keep
                 // named, focused and actionable controls even in scroll views.
                 let wrapper = ["AXGroup", "AXHostingView", "AXSplitter"].contains(record.role)
@@ -475,7 +608,12 @@ final class AccessibilityDriver {
         lock.lock()
         elementsByObservation[observationId] = elements
         recordsByObservation[observationId] = records
-        for dropped in handles.record(observationId: observationId, elementCount: records.count) {
+        // The pointer click gave the field the keyboard after all.
+        for (pid, last) in lastPageFields where !last.isReady {
+            guard let index = elements.firstIndex(where: { CFEqual($0, last.element) }) else { continue }
+            lastPageFields[pid]?.isReady = records[index].focused && Self.pageHadFocus(around: index, in: records)
+        }
+        for dropped in handles.record(laneId: laneId, observationId: observationId, elementCount: records.count) {
             elementsByObservation.removeValue(forKey: dropped)
             recordsByObservation.removeValue(forKey: dropped)
         }
@@ -489,6 +627,7 @@ final class AccessibilityDriver {
             truncated: reason != nil,
             truncatedReason: reason,
             stalledApps: budget.stalled.map(\.appName),
+            unreadWindows: unread,
             walkMs: budget.elapsedMs(now: Date())
         )
     }
@@ -499,13 +638,22 @@ final class AccessibilityDriver {
         return recordsByObservation[observationId] ?? []
     }
 
-    var newestObservationId: String? { handles.newestObservationId }
+    /// The lane ended: its observations go, with the elements they hold.
+    func forget(laneId: String) {
+        let dropped = handles.forget(laneId: laneId)
+        lock.lock()
+        for observationId in dropped {
+            elementsByObservation.removeValue(forKey: observationId)
+            recordsByObservation.removeValue(forKey: observationId)
+        }
+        lock.unlock()
+    }
 
     /// Resolves a handle to the element it was minted for, refusing a stale one.
-    func element(forHandle handle: String) throws -> (element: AXUIElement, record: ObservedElement) {
+    func element(forHandle handle: String, laneId: String) throws -> (element: AXUIElement, record: ObservedElement) {
         let resolved: ResolvedHandle
         do {
-            resolved = try handles.resolve(handle)
+            resolved = try handles.resolve(handle, laneId: laneId)
         } catch let error as HandleError {
             throw error.driverError
         }
@@ -521,9 +669,9 @@ final class AccessibilityDriver {
         return (elements[resolved.index], records[resolved.index])
     }
 
-    /// Case-insensitive match over the newest observation.
-    func element(matchingText text: String) throws -> (element: AXUIElement, record: ObservedElement) {
-        guard let observationId = handles.newestObservationId else {
+    /// Case-insensitive match over the lane's newest observation.
+    func element(matchingText text: String, laneId: String) throws -> (element: AXUIElement, record: ObservedElement) {
+        guard let observationId = handles.newestObservationId(laneId: laneId) else {
             throw DriverError(
                 code: DriverErrorCode.handleExpired,
                 message: "Nothing has been observed yet. Observe before targeting by text."
@@ -542,10 +690,10 @@ final class AccessibilityDriver {
         )
     }
 
-    /// The element the newest observation saw holding keyboard focus: where
+    /// The element the lane's newest observation saw holding keyboard focus: where
     /// `type` with no target goes, as a person's typing would.
-    func focusedElementInNewestObservation() throws -> (element: AXUIElement, record: ObservedElement) {
-        guard let observationId = handles.newestObservationId else {
+    func focusedElementInNewestObservation(laneId: String) throws -> (element: AXUIElement, record: ObservedElement) {
+        guard let observationId = handles.newestObservationId(laneId: laneId) else {
             throw DriverError(
                 code: DriverErrorCode.handleExpired,
                 message: "Nothing has been observed yet. Observe first, or name a target."
@@ -555,14 +703,126 @@ final class AccessibilityDriver {
         let elements = elementsByObservation[observationId] ?? []
         let records = recordsByObservation[observationId] ?? []
         lock.unlock()
-        for (offset, record) in records.enumerated() where record.focused {
-            guard offset < elements.count else { continue }
-            return (elements[offset], record)
+        if let offset = ObservedElement.keyboardFocus(in: records, keyWindow: keyWindowId), offset < elements.count {
+            return (elements[offset], records[offset])
         }
         throw DriverError(
             code: DriverErrorCode.invalidArgument,
             message: "Nothing has keyboard focus in the latest observation. Name a target: a handle from observe, or --target \"<label>\"."
         )
+    }
+
+    /// The window that an app's keys go to.
+    func keyWindowId(pid: pid_t) -> CGWindowID? { focusedWindow(pid: pid).flatMap(AXWindowBridge.windowId(of:)) }
+
+    /// The window that an app's keys go to, then those that it belongs to. A window that
+    /// a lane holds (`isHeld`) belongs to no other, and the app is asked no more. Empty
+    /// when the app does not tell, also when it stops answering on the way: a popover
+    /// with no known window can be of any lane.
+    func keyWindowIds(pid: pid_t, isHeld: (CGWindowID) -> Bool) -> [CGWindowID] {
+        guard let key = focusedWindow(pid: pid) else { return [] }
+        AXUIElementSetMessagingTimeout(key, AXTimeouts.walkRead)
+        guard let id = AXWindowBridge.windowId(of: key) else { return [] }
+        return isHeld(id) ? [id] : Self.windowIds(from: key).told ?? []
+    }
+
+    /// The windows that a window belongs to, itself included. The window server does not
+    /// tell whose popover or menu it is, so its app is asked what is in it. The app
+    /// finds only its front window at a point: another one that covers the point leaves
+    /// a corner free, or hides the whole window. A menu can name only the window that it
+    /// belongs to, but the point can be in a round corner, which shows the window below.
+    /// So when nothing names the window itself, only what all its free corners agree on
+    /// counts. What is in a window behind it, and in no menu, was found through it and tells
+    /// nothing. Empty when the app does not tell in time, and nil when it hangs.
+    func windowIds(
+        around window: WindowHitCandidate, at point: CGPoint, rows: [WindowHitTest.WindowServerRow]
+    ) -> [CGWindowID]? {
+        // The time of one short timeout is for all points: a slow app is not a hung one.
+        let timeout = TimeInterval(AXTimeouts.walkRead), deadline = now().addingTimeInterval(timeout)
+        let behind = Set(rows.drop { $0.windowId != window.windowId }.dropFirst().map(\.windowId))
+        func ids(at point: CGPoint) -> WindowIds {
+            let asked = now()
+            guard asked < deadline else { return .outOfTime }
+            var found: AXUIElement?, waitsFor = timeout
+            // The timer of a call that timed out can end it a little early. An app also
+            // fails such a call at once, and then it does not hang.
+            do { found = try hitTest(window.pid, point) } catch { waitsFor *= 0.8 }
+            let answered = now()
+            if found == nil, answered.timeIntervalSince(asked) >= waitsFor { return .timedOut }
+            guard answered < deadline else { return .outOfTime }
+            guard let found else { return .ids([]) }
+            let owners = Self.windowIds(from: found, deadline: deadline)
+            guard case .ids(let ids) = owners, !ids.contains(window.windowId), !behind.isDisjoint(with: ids) else {
+                return owners
+            }
+            var reader = AXWalkReader(deadline: deadline)
+            let role = reader.string(found, kAXRoleAttribute)
+            guard !reader.timedOut else { return .timedOut }
+            return Self.menuRoles.contains(role) ? owners : .ids([])
+        }
+        // Inside the round corners and the arrow of a popover, where its app finds nothing.
+        let inner = window.frame.insetBy(dx: min(20, window.frame.width / 4), dy: min(20, window.frame.height / 4))
+        let corners = [inner.minX, inner.maxX].flatMap { x in [inner.minY, inner.maxY].map { CGPoint(x: x, y: $0) } }
+        var atCorners: [[CGWindowID]] = []
+        for (index, place) in ([point] + corners).enumerated() {
+            switch ids(at: place) {
+            case .timedOut: return nil
+            case .outOfTime: return []
+            case .ids(let ids) where ids.contains(window.windowId): return ids
+            // What is in a window in front says nothing about this one.
+            case .ids where index == 0 || WindowHitTest.isBehindItsApp(window, at: place, in: rows): continue
+            case .ids(let ids): atCorners.append(ids)
+            }
+        }
+        guard let inside = atCorners.first, atCorners.allSatisfy({ Set($0) == Set(inside) }) else { return [] }
+        return inside
+    }
+
+    private static let menuRoles: Set<String?> = [kAXMenuRole, kAXMenuItemRole, kAXMenuBarRole, kAXMenuBarItemRole]
+
+    /// What an app tells about the windows that an element belongs to. One that had no
+    /// time left did not answer: that is not the same as an element of no window.
+    private enum WindowIds {
+        case ids([CGWindowID]), outOfTime, timedOut
+
+        var told: [CGWindowID]? {
+            if case .ids(let ids) = self { return ids }
+            return nil
+        }
+    }
+
+    /// The window of an element, then the windows that it belongs to: a popover or a
+    /// sheet names the window that it hangs from, which can be a popover too. Each menu
+    /// of a menu is two steps, and a wrong tree can lead back to its start. The menu bar
+    /// is of the key window, where its commands go.
+    private static func windowIds(
+        from element: AXUIElement, deadline: Date = Date().addingTimeInterval(AXTimeouts.dialogButtonSearch)
+    ) -> WindowIds {
+        var reader = AXWalkReader(deadline: deadline)
+        AXUIElementSetMessagingTimeout(element, AXTimeouts.walkRead)
+        var ids = AXWindowBridge.windowId(of: element).map { [$0] } ?? []
+        var step = [element], seen = Set(step)
+        for _ in 0..<10 where !step.isEmpty {
+            var next: [AXUIElement] = []
+            for node in step {
+                let parent = reader.element(node, kAXParentAttribute)
+                if let parent { AXUIElementSetMessagingTimeout(parent, AXTimeouts.walkRead) }
+                let isMenuBar = reader.string(node, kAXRoleAttribute) == kAXMenuBarRole
+                for owner in [
+                    parent, reader.element(node, kAXWindowAttribute), reader.element(node, kAXTopLevelUIElementAttribute),
+                    isMenuBar ? parent.flatMap { reader.element($0, kAXFocusedWindowAttribute) } : nil,
+                ] {
+                    guard let owner, seen.insert(owner).inserted else { continue }
+                    AXUIElementSetMessagingTimeout(owner, AXTimeouts.walkRead)
+                    next.append(owner)
+                }
+                guard !reader.timedOut else { return .timedOut }
+                guard !reader.outOfTime else { return .outOfTime }
+            }
+            for id in next.compactMap(AXWindowBridge.windowId(of:)) where !ids.contains(id) { ids.append(id) }
+            step = next
+        }
+        return .ids(ids)
     }
 
     private static func children(of element: AXUIElement) -> [AXUIElement] {
@@ -583,14 +843,16 @@ final class AccessibilityDriver {
         pid: pid_t
     ) -> ObservedElement? {
         guard let role = reader.role(element) else { return nil }
+        let subrole = reader.subrole(element)
+        let redactedValue = subrole == "AXSecureTextField" ? nil : reader.value(element)
         let record = ObservedElement(
             index: index,
             handle: HandleRegistry.handle(observationId: observationId, index: index),
             role: role,
-            subrole: reader.subrole(element),
+            subrole: subrole,
             title: reader.title(element),
             label: reader.label(element),
-            value: reader.value(element),
+            value: redactedValue,
             identifier: reader.identifier(element),
             help: reader.help(element),
             enabled: reader.enabled(element) ?? true,
@@ -643,8 +905,6 @@ final class AccessibilityDriver {
         switch role {
         case kAXMenuBarItemRole, kAXMenuButtonRole, kAXPopUpButtonRole:
             return ["AXPress", "AXShowMenu"]
-        case kAXTextFieldRole, kAXTextAreaRole:
-            return ["AXPress", "AXConfirm"]
         default:
             return ["AXPress", "AXConfirm", "AXOpen"]
         }
@@ -659,14 +919,14 @@ final class AccessibilityDriver {
 
     /// Recheck the cached AX object, never substitute another action or a
     /// pointer event. An indeterminate delivery must stop the whole batch.
-    func guardedPress(_ element: AXUIElement, record: ObservedElement) -> Bool {
+    func guardedPress(_ element: AXUIElement, record: ObservedElement, laneId: String) -> Bool {
         guard let focused = focusedWindow(pid: record.pid),
               let owner = Self.elementAttribute(element, kAXWindowAttribute),
               CFEqual(focused, owner), AXWindowBridge.windowId(of: owner) == record.windowId else { return false }
         var reader = AXWalkReader(deadline: Date().addingTimeInterval(Double(AXTimeouts.walkRead)))
         // Read just the window children to catch an attached sheet without
         // enumerating every process and window on the machine again.
-        guard let observationId = newestObservationId,
+        guard let observationId = handles.newestObservationId(laneId: laneId),
               let window = records(forObservation: observationId).first(where: {
                   $0.role == kAXWindowRole && $0.windowId == record.windowId
               }),
@@ -696,31 +956,287 @@ final class AccessibilityDriver {
         return AXUIElementPerformAction(element, kAXPressAction as CFString) == .success
     }
 
+    /// Roles whose selection in macOS sidebars, tables, and Open/Save file
+    /// pickers is controlled by setting `kAXSelectedAttribute = true` rather
+    /// than performing `AXPress`.
+    static func isSelectableItem(role: String, subrole: String?) -> Bool {
+        role == kAXRowRole || role == "AXOutlineRow" || role == kAXCellRole || subrole == "AXOutlineRow"
+    }
+
+    /// Selects a row or cell by setting `kAXSelectedAttribute = true` when
+    /// settable, then reading back `kAXSelectedAttribute` to verify that
+    /// selection actually took effect before claiming success.
+    private static func selectElement(_ element: AXUIElement) -> Bool {
+        var settable: DarwinBoolean = false
+        guard AXUIElementIsAttributeSettable(element, kAXSelectedAttribute as CFString, &settable) == .success,
+              settable.boolValue else { return false }
+        let selected = AXUIElementSetAttributeValue(element, kAXSelectedAttribute as CFString, kCFBooleanTrue)
+        guard AXCallResult.wasDelivered(rawError: selected.rawValue) else { return false }
+        var readBack: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXSelectedAttribute as CFString, &readBack) == .success,
+           let confirmed = (readBack as? NSNumber)?.boolValue {
+            return confirmed
+        }
+        return false
+    }
+
     /// A press, with a per-role fallback.
     ///
     /// Trying the element's own action list beats guessing when no preferred
     /// action answers.
-    func click(_ element: AXUIElement, record: ObservedElement) throws {
+    /// `makeKeyWindow` is nil while the user works in that app: their window
+    /// keeps the keyboard, so there is nothing to wait for. Only a click on a
+    /// text field reads it. `pointerHit` answers where the caller's pointer
+    /// click at a point goes.
+    func click(
+        _ element: AXUIElement,
+        record: ObservedElement,
+        makeKeyWindow: @autoclosure () -> (() -> Void)? = nil,
+        pointerHit: (CGPoint) -> PointerHit?
+    ) throws {
+        if ObservedElement.typedRoles.contains(record.role) {
+            return try clickTextField(element, record: record, makeKeyWindow: makeKeyWindow(), pointerHit: pointerHit)
+        }
+        // `NSOpenPanel` / `NSSavePanel` sidebar items and file-list rows
+        // (`AXRow`, `AXOutlineRow`, `AXCell`) select via `AXSelected = true`
+        // rather than `AXPress`. Confirm selection by reading back `AXSelected`
+        // before falling back to action perform.
+        if Self.isSelectableItem(role: record.role, subrole: record.subrole) {
+            if Self.selectElement(element) { return }
+            if record.role == kAXCellRole,
+               let parent = Self.elementAttribute(element, kAXParentAttribute),
+               let parentRole = WindowControl.stringAttribute(parent, kAXRoleAttribute),
+               parentRole == kAXRowRole || parentRole == "AXOutlineRow",
+               Self.selectElement(parent) {
+                return
+            }
+        }
         // A timed-out perform was delivered: see `AXCallResult.wasDelivered`.
         // Trying the next action after one would press the element twice.
         for action in Self.clickPreferredActions(forRole: record.role) where record.actions.contains(action) {
             if Self.perform(element, action) { return }
-        }
-        // A click on a text field or area means "put the caret here". It has
-        // no press, and its action list often offers only `AXShowMenu`, so the
-        // last resort below would open the context menu instead.
-        if record.role == kAXTextFieldRole || record.role == kAXTextAreaRole || record.role == kAXComboBoxRole {
-            let focused = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-            if AXCallResult.wasDelivered(rawError: focused.rawValue) { return }
         }
         // Last resort: whatever the element says it can do, in its own order,
         // except the actions a left click never performs.
         for action in record.actions where !Self.clickNeverActions.contains(action) {
             if Self.perform(element, action) { return }
         }
-        throw DriverError(
+        throw Self.pressRefusal(for: record)
+    }
+
+    /// A click on a text field means "put the caret here". Its `AXConfirm` is
+    /// its Return key: a click on a password field submitted the form.
+    private func clickTextField(
+        _ element: AXUIElement,
+        record: ObservedElement,
+        makeKeyWindow: (() -> Void)?,
+        pointerHit: (CGPoint) -> PointerHit?
+    ) throws {
+        // A field that takes no focus, such as a disabled one, still answers a
+        // focus, and in a page a press, with success.
+        var settable: DarwinBoolean = false
+        let answer = AXUIElementIsAttributeSettable(element, kAXFocusedAttribute as CFString, &settable)
+        // Each question to an app that hangs takes a second or more, and every
+        // lane waits for the answer.
+        guard answer != .cannotComplete else { throw Self.hangRefusal }
+        let takesFocus = settable.boolValue
+        func press() -> Bool { record.actions.contains(kAXPressAction) && Self.perform(element, kAXPressAction) }
+
+        // A mouse click gives the field its window's keyboard, then the page
+        // hears the click. `AXPress` sends the click alone: a text area got no
+        // caret, and the next text went into the field, or the window, that had
+        // the keyboard before.
+        let page = Self.webKitPage(of: element)
+        var before: AXUIElement?
+        if let page {
+            before = takesFocus ? keyboardElement(pid: record.pid) : nil
+            let taken = takesFocus
+                ? takeKeyboard(element, in: page, pid: record.pid, makeKeyWindow: makeKeyWindow) : .nothing
+            notePageField(element, pid: record.pid, isReady: taken == .keyboard)
+            if taken != .nothing {
+                _ = press()
+                return
+            }
+        } else if takesFocus, clickOtherField(
+            element, record: record, makeKeyWindow: makeKeyWindow, pointerHit: pointerHit
+        ) {
+            return
+        }
+        // A field that takes a focus has given a dialog that was just answered
+        // its moment to go.
+        guard Self.settles(within: takesFocus ? 0 : 0.5, { !isBelowDialog(element, pid: record.pid) }) else {
+            throw Self.dialogRefusal
+        }
+        if takesFocus, let page, Self.isFocused(page) {
+            // The field gave the focus to its own input, and the page has heard
+            // no click. It has the keyboard, so it hears a press.
+            if Self.hasInside(element, { $1.bool($0, kAXFocusedAttribute) == true }), press() { return }
+            // The page moved the focus on, to a date picker that it opened. The
+            // click is done, and a second one could close the picker. The page
+            // itself is no proof that the focus stayed, unless the app names it.
+            // With no name, a field that something covers can be below a dialog
+            // of the page.
+            let named = Self.focusedElement(pid: record.pid), after = keyboardElement(pid: record.pid)
+            let hasStayed = after == page ? named == page : after != nil && after == before
+            if !hasStayed, named != nil || isReachable(element, record: record, pointerHit: pointerHit) { return }
+        }
+        // In a window that is not key, a pointer click only makes it key. A field
+        // outside WebKit that takes a focus has tried this already.
+        if page != nil || !takesFocus, let makeKeyWindow, !hasKeyWindow(element, record: record) {
+            makeKeyWindow()
+            _ = Self.settles(within: 0.5) { hasKeyWindow(element, record: record) }
+        }
+        // `AXPress` answers with success here too, and the address bar keeps
+        // the keyboard. The pointer can still take it.
+        let isReachable = isReachable(element, record: record, pointerHit: pointerHit)
+        // When something covers a field that never takes the keyboard, or the
+        // user works in its app, a WebKit page still hears a press. It hears none
+        // on a disabled field, or on a box around a field.
+        if page != nil, !takesFocus, !isReachable || makeKeyWindow == nil, Self.isTrue(element, kAXEnabledAttribute),
+           !Self.hasInside(element, { ObservedElement.typedRoles.contains($1.string($0, kAXRoleAttribute) ?? "") }),
+           press() { return }
+        throw Self.pointerRefusal(for: record, isReachable: isReachable)
+    }
+
+    /// Whether a pointer click on an element goes to it, and not to what covers
+    /// it, such as a button of an alert. The pointer goes to the centre of the
+    /// element where its observation saw it. A focus, or the scroll here, moves
+    /// the page, so the observation gets the new place.
+    private func isReachable(
+        _ element: AXUIElement, record: ObservedElement, pointerHit: (CGPoint) -> PointerHit?
+    ) -> Bool {
+        func isInFront() -> Bool {
+            guard let frame = WindowControl.frame(of: element) else { return false }
+            let center = CGPoint(x: frame.midX, y: frame.midY)
+            // An app finds only the panel itself at a point in an Open panel.
+            guard let front = pointerHit(center), let found = try? hitTest(front.drawnBy, center) else { return false }
+            // Accessibility looks through the windows of other apps, and through
+            // some of the app's own, such as the one of Siri beside a text field.
+            // Only the window that the pointer click goes to tells what covers.
+            var drawnBy = Self.windowId(around: found, onScreen: front.onScreen) ?? record.windowId
+            if front.isBehindItsApp, drawnBy != front.windowId {
+                // The app finds only its front window there, such as the popover of
+                // another lane, and the click goes past that to the one below. An
+                // entry of a menu names the window that the menu belongs to.
+                drawnBy = record.windowId
+            } else if !Self.isInside(found, element) {
+                return false
+            }
+            guard front.windowId == drawnBy else { return false }
+            lock.lock()
+            for (id, records) in recordsByObservation where records.indices.contains(record.index)
+                && records[record.index].handle == record.handle {
+                recordsByObservation[id]?[record.index].frame = frame
+            }
+            lock.unlock()
+            return true
+        }
+        let scroll = "AXScrollToVisible"
+        return isInFront()
+            || record.actions.contains(scroll) && Self.perform(element, scroll) && Self.settles(within: 0.3, isInFront)
+    }
+
+    /// The hidden window that draws what an app finds at a point of a panel, or nil when a
+    /// window on the screen draws it. An element that names no window has a parent that
+    /// does. When another window of the app is in front there, the app finds what is in
+    /// that one: only an element that names this panel is in this panel.
+    func hiddenWindowId(
+        in panel: WindowHitCandidate, at point: CGPoint, rows: [WindowHitTest.WindowServerRow]
+    ) -> CGWindowID? {
+        var current = try? hitTest(panel.pid, point)
+        for _ in 0..<80 {
+            guard let node = current else { return nil }
+            if let id = AXWindowBridge.windowId(of: node) {
+                guard !rows.contains(where: { $0.windowId == id }),
+                      !WindowHitTest.isBehindItsApp(panel, at: point, in: rows)
+                        || Self.windowIds(from: node).told?.contains(panel.windowId) == true else { return nil }
+                return id
+            }
+            AXUIElementSetMessagingTimeout(node, AXTimeouts.walkRead)
+            current = Self.elementAttribute(node, kAXParentAttribute)
+        }
+        return nil
+    }
+
+    /// The innermost element of an app at a point, which another window can cover.
+    private static func element(pid: pid_t, at point: CGPoint) throws -> AXUIElement? {
+        var found: AXUIElement?
+        let result = AXUIElementCopyElementAtPosition(shortReadApp(pid), Float(point.x), Float(point.y), &found)
+        guard AXCallResult.classify(rawError: result.rawValue) != .timedOut else { throw NoAnswer() }
+        if let found { AXUIElementSetMessagingTimeout(found, AXTimeouts.walkRead) }
+        return found
+    }
+
+    struct NoAnswer: Error {}
+
+    /// The window server's window that draws an element. A native element in a
+    /// popover knows it, but names the window below as its window and as its top
+    /// level. An element of a WebKit page does not know it, but its top level does.
+    /// One in an Open or Save panel names the hidden window of the service, but its
+    /// top level is the panel that the person sees.
+    private static func windowId(around element: AXUIElement, onScreen: Set<CGWindowID>) -> CGWindowID? {
+        if let own = AXWindowBridge.windowId(of: element), onScreen.contains(own) { return own }
+        return topLevel(of: element).flatMap(AXWindowBridge.windowId(of:))
+    }
+
+    /// The window or sheet an element is in. A field in the Open or Save panel
+    /// of a sandboxed app names none, but its parents lead to it. `AXWindow` comes
+    /// last: a native field in a sheet names the window below there.
+    private static func topLevel(of element: AXUIElement) -> AXUIElement? {
+        if let named = elementAttribute(element, kAXTopLevelUIElementAttribute) { return named }
+        var current = elementAttribute(element, kAXParentAttribute)
+        for _ in 0..<80 {
+            guard let node = current else { break }
+            AXUIElementSetMessagingTimeout(node, AXTimeouts.walkRead)
+            let role = WindowControl.stringAttribute(node, kAXRoleAttribute)
+            if role == kAXWindowRole || role == kAXSheetRole { return node }
+            current = elementAttribute(node, kAXParentAttribute)
+        }
+        return elementAttribute(element, kAXWindowAttribute)
+    }
+
+    private static func isInside(_ inner: AXUIElement, _ element: AXUIElement) -> Bool {
+        var current: AXUIElement? = inner
+        for _ in 0..<80 {
+            guard let node = current else { return false }
+            if CFEqual(node, element) { return true }
+            AXUIElementSetMessagingTimeout(node, AXTimeouts.walkRead)
+            current = elementAttribute(node, kAXParentAttribute)
+        }
+        return false
+    }
+
+    /// Whether some part of an element matches, such as the input in a box that
+    /// is the combo box. A stalled app ends the search.
+    private static func hasInside(_ element: AXUIElement, _ matches: (AXUIElement, inout AXWalkReader) -> Bool) -> Bool {
+        var reader = AXWalkReader(deadline: Date().addingTimeInterval(AXTimeouts.dialogButtonSearch))
+        var queue = reader.children(element), next = 0
+        while next < min(queue.count, 60), !reader.timedOut, !reader.outOfTime {
+            let node = queue[next]
+            next += 1
+            AXUIElementSetMessagingTimeout(node, AXTimeouts.walkRead)
+            if matches(node, &reader) { return true }
+            queue += reader.children(node)
+        }
+        return false
+    }
+
+    /// Why a click on a text field did not work. The pointer comes next, but
+    /// never when it would press what covers the field.
+    private static func pointerRefusal(for record: ObservedElement, isReachable: Bool) -> DriverError {
+        if isReachable { return pressRefusal(for: record) }
+        return DriverError(
+            code: DriverErrorCode.focusRequired,
+            message: "\(record.role) \"\(displayName(of: record))\" did not take the click, and something covers it or it is out of view. "
+                + "Observe, close what covers it or scroll to it, then click it again."
+        )
+    }
+
+    /// The `invalidArgument` that makes `click` fall back to the pointer.
+    private static func pressRefusal(for record: ObservedElement) -> DriverError {
+        DriverError(
             code: DriverErrorCode.invalidArgument,
-            message: "\(record.role) \"\(Self.displayName(of: record))\" answered no press action."
+            message: "\(record.role) \"\(displayName(of: record))\" answered no press action."
         )
     }
 
@@ -739,19 +1255,30 @@ final class AccessibilityDriver {
     ///
     /// Setting `AXValue` is instantaneous and invisible to the rest of the
     /// machine. Only when the element has no settable value does this reach for
-    /// process-targeted key events.
+    /// process-targeted key events. They go to the key window of the app, so the
+    /// window of the field must be that one: another lane, or the user, lost the text
+    /// of their window to a field that only had the focus of its own.
     func type(
         _ element: AXUIElement,
         record: ObservedElement,
         text: String,
         clear: Bool,
         paceMs: Int = 0,
+        makeKeyWindow: @escaping () -> Bool = { false },
         shouldContinue: () -> Bool = { true }
     ) throws {
-        _ = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        if let page = Self.webKitPage(of: element) {
+            return try typeInPage(
+                element, in: page, record: record, text: text, clear: clear, paceMs: paceMs,
+                makeKeyWindow: { _ = makeKeyWindow() }, shouldContinue: shouldContinue
+            )
+        }
         var isSettable: DarwinBoolean = false
         AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &isSettable)
         if isSettable.boolValue {
+            // An AppKit field tells its app about a new value only while it has the focus of
+            // its window. That moves no key: they stay with the key window.
+            _ = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
             let existing = clear ? "" : (Self.stringValue(of: element) ?? "")
             // Empty text with `clear` is a plain value write, paced or not.
             if paceMs > 0 && !text.isEmpty {
@@ -778,10 +1305,16 @@ final class AccessibilityDriver {
             }
         }
         // Posting is process-wide. If focus did not move to the requested
-        // field, select-all and text would land in a different responder.
-        guard let focused = Self.elementAttribute(Self.shortReadApp(record.pid), kAXFocusedUIElementAttribute),
-              CFEqual(focused, element), hasEditingFocus(pid: record.pid) else {
-            throw DriverError(code: DriverErrorCode.noWindow, message: "The requested text field did not take keyboard focus. Click it before typing.")
+        // field, select-all and text would land in a different responder. Chromium
+        // names the field as focused while another window has the keys.
+        guard hasKeyWindow(element, record: record)
+                || makeKeyWindow() && Self.settles(within: 0.5, { hasKeyWindow(element, record: record) }) else {
+            throw keyboardRefusal(for: element, pid: record.pid)
+        }
+        _ = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        guard Self.settles(within: 0.25, { Self.focusedElement(pid: record.pid) == element }),
+              hasEditingFocus(pid: record.pid), hasKeyWindow(element, record: record) else {
+            throw keyboardRefusal(for: element, pid: record.pid)
         }
         if clear {
             // Select-all then type over it: the only "clear" a value-less
@@ -789,6 +1322,354 @@ final class AccessibilityDriver {
             try postKey(pid: record.pid, keyCode: KeyCodes.table["a"]!, modifiers: [.maskCommand])
         }
         try postText(pid: record.pid, text: text, paceMs: paceMs, shouldContinue: shouldContinue)
+    }
+
+    // -----------------------------------------------------------------------
+    // Fields of a WebKit page (Safari, and any app with a web view)
+    // -----------------------------------------------------------------------
+
+    /// The page an element is in, when WebKit draws it.
+    ///
+    /// Setting `AXValue` there shows the text and tells the page nothing: no
+    /// `input` event. A sign-in form then still holds an empty password, and
+    /// its button does nothing. Chromium and Firefox send the event themselves,
+    /// so they keep the value write.
+    static func webKitPage(of element: AXUIElement) -> AXUIElement? {
+        guard let page = webPage(of: element) else { return nil }
+        var names: CFArray?
+        guard AXUIElementCopyAttributeNames(page, &names) == .success,
+              (names as? [String])?.contains("AXPreventKeyboardDOMEventDispatch") == true else { return nil }
+        return page
+    }
+
+    /// The page an element is in, whatever draws it.
+    private static func webPage(of element: AXUIElement) -> AXUIElement? {
+        var current: AXUIElement? = element
+        for _ in 0..<80 {
+            guard let node = current else { return nil }
+            AXUIElementSetMessagingTimeout(node, AXTimeouts.walkRead)
+            if WindowControl.stringAttribute(node, kAXRoleAttribute) == "AXWebArea" { return node }
+            current = elementAttribute(node, kAXParentAttribute)
+        }
+        return nil
+    }
+
+    /// Types into a page's field with keys, as a person does, and answers only
+    /// once the field shows that something arrived.
+    private func typeInPage(
+        _ element: AXUIElement,
+        in page: AXUIElement,
+        record: ObservedElement,
+        text: String,
+        clear: Bool,
+        paceMs: Int,
+        makeKeyWindow: @escaping () -> Void,
+        shouldContinue: () -> Bool
+    ) throws {
+        let isReady = takeKeyboard(element, in: page, pid: record.pid, makeKeyWindow: makeKeyWindow) == .keyboard
+        notePageField(element, pid: record.pid, isReady: isReady)
+        guard isReady else { throw keyboardRefusal(for: element, pid: record.pid) }
+        // A password reads as one bullet per character: enough to count.
+        var before = Self.stringValue(of: element)
+        if clear, let held = before, !held.isEmpty {
+            Self.selectText(of: element, from: 0, length: held.utf16.count)
+            try postKey(pid: record.pid, keyCode: KeyCodes.table["delete"]!, modifiers: [])
+            guard Self.settles({ Self.stringValue(of: element) != held }) else {
+                throw DriverError(code: DriverErrorCode.internalError, message: "The field kept its old text. Click it, then type again.")
+            }
+            before = Self.stringValue(of: element)
+        }
+        guard !text.isEmpty else { return }
+        // Focus alone can leave the caret at the start, or everything selected.
+        if let length = before?.utf16.count { Self.selectText(of: element, from: length, length: 0) }
+        try postText(pid: record.pid, text: text, paceMs: paceMs, newLineIsShiftReturn: true, shouldContinue: shouldContinue)
+        // An editor that gives no value cannot be checked.
+        guard let before else { return }
+        let whole = before.count + text.count
+        // The page may format, shorten or move on from what it gets (a card
+        // number, a one-digit code box), so only silence is a failure.
+        if Self.settles({ (Self.stringValue(of: element)?.count ?? 0) >= whole }) { return }
+        guard Self.stringValue(of: element) != before else {
+            throw DriverError(
+                code: DriverErrorCode.internalError,
+                message: "The page did not take the text: the field did not change. Click the field, then type again."
+            )
+        }
+    }
+
+    /// Gives the field its window's keyboard. An app that is not in front names
+    /// no focused element, so the field and its page are asked. Keys go to the
+    /// app's key window, so that must be the field's own window: never another
+    /// one of the same app, which can be the user's. With no `makeKeyWindow`
+    /// that other window keeps the keyboard.
+    private func takeKeyboard(
+        _ element: AXUIElement, in page: AXUIElement, pid: pid_t, makeKeyWindow: (() -> Void)?
+    ) -> Taken {
+        // A dialog keeps the keyboard, and a focus sent below it still blurs
+        // the field. One that was just answered takes a moment to go.
+        guard Self.settles(within: 0.5, { Self.isFocused(page) || !isBelowDialog(element, pid: pid) }) else { return .nothing }
+        func holds() -> Bool {
+            guard isInKeyWindow(element, pid: pid) else { return false }
+            if let focused = Self.focusedElement(pid: pid) {
+                if CFEqual(focused, element) { return true }
+                // With a list open, WebKit names its active option.
+                guard Self.webKitPage(of: focused) == page else { return false }
+            }
+            return Self.hasCaret(element, in: page)
+        }
+        guard let makeKeyWindow else {
+            // The page shows no focus outside the key window.
+            if !isInKeyWindow(element, pid: pid) {
+                return Self.isFocused(element) || Self.focus(element, in: page) ? .pageFocus : .nothing
+            }
+            return Self.focus(element, in: page) && Self.settles(within: 0.25, holds) ? .keyboard : .nothing
+        }
+        // A page in a window that is not key has no focus to show, and shows
+        // it a moment after. A field that may have the caret waits for that.
+        // False when the user works in another window of the app and keeps it.
+        func takeWindow() -> Bool {
+            makeKeyWindow()
+            guard Self.settles(within: 0.5, { isInKeyWindow(element, pid: pid) }) else { return false }
+            if Self.isFocused(element) { _ = Self.settles(within: 0.25) { Self.isFocused(page) } }
+            return true
+        }
+        if !isInKeyWindow(element, pid: pid) || (Self.isFocused(element) && !Self.isFocused(page)) {
+            guard takeWindow() else { return .nothing }
+        }
+        _ = Self.focus(element, in: page)
+        if Self.settles(within: 0.25, holds) { return .keyboard }
+        // The app can have lost the front since. The field gets no second focus:
+        // a slow page can still have the first on its way, and another page
+        // moved it on, to a date picker that would close.
+        return takeWindow() && Self.settles(within: 0.5, holds) ? .keyboard : .nothing
+    }
+
+    /// What `takeKeyboard` got for a field of a page. In a window that is not key,
+    /// the page can focus the field while the address bar keeps the keyboard.
+    private enum Taken { case nothing, pageFocus, keyboard }
+
+    /// Clicks a field that WebKit does not draw, and that takes a focus. AppKit
+    /// answers a focus with success in a window that is not key too, and the key
+    /// window keeps the keyboard. So the app is asked where the focus is, and
+    /// only then comes the press that the field may list. False when the field
+    /// did not get the keyboard.
+    private func clickOtherField(
+        _ element: AXUIElement,
+        record: ObservedElement,
+        makeKeyWindow: (() -> Void)?,
+        pointerHit: (CGPoint) -> PointerHit?
+    ) -> Bool {
+        let pid = record.pid, page = Self.webPage(of: element)
+        guard Self.settles(within: 0.5, { !isBelowDialog(element, pid: pid) }) else { return false }
+        func holds() -> Bool {
+            // While the user works in another window of the app, this means only
+            // that a page focused the field.
+            guard isInKeyWindow(element, pid: pid) else {
+                return makeKeyWindow == nil && page != nil && Self.isFocused(element)
+            }
+            // A field stays the focus of its page while the address bar has the
+            // keyboard, so there only the app's own answer is a proof.
+            guard let focused = Self.focusedElement(pid: pid) else { return page == nil && Self.isFocused(element) }
+            // With a list open, Chromium names its active option.
+            return Self.isInside(focused, element)
+                || page != nil && Self.webPage(of: focused) == page && Self.isFocused(element)
+        }
+        if !holds() {
+            let isKey = isInKeyWindow(element, pid: pid)
+            // An app in the background can have no key window at all. It still
+            // names one, but no focused element: a Save panel took no focus then.
+            if let makeKeyWindow, !isKey || Self.focusedElement(pid: pid) == nil {
+                makeKeyWindow()
+                guard Self.settles(within: 0.5, { isInKeyWindow(element, pid: pid) }) else { return false }
+            } else if !isKey, page == nil {
+                return false
+            }
+            let before = isInKeyWindow(element, pid: pid) ? Self.focusedElement(pid: pid) : nil
+            let wasInFront = before != nil && isReachable(element, record: record, pointerHit: pointerHit)
+            let focus = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            guard AXCallResult.wasDelivered(rawError: focus.rawValue) else { return false }
+            guard Self.settles(within: 0.25, holds) else {
+                // The field can move the focus on, to a date picker that it
+                // opened. The click is done then, and a second one could close
+                // the picker. A dialog that covers the field moves the focus
+                // too. After a refusal, the old field or what is around this one
+                // has the focus.
+                guard wasInFront, isInKeyWindow(element, pid: pid),
+                      let after = Self.focusedElement(pid: pid) else { return false }
+                return after != before && !Self.isInside(element, after)
+            }
+        }
+        if record.actions.contains(kAXPressAction), Self.isTrue(element, kAXEnabledAttribute) {
+            _ = Self.perform(element, kAXPressAction)
+        }
+        return true
+    }
+
+    /// Whether an element's window has its app's keys.
+    private func isInKeyWindow(_ element: AXUIElement, pid: pid_t) -> Bool {
+        focusedWindow(pid: pid).map { Self.isInWindow($0, element) } ?? false
+    }
+
+    /// `isInKeyWindow`, also for a field in a popover: that can name itself as its window,
+    /// and the app names the one below, where the observation saw the field.
+    private func hasKeyWindow(_ element: AXUIElement, record: ObservedElement) -> Bool {
+        isInKeyWindow(element, pid: record.pid)
+            || record.windowId != nil && record.windowId == keyWindowId(pid: record.pid)
+    }
+
+    private static func isInWindow(_ window: AXUIElement, _ element: AXUIElement) -> Bool {
+        topLevel(of: element) == window
+    }
+
+    /// Gives a field the focus, unless it has the caret of its page. WebKit
+    /// takes the focus from a field that has it before it gives it back, and a
+    /// name field that saves on blur closed before its text came. False when
+    /// the field refused.
+    private static func focus(_ element: AXUIElement, in page: AXUIElement) -> Bool {
+        if hasCaret(element, in: page) { return true }
+        let focused = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        return AXCallResult.wasDelivered(rawError: focused.rawValue)
+    }
+
+    /// Whether a field has the keyboard of its key window. The page is asked
+    /// too, because a field stays its document's focused element while the
+    /// address bar or a sheet has the keyboard.
+    private static func hasCaret(_ element: AXUIElement, in page: AXUIElement) -> Bool {
+        isFocused(element) && isFocused(page)
+    }
+
+    /// Why a field did not take the keyboard.
+    private func keyboardRefusal(for element: AXUIElement, pid: pid_t) -> DriverError {
+        if isBelowDialog(element, pid: pid) { return Self.dialogRefusal }
+        return DriverError(
+            code: DriverErrorCode.focusRequired,
+            message: "The requested text field did not take keyboard focus. Click it before typing."
+        )
+    }
+
+    /// While a dialog is on the window of a field ("Save this password?"),
+    /// another click on the field changes nothing.
+    private static let dialogRefusal = DriverError(
+        code: DriverErrorCode.focusRequired,
+        message: "A dialog on this window has the keyboard. Answer it first: click one of its buttons or press escape. Then type."
+    )
+
+    private static let hangRefusal = DriverError(
+        code: DriverErrorCode.focusRequired,
+        message: "The app did not answer, so the text field got no click. Observe the app again, then click."
+    )
+
+    /// Whether a sheet, or an alert that blocks its app, keeps the keyboard.
+    private func isBelowDialog(_ element: AXUIElement, pid: pid_t) -> Bool {
+        if Self.hasSheet(over: element) { return true }
+        guard let keyWindow = focusedWindow(pid: pid), let window = Self.topLevel(of: element) else { return false }
+        return window != keyWindow && Self.isTrue(keyWindow, kAXModalAttribute)
+    }
+
+    /// Whether a sheet covers the element.
+    private static func hasSheet(over element: AXUIElement) -> Bool {
+        guard let top = topLevel(of: element) else { return false }
+        AXUIElementSetMessagingTimeout(top, AXTimeouts.walkRead)
+        // The reader stops at the first read that an app does not answer.
+        var reader = AXWalkReader(deadline: Date().addingTimeInterval(AXTimeouts.dialogButtonSearch))
+        return children(of: top).contains {
+            AXUIElementSetMessagingTimeout($0, AXTimeouts.walkRead)
+            return reader.string($0, kAXRoleAttribute) == kAXSheetRole
+        }
+    }
+
+    private static func isFocused(_ element: AXUIElement) -> Bool { isTrue(element, kAXFocusedAttribute) }
+
+    private static func isTrue(_ element: AXUIElement, _ attribute: String) -> Bool {
+        var value: CFTypeRef?
+        return AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success
+            && (value as? NSNumber)?.boolValue == true
+    }
+
+    private static func selectText(of element: AXUIElement, from location: Int, length: Int) {
+        var range = CFRange(location: location, length: length)
+        guard let value = AXValueCreate(.cfRange, &range) else { return }
+        _ = AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, value)
+    }
+
+    /// Waits for a page to take what it was sent. It sleeps rather than running
+    /// the loop, so no other request moves the focus in between.
+    private static func settles(within seconds: TimeInterval = 1, _ condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !condition() {
+            guard Date() < deadline else { return false }
+            usleep(20_000)
+        }
+        return true
+    }
+
+    /// What has the app's keyboard, as far as Accessibility shows it. With a
+    /// list open, WebKit names its active option, but the field has the caret.
+    private func keyboardElement(pid: pid_t) -> AXUIElement? {
+        guard let focused = Self.focusedElement(pid: pid) else { return pageFocus(pid: pid) }
+        // A field in a page behind keeps its page's focus, so it must be the same page.
+        if let last = lastPageFields[pid], last.isReady, last.element != focused,
+           let page = Self.webKitPage(of: focused), Self.webKitPage(of: last.element) == page,
+           Self.hasCaret(last.element, in: page) { return last.element }
+        return focused
+    }
+
+    /// What has the keyboard in an app that is not in front, which names no
+    /// focused element itself: the page field last typed into or clicked, or
+    /// what its lane's newest observation saw focused, while it still is.
+    private func pageFocus(pid: pid_t) -> AXUIElement? {
+        guard let keyWindow = focusedWindow(pid: pid) else { return nil }
+        let keyWindowId = AXWindowBridge.windowId(of: keyWindow)
+        let last = lastPageFields[pid]
+        // A field stays its page's focus while the address bar has the
+        // keyboard. Proof is that the driver gave it the keyboard, or that its
+        // page showed the focus with it.
+        var candidates: [(element: AXUIElement, isProved: Bool)] = last.map { [($0.element, $0.isReady)] } ?? []
+        lock.lock()
+        for observationId in handles.newestObservationIds {
+            let records = recordsByObservation[observationId] ?? []
+            guard let index = ObservedElement.keyboardFocus(in: records, pid: pid, keyWindow: { _ in keyWindowId }),
+                  let element = elementsByObservation[observationId]?[index] else { continue }
+            // This observation is older than a click that failed.
+            let isStale = last?.isReady == false && last?.element == element
+            candidates.append((element, !isStale && Self.pageHadFocus(around: index, in: records)))
+        }
+        lock.unlock()
+        return candidates.first { element, isProved in
+            AXUIElementSetMessagingTimeout(element, AXTimeouts.walkRead)
+            // A handle keeps the ordinary timeout for its next click or type.
+            defer { AXUIElementSetMessagingTimeout(element, AXTimeouts.global) }
+            return Self.getsKeys(element, in: keyWindow)
+                && (isProved || Self.webKitPage(of: element).map(Self.isFocused) ?? true)
+        }?.element
+    }
+
+    /// Whether an observation saw the page around an element with the focus.
+    private static func pageHadFocus(around index: Int, in records: [ObservedElement]) -> Bool {
+        var current: Int? = index
+        while let offset = current, records.indices.contains(offset) {
+            if records[offset].role == "AXWebArea" { return records[offset].focused }
+            current = records[offset].parentIndex.flatMap { $0 < offset ? $0 : nil }
+        }
+        return false
+    }
+
+    /// Whether a field that had the focus still gets the keys of its app, whose
+    /// key window is given. A page shows no focus while its app is not active,
+    /// but its field still gets them. Only a sheet, or another key window such
+    /// as an alert, proves that it does not: a field behind keeps its page's focus.
+    private static func getsKeys(_ element: AXUIElement, in keyWindow: AXUIElement) -> Bool {
+        isFocused(element) && isInWindow(keyWindow, element) && !hasSheet(over: element)
+    }
+
+    /// Notes the page field that a key that follows goes to; `pageFocus` checks
+    /// that it still does. A field that did not get the keyboard, such as a
+    /// disabled one, takes no key from an earlier one whose page still has it.
+    private func notePageField(_ element: AXUIElement, pid: pid_t, isReady: Bool) {
+        if !isReady, let last = lastPageFields[pid]?.element, last != element,
+           let keyWindow = focusedWindow(pid: pid), Self.getsKeys(last, in: keyWindow),
+           Self.webKitPage(of: last).map(Self.isFocused) == true { return }
+        lastPageFields[pid] = (element, isReady)
     }
 
     /// Paced typing pumps the run loop, so someone can take control between
@@ -910,6 +1791,13 @@ final class AccessibilityDriver {
         Self.elementAttribute(Self.shortReadApp(pid), kAXFocusedWindowAttribute)
     }
 
+    /// The app's focused element, which an app in the background may not name.
+    private static func focusedElement(pid: pid_t) -> AXUIElement? {
+        let focused = elementAttribute(shortReadApp(pid), kAXFocusedUIElementAttribute)
+        if let focused { AXUIElementSetMessagingTimeout(focused, AXTimeouts.walkRead) }
+        return focused
+    }
+
     /// The app's element with a walk's short read timeout: the reads behind a
     /// key press must not stack the 2-second global timeout on a slow app.
     private static func shortReadApp(_ pid: pid_t) -> AXUIElement {
@@ -931,14 +1819,15 @@ final class AccessibilityDriver {
         let cancel = name == "escape" || name == "esc"
         guard cancel || name == "return" || name == "enter" else { return nil }
         // Return in a multi-line text view is a new line, as it is for a person.
-        if !cancel, Self.focusedRole(pid: pid) == kAXTextAreaRole { return nil }
+        if !cancel, focusedRole(pid: pid) == kAXTextAreaRole { return nil }
         AXUIElementSetMessagingTimeout(window, AXTimeouts.walkRead)
         let sheets = Self.children(of: window).filter {
             WindowControl.stringAttribute($0, kAXRoleAttribute) == "AXSheet"
         }
         // The newest sheet is the one on top.
         let dialog = sheets.last ?? window
-        guard let button = Self.dialogButton(in: dialog, cancel: cancel, isSheet: !sheets.isEmpty) else { return nil }
+        let isSheet = !sheets.isEmpty || WindowControl.stringAttribute(window, kAXRoleAttribute) == kAXSheetRole
+        guard let button = Self.dialogButton(in: dialog, cancel: cancel, isSheet: isSheet) else { return nil }
         var enabled: CFTypeRef?
         if AXUIElementCopyAttributeValue(button, kAXEnabledAttribute as CFString, &enabled) == .success,
            (enabled as? NSNumber)?.boolValue == false {
@@ -949,9 +1838,8 @@ final class AccessibilityDriver {
     }
 
     /// The role of the app's focused element, through Accessibility.
-    private static func focusedRole(pid: pid_t) -> String? {
-        elementAttribute(shortReadApp(pid), kAXFocusedUIElementAttribute)
-            .flatMap { WindowControl.stringAttribute($0, kAXRoleAttribute) }
+    private func focusedRole(pid: pid_t) -> String? {
+        keyboardElement(pid: pid).flatMap { WindowControl.stringAttribute($0, kAXRoleAttribute) }
     }
 
     /// A plain web page or window is not evidence that an edit shortcut has a
@@ -960,7 +1848,7 @@ final class AccessibilityDriver {
     /// focused controls also receive these keys.
     func hasKeyResponder(pid: pid_t, key: String) -> Bool {
         if hasEditingFocus(pid: pid) { return true }
-        guard let role = Self.focusedRole(pid: pid) else { return false }
+        guard let role = focusedRole(pid: pid) else { return false }
         if ["AXList", "AXTable", "AXOutline", "AXRow", "AXCell", "AXBrowser",
             "AXGrid", "AXCanvas", "AXImage", "AXLayoutArea", "AXGroup"].contains(role) { return true }
         if ["AXWebArea", "AXWindow", "AXScrollArea", "AXTabGroup"].contains(role)
@@ -973,10 +1861,9 @@ final class AccessibilityDriver {
 
     // A window can be key while its page has no first responder for editing.
     func hasEditingFocus(pid: pid_t) -> Bool {
-        guard let field = Self.elementAttribute(Self.shortReadApp(pid), kAXFocusedUIElementAttribute) else { return false }
-        AXUIElementSetMessagingTimeout(field, AXTimeouts.walkRead)
+        guard let field = keyboardElement(pid: pid) else { return false }
         let role = WindowControl.stringAttribute(field, kAXRoleAttribute) ?? ""
-        if [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole, "AXSearchField"].contains(role) { return true }
+        if ObservedElement.typedRoles.contains(role) { return true }
         var writable: DarwinBoolean = false
         return AXUIElementIsAttributeSettable(field, kAXSelectedTextAttribute as CFString, &writable) == .success && writable.boolValue
     }
@@ -1019,6 +1906,9 @@ final class AccessibilityDriver {
     /// One key, by name, to one process.
     func press(pid: pid_t, key: String, modifiers: [String]) throws {
         guard let keyCode = KeyCodes.code(for: key) else {
+            if KeyCodes.isTyped(key, modifiers: modifiers) {
+                return try postText(pid: pid, text: key)
+            }
             throw DriverError(
                 code: DriverErrorCode.invalidArgument,
                 message: "\"\(key)\" is not a key this driver knows. Use a name like return, tab, escape, f5, or a single character."
@@ -1027,67 +1917,21 @@ final class AccessibilityDriver {
         try postKey(pid: pid, keyCode: keyCode, modifiers: KeyCodes.flags(for: modifiers))
     }
 
-    /// Scroll, accessibility-first.
-    func scroll(
-        _ element: AXUIElement,
-        record: ObservedElement,
-        direction: String,
-        amount: Int
-    ) throws {
-        if record.actions.contains("AXScrollToVisible"),
-           AXUIElementPerformAction(element, "AXScrollToVisible" as CFString) == .success,
-           direction == "visible" {
-            return
-        }
-        try scrollNearest(from: element, pid: record.pid, direction: direction, amount: amount)
+    /// Brings an observed element into view. True when that is all a scroll asked for.
+    func scrollToVisible(_ element: AXUIElement, record: ObservedElement, direction: String) -> Bool {
+        record.actions.contains("AXScrollToVisible")
+            && AXUIElementPerformAction(element, "AXScrollToVisible" as CFString) == .success
+            && direction == "visible"
     }
 
-    /// A scroll with no observed target: "scroll whatever this app is showing".
-    ///
-    /// `ade mac-desktop scroll down` is documented to scroll the display, so a
-    /// caller that never observed still has to get a scroll. The app's focused
-    /// window stands in for the element, and the wheel fallback below is the
-    /// same process-targeted post the element path ends in.
-    func scroll(pid: pid_t, direction: String, amount: Int) throws {
-        let root = focusedWindow(pid: pid) ?? AXUIElementCreateApplication(pid)
-        try scrollNearest(from: root, pid: pid, direction: direction, amount: amount)
-    }
-
-    private func scrollNearest(
-        from element: AXUIElement,
-        pid: pid_t,
-        direction: String,
-        amount: Int
-    ) throws {
-        if let scrollBar = findScrollBar(from: element, direction: direction),
-           let current = Self.stringValue(of: scrollBar).flatMap(Double.init) {
-            let step = 0.1 * Double(max(1, amount))
-            let next = max(0, min(1, direction == "down" || direction == "right" ? current + step : current - step))
-            if AXUIElementSetAttributeValue(scrollBar, kAXValueAttribute as CFString, NSNumber(value: next)) == .success {
-                return
-            }
-        }
-        // Process-targeted scroll wheel. Same rule as the keyboard fallback:
-        // delivered to this pid's event queue, not to the window server.
-        let lines = Int32(max(1, amount))
-        let (deltaY, deltaX): (Int32, Int32)
-        switch direction {
-        case "up": (deltaY, deltaX) = (lines, 0)
-        case "down": (deltaY, deltaX) = (-lines, 0)
-        case "left": (deltaY, deltaX) = (0, lines)
-        default: (deltaY, deltaX) = (0, -lines)
-        }
-        guard let event = CGEvent(
-            scrollWheelEvent2Source: nil,
-            units: .line,
-            wheelCount: 2,
-            wheel1: deltaY,
-            wheel2: deltaX,
-            wheel3: 0
-        ) else {
-            throw DriverError(code: DriverErrorCode.internalError, message: "Could not build a scroll event.")
-        }
-        event.postToPid(pid)
+    /// Moves the nearest scroll bar around an element, or in a window. False when there is
+    /// none that takes a value: the wheel can still scroll there.
+    func moveScrollBar(near element: AXUIElement, direction: String, amount: Int) -> Bool {
+        guard let scrollBar = findScrollBar(from: element, direction: direction),
+              let current = Self.stringValue(of: scrollBar).flatMap(Double.init) else { return false }
+        let step = 0.1 * Double(max(1, amount))
+        let next = max(0, min(1, direction == "down" || direction == "right" ? current + step : current - step))
+        return AXUIElementSetAttributeValue(scrollBar, kAXValueAttribute as CFString, NSNumber(value: next)) == .success
     }
 
     private func findScrollBar(from element: AXUIElement, direction: String) -> AXUIElement? {
@@ -1104,12 +1948,7 @@ final class AccessibilityDriver {
                     if wantsVertical == isVertical { return grandchild }
                 }
             }
-            var parent: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(node, kAXParentAttribute as CFString, &parent) == .success else {
-                return nil
-            }
-            // swiftlint:disable:next force_cast
-            current = parent.map { ($0 as! AXUIElement) }
+            current = Self.elementAttribute(node, kAXParentAttribute)
             depth += 1
         }
         return nil
@@ -1138,11 +1977,17 @@ final class AccessibilityDriver {
     }
 
     /// Types a string as unicode key events, so layouts and emoji survive.
-    func postText(pid: pid_t, text: String, paceMs: Int = 0, shouldContinue: () -> Bool = { true }) throws {
+    /// `newLineIsShiftReturn`: in a page a bare Return can submit the form or
+    /// send the message, and a new line must stay in the text.
+    func postText(pid: pid_t, text: String, paceMs: Int = 0, newLineIsShiftReturn: Bool = false, shouldContinue: () -> Bool = { true }) throws {
         for (index, character) in text.enumerated() {
             if index > 0 {
                 RunLoopPump.typingPause(paceMs)
                 try Self.stopIfTakenOver(shouldContinue, typed: index, of: text.count)
+            }
+            if newLineIsShiftReturn, character.isNewline {
+                try postKey(pid: pid, keyCode: KeyCodes.table["return"]!, modifiers: [.maskShift])
+                continue
             }
             var utf16 = Array(String(character).utf16)
             guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
@@ -1163,6 +2008,11 @@ final class AccessibilityDriver {
 /// ANSI layout codes, which is what `CGEvent(keyboardEventSource:virtualKey:)`
 /// wants regardless of the user's layout — the layout is applied downstream.
 enum KeyCodes {
+    /// `_`, `?`, `é`: a character with no key of its own here is typed as text.
+    static func isTyped(_ key: String, modifiers: [String]) -> Bool {
+        key.count == 1 && flags(for: modifiers).subtracting(.maskShift).isEmpty
+    }
+
     static let table: [String: CGKeyCode] = [
         "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
         "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17,

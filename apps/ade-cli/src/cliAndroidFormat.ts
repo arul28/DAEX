@@ -625,7 +625,7 @@ export function formatAndroidAutoRecord(value: unknown): string {
     renderKeyValues(`${BRAND.NAME} Android auto-record`, [
       ["lane", state.laneId],
       ["lane switch", state.lane === false ? "off" : "on"],
-      ["machine switch", state.machine === false ? "off (Settings › Android devices)" : "on"],
+      ["machine switch", state.machine === false ? "off (Settings › Simulators › Android emulators)" : "on"],
       ["auto-record", state.enabled === true ? "on" : "off"],
     ]),
     state.enabled === true
@@ -756,7 +756,7 @@ export function formatAndroidSdkStatus(value: unknown): string {
     lines.push(
       "",
       "Read them: daex android sdk licenses --text. Only the user installs the SDK and accepts the licences, "
-        + `in the ${BRAND.NAME} desktop app: the setup card in the Android tool, or Settings › Android devices.`,
+        + `in the ${BRAND.NAME} desktop app: the setup card in the Android tool, or Settings › Simulators › Android emulators.`,
     );
   }
   const install = isRecord(plan.install) ? plan.install : null;

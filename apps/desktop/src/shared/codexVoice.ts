@@ -55,6 +55,20 @@ export function isCodexVoiceName(value: unknown): value is string {
 export const DEFAULT_CODEX_VOICE_NAME: CodexVoiceName = "cove";
 
 /**
+ * The longest a voice call runs, on every engine and client. The voice says so
+ * itself at the warning, then the brain ends the call.
+ */
+export const VOICE_CALL_LIMIT_MS = 10 * 60_000;
+export const VOICE_CALL_WARNING_MS = 9 * 60_000;
+
+/**
+ * Sent as `userSpokeText` when the user makes sound before any words are known.
+ * Never blank: an older brain refuses a blank value over the web and
+ * iPhone, and that ended the call.
+ */
+export const VOICE_USER_ACTIVITY_MARK = "…";
+
+/**
  * Prebuilt voices accepted by Gemini Live 1 (Live Interactions API).
  * `Fola` is the Live Interactions default; the remaining 30 are Google's
  * published studio voices.
@@ -103,6 +117,41 @@ export const VOICE_ENGINES = ["daex", "codex"] as const;
 export type VoiceEngine = (typeof VOICE_ENGINES)[number];
 export const DEFAULT_VOICE_ENGINE: VoiceEngine = "daex";
 
+export const VOICE_ENGINE_PREFERENCES = ["auto", "daex", "codex"] as const;
+export type VoiceEnginePreference = (typeof VOICE_ENGINE_PREFERENCES)[number];
+export const DEFAULT_VOICE_ENGINE_PREFERENCE: VoiceEnginePreference = "auto";
+
+export type ResolvedVoiceEnginePlan = {
+  primary: VoiceEngine | null;
+  fallback: VoiceEngine | null;
+  /** True only when an explicit user override (`daex` or `codex`) could not be used. */
+  primaryIsExplicitFallback: boolean;
+};
+
+/**
+ * Resolves which concrete voice backend to connect first (and which to fall
+ * back to if startup fails) from the user's unified DAEX Voice preference.
+ */
+export function resolveVoiceEngine(
+  preference: VoiceEnginePreference,
+  availability: { daexReady: boolean; codexReady: boolean },
+): ResolvedVoiceEnginePlan {
+  const { daexReady, codexReady } = availability;
+  if (preference === "auto") {
+    if (daexReady) return { primary: "daex", fallback: codexReady ? "codex" : null, primaryIsExplicitFallback: false };
+    if (codexReady) return { primary: "codex", fallback: null, primaryIsExplicitFallback: false };
+    return { primary: null, fallback: null, primaryIsExplicitFallback: false };
+  }
+  if (preference === "daex") {
+    if (daexReady) return { primary: "daex", fallback: codexReady ? "codex" : null, primaryIsExplicitFallback: false };
+    if (codexReady) return { primary: "codex", fallback: null, primaryIsExplicitFallback: true };
+    return { primary: null, fallback: null, primaryIsExplicitFallback: false };
+  }
+  if (codexReady) return { primary: "codex", fallback: daexReady ? "daex" : null, primaryIsExplicitFallback: false };
+  if (daexReady) return { primary: "daex", fallback: null, primaryIsExplicitFallback: true };
+  return { primary: null, fallback: null, primaryIsExplicitFallback: false };
+}
+
 export const CODEX_VOICE_PERSONALITIES = ["playful", "calm", "focused", "coach", "custom"] as const;
 export type CodexVoicePersonality = (typeof CODEX_VOICE_PERSONALITIES)[number];
 
@@ -112,8 +161,13 @@ export type CodexVoiceUpdateLevel = (typeof CODEX_VOICE_UPDATE_LEVELS)[number];
 export type CodexVoicePreferences = {
   /** Shows the voice button in chat composers. */
   enabled: boolean;
-  /** Preferred voice engine (`daex` = Gemini Live 1, `codex` = Codex realtime). */
-  engine: VoiceEngine;
+  /** Preferred voice backend (`auto`, `daex` = Gemini Live 1, `codex` = ChatGPT/Codex GPT-Live-1.2). */
+  engine: VoiceEnginePreference;
+  /**
+   * The person picked `daex` themselves. v1.2.148 to v1.2.151 saved `daex` for
+   * everyone as the default, so without this mark it reads as `auto`.
+   */
+  engineExplicit?: boolean;
   personality: CodexVoicePersonality;
   /** Used when `personality` is `custom`. */
   customPersonality: string;
@@ -134,7 +188,7 @@ export type CodexVoicePreferences = {
 
 export const DEFAULT_CODEX_VOICE_PREFERENCES: CodexVoicePreferences = {
   enabled: true,
-  engine: DEFAULT_VOICE_ENGINE,
+  engine: DEFAULT_VOICE_ENGINE_PREFERENCE,
   personality: "playful",
   customPersonality: "",
   voice: DEFAULT_CODEX_VOICE_NAME,
@@ -147,6 +201,7 @@ export const DEFAULT_CODEX_VOICE_PREFERENCES: CodexVoicePreferences = {
 
 const TEXT_LIMIT = 600;
 const NAME_LIMIT = 60;
+const NEWER_FIELD_LIMIT = 24;
 
 function pick<T extends string>(value: unknown, allowed: readonly T[], fallback: T): T {
   return typeof value === "string" && (allowed as readonly string[]).includes(value) ? value as T : fallback;
@@ -156,14 +211,29 @@ function text(value: unknown, limit: number): string {
   return typeof value === "string" ? value.trim().slice(0, limit) : "";
 }
 
+/** Fields a newer app saved. They ride along, so a change made here does not erase them on every device. */
+function newerFields(record: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(record).filter(([key, value]) => (
+    !(key in DEFAULT_CODEX_VOICE_PREFERENCES)
+    && key.length <= NAME_LIMIT
+    && (typeof value === "boolean" || typeof value === "number" || (typeof value === "string" && value.length <= TEXT_LIMIT))
+  )).slice(0, NEWER_FIELD_LIMIT));
+}
+
 export function normalizeCodexVoicePreferences(value: unknown): CodexVoicePreferences {
   const record = value && typeof value === "object" ? value as Record<string, unknown> : {};
+  const savedEngine = pick(record.engine, VOICE_ENGINE_PREFERENCES, DEFAULT_VOICE_ENGINE_PREFERENCE);
+  const engine = savedEngine === "daex" && record.engineExplicit !== true ? "auto" : savedEngine;
   const voice = record.voiceExplicit === true && isCodexVoiceName(record.voice)
     ? record.voice
     : pick(record.voice, CODEX_VOICE_NAMES, DEFAULT_CODEX_VOICE_NAME);
   return {
+    ...newerFields(record),
     enabled: record.enabled !== false,
-    engine: pick(record.engine, VOICE_ENGINES, DEFAULT_VOICE_ENGINE),
+    engine,
+    // Kept for `daex` only: an account row is merged over the local settings,
+    // and a mark left from another pick would make an old app's `daex` look chosen.
+    engineExplicit: engine === "daex",
     personality: pick(record.personality, CODEX_VOICE_PERSONALITIES, DEFAULT_CODEX_VOICE_PREFERENCES.personality),
     customPersonality: text(record.customPersonality, TEXT_LIMIT),
     voice,
@@ -365,7 +435,7 @@ export function formatVoiceEndReason(
     case "idle_timeout":
       return "ended after 30s idle";
     case "ceiling_timeout":
-      return "ended after 10m silence";
+      return "ended at the 10 minute limit";
     case "system_sleep":
       return "ended on sleep or lock";
     case "voice":

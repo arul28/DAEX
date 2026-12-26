@@ -1,33 +1,21 @@
 import { useEffect, useMemo, useState } from "react";
-import { CaretRight, CircleNotch, MagnifyingGlass } from "@phosphor-icons/react";
-import { accountProjectOriginUrl, type AccountProjectView } from "../../../../shared/accountProject";
+import { useNavigate } from "react-router-dom";
+import { CaretDown, CircleNotch, MagnifyingGlass, X } from "@phosphor-icons/react";
 import { BRAND } from "../../../../shared/brand";
-import { compareTextInsensitive } from "../../../../shared/formatting";
-import {
-  buildRepositoryCopies,
-  computerCountLabel,
-  copyComputers,
-  repositoryTabFromAccountProject,
-  type CopyComputers,
-  type MachineAddress,
-  type RepositoryCopy,
-} from "../../../../shared/repositoryTab";
-import { useProjectRecords } from "../../../lib/useProjectRecords";
+import { accountRepoScopeKey } from "../../../../shared/accountSettingsScope";
+import { sameRepository } from "../../../../shared/repositoryAliases";
+import type { RepositoryCopy } from "../../../../shared/repositoryTab";
 import { isWebClientMode } from "../../../lib/webClientMode";
 import { ipcErrorMessage } from "../../../lib/format";
 import { matchesAllWords, searchWords } from "../../../lib/searchWords";
-import { withMachineTimeout } from "../../../state/projectMachines";
-import {
-  useAccountProjectList,
-  useRepositoryCopySources,
-  type RepositoryCopySources,
-} from "../../../state/useRepositoryCopies";
+import type { RepositoryCopySources } from "../../../state/useRepositoryCopies";
 import { MiddleTruncatedPath, welcomeDisplayPath, welcomeRelativeTime } from "../../projects/projectPathText";
-import { removeTargetForCopies } from "../../projects/homeProjectRows";
-import { requestRemoveProject } from "../../projects/removeProjectRequest";
-import type { StorageCopySize } from "../../../../shared/types/storage";
 import { formatMeasuredBytes } from "../storage/storageView";
-import { ModernRow, ModernRows, ModernSection } from "../primitives";
+import { useCurrentProject } from "../../../lib/useCurrentProject";
+import { ImportAppsRow } from "../ImportAppsSection";
+import { isSettingAvailable, settingsEntryById } from "../settingsManifest";
+import { ModernRow, ModernRows, ModernSection, SettingsLead, SettingsMore } from "../primitives";
+import { readCopySize, requestRemoveCopy, retryProjectList, useProjectEntries, type ProjectEntry } from "./projectEntries";
 import "./projectsSettings.css";
 
 /**
@@ -44,16 +32,6 @@ import "./projectsSettings.css";
  * machine's project list); an offline machine shows when the account last
  * saw the copy.
  */
-
-type ProjectEntry = {
-  project: AccountProjectView;
-  name: string;
-  repository: string;
-  copies: RepositoryCopy[];
-  computers: CopyComputers;
-  /** Lowercase text the search looks in. */
-  text: string;
-};
 
 function msOf(value: string | number | null | undefined): number | null {
   if (typeof value === "number") return Number.isFinite(value) && value > 0 ? value : null;
@@ -90,27 +68,10 @@ type SizeState =
   | { kind: "outdated" }
   | { kind: "failed"; message: string };
 
-/** How long a size read may take on another machine: a cold walk takes seconds. */
-const SIZE_READ_TIMEOUT_MS = 30_000;
-
-/**
- * "Repo 1.2 GB · DAEX 3.3 GB", measured by the copy's own machine with the
- * project closed: this computer's main process, or another machine's brain.
- * Null from a machine whose DAEX is too old to measure a copy.
- */
-async function readCopySize(pin: MachineAddress): Promise<{ text: string; title: string } | null> {
-  let size: StorageCopySize;
-  if (pin.kind === "local") {
-    const getCopySize = window.ade.project.getCopySize;
-    if (typeof getCopySize !== "function") return null;
-    size = await getCopySize(pin.rootPath);
-  } else {
-    const getProjectCopySize = window.ade.remoteRuntime.getProjectCopySize;
-    if (typeof getProjectCopySize !== "function") return null;
-    const answer = await getProjectCopySize(pin.targetId, pin.projectId);
-    if (!answer.supported) return null;
-    size = answer.size;
-  }
+/** "Repo 1.2 GB · DAEX 3.3 GB", or null from a machine whose DAEX is too old to measure a copy. */
+async function readCopySizeText(copy: RepositoryCopy): Promise<{ text: string; title: string } | null> {
+  const size = await readCopySize(copy);
+  if (!size) return null;
   const repo = formatMeasuredBytes(size.repoBytes, size.repoPartial, size.platform);
   const ade = formatMeasuredBytes(size.adeBytes, size.adePartial, size.platform);
   return {
@@ -134,9 +95,7 @@ function CopySize({ copy }: { copy: RepositoryCopy }) {
     if (!pin) return undefined;
     let cancelled = false;
     setState({ kind: "reading" });
-    const call = readCopySize(pin);
-    const timed = copy.isThisMachine ? call : withMachineTimeout(call, copy.machineName, SIZE_READ_TIMEOUT_MS);
-    timed.then(
+    readCopySizeText(copy).then(
       (size) => {
         if (!cancelled) setState(size ? { kind: "ready", ...size } : { kind: "outdated" });
       },
@@ -209,17 +168,8 @@ function CopyRow({
         <button
           type="button"
           className="ade-modern-btn"
-          onClick={() => requestRemoveProject({
-            kind: "target",
-            ...removeTargetForCopies({
-              key: entry.project.id,
-              displayName: entry.name,
-              gitOriginUrl: entry.copies.find((candidate) => candidate.gitOriginUrl)?.gitOriginUrl ?? accountProjectOriginUrl(entry.project),
-              copies: entry.copies.filter((candidate) => !candidate.isAdeCloud),
-              accountProjectId: entry.project.id,
-              current: copy,
-            }),
-          })}
+          data-size="sm"
+          onClick={() => requestRemoveCopy(entry, copy)}
         >
           Remove…
         </button>
@@ -241,34 +191,29 @@ function ProjectRow({
   sources: RepositoryCopySources;
   webMode: boolean;
 }) {
-  const { computers, copies } = entry;
-  // A computer can hold more than one copy (and DAEX Cloud lane computers are listed but not counted), so say both.
-  const where = copies.length > computers.count
-    ? `${copies.length} copies on ${computerCountLabel(computers.count)}`
-    : `On ${computerCountLabel(computers.count)}`;
-  const summary = computers.count === 0
-    ? "No copy on any computer"
-    : `${where}${computers.reachableCount < computers.count ? `, ${computers.reachableCount} online` : ""}`;
+  const copySummary = entry.copies.length === 0
+    ? "No copies"
+    : entry.copies.length === 1
+      ? "1 copy"
+      : `${entry.copies.length} copies`;
   return (
     <div className="ade-projects-row" data-open={open ? "true" : undefined}>
       <button type="button" className="ade-projects-row-head" aria-expanded={open} onClick={onToggle}>
-        <CaretRight size={11} weight="bold" className="ade-projects-caret" aria-hidden />
         <span className="ade-projects-row-text">
           <span className="ade-projects-row-name">{entry.name}</span>
           <span className="ade-projects-row-repo">{entry.repository}</span>
         </span>
-        <span className="ade-projects-row-count">{summary}</span>
+        <span className="ade-projects-row-count">{copySummary}</span>
+        <CaretDown size={12} weight="bold" className="ade-projects-caret" aria-hidden />
       </button>
       {open ? (
         <div className="ade-projects-copies">
           {entry.copies.length === 0 ? (
-            <p className="ade-modern-muted">No computer has a folder of this project. Open it from Home to add one.</p>
+            <p className="ade-projects-copies-empty">No computer has a folder of this project. Open it from Home to add one.</p>
           ) : (
-            <ModernRows>
-              {entry.copies.map((copy) => (
-                <CopyRow key={`${copy.machineId}\n${copy.rootPath}`} entry={entry} copy={copy} sources={sources} webMode={webMode} />
-              ))}
-            </ModernRows>
+            entry.copies.map((copy) => (
+              <CopyRow key={`${copy.machineId}\n${copy.rootPath}`} entry={entry} copy={copy} sources={sources} webMode={webMode} />
+            ))
           )}
         </div>
       ) : null}
@@ -278,26 +223,25 @@ function ProjectRow({
 
 export function ProjectsSettingsPage() {
   const webMode = isWebClientMode();
-  const list = useAccountProjectList();
-  const sources = useRepositoryCopySources(true);
-  const projects = list.state === "ready" ? list.projects : null;
-  const scopes = useMemo(() => (projects ?? []).map((project) => project.repoKey), [projects]);
-  const names = useProjectRecords(scopes, null);
+  const { state: listState, entries, sources } = useProjectEntries();
+  const navigate = useNavigate();
+  const { binding: openBinding, rootPath: openRootPath, name: openProject } = useCurrentProject();
   const [query, setQuery] = useState("");
   const [openIds, setOpenIds] = useState<ReadonlySet<string>>(() => new Set());
 
-  const entries = useMemo((): ProjectEntry[] => (projects ?? []).map((project) => {
-    const copies = buildRepositoryCopies(repositoryTabFromAccountProject(project), { ...sources, accountCopies: project.copies });
-    const name = names.byScope.get(project.repoKey) ?? project.name;
-    const repository = `${project.owner}/${project.name}`;
-    const text = [name, repository, ...copies.flatMap((copy) => [copy.rootPath, welcomeDisplayPath(copy.rootPath), copy.machineName])]
-      .join("\n")
-      .toLowerCase();
-    return { project, name, repository, copies, computers: copyComputers(copies), text };
-  }).sort((left, right) => compareTextInsensitive(left.name, right.name)), [names, projects, sources]);
-
   const words = searchWords(query);
-  const shown = words.length === 0 ? entries : entries.filter((entry) => matchesAllWords(entry.text, words));
+  const shown = words.length === 0 ? entries ?? [] : (entries ?? []).filter((entry) => matchesAllWords(entry.text, words));
+
+  const computerCount = useMemo(() => {
+    if (!entries) return 0;
+    const ids = new Set<string>();
+    for (const entry of entries) {
+      for (const copy of entry.copies) {
+        if (!copy.isAdeCloud) ids.add(copy.machineId);
+      }
+    }
+    return ids.size;
+  }, [entries]);
 
   const toggle = (id: string) => setOpenIds((current) => {
     const next = new Set(current);
@@ -306,59 +250,149 @@ export function ProjectsSettingsPage() {
     return next;
   });
 
+  const canOpenLocation = Boolean(openProject && isSettingAvailable(settingsEntryById("location.project-name")!));
+  const hasListSection = entries != null && entries.length > 0;
+
+  const openProjectInList = useMemo(() => {
+    if (!entries || !openProject) return false;
+    const openRepoKey = accountRepoScopeKey(openBinding?.gitOriginUrl ?? null);
+    const projects = entries.map((entry) => entry.project);
+    return entries.some((entry) => {
+      if (openRepoKey && sameRepository(entry.project.repoKey, openRepoKey, projects)) return true;
+      return entry.copies.some((copy) => {
+        if (openBinding?.kind === "remote") {
+          return copy.address?.kind === "remote" && copy.address.key === openBinding.key;
+        }
+        return Boolean(openRootPath && copy.isThisMachine && copy.rootPath === openRootPath);
+      });
+    });
+  }, [entries, openBinding, openProject, openRootPath]);
+
+  let leadFact: string;
+  let leadSub: string | undefined;
+  if (listState === "signed_out") {
+    leadFact = "Sign in to see your projects";
+    leadSub = "Your projects and their copies on each computer follow your account.";
+  } else if (listState === "failed") {
+    leadFact = "Couldn't read your projects";
+    leadSub = openProject ? `Open now: ${openProject}.` : `${BRAND.NAME} couldn't reach your project list.`;
+  } else if (!entries) {
+    leadFact = "Reading your projects…";
+    leadSub = openProject ? `Open now: ${openProject}.` : undefined;
+  } else if (entries.length === 0) {
+    leadFact = "No projects yet";
+    leadSub = openProject
+      ? `Open now: ${openProject} (not synced to your account). Add a project from Home to start working in lanes.`
+      : "Add a project from Home to start working in lanes.";
+  } else {
+    leadFact = `${entries.length} ${entries.length === 1 ? "project" : "projects"}`;
+    leadSub = [
+      computerCount > 0 ? `Across ${computerCount} ${computerCount === 1 ? "computer" : "computers"}.` : null,
+      openProject
+        ? openProjectInList
+          ? `Open now: ${openProject}.`
+          : `Open now: ${openProject} (not synced to your account).`
+        : null,
+    ].filter(Boolean).join(" ") || undefined;
+  }
+
+  const leadAction = (canOpenLocation || listState === "failed") ? (
+    <>
+      {listState === "failed" ? (
+        <button type="button" className="ade-modern-btn" onClick={retryProjectList}>
+          Try again
+        </button>
+      ) : null}
+      {canOpenLocation ? (
+        <button type="button" className="ade-modern-btn" onClick={() => navigate("/settings?tab=location")} title={`Open ${openProject} settings`}>
+          <span className="ade-projects-ellipsis">Open {openProject} settings</span>
+        </button>
+      ) : null}
+    </>
+  ) : undefined;
+
   return (
-    <ModernSection
-      group="Projects"
-      anchor="projects-list"
-      title="On your account"
-      hint={projects
-        ? `${projects.length} ${projects.length === 1 ? "project" : "projects"} on your account. Open one to see its copies on each computer.`
-        : "The projects on your account, and their copies on each computer."}
-    >
-      {list.state === "signed_out" ? (
-        <p className="ade-modern-muted">Sign in to see the projects on your account.</p>
-      ) : !projects ? (
-        <p className="ade-modern-muted">Reading your projects…</p>
-      ) : projects.length === 0 ? (
-        <p className="ade-modern-muted">No projects on your account yet. Add one from Home.</p>
-      ) : (
-        <div className="ade-projects-page">
-          <label className="ade-projects-search">
-            <MagnifyingGlass size={13} aria-hidden />
-            <input
-              className="kit-input"
-              type="search"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Escape" && query) {
-                  event.stopPropagation();
-                  setQuery("");
-                }
-              }}
-              placeholder="Search by name, repository, folder or computer"
-              aria-label="Search projects"
-              spellCheck={false}
-            />
-          </label>
-          {shown.length === 0 ? (
-            <p className="ade-modern-muted">Nothing matches “{query.trim()}”.</p>
-          ) : (
-            <div className="ade-projects-list">
-              {shown.map((entry) => (
-                <ProjectRow
-                  key={entry.project.id}
-                  entry={entry}
-                  open={openIds.has(entry.project.id)}
-                  onToggle={() => toggle(entry.project.id)}
-                  sources={sources}
-                  webMode={webMode}
+    <div className="ade-settings-stack">
+      <div
+        className="ade-projects-lead"
+        id={!hasListSection ? "projects-list" : undefined}
+        data-settings-anchor={!hasListSection ? "projects-list" : undefined}
+      >
+        <SettingsLead tone="blue" fact={leadFact} sub={leadSub} action={leadAction} />
+      </div>
+
+      {hasListSection ? (
+        <ModernSection
+          group="Projects"
+          anchor="projects-list"
+          title="On your account"
+          hint={entries && entries.length > 0 ? "Open one to see its folder on each computer." : undefined}
+        >
+          {entries && entries.length > 0 ? (
+            <div className="ade-projects-page">
+              <div className="ade-projects-search">
+                <MagnifyingGlass size={13} className="ade-projects-search-icon" aria-hidden />
+                <input
+                  className="ade-modern-field"
+                  type="text"
+                  value={query}
+                  onChange={(event) => setQuery(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape" && query) {
+                      event.stopPropagation();
+                      setQuery("");
+                    }
+                  }}
+                  placeholder="Search by name, repository, folder or computer"
+                  aria-label="Search projects"
+                  spellCheck={false}
                 />
-              ))}
+                {query.length > 0 ? (
+                  <button
+                    type="button"
+                    className="ade-projects-search-clear"
+                    aria-label="Clear search"
+                    onClick={() => setQuery("")}
+                  >
+                    <X size={12} weight="bold" aria-hidden />
+                  </button>
+                ) : null}
+              </div>
+              {shown.length === 0 ? (
+                <ModernRows>
+                  <ModernRow
+                    title={`Nothing matches “${query.trim()}”.`}
+                    control={(
+                      <button type="button" className="ade-modern-btn" data-variant="ghost" data-size="sm" onClick={() => setQuery("")}>
+                        Clear search
+                      </button>
+                    )}
+                  />
+                </ModernRows>
+              ) : (
+                <ModernRows>
+                  {shown.map((entry) => (
+                    <ProjectRow
+                      key={entry.project.id}
+                      entry={entry}
+                      open={openIds.has(entry.project.id)}
+                      onToggle={() => toggle(entry.project.id)}
+                      sources={sources}
+                      webMode={webMode}
+                    />
+                  ))}
+                </ModernRows>
+              )}
             </div>
-          )}
-        </div>
-      )}
-    </ModernSection>
+          ) : null}
+        </ModernSection>
+      ) : null}
+
+      {isSettingAvailable(settingsEntryById("advanced.import-apps")!) ? (
+        <SettingsMore>
+          <ImportAppsRow />
+        </SettingsMore>
+      ) : null}
+    </div>
   );
 }

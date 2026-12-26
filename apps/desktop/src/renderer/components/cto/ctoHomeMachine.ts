@@ -29,7 +29,9 @@ import { isAdeCloudProjectMachine, type ProjectMachine } from "../../state/proje
 import { accountRepoScopeKey } from "../../../shared/accountSettingsScope";
 import { isAccountAnsweredPin, isAdeCloudTargetId } from "../../../shared/adeCloud/binding";
 import { savedChatsMachineKey } from "../../../shared/cloudSavedChats";
-import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
+import { normalizeGitRemoteIdentity, pickCtoCheckout } from "../../../shared/crossMachineHandoff";
+import { machineIdOfSlot } from "../../../shared/machineIdentity";
+import type { RepositoryCopy } from "../../../shared/repositoryTab";
 import type { OpenProjectBinding } from "../../../shared/types";
 import {
   CTO_HOME_SETTING_KEY,
@@ -39,6 +41,19 @@ import {
 
 export { CTO_HOME_SETTING_KEY, isCtoHomeMachineRecord, type CtoHomeMachineRecord };
 
+/**
+ * `machine` through the folder its CTO lives in, whichever folder the lanes
+ * come from. That folder can be the only one there: a Git worktree is no copy
+ * of the repository, so the machine list says the computer has none.
+ */
+export function withCtoFolder(machine: ProjectMachine, folders: readonly RepositoryCopy[]): ProjectMachine {
+  const machineId = machineIdOfSlot(machine.machineId);
+  const folder = pickCtoCheckout(folders
+    .filter((entry) => entry.machineId === machineId && entry.address)
+    .map((entry) => ({ ...entry, lastOpenedAt: entry.lastSeenAt })))?.address;
+  if (!folder || folder.key === machine.pin?.key) return machine;
+  return { ...machine, pin: folder, hasRepo: true, routable: true };
+}
 
 /**
  * The machines the CTO's home can be picked from: This computer and every

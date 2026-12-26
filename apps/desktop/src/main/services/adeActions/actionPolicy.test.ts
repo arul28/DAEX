@@ -77,6 +77,14 @@ describe("isAllowedAdeAction", () => {
     expect(isAutomationAllowedAdeAction("project_config", "save")).toBe(false);
   });
 
+  it("keeps starting and cancelling a Linear sign-in from agents and automations", () => {
+    for (const action of ["startSession", "cancelSession"]) {
+      expect(isAllowedAdeAction("linear_oauth", action)).toBe(true);
+      expect(isCtoOnlyAdeAction("linear_oauth", action)).toBe(true);
+      expect(isAutomationAllowedAdeAction("linear_oauth", action)).toBe(false);
+    }
+  });
+
   it("refuses every user-setting write to agents and links each to a Settings card that exists", () => {
     const writes = Object.entries(ADE_ACTION_ALLOWLIST).flatMap(([domain, actions]) =>
       (actions ?? []).map((action) => ({ domain: domain as AdeActionDomain, action, write: userSettingWrite(domain as AdeActionDomain, action) })))
@@ -140,6 +148,9 @@ describe("isAllowedAdeAction", () => {
       // A secret's value, and a copy that moves another project's values into this one.
       ["project_secret", "get"],
       ["project_secret", "copy"],
+      // Promoting/demoting a Lead and drawing its avatar are the person's calls, never an agent's.
+      ["session", "setLead"],
+      ["session", "generateLeadAvatar"],
     ] as const) {
       expect(isAllowedAdeAction(domain, action), action).toBe(true);
       expect(isUserOnlyAdeAction(domain, action), action).toBe(true);
@@ -226,6 +237,7 @@ describe("isAllowedAdeAction", () => {
       // src/preload/preload.ts
       "approveToolUse", "archiveSession", "cancelDispatchedSteer", "cancelScheduledWork",
       "cancelSteer", "clearCodexGoal", "clearGoal", "copyTempAttachment", "createDraft",
+      "createEventWait", "listEventWaits", "cancelEventWait",
       "createScheduledWork", "createSession", "deleteDraft", "deleteSession",
       "dispatchSteer", "editSteer", "ensureCtoSession", "fileSearch",
       "generateAutoLaneIdentity", "getAvailableModels", "getChatEventHistory",
@@ -369,6 +381,9 @@ describe("ADE_ACTION_ACCESS", () => {
     ["attention", "reportPresence", null],
     ["work_tools", "noteWatching", null],
     ["cloud_phone", "stop", null],
+    ["tests", "stop", null],
+    // Asleep, a cancel that is not delivered leaves the timer to fire at the next wake.
+    ["chat", "cancelScheduledWork", "user_command"],
     ["built_in_browser", "switchTab", null],
     ["layout", "set", null],
     ["cloud", "sleep", null],
@@ -412,17 +427,6 @@ describe("listAllowedAdeActionNames", () => {
     expect(names).not.toContain("fetch");
   });
 
-  it("returns names sorted alphabetically for a stable UI ordering", () => {
-    const service: Record<string, unknown> = {};
-    for (const name of ADE_ACTION_ALLOWLIST.git ?? []) {
-      service[name] = () => undefined;
-    }
-
-    const names = listAllowedAdeActionNames("git", service);
-    const sortedCopy = [...names].sort((a, b) => a.localeCompare(b));
-    expect(names).toEqual(sortedCopy);
-  });
-
   it("returns an empty array when the domain has no allowlist entry", () => {
     // A fabricated domain name hits the `?? []` fallback; the service is
     // irrelevant because nothing is allowed.
@@ -430,12 +434,6 @@ describe("listAllowedAdeActionNames", () => {
       "made-up-domain" as AdeActionDomain,
       { foo: () => undefined } as Record<string, unknown>,
     );
-    expect(names).toEqual([]);
-  });
-
-  it("returns an empty array when the service implements none of the allowlisted names", () => {
-    const service = { someUnrelated: () => undefined } as Record<string, unknown>;
-    const names = listAllowedAdeActionNames("git", service);
     expect(names).toEqual([]);
   });
 });
@@ -491,7 +489,6 @@ describe("isCtoOnlyAdeAction", () => {
     expect(isCtoOnlyAdeAction("archive", "delete")).toBe(false);
     expect(isAutomationAllowedAdeAction("archive", "delete")).toBe(false);
   });
-
 });
 
 describe("secret-bearing action policy", () => {

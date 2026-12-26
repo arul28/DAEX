@@ -13,7 +13,7 @@ const SEND_BUFFER = 4 * 1024 * 1024;
 const HELLO_TIMEOUT_MS = 30_000;
 const MAX_RETRIES = 8;
 
-function frame(type: number, connection: number, payload?: Buffer): Buffer {
+function frame(type: number, connection: number, payload?: Buffer): Buffer<ArrayBuffer> {
   const bytes = Buffer.allocUnsafe(HEADER + (payload?.length ?? 0));
   bytes.writeUInt8(type, 0);
   bytes.writeUInt32BE(connection, 1);
@@ -183,7 +183,7 @@ export class CloudPhoneNomacTunnel {
     if (this.drain) socket.pause();
   }
 
-  private send(bytes: Buffer): void {
+  private send(bytes: Buffer<ArrayBuffer>): void {
     const ws = this.ws;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     ws.send(bytes);

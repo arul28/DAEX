@@ -1,0 +1,102 @@
+/* The sky behind your name. Every colour comes from the theme (`--sky-*`), and
+   nothing moves. White text in either theme, so the sky stays dark. */
+.ade-you {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-height: 96px;
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  isolation: isolate;
+  color: #fff;
+  background:
+    radial-gradient(58% 78% at 84% 116%, color-mix(in oklab, var(--sky-gold) 92%, transparent), transparent 68%),
+    radial-gradient(92% 100% at 38% 124%, color-mix(in oklab, var(--sky-rose) 84%, transparent), transparent 74%),
+    linear-gradient(180deg, color-mix(in oklab, var(--sky-dusk) 42%, #06050e) 0%, color-mix(in oklab, var(--sky-dusk) 82%, #0b0a18) 58%, var(--sky-dusk) 100%);
+}
+/* A few stars, in the dark part only. */
+.ade-you::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 38% 0;
+  z-index: -1;
+  background-image:
+    radial-gradient(1.1px 1.1px at 8% 22%, rgba(255, 255, 255, 0.85), transparent),
+    radial-gradient(0.9px 0.9px at 17% 58%, rgba(255, 255, 255, 0.55), transparent),
+    radial-gradient(1.3px 1.3px at 29% 16%, rgba(255, 255, 255, 0.75), transparent),
+    radial-gradient(0.8px 0.8px at 36% 66%, rgba(255, 255, 255, 0.5), transparent),
+    radial-gradient(1px 1px at 47% 34%, rgba(255, 255, 255, 0.7), transparent),
+    radial-gradient(1.4px 1.4px at 58% 14%, rgba(255, 255, 255, 0.85), transparent),
+    radial-gradient(0.8px 0.8px at 66% 54%, rgba(255, 255, 255, 0.45), transparent),
+    radial-gradient(1px 1px at 76% 26%, rgba(255, 255, 255, 0.65), transparent),
+    radial-gradient(1.2px 1.2px at 89% 12%, rgba(255, 255, 255, 0.75), transparent),
+    radial-gradient(0.8px 0.8px at 94% 48%, rgba(255, 255, 255, 0.4), transparent);
+}
+.ade-you::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: linear-gradient(90deg, rgba(0, 0, 0, 0.28), transparent 58%);
+}
+.ade-you-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  width: 100%;
+  min-width: 0;
+  padding: 16px 18px;
+}
+.ade-you-face {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 54px;
+  height: 54px;
+  border-radius: 999px;
+  color: #fff;
+  background: rgba(8, 6, 20, 0.34);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.26), 0 14px 26px -12px rgba(4, 2, 14, 0.75);
+}
+.ade-you-face span { color: #fff; }
+.ade-you-words { flex: 1; min-width: 0; }
+.ade-you-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 20px;
+  line-height: 1.2;
+  font-weight: 600;
+  letter-spacing: -0.022em;
+}
+.ade-you-line { margin-top: 1px; font-size: 13px; line-height: 1.45; color: rgba(255, 255, 255, 0.86); }
+.ade-you-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 11px;
+  border: 0;
+  border-radius: 999px;
+  font: inherit;
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.92);
+  text-decoration: none;
+  cursor: pointer;
+  background: rgba(8, 6, 22, 0.42);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.2);
+  backdrop-filter: blur(8px);
+  transition: background-color 140ms ease, box-shadow 140ms ease;
+}
+.ade-you-pill:hover { background: rgba(8, 6, 22, 0.58); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.34); }
+.ade-you-pill-dot { width: 6px; height: 6px; border-radius: 999px; background: #34d399; }
+.ade-you-pill[data-warn="true"] {
+  color: #ffe2a8;
+  background: rgba(58, 34, 8, 0.62);
+  box-shadow: inset 0 0 0 1px rgba(255, 181, 71, 0.42);
+}
+.ade-you-pill[data-warn="true"] .ade-you-pill-dot { background: #ffb547; }
+.ade-you[data-signed-out="true"] { align-items: center; justify-content: center; padding: 34px 20px; }

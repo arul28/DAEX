@@ -148,10 +148,15 @@ export type ModelDescriptor = {
   openCodeVariantKeys?: Record<string, string>;
   /**
    * The audio, video and PDF input this OpenCode model takes, from OpenCode's
-   * `capabilities.input`. Absent when OpenCode was never asked; then a file
+   * `capabilities.input`. Absent when OpenCode was never asked; then a PDF
    * goes as a file part and OpenCode decides.
    */
   openCodeMediaInput?: AttachmentMediaKind[];
+  /**
+   * The audio MIME types OpenCode sends this model as sound. Absent when it
+   * sends none, also for a model that lists audio (`openCodeAudioTypes`).
+   */
+  openCodeAudioTypes?: string[];
   /**
    * Non-image media input this Codex model takes natively (e.g. `["audio"]`
    * for GPT-6.3 Astra's `localAudio` input). Live `model/list` `inputModalities`
@@ -224,7 +229,6 @@ export type DynamicLocalModelDescriptorOptions = {
   discoverySource?: ModelDescriptor["discoverySource"];
 };
 
-export type WorkerExecutionPath = "cli" | "api" | "local";
 export type ModelProviderGroup =
   | "claude"
   | "codex"
@@ -518,19 +522,20 @@ export const MODEL_REGISTRY: ModelDescriptor[] = [
     isCliWrapped: true,
     inputPricePer1M: 8,
     outputPricePer1M: 40,
+    cacheReadPricePer1M: 0.2,
     costTier: "very_high",
   },
   {
-    id: "anthropic/claude-opus-5-5",
+    id: "anthropic/claude-opus-5-6",
     shortId: "opus",
     aliases: [
       "opus",
-      "opus-5.5",
-      "opus-5-5",
-      "claude-opus-5-5",
-      "anthropic/claude-opus-5-5-api",
+      "opus-5.6",
+      "opus-5-6",
+      "claude-opus-5-6",
+      "anthropic/claude-opus-5-6-api",
     ],
-    displayName: "Claude Opus 5.5",
+    displayName: "Claude Opus 5.6",
     family: "anthropic",
     authTypes: ["cli-subscription"],
     contextWindow: 1_000_000,
@@ -538,37 +543,40 @@ export const MODEL_REGISTRY: ModelDescriptor[] = [
     capabilities: ALL_CAPS,
     reasoningTiers: ["low", "medium", "high", "xhigh", "max", "ultracode"],
     defaultReasoningEffort: "medium",
-    serviceTiers: ["fast"],
+    // No fast tier: Opus 5.6 runs fast only on Google Cloud, and Claude Code
+    // 2.1.354 drops `speed: "fast"` for it everywhere else, so a Fast toggle
+    // would show on while the chat runs and bills at standard speed.
     color: "#D97706",
     providerRoute: "claude-cli",
-    providerModelId: "claude-opus-5-5",
+    providerModelId: "claude-opus-5-6",
     cliCommand: "claude",
     isCliWrapped: true,
     inputPricePer1M: 4,
     outputPricePer1M: 20,
+    cacheReadPricePer1M: 0.2,
     costTier: "very_high",
   },
   {
-    id: "anthropic/claude-sonnet-5-5",
+    id: "anthropic/claude-sonnet-5-6",
     shortId: "sonnet",
     aliases: [
       "sonnet",
-      "sonnet-5.5",
-      "sonnet-5-5",
-      "claude-sonnet-5-5",
-      "anthropic/claude-sonnet-5-5-api",
+      "sonnet-5.6",
+      "sonnet-5-6",
+      "claude-sonnet-5-6",
+      "anthropic/claude-sonnet-5-6-api",
     ],
-    displayName: "Claude Sonnet 5.5",
+    displayName: "Claude Sonnet 5.6",
     family: "anthropic",
     authTypes: ["cli-subscription"],
     contextWindow: 1_000_000,
     maxOutputTokens: 128_000,
     capabilities: ALL_CAPS,
     reasoningTiers: ["low", "medium", "high", "xhigh", "max", "ultracode"],
-    defaultReasoningEffort: "high",
+    defaultReasoningEffort: "medium",
     color: "#8B5CF6",
     providerRoute: "claude-cli",
-    providerModelId: "claude-sonnet-5-5",
+    providerModelId: "claude-sonnet-5-6",
     cliCommand: "claude",
     isCliWrapped: true,
     inputPricePer1M: 2,
@@ -644,7 +652,65 @@ export const MODEL_REGISTRY: ModelDescriptor[] = [
     isCliWrapped: true,
     inputPricePer1M: 10,
     outputPricePer1M: 50,
+    cacheReadPricePer1M: 0.25,
     costTier: "very_high",
+  },
+  {
+    id: "anthropic/claude-opus-5-5",
+    shortId: "opus-5-5",
+    aliases: [
+      "opus-5.5",
+      "opus-5-5",
+      "claude-opus-5-5",
+      "anthropic/claude-opus-5-5-api",
+    ],
+    displayName: "Claude Opus 5.5",
+    successorId: "anthropic/claude-opus-5-6",
+    family: "anthropic",
+    authTypes: ["cli-subscription"],
+    contextWindow: 1_000_000,
+    maxOutputTokens: 128_000,
+    capabilities: ALL_CAPS,
+    reasoningTiers: ["low", "medium", "high", "xhigh", "max", "ultracode"],
+    defaultReasoningEffort: "medium",
+    serviceTiers: ["fast"],
+    color: "#D97706",
+    providerRoute: "claude-cli",
+    providerModelId: "claude-opus-5-5",
+    cliCommand: "claude",
+    isCliWrapped: true,
+    inputPricePer1M: 4,
+    outputPricePer1M: 20,
+    cacheReadPricePer1M: 0.2,
+    costTier: "very_high",
+  },
+  {
+    id: "anthropic/claude-sonnet-5-5",
+    shortId: "sonnet-5-5",
+    aliases: [
+      "sonnet-5.5",
+      "sonnet-5-5",
+      "claude-sonnet-5-5",
+      "anthropic/claude-sonnet-5-5-api",
+    ],
+    displayName: "Claude Sonnet 5.5",
+    successorId: "anthropic/claude-sonnet-5-6",
+    family: "anthropic",
+    authTypes: ["cli-subscription"],
+    contextWindow: 1_000_000,
+    maxOutputTokens: 128_000,
+    capabilities: ALL_CAPS,
+    reasoningTiers: ["low", "medium", "high", "xhigh", "max", "ultracode"],
+    defaultReasoningEffort: "high",
+    color: "#8B5CF6",
+    providerRoute: "claude-cli",
+    providerModelId: "claude-sonnet-5-5",
+    cliCommand: "claude",
+    isCliWrapped: true,
+    inputPricePer1M: 2,
+    outputPricePer1M: 10,
+    cacheReadPricePer1M: 0.1,
+    costTier: "medium",
   },
   {
     id: "anthropic/claude-sonnet-5",
@@ -1512,9 +1578,11 @@ export const MODEL_REGISTRY: ModelDescriptor[] = [
   // given an effort it does not accept. Verified on 1.5.27 from the entry
   // call's own catalog (`models.availableModels`): Neon and Hydrogen take
   // low/medium/high/xhigh, Carbon and Claude Opus/Sonnet 5.5 stop at high,
-  // and the Orchestrators take none.
+  // and the Orchestrators take none. Helium's levels: a signed-in
+  // `session/new` on 1.6.4.
   antigravityRow("gemini-4-neon", "antigravity-gemini-4-neon", "Gemini 4 Neon", ["low", "medium", "high", "xhigh"]),
   antigravityRow("gemini-4-carbon", "antigravity-gemini-4-carbon", "Gemini 4 Carbon", ["low", "medium", "high"]),
+  antigravityRow("gemini-helium", "antigravity-gemini-helium", "Gemini Helium", ["low", "medium", "high", "xhigh"]),
   antigravityRow("gemini-4-hydrogen", "antigravity-gemini-4-hydrogen", "Gemini 4 Hydrogen", ["low", "medium", "high", "xhigh"]),
   antigravityRow("gemini-pro-orchestrator-neon", "antigravity-orchestrator-neon", "Orchestrator (Neon)"),
   antigravityRow("gemini-pro-orchestrator", "antigravity-orchestrator-carbon", "Orchestrator (Carbon)"),
@@ -2304,10 +2372,26 @@ export function normalizeAnthropicRuntimeAlias(modelId: string): {
     };
   }
   if (
+    normalized === "claude-sonnet-5-6"
+    || normalized === "sonnet-5.6"
+    || normalized === "sonnet-5-6"
+    || normalized === "sonnet"
+  ) {
+    return {
+      modelId: "claude-sonnet-5-6",
+      displayName: "Claude Sonnet 5.6",
+      contextWindow: 1_000_000,
+      maxOutputTokens: 128_000,
+      capabilities: ALL_CAPS,
+      reasoningTiers: ["low", "medium", "high", "xhigh", "max"],
+      defaultReasoningEffort: "medium",
+      wasAlias: normalized !== "claude-sonnet-5-6",
+    };
+  }
+  if (
     normalized === "claude-sonnet-5-5"
     || normalized === "sonnet-5.5"
     || normalized === "sonnet-5-5"
-    || normalized === "sonnet"
   ) {
     return {
       modelId: "claude-sonnet-5-5",
@@ -2354,10 +2438,26 @@ export function normalizeAnthropicRuntimeAlias(modelId: string): {
     };
   }
   if (
+    normalized === "claude-opus-5-6"
+    || normalized === "opus-5.6"
+    || normalized === "opus-5-6"
+    || normalized === "opus"
+  ) {
+    return {
+      modelId: "claude-opus-5-6",
+      displayName: "Claude Opus 5.6",
+      contextWindow: 1_000_000,
+      maxOutputTokens: 128_000,
+      capabilities: ALL_CAPS,
+      reasoningTiers: ["low", "medium", "high", "xhigh", "max"],
+      defaultReasoningEffort: "medium",
+      wasAlias: normalized !== "claude-opus-5-6",
+    };
+  }
+  if (
     normalized === "claude-opus-5-5"
     || normalized === "opus-5.5"
     || normalized === "opus-5-5"
-    || normalized === "opus"
   ) {
     return {
       modelId: "claude-opus-5-5",
@@ -2817,22 +2917,6 @@ export function getLiveAcpModelDescriptors(provider: AcpModelProviderGroup): Mod
 }
 
 /**
- * What the curated (non-ACP) registry says about whether a model reasons,
- * matched by model name across families: an ACP agent reports
- * `claude-sonnet-4.6` for the model curated as Anthropic's
- * `claude-sonnet-4-6`. Undefined when no curated row names the model.
- */
-export function curatedReasoningHintForModelName(name: string): boolean | undefined {
-  const normalize = (value: string) => value.trim().toLowerCase().replace(/[._\s]+/g, "-");
-  const wanted = normalize(name);
-  if (!wanted) return undefined;
-  const row = MODEL_REGISTRY.find((candidate) =>
-    !candidate.providerRoute.endsWith("-acp")
-    && (normalize(candidate.providerModelId) === wanted || normalize(candidate.shortId) === wanted));
-  return row?.capabilities.reasoning;
-}
-
-/**
  * The registry ids a provider's live list named for this account: curated rows
  * it reported (by either id) and its own rows. Empty before any live list.
  */
@@ -2880,13 +2964,6 @@ export function mergeDynamicAcpModelDescriptors(
   replaceDynamicAcpModelDescriptors(provider, [...descriptors, ...rest]);
 }
 
-export function clearDynamicAcpModelDescriptors(): void {
-  dynamicAcpByProvider.clear();
-  liveAcpReportsByProvider.clear();
-  rebuildCuratedAcpLiveRows();
-  dynamicAcpByAlias = new Map<string, ModelDescriptor>();
-}
-
 // ---------------------------------------------------------------------------
 // Meta Muse Code: curated rows plus the live MSP `model/list`
 // ---------------------------------------------------------------------------
@@ -2902,11 +2979,6 @@ export const MUSE_DEFAULT_MODEL_ID = "muse/muse-spark-1.3";
  */
 export function isMuseContributorModelId(providerModelId: string): boolean {
   return /contributor/i.test(providerModelId);
-}
-
-/** Stable ADE id for a Muse model: `muse/<model id>`, the same shape as the curated rows. */
-export function museRegistryIdFor(providerModelId: string): string {
-  return acpRegistryIdFor("muse", providerModelId);
 }
 
 /**
@@ -3012,11 +3084,6 @@ export function museModelDescriptorFromCatalogRow(row: MuseModelCatalogRow): Mod
 /** The curated (registry) rows for one model family, deprecated rows left out. */
 export function listCuratedModelDescriptors(family: ProviderFamily): ModelDescriptor[] {
   return MODEL_REGISTRY.filter((model) => model.family === family && !model.deprecated);
-}
-
-/** Live Muse models the registry does not curate. */
-export function getDynamicMuseModelDescriptors(): ModelDescriptor[] {
-  return getDynamicAcpModelDescriptors("muse");
 }
 
 /** The registry row for a model Muse names by its own id (curated first, then live). */
@@ -3698,24 +3765,6 @@ export function resolveModelDescriptor(modelRef: string): ModelDescriptor | unde
   return getModelById(normalized) ?? resolveModelAlias(normalized);
 }
 
-/**
- * Normalize a free-form model reference to a canonical registry id when possible.
- * Accepts aliases and mixed casing; returns undefined when unknown or blank.
- * When `providerHint` is set, ambiguous refs (e.g. bare Codex runtime names) resolve like the chat runtime.
- */
-export function resolveModelSlug(modelRef: string, providerHint?: ModelProviderGroup): string | undefined {
-  const normalized = modelRef.trim();
-  if (!normalized.length) return undefined;
-  if (providerHint) {
-    const direct = getModelById(normalized);
-    if (direct && !direct.deprecated && matchesProviderGroup(direct, providerHint)) {
-      return direct.id;
-    }
-    return resolveModelDescriptorForProvider(normalized, providerHint)?.id;
-  }
-  return resolveModelDescriptor(normalized)?.id;
-}
-
 function matchesProviderGroup(
   descriptor: ModelDescriptor,
   providerHint?: ModelProviderGroup,
@@ -3782,13 +3831,6 @@ export function resolveModelDescriptorForProvider(
   if (exactSdkMatch) return exactSdkMatch;
 
   return candidates[0];
-}
-
-export function resolveModelIdForProvider(
-  modelRef: string | null | undefined,
-  providerHint?: ModelProviderGroup,
-): string | undefined {
-  return resolveModelDescriptorForProvider(modelRef, providerHint)?.id;
 }
 
 /**
@@ -3866,18 +3908,6 @@ export function getRuntimeModelRefForDescriptor(
     return descriptor.providerModelId;
   }
   return descriptor.id;
-}
-
-export function classifyWorkerExecutionPath(
-  descriptor: ModelDescriptor,
-): WorkerExecutionPath {
-  // Pi has both a tracked native CLI and an isolated SDK chat runtime. This
-  // helper describes the chat execution path, so keep Pi on the SDK side
-  // even though resolveCliProviderForModel() must route its CLI launches.
-  if (descriptor.providerRoute === "pi-sdk") return "api";
-  if (resolveCliProviderForModel(descriptor)) return "cli";
-  if (descriptor.authTypes.includes("local")) return "local";
-  return "api";
 }
 
 /** The family each CLI-wrapped provider's curated rows carry. A row must be CLI-wrapped to belong to it. */
@@ -4078,8 +4108,9 @@ export function getDefaultModelDescriptor(
     return pickDefaultCursorDescriptorFromCliList([createDynamicCursorCliModelDescriptor("auto", "Auto")]);
   }
   if (provider === "droid" && models.length === 0) {
+    // Droid's own list names this id, and so does models.dev (2026-12-24).
     return pickDefaultDroidDescriptorFromCliList([
-      createDynamicDroidCliModelDescriptor("claude-sonnet-4-5-20250929"),
+      createDynamicDroidCliModelDescriptor("claude-sonnet-5"),
     ]);
   }
   return pickDefaultModelForProvider(provider, models);
@@ -4105,8 +4136,29 @@ export function getAppDefaultModelDescriptor(): ModelDescriptor | undefined {
  */
 export const FREE_MODEL_FALLBACK_DEFAULT_ID = "opencode/opencode/big-pickle";
 
+/**
+ * Live OpenCode Zen free model ids currently registered in the dynamic catalog,
+ * preferring active `*-free` models before legacy hardcoded aliases.
+ */
+export function getLiveOpenCodeZenFreeModelIds(): string[] {
+  const live = getDynamicOpenCodeModelDescriptors()
+    .filter((descriptor) => (
+      descriptor.openCodeProviderId === "opencode"
+      && typeof descriptor.openCodeModelId === "string"
+      && (descriptor.openCodeModelId.endsWith("-free") || descriptor.openCodeModelId === "big-pickle")
+    ))
+    .map((descriptor) => descriptor.id);
+  const suffixFree = live.filter((id) => id.endsWith("-free"));
+  const rest = live.filter((id) => !id.endsWith("-free"));
+  return [...new Set([...suffixFree, ...rest])];
+}
+
 export function getFreeModelDefaultIds(): string[] {
-  return activeFreeDefaults.length ? [...activeFreeDefaults] : [FREE_MODEL_FALLBACK_DEFAULT_ID];
+  const live = getLiveOpenCodeZenFreeModelIds();
+  if (activeFreeDefaults.length) {
+    return [...new Set([...activeFreeDefaults, ...live])];
+  }
+  return live.length ? [...new Set([...live, FREE_MODEL_FALLBACK_DEFAULT_ID])] : [FREE_MODEL_FALLBACK_DEFAULT_ID];
 }
 
 /**
@@ -4217,21 +4269,8 @@ export function enrichModelRegistry(enrichments: Map<string, ModelEnrichment>): 
 // ---------------------------------------------------------------------------
 
 /**
- * Get pricing for a model by its providerModelId (e.g. "claude-sonnet-5").
- * Returns per-million-token pricing. Checks dynamic overrides first,
- * then falls back to the static pricing in MODEL_REGISTRY.
- */
-export function getModelPricing(providerModelId: string): { input: number; output: number } | undefined {
-  const override = _dynamicPricingOverrides[providerModelId];
-  if (override) return override;
-  const listPrice = getModelListPrice(providerModelId);
-  return listPrice ? { input: listPrice.input, output: listPrice.output } : undefined;
-}
-
-/**
- * The price this build (or the model manifest) states for a model, ignoring
- * models.dev overrides. Usage cost reads models.dev through its own dated
- * cache; falling back to an undated override would keep stale rates alive.
+ * The price this build (or the model manifest) states for a model. Usage cost
+ * reads the models.dev prices through its own dated cache.
  */
 export function getModelListPrice(
   providerModelId: string,
@@ -4249,22 +4288,4 @@ export function getModelListPrice(
     output: model.outputPricePer1M!,
     ...(model.cacheReadPricePer1M != null ? { cacheRead: model.cacheReadPricePer1M } : {}),
   };
-}
-
-/** Dynamic pricing overrides — merged from models.dev at runtime */
-const _dynamicPricingOverrides: Record<string, { input: number; output: number }> = {};
-
-/**
- * Merge dynamic pricing updates (e.g. from models.dev) into the pricing system.
- * Returns the number of entries updated.
- */
-export function updateModelPricingInRegistry(updates: Record<string, { input: number; output: number }>): number {
-  let count = 0;
-  for (const [modelId, pricing] of Object.entries(updates)) {
-    if (pricing.input >= 0 && pricing.output >= 0) {
-      _dynamicPricingOverrides[modelId] = pricing;
-      count++;
-    }
-  }
-  return count;
 }

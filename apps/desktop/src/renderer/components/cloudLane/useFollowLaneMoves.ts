@@ -2,7 +2,10 @@ import { useEffect, useState } from "react";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { followSessionToMachine } from "../../lib/otherMachineNavigation";
 import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
+import { rememberCloudConnectionTarget } from "../../state/cloudSavedChats";
+import { requestCrossMachineLanesForMachine } from "../../state/crossMachineLanes";
 import { useRemoteConnectionSnapshot } from "../../state/projectMachines";
+import { forgetWorkPtyLaunchPin } from "../terminals/cliLaunch";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import { savedChatsMachineKey } from "../../../shared/cloudSavedChats";
 
@@ -10,7 +13,8 @@ import { savedChatsMachineKey } from "../../../shared/cloudSavedChats";
  * Contract C3 for an open chat: when its cloud lane's computer changes (a
  * move, a new computer), Work reopens the chat on the new computer once that
  * computer lists it. Same chat id, same lane id; the pane's pin, and so its
- * tools, then come from the new computer's row. Looking opens no connection.
+ * tools, then come from the new computer's row. Looking opens no connection
+ * unless a live move just finished while this chat was open.
  *
  * Two ways it notices:
  * - the move event (`window.ade.cloud.onLaneMoved`), live;
@@ -49,20 +53,36 @@ export function useFollowLaneMoves(args: {
     : null;
 
   // The live move event names the new computer before the index is read again.
-  const [eventTo, setEventTo] = useState<string | null>(null);
+  const [eventTo, setEventTo] = useState<{ machineKey: string; live: boolean } | null>(null);
   useEffect(() => {
     setEventTo(null);
     if (!sessionId || !laneId || !isCloudLane) return;
     return window.ade.cloud?.onLaneMoved?.((move) => {
-      if (move.laneId === laneId && move.to.machineKey) setEventTo(move.to.machineKey);
+      if (move.laneId !== laneId || !move.to.machineKey) return;
+      const newMachineKey = move.to.machineKey;
+      // Drop any sticky launch pin to the replaced computer immediately so Work
+      // re-routes to the new machine as soon as its slice refreshes.
+      forgetWorkPtyLaunchPin({ id: sessionId, sessionId });
+      setEventTo({ machineKey: newMachineKey, live: true });
+      void window.ade.remoteRuntime?.getConnectionSnapshot?.().then((snap) => {
+        const nextConn = snap?.connections.find((conn) =>
+          sameMachineKey(conn.target.pairedMachine?.machineKey, newMachineKey));
+        if (!nextConn) return;
+        rememberCloudConnectionTarget(nextConn.target.id, newMachineKey);
+        requestCrossMachineLanesForMachine(nextConn.target.id);
+      }, () => undefined);
     }) ?? undefined;
   }, [sessionId, laneId, isCloudLane]);
 
   // One follow per move, whichever told first.
-  const followTo = movedTo ?? (eventTo && !sameMachineKey(eventTo, pinMachineKey) ? eventTo : null);
+  const liveMove = Boolean(eventTo && !sameMachineKey(eventTo.machineKey, pinMachineKey));
+  const followTo = movedTo ?? (liveMove ? eventTo!.machineKey : null);
   useEffect(() => {
     if (!sessionId || !followTo) return;
-    // Looking at a moved chat opens no connection: its computer may sleep.
-    return followSessionToMachine(sessionId, followTo, { connect: false });
-  }, [sessionId, followTo]);
+    forgetWorkPtyLaunchPin({ id: sessionId, sessionId });
+    // A live move just finished while this chat is open: connect so the new
+    // computer's sessions populate immediately; an older move stays passive so
+    // looking at a resting chat never wakes it.
+    return followSessionToMachine(sessionId, followTo, { connect: liveMove });
+  }, [sessionId, laneId, followTo, liveMove]);
 }

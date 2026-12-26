@@ -201,12 +201,12 @@ struct HubMachinesSheet: View {
     if case .machine(let id) = selection, machines.contains(where: { $0.id == id }) {
       return
     }
-    if case .cloud = selection, account.isSignedIn {
+    if case .cloud = selection, account.showsSignedIn {
       return
     }
     if let firstLive = machines.first(where: \.isLive) ?? machines.first {
       selection = .machine(firstLive.id)
-    } else if account.isSignedIn, syncService.cloudSettingsOffered {
+    } else if account.showsSignedIn, syncService.cloudSettingsOffered {
       selection = .cloud
     } else {
       selection = nil

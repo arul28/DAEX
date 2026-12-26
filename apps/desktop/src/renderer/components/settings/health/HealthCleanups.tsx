@@ -360,7 +360,7 @@ function RuleControl({ overridden, onReset, children }: { overridden: boolean; o
       <span className="ade-cleanup-ctrl-main">{children}</span>
       {overridden ? (
         <span className="ade-cleanup-override">
-          This machine ·{" "}
+          This computer ·{" "}
           <button type="button" className="ade-modern-btn" data-variant="link" onClick={onReset}>
             Reset
           </button>
@@ -408,7 +408,7 @@ function latest(a: string | null | undefined, b: string | null | undefined): str
 
 /**
  * The lane cleanup rules, read top to bottom as a lane's life: archive it
- * when idle, free up its space, delete it; then build output and chats.
+ * when idle, free up its space, delete it; then build output.
  *
  * `value` is this machine's local.yaml; `effectiveValue` what was in force
  * when the page loaded (local over the project's shared settings over the
@@ -424,7 +424,6 @@ function CleanupRules({
   busy,
   onChange,
   onOpenArchive,
-  chats,
 }: {
   value: LaneCleanupConfig;
   effectiveValue: LaneCleanupConfig;
@@ -435,7 +434,6 @@ function CleanupRules({
   busy: boolean;
   onChange: (value: LaneCleanupConfig) => void;
   onOpenArchive?: () => void;
-  chats?: React.ReactNode;
 }) {
   const shown = resolveLaneCleanupPolicy({ ...effectiveValue, ...stripUnset(value) });
   const reset = (...keys: Array<keyof LaneCleanupConfig>) =>
@@ -569,42 +567,34 @@ function CleanupRules({
         </div>
       </div>
 
-      {chats}
-
       <RecentActivity lastRun={lastRun} buildOutput={buildOutput} />
     </ModernSection>
   );
 }
 
 /** Rows drawn while the rules load, so no rule ever flashes "Never" before its real value. */
-function CleanupRulesSkeleton({ chats }: { chats?: React.ReactNode }) {
+function CleanupRulesSkeleton() {
   return (
     <ModernSection group="Cleanups" title="Automatic cleanup" hint="Loading the cleanup rules…">
       <div className="ade-lanes-skeleton" aria-busy="true">
         {[0, 1, 2, 3].map((index) => <span key={index} className="ade-st-shimmer" />)}
       </div>
-      {chats}
     </ModernSection>
   );
 }
 
-/** What cleanups have run: the list under Space. */
+/** What cleanups have run. */
 export function HealthCleanupHistory({ data }: { data: HealthData }) {
   const runs = React.useMemo(() => journalEntries(data.storage.snapshot?.extras, 30), [data.storage.snapshot]);
   return <CleanupHistory runs={runs} loading={data.storage.loading && !data.storage.snapshot} />;
 }
 
-/**
- * The lane cleanup rules. `chats` is the chat row drawn inside the section;
- * `onOpenArchive` opens the Archive view.
- */
+/** The lane cleanup rules. `onOpenArchive` opens the archived lanes. */
 export function HealthCleanupRules({
   data,
-  chats,
   onOpenArchive,
 }: {
   data: HealthData;
-  chats?: React.ReactNode;
   onOpenArchive?: () => void;
 }) {
   const [busy, setBusy] = React.useState(false);
@@ -667,11 +657,10 @@ export function HealthCleanupRules({
               actions: [{ label: "Try again", onClick: () => void loadStorage() }],
             }}
           />
-          {chats}
         </ModernSection>
       );
     }
-    return <CleanupRulesSkeleton chats={chats} />;
+    return <CleanupRulesSkeleton />;
   }
 
   return (
@@ -685,7 +674,6 @@ export function HealthCleanupRules({
       busy={busy}
       onChange={commit}
       onOpenArchive={onOpenArchive}
-      chats={chats}
     />
   );
 }

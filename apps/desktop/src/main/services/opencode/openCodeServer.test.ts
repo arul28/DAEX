@@ -1,11 +1,17 @@
+import { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import type { OpenCodeClient } from "@opencode/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type * as OnDemand from "../../../../../ade-cli/src/services/tools/onDemand";
 import type * as OffThreadSpawn from "../shared/offThreadSpawn";
+import type * as BinaryManager from "./openCodeBinaryManager";
 import { resolveAdeOpenCodeIsolationPaths } from "../../../shared/opencodeDataHome";
 import {
+  acquireOpenCodeServer,
   classifyOpenCodeLaunchFailure,
   OpenCodeLaunchError,
   renderOpenCodeDiagnostic,
@@ -36,6 +42,15 @@ vi.mock("../shared/offThreadSpawn", async (importOriginal) => ({
     const result = spawnSyncMock(command, args, { encoding: "utf8", windowsHide: true, maxBuffer: options.maxBuffer });
     return { exitCode: result.status ?? null, stdout: String(result.stdout ?? ""), stderr: "", error: result.error ?? null };
   },
+}));
+
+vi.mock("./openCodeBinaryManager", async (importOriginal) => ({
+  ...(await importOriginal<typeof BinaryManager>()),
+  resolveOpenCodeBinaryPath: () => "C:\\ADE\\opencode.exe",
+}));
+vi.mock("../../../../../ade-cli/src/services/tools/onDemand", async (importOriginal) => ({
+  ...(await importOriginal<typeof OnDemand>()),
+  pinnedToolDownload: () => null,
 }));
 
 let adeHome = "";
@@ -169,6 +184,49 @@ describe("OpenCode server diagnostics", () => {
   });
 });
 
+describe("OpenCode shared server idle window", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const startServer = async (key: string, oneOff: boolean) => {
+    vi.mocked(spawn).mockImplementationOnce(((_command: string, args: string[]) => {
+      const stdout = new PassThrough();
+      const port = args.join(" ").match(/--port=(\d+)/)?.[1];
+      setImmediate(() => stdout.write(`server listening on http://127.0.0.1:${port}\n`));
+      return Object.assign(new EventEmitter(), { stdout, stderr: new PassThrough(), pid: undefined, exitCode: null, signalCode: null, kill: () => true });
+    }) as unknown as typeof spawn);
+    return await acquire(key, oneOff);
+  };
+  const acquire = (key: string, oneOff: boolean) =>
+    acquireOpenCodeServer({ profile: { key, isolated: false, shared: true }, ownerKind: "auth", oneOff });
+
+  it("stops a server only one-off work used soon, but not before a login renewal can land", async () => {
+    const lease = await startServer("one-off", true);
+    vi.useFakeTimers();
+    lease.release();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(lease.isAlive()).toBe(true);
+    await vi.advanceTimersByTimeAsync(50_000);
+    expect(lease.isAlive()).toBe(false);
+  });
+
+  it("keeps the full window for a server a chat used, whoever started it or left last", async () => {
+    const carry = await startServer("chat", true);
+    vi.useFakeTimers();
+    const chat = await acquire("chat", false);
+    carry.release();
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    expect(chat.isAlive()).toBe(true);
+    chat.release();
+    (await acquire("chat", true)).release();
+    await vi.advanceTimersByTimeAsync(9 * 60_000);
+    expect(chat.isAlive()).toBe(true);
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    expect(chat.isAlive()).toBe(false);
+  });
+});
+
 describe("OpenCode session mode", () => {
   it("moves an ADE agent back to the configured default for config-toml", async () => {
     const switchAgent = vi.fn();
@@ -222,18 +280,23 @@ describe("OpenCode lane guard", () => {
   ])("keeps a %s out of OpenCode's worktree tools and off its own lane", (_label, rules) => {
     expect(decide(rules, "opencode_worktree_create", "*")).toBe("deny");
     expect(decide(rules, "opencode_worktree_list", "*")).toBe("deny");
-    expect(decide(rules, "opencode_session_move", "*")).toBe("deny");
+    for (const tool of ["move", "create", "prompt", "interrupt"]) {
+      expect(decide(rules, `opencode_session_${tool}`, "*"), tool).toBe("deny");
+    }
     // `worktree_remove` asks for `edit` on the worktree, relative to the session directory.
     expect(decide(rules, "edit", ".")).toBe("deny");
   });
 
-  // Full access has no limits (owner's rule), so no lane guard either.
+  // Full access has no lane guard, but chats are still made the DAEX way (owner's rule).
   it.each([
     ["full-auto session", openCodeSessionRulesFor("full-auto")],
     ["ade-full-auto agent", agents["ade-full-auto"]!.permissions],
-  ])("lets a %s use every tool, worktree tools and its own lane included", (_label, rules) => {
+  ])("lets a %s use every tool but the ones that start or steer other sessions", (_label, rules) => {
     expect(decide(rules, "opencode_worktree_create", "*")).toBe("allow");
-    expect(decide(rules, "opencode_session_move", "*")).toBe("allow");
+    expect(decide(rules, "subagent", "general")).toBe("allow");
+    for (const tool of ["move", "create", "prompt", "interrupt"]) {
+      expect(decide(rules, `opencode_session_${tool}`, "*"), tool).toBe("deny");
+    }
     expect(decide(rules, "edit", ".")).toBe("allow");
   });
 

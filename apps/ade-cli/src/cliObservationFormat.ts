@@ -1,6 +1,7 @@
 // Shared text renderers for the normal CLI and lane-local single actions.
 // Keep this module independent of the full CLI and its runtime dependencies.
 import { machineVersionsDrift } from "../../desktop/src/shared/machineVersions";
+import { oneLine } from "../../desktop/src/shared/ansiStrip";
 import { BRAND } from "../../desktop/src/shared/brand";
 import { USER_BROWSER_TARGET_PREFIX } from "../../desktop/src/shared/userBrowserLabels";
 import { IOS_SIMULATOR_ACTION_NOT_COMPARED_REASON } from "../../desktop/src/shared/types/iosSimulator";
@@ -40,7 +41,8 @@ function displayPrefixWithinCells(value: string, budget: number): string {
 }
 
 export function truncateCell(value: string, width = 42): string {
-  const normalized = value.replace(/\s+/g, " ").trim();
+  // Another computer can send the value: nothing in it may move the cursor, color the terminal or reorder the row.
+  const normalized = oneLine(value);
   if (terminalDisplayWidth(normalized) <= width) return normalized;
   if (width <= 3) return displayPrefixWithinCells(normalized, Math.max(0, width));
   return `${displayPrefixWithinCells(normalized, width - 3)}...`;
@@ -174,17 +176,23 @@ export function firstRecord(value: unknown, keys: string[]): JsonObject | null {
   return null;
 }
 
+/** The accessibility identifier that the label cell prints: one that only repeats the label says nothing new. */
+function iosSnapshotIdentifier(element: JsonObject): string | null {
+  const identifier = asString(element.identifier);
+  return identifier && identifier !== asString(element.label) ? identifier : null;
+}
+
 /**
- * The snapshot table's label cell. Only a real label is printed bare: an
- * element without one shows its accessibility identifier as `#name`, its
- * component id as `component:name`, or its value as `value:text`, so the
- * reader knows which query flag finds it.
+ * The snapshot table's label cell. Only a real label is printed bare. The
+ * accessibility identifier follows it as `#name`, because a query by
+ * identifier survives a change of text or language. An element with neither
+ * shows its component id as `component:name`, or its value as `value:text`,
+ * so the reader knows which query flag finds it.
  */
 function iosSnapshotLabelCell(element: JsonObject): string {
-  const label = asString(element.label);
-  if (label) return label;
-  const identifier = asString(element.identifier);
-  if (identifier) return `#${identifier}`;
+  const identifier = iosSnapshotIdentifier(element);
+  const named = [asString(element.label), identifier ? `#${identifier}` : null].filter(Boolean).join("  ");
+  if (named) return named;
   const componentId = asString(element.componentId);
   if (componentId) return `component:${componentId}`;
   const value = asString(element.value);
@@ -261,7 +269,7 @@ export function formatIosSimSnapshot(value: unknown): string {
     // Said once, above the table, only when a row uses it: a bare
     // "BackButton" in the label column was an identifier, and `--label
     // BackButton` then found nothing.
-    elements.some((element) => !asString(element.label) && asString(element.identifier))
+    elements.some((element) => iosSnapshotIdentifier(element))
       ? "label: #name is an accessibility identifier, not a label; query it with --identifier name."
       : "",
     truncatedProvider
@@ -271,9 +279,11 @@ export function formatIosSimSnapshot(value: unknown): string {
       && elements.some((element) => isRecord(element.metadata) && element.metadata.ADEUnplaced === true)
       ? "note: a window could not be placed on the screen this time, so rows marked (unplaced) have frames relative to their window; snapshot again (on iPadOS, daex apple window --fill also fixes it)."
       : "",
-    !elements.length && providers.some((provider) => provider.source === "accessibility" && provider.available === false)
-      ? "note: accessibility was unavailable for this snapshot (this can happen briefly right after Simulator boot or app launch). Wait 2-3 seconds and snapshot again, or use tap-element / wait-for-element which retry automatically."
-      : "",
+    !elements.length && isRecord(snapshot.appHealth) && asString(snapshot.appHealth.hint)
+      ? `note: ${asString(snapshot.appHealth.hint)}`
+      : !elements.length && providers.some((provider) => provider.source === "accessibility" && provider.available === false)
+        ? "note: accessibility was unavailable for this snapshot (this can happen briefly right after Simulator boot or app launch). Wait 2-3 seconds and snapshot again, or use tap-element / wait-for-element which retry automatically."
+        : "",
     elements.some(isInferred)
       ? `note: (inferred) rows are tabs ${BRAND.NAME} placed from the source, as slices of the Tab Bar; the bar showed no tab items. Their frames are guesses and tap-element refuses them.`
       : "",
@@ -365,8 +375,12 @@ export function formatActionAnswerLines(
   const nextReason = asString(next?.reason);
   let effectLine: string;
   if (status === "observed") effectLine = `effect: observed — ${reason || "the screen changed"}`;
-  else if (effect && "changed" in effect && effect.changed === false) effectLine = "effect: unchanged — the screen image stayed the same";
-  else if (status === "unconfirmed") {
+  else if (effect && "changed" in effect && effect.changed === false) {
+    // A slow app can still answer a tap; a swipe that moved nothing is over.
+    effectLine = action.includes("tap")
+      ? "effect: unconfirmed — no change seen yet; take a snapshot"
+      : "effect: unchanged — the screen image stayed the same";
+  } else if (status === "unconfirmed") {
     // A `next:` line replaces the generic advice with the specific step.
     effectLine = `effect: unconfirmed — ${reason || "nothing on screen changed"}${nextReason ? "" : "; observe again before you continue"}`;
   } else if (status === "waiting_for_approval") {
@@ -426,7 +440,7 @@ function domElementTable(elements: JsonObject[]): string {
     ];
     if (hasContext) base.push(asString(element.context) ?? "");
     base.push(
-      x === "" || y === "" ? "" : `${x},${y}`,
+      x === "" || y === "" ? "" : `${x},${y}${element.offscreen === true ? " (off screen)" : ""}`,
       linkHint(element.href) ?? element.selector,
     );
     return base;
@@ -457,7 +471,9 @@ export function formatBrowserAction(value: unknown): string {
     : signin.created === true
       ? `signed up: a new password for ${signinSite}${asString(signin.username) ? ` (${asString(signin.username)})` : ""} is saved in Passwords and typed into the form (filled: ${signinFilled.join(", ") || "nothing"}). Submit the form; \`daex browser signin\` uses it from now on.`
       : signin.signInYourself === true
-        ? `not signed in: the person chose to sign in to ${signinSite} themselves. Run \`daex browser handoff --tab <id> --reason "sign in to ${signinSite}"\` to wait for them.`
+        ? `not signed in: the person chose to sign in to ${signinSite} themselves. Run \`${asString(result.userBrowserTarget)
+          ? "daex screen handoff"
+          : "daex browser handoff --tab <id>"} --reason "sign in to ${signinSite}"\` to wait for them.`
         : `signed in: ${signinSite} as ${asString(signin.username) ?? "(saved login)"} (filled: ${signinFilled.join(", ") || "nothing"})`;
   return [
     ...(signinLine ? [signinLine] : []),
@@ -519,7 +535,7 @@ export function formatAppleAction(value: unknown, action: string): string {
   const lines = formatActionAnswerLines(result, {
     action: asString(result.action) ?? action,
     resolved,
-    ...(result.ok === false && !resolved ? { noElement: "no element matched; nothing was sent" } : {}),
+    ...(result.ok === false && !resolved ? { noElement: "no element matched" } : {}),
     fallbackEffect: { status: "not_checked", reason: IOS_SIMULATOR_ACTION_NOT_COMPARED_REASON },
   });
   return [
@@ -540,6 +556,34 @@ export function formatAppleAction(value: unknown, action: string): string {
   ].join("\n");
 }
 
+function formatTabViewportSummary(
+  viewportState: JsonObject | null,
+  dom?: JsonObject | null,
+  sleeping?: unknown,
+): string | null {
+  const parts: string[] = [];
+  const domVp = dom ? firstRecord(dom, ["viewport"]) : null;
+  const stateVp = viewportState ? firstRecord(viewportState, ["viewport"]) : null;
+  const vp = domVp ?? stateVp;
+  if (vp && typeof vp.width === "number" && typeof vp.height === "number") {
+    parts.push(`${Math.round(vp.width)}x${Math.round(vp.height)}`);
+  }
+  const scroll = dom ? firstRecord(dom, ["scroll"]) : null;
+  if (scroll && typeof scroll.x === "number" && typeof scroll.y === "number") {
+    parts.push(`scroll ${Math.round(scroll.x)},${Math.round(scroll.y)}`);
+  }
+  const surface = viewportState ? asString(viewportState.surface) : null;
+  if (surface) parts.push(surface);
+  if (viewportState?.throttled === true) parts.push("throttled");
+  if (viewportState?.keepRendering === true) parts.push("keep-rendering");
+  if (sleeping === true) parts.push("sleeping");
+  const visibilityState = dom ? asString(dom.visibilityState) : null;
+  if (visibilityState) parts.push(visibilityState);
+  const readyState = dom ? asString(dom.readyState) : null;
+  if (readyState) parts.push(readyState);
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
 export function formatBrowserObservation(value: unknown, action = false): string {
   const result = isRecord(value) ? value : {};
   const observation = firstRecord(result, ["observation"]) ?? result;
@@ -547,6 +591,8 @@ export function formatBrowserObservation(value: unknown, action = false): string
   const trace = firstRecord(result, ["trace"]);
   const session = firstRecord(result, ["session"]);
   const dom = firstRecord(observation, ["dom"]);
+  const viewportState = firstRecord(observation, ["viewportState"]);
+  const viewportSummary = formatTabViewportSummary(viewportState, dom);
   const elementMap = firstRecord(observation, ["elementMap"]);
   const diagnostics = firstRecord(observation, ["diagnostics"]);
   const consoleDiagnostics = firstArray(diagnostics ?? {}, ["console"]);
@@ -572,6 +618,7 @@ export function formatBrowserObservation(value: unknown, action = false): string
         ? `${observation.width}x${observation.height}`
         : null,
     ],
+    ["viewport", action ? null : viewportSummary],
     ["captured", action ? null : observation.capturedAt],
     ["tab owner lane", action ? null : observation.ownerLaneId ?? status?.ownerLaneId],
     ["tab owner chat", action ? null : observation.ownerChatSessionId ?? status?.ownerChatSessionId],
@@ -754,7 +801,12 @@ export function formatBrowserStatus(value: unknown, compactActionLabel?: string)
       lane ? `lane ${laneName ?? lane}` : null,
     ].filter(Boolean).join(" · ");
     const idle = idleForTab(tab);
-    const text = [holder || (isRecord(tab.handoff) ? "the user (signing in)" : "free"), idle].filter(Boolean).join(" · ");
+    const handoff = isRecord(tab.handoff) ? tab.handoff : null;
+    const handoffExpiresAt = handoff ? asString(handoff.expiresAt) : null;
+    const handoffText = handoff
+      ? (handoffExpiresAt ? `the user (signing in, until ${handoffExpiresAt})` : "the user (signing in)")
+      : null;
+    const text = [holder || handoffText || "free", idle].filter(Boolean).join(" · ");
     return tab.heldByOtherChat === true ? `${text} (held)` : text;
   };
   const openedForTab = (tab: Record<string, unknown>): string => {
@@ -827,15 +879,18 @@ export function formatBrowserStatus(value: unknown, compactActionLabel?: string)
         ["sign-in needed", httpSignInForTab(targetTab)],
         ["owner", targetTab ? ownerForTab(targetTab) : null],
         ["sign-in", targetTab ? signInForTab(targetTab) : null],
+        ["viewport", targetTab ? formatTabViewportSummary(firstRecord(targetTab, ["viewportState"]), null, targetTab.sleeping) : null],
         ["other tabs", otherTabs > 0 ? `${otherTabs} (daex browser status lists them)` : null],
       ], ["sign-in needed"]),
     ].join("\n");
   }
   const route = isRecord(status.route) ? status.route : null;
-  const relevant = tabs.filter((tab) => tab.id === activeTabId || tab.pendingHttpAuth ||
+  const relevant = tabs.filter((tab) => tab.id === activeTabId || tab.pendingHttpAuth || isRecord(tab.handoff) ||
     (callerChatSessionId && tab.ownerChatSessionId === callerChatSessionId));
   const listed = tabs.length <= 3 ? tabs : relevant.length ? relevant : tabs.slice(0, 3);
   const showMachines = listed.some((tab) => isRecord(tab.machine));
+  const showViewport = listed.some((tab) => isRecord(tab.viewportState));
+  const activeTabRecord = ownTabs.find((tab) => asString(tab.id) === activeTabId) ?? null;
   const pendingSignInSummaries = ownTabs
     .map((tab) => {
       const note = httpSignInForTab(tab);
@@ -847,9 +902,11 @@ export function formatBrowserStatus(value: unknown, compactActionLabel?: string)
   const signInNeededSummary = pendingSignInSummaries.length > 0
     ? pendingSignInSummaries.join("; ")
     : null;
+  const availability = asString(status.availability) ?? asString(route?.availability);
   return [
     ...(closedLine ? [closedLine, ""] : []),
     renderKeyValues(`${BRAND.NAME} browser`, [
+      ["availability", availability && availability !== "ready" ? availability : null],
       ["route", route ? `${machineLabel(route.browser) ?? "?"} — ${asString(route.reason) ?? ""}` : null],
       ["isolated tabs", route?.isolatedTabs],
       ["--tab commands", route?.tabCommands],
@@ -861,7 +918,8 @@ export function formatBrowserStatus(value: unknown, compactActionLabel?: string)
       ["url", status.url],
       ["title", status.title],
       ["loading", status.isLoading ?? status.loading],
-      ["load failed", loadFailureForTab(ownTabs.find((tab) => asString(tab.id) === activeTabId))],
+      ["load failed", loadFailureForTab(activeTabRecord)],
+      ["viewport", activeTabRecord ? formatTabViewportSummary(firstRecord(activeTabRecord, ["viewportState"]), null, activeTabRecord.sleeping) : null],
       ["sign-in needed", signInNeededSummary],
       ["back", status.canGoBack],
       ["forward", status.canGoForward],
@@ -870,10 +928,10 @@ export function formatBrowserStatus(value: unknown, compactActionLabel?: string)
       ["active tab owner lane", status.ownerLaneId],
       ["active tab owner chat", status.ownerChatSessionId],
       ["active tab owner claimed", status.ownerClaimedAt],
-    ], ["route", "isolated tabs", "--tab commands", "fallback", "tabs", "sign-in needed"]),
+    ], ["availability", "route", "isolated tabs", "--tab commands", "fallback", "tabs", "sign-in needed"]),
     "",
     renderTable(
-      ["active", "tab", ...(showMachines ? ["machine"] : []), "owner", "opened by", "sign-in", "title", "url"],
+      ["active", "tab", ...(showMachines ? ["machine"] : []), "owner", "opened by", "sign-in", ...(showViewport ? ["viewport"] : []), "title", "url"],
       listed.map((tab) => [
         asString(tab.id) === activeTabId && ownTabs.includes(tab) ? "*" : "",
         tab.id,
@@ -881,6 +939,7 @@ export function formatBrowserStatus(value: unknown, compactActionLabel?: string)
         ownerForTab(tab),
         openedForTab(tab),
         signInForTab(tab),
+        ...(showViewport ? [formatTabViewportSummary(firstRecord(tab, ["viewportState"]), null, tab.sleeping) ?? ""] : []),
         tab.title,
         tab.url,
       ]),

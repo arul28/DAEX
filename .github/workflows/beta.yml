@@ -495,8 +495,8 @@ jobs:
   # full-update pins together, so a machine whose shell no longer matches the
   # layer gets this beta's full update rather than the build first pinned. A
   # ring with no auto pin is left exactly as it is (a no-op). Never backwards,
-  # never `friends` (this job names no other ring), never stable: Traffic Cop
-  # refuses stable's `default`. The CLI checks the layer-release.json signature
+  # never `friends` (this job names no other ring), never stable (that is
+  # release-sync-rings.yml, on a Stable publish). The CLI checks the layer-release.json signature
   # before it offers anything. A Traffic Cop problem never fails the beta.
   layer-offer:
     if: ${{ !cancelled() && needs.feed.result == 'success' && needs.resolve.outputs.preview == 'false' }}

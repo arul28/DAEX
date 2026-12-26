@@ -8,6 +8,8 @@ import type { createProjectConfigService } from "../config/projectConfigService"
 import type { AgentModelDescriptor, AgentProvider, ExecutorOpts } from "./agentExecutor";
 import type {
   AiApiKeyVerificationResult,
+  AiProviderModelListArgs,
+  AiProviderModelListResult,
   AiClaudeAvailability,
   AiFreeModelsStatus,
   AiHarnessPresetSummary,
@@ -68,6 +70,7 @@ import type { ProviderInstanceProvider } from "../../../shared/types/providerIns
 import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { CURSOR_CLOUD_ARTIFACT_MAX_BYTES } from "../../../shared/cursorCloudArtifactLimits";
 import { providerLoginGeneration } from "./providerLoginChanged";
+import { loadProviderModelList } from "./providerModelList";
 import { createProviderSignInCheck } from "./providerSignInCheck";
 import { loadQwenUserSettings } from "./qwenUserSettings";
 import {
@@ -102,6 +105,7 @@ import { parseStructuredOutput } from "./utils";
 import {
   deleteApiKey as deleteStoredApiKey,
   getAllApiKeys,
+  getApiCredentialSummary,
   getApiKey as getStoredApiKey,
   getApiKeyStoreStatus,
   listStoredProviders,
@@ -132,7 +136,6 @@ import {
   getProviderRuntimeHealthVersion,
   resetProviderRuntimeHealth,
 } from "./providerRuntimeHealth";
-import { resetClaudeRuntimeProbeCache } from "./claudeRuntimeProbe";
 import {
   buildClaudeAvailabilityFromConnection,
   connectionListable,
@@ -1090,7 +1093,7 @@ export function createAiIntegrationService(args: {
   // A sign-in after launch downloads its provider's tool (once per process).
   installAgentToolSignInFetch();
 
-  // Non-blocking: fetch models.dev data and enrich pricing + registry. The
+  // Non-blocking: fetch models.dev data and enrich the registry. The
   // enrichment step lives inside modelsDevService.initialize() so the periodic
   // 6h refresh and explicit refreshNow() re-apply it too. Headless CLI readiness
   // commands disable this so default doctor/auth runs remain local-only and do
@@ -1249,6 +1252,11 @@ export function createAiIntegrationService(args: {
     // Local model discovery is handled by OpenCode via probeOpenCodeProviderInventory
     // which populates dynamic OpenCode descriptors (including local providers).
 
+    // A provider switched off lists nothing, so its list is not read either:
+    // no process starts and no request goes out for it.
+    const disabledProviders = disabledProviderSet(projectConfigService.get().effective.ai);
+    const mayDiscover = (provider: string): boolean => !disabledProviders.has(provider) && !isProviderOffHere(provider);
+
     const copilotExecutable = resolveCopilotSdkRuntime({ auth, env: process.env });
     // A Copilot sign-in since the last list may be another account (or the
     // first one): read the list again now, past any failure backoff. A
@@ -1296,7 +1304,7 @@ export function createAiIntegrationService(args: {
     }
     let available = getAvailableModels(auth);
     if (copilotExecutable.source !== "fallback-command") {
-      if (!isCopilotModelCatalogCacheFresh(copilotModelsCache, COPILOT_MODELS_TTL_MS)) {
+      if (mayDiscover("copilot") && !isCopilotModelCatalogCacheFresh(copilotModelsCache, COPILOT_MODELS_TTL_MS)) {
         if (!copilotModelsRequest && Date.now() - copilotModelsFailedAt >= COPILOT_MODELS_FAILURE_BACKOFF_MS) {
           const genAtStart = copilotModelsLoginGeneration;
           const loginAtStart = copilotLogin;
@@ -1379,7 +1387,7 @@ export function createAiIntegrationService(args: {
       // it in the background when it is missing or old, so this read never
       // blocks on a subprocess. A signed-in provider still waiting for its
       // first-use download lists curated rows (the warm skips it).
-      if (hasAuth) warmAcpModelCatalog(provider, { logger });
+      if (hasAuth && mayDiscover(provider)) warmAcpModelCatalog(provider, { logger });
       available.push(...listAcpModelDescriptorsForProvider(provider, {
         ...(provider === "qwen" && qwenSettings.models.length
           ? { configuredModelIds: qwenSettings.models.map((model) => model.id) }
@@ -1393,7 +1401,7 @@ export function createAiIntegrationService(args: {
     const cursorDiscoveryMode = options?.discoverCliModels === true ? "probe" : "cached-or-fallback";
 
     const cursorApiKey = getCursorApiKeyFromAuth(auth);
-    if (cursorApiKey) {
+    if (cursorApiKey && mayDiscover("cursor")) {
       let cursorModels: Awaited<ReturnType<typeof discoverCursorSdkModelDescriptors>> = [];
       try {
         cursorModels = await discoverCursorSdkModelDescriptors(cursorApiKey, { mode: cursorDiscoveryMode });
@@ -1419,7 +1427,7 @@ export function createAiIntegrationService(args: {
         && entry.authenticated !== false,
     );
     const hasDroidApiKey = Boolean(process.env.FACTORY_API_KEY?.trim());
-    if (hasDroidCliAuth || hasDroidApiKey) {
+    if (mayDiscover("droid") && (hasDroidCliAuth || hasDroidApiKey)) {
       // Discovery runs ADE's pinned Droid; until it is downloaded there is no list.
       const droidExecutable = resolveDroidExecutable();
       try {
@@ -1436,6 +1444,20 @@ export function createAiIntegrationService(args: {
 
     return available;
   };
+
+  const loadProviderModels = (args: AiProviderModelListArgs): Promise<AiProviderModelListResult> =>
+    loadProviderModelList(args, {
+      getSavedKey: getStoredApiKey,
+      // The address stored with the key decides. A key that came through the
+      // account has none here, so the project's own entry for it stands in.
+      savedEndpoints: (provider) => {
+        const stored = getApiCredentialSummary(provider)?.baseUrl;
+        if (stored) return [stored];
+        return (projectConfigService.get().effective.ai?.customProviders ?? [])
+          .filter((entry) => entry.id === provider)
+          .map((entry) => entry.baseURL);
+      },
+    });
 
   const verifyApiKeyConnection = async (provider: string): Promise<AiApiKeyVerificationResult> => {
     const normalizedProvider = String(provider ?? "").trim().toLowerCase();
@@ -2273,7 +2295,6 @@ export function createAiIntegrationService(args: {
     statusCache = null;
     statusRequestsInFlight.clear();
     modelListCache.clear();
-    resetClaudeRuntimeProbeCache();
     resetLocalProviderDetectionCache();
     clearOpenCodeBinaryCache();
   };
@@ -2353,7 +2374,6 @@ export function createAiIntegrationService(args: {
     statusRequestsInFlight.clear();
     modelListCache.clear();
     resetProviderRuntimeHealth();
-    resetClaudeRuntimeProbeCache();
     resetLocalProviderDetectionCache();
     // Keep last-known-good cursor/droid model rows: generic readiness
     // invalidation runs on every forced status refresh and on verifying ANY
@@ -2848,6 +2868,7 @@ export function createAiIntegrationService(args: {
 
     getAvailability: getAvailabilitySync,
     verifyApiKeyConnection,
+    loadProviderModels,
     storeApiKey(provider: string, key: string): void {
       storeStoredApiKey(provider, key);
       if (provider.trim().toLowerCase() === "cursor") {

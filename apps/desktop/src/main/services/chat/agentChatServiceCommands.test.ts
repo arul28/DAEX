@@ -434,24 +434,35 @@ describe("createAgentChatService", () => {
       expect(mockState.codexRequestPayloads.some((payload) => payload.method === "turn/start")).toBe(true);
     });
 
-    it("settles idle user shell when thread/shellCommand has no turn id", async () => {
+    it.each([
+      ["names its turn after 5 s", "shell-1"],
+      ["never names its turn", null],
+    ])("settles an idle user shell when Codex answers with no turn id and %s", async (_how, shellTurnId) => {
       pin149();
       mockState.codexResponseOverrides.set("thread/shellCommand", {});
-      const { service } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "codex",
-        model: "gpt-5.4",
-      });
-
-      await service.sendMessage({
-        sessionId: session.id,
-        text: "!pwd",
-      }, { awaitDispatch: true });
-      await service.sendMessage({
-        sessionId: session.id,
-        text: "Continue after the shell command.",
-      }, { awaitDispatch: true });
+      const events: AgentChatEventEnvelope[] = [];
+      const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+      const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+      const ends = () => events.flatMap(({ event }) => event.type === "done" ? [event.turnId] : []);
+      const notify = (method: string, turn: object) => mockState.emitCodexPayload({ jsonrpc: "2.0", method, params: { turn } });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+      try {
+        await service.sendMessage({ sessionId, text: "!pwd" });
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(ends()).toEqual([]);
+        if (shellTurnId) {
+          notify("turn/started", { id: shellTurnId, status: "inProgress" });
+          await vi.advanceTimersByTimeAsync(100);
+          notify("turn/completed", { id: shellTurnId, status: "completed" });
+        }
+        await vi.advanceTimersByTimeAsync(26_000);
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(ends()).toEqual([shellTurnId ?? expect.any(String)]);
+      // With no turn there is no output either: the chat says so, and does not only show the command as done.
+      expect(events.filter(({ event }) => event.type === "system_notice")).toHaveLength(shellTurnId ? 0 : 1);
+      await service.sendMessage({ sessionId, text: "Continue after the shell command." }, { awaitDispatch: true });
       expect(mockState.codexRequestPayloads.some((payload) => payload.method === "turn/start")).toBe(true);
     });
 
@@ -892,6 +903,30 @@ describe("createAgentChatService", () => {
         params: { threadId: "thread-1", name: "Should Not Win" },
       });
       await waitForSessionTitle(sessionService, session.id, "Manual Title");
+    });
+
+    it("never names a CTO's chat from a message, and takes back a name an older build gave it", async () => {
+      const { service, sessionService } = createService();
+      const chat = { laneId: "lane-1", provider: "codex", model: "gpt-5.4" } as const;
+      const cto = await service.createSession({ ...chat, identityKey: "cto" });
+      const work = await service.createSession(chat);
+      const unnamed = sessionService.get(cto.id)?.title;
+      const text = "Check the login page";
+
+      await service.sendMessage({ sessionId: cto.id, text });
+      await service.sendMessage({ sessionId: work.id, text });
+      // Asked second, so the CTO's chat had its chance by the time this one has a name.
+      await waitForSessionTitle(sessionService, work.id, text);
+      expect(sessionService.get(cto.id)?.title).toBe(unnamed);
+      await expect(service.regenerateSessionMetadata({ sessionId: cto.id })).rejects.toThrow("Rename it instead");
+
+      sessionService.updateMeta({ sessionId: cto.id, title: text, manuallyNamed: false });
+      await service.ensureIdentitySession({ identityKey: "cto", laneId: "lane-1" });
+      expect(sessionService.get(cto.id)?.title).toBe(unnamed);
+
+      await service.updateSession({ sessionId: cto.id, title: "Atlas", manuallyNamed: true });
+      await service.ensureIdentitySession({ identityKey: "cto", laneId: "lane-1" });
+      expect(sessionService.get(cto.id)?.title).toBe("Atlas");
     });
 
     it("never takes a trailing Droid context sample as the next turn's dispatch ack, and keeps it on its own turn", async () => {

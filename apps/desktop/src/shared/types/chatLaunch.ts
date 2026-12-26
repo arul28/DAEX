@@ -4,7 +4,8 @@ import type { LaneJiraIssue } from "./jira";
 import type { LaneCreator, LaneGitHubIssue, LaneLinearIssue } from "./lanes";
 import type { LaneStart } from "../laneStart";
 import type { OpenProjectBinding } from "./core";
-import type { CLOUD_COMPUTER_LIMIT_CODE, CLOUD_OUTSIDE_AGENT_FREE_CODE, CloudComputerLimitDetail, CloudLaunchSnapshotInfo } from "../../../../account-directory/src/cloud/contract";
+import type { SessionWorkGroup } from "../workGroups";
+import type { CLOUD_COMPUTER_LIMIT_CODE, CLOUD_OUTSIDE_AGENT_FREE_CODE, CloudComputerLimitDetail, CloudLaunchSnapshotInfo, CloudRemoteSignInKind } from "../../../../account-directory/src/cloud/contract";
 
 /**
  * A chat (or CLI session) launched into a lane that does not exist yet.
@@ -69,7 +70,9 @@ export type ChatLaunchMode = "foreground" | "background";
  * - `agent` is "Start agent" for a chat and "Start CLI session" for a CLI launch.
  * - `computer`, `join` and `clone` are present only for an ADE Cloud launch
  *   (`ChatLaunchArgs.cloud`): make the computer, let it join the account, and
- *   clone the repository there. They come before every other stage.
+ *   clone the repository there. They come before every other stage. A launch
+ *   on a computer with no copy of the project shows `clone` alone: the window
+ *   copies the project there first, then that computer takes the launch.
  */
 export type ChatLaunchStageId = "computer" | "join" | "clone" | "fetch" | "checkout" | "environment" | "agent";
 
@@ -98,6 +101,12 @@ export type ChatLaunchStage = {
   error: string | null;
   /** `environment` only: the lane-environment steps (env files, Docker, dependencies, setup script…). */
   steps?: LaneEnvInitStep[];
+  /**
+   * `environment` only: setup ran out of memory and ADE Cloud moved the
+   * computer up to this size (`CloudAutoSizeStep.to`: a tier, or a size's own
+   * id). `detail` says it in words; an older brain sends only those.
+   */
+  autoSize?: { why: "setup_memory"; to: string };
 };
 
 export type ChatLaunchPhase =
@@ -151,8 +160,12 @@ export type ChatLaunchCloudRefusal = {
 export type ChatLaunchCloudState = {
   /** The size picked at Send (a `CloudTierId`); Medium once ADE Cloud started a default Small there (`sizeNote`). */
   sizeId: string;
+  /** The computer's size by its own id when it has no tier (picked, or its setup needed 16 GB); `sizeId` is then the tier nearest to it. */
+  shapeId?: string;
+  /** The size first asked for, once the server gave the launch a bigger one (`takeCloudLaunchSize`): a Retry with no credits or room for that one starts here again. */
+  askedSize?: { sizeId: string; shapeId?: string };
   /** How the size was chosen (`CloudLaunchSizeChoice`); absent is `picked`. */
-  sizeChoice?: "default" | "picked" | "capped";
+  sizeChoice?: "default" | "picked";
   /** A DAEX Cloud Mac (`CloudServerLaunchRequest.os`); absent is Linux. */
   os?: "linux" | "mac";
   /** Why the computer is bigger than the size asked for, in plain words ("Medium: this repo's setup needed more than 4 GB before."). */
@@ -165,6 +178,8 @@ export type ChatLaunchCloudState = {
   instanceId: string | null;
   /** Set on a failed launch the server refused with a code the card answers itself (`computer_limit`); absent otherwise. */
   refusal?: ChatLaunchCloudRefusal | null;
+  /** On a refused start: the GitHub page that fixes it (`trustedGithubPageUrl`), as a button beside Retry; absent when there is none. */
+  fix?: { label: string; url: string } | null;
   /** The computer's ADE account machine key, once it joined. */
   machineKey: string | null;
   /**
@@ -220,6 +235,8 @@ export type ChatLaunchCloudState = {
    * Absent otherwise.
    */
   signIn?: {
+    /** Absent from older hosts. Only known non-code steps can show their instructions in Streamer mode. */
+    kind?: CloudRemoteSignInKind;
     label: string;
     url: string | null;
     userCode: string | null;
@@ -292,6 +309,8 @@ export type ChatLaunchSnapshot = {
   };
   /** Chat model id the launch runs with (for display). */
   modelId: string | null;
+  /** Workstream Group assigned to this launch's chat, so its booting row renders in the right group immediately. */
+  workGroup?: SessionWorkGroup | null;
   /**
    * What the person picked at Send besides the model (effort, Fast,
    * permissions), so every client shows it while the chat is set up, after a
@@ -381,8 +400,8 @@ export type ChatLaunchChatArgs = {
  * travels as `ChatLaunchArgs.laneName`.
  */
 export type ChatLaunchLaneConfig = {
-  /** `new` cuts a new branch from `start`; `existing` works directly on `branchRef`. */
-  mode: "new" | "existing";
+  /** `new` cuts a new branch from `start`; `existing` works directly on `branchRef`; `primary` runs in the main checkout. */
+  mode: "new" | "existing" | "primary";
   /** new mode: where the branch starts and what it brings; omitted = the project's default start. */
   start?: LaneStart | null;
   /** existing mode: the local or remote branch ref the lane works on. */
@@ -418,6 +437,7 @@ export type ChatLaunchLaneConfig = {
 };
 
 export type ChatLaunchArgs = {
+  checkoutMode?: "primary" | "new-lane";
   kind: ChatLaunchKind;
   mode: ChatLaunchMode;
   /**
@@ -468,7 +488,8 @@ export type ChatLaunchArgs = {
   cloud?: ChatLaunchCloudTarget | null;
   /**
    * Stages that finished before this brain got the launch (an ADE Cloud
-   * launch's `computer`, `join` and `clone`). Only those ids, only finished
+   * launch's `computer`, `join` and `clone`, or the project copy that put this
+   * repository on the computer). Only those ids, only finished
    * statuses; the brain shows them first and keeps them on the card.
    */
   priorStages?: ChatLaunchStage[];
@@ -487,14 +508,16 @@ export type ChatLaunchArgs = {
 };
 
 export type ChatLaunchCloudTarget = {
-  /** The size, as `cloudTiers` names it: `small`, `medium`, `large` or `xlarge`. */
+  /** The size's tier: `small`, `medium`, `large` or `xlarge`; the nearest one when it has none. */
   sizeId: string;
+  /** The size's own id when it has no tier (`cloudSizeFields`): it wins over `sizeId`. */
+  shapeId?: string;
   /**
    * How it was chosen (`CloudLaunchSizeChoice`): `default` when nobody picked
-   * one for this launch, so a Small may move to Medium when its setup needs
+   * one for this launch, so ADE may move it up when its setup needs
    * more memory. Absent is `picked`: the size stays.
    */
-  sizeChoice?: "default" | "picked" | "capped";
+  sizeChoice?: "default" | "picked";
   /**
    * `mac`: a DAEX Cloud Mac, only when a person picked it for this start or a
    * caller asked for it by name (a saved default never makes a Mac for an

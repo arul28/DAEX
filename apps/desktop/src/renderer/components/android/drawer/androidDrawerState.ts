@@ -2,6 +2,7 @@ import { useCallback, type MutableRefObject } from "react";
 import type { OpenProjectBinding } from "../../../../shared/types";
 import type { AndroidDeviceSettings } from "../../../../shared/types/androidEmulator";
 import { useDeviceDrawerActions, useDeviceDrawerGroup, type DeviceDrawerActions } from "../../device/deviceDrawerState";
+import { useDeviceInputActions } from "../../device/deviceInputSignal";
 
 /*
  * The Android Tools drawer's state: the shared device drawer state (the open
@@ -24,20 +25,23 @@ export function useAndroidDrawerGroup(chatSessionId: string | null): {
 /** `actWithSettings` takes `setDeviceSetting`, which answers with a fresh read. */
 export type AndroidDrawerActions = DeviceDrawerActions<AndroidDeviceSettings>;
 
+/** Every command it runs is input on the device (`onDeviceInput`, `useDeviceInputActions`). */
 export function useAndroidDrawerActions({
   laneId,
   pinRef,
   visible,
+  onDeviceInput,
 }: {
   laneId: string;
   pinRef: MutableRefObject<OpenProjectBinding | null>;
   visible: boolean;
+  onDeviceInput?: (() => void) | undefined;
 }): AndroidDrawerActions {
   const read = useCallback(
     () => window.ade.androidEmulator.getDeviceSettings({ laneId }, pinRef.current),
     [laneId, pinRef],
   );
-  return useDeviceDrawerActions({ read, visible });
+  return useDeviceInputActions(useDeviceDrawerActions({ read, visible }), onDeviceInput);
 }
 
 /** What every section gets from the drawer. */
@@ -52,4 +56,6 @@ export type AndroidDrawerContext = {
   lanePackages: readonly string[];
   /** Writes text into the chat's draft; absent where there is no chat. */
   onInsertDraft?: ((text: string) => void) | undefined;
+  /** Input on the device outside `actions.act` (a test run); absent where nothing holds. */
+  onDeviceInput?: (() => void) | undefined;
 };

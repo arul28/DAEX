@@ -324,7 +324,7 @@ export function sessionWokeMarker(
  * timer instead of polling. Null when nothing is currently snoozed.
  */
 export function nextSnoozeDeadlineMs(
-  sessions: readonly Pick<TerminalSessionSummary, "snoozedUntil">[],
+  sessions: readonly Partial<Pick<TerminalSessionSummary, "snoozedUntil">>[],
   nowMs: number = Date.now(),
 ): number | null {
   let soonest: number | null = null;

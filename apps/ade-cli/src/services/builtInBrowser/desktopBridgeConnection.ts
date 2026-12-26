@@ -58,6 +58,11 @@ export function createDesktopBridgeConnection(args: {
               timer = setTimeout(() => reject(new Error(`Timed out connecting to the ${BRAND.NAME} desktop app.`)), CONNECT_TIMEOUT_MS);
             }),
           ]);
+          if (closed) {
+            // Closed while it was opening: nobody is left to close this one.
+            next.close();
+            throw new Error(args.closedMessage);
+          }
           next.onClose(() => {
             if (client === next) client = null;
           });

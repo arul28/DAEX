@@ -5,6 +5,7 @@ import type {
 } from "../../../shared/types";
 import { ATTENTION_CONTRACT_VERSION } from "../../../shared/types/attention";
 import { remoteProjectRootPathsMatch } from "./remoteProjectIdentity";
+import { isRecord } from "../../../shared/guards";
 
 const MAX_ATTENTION_ACTIONS = 12;
 
@@ -69,10 +70,6 @@ export function remoteBindingMatchesProject(
     || rootMatches;
   if (!projectMatches) return false;
   return targetId ? binding.targetId === targetId : rootMatches;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function isNonEmptyString(value: unknown, maxLength = 4_096): value is string {

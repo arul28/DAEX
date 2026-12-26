@@ -234,7 +234,7 @@ const CLI_SIGN_IN: Readonly<Record<ProviderId, Support>> = {
   codex: cliSignIn("`auth.json` in the launch's `CODEX_HOME`", "its sign-in onboarding, or \"access token could not be refreshed\""),
   cursor: {
     level: "daex",
-    via: "`cursor-agent status --format json` before launch (one spawn of DAEX's pinned copy, a sign-in kept ten minutes; `CURSOR_API_KEY` or `GROK_BUILD_API_KEY` counts), then its signed-out screen (\"Press any key to log in\")",
+    via: "`cursor-agent status --format json` before launch (one spawn of DAEX's pinned copy, a sign-in kept ten minutes; `CURSOR_API_KEY`, `GROK_BUILD_API_KEY` or `CURSOR_API_KEY_FILE` counts), then its signed-out screen (\"Press any key to log in\")",
   },
   droid: cliSignIn("Factory's `auth.v2.*` files or `FACTORY_API_KEY`", "\"Authentication failed. Please log in using /login\""),
   opencode: none("Opens on OpenCode's free models when signed out, so there is nothing to hold; `/connect` adds a provider in the TUI."),
@@ -678,7 +678,7 @@ export const PROVIDER_PROFILES: Readonly<Record<ProviderId, ProviderSurfaceProfi
       goals: {
         level: "partial",
         via: "OpenCode's goal plugin: `/goal <objective>|pause|resume|clear` through `client.session.command` (between turns as the chat's own `/goal` turn, during one straight to the command endpoint with `delivery: \"queue\"`); status from `rpc.call` `opencode.goal` `get` on reopen and after a gap, then its `rpc.opencode.goal.changed` event (active, paused with its reason, complete as reached, rounds as checks)",
-        gap: "Read from the OpenCode 2.4.3 binary, not yet checked with a live goal. The plugin has no edit, so an edit sets a new goal and restarts its rounds. Needs the server to list the `goal` command.",
+        gap: "Set, pause and clear were checked on a live OpenCode 2.6.7 server; a goal that runs to its end was not. The plugin has no edit, so an edit sets a new goal and restarts its rounds. Needs the server to list the `goal` command.",
         edit: true,
         pauseResume: true,
         clear: true,
@@ -734,7 +734,7 @@ export const PROVIDER_PROFILES: Readonly<Record<ProviderId, ProviderSurfaceProfi
       goals: {
         level: "partial",
         via: "OpenCode's goal plugin on DAEX's server: `rpc.call` `opencode.goal` `get` at attach and after a gap, then its `rpc.opencode.goal.changed` event (active, paused, complete); shown on the Work row and the terminal header",
-        gap: "Read from the OpenCode 2.4.3 binary, not yet checked with a live goal. The row cannot change the goal.",
+        gap: "`get` and the event were checked on a live OpenCode 2.6.7 server, not in a live TUI. The row cannot change the goal.",
       },
     },
   },
@@ -853,7 +853,7 @@ export const PROVIDER_PROFILES: Readonly<Record<ProviderId, ProviderSurfaceProfi
       rewind: {
         level: "partial",
         via: "Muse's conversation rewind: MSP `session/rewindPoints`, `session/rewind` (`backgroundTasks: \"keep\"`), then `session/rewindAttach` to the child session it publishes, on the chat's own host, which opts into `experimentalApi` for it; DAEX restores the files from the turn's starting commit, leaving any it cannot restore safely (`rewindMuseChat`)",
-        gap: "DAEX enables experimental rewind only on verified Muse builds (`museRewindBuildChecked`). Rewind points carry no turn id or time, so DAEX matches messages by text and position from the newest. Method shapes and refusals were checked signed out on 1.4.25 and 1.4.28. Signed-in rewind remains unverified.",
+        gap: "DAEX enables experimental rewind only on verified Muse builds (`museRewindBuildChecked`). Rewind points carry no turn id or time, so DAEX matches messages by text and position from the newest. Method shapes and refusals were checked signed out on 1.4.25, 1.4.28 and 1.5.5, and a full rewind ran on 1.5.5 with a stand-in model. Signed-in rewind remains unverified.",
       },
       mcp: {
         level: "best-effort",
@@ -1317,8 +1317,9 @@ export const PROVIDER_PROFILES: Readonly<Record<ProviderId, ProviderSurfaceProfi
           "The servers in Antigravity's own mcp_config.json also load, so strict mode cannot remove them. "
           + "Antigravity 1.5.26+ advertises native `mcpCapabilities.http` in default single-process mode (all HTTP "
           + "servers and DAEX leases ride ACP `session/new` directly; SSE servers bridge via `daex mcp stdio-bridge "
-          + "registry <name>`). Client MCP servers load lazily via `call_mcp_tool` by default; DAEX keeps its own "
-          + "lease servers (`daex-cto`) eager via `_meta.antigravity.eagerMcpServers`.",
+          + "registry <name>`). Client MCP servers load lazily via `call_mcp_tool` by default; DAEX only keeps compact "
+          + "`daex-apps` eager via `_meta.antigravity.eagerMcpServers` while `daex-cto` marks its hot core with "
+          + "`_meta[\"antigravity/alwaysLoad\"]: true` and leaves the rest lazy so no tools are evicted.",
         delivery: "ACP session/new `mcpServers` for stdio, native HTTP (1.5.26+), and bridged registry SSE (`daex mcp stdio-bridge registry <name>`)",
         unsupportedTransports: ["sse"],
       },
@@ -1329,7 +1330,7 @@ export const PROVIDER_PROFILES: Readonly<Record<ProviderId, ProviderSurfaceProfi
       turnState: {
         level: "partial",
         via: "agy's OSC 7501 state, turned on with `AGY_CLI_OSC7501=on` (`antigravityOscTurnSignal`)",
-        gap: "agy's state words are taken from the OSC 7501 proposal, not yet seen live; any other word leaves the screen guess in place.",
+        gap: "`blocked` and `idle` were seen live on 1.6.4; the other state words are taken from the OSC 7501 proposal. Any other word leaves the screen guess in place.",
       },
       mcpAtLaunch: {
         level: "partial",

@@ -8,7 +8,7 @@
  * One more, `no-legacy-brand-name`, flags the former product name "ADE" in
  * user-facing copy (docs/brand/README.md).
  *
- * They are registered as warnings in eslint.config.mjs; `scripts/lint-ratchet.mjs`
+ * They are registered as warnings in lint.config.mjs; `scripts/lint-ratchet.mjs`
  * (`npm run lint:ci`) fails CI only when a file's count for one of these rules
  * grows past `lint-baseline.json`. They live in a plugin, not in
  * `no-restricted-syntax`, so they never collide with the per-directory

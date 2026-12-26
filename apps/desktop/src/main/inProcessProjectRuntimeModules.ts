@@ -29,7 +29,7 @@ export {
 } from "./services/lanes/hotSparePool";
 export { createLaneEnvironmentService } from "./services/lanes/laneEnvironmentService";
 export { createLaneTemplateService } from "./services/lanes/laneTemplateService";
-export { createProjectNewLaneSettings } from "./services/lanes/newLaneSettingsStore";
+export { createProjectNewLaneSettings } from "./services/lanes/projectNewLaneSettings";
 export { runDefaultLaneEnvironmentSetup } from "./services/lanes/laneEnvironmentSetup";
 export { createLaneWorktreeLockService } from "./services/lanes/laneWorktreeLockService";
 export { createPortAllocationService } from "./services/lanes/portAllocationService";
@@ -108,6 +108,7 @@ export { createLinearLiveStatusService } from "./services/cto/linearLiveStatusSe
 export { createLinearChatLinkPublisher, publishLinearLaneCard } from "./services/cto/linearLaneCardService";
 export { createComputerUseArtifactBrokerService } from "./services/computerUse/computerUseArtifactBrokerService";
 export { createIosSimulatorService } from "./services/ios/iosSimulatorService";
+export { readProjectSimModel } from "./services/apple/applePlanPrefs";
 export { createMacDesktopService } from "./services/macDesktop/macDesktopService";
 export { createAndroidEmulatorService } from "./services/android/androidEmulatorService";
 export { sqlAndroidLaneDeviceRepo } from "./services/android/androidLaneRelease";

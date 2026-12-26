@@ -474,6 +474,8 @@ function parseTaskNotificationHeader(content: string): {
 export type AntigravityWorkflowTracker = {
   /** Signal that ACP saw a `run_workflow` tool_call during an open turn. */
   watchInTurn(): void;
+  /** The machine slept this long: that time is no workflow's silence. */
+  discountSleep(sleptMs: number): void;
   /** True while watching a live turn for `run_workflow` steps or tracking an open workflow. */
   isWatching(): boolean;
   /** Observe a `run_workflow` tool step seen by `antigravityChildWork.readParent`. */
@@ -919,6 +921,11 @@ export function createAntigravityWorkflowTracker(args: {
   return {
     watchInTurn() {
       watchingInTurn = true;
+    },
+
+    discountSleep(sleptMs) {
+      for (const run of activeRuns.values()) run.lastActivityAtMs += sleptMs;
+      for (const [stepIdx, queuedAt] of pendingStepIndices) pendingStepIndices.set(stepIdx, queuedAt + sleptMs);
     },
 
     isWatching() {

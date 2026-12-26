@@ -33,7 +33,8 @@ import { isMac } from "../../../lib/platform";
 
 export type ConfirmDialogOptions = {
   title: string;
-  message?: ReactNode;
+  /** A function reads the checkboxes, for words that change with a tick. */
+  message?: ReactNode | ((checked: Readonly<Record<string, boolean>>) => ReactNode);
   /**
    * Content under the message (e.g. the list a decision affects). A function
    * places the checkboxes itself, inside its own rows: each still resolves by
@@ -50,7 +51,7 @@ export type ConfirmDialogOptions = {
   cancelLabel?: string;
   /** Icon tile + confirm button tone. Defaults to `error` when destructive, else `accent`. */
   tone?: NoticeTone;
-  /** Deletes, discards and resets: red confirm button. */
+  /** Deletes, discards and resets: red confirm button, and the dialog opens on Cancel, so a second Return never runs it. */
   destructive?: boolean;
   /**
    * The icon tile: `true` for the tone's glyph, a node for the feature's own
@@ -69,6 +70,7 @@ export type ConfirmDialogOptions = {
   /**
    * Say that Return confirms, left of the buttons. For a confirm someone may
    * have to answer without the mouse (an update that fixes broken clicks).
+   * Not for a `destructive` one, where Return goes back.
    */
   returnKeyHint?: boolean;
 };
@@ -413,15 +415,15 @@ function ConfirmDialogView({
       // A toned confirm wears the notice card's faint tone edge too.
       {...(icon ? { panelStyle: { border: `1px solid ${noticeTone(tone).edge}` } } : {})}
       title={options.title}
-      description={options.message}
+      description={typeof options.message === "function" ? options.message(checked) : options.message}
       hideClose
       {...(options.returnKeyHint && !awaitingRequired ? { footerStart: <ReturnKeyHint label={options.confirmLabel ?? "OK"} /> } : {})}
       actions={[
-        { label: options.cancelLabel ?? "Cancel", variant: "secondary", onClick: () => settle(false) },
+        { label: options.cancelLabel ?? "Cancel", variant: "secondary", autoFocus: options.destructive === true, onClick: () => settle(false) },
         {
           label: options.confirmLabel ?? "OK",
           variant: "solid",
-          autoFocus: true,
+          autoFocus: options.destructive !== true,
           disabled: awaitingRequired,
           onClick: () => settle(true),
         },

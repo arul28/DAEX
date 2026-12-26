@@ -7,6 +7,7 @@ import path from "node:path";
 import { isEmbeddedAdeRuntime, terminateProcessTreeAsync, windowsPowerShellCommand } from "../shared/processExecution";
 import {
   APP_STORE_CONNECT_DEVICE_KEY,
+  APP_STORE_CONNECT_LOCAL_LOGIN_DEVICE_KEY,
   APP_STORE_CONNECT_TEAMS_DEVICE_KEY,
   APP_STORE_CONNECT_TEAMS_VAULT_KEY,
   APP_STORE_CONNECT_VAULT_KEY,
@@ -17,6 +18,7 @@ import {
   mergeAppStoreConnectVaultParts,
   resolveAppStoreConnectTeam,
   type AppStoreConnectCheckFailure,
+  type AppStoreConnectLocalWebSessionStatus,
   type AppStoreConnectVaultBundle,
   type AppStoreConnectVaultCredential,
 } from "../../../shared/appStoreConnect";
@@ -46,6 +48,27 @@ export const ASC_CHECK_TIMEOUT_MS = 25_000;
  * while preserving non-auth convenience vars like `ASC_APP_ID`.
  */
 const ASC_INHERITED_AUTH_ENV = /^ASC_(?:PROFILE|KEY_ID|KEY_TYPE|ISSUER_ID|PRIVATE_KEY(?:_PATH|_B64)?|BEARER_TOKEN(?:_COMMAND)?|STRICT_AUTH|CONFIG_PATH|BYPASS_KEYCHAIN|TELEMETRY_DISABLED|WEB_.*)$/i;
+/** API-key/isolation vars stripped when injecting a DAEX `.p8` key while keeping local Keychain & web sessions opted in. */
+const ASC_LOCAL_LOGIN_KEY_OVERRIDE_ENV = /^ASC_(?:PROFILE|KEY_ID|KEY_TYPE|ISSUER_ID|PRIVATE_KEY(?:_PATH|_B64)?|BEARER_TOKEN(?:_COMMAND)?|STRICT_AUTH|BYPASS_KEYCHAIN|TELEMETRY_DISABLED)$/i;
+
+function filterAscEnv(
+  base: NodeJS.ProcessEnv,
+  stripPattern: RegExp,
+  overrides: Record<string, string | undefined>,
+): NodeJS.ProcessEnv {
+  const overrideUpper = new Set(Object.keys(overrides).map((k) => k.toUpperCase()));
+  const env: NodeJS.ProcessEnv = {};
+  for (const [name, value] of Object.entries(base)) {
+    const upper = name.toUpperCase();
+    if (stripPattern.test(upper)) continue;
+    if (overrideUpper.has(upper)) continue;
+    env[name] = value;
+  }
+  for (const [name, value] of Object.entries(overrides)) {
+    if (value !== undefined) env[name] = value;
+  }
+  return env;
+}
 
 /**
  * Strip inherited ASC auth/config variables case-insensitively along with any
@@ -55,18 +78,7 @@ export function stripAscEnvVars(
   base: NodeJS.ProcessEnv,
   overrides: Record<string, string | undefined>,
 ): NodeJS.ProcessEnv {
-  const overrideUpper = new Set(Object.keys(overrides).map((k) => k.toUpperCase()));
-  const env: NodeJS.ProcessEnv = {};
-  for (const [name, value] of Object.entries(base)) {
-    const upper = name.toUpperCase();
-    if (ASC_INHERITED_AUTH_ENV.test(upper)) continue;
-    if (overrideUpper.has(upper)) continue;
-    env[name] = value;
-  }
-  for (const [name, value] of Object.entries(overrides)) {
-    if (value !== undefined) env[name] = value;
-  }
-  return env;
+  return filterAscEnv(base, ASC_INHERITED_AUTH_ENV, overrides);
 }
 
 /**
@@ -103,6 +115,44 @@ export function ascWebIsolationEnv(
 }
 
 /**
+ * Child environment when the user has explicitly enabled local `asc` login on
+ * this computer (default OFF). Does NOT force `ASC_BYPASS_KEYCHAIN=1` or an
+ * ephemeral `ASC_CONFIG_PATH`, so `asc` reads the computer's local profiles,
+ * OS Keychain, and Apple Account web sessions. Telemetry stays disabled.
+ */
+export function ascLocalLoginEnv(
+  base: NodeJS.ProcessEnv,
+  options?: { readOnly?: boolean; extra?: Record<string, string | undefined> },
+): NodeJS.ProcessEnv {
+  return filterAscEnv(base, /^ASC_BYPASS_KEYCHAIN$/i, {
+    DO_NOT_TRACK: "1",
+    ASC_TELEMETRY_DISABLED: "1",
+    ...(options?.readOnly ? { ASC_READ_ONLY: "1", ASC_SPINNER_DISABLED: "1" } : {}),
+    ...(options?.extra ?? {}),
+  });
+}
+
+/**
+ * Child environment combining a DAEX `.p8` team key with user-approved local
+ * `asc` Keychain / Apple web-session access (`allowLocalAscLogin === true`).
+ * Strips conflicting API-key/profile vars so the DAEX team key stays
+ * authoritative while preserving local Keychain and `ASC_WEB_*` sessions.
+ */
+export function ascChildEnvWithLocalLogin(
+  base: NodeJS.ProcessEnv,
+  credential: AppStoreConnectVaultCredential,
+): NodeJS.ProcessEnv {
+  return filterAscEnv(base, ASC_LOCAL_LOGIN_KEY_OVERRIDE_ENV, {
+    DO_NOT_TRACK: "1",
+    ASC_TELEMETRY_DISABLED: "1",
+    ASC_KEY_TYPE: "team",
+    ASC_KEY_ID: credential.keyId,
+    ASC_ISSUER_ID: credential.issuerId,
+    ASC_PRIVATE_KEY: credential.privateKeyPem,
+  });
+}
+
+/**
  * The parent's environment without any other key or profile, plus this key.
  * `ASC_PRIVATE_KEY` takes the PEM text itself (7.17.0 has no
  * `ASC_PRIVATE_KEY_B64`), so nothing reaches the disk.
@@ -119,6 +169,35 @@ export function ascChildEnv(
     ASC_ISSUER_ID: credential.issuerId,
     ASC_PRIVATE_KEY: credential.privateKeyPem,
   });
+}
+
+/** True when the forwarded `asc` invocation targets `asc web …` subcommands. */
+export function ascArgsUseWebSession(args: readonly string[]): boolean {
+  const firstCommand = args.find((arg) => arg && !arg.startsWith("-"))?.toLowerCase();
+  return firstCommand === "web";
+}
+
+/**
+ * What to say after an `asc web …` command failed because this computer's Apple
+ * web session is gone, or null when the session is fine (the failure is the
+ * command's own) or could not be read. `asc` alone reports only a 401 or a
+ * missing session, which a scheduled run reads as a broken lookup.
+ */
+export function ascWebSessionFailureHelp(
+  status: AppStoreConnectLocalWebSessionStatus,
+  options: { hasApiKey: boolean },
+): string | null {
+  if (status.state !== "expired" && status.state !== "not_signed_in") return null;
+  const expired = status.state === "expired";
+  return [
+    expired
+      ? "The Apple web session on this computer expired, so `daex asc web …` commands fail until the person signs in again."
+      : "This computer has no Apple web session, so `daex asc web …` commands fail until the person signs in.",
+    options.hasApiKey
+      ? "Commands that use the App Store Connect API key still work: apps, builds, testflight, bundle-ids (and its capabilities), signing, metadata, screenshots, iap, reviews, status, validate, publish."
+      : "Commands without `web` use an App Store Connect API key, not this session: connect one with `daex integrations connect appstore`.",
+    `To sign in, the person runs this in their own terminal on this computer: daex asc web auth login${expired ? "" : " --apple-id <Apple Account email>"}`,
+  ].join("\n");
 }
 
 /**
@@ -750,6 +829,231 @@ export async function checkAscCredential(
     // Unexpected output: Apple accepted the key (exit 0), the count is unknown.
   }
   return { ok: true, appsCount };
+}
+
+const ASC_LOCAL_WEB_STATUS_TIMEOUT_MS = 8_000;
+const WEB_SESSION_EXPIRING_SOON_MS = 24 * 60 * 60_000;
+
+function parseIsoTimestamp(value: unknown): string | null {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    // Support both Unix seconds (< 1e12) and Unix milliseconds.
+    const ms = value < 1e12 ? value * 1000 : value;
+    const date = new Date(ms);
+    return Number.isNaN(date.getTime()) ? null : date.toISOString();
+  }
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const parsed = Date.parse(trimmed);
+  return Number.isNaN(parsed) ? null : new Date(parsed).toISOString();
+}
+
+function formatShortUtc(iso: string): string {
+  return iso.replace("T", " ").replace(/\.\d{3}Z$/, " UTC");
+}
+
+/**
+ * Parses `asc web auth status --output json` into a non-secret status summary
+ * with advance expiry visibility (never stores or logs Apple ID emails or cookies).
+ */
+export function parseAscWebAuthStatusJson(
+  stdout: string,
+  now: Date = new Date(),
+): AppStoreConnectLocalWebSessionStatus | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonDocument(stdout));
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const rec = parsed as Record<string, unknown>;
+  const authenticated = rec.authenticated === true;
+  const expiresAt = parseIsoTimestamp(rec.expiresAt ?? rec.expiresDate ?? rec.expires);
+  const lastUsed = parseIsoTimestamp(rec.lastUsed);
+  const autoSignIn = rec.autoSignIn === true;
+  const autoSignInPausedUntil = parseIsoTimestamp(rec.autoSignInPausedUntil);
+  const checkedAt = now.toISOString();
+  const nowMs = now.getTime();
+  const expiresMs = expiresAt ? Date.parse(expiresAt) : null;
+  const pausedMs = autoSignInPausedUntil ? Date.parse(autoSignInPausedUntil) : null;
+
+  if (authenticated) {
+    if (expiresAt && expiresMs != null && expiresMs <= nowMs) {
+      return {
+        state: "expired",
+        authenticated: false,
+        expiresAt,
+        lastUsed,
+        autoSignIn,
+        autoSignInPausedUntil,
+        summary: `Local Apple web session expired (${formatShortUtc(expiresAt)}). Run \`daex asc web auth login\` in your terminal before scheduled review checks.`,
+        checkedAt,
+      };
+    }
+    if (expiresAt && expiresMs != null && expiresMs - nowMs <= WEB_SESSION_EXPIRING_SOON_MS) {
+      const hoursLeft = Math.max(1, Math.round((expiresMs - nowMs) / 3_600_000));
+      return {
+        state: "expiring_soon",
+        authenticated: true,
+        expiresAt,
+        lastUsed,
+        autoSignIn,
+        autoSignInPausedUntil,
+        summary: `Local Apple web session expires in ~${hoursLeft}h (${formatShortUtc(expiresAt)}). Refresh with \`daex asc web auth login\` before scheduled review checks.`,
+        checkedAt,
+      };
+    }
+    const detail = expiresAt
+      ? `expires ${formatShortUtc(expiresAt)}`
+      : lastUsed
+        ? `last used ${formatShortUtc(lastUsed)}`
+        : "ready";
+    return {
+      state: "authenticated",
+      authenticated: true,
+      expiresAt,
+      lastUsed,
+      autoSignIn,
+      autoSignInPausedUntil,
+      summary: `Local Apple web session active (${detail}).`,
+      checkedAt,
+    };
+  }
+
+  if (autoSignInPausedUntil && pausedMs != null && pausedMs > nowMs) {
+    return {
+      state: "expired",
+      authenticated: false,
+      expiresAt,
+      lastUsed,
+      autoSignIn,
+      autoSignInPausedUntil,
+      summary: `Local Apple web session needs re-login (auto sign-in paused until ${formatShortUtc(autoSignInPausedUntil)}). Run \`daex asc web auth login\` in your terminal.`,
+      checkedAt,
+    };
+  }
+  // `asc` checks the session with Apple before it answers. An expired one comes
+  // back as `authenticated: false` that still names its Apple Account and has no
+  // expiry date; a computer that never signed in names none.
+  if (typeof rec.appleId === "string" && rec.appleId.trim()) {
+    return {
+      state: "expired",
+      authenticated: false,
+      expiresAt,
+      lastUsed,
+      autoSignIn,
+      autoSignInPausedUntil,
+      summary: "Local Apple web session expired. Run `daex asc web auth login` in your terminal to sign in again.",
+      checkedAt,
+    };
+  }
+  return {
+    state: "not_signed_in",
+    authenticated: false,
+    expiresAt,
+    lastUsed,
+    autoSignIn,
+    autoSignInPausedUntil,
+    summary: autoSignIn
+      ? "No cached local Apple web session (local asc auto sign-in is enabled)."
+      : "No cached local Apple web session. Run `daex asc web auth login` in your terminal for `daex asc web …` commands.",
+    checkedAt,
+  };
+}
+
+/**
+ * Checks local Apple web-session status/expiry via `asc web auth status --output json`.
+ * Callers MUST only invoke this when the user has explicitly opted into
+ * `allowLocalAscLogin === true` on this computer.
+ */
+export async function readLocalAscWebSessionStatus(options: {
+  binaryPath: string;
+  timeoutMs?: number;
+  env?: NodeJS.ProcessEnv;
+  warn?: Warn;
+  now?: () => Date;
+  signal?: AbortSignal;
+}): Promise<AppStoreConnectLocalWebSessionStatus> {
+  const now = options.now ?? (() => new Date());
+  const unknown = (summary: string): AppStoreConnectLocalWebSessionStatus => ({
+    state: "unknown",
+    authenticated: false,
+    expiresAt: null,
+    lastUsed: null,
+    autoSignIn: false,
+    autoSignInPausedUntil: null,
+    summary,
+    checkedAt: now().toISOString(),
+  });
+  if (options.signal?.aborted) return unknown("Local Apple web session check was cancelled.");
+  const timeoutMs = options.timeoutMs ?? ASC_LOCAL_WEB_STATUS_TIMEOUT_MS;
+  return await new Promise<AppStoreConnectLocalWebSessionStatus>((resolve) => {
+    let stdout = "";
+    let settled = false;
+    let terminating: Promise<unknown> | null = null;
+    const finish = (status: AppStoreConnectLocalWebSessionStatus) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
+      if (terminating) void terminating.finally(() => resolve(status));
+      else resolve(status);
+    };
+    const child = spawn(options.binaryPath, ["web", "auth", "status", "--output", "json"], {
+      env: ascLocalLoginEnv(options.env ?? process.env, { readOnly: true }),
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    const onAbort = () => {
+      terminating = terminateAndWaitChild(child);
+      finish(unknown("Local Apple web session check was cancelled."));
+    };
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+    const timer = setTimeout(() => {
+      options.warn?.("app_store_connect.local_web_session_timeout", { timeoutMs });
+      terminating = terminateAndWaitChild(child);
+      finish(unknown("Timed out checking local Apple web session status."));
+    }, timeoutMs);
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
+      if (stdout.length < OUTPUT_CAP) stdout += chunk;
+    });
+    child.on("error", (error) => {
+      options.warn?.("app_store_connect.local_web_session_spawn_failed", { message: error.message });
+      finish(unknown("Could not run asc to check local Apple web session status."));
+    });
+    child.on("close", (code) => {
+      const parsed = parseAscWebAuthStatusJson(stdout, now());
+      if (parsed) {
+        finish(parsed);
+        return;
+      }
+      if (code !== 0) {
+        options.warn?.("app_store_connect.local_web_session_nonzero", { code });
+        finish(unknown("Could not check local Apple web session status."));
+        return;
+      }
+      options.warn?.("app_store_connect.local_web_session_unparseable", { stdoutLength: stdout.length });
+      finish(unknown("Local Apple web session status returned an unrecognized response."));
+    });
+  });
+}
+
+/**
+ * Reads the machine-local, user-only `allowLocalAscLogin` opt-in from the
+ * encrypted device store. Always fails closed (`false`) on missing/unreadable state.
+ */
+export function readAllowLocalAscLogin(
+  device: AppStoreConnectDeviceReader | null,
+  warn?: Warn,
+): boolean {
+  try {
+    return device?.getSync(APP_STORE_CONNECT_LOCAL_LOGIN_DEVICE_KEY)?.trim() === "1";
+  } catch (error) {
+    warn?.("app_store_connect.local_login_read_failed", { message: error instanceof Error ? error.message : String(error) });
+    return false;
+  }
 }
 
 /** A vault row as this module reads it. */

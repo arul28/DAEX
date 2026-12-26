@@ -82,7 +82,8 @@ bypass the global 30 s IPC timeout. The chat terminal surface is
 - **Launch** runs the command in a chat-owned terminal, then attaches.
 - **Connect** attaches to an app already exposing a CDP port.
 - **Stop** quits a launched app with its process tree; a connected app is only
-  detached.
+  detached. A launch or connect during `stopping` waits up to 5 s, then replaces
+  the app without `--force`.
 - **Release** happens when the owning chat ends and on lane archive/delete
   (`appControlService.stopForLane`).
 
@@ -93,7 +94,9 @@ bypass the global 30 s IPC timeout. The chat terminal surface is
    and then substitutes the flags in the command (literal placeholder, or the
    variable outside Windows), adds them to a package script or `electron` /
    `npx electron` launch, or for any other launcher only exports the variables
-   (it must forward them).
+   (it must forward them). DAEX's own `npm run dev:desktop` then builds main once,
+   without the watcher, so a rebuild cannot restart the app under test
+   (`ADE_DEV_NO_WATCH=0` turns it back on).
 2. The command runs in the chat's PTY (`terminalSessionId`, `terminalPtyId`).
 3. DAEX polls `http://127.0.0.1:<port>/json` (500 ms, then 2 s once a target is
    picked). `pickCdpTarget` prefers `page`, then `webview`, then any
@@ -208,6 +211,10 @@ buffer.
 
 ## Remote viewing and control
 
+Viewers play live video first (see [Live video and input](#live-video-and-input)).
+Older hosts and clients use the JPEG subscription below, and every viewer still
+reads the app's name, windows and drawings from it.
+
 `appControlSyncStream.ts` forwards screencast frames over sync (no encoding):
 `appControl.status`, `appControl.streamSubscribe` (pushes
 `appControl.streamFrame`), `appControl.streamUnsubscribe`, `appControl.streamEnded`.
@@ -229,8 +236,51 @@ to the page and survives closing the viewer. Switching app windows or ending
 the app session clears it. On supported connections, `appControl.streamAck`
 limits how many outstanding frames the host sends while the link is slow.
 
-An agent can still interact with the same app during control. The hosted web
-viewer remains watch-only for App Control.
+An agent can still interact with the same app during control.
+
+### Live video and input
+
+App Control apps and browser tabs share one live view
+(`apps/ade-cli/src/services/surfaceStream/`). It reuses the simulator's stream
+relay: single-use tickets, ACK pacing, bitrate steps on a slow link, late
+joiners and the tunnel route.
+
+| Step | App Control | Browser tab |
+| --- | --- | --- |
+| Watch (a viewer may) | `appControl.streamTicket` | `workTools.browserStreamTicket` |
+| Drive (a controller only) | `appControl.controlGrant` | `workTools.browserControlGrant` |
+| On this computer's desktop app | `work_tools.surfaceStreamTicket`, `surfaceControlGrant` (person only) | the same |
+
+- **Pictures.** The desktop app encodes H.264 in a hidden window
+  (`services/liveVideo/`): a tab from its own capture, an app from its CDP
+  screencast. With no desktop app or no encoder, App Control sends the
+  screencast's JPEGs as binary records at up to 15 fps. A viewer reads the
+  codec from the config record, never from the ticket. An app that reloads or
+  opens another window keeps its viewers: `surfaceFeed.ts` starts the next
+  capture on the same socket and the last picture stays up.
+- **Rate.** A slow link lowers the bit rate, and below the full rate the encoder
+  also sends fewer frames. A watched app is captured at 30 fps, and at 60 while
+  somebody drives it.
+  [Measured numbers](../../perf/mobile-app-control-and-browser-streaming.md#live-video-h264-on-one-socket).
+- **Input.** A socket alone never drives anything. A grant names one viewer,
+  lasts 30 s and is renewed while control is on. `surfaceLiveInput.ts` checks
+  it, the asking device and the app session for every message. One viewer
+  drives at a time; the newest grant wins and the other viewer is told. While
+  a device has the grant, the older per-input commands (`appControl.input`,
+  `switchWindow`, `reload`, `resizeWindow`, `workTools.sendBrowserTabInput`)
+  refuse other devices with `SURFACE_CONTROL_TAKEN`, and so do the `app_control`
+  clicks, typing and window switches of a desktop window without live video
+  (`readDesktopAppInput`; it names its window, an agent does not). A command that was already
+  running lands before the new controller's first input, which waits for it (3 s
+  at most). Forget device ends that device's open views and passes at once.
+  A held button lifts when the viewer hides or disconnects, or when the grant
+  ends or the app changes. Movement is folded while the page is busy.
+  A press goes to the app window in the picture the viewer has received (its
+  acks say which one). When the app has moved to another window since, the
+  press is dropped until the viewer has the new picture.
+- **Fallback.** A client that gets `SURFACE_STREAM_UNAVAILABLE`, or an older
+  host without the actions, goes back to the JPEG subscription and
+  `appControl.input` on its own.
 
 ## Chat-owned terminal
 

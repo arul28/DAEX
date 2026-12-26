@@ -13,10 +13,12 @@
  * putting the fetch in the cache would close an import cycle.
  */
 
+import { isAccountAnsweredPin } from "../../../../shared/adeCloud/binding";
 import type { AgentChatModelCatalogRefreshProvider, OpenProjectBinding } from "../../../../shared/types";
 import { MODEL_CATALOG_REFRESH_PROVIDERS } from "../../../../shared/types/chat";
 import { getAiStatusCached } from "../../../lib/aiDiscoveryCache";
 import { accountReadStamp, isAccountReadCurrent } from "../../../state/accountScopedStorage";
+import { noteLiveCloudComputerCatalog } from "../../../state/cloudComputerModels";
 import { requestModelCatalog } from "./modelCatalog";
 import {
   clearRuntimeCatalogRequest,
@@ -70,6 +72,8 @@ export async function fetchSharedRuntimeCatalog(
   const { scopeKey, mode, refreshProvider, cursorSource, pin } = args;
   const userRefresh = args.userRefresh === true && refreshProvider != null && mode === "force";
   if (!catalogBridgeAvailable(scopeKey)) return { status: "unavailable" };
+  // The account answers this pin, not a computer: there is no catalog to read.
+  if (!isPersonalChatCatalogScopeKey(scopeKey) && isAccountAnsweredPin(pin)) return { status: "unavailable" };
 
   // A read started before the machine's last change is not joined: its
   // answer may predate the change (`rememberRuntimeCatalog` drops it).
@@ -93,6 +97,7 @@ export async function fetchSharedRuntimeCatalog(
         ...(pin ? { pin } : {}),
       });
       const visible = rememberRuntimeCatalog(next, { ...fetchArgs, scopeKey, scopeSerial, invalidationGeneration });
+      noteLiveCloudComputerCatalog(pin, visible, { askedAll: mode === "force" && !refreshProvider });
       return { status: "ok", catalog: visible };
     } catch {
       return { status: "error" };

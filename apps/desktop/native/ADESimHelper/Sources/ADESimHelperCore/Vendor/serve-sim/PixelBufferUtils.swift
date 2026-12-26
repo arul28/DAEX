@@ -1,4 +1,5 @@
 import CoreVideo
+import Foundation
 
 struct Dimensions: Hashable, Sendable {
     var width: Int
@@ -17,21 +18,40 @@ struct Photocopier {
 
     init() {}
 
+    /// ADE patch: flush and drop the IOSurface pool on teardown so idle or
+    /// stopped captures release IOSurface allocations promptly.
+    mutating func reset() {
+        if let pool = _pool {
+            CVPixelBufferPoolFlush(pool, .excessBuffers)
+        }
+        _pool = nil
+        dimensions = nil
+    }
+
     private mutating func pool(dimensions: Dimensions) -> CVPixelBufferPool? {
         if let _pool, self.dimensions == dimensions {
             return _pool
         }
-        let attrs: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-            kCVPixelBufferWidthKey as String: Int(dimensions.width),
-            kCVPixelBufferHeightKey as String: Int(dimensions.height),
-            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
-        ]
-        var newPool: CVPixelBufferPool?
-        CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, attrs as CFDictionary, &newPool)
-        self._pool = newPool
-        self.dimensions = dimensions
-        return newPool
+        if let oldPool = self._pool {
+            CVPixelBufferPoolFlush(oldPool, .excessBuffers)
+            self._pool = nil
+        }
+        return autoreleasepool {
+            let poolAttrs: [String: Any] = [
+                kCVPixelBufferPoolMaximumBufferAgeKey as String: 5.0,
+            ]
+            let attrs: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: Int(dimensions.width),
+                kCVPixelBufferHeightKey as String: Int(dimensions.height),
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            ]
+            var newPool: CVPixelBufferPool?
+            CVPixelBufferPoolCreate(kCFAllocatorDefault, poolAttrs as CFDictionary, attrs as CFDictionary, &newPool)
+            self._pool = newPool
+            self.dimensions = newPool != nil ? dimensions : nil
+            return newPool
+        }
     }
 
     /// Deep-copy `source` (which wraps the recycled framebuffer IOSurface)

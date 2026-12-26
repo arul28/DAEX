@@ -38,6 +38,19 @@ export function announceBuiltInBrowserWebContents(wc: WebContents): void {
   }
 }
 
+let muteListener: ((wc: WebContents) => void) | null = null;
+
+/** Hears when a hidden tab is muted, or gets its sound back: Electron says nothing about it. */
+export function onBuiltInBrowserMute(listener: (wc: WebContents) => void): void {
+  muteListener = listener;
+}
+
+export function muteBuiltInBrowserTab(wc: WebContents, muted: boolean): void {
+  if (wc.isAudioMuted() === muted) return;
+  wc.setAudioMuted(muted);
+  muteListener?.(wc);
+}
+
 /** One of the built-in browser's tabs (not ADE's own UI, not a popup it does not manage). */
 export function isBuiltInBrowserWebContents(wc: WebContents | null | undefined): boolean {
   return Boolean(wc && MANAGED_BROWSER_WEB_CONTENTS.has(wc));

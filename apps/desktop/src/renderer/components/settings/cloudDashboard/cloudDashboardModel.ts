@@ -12,8 +12,9 @@ import {
   type CloudLaneWork,
   type CloudMachine,
 } from "../../../../shared/adeCloud";
+import { borrowedComputerName } from "../../../../shared/cloudRunnerDeleteWords";
 import type { CloudLaneMachine, CloudLaneWithoutComputer } from "../../../../shared/cloudLaneLaunch";
-import { cloudTierHoursAt, cloudTierOfMachine, cloudTierRank, cloudTiers, type CloudTier } from "../../../../shared/cloudTiers";
+import { cloudAllSizes, cloudSizeRank, cloudTierHoursAt, cloudTierOfMachine, cloudTierOfShape, cloudTiers, type CloudTier } from "../../../../shared/cloudTiers";
 import { cloudCreditScaleOf, cloudUnitWords, cloudWholeParts, type CloudUnitWords } from "../../../../shared/cloudUnitWords";
 import {
   cloudAdsViewOf,
@@ -150,7 +151,8 @@ export function dashLanes(input: {
   without: readonly CloudLaneWithoutComputer[];
   now: number;
 }): DashLane[] {
-  const tiers = cloudTiers(cloudCatalogOf(input.account));
+  // Offered or not: a row says what its computer runs at.
+  const tiers = cloudAllSizes(cloudCatalogOf(input.account));
   const words = cloudUnitWords(input.account);
   const idle = new Map((input.account?.dueForDeletion ?? []).map((entry) => [entry.instanceId, entry]));
   const priced = cloudPricingOf(input.account) != null;
@@ -161,11 +163,12 @@ export function dashLanes(input: {
   const priceOf = (machine: CloudLaneMachine, tier: CloudTier | null, mac: boolean): DashLane["price"] => {
     if (!priced) return null;
     const listed = cloudComputerPriceOf(input.account, machine.instanceId);
+    const reasonOpts = machine.runnerChatInstanceIds?.length ? { cloudChatRunner: true } : undefined;
     if (listed && mac) {
       const now = cloudMacPricePerMinute(listed);
-      return { text: cloudPriceNowText(now, view, words, "minute"), reason: cloudFullPriceReasonLine(now, view), full: now.now === "full" };
+      return { text: cloudPriceNowText(now, view, words, "minute"), reason: cloudFullPriceReasonLine(now, view, reasonOpts), full: now.now === "full" };
     }
-    if (listed) return { text: cloudPriceNowText(listed, view, words), reason: cloudFullPriceReasonLine(listed, view), full: listed.now === "full" };
+    if (listed) return { text: cloudPriceNowText(listed, view, words), reason: cloudFullPriceReasonLine(listed, view, reasonOpts), full: listed.now === "full" };
     if (mac) return macOffer ? { text: cloudMacRateText(macOffer, words, view), reason: null, full: false } : null;
     return tier ? { text: cloudRateText(cloudTierRatePair(tier), view, words), reason: null, full: false } : null;
   };
@@ -180,7 +183,7 @@ export function dashLanes(input: {
         instanceId: machine.instanceId,
         name: machine.lane?.laneName ?? noLaneName(machine),
         tier,
-        tierRank: tier ? cloudTierRank(tier.id) : 1,
+        tierRank: tier ? cloudSizeRank(tier) : 0,
         // Under Pricing v3 the "Costs now" cell says the price; the size stands alone.
         rateLabel: priced ? null
           : mac ? macOffer ? cloudMacRateText(macOffer, words) : null
@@ -207,13 +210,13 @@ export function dashLanes(input: {
   const withoutComputer = input.without
     .filter((lane) => !known.has(lane.laneId))
     .map((lane): DashLane => {
-      const tier = tiers.find((entry) => entry.type === lane.type && entry.cpu === lane.cpu && entry.memoryGb === lane.memoryGb) ?? null;
+      const tier = lane.type === "mac" ? null : cloudTierOfShape(lane, tiers);
       return {
         key: `none:${lane.laneId}`,
         instanceId: null,
         name: lane.laneName,
         tier,
-        tierRank: tier ? cloudTierRank(tier.id) : 1,
+        tierRank: tier ? cloudSizeRank(tier) : 0,
         // No computer, so nothing uses credits: the size is the one its next computer starts at.
         rateLabel: null,
         price: null,
@@ -241,6 +244,7 @@ export function dashLanes(input: {
 
 /** A computer with no lane: its own name when ADE gave it one, else its short id. */
 function noLaneName(machine: CloudMachine): string {
+  if (machine.runnerChatId) return borrowedComputerName(machine.name, machine.os);
   const name = machine.name?.trim();
   // Never the computer's id: ADE Cloud names lanes, not computers.
   return name && !isCloudMachineDefaultName(name) ? name : "Computer without a lane";

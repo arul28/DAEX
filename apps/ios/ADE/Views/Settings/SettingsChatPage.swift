@@ -4,18 +4,26 @@ import SwiftUI
 /// Settings › Chat: the chat settings that live on the connected machine, in
 /// the desktop Chat tab's order (`ChatSection.tsx`): Speed & spend, Composer,
 /// Next prompt, Smart decisions, Agents and Claude mods, then Scheduled work. Fast mode is
-/// the account's; the rest is the active project's `.ade/local.yaml` on that
+/// the account's; the rest is the active project's `local.yaml` on that
 /// machine, read with `projectConfig.get` and written with `ai.updateConfig`
 /// like the desktop, so a change here shows there. The transcript and
 /// composer looks are how the desktop draws, so they stay on the desktop.
-/// Dictation is this phone's own and shows connected or not.
 struct SettingsChatPage: View {
   let syncService: SyncService
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
 
-  /// The account's Fast permission, read over the sync host. Off by default,
-  /// like the desktop.
-  @State private var fastModeEnabled = false
+  /// What this page last read, kept in `ScreenMemory` per computer and
+  /// project, so its switches open in place.
+  private struct Known {
+    var fastModeEnabled: Bool?
+    var config: SettingsProjectChatConfig?
+    var zen: String?
+  }
+
+  /// The account's Fast permission, read over the sync host. Nil until it was
+  /// read once: the switch keeps its place, but shows no answer it could
+  /// have to take back.
+  @State private var fastModeEnabled: Bool?
   /// Orders the switch's writes and reads: an older read or a failed write must
   /// not overwrite what the person chose last.
   @State private var fastModeWriteGeneration = 0
@@ -30,11 +38,38 @@ struct SettingsChatPage: View {
   @State private var lastHintMode: SettingsModelHintMode = .modelAndEffort
   /// The machine's OpenCode Zen sign-in; nil hides Smart decisions, as on the desktop.
   @State private var zen: String?
-  /// The project `config` was read from, so another project's switches never
-  /// show, or save, under this one.
-  @State private var loadedProjectId: String?
+  /// The computer and project the values were read from (`settingsScope`), so
+  /// another project's switches never show, or save, under this one.
+  @State private var loadedScope: String
   @State private var toast: ADEToastMessage?
 
+  init(syncService: SyncService) {
+    self.syncService = syncService
+    let scope = syncService.settingsScope
+    let known = Self.known(scope)
+    _loadedScope = State(initialValue: scope)
+    _fastModeEnabled = State(initialValue: known.fastModeEnabled)
+    _config = State(initialValue: known.config)
+    _zen = State(initialValue: known.zen)
+    if let mode = known.config?.modelHintMode, mode != .off { _lastHintMode = State(initialValue: mode) }
+  }
+
+  private static func known(_ scope: String) -> Known {
+    ScreenMemory.shared.value("settings-chat", scope: scope) ?? Known()
+  }
+
+  private func remember() {
+    guard loadedScope == syncService.settingsScope else { return }
+    ScreenMemory.shared.store(
+      Known(fastModeEnabled: fastModeEnabled, config: config, zen: zen),
+      "settings-chat",
+      scope: loadedScope
+    )
+  }
+
+  /// For drawing: a link that only dials again after a return to the app
+  /// keeps the page as it was.
+  private var showsConnected: Bool { syncService.presentedLink.showsLive }
   private var connected: Bool { syncService.connectionState == .connected }
   private var machine: String { syncService.machineDisplayName }
   private var projectName: String { syncService.activeProject?.displayName ?? "this project" }
@@ -44,10 +79,7 @@ struct SettingsChatPage: View {
 
   var body: some View {
     ADESettingsPage(route: .chat) {
-      if SpeechDictationService.isAvailable {
-        SettingsDictationSection()
-      }
-      if !connected {
+      if !showsConnected {
         ADESettingsNotice(message: SettingsPageCopy.connectMachine)
       } else {
         speedSection
@@ -57,13 +89,19 @@ struct SettingsChatPage: View {
     .adeToast($toast)
     .task(id: "\(connected):\(syncService.activeProjectId ?? "-")") {
       guard connected else { return }
-      if loadedProjectId != syncService.activeProjectId {
-        config = nil
+      let scope = syncService.settingsScope
+      if loadedScope != scope {
+        let known = Self.known(scope)
+        fastModeEnabled = known.fastModeEnabled
+        config = known.config
+        zen = known.zen
         configError = nil
-        loadedProjectId = syncService.activeProjectId
+        loadedScope = scope
       }
       await load()
+      remember()
     }
+    .onDisappear { remember() }
   }
 
   // MARK: - Speed & spend
@@ -75,9 +113,9 @@ struct SettingsChatPage: View {
           ADESettingsToggleRow(
             title: "Allow Fast mode",
             hint: "About 2× cost (Ultrafast up to 8×). Chats start at Standard; turn Fast on per chat.",
-            isOn: Binding(get: { fastModeEnabled }, set: { setFastMode($0) }),
+            isOn: Binding(get: { fastModeEnabled ?? false }, set: { setFastMode($0) }),
             tint: ADEColor.warning,
-            disabled: fastModeSaving
+            disabled: fastModeSaving || fastModeEnabled == nil
           )
         }
       } else {
@@ -370,8 +408,9 @@ struct SettingsChatPage: View {
 
   private func load() async {
     let generation = fastModeWriteGeneration
-    let enabled = await syncService.getFastModeEnabled()
-    if generation == fastModeWriteGeneration {
+    // No answer is not "off": the switch keeps what was read before, or stays
+    // unknown.
+    if let enabled = await syncService.readFastModeEnabled(), generation == fastModeWriteGeneration {
       fastModeEnabled = enabled
     }
     await loadProjectConfig()
@@ -380,8 +419,12 @@ struct SettingsChatPage: View {
   private func loadProjectConfig() async {
     guard let projectId = syncService.activeProjectId, supportsProjectConfig else { return }
     configError = nil
+    async let zenRead = syncService.fetchJevZenState()
     do {
       let loaded = try await syncService.fetchProjectChatConfig()
+      // Never read: Smart decisions comes with the other sections, not between
+      // them a moment later.
+      if zen == nil { zen = await zenRead }
       // The project changed while the read was out: the new load owns the page.
       guard syncService.activeProjectId == projectId else { return }
       // A switch flipped while the read was out keeps its new value.
@@ -397,7 +440,8 @@ struct SettingsChatPage: View {
     } catch {
       if config == nil { configError = SyncUserFacingError.message(for: error) }
     }
-    zen = await syncService.fetchJevZenState()
+    // Nil also when the read failed, and it hides a whole section.
+    if let read = await zenRead, syncService.activeProjectId == projectId { zen = read }
   }
 
   /// Optimistic, like the desktop's `useChatConfigToggle`: a failed save puts
@@ -500,14 +544,14 @@ struct SettingsDictationSection: View {
   /// supports none.
   var previewLanguages: [Locale]?
   #endif
-  @AppStorage(DictationLanguage.storageKey) private var choice = ""
+  @SavedSetting(DictationLanguage.storageKey) private var choice = ""
   @State private var languages: [Locale] = []
   @State private var automatic: Locale?
 
   var body: some View {
     ADESettingsSection(
       "Dictation",
-      hint: "Saved on this phone. Speech is turned into text on the phone and never uploaded; a language used for the first time downloads once.",
+      hint: "Turned into text on this phone, never uploaded.",
       symbol: "mic.fill",
       tint: .teal
     ) {
@@ -557,18 +601,13 @@ struct SettingsDictationSection: View {
 }
 
 #if DEBUG
-/// `-adePreviewScreen settings-chat`: Settings › Chat with no machine, which
-/// leaves the phone's own Dictation section (over fixture languages) and the
-/// connect notice.
+/// `-adePreviewScreen settings-chat`: Settings › Chat with no machine.
 struct SettingsChatPreviewHost: View {
   @EnvironmentObject private var syncService: SyncService
 
   var body: some View {
     NavigationStack {
       ADESettingsPage(route: .chat) {
-        SettingsDictationSection(
-          previewLanguages: ["en-US", "en-GB", "de-DE", "es-ES", "es-MX", "fr-FR", "ja-JP", "zh-CN"].map(Locale.init(identifier:))
-        )
         ADESettingsNotice(message: SettingsPageCopy.connectMachine)
       }
     }

@@ -1,6 +1,10 @@
+import type { AccountProjectView } from "./accountProject";
+import type { ProjectIcon } from "./types";
 import { accountRepoScopeKey } from "./accountSettingsScope";
+import { isRecord } from "./guards";
 
 /**
+ * Legacy fallback for projects without an account project link:
  * The shared project record: a repository's display name and icon, the same
  * on every machine of one account.
  *
@@ -14,6 +18,12 @@ import { accountRepoScopeKey } from "./accountSettingsScope";
  * same values with these helpers, so they cannot disagree about what a value
  * means.
  */
+
+/** An explicit removal ignores every machine's old override. */
+export function accountProjectIcon(project: AccountProjectView): ProjectIcon | null {
+  if (!project.iconDataUrl || !project.iconSource || project.iconSource === "none") return null;
+  return { dataUrl: project.iconDataUrl, sourcePath: null, mimeType: "image/png" };
+}
 
 export const PROJECT_RECORD_ICON_KEY = "project.icon";
 export const PROJECT_RECORD_NAME_KEY = "project.name";
@@ -54,10 +64,6 @@ export type ProjectRecordIconValue =
   | { v: typeof RECORD_VERSION; none: true };
 
 export const PROJECT_RECORD_NO_ICON: ProjectRecordIconValue = Object.freeze({ v: RECORD_VERSION, none: true as const });
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
 
 /** The account-store scope of a project, or null when it has no usable origin. Pass the canonical origin. */
 export function projectRecordScope(gitOriginUrl: string | null | undefined): string | null {

@@ -1,48 +1,208 @@
-import { useState } from "react";
-import { cloudSignInStepWords, type CloudSignInStepFacts, type CloudSignInStepWords } from "../../../../shared/cloudSignInStep";
+import { useEffect, useState, useSyncExternalStore } from "react";
+import { Clock } from "@phosphor-icons/react";
+import { useStreamerMode } from "../../../lib/streamerMode";
+import { isAdeFreeModelId } from "../../../../shared/adeFreeModels";
+import { CLOUD_SIGN_IN_FREE_MODEL_NOTE, CLOUD_SIGN_IN_ZEN_MODEL_NOTE, cloudSignInStepWords, isCloudSignInRestart, type CloudSignInStepFacts, type CloudSignInStepWords } from "../../../../shared/cloudSignInStep";
+import { isFreeModelId } from "../../../../shared/freeModels";
+import { getModelById } from "../../../../shared/modelRegistry";
 import { extractError } from "../../../lib/format";
 import { useTicker } from "../../../lib/ticker";
+import { useCloudAccount } from "../../../state/cloudAccountStore";
 import { askAdeFreeModelsConsentAnswer } from "../../shared/ModelPicker/AdeFreeModelsConsentDialog";
 import { cn } from "../../ui/cn";
-import { Banner } from "../../ui/notice";
-import { CloudSignInCodeField } from "./CloudSignInCodeField";
+import { Banner, NoticeCloseButton } from "../../ui/notice";
+import { CloudSignInCodeField, CopyHiddenCloudCode } from "./CloudSignInCodeField";
+import { CloudSignInModelSwitcher, type CloudSignInModelChoice } from "./CloudSignInModelSwitcher";
 
+const CLOUD_LINUX_SIGN_IN_WAIT_MS = 30 * 60_000;
+const CLOUD_MAC_SIGN_IN_WAIT_MS = 10 * 60_000;
+/** Surface a friendly switch-model nudge after 4 minutes waiting (3 minutes on 10m Cloud Mac waits) with no code pasted. */
+export const CLOUD_SIGN_IN_NUDGE_AFTER_MS = 4 * 60_000;
+export const CLOUD_MAC_SIGN_IN_NUDGE_AFTER_MS = 3 * 60_000;
 /**
- * A cloud start's provider sign-in step: what to do, what changed, the time
- * left, what the wait costs (the server's sentence), the pasted-code box, and
- * the ways out. The same on the desktop launch card, the web setup card and
- * the queued message card (`launchId` null: no free-model button there).
- *
- * Every call here is an account call: the code goes by the computer's
- * instance id, the free-model move by the launch id. No pin.
+ * The computer reads a model switch within about 40 s, then starts the chat or
+ * shows the new sign-in. After this long with neither, the step comes back: the
+ * computer never read it, or the new model needs this same provider's key.
  */
-export function CloudSignInStep({
-  signIn,
-  instanceId,
-  launchId,
-  testId,
-  className,
-  metaClassName,
-  onChanged,
-}: {
+const SWITCH_PICKUP_MS = 90_000;
+
+export type CloudSignInStepProps = {
   signIn: CloudSignInStepFacts;
   /** The DAEX Cloud computer that waits. */
   instanceId: string | null;
-  /** The server launch, for "Start with … instead"; null for a queued message. */
+  /** The server launch, for switching models mid-wait; null for a queued message. */
   launchId: string | null;
+  /** Currently selected model on the launch (so the switcher knows what's already active). */
+  currentModelId?: string | null;
+  /** Cloud computer OS ("linux" | "mac"), used to infer wait start from `expiresAt`. */
+  cloudOs?: string | null;
+  /** Optional override for nudge threshold (ms); defaults to 4 min (3 min on Mac). */
+  nudgeAfterMs?: number;
   testId?: string;
   className?: string;
   metaClassName?: string;
   /** Something changed on the server (a code went, the chat moved): the caller reads the launch again. */
   onChanged?: () => void;
+};
+
+/** What a switch shows. `label` null: a model whose name isn't known here. */
+type ModelSwitch = { label: string | null; note: string | null; free: boolean };
+/**
+ * What the step says after a switch. The ads line goes with every DAEX Free
+ * Model, whichever button took the person there, and with nothing else.
+ */
+function modelSwitchOf({ choice, from, fromModelId }: PendingSwitch, launchModelId: string | null): ModelSwitch {
+  // Once the launch names the new model, that one counts: the server can start another free model than the one asked for.
+  const started = fromModelId && launchModelId !== fromModelId ? launchModelId : null;
+  // After a no to DAEX Free Models it starts one without ads.
+  if (!started && choice.declined) return { label: null, note: CLOUD_SIGN_IN_ZEN_MODEL_NOTE, free: true };
+  const modelId = started ?? choice.modelId;
+  const label = modelId === choice.modelId ? choice.label : getModelById(modelId)?.displayName ?? null;
+  if (isAdeFreeModelId(modelId)) return { label, note: CLOUD_SIGN_IN_FREE_MODEL_NOTE, free: true };
+  if (isFreeModelId(modelId) || modelId === from.freeModel?.modelId) return { label, note: CLOUD_SIGN_IN_ZEN_MODEL_NOTE, free: true };
+  return { label, note: from.charge?.sentence?.trim() || null, free: false };
+}
+
+/** A switch the computer hasn't read yet, and the model and sign-in it leaves. */
+type PendingSwitch = { choice: CloudSignInModelChoice; from: CloudSignInStepFacts; fromModelId: string | null };
+
+/** The last switch of each launch, shared by every card that shows the launch, also one opened later. */
+const switches = new Map<string, { atMs: number; pending: PendingSwitch | null }>();
+const switchListeners = new Set<() => void>();
+
+function subscribeSwitches(listener: () => void): () => void {
+  switchListeners.add(listener);
+  return () => { switchListeners.delete(listener); };
+}
+
+function setSwitch(launchId: string, atMs: number, pending: PendingSwitch | null): void {
+  switches.set(launchId, { atMs, pending });
+  for (const listener of [...switchListeners]) listener();
+}
+
+/** The computer read the switch, or never did: the step counts again. */
+function endSwitch(launchId: string, pending: PendingSwitch): void {
+  const last = switches.get(launchId);
+  if (last?.pending === pending) setSwitch(launchId, last.atMs, null);
+}
+
+function beginSwitch(launchId: string, pending: PendingSwitch): void {
+  setSwitch(launchId, Date.now(), pending);
+  setTimeout(() => endSwitch(launchId, pending), SWITCH_PICKUP_MS);
+}
+
+/**
+ * Whether the step still shows the sign-in the person switched away from. The
+ * job id alone can't tell: Claude's never changes. A restart of the old sign-in
+ * (a code that expired) also brings a new link or code, but says why. The end
+ * time holds for one try of the launch, so a Retry has another.
+ */
+function isStillOldSignIn(from: CloudSignInStepFacts, now: CloudSignInStepFacts): boolean {
+  if (from.provider !== now.provider || from.expiresAt !== now.expiresAt) return false;
+  // A job, link or code can arrive late in the old sign-in, so one that was missing says nothing.
+  const replaced = (["url", "userCode", "jobId"] as const).some((key) => from[key] && now[key] && from[key] !== now[key]);
+  return isCloudSignInRestart(now.reason ?? null) || !replaced;
+}
+
+/**
+ * A cloud start's provider sign-in step: what to do, what changed, the time
+ * left, what the wait costs (the server's sentence), the pasted-code box, the
+ * 3-5 minute stuck-sign-in nudge, and the ways out (1-click free model +
+ * full model/provider switcher). The same on the desktop launch card, the web
+ * setup card and the queued message card (`launchId` null: no switcher there).
+ *
+ * Every call here is an account call: the code goes by the computer's
+ * instance id, model switching by the launch id. No pin.
+ */
+export function CloudSignInStep(props: CloudSignInStepProps) {
+  const { launchId, signIn, currentModelId = null, onChanged } = props;
+  const last = useSyncExternalStore(subscribeSwitches, () => (launchId ? switches.get(launchId) : undefined));
+  const pending = last?.pending ?? null;
+  const waiting = pending !== null && isStillOldSignIn(pending.from, signIn);
+
+  useEffect(() => {
+    if (launchId && pending && !waiting) endSwitch(launchId, pending);
+  }, [launchId, pending, waiting]);
+
+  if (pending && waiting) return <SwitchedNotice {...props} switched={modelSwitchOf(pending, currentModelId)} />;
+
+  // One sign-in on one launch. Not the model: the launch shows a switch seconds
+  // after the click, long before the computer reads it.
+  const stepKey = `${launchId ?? ""}:${signIn.provider}:${signIn.jobId ?? ""}`;
+  return (
+    <CloudSignInStepBody
+      key={stepKey}
+      {...props}
+      switchedAtMs={last?.atMs ?? 0}
+      onSwitched={(choice) => {
+        if (launchId) beginSwitch(launchId, { choice, from: signIn, fromModelId: currentModelId });
+        onChanged?.();
+      }}
+    />
+  );
+}
+
+/** While the computer picks up a switch: the old sign-in is gone, and only what happens next shows. */
+function SwitchedNotice({ switched, testId, className, metaClassName }: CloudSignInStepProps & { switched: ModelSwitch }) {
+  return (
+    <div className={cn("flex flex-col gap-2 pb-1", className)} data-testid={testId}>
+      <Banner
+        layout="inline"
+        testId="cloud-sign-in-switched"
+        model={{
+          id: `${testId ?? "cloud-sign-in"}-switched`,
+          tone: "info",
+          title: `Switched to ${switched.label ?? (switched.free ? "a free model" : "another model")}`,
+          detail: switched.free
+            ? "The chat starts in a moment, with the same prompt on this cloud computer."
+            : "The chat starts in a moment, with the same prompt on this cloud computer. If this model needs a sign-in, it shows here.",
+        }}
+      />
+      {switched.note ? <p className={cn("text-muted-fg", metaClassName)}>{switched.note}</p> : null}
+    </div>
+  );
+}
+
+function CloudSignInStepBody({
+  signIn,
+  instanceId,
+  launchId,
+  currentModelId = null,
+  cloudOs = null,
+  nudgeAfterMs,
+  testId,
+  className,
+  metaClassName,
+  onChanged,
+  switchedAtMs,
+  onSwitched,
+}: CloudSignInStepProps & {
+  /** When the person last switched the model, or 0: a new sign-in keeps the launch's end time, so only this says when it began. */
+  switchedAtMs: number;
+  onSwitched: (choice: CloudSignInModelChoice) => void;
 }) {
-  // The minutes left count down on the renderer's shared minute timer, only while the step names its end.
-  const now = useTicker(60_000, signIn.expiresAt != null);
-  const words = cloudSignInStepWords(signIn, now);
+  // Keep ticking on the shared minute channel while waiting on a launch so the
+  // countdown AND the 3-5 minute nudge both update with zero extra timers.
+  const now = useTicker(60_000, signIn.expiresAt != null || launchId != null);
+  const streamerMode = useStreamerMode();
+  const words = cloudSignInStepWords(signIn, now, streamerMode);
   const detail = words.detail ?? "";
   const meta = [words.timeLeft, words.charge].filter(Boolean).join(" ");
+
+  const [mountedAt] = useState(() => Date.now());
+  const [codeActive, setCodeActive] = useState(false);
+  const [nudgeDismissed, setNudgeDismissed] = useState(false);
+
+  const totalWaitMs = cloudOs === "mac" ? CLOUD_MAC_SIGN_IN_WAIT_MS : CLOUD_LINUX_SIGN_IN_WAIT_MS;
+  const thresholdMs = nudgeAfterMs ?? (cloudOs === "mac" ? CLOUD_MAC_SIGN_IN_NUDGE_AFTER_MS : CLOUD_SIGN_IN_NUDGE_AFTER_MS);
+  const waitStartedAt = Math.max(switchedAtMs, signIn.expiresAt != null
+    ? Math.min(mountedAt, signIn.expiresAt - totalWaitMs)
+    : mountedAt);
+  const elapsedMs = Math.max(0, now - waitStartedAt);
+  const showWaitNudge = Boolean(launchId) && !codeActive && !nudgeDismissed && elapsedMs >= thresholdMs;
+
   return (
-    <div className={className} data-testid={testId}>
+    <div className={cn("flex flex-col gap-2 pb-1", className)} data-testid={testId}>
       <Banner
         layout="inline"
         model={{
@@ -50,40 +210,110 @@ export function CloudSignInStep({
           tone: "info",
           title: words.title,
           ...(detail ? { detail } : {}),
+          extra: streamerMode && signIn.userCode ? <CopyHiddenCloudCode code={signIn.userCode} /> : undefined,
           ...(signIn.url ? { actions: [{ label: "Open sign-in", href: signIn.url }] } : {}),
         }}
       />
-      {meta ? <p className={cn("mt-1.5 text-muted-fg", metaClassName)}>{meta}</p> : null}
       {signIn.needsPastedCode && signIn.jobId ? (
         <CloudSignInCodeField
           // A new link (a restart after a refused or expired code) starts the box fresh.
           key={`${signIn.jobId}:${signIn.url ?? ""}`}
           jobId={signIn.jobId}
           instanceId={instanceId}
-          className={cn("mt-1.5", metaClassName)}
+          className={metaClassName}
+          onCodeActivity={setCodeActive}
           onSent={onChanged}
         />
       ) : null}
-      <CloudSignInWayOuts signIn={signIn} words={words} launchId={launchId} className={metaClassName} onChanged={onChanged} />
+      {meta ? <p className={cn("text-muted-fg", metaClassName)}>{meta}</p> : null}
+      {launchId ? (
+        <CloudSignInWayOuts
+          signIn={signIn}
+          words={words}
+          launchId={launchId}
+          currentModelId={currentModelId}
+          nudge={showWaitNudge}
+          onDismissNudge={() => setNudgeDismissed(true)}
+          className={metaClassName}
+          onSwitched={onSwitched}
+        />
+      ) : null}
+      {words.ownComputer ? <p className={cn("text-muted-fg", metaClassName)}>{words.ownComputer}</p> : null}
     </div>
   );
 }
 
-/** The ways out of the step, each only when the server's field says so: a free model (a launch only), Share my sign-ins. */
-export function CloudSignInWayOuts({ signIn, words, launchId, className, onChanged }: {
+/** The ways out of a launch's step: the free model (when offered) and the full model/provider switcher. */
+function CloudSignInWayOuts({
+  signIn,
+  words,
+  launchId,
+  currentModelId,
+  nudge,
+  onDismissNudge,
+  className,
+  onSwitched,
+}: {
   signIn: CloudSignInStepFacts;
   words: CloudSignInStepWords;
-  launchId: string | null;
+  launchId: string;
+  currentModelId: string | null;
+  /** The sign-in is taking long: say so, and lead with the way out. */
+  nudge: boolean;
+  onDismissNudge: () => void;
   className?: string;
-  onChanged?: () => void;
+  onSwitched: (choice: CloudSignInModelChoice) => void;
 }) {
+  const freeModel = words.freeModelButton ? signIn.freeModel ?? null : null;
+  const consent = useCloudAccount(freeModel !== null)?.freeModels?.consent;
+  // After a no the server starts another free model, one without ads, also before the launch names it.
+  const adsDeclined = freeModel !== null && isAdeFreeModelId(freeModel.modelId) && consent === "declined";
+  const freeModelNote = adsDeclined ? CLOUD_SIGN_IN_ZEN_MODEL_NOTE : words.freeModelNote;
+  const [freeModelError, setFreeModelError] = useState<string | null>(null);
+
   return (
-    <>
-      {launchId && signIn.freeModel && words.freeModelButton ? (
-        <FreeModelWayOut launchId={launchId} label={words.freeModelButton} note={words.freeModelNote} className={className} onMoved={onChanged} />
+    <div className={cn("mt-1 flex flex-col gap-2", className)}>
+      {nudge ? (
+        <div data-testid="cloud-sign-in-nudge" className="flex items-start gap-1.5 leading-snug text-muted-fg">
+          <Clock size={12} weight="fill" aria-hidden className="mt-0.5 shrink-0" />
+          <span role="status" className="min-w-0">Sign-in taking a while? Switch to another model. Your prompt and this cloud computer stay the same.</span>
+          <NoticeCloseButton onClick={onDismissNudge} label="Dismiss tip" size={18} />
+        </div>
       ) : null}
-      {words.ownComputer ? <p className={cn("mt-1.5 text-muted-fg", className)}>{words.ownComputer}</p> : null}
-    </>
+      <div className="flex flex-wrap items-start gap-2">
+        {freeModel ? (
+          <FreeModelWayOut
+            launchId={launchId}
+            label={adsDeclined ? "Start with a free model instead" : words.freeModelButton!}
+            emphasize={nudge}
+            onError={setFreeModelError}
+            onMoved={(declined) => onSwitched({ modelId: freeModel.modelId, label: freeModel.label, declined: declined || adsDeclined })}
+          />
+        ) : null}
+        <CloudSignInModelSwitcher
+          launchId={launchId}
+          currentModelId={currentModelId}
+          freeModelId={freeModel?.modelId ?? null}
+          freeModelLabel={freeModel?.label ?? null}
+          emphasize={nudge && !freeModel}
+          onSwitched={onSwitched}
+        />
+      </div>
+      {freeModelError ? (
+        // Its own row: under the button it would push the switcher aside.
+        <Banner
+          layout="inline"
+          model={{
+            id: `cloud-sign-in-free-model-error-${launchId}`,
+            tone: "error",
+            report: false,
+            title: freeModelError,
+            dismiss: { onDismiss: () => setFreeModelError(null) },
+          }}
+        />
+      ) : null}
+      {freeModel && freeModelNote ? <p className="text-muted-fg">{freeModelNote}</p> : null}
+    </div>
   );
 }
 
@@ -91,59 +321,61 @@ export function CloudSignInWayOuts({ signIn, words, launchId, className, onChang
  * "Start with {model} instead": the same message on the same computer, on the
  * free model the server named (a DAEX Free Model, else OpenCode Zen's).
  */
-function FreeModelWayOut({ launchId, label, note, className, onMoved }: {
+function FreeModelWayOut({
+  launchId,
+  label,
+  emphasize,
+  onError,
+  onMoved,
+}: {
   launchId: string;
   label: string;
-  note: string | null;
-  className?: string;
-  onMoved?: () => void;
+  emphasize: boolean;
+  onError: (message: string | null) => void;
+  /** `declined`: the person said no to DAEX Free Models on the way. */
+  onMoved: (declined: boolean) => void;
 }) {
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [moved, setMoved] = useState(false);
 
   const move = async () => {
-    if (busy || moved) return;
+    if (busy) return;
     setBusy(true);
-    setError(null);
+    onError(null);
     try {
       const call = window.ade?.cloud?.launchFreeModel;
       if (!call) throw new Error("This app can't do that yet. Update it and try again.");
       let answer = await call({ launchId });
+      let consent: string | null = null;
       // The account hasn't answered for DAEX Free Models yet: ask once, then try once more.
       // After a saved no, the server moves the chat to OpenCode Zen's free model instead.
       // A sheet closed with no answer saves nothing and sends nothing.
       if (!answer.ok && answer.code === "free_models_consent") {
-        if (!(await askAdeFreeModelsConsentAnswer())) return;
+        consent = await askAdeFreeModelsConsentAnswer();
+        if (!consent) return;
         answer = await call({ launchId });
       }
       if (!answer.ok) {
-        setError(answer.message);
+        onError(answer.message);
         return;
       }
-      setMoved(true);
-      onMoved?.();
+      onMoved(consent === "declined");
     } catch (cause) {
-      setError(extractError(cause));
+      onError(extractError(cause));
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <div className={cn("mt-2", className)}>
-      <button
-        type="button"
-        className="kit-btn"
-        data-size="sm"
-        data-testid="cloud-sign-in-free-model"
-        disabled={busy || moved}
-        onClick={() => void move()}
-      >
-        {moved ? "Starting the chat…" : busy ? "Switching…" : label}
-      </button>
-      {note && !moved ? <p className="mt-1 text-muted-fg">{note}</p> : null}
-      {error ? <p role="alert" className="mt-1 text-red-400">{error}</p> : null}
-    </div>
+    <button
+      type="button"
+      className={cn("kit-btn", emphasize && "kit-btn-primary")}
+      data-size="sm"
+      data-testid="cloud-sign-in-free-model"
+      disabled={busy}
+      onClick={() => void move()}
+    >
+      {busy ? "Switching…" : label}
+    </button>
   );
 }

@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { CaretUpDown, Desktop, GitBranch, Plus, UserCircle } from "@phosphor-icons/react";
 import { useSettingsMachineScope } from "./SettingsMachineScope";
-import { ModernRow, ModernRows, ModernSection, SavedFlash, SettingsTextField, useSavedFlash } from "./primitives";
+import { ModernRow, SavedFlash, SettingsTextField, useSavedFlash } from "./primitives";
 import { selectActiveProjectRoot, useAppStore } from "../../state/appStore";
+import { useStableBinding } from "../../state/laneMachineRouting";
 import { saveBranchNames, saveNewLaneDefaults, useNewLaneDefaultsState } from "../../lib/newLaneDefaultsCache";
 import { Banner } from "../ui/notice";
 import { laneStartSentence, sameLaneStart, type LaneStart } from "../../../shared/laneStart";
@@ -29,7 +30,7 @@ import { useBranchVarsAutosave } from "./useBranchVarsAutosave";
 import { BranchPreviewBar, BranchVarsEditor } from "./BranchVarsEditor";
 import { WhereButton, useWhereComputers } from "./where/WhereButton";
 import { useCurrentProject } from "../../lib/useCurrentProject";
-import { startSourceBranch } from "../lanes/laneStartOptions";
+import { startHasNoBranch, startSourceBranch } from "../lanes/laneStartOptions";
 import { LaneStartBranchField, LaneStartOnSwitch } from "../lanes/LaneStartPicker";
 import { ComposerPopover, PopItem } from "../lanes/createLaneComposerChips";
 import { useLaneStartMenuData } from "../lanes/useLaneStartMenuData";
@@ -38,6 +39,7 @@ import "./machineSettings.css";
 import "./newLanes.css";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
+import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
 
 /** Which kind of pattern a project chose, for analytics: never its text. */
 function patternKind(pattern: string): "pattern_daex" | "pattern_ade" | "pattern_user" | "pattern_none" | "pattern_custom" {
@@ -87,17 +89,18 @@ function insertBranchVar(pattern: string, name: string, separator: string): stri
 }
 
 /**
- * Settings → Lanes → New lanes: where every new lane starts, and what its
- * branch is called.
+ * Settings › Lanes & pull requests, two rows: where every new lane starts, and
+ * what its branch is called.
  *
  * Used everywhere a lane is made without a pick of its own: Auto-create lane,
- * `ade lanes create`, the phone, and the New lane dialog's first selection.
+ * `daex lanes create`, the phone, and the New lane dialog's first selection.
  * Saved to the account for this repository, so every computer that opens it
  * agrees (a project without a remote keeps it on this computer, and the chip
  * says so).
  */
-export function NewLaneSettingsSection() {
-  const { pin } = useSettingsMachineScope();
+export function NewLaneRows() {
+  const { pin, isThisMachine, machineName } = useSettingsMachineScope();
+  const machine = useStableBinding(pin);
   const projectRoot = useAppStore(selectActiveProjectRoot);
   const { snapshot, failed, retry } = useNewLaneDefaultsState({ projectRoot, pin, revalidate: true });
   const { state: saveState, flash, fail } = useSavedFlash();
@@ -116,7 +119,7 @@ export function NewLaneSettingsSection() {
     try {
       // Only the start: the brain merges, so a template picked since this
       // snapshot was read is kept.
-      await saveNewLaneDefaults({ projectRoot, pin, defaults: { start: next, ...(startProjects ? { startProjects } : {}) } });
+      await saveNewLaneDefaults({ projectRoot, pin: machine, defaults: { start: next, ...(startProjects ? { startProjects } : {}) } });
       captureLaneSetupAnalytics({ action: "start_default_changed", outcome: `start_${next.from}` });
       flash();
     } catch (error) {
@@ -124,7 +127,7 @@ export function NewLaneSettingsSection() {
     } finally {
       setPending(null);
     }
-  }, [fail, flash, pin, projectRoot, snapshot]);
+  }, [fail, flash, machine, projectRoot, snapshot]);
 
   const [menuOpen, setMenuOpen] = useState(false);
   const pick = (next: LaneStart) => {
@@ -133,47 +136,37 @@ export function NewLaneSettingsSection() {
 
   if (failed && !snapshot) {
     return (
-      <Banner
-        layout="inline"
-        model={{
-          id: "new-lane-defaults-error",
-          tone: "error",
-          title: `${BRAND.NAME} couldn't read this project's new-lane settings`,
-          detail: `The machine that owns this project may need a newer ${BRAND.NAME}.`,
-          actions: [{ label: "Try again", onClick: retry }],
-        }}
+      <ModernRow
+        title="Couldn't read the new lane settings"
+        hint={isAdeCloudBinding(pin)
+          ? "They are in your account. Check this computer's connection, then try again."
+          : `${isThisMachine ? "This computer" : machineName} may need a newer ${BRAND.NAME}.`}
+        control={<button type="button" className="ade-modern-btn" data-size="sm" onClick={retry}>Try again</button>}
       />
     );
   }
   if (!snapshot || !start) {
     return (
-      <div className="ade-nl-loading" aria-busy="true">
-        <span className="ade-st-shimmer" />
-        <span className="ade-st-shimmer" />
-      </div>
+      <>
+        <ModernRow anchor="new-lane-start" title="Start new lanes from" control={<span className="ade-st-shimmer ade-nl-wait" />} />
+        <ModernRow anchor="new-lane-branch-pattern" title="Branch names" control={<span className="ade-st-shimmer ade-nl-wait" />} />
+      </>
     );
   }
 
   const sourceBranch = startSourceBranch(start, snapshot);
+  const noBranch = startHasNoBranch(start, snapshot);
 
   return (
     <>
-      <div className="ade-nl-meta">
-        <span>
-          New lane and <code>daex lanes create</code> use these. You can change both when you make a lane.
-        </span>
-        <span className="ade-nl-meta-end">
-          <SavedFlash state={saveState} />
-          {snapshot.startProjects ? null : <ScopeChip scope={snapshot.scope} />}
-        </span>
-      </div>
-
-      <ModernSection size="step" group="New lanes" anchor="new-lane-start" title="Start from">
-        <ModernRows>
-          <ModernRow
-            title={snapshot.startProjects ? (
+      <ModernRow
+        anchor="new-lane-start"
+        title={(
+          <RowTitle
+            name="Start new lanes from"
+            where={snapshot.startProjects ? (
               <WhereButton
-                setting="Start from"
+                setting="Start new lanes from"
                 // A branch belongs to its project, so there is nothing to choose.
                 disabled={pending !== null || start.from === "branch"}
                 project={{
@@ -182,49 +175,61 @@ export function NewLaneSettingsSection() {
                   onChange: (all) => void save(start, all ? "all" : "this"),
                 }}
               />
-            ) : "New lanes"}
-            control={(
-              <div className="ade-nl-start">
-                <LaneStartBranchField
-                  start={start}
-                  onChange={pick}
-                  snapshot={snapshot}
-                  branches={branches}
-                  lanes={lanes}
-                  pullRequests={pullRequests}
-                  currentUserName={gitUserName}
-                  loading={branchesLoading}
-                  disabled={pending !== null}
-                  open={menuOpen}
-                  onOpenChange={setMenuOpen}
-                />
-                <LaneStartOnSwitch start={start} onChange={pick} disabled={pending !== null} />
-              </div>
-            )}
+            ) : <ScopeChip scope={snapshot.scope} />}
           >
-            {sourceBranch ? (
-              <div className="ade-ap-rowhint">{laneStartSentence(start, sourceBranch, "New lanes")}</div>
-            ) : (
-              <Banner
-                layout="inline"
-                model={{
-                  id: "new-lane-start-no-branch",
-                  tone: "warning",
-                  title: "The main checkout has no branch checked out.",
-                  detail: "New lanes can't start from it until it's on a branch.",
-                }}
-              />
-            )}
-          </ModernRow>
-        </ModernRows>
-      </ModernSection>
-
-      <ModernSection size="step" group="New lanes" anchor="new-lane-branch-pattern" title="Branch names">
-        <ModernRows>
-          <BranchNameRows snapshot={snapshot} projectName={projectName} flash={flash} fail={fail} />
-        </ModernRows>
-      </ModernSection>
+            <SavedFlash state={saveState} />
+          </RowTitle>
+        )}
+        hint={sourceBranch
+          ? laneStartSentence(start, sourceBranch, "New lanes")
+          // The account answered and no computer is on, so the branch has no name here.
+          : noBranch ? undefined
+            : start.from === "primary" ? "New lanes will be created from the branch that the main checkout is on."
+              : laneStartSentence(start, "default branch", "New lanes")}
+        control={(
+          <div className="ade-nl-start">
+            <LaneStartBranchField
+              start={start}
+              onChange={pick}
+              snapshot={snapshot}
+              branches={branches}
+              lanes={lanes}
+              pullRequests={pullRequests}
+              currentUserName={gitUserName}
+              loading={branchesLoading}
+              disabled={pending !== null}
+              open={menuOpen}
+              onOpenChange={setMenuOpen}
+            />
+            <LaneStartOnSwitch start={start} onChange={pick} disabled={pending !== null} />
+          </div>
+        )}
+      >
+        {noBranch ? (
+          <Banner
+            layout="inline"
+            model={{
+              id: "new-lane-start-no-branch",
+              tone: "warning",
+              title: "The main checkout has no branch checked out.",
+              detail: "New lanes can't start from it until it's on a branch.",
+            }}
+          />
+        ) : null}
+      </ModernRow>
+      <BranchNameRows snapshot={snapshot} projectName={projectName} flash={flash} fail={fail} />
     </>
+  );
+}
+
+/** A row's name with the places it applies to beside it. */
+function RowTitle({ name, where, children }: { name: string; where: ReactNode; children?: ReactNode }) {
+  return (
+    <span className="ade-nl-title">
+      <span>{name}</span>
+      {where}
+      {children}
+    </span>
   );
 }
 
@@ -276,7 +281,7 @@ function moveComputer(
 }
 
 /**
- * Settings → Lanes → New lanes → Branch names: the names the computers share,
+ * Branch names: the names the computers share,
  * then a line for each group of computers that differs.
  */
 function BranchNameRows({
@@ -340,8 +345,9 @@ function BranchNameRows({
               }}
               project={project}
             />
-          ) : "New lanes"}
+          ) : null}
           label="Branch names"
+          anchor="new-lane-branch-pattern"
           naming={everywhere}
           user={snapshot.branchUser ?? null}
           // An older brain answers without `branchPrefix` and ignores a saved
@@ -359,7 +365,8 @@ function BranchNameRows({
       {lines.map(({ ids, naming }, index) => (
         <BranchPatternRow
           key={ids[0]}
-          where={(flush) => computers.length < 2 && (showShared || !project) ? machineName : (
+          anchor={!showShared && index === 0 ? "new-lane-branch-pattern" : undefined}
+          where={(flush) => computers.length < 2 && (showShared || !project) ? <span className="kit-tag">{computers.find((computer) => ids.includes(computer.id))?.name ?? machineName}</span> : (
             <WhereButton
               setting="Branch names"
               computers={computers}
@@ -398,6 +405,7 @@ function BranchNameRows({
 /** One place's pattern, picked from a few common ones or typed as a custom pattern. */
 function BranchPatternRow({
   where,
+  anchor,
   label,
   naming,
   user,
@@ -409,6 +417,7 @@ function BranchPatternRow({
 }: {
   /** The computers and projects this pattern is for. `flush` saves a variable edit that still waits. */
   where: (flush: () => void) => ReactNode;
+  anchor?: string;
   /** What the control is called. */
   label: string;
   naming: LaneBranchNaming;
@@ -419,6 +428,7 @@ function BranchPatternRow({
   flash: () => void;
   fail: (message: string) => void;
 }) {
+  const { isThisMachine, machineName } = useSettingsMachineScope();
   // A brain from before patterns sends none; it names branches `ade/`.
   const saved = naming.branchPattern ?? LEGACY_LANE_BRANCH_PATTERN;
   const presets = patternPresets(user);
@@ -540,7 +550,7 @@ function BranchPatternRow({
   const insertable = INSERTABLE_BRANCH_VARS.filter((entry) => !draft.includes(`{${entry.name}}`));
 
   const hint = !supported
-        ? `The machine that owns this project needs a newer ${BRAND.NAME} to change branch names.`
+        ? `${isThisMachine ? "This computer" : machineName} needs a newer ${BRAND.NAME} to change branch names.`
         : error || (custom && problem)
         ? <span className="ade-nl-warn">{error ?? problem}</span>
         : <>
@@ -560,7 +570,9 @@ function BranchPatternRow({
 
   return (
     <ModernRow
-      title={where(flushVars)}
+      anchor={anchor}
+      title={<RowTitle name="Branch names" where={where(flushVars)} />}
+      hint={hint}
       control={(
         <div className="ade-nl-pattern">
           <ComposerPopover
@@ -635,7 +647,6 @@ function BranchPatternRow({
         </div>
       )}
     >
-      <div className="ade-ap-rowhint">{hint}</div>
       {custom && supported ? (
         <div className="ade-nl-custom-stack">
           <div className="ade-nl-pattern-line">
@@ -717,18 +728,19 @@ function BranchPatternRow({
   );
 }
 
-/** Who the setting follows: the account (per repository) or only this computer. */
+/** Who the setting follows: the account (per repository) or only the computer that has the project. */
 function ScopeChip({ scope }: { scope: NewLaneSettingsScope }) {
+  const { isThisMachine, machineName } = useSettingsMachineScope();
   const account = scope.kind === "account-repo";
   return (
     <span
       className="kit-tag gap-[5px]"
       title={account
         ? `Saved to your ${BRAND.NAME} account for ${scope.repo}. Every computer and phone that opens this repository uses it.`
-        : "This project has no remote, so these settings are saved on this computer only."}
+        : `These settings are saved on ${isThisMachine ? "this computer" : machineName}. Sign in, and give the project a Git remote, to use them on your other computers.`}
     >
       {account ? <UserCircle size={12} weight="duotone" /> : <Desktop size={12} weight="duotone" />}
-      {account ? "Your account" : "This computer"}
+      {account ? "Your account" : isThisMachine ? "This computer" : machineName}
       {account && scope.repo ? <span className="ade-nl-scope-repo">{scope.repo.replace(/^github\.com\//, "")}</span> : null}
     </span>
   );

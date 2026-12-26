@@ -1,5 +1,6 @@
 import { looksLikeInlineBase64Image } from "./codexImageGeneration";
-import { cutTextAtCodePoint, tailTextAtCodePoint } from "./codePointText";
+import { cutTextAtCodePoint } from "./codePointText";
+import { sliceUtf8 } from "./utf8Text";
 import type { AgentChatEvent } from "./types/chat";
 
 /**
@@ -97,40 +98,6 @@ const redactStoredInlineImageDataUrls = (
   return visit(value, 0);
 };
 
-const sliceUtf8FromStart = (value: string, maxBytes: number): string => {
-  if (maxBytes <= 0) return "";
-  if (utf8Bytes(value) <= maxBytes) return value;
-  let low = 0;
-  let high = value.length;
-  while (low < high) {
-    const mid = Math.ceil((low + high) / 2);
-    if (utf8Bytes(value.slice(0, mid)) <= maxBytes) {
-      low = mid;
-    } else {
-      high = mid - 1;
-    }
-  }
-  // The search counts a lone surrogate as 3 bytes, so it can stop inside an
-  // emoji; dropping that half only shrinks the cut.
-  return cutTextAtCodePoint(value, low);
-};
-
-const sliceUtf8FromEnd = (value: string, maxBytes: number): string => {
-  if (maxBytes <= 0) return "";
-  if (utf8Bytes(value) <= maxBytes) return value;
-  let low = 0;
-  let high = value.length;
-  while (low < high) {
-    const mid = Math.ceil((low + high) / 2);
-    if (utf8Bytes(value.slice(value.length - mid)) <= maxBytes) {
-      low = mid;
-    } else {
-      high = mid - 1;
-    }
-  }
-  return tailTextAtCodePoint(value, low);
-};
-
 const compactStoredTextPayload = (
   label: string,
   text: string,
@@ -153,9 +120,10 @@ const compactStoredTextPayload = (
   const overheadBytes = utf8Bytes(prefix) + utf8Bytes(suffix) + 512;
   const previewBudgetBytes = Math.max(512, maxBytes - overheadBytes);
   const halfBudgetBytes = Math.max(256, Math.floor(previewBudgetBytes / 2));
-  const head = sliceUtf8FromStart(text, halfBudgetBytes);
-  const tail = sliceUtf8FromEnd(text, Math.max(256, previewBudgetBytes - utf8Bytes(head)));
-  const omittedBytes = Math.max(0, originalBytes - utf8Bytes(head) - utf8Bytes(tail));
+  const head = sliceUtf8(text, halfBudgetBytes, "start");
+  const headBytes = utf8Bytes(head);
+  const tail = sliceUtf8(text, Math.max(256, previewBudgetBytes - headBytes), "end");
+  const omittedBytes = Math.max(0, originalBytes - headBytes - utf8Bytes(tail));
   const omitted = [
     "",
     "----- END FIRST PREVIEW -----",

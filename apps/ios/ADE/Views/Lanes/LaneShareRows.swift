@@ -433,7 +433,7 @@ struct LaneShareRequestRow: View {
 
   var body: some View {
     HStack(alignment: .top, spacing: 12) {
-      LaneShareMonogramView(name: request.who, seed: request.monogramSeed, size: 34, ringed: true)
+      LaneShareMonogramView(name: request.participantLabel, seed: request.monogramSeed, size: 34, ringed: true)
       VStack(alignment: .leading, spacing: 8) {
         identity
         if let note = request.note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
@@ -477,7 +477,7 @@ struct LaneShareRequestRow: View {
   private var identity: some View {
     VStack(alignment: .leading, spacing: 2) {
       HStack(alignment: .firstTextBaseline, spacing: 8) {
-        Text(request.who)
+        Text(request.participantLabel)
           .font(.system(size: 15, weight: .semibold))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(1)
@@ -502,7 +502,13 @@ struct LaneShareRequestRow: View {
   @ViewBuilder
   private var answer: some View {
     HStack(spacing: 8) {
-      if let differentProjectName {
+      if StreamerMode.hidesAddress(request.who) {
+        Text("Stop sharing your screen and turn off Streamer mode to verify this address.")
+          .font(.footnote)
+          .foregroundStyle(ADEColor.textSecondary)
+        Spacer(minLength: 4)
+        denyButton
+      } else if let differentProjectName {
         Label(
           differentProjectName.isEmpty ? "Open project" : "Open \(differentProjectName)",
           systemImage: "folder"
@@ -542,7 +548,7 @@ struct LaneShareRequestRow: View {
         .buttonStyle(ADEKitButtonStyle(prominent: true))
         .fixedSize()
         .disabled(disabled)
-        .accessibilityLabel(request.kind == "join" ? "Let \(request.who) in as \(role.title)" : approveTitle)
+        .accessibilityLabel(request.kind == "join" ? "Let \(request.participantLabel) in as \(role.title)" : approveTitle)
       }
     }
   }
@@ -559,7 +565,7 @@ struct LaneShareRequestRow: View {
     }
     .buttonStyle(.plain)
     .disabled(disabled)
-    .accessibilityLabel("Deny \(request.who)")
+    .accessibilityLabel("Deny \(request.participantLabel)")
   }
 
   /// "Asks to join", "Asks for Collaborate on checkout", "Asks to wake computer",
@@ -614,7 +620,7 @@ struct LaneSharePersonRow: View {
     let live = entry.isHereNow && !revokePending
     HStack(spacing: 12) {
       LaneShareMonogramView(
-        name: entry.displayName,
+        name: StreamerMode.participant(entry.displayName),
         seed: entry.monogramSeed,
         size: 34,
         here: live,
@@ -622,7 +628,7 @@ struct LaneSharePersonRow: View {
         ringed: true
       )
       VStack(alignment: .leading, spacing: 2) {
-        Text(entry.displayName)
+        Text(StreamerMode.participant(entry.displayName))
           .font(.system(size: 15, weight: .semibold))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(1)
@@ -770,25 +776,30 @@ struct LaneShareMoreOptionsLink: View {
   }
 }
 
+extension LaneShareRequest {
+  /// Use the same name before, during and after a request decision.
+  var participantLabel: String { StreamerMode.participant(who) }
+}
+
 /// The toast after a request is answered. A wake the cloud refused (credits,
 /// the awake limit) is said as such: the request is answered, the computer stays asleep.
 func laneShareDecisionToast(_ request: LaneShareRequest, approve: Bool, wake: String?) -> ADEToastMessage {
   guard approve else {
-    return ADEToastMessage(text: "Request denied", kind: .info, detail: "\(request.who) can ask again tomorrow.")
+    return ADEToastMessage(text: "Request denied", kind: .info, detail: "\(request.participantLabel) can ask again tomorrow.")
   }
   if request.kind == "upgrade" {
-    return ADEToastMessage(text: "Updated \(request.who)'s access", kind: .success)
+    return ADEToastMessage(text: "Updated \(request.participantLabel)'s access", kind: .success)
   }
-  guard request.kind == "wake" else { return ADEToastMessage(text: "\(request.who) is in", kind: .success) }
+  guard request.kind == "wake" else { return ADEToastMessage(text: "\(request.participantLabel) is in", kind: .success) }
   switch wake {
   case "refused":
     return ADEToastMessage(text: "Couldn’t wake computer", kind: .failure, detail: "\(Brand.name) Cloud couldn’t wake it (check credits or awake limit).")
   case "awake":
     return ADEToastMessage(text: "Already awake", kind: .info)
   case "not_cloud":
-    return ADEToastMessage(text: "Not a cloud computer", kind: .info, detail: "Wake it manually; \(request.who) can connect once it’s online.")
+    return ADEToastMessage(text: "Not a cloud computer", kind: .info, detail: "Wake it manually; \(request.participantLabel) can connect once it’s online.")
   default:
-    return ADEToastMessage(text: "Waking computer for \(request.who)", kind: .success)
+    return ADEToastMessage(text: "Waking computer for \(request.participantLabel)", kind: .success)
   }
 }
 
@@ -885,14 +896,19 @@ extension SyncService {
   /// when the phone can't share it now: archived, its computer not live, or a
   /// computer that takes no shares from the phone.
   func laneShareMenuTarget(for lane: LaneSummary) -> LaneShareTarget? {
-    guard canShareLane(lane, focusedLive: connectionState == .connected) else { return nil }
+    guard canShareLane(lane, focusedLive: presentedConnectionState == .connected) else { return nil }
     return laneShareTarget(for: lane)
+  }
+
+  /// The same for a chat's lane.
+  func laneShareMenuTarget(for lane: LaneShareChatLane) -> LaneShareTarget? {
+    lane.isArchived ? nil : laneShareMenuTarget(laneId: lane.laneId, laneName: lane.name, isPrimary: lane.isPrimary)
   }
 
   /// The same for a lane known only by id and name (a chat opened outside Work).
   func laneShareMenuTarget(laneId: String, laneName: String, isPrimary: Bool) -> LaneShareTarget? {
     guard let target = laneShareTarget(laneId: laneId, laneName: laneName, isPrimary: isPrimary),
-          laneShareMachineIsLive(target.machine, focusedLive: connectionState == .connected),
+          laneShareMachineIsLive(target.machine, focusedLive: presentedConnectionState == .connected),
           supportsLaneSharing(on: target.machine) else { return nil }
     return target
   }

@@ -10,7 +10,7 @@ import type { BudgetCapConfig } from "./usage";
 import type { ModelConfig, ThinkingLevel } from "./models";
 import type { LinearSyncConfig } from "./linearSync";
 import type { LocalProviderFamily } from "../modelRegistry";
-import type { CloudTierId } from "../cloudTiers";
+import type { CloudOwnSizeId, CloudTierId } from "../cloudTiers";
 import { LANE_SETUP_PLATFORM_FIELDS } from "../laneSetupPlatform";
 
 export type TestRunStatus = "running" | "passed" | "failed" | "canceled" | "timed_out";
@@ -94,6 +94,8 @@ export type LaneEnvInitStep = {
   durationMs?: number;
   /** The running command's last output line: read with the progress, never an event of its own, never written to disk. */
   detail?: string;
+  /** What a completed step left out (a template file the project folder doesn't have). Its label says it too. */
+  note?: string;
   /** Each command of the step with its own time. */
   commands?: LaneEnvInitCommandTiming[];
 };
@@ -368,7 +370,7 @@ export type LaneHotSparesConfig = {
 
 // --- Lane Template types (Phase 5 W2) ---
 
-/** A reusable lane initialization recipe stored in project config (local.yaml / ade.yaml). */
+/** A reusable lane initialization recipe stored in the project's new-lane settings (`newLaneSettingsStore.ts`). */
 export type LaneTemplate = {
   id: string;
   name: string;
@@ -1054,6 +1056,8 @@ export type AutomationLaneNamePreset =
 export type AutomationCloudTarget = {
   /** The computer's size; null or absent = the size the person saved for new lanes. */
   sizeId?: CloudTierId | null;
+  /** That size's own id when it has no tier (`cloudSizeFields`): it wins over `sizeId`, then the nearest tier. */
+  shapeId?: CloudOwnSizeId | null;
   /** With ADE Cloud as the home (C9): most runs an hour before the rule pauses (default 6). */
   maxRunsPerHour?: number;
   /** With ADE Cloud as the home: keep a run's computer after it (default: freed, its lane kept). */
@@ -1213,6 +1217,12 @@ export type AutomationRule = {
   /** The sentence that created this rule, kept verbatim for the rule's detail view. */
   originRequest?: string;
   /**
+   * Host-stamped authorship of the last save (`adeRpcServer.ts`). Only a rule
+   * saved by the person (`"person"` or legacy absent) receives unattended cloud
+   * spend and device-pick trust; an agent-saved rule cannot bypass approvals.
+   */
+  savedBy?: "person" | "agent";
+  /**
    * Retire the rule once it has done its job: it is deleted after its first
    * SUCCESSFUL run, or once `runCount` reaches `maxRuns`, whichever comes
    * first. A failed run keeps the rule so the work can still happen.
@@ -1316,6 +1326,7 @@ export type ConfigAutomationRule = {
   actions?: AutomationAction[];
   enabled?: boolean;
   home?: AutomationRuleHome;
+  savedBy?: "person" | "agent";
 };
 
 export type EnvironmentMapping = {
@@ -1622,6 +1633,21 @@ export type AiApiKeyVerificationResult = {
   statusCode?: number | null;
   verifiedAt: string;
 };
+
+/** Settings › "Load models": the model list of a custom provider's server. */
+export type AiProviderModelListArgs = {
+  /** The endpoint as typed. The only address asked. */
+  baseUrl: string;
+  protocol?: "openai-compatible" | "openai-responses" | "anthropic" | null;
+  /** A key typed in the form. Named so that every IPC trace redacts it (`shouldRedactIpcKey`). */
+  apiKey?: string;
+  /** No typed key: use the key saved for this provider id, at its own address only. */
+  provider?: string;
+};
+/** Never carries a key. `message` is one plain sentence for the person. */
+export type AiProviderModelListResult =
+  | { ok: true; models: string[] }
+  | { ok: false; message: string };
 
 export type CursorCloudRepository = {
   url: string;
@@ -2362,16 +2388,10 @@ export type WorkerSafetyPolicy = {
 };
 
 export type WorkerSandboxConfig = {
-  /** Regex patterns for bash commands that are always blocked */
-  blockedCommands: string[];
-  /** Regex patterns for bash commands that are always allowed */
-  safeCommands: string[];
   /** Regex patterns for files that cannot be modified */
   protectedFiles: string[];
   /** Paths workers can access, relative to project root (default: ["./"]) */
   allowedPaths: string[];
-  /** If true, commands not matching safe or blocked lists are blocked (default: false) */
-  blockByDefault: boolean;
 };
 
 export type AiConflictResolutionConfig = {
@@ -2440,7 +2460,7 @@ export type AiChatConfig = {
    * Suggest the next prompt in the empty composer for Claude (native SDK
    * `promptSuggestions`) and other non-Codex providers (helper model). Off
    * unless set to true: each finished turn adds a side model call. Lives in
-   * `.ade/local.yaml`, synced from the ADE account so one value applies across
+   * `local.yaml`, synced from the ADE account so one value applies across
    * projects and computers.
    */
   promptSuggestionsEnabled?: boolean;
@@ -2455,7 +2475,7 @@ export type AiChatConfig = {
    * "Smart decisions (Jev)": let ADE ask the Jev decision model small
    * questions (did a turn end on a question?) before its built-in rules. On
    * unless set to false. OpenCode's free Jev needs no sign-in; the ADE bonus
-   * takes over when its daily allowance is out. Lives in `.ade/local.yaml`.
+   * takes over when its daily allowance is out. Lives in `local.yaml`.
    */
   smartDecisionsEnabled?: boolean;
   /**
@@ -2588,9 +2608,7 @@ export type BrowserLinkOpenMode = "in-app" | "external";
  *
  * Machine-local by intent: which browser your links open in is a property of
  * the machine you are sitting at, not of the repository, so it belongs in
- * `.ade/local.yaml` rather than the committed `ade.yaml`. Writing it to the
- * shared file still works — the merge below honours it — but nothing in ADE
- * puts it there.
+ * `local.yaml`.
  */
 export type ProjectBrowserConfig = {
   /**
@@ -2668,7 +2686,7 @@ export type ProjectConfigCandidate = {
   local: ProjectConfigFile;
   /**
    * `trust.localHash` of the snapshot `local` was edited from. When set, the
-   * save is refused with `project_config_changed_on_disk` if `.ade/local.yaml`
+   * save is refused with `project_config_changed_on_disk` if `local.yaml`
    * changed since that read (an editor or an agent wrote it), instead of
    * writing the stale copy over the change. Left out, the save writes as is.
    */
@@ -2762,12 +2780,12 @@ export type ProjectConfigAccountNotice =
     /**
      * A value that stays on this computer instead of the account: it holds
      * a credential-shaped key (`names`), names a folder on this computer, or
-     * is over the size cap.
+     * is over the size cap. `list_full`: its list (lane templates) shares one cap.
      */
     kind: "kept_here";
     key: string;
     label: string;
-    reason: "secret" | "machine_path" | "too_large";
+    reason: "secret" | "machine_path" | "too_large" | "list_full";
     /** For `secret`: the key names, never their values. */
     names?: string[];
   };

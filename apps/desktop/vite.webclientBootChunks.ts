@@ -9,13 +9,14 @@ import type { Plugin } from "vite";
  *   grouped, so third-party package tree-shaking stays untouched.
  * - Any module statically reachable from the signed-out entry (`main.tsx`),
  *   the sign-in screen (`WebSignInGate.tsx`), the link-status iframe
- *   (`linkStatus.ts`), or `sentry.ts` is excluded so signed-out startup never
+ *   (`linkStatus/main.ts`), or `sentry.ts` is excluded so signed-out startup never
  *   pulls a single byte of workspace code.
- * - `generateBundle` enforces that invariant on every build.
+ * - `generateBundle` enforces that invariant on every build. A root that no
+ *   module matches fails the build, so a moved file cannot turn the check off.
  */
 
 const ENTRY_ROOT = "/src/renderer/webclient/main.tsx";
-const LINK_STATUS_ROOT = "/src/renderer/webclient/linkStatus.ts";
+const LINK_STATUS_ROOT = "/src/renderer/webclient/linkStatus/main.ts";
 const GATE_ROOT = "/src/renderer/components/onboarding/WebSignInGate.tsx";
 const SENTRY_ROOT = "/src/renderer/webclient/sentry.ts";
 const WORKSPACE_ROOT = "/src/renderer/webclient/shell/WebClientRoot.tsx";
@@ -27,9 +28,9 @@ type GroupName = (id: string) => string | null;
 const normalize = (id: string): string => id.replace(/\\/g, "/");
 const isAppModule = (id: string): boolean => !id.startsWith("\0") && !normalize(id).includes("/node_modules/");
 
-function staticAppClosure(graph: ModuleGraph, roots: readonly (string | undefined)[]): Set<string> {
+function staticAppClosure(graph: ModuleGraph, roots: readonly string[]): Set<string> {
   const seen = new Set<string>();
-  const stack = roots.filter((r): r is string => typeof r === "string");
+  const stack = [...roots];
   while (stack.length > 0) {
     const id = stack.pop()!;
     if (seen.has(id)) continue;
@@ -58,14 +59,16 @@ export function webclientBootChunks(): {
       signedOutShared = new Set();
       if (error) return;
       const ids = [...this.getModuleIds()];
-      const findRoot = (suffix: string) => ids.find((id) => normalize(id).endsWith(suffix));
+      const findRoot = (suffix: string): string => (
+        ids.find((id) => normalize(id).endsWith(suffix))
+        ?? this.error(`ade-webclient-boot-chunks: no module matches the root ${suffix}. Did the file move?`)
+      );
       const entryRoot = findRoot(ENTRY_ROOT);
       const linkStatusRoot = findRoot(LINK_STATUS_ROOT);
       const gateRoot = findRoot(GATE_ROOT);
       const sentryRoot = findRoot(SENTRY_ROOT);
       const wsRoot = findRoot(WORKSPACE_ROOT);
       const appRoot = findRoot(APP_ROOT);
-      if (!wsRoot && !appRoot) return;
 
       const signedOut = staticAppClosure(this, [entryRoot, linkStatusRoot, gateRoot, sentryRoot]);
       const signedIn = staticAppClosure(this, [wsRoot, appRoot]);

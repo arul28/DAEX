@@ -32,6 +32,7 @@ import {
   zstdDecompress,
   type TarLimits,
 } from "./zstdPatch";
+import { readRecord } from "../../../../shared/guards";
 
 /**
  * App-agnostic fast-layer downloader, patch reconstructor and stager.
@@ -62,7 +63,9 @@ export function isFastLayerSupportedPlatform(
 }
 const MAX_RELEASE_BYTES = 256 * 1024;
 const MAX_SIGNATURE_BYTES = 1024;
-const DEFAULT_TIMEOUT_MS = 60_000;
+/** Longest wait for the next byte of a download, and longest time for all of it. */
+const STALL_TIMEOUT_MS = 60_000;
+const MAX_DOWNLOAD_MS = 5 * 60_000;
 const DEFAULT_MAX_ARTIFACT_BYTES = 256 * 1024 * 1024;
 const TAR_CACHE_DIR = "tar-cache";
 const MEDIA_DIR = "media";
@@ -169,12 +172,6 @@ export type StageLayerOfferResult =
 
 export type LayerFetch = (url: string, init: RequestInit) => Promise<Response>;
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value != null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
-
 function str(value: unknown, max = 2048): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
@@ -195,7 +192,7 @@ function parseKind(value: unknown): LayerUpdateKind | null {
 
 /** Parses the unsigned Traffic Cop `layerOffer`; returns null for anything malformed. */
 export function parseLayerOffer(raw: unknown): LayerOffer | null {
-  const rec = asRecord(raw);
+  const rec = readRecord(raw);
   if (!rec) return null;
   const kind = parseKind(rec.kind);
   const version = str(rec.version, 64);
@@ -218,7 +215,7 @@ export function parseLayerOffer(raw: unknown): LayerOffer | null {
 }
 
 function parseArtifact(raw: unknown): LayerReleaseArtifact | null {
-  const rec = asRecord(raw);
+  const rec = readRecord(raw);
   const url = str(rec?.url);
   const sha256 = str(rec?.sha256, 64)?.toLowerCase() ?? null;
   const size = posInt(rec?.size);
@@ -228,7 +225,7 @@ function parseArtifact(raw: unknown): LayerReleaseArtifact | null {
 
 function parseComponent(raw: unknown): LayerReleaseComponent | null | "invalid" {
   if (raw == null) return null;
-  const rec = asRecord(raw);
+  const rec = readRecord(raw);
   const layerId = str(rec?.layerId, 128);
   const tarSha256 = str(rec?.tarSha256, 64)?.toLowerCase() ?? null;
   const tarSize = posInt(rec?.tarSize);
@@ -240,7 +237,7 @@ function parseComponent(raw: unknown): LayerReleaseComponent | null | "invalid" 
   if (Array.isArray(rec?.patches)) {
     for (const entry of rec.patches.slice(0, 16)) {
       const artifact = parseArtifact(entry);
-      const fromTarSha256 = str(asRecord(entry)?.fromTarSha256, 64)?.toLowerCase() ?? null;
+      const fromTarSha256 = str(readRecord(entry)?.fromTarSha256, 64)?.toLowerCase() ?? null;
       if (artifact && fromTarSha256 && SHA256_RE.test(fromTarSha256)) patches.push({ ...artifact, fromTarSha256 });
     }
   }
@@ -251,7 +248,7 @@ function parseComponent(raw: unknown): LayerReleaseComponent | null | "invalid" 
 export function parseLayerRelease(bytes: Buffer): LayerRelease | null {
   let rec: Record<string, unknown> | null;
   try {
-    rec = asRecord(JSON.parse(bytes.toString("utf8")) as unknown);
+    rec = readRecord(JSON.parse(bytes.toString("utf8")) as unknown);
   } catch {
     return null;
   }
@@ -277,7 +274,7 @@ export function parseLayerRelease(bytes: Buffer): LayerRelease | null {
     }
     platforms = parsedPlatforms.length > 0 ? parsedPlatforms : null;
   }
-  const compat = asRecord(rec.shellCompat);
+  const compat = readRecord(rec.shellCompat);
   const minShellVersion = compat?.minShellVersion == null ? null : str(compat.minShellVersion, 64);
   const maxShellVersion = compat?.maxShellVersion == null ? null : str(compat.maxShellVersion, 64);
   if (compat?.minShellVersion != null && !minShellVersion) return null;
@@ -287,7 +284,7 @@ export function parseLayerRelease(bytes: Buffer): LayerRelease | null {
   const schemaFingerprint = str(compat?.schemaFingerprint, 256);
   const dbCompat = nonNegInt(compat?.dbCompat);
   const syncProtocol = parseShellSyncProtocol(compat?.syncProtocol);
-  const components = asRecord(rec.components);
+  const components = readRecord(rec.components);
   const desktop = parseComponent(components?.desktop);
   const brain = parseComponent(components?.brain);
   if (
@@ -304,7 +301,7 @@ export function parseLayerRelease(bytes: Buffer): LayerRelease | null {
   let media: LayerRelease["media"] = null;
   if (rec.media != null) {
     const artifact = parseArtifact(rec.media);
-    const mediaRec = asRecord(rec.media);
+    const mediaRec = readRecord(rec.media);
     const tarSha256 = str(mediaRec?.tarSha256, 64)?.toLowerCase() ?? null;
     const tarSize = posInt(mediaRec?.tarSize);
     if (!artifact || !tarSha256 || !SHA256_RE.test(tarSha256) || tarSize === null || !desktop) return null;
@@ -452,65 +449,96 @@ class LayerDownloadError extends Error {
   }
 }
 
+function isDownloadTimeoutError(error: unknown, signal: AbortSignal, depth = 0): boolean {
+  if (signal.aborted) return true;
+  if (depth >= 8) return false;
+  const rec = readRecord(error);
+  if (!rec) return false;
+  if (rec.name === "TimeoutError" || rec.name === "AbortError") return true;
+  if (
+    rec.code === "UND_ERR_CONNECT_TIMEOUT"
+    || rec.code === "UND_ERR_HEADERS_TIMEOUT"
+    || rec.code === "UND_ERR_BODY_TIMEOUT"
+    || rec.code === "ETIMEDOUT"
+  ) {
+    return true;
+  }
+  if (rec.cause && rec.cause !== error) return isDownloadTimeoutError(rec.cause, signal, depth + 1);
+  return false;
+}
+
 /**
- * Downloads `url` with a hard byte cap and timeout. Never sends credentials:
- * no auth headers, `credentials: "omit"`. Integrity comes from the caller's
- * signature or SHA-256 check, never from the transport.
+ * Downloads `url` with a hard byte cap. It times out when no byte arrives for
+ * `STALL_TIMEOUT_MS`, or when the whole download passes `MAX_DOWNLOAD_MS`: a slow
+ * link that keeps moving must finish, because the fallback is a full update
+ * many times this size. Never sends credentials: no auth headers,
+ * `credentials: "omit"`. Integrity comes from the caller's signature or
+ * SHA-256 check, never from the transport.
  */
 async function fetchBoundedBytes(
   fetchImpl: LayerFetch,
   url: string,
-  options: { maxBytes: number; timeoutMs: number; onBytes?: (delta: number) => void },
+  options: { maxBytes: number; onBytes?: (delta: number) => void },
 ): Promise<Buffer> {
-  let response: Response;
+  const controller = new AbortController();
+  const { signal } = controller;
+  const abort = (): void => controller.abort(new DOMException("The layer download timed out.", "TimeoutError"));
+  const timedOut = new Promise<never>((_resolve, reject) => {
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  });
+  timedOut.catch(() => undefined);
+  const stallTimer = setTimeout(abort, STALL_TIMEOUT_MS);
+  const overallTimer = setTimeout(abort, MAX_DOWNLOAD_MS);
+  // Raced, because a stalled body does not have to notice its request was aborted.
+  const progress = async <T>(work: Promise<T>): Promise<T> => {
+    const result = await Promise.race([work, timedOut]);
+    stallTimer.refresh();
+    return result;
+  };
   try {
-    response = await fetchImpl(url, {
+    const response = await progress(fetchImpl(url, {
       method: "GET",
       headers: { accept: "*/*" },
       credentials: "omit",
       cache: "no-store",
       redirect: "follow",
-      signal: AbortSignal.timeout(options.timeoutMs),
-    });
-  } catch (error) {
-    throw new LayerDownloadError("network", error instanceof Error ? error.message : String(error));
-  }
-  if (!response.ok) {
-    await response.body?.cancel().catch(() => undefined);
-    throw new LayerDownloadError(`http_${response.status}`, `Layer download answered HTTP ${response.status}.`);
-  }
-  const declared = Number(response.headers.get("content-length"));
-  if (Number.isFinite(declared) && declared > options.maxBytes) {
-    await response.body?.cancel().catch(() => undefined);
-    throw new LayerDownloadError("too_large", "Layer download exceeds its size cap.");
-  }
-  if (!response.body) {
-    const buffer = Buffer.from(await response.arrayBuffer());
-    if (buffer.length > options.maxBytes) throw new LayerDownloadError("too_large", "Layer download exceeds its size cap.");
-    options.onBytes?.(buffer.length);
-    return buffer;
-  }
-  const reader = response.body.getReader();
-  const chunks: Buffer[] = [];
-  let total = 0;
-  try {
+      signal,
+    }));
+    if (!response.ok) {
+      throw new LayerDownloadError(`http_${response.status}`, `Layer download answered HTTP ${response.status}.`);
+    }
+    const tooLarge = (): LayerDownloadError => new LayerDownloadError("too_large", "Layer download exceeds its size cap.");
+    const declared = Number(response.headers.get("content-length"));
+    if (Number.isFinite(declared) && declared > options.maxBytes) throw tooLarge();
+    if (!response.body) {
+      const buffer = Buffer.from(await progress(response.arrayBuffer()));
+      if (buffer.length > options.maxBytes) throw tooLarge();
+      options.onBytes?.(buffer.length);
+      return buffer;
+    }
+    const reader = response.body.getReader();
+    const chunks: Buffer[] = [];
+    let total = 0;
     for (;;) {
-      const { done, value } = await reader.read();
+      const { done, value } = await progress(reader.read());
       if (done) break;
       if (!value) continue;
       total += value.byteLength;
-      if (total > options.maxBytes) {
-        await reader.cancel().catch(() => undefined);
-        throw new LayerDownloadError("too_large", "Layer download exceeds its size cap.");
-      }
+      if (total > options.maxBytes) throw tooLarge();
       chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
       options.onBytes?.(value.byteLength);
     }
+    return Buffer.concat(chunks, total);
   } catch (error) {
     if (error instanceof LayerDownloadError) throw error;
-    throw new LayerDownloadError("network", error instanceof Error ? error.message : String(error));
+    const reason = isDownloadTimeoutError(error, signal) ? "timeout" : "network";
+    throw new LayerDownloadError(reason, error instanceof Error ? error.message : String(error));
+  } finally {
+    clearTimeout(stallTimer);
+    clearTimeout(overallTimer);
+    // Ends the request of a download that failed. One that finished has nothing left to end.
+    controller.abort();
   }
-  return Buffer.concat(chunks, total);
 }
 
 function tarCachePath(layersRootDir: string, component: LayerComponent): string {
@@ -586,7 +614,6 @@ export type StageLayerOfferOptions = {
   revokedVersions?: readonly string[];
   skippedVersions?: readonly string[];
   fetchImpl?: LayerFetch;
-  timeoutMs?: number;
   maxArtifactBytes?: number;
   tarLimits?: TarLimits;
   onProgress?: (progress: { transferredBytes: number; totalBytes: number | null }) => void;
@@ -607,7 +634,6 @@ export async function stageLayerOffer(options: StageLayerOfferOptions): Promise<
     return { ok: false, stage: "gate", reason: "shell_compat_missing", detail: "Built-in shell-compat.json is missing." };
   }
   const fetchImpl: LayerFetch = options.fetchImpl ?? ((url, init) => fetch(url, init));
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxArtifactBytes = options.maxArtifactBytes ?? DEFAULT_MAX_ARTIFACT_BYTES;
   const tarLimits = options.tarLimits ?? {};
   const releaseUrl = resolveLayerArtifactUrl(options.offer.releaseUrl, options.offerBaseUrl);
@@ -621,8 +647,8 @@ export async function stageLayerOffer(options: StageLayerOfferOptions): Promise<
   let signatureBytes: Buffer;
   try {
     [releaseBytes, signatureBytes] = await Promise.all([
-      fetchBoundedBytes(fetchImpl, releaseUrl, { maxBytes: MAX_RELEASE_BYTES, timeoutMs }),
-      fetchBoundedBytes(fetchImpl, signatureUrl, { maxBytes: MAX_SIGNATURE_BYTES, timeoutMs }),
+      fetchBoundedBytes(fetchImpl, releaseUrl, { maxBytes: MAX_RELEASE_BYTES }),
+      fetchBoundedBytes(fetchImpl, signatureUrl, { maxBytes: MAX_SIGNATURE_BYTES }),
     ]);
   } catch (error) {
     return {
@@ -634,7 +660,7 @@ export async function stageLayerOffer(options: StageLayerOfferOptions): Promise<
   }
   let keyId: string | null = null;
   try {
-    keyId = str(asRecord(JSON.parse(releaseBytes.toString("utf8")) as unknown)?.keyId, 128);
+    keyId = str(readRecord(JSON.parse(releaseBytes.toString("utf8")) as unknown)?.keyId, 128);
   } catch {
     keyId = null;
   }
@@ -711,7 +737,6 @@ export async function stageLayerOffer(options: StageLayerOfferOptions): Promise<
     if (!url) throw new LayerDownloadError("invalid_url", "Layer artifact URL is not allowed.");
     const bytes = await fetchBoundedBytes(fetchImpl, url, {
       maxBytes: Math.min(maxArtifactBytes, artifact.size),
-      timeoutMs,
       onBytes,
     });
     if (bytes.length !== artifact.size || sha256Hex(bytes) !== artifact.sha256) {
@@ -1030,7 +1055,7 @@ function readLayerVersion(layerDir: string): string | null {
   try {
     const bytes = fs.readFileSync(path.join(layerDir, LAYER_MANIFEST_FILENAME));
     if (bytes.length > MAX_RELEASE_BYTES) return null;
-    return str(asRecord(JSON.parse(bytes.toString("utf8")) as unknown)?.version, 64);
+    return str(readRecord(JSON.parse(bytes.toString("utf8")) as unknown)?.version, 64);
   } catch {
     return null;
   }

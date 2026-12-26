@@ -1,8 +1,6 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { randomBytes } from "node:crypto";
-import { threadId } from "node:worker_threads";
 import type { Logger } from "../main/services/logging/logger";
 import { isCrsqliteAvailable } from "../main/services/state/crsqliteExtension";
 import { openKvDb, type AdeDb } from "../main/services/state/kvDb";
@@ -16,7 +14,7 @@ const TEMPLATE_CACHE_KEY = Symbol.for("ade.desktop.freshKvDbTemplates");
 const TEMPLATE_CLEANUP_KEY = Symbol.for("ade.desktop.freshKvDbCleanup");
 
 function getTemplateCache(): Map<string, Promise<string>> {
-  const host = globalThis as Record<PropertyKey, unknown>;
+  const host = fs as unknown as Record<PropertyKey, unknown>;
   let map = host[TEMPLATE_CACHE_KEY] as Map<string, Promise<string>> | undefined;
   if (!map) {
     map = new Map();
@@ -26,7 +24,7 @@ function getTemplateCache(): Map<string, Promise<string>> {
 }
 
 function registerExitCleanup(dir: string): void {
-  const host = globalThis as Record<PropertyKey, unknown>;
+  const host = fs as unknown as Record<PropertyKey, unknown>;
   let dirs = host[TEMPLATE_CLEANUP_KEY] as Set<string> | undefined;
   if (!dirs) {
     dirs = new Set<string>();
@@ -46,7 +44,7 @@ function registerExitCleanup(dir: string): void {
 
 /**
  * A database with every migration and CRR conversion already applied, reused
- * across isolated test files and worker threads in the same Vitest process.
+ * across isolated test files in the same worker.
  * Keyed by schema fingerprint + cr-sqlite availability so files mocking out
  * cr-sqlite never share a template with cr-sqlite-enabled files.
  */
@@ -63,41 +61,29 @@ async function migratedTemplate(): Promise<string> {
   }
 
   const pending = (async () => {
-    // Prefix intentionally omits `ade-` so setup.ts's per-file `ade-` temp sweep
-    // does not force rebuilding the template before every test file. Scoped per
-    // (pid, threadId) so worker threads never delete each other's template on exit.
-    const dir = path.join(os.tmpdir(), `kvdb-template-${process.pid}-t${threadId}-${key}`);
-    fs.mkdirSync(dir, { recursive: true });
+    // Reuse within this worker only. A non-ade- prefix keeps it out of the
+    // per-file sweep. The template is published only when this promise resolves.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kvdb-template-"));
     registerExitCleanup(dir);
     const file = path.join(dir, "template.sqlite");
-    if (fs.existsSync(file)) return file;
-
-    const tmpDir = path.join(dir, `build-${randomBytes(6).toString("hex")}`);
-    fs.mkdirSync(tmpDir, { recursive: true });
-    const tmpFile = path.join(tmpDir, "template.sqlite");
-    try {
-      const db = await openKvDb(tmpFile, silentLogger);
-      db.close();
-      try {
-        fs.renameSync(tmpFile, file);
-      } catch {
-        // Another worker thread published the same template concurrently.
-        if (!fs.existsSync(file)) throw new Error(`Failed to publish kvDb template at ${file}`);
-      }
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
+    const db = await openKvDb(file, silentLogger);
+    db.close();
     return file;
   })();
   cache.set(key, pending);
-  return pending;
+  try {
+    return await pending;
+  } catch (error) {
+    if (cache.get(key) === pending) cache.delete(key);
+    throw error;
+  }
 }
 
 /**
  * `openKvDb` for a test that needs a new, empty project database.
  *
  * A first open runs every migration and converts every table for sync, about
- * 300 ms. Here that runs once per test file; each later new database starts
+ * 300 ms. Here that runs once per worker; each later new database starts
  * as a copy of it and opens the way an existing project database does (about
  * 10 ms), with its own site id. A path that already exists, or an open with
  * options, goes straight to `openKvDb`, so reopen and upgrade tests see the

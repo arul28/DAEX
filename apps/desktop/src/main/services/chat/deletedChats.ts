@@ -12,7 +12,8 @@ import type {
   DeletedChatReopenResult,
 } from "../../../shared/types/deletedChats";
 import type { RestoredLaneChats, RestoredLaneChatsArgs } from "../../../shared/types/lanes";
-import type { AgentChatImportExternalSessionArgs, AgentChatImportExternalSessionResult } from "../../../shared/types/chat";
+import type { AgentChatEventEnvelope, AgentChatImportExternalSessionArgs, AgentChatImportExternalSessionResult } from "../../../shared/types/chat";
+import { retractedMessageIds } from "../../../shared/chatTranscript";
 import type { TerminalResumeMetadata } from "../../../shared/types/sessions";
 import type { ExternalSessionDetail } from "../../../shared/types/externalSessionDetail";
 import { importProviderLabel } from "../../../shared/externalSessionPolicy";
@@ -23,6 +24,7 @@ import {
 import type { AdeDb } from "../state/kvDb";
 import { providerPointersFromChatRecord } from "../externalSessions/liveChatProviderRefs";
 import { isWellFormedExternalSessionId } from "../externalSessions/sessionIds";
+import type { DeletedChatSessionRef } from "../externalSessions/externalSessionsService";
 import { resolveAdeLayout } from "../../../shared/adeLayout";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
 import { hasTable, openReadOnlyDatabase } from "../projects/readOnlySqlite";
@@ -458,6 +460,25 @@ function listDeletedChatRows(db: DeletedChatsDb): DeletedChatRow[] {
 }
 
 /**
+ * The provider sessions behind deleted chats, for a recovery: one the list
+ * still offers is reopened from there, and one the person removed from the
+ * list is not offered again. DAEX's own cleanups and reopened rows say nothing
+ * about what the person wants, so they are left out.
+ */
+function deletedChatSessionRefs(db: DeletedChatsDb): DeletedChatSessionRef[] {
+  return db.all<{ id: string; provider: string; externalId: string; hiddenReason: string | null }>(
+    `select id, external_provider as provider, external_id as externalId, hidden_reason as hiddenReason
+       from deleted_chats d
+      where d.external_id <> '' and (d.hidden_at is null or d.hidden_reason = 'removed') and ${CHAT_GONE_SQL}`,
+  ).map((row) => ({
+    provider: row.provider,
+    externalId: row.externalId,
+    deletedChatId: row.id,
+    removed: row.hiddenReason === "removed",
+  }));
+}
+
+/**
  * A deleted chat in a project that is not open here, read from its database
  * without booting it. Whether its conversation can still be reopened is
  * unknown until the project opens, so `reopenable` is null.
@@ -640,15 +661,21 @@ function keptTranscriptDetail(row: DeletedChatRow, transcriptPath: string): Exte
   try {
     const raw = fs.readFileSync(transcriptPath);
     const text = transcriptPath.endsWith(".gz") ? zlib.gunzipSync(raw).toString("utf8") : raw.toString("utf8");
+    const envelopes: Array<{ sessionId?: unknown; timestamp?: unknown; event?: { type?: unknown; text?: unknown; messageId?: unknown } }> = [];
     for (const line of text.split(/\r?\n/)) {
       if (!line.trim()) continue;
-      let envelope: { sessionId?: unknown; timestamp?: unknown; event?: { type?: unknown; text?: unknown } };
       try {
-        envelope = JSON.parse(line) as typeof envelope;
+        const envelope = JSON.parse(line) as (typeof envelopes)[number] | null;
+        // Only what is read below: a chat's tool output can be large.
+        if (typeof envelope?.event?.text === "string" || envelope?.event?.type === "transcript_retraction") envelopes.push(envelope);
       } catch {
-        continue;
+        // A line cut short.
       }
+    }
+    const retracted = retractedMessageIds(envelopes as AgentChatEventEnvelope[]);
+    for (const envelope of envelopes) {
       if (envelope.sessionId !== row.id || typeof envelope.event?.text !== "string") continue;
+      if (typeof envelope.event.messageId === "string" && retracted.has(envelope.event.messageId.trim())) continue;
       const at = typeof envelope.timestamp === "string" ? Date.parse(envelope.timestamp) : NaN;
       const role = envelope.event.type === "user_message" ? "user" : envelope.event.type === "text" ? "assistant" : null;
       if (!role) continue;
@@ -712,6 +739,8 @@ export type DeletedChatsServiceDeps = {
     title: string | null;
     snapshot: DeletedCliSnapshot;
   }) => Promise<{ sessionId: string; mode: "continue" | "fresh"; notice: string | null }>;
+  /** A chat or CLI is back out of Recently deleted, as `chatSessionId`. */
+  onReopened?: (deletedId: string, chatSessionId: string) => void;
   /** The last of a deleted CLI's own terminal recording, for the preview when the agent's copy is unknown. */
   readCliTerminalTail?: (transcriptPath: string) => Promise<string | null>;
   /** DAEX's kept files of deleted chats; absent where none are kept. */
@@ -926,6 +955,7 @@ export function createDeletedChatsService(deps: DeletedChatsServiceDeps) {
         snapshot,
       });
       hideDeletedChats(requireDb(), [row.id], "reopened", result.sessionId);
+      deps.onReopened?.(row.id, result.sessionId);
       markFeatureFound("recently-deleted");
       locator.invalidate();
       const label = importProviderLabel(row.externalProvider);
@@ -1018,6 +1048,7 @@ export function createDeletedChatsService(deps: DeletedChatsServiceDeps) {
         ...(replayKept ? { replayKept: true } : {}),
       });
       hideDeletedChats(requireDb(), [row.id], "reopened", result.chatSessionId);
+      deps.onReopened?.(row.id, result.chatSessionId);
       // The reopened chat holds the history now; the kept copy has done its job.
       deps.keptFiles?.discard(row.id);
       markFeatureFound("recently-deleted");
@@ -1116,7 +1147,13 @@ export function createDeletedChatsService(deps: DeletedChatsServiceDeps) {
     }
   };
 
-  return { remember, rememberCli, list, detail, reopen, reopenWithRestoredLane, remove, find };
+  /** See {@link deletedChatSessionRefs}. Reads only: it does not run the Claude backfill. */
+  const sessionRefs = (): DeletedChatSessionRef[] => {
+    const db = deps.db();
+    return db ? deletedChatSessionRefs(db) : [];
+  };
+
+  return { remember, rememberCli, list, sessionRefs, detail, reopen, reopenWithRestoredLane, remove, find };
 }
 
 export type DeletedChatsService = ReturnType<typeof createDeletedChatsService>;

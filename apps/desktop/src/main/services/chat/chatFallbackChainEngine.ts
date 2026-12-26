@@ -4,6 +4,7 @@ import type { Logger } from "../logging/logger";
 import type { TurnFailureKind } from "./turnFailure";
 import { getErrorMessage, nowIso } from "../shared/utils";
 import { pickAlternateInstanceForLimitedChat } from "../usage/accountBalance";
+import { isAdeFreeModelId } from "../../../shared/adeFreeModels";
 import { BRAND } from "../../../shared/brand";
 import {
   detectableFallbackTriggers,
@@ -899,6 +900,7 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
             : failure
               ? `Continue where you stopped. The last turn failed on ${from.label} (${reasonText}), and this chat now runs on ${target.label}. Do not redo work that already completed.`
               : `Continue where you stopped. The last turn ended at ${from.label}'s usage limit, and this chat now runs on ${target.label}. Do not redo work that already completed.`,
+          ...(compactOnly ? {} : { metadata: { hostContinuation: { reason: "usage_limit_move" as const } } }),
         });
         // The same task continues on the model the chat moved to; that turn's
         // own end is what the parent hears.
@@ -925,7 +927,8 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
     // No step left: the chain's end. A second report of the same limit is
     // not a new limit (Claude reports one twice); Turn on still re-arms.
     if (turnId) deps.rememberBoundedId(fallbackChainEndedTurnIds, turnId, 256);
-    const end = chain.end;
+    // A DAEX Free Model takes no wake (`adeFreeModelBlockReason`), so nothing can wait there for a retry or a reset.
+    const end = isAdeFreeModelId(managed.session.modelId) ? "stop" : chain.end;
     // A failure again after the one retry ends as `stop` (below), and so does
     // a compaction-only turn's failure (it arms no retry): recorded so.
     const retriedAlready = failure ? failureRetryArmed.has(sessionId) : false;

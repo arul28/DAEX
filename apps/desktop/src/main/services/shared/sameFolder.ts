@@ -32,6 +32,32 @@ export function sameFolder(
 }
 
 /**
+ * The first entry whose folder is `folder` by {@link sameFolder}'s rule. Every
+ * entry is compared as spelled before any real path is read, and `folder`'s own
+ * is read once, so a hit costs no disk and a miss one `realpath` per entry.
+ */
+export function findSameFolder<T>(
+  entries: readonly T[],
+  rootPathOf: (entry: T) => string | null | undefined,
+  folder: string,
+  platform: NodeJS.Platform = process.platform,
+): T | null {
+  const wanted = path.resolve(folder);
+  const resolvedRoot = (entry: T): string | null => {
+    const root = rootPathOf(entry);
+    return root ? path.resolve(root) : null;
+  };
+  const spelled = entries.find((entry) => pathsEqual(resolvedRoot(entry), wanted, platform));
+  if (spelled !== undefined) return spelled;
+  const realWanted = entries.length > 0 ? realPathOrNull(wanted) : null;
+  if (realWanted == null) return null;
+  return entries.find((entry) => {
+    const root = resolvedRoot(entry);
+    return root != null && pathsEqual(realPathOrNull(root), realWanted, platform);
+  }) ?? null;
+}
+
+/**
  * Whether `candidate` sits directly inside `parent` (one level down), with
  * both compared by {@link sameFolder}. `parent` itself is not its own child.
  */

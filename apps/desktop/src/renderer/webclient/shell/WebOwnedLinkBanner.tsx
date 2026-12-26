@@ -44,7 +44,7 @@ export function WebOwnedLinkBanner(): null {
         variant: "secondary",
         onClick: () => {
           workspace?.dismissOwnedLink?.();
-          navigateMountedApp(settingsRouteFor("account.computers"));
+          navigateMountedApp(settingsRouteFor("machines.list"));
         },
       });
     }

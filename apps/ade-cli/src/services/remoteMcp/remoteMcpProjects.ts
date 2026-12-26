@@ -2,10 +2,18 @@ import os from "node:os";
 import path from "node:path";
 import { isInsideTempFolder } from "../../../../desktop/src/main/services/shared/pathCompare";
 import type { AccountProjectView } from "../../../../desktop/src/shared/accountProject";
+import { canonicalCloneUrl, parseCodeHostRemote } from "../../../../desktop/src/shared/codeHost";
 import { samePathOnPlatform } from "../../../../desktop/src/shared/pathContainment";
-import { isLocalProjectId, parseAccountProjectSelector, recordMatchesAccountProject, resolveAccountProject } from "../projects/accountProjectSelector";
+import { isLocalProjectId, parseAccountProjectSelector, recordMatchesAccountProject, remoteProjectOrigin, resolveAccountProject } from "../projects/accountProjectSelector";
 import { readProjectFolderStates, type ProjectFolderState } from "../projects/projectFolderPresence";
 import type { RemoteMcpMachineRouter, RemoteMcpRosterMachine, RemoteMcpToolResult } from "./remoteMcpForward";
+
+/** A portable, credential-free project selector for a machine before its first sync. */
+export function mcpCloneUrl(requested: string, catalog: Readonly<Record<string, AccountProjectView>> | null): string | null {
+  const url = remoteProjectOrigin(requested, Object.values(catalog ?? {})) ?? requested;
+  const ref = parseCodeHostRemote(url);
+  return ref && (ref.kind === "daex" || ref.kind === "github") ? canonicalCloneUrl(ref) : null;
+}
 
 /** A project registered on this computer, as ADE MCP sees it. */
 export type RemoteMcpProject = {
@@ -107,7 +115,7 @@ export function accountCopiesIn(catalog: Readonly<Record<string, AccountProjectV
     return owners.length === 1 ? found(owners[0]!, owners[0]!.copies.filter(matches), false) : null;
   }
   const lower = wanted.toLowerCase();
-  const named = live.filter((project) => project.name.toLowerCase() === lower
+  const named = live.filter((project) => project.name.toLowerCase() === lower || project.displayName?.toLowerCase() === lower
     || project.copies.some((copy) => folderName(copy.rootPath).toLowerCase() === lower));
   return named.length === 1 ? found(named[0]!, named[0]!.copies, true) : null;
 }
@@ -237,13 +245,20 @@ export function createRemoteMcpProjects(deps: {
         }
         return {
           error: `${resolvedAccount.name} has no copy on ${deps.machineName()}. `
-            + "Run on a machine that has one, or add one here with projects_clone.",
+            + "Run on a machine that has one, or use projects_clone here.",
           notHere: true,
         };
       }
       if (selector.kind === "id") {
         return { error: `The DAEX account has no project ${wanted}, or ${deps.machineName()} has not read the account's projects yet.`, notHere: true };
       }
+    }
+    const url = mcpCloneUrl(wanted, deps.accountProjects?.() ?? null);
+    if (url) {
+      const key = parseCodeHostRemote(url)?.repoKey;
+      const copies = usable.filter((p) => parseCodeHostRemote(p.gitOriginUrl)?.repoKey === key);
+      if (copies.length === 1) return found(copies[0]!);
+      if (copies.length > 1) return { error: "More than one checkout matches. Pass a local project id or path." };
     }
     const known = usable.map((project) => project.displayName).join(", ") || "none";
     return { error: `No project "${wanted}" on this machine. Projects: ${known}. A new repository can be added with projects_clone.`, notHere: true };

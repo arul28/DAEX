@@ -110,6 +110,14 @@ export type FilesGitStatusEvent = {
 
 export type FilePreviewKind = "text" | "image" | "binary";
 
+/**
+ * How `FileContent.content` was decoded when the file is not UTF-8: UTF-16 by
+ * its byte-order mark, legacy single-byte text as Windows-1252, or mostly-UTF-8
+ * bytes with a few damaged ones. Writing such content back as UTF-8 would
+ * change bytes nobody edited, so editors keep it read-only.
+ */
+export type FileTextDecoding = "utf-16le" | "utf-16be" | "windows-1252" | "utf-8-lossy";
+
 export type FileContent = {
   content: string;
   encoding: "utf-8" | "base64";
@@ -129,6 +137,20 @@ export type FileContent = {
   rangeStart?: number;
   rangeEnd?: number;
   nextOffset?: number | null;
+  /** Set when the file is not UTF-8 text; see `FileTextDecoding`. */
+  textDecoding?: FileTextDecoding;
+  /**
+   * When the file was last written (ms since epoch), so a re-read can tell an
+   * unchanged file from one rewritten at the same size even when `content`
+   * does not hold the whole file.
+   */
+  modifiedAtMs?: number;
+  /**
+   * Answers `compressPngForInline`. Set: `content` is a JPEG copy of this PNG,
+   * at its pixel size, and `size` is still the file's own. Null: a copy would
+   * not help, so `content` is the file.
+   */
+  jpegCopyOf?: { mimeType: string; width: number; height: number } | null;
 };
 
 export type FilesReadFileRangeArgs = {
@@ -184,6 +206,8 @@ export type FilesGitBlameResult = {
 };
 
 export type FilesReadFileArgs = {
+  /** Supersede an interrupted save before inspecting its outcome. */
+  editorSave?: EditorSaveOrder;
   workspaceId: string;
   path: string; // relative to workspace root
   /**
@@ -197,6 +221,12 @@ export type FilesReadFileArgs = {
    * (`MAX_INLINE_PICTURE_BYTES`); a lane-sharing guest's read keeps 1 MB.
    */
   maxImageBytes?: number;
+  /**
+   * Send a PNG of 200 KB to 16 MB as a JPEG copy at its own pixel size when
+   * that is clearly smaller, or the only way under `maxImageBytes`. Off for a
+   * lane-sharing guest's read.
+   */
+  compressPngForInline?: boolean;
 };
 
 export type FilesOpenExternalPathArgs = {
@@ -214,6 +244,13 @@ export type FilesOpenExternalPathResult = {
 export type FilesBeginLocalSaveArgs = {
   defaultFileName: string;
   title?: string;
+  /**
+   * Copy the file instead of saving it: no dialog opens, the bytes go to a
+   * private temporary file, and finishing puts that file on this computer's
+   * clipboard. Finishing rejects when it could not, or when a newer copy
+   * already did.
+   */
+  clipboard?: boolean;
 };
 
 export type FilesBeginLocalSaveResult =
@@ -228,6 +265,8 @@ export type FilesWriteLocalSaveChunkArgs = {
 
 export type FilesFinishLocalSaveArgs = {
   saveId: string;
+  /** A copy can start before its name is known. Ignored for a native Save As. */
+  clipboardFileName?: string;
 };
 
 export type FilesFinishLocalSaveResult = {
@@ -243,15 +282,28 @@ export type FilesRevealLocalPathArgs = {
   path: string;
 };
 
+export type EditorSaveOrder = { id: string; sequence: number };
+
 export type FilesWriteTextArgs = {
+  /** Same id across one interrupted save and its retries. */
+  editorSave?: EditorSaveOrder;
   workspaceId: string;
   path: string; // relative to workspace root
+} & ({
   text: string;
+  retry?: never;
   /** `base64`: `text` holds the file's bytes. Default utf8. */
   encoding?: "utf8" | "base64";
   /** Write this chunk at this byte. It must equal the file's current size, so a chunk sent twice can't corrupt it. Default 0: replace the file. */
   offset?: number;
-};
+} | {
+  /** A reconnect must fail closed on an older host. No top-level text for
+   * it to accidentally interpret as an unconditional save. */
+  retry: { expectedText: string; text: string };
+  text?: never;
+  offset?: never;
+  encoding?: never;
+});
 
 export type FilesWriteReceipt = { path: string; bytes: number; sha256: string };
 

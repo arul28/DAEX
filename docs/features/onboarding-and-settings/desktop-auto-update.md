@@ -1,7 +1,8 @@
 # Desktop auto-update
 
 Packaged builds check for, download, and install updates automatically when
-idle by default (per-machine, opt-out in Settings › General). One
+idle by default (one account-wide choice on the first page of Settings; see
+[Automatic installation](#automatic-installation)). One
 `quitAndInstall()` path serves the top-bar control, the restart banner,
 Settings, `daex update` (through the brain's "Update & restart"), remote
 "Update & restart", idle auto-apply and install-on-quit. `daex update status`
@@ -27,8 +28,8 @@ Paths are relative to `apps/desktop/src/` unless they start with `apps/`.
   (`~/.ade/update-policy.json`).
 - `crashReferee.ts`, `externalCrashRescue.ts`, `desktopCrashReferee.ts`,
   `effectiveAppVersion.ts`, `layerTelemetry.ts`, `main/bootShimEntry.ts`,
-  `apps/desktop/electron.cjs`, `apps/desktop/src/shared/layerSigningKeys.ts`,
-  `apps/desktop/src/main/services/shared/layers/` (`layerVerifier.ts`,
+  `apps/desktop/electron.cjs`,
+  `apps/desktop/src/main/services/shared/layers/` (`layerSigningKeys.ts`, `layerVerifier.ts`,
   `layerStore.ts`, `bootShim.ts`, `execStub.ts`, `activeLayers.ts`),
   `apps/ade-cli/src/brainStubEntry.ts`, `apps/ade-cli/src/layerExecEntry.ts`,
   and the small modules the boot shim imports in place of broad ones
@@ -55,6 +56,9 @@ Paths are relative to `apps/desktop/src/` unless they start with `apps/`.
   origin, verified in-memory layer reader hook (`__daexBoot`), automatic
   one-time `file://` → `daex-ui://app/` storage migration, and the
   `daex:layer-healthy` renderer mount health ping.
+- `shared/updateInstallTiming.ts`, `accountInstallTiming.ts`,
+  `updateWaitingReport.ts`: when a downloaded update installs, on the account and
+  on this computer, and what it waits for.
 - `trueIdleGate.ts`, `apps/ade-cli/src/services/runtime/brainQuietAutoUpdater.ts`:
   awake true-idle gating and closed-app always-on Brain quiet auto-updates.
 - `apps/desktop/src/main/services/shared/layers/` (`shellCompatFile.ts`,
@@ -63,6 +67,7 @@ Paths are relative to `apps/desktop/src/` unless they start with `apps/`.
   `renderer/components/app/updateRestartAction.ts`: macOS fast signed-layer
   updates (Wave 3) — built-in `shell-compat.json`, `zstd` dictionary delta
   patches, the six local gates, staging, apply paths and the one-button UX.
+  A layer download fails after 60 s without a byte, or after 5 minutes in all.
 - `updateTransaction.ts`, `runtimeRestartVerification.ts`: the post-update
   transaction (including `verifyRegisteredDatabasesHealth`).
 - `installOnQuit.ts`, `windowsInstallProgress.ts`, `remoteUpdateInstall.ts`,
@@ -73,7 +78,7 @@ Paths are relative to `apps/desktop/src/` unless they start with `apps/`.
 - `shared/updateVersions.ts`: the one version comparator
   (`compareUpdateVersions`) and `isWindowsSelfInstallBlocked`.
 - `app/useAutoUpdateSnapshot.ts`, `app/AutoUpdateControl.tsx`,
-  `app/AutoUpdateBanner.tsx`, `settings/AutoUpdatesSection.tsx`: the UI.
+  `app/AutoUpdateBanner.tsx`, `settings/general/UpdatesRows.tsx`: the UI.
 - `apps/ade-cli/src/commands/brainUpdate.ts`, `macDesktopUpdate.ts`,
   `windowsDesktopRescue.ts`: `daex brain update`, which also updates an
   installed desktop app.
@@ -216,7 +221,7 @@ Beta is an update track of the normal install, not a separate app: same
 
 - **A build's track comes from its version**: `X.Y.Z-beta.N` is Beta
   (`shared/updateTrack.ts`).
-- **One account-wide choice when signed in**: Settings › General shows one
+- **One account-wide choice when signed in**: the first page of Settings shows one
   account-wide Beta / Stable switch backed by `PUT /updates/track` on the
   account directory (`apps/account-directory/src/updates/`). Every signed-in
   computer (Desktop, headless Brain, CLI) syncs the canonical track from
@@ -225,7 +230,8 @@ Beta is an update track of the normal install, not a separate app: same
   catch up to the persistent disk). `daex update track [stable|beta]` on any
   signed-in computer sets that same account choice. When signed out, Settings
   and `daex update track [stable|beta]` manage `~/.ade/update-track.json` on
-  this computer only.
+  this computer only. When a downloaded update installs is a second account
+  choice that travels the same way ([Automatic installation](#automatic-installation)).
 - **Traffic Cop feed and instant kill switch**: packaged builds and CLI
   updaters query `/updates/feed/:track/:filename` (with Bearer auth when signed
   in, omitted when signed out; `Authorization` is strictly cleared before
@@ -270,7 +276,7 @@ Beta is an update track of the normal install, not a separate app: same
   calm status note until Stable catches up.
 - **Database copies**: before a new version first opens a database, DAEX copies
   it to `<db>.pre-<version>-from-<previous>.bak` (SQLite online backup; Scouts
-  database included). Settings › Advanced › Database copies lists them.
+  database included). Settings › Repair & reset › Database copies lists them.
 - **Locked front-door shell, permanent Brain stub, and signed-layer SDK core**
   (production Ed25519 SPKI public keys `active-2026-12` and `next-2026-12` are
   baked into `layerSigningKeys.ts` with `LAYER_BAKED_FLOOR = 0`; fast layers
@@ -356,11 +362,17 @@ Beta is an update track of the normal install, not a separate app: same
   - **Wire contract** (shared with the Traffic Cop and CI layer builder):
     `GET /updates/manifest?appId&platform&track&currentVersion&shellVersion[&layerId]`
     answers `{ version, layerOffer }` (signed-in only, on `darwin` or
-    `win32`: a named ring's own pin such as `founder` / `friends`, or on
-    `beta` the `default` pin, so every signed-in Beta account gets fast layers
-    once the owner offers them there. Stable `default` stays full-update only
-    until Stable graduates; signed-out callers, halts, and revocations always
-    get `null`. A signed-out machine never asks: it cannot send the health
+    `win32`: a named ring's own pin such as `founder` / `friends`, or the
+    track's `default` pin, served only to the track's `layerRolloutPercent`
+    share of signed-in accounts (`update_rollout_policies.layer_rollout_percent`;
+    default 100 on beta, 0 on stable). An account's place is a stable SHA-256
+    bucket of `<appId>:<track>:layer-rollout:<userId>` (0..99, served when
+    `bucket < percent`), so raising Stable `10 -> 25 -> 50 -> 100` only adds
+    accounts and `0` turns default-ring fast layers off at once
+    (`rollout-rings.mjs policy --track stable --layer-percent N`). Publishing a
+    Stable release (undraft) runs `release-sync-rings.yml`
+    (`sync-auto-ring stable default <V>`, a no-op unless a pin is marked
+    auto). Signed-out callers, halts, and revocations always get `null`. A signed-out machine never asks: it cannot send the health
     check-ins the auto-brake reads, so it keeps full updates). `layerOffer` is UNSIGNED: `{ schema: 1,
     kind: "renderer_only" | "desktop_and_brain" | "brain_only", version, seq,
     releaseUrl, signatureUrl, layerId?, downloadBytes? }`. The client fetches
@@ -447,8 +459,8 @@ Beta is an update track of the normal install, not a separate app: same
     run. No compatible offer falls back to the full closed-app update.
   - **2-gear UX**: Gear 1 (True Idle) uses a 5 s cancelable countdown for a
     fast layer and installs with `automatic: true` (quiet "Updated to" pill).
-    Gear 2 is one button, the same in the top bar and Settings › General's
-    hero card (label from `updateRestartAction.ts`), never a dimmed "Waits
+    Gear 2 is one button, the same in the top bar and the Updates rows of
+    Settings (label from `updateRestartAction.ts`), never a dimmed "Waits
     for…" button beside a second one. Nothing polls in the background; the
     click reads what is running. `Reload to update` (renderer-only) reloads on
     the click while chats, terminals and the Brain keep running; with unsaved
@@ -474,7 +486,7 @@ Beta is an update track of the normal install, not a separate app: same
     follows the layer's path (`via` in `updateRestartAction`): a
     renderer-only switch reloads on the click, a fast-layer switch always
     opens the dialog. The top banner never shows for a fast layer.
-    Settings › General shows one status line when a layer runs, for example
+    Settings › Your computers › a computer shows one status line when a layer runs, for example
     `1.2.145-beta.1 · fast update · 3h ago`; the time is when the layer was
     applied (`activated` in the layer store's `state.json`, recorded by
     `activate`), not when it was staged. No new setting.
@@ -529,7 +541,7 @@ Beta is an update track of the normal install, not a separate app: same
   heartbeat reports `runningVersion`; DAEX Cloud `/booted` reports `dbHealthy`,
   `dbCompatLevel` and `dbHealthError`.
 - **Canary-first "Update all".** Updating two or more other machines at once
-  (Settings › General "Update all N", Every machine, or two or more ticked in
+  (Settings › Your computers "Update all N", or two or more ticked in
   this computer's install dialog) no longer sends them all together
   (`apps/desktop/src/renderer/components/remoteTargets/canaryFleetUpdate.ts`,
   wired in `machineUpdates.ts`). One machine goes first: the lowest-impact one
@@ -847,6 +859,12 @@ as "Installed" once it is `ready` or `parked`.
 
 ## Applying an update is one transaction
 
+After three seconds on the desktop startup screen, a single line names the
+current step. Restoring several projects shows the current project number.
+Longer waits show elapsed time from eight seconds, without an estimated finish
+time. The splash subscribes to launch events only while waiting for the first
+window session. It never waits for a progress report to open the workspace.
+
 Replacing the app bundle does not restart the background service, so the
 relaunch after an update runs one transaction: `swap` → `service` → `restart`
 → `health` (`runUpdateTransaction`, `updateTransaction.ts`; pure, dependencies
@@ -871,7 +889,17 @@ next launch runs it again.
   an update…". The window expires after `LOCAL_RUNTIME_UPDATE_WINDOW_MAX_MS`
   (2 minutes).
 - **That launch waits for the transaction** (up to 30 s) before opening
-  projects, since the pool refuses them meanwhile.
+  projects, since the pool refuses them meanwhile. The splash ends after 20 s;
+  what is not open by then belongs to the windows. Each opens its own front tab
+  (a folder the launch was asked for goes in front of the saved tabs), shows
+  "Finishing the update" while the pool refuses it, and opens it when the
+  service answers. No other project stands in for the front tab, Home or a
+  remote project, and quitting meanwhile keeps the front tab saved. A file,
+  folder or project link that arrives meanwhile waits until the transaction is
+  done or the pool stops refusing (2 minutes from the last restart attempt). A
+  New Tab opened during the wait stays in front, and a tab closed during it
+  stays closed. Such a refused open is logged as
+  `project.open.refused_during_update`, not as a failure.
 - **A service that is starting gets time.** When the reinstall leaves the
   service `starting`, the restart step re-checks for up to 30 s while nothing
   answers, before it restarts anything.
@@ -901,9 +929,45 @@ writes the `accepted_update` stop intent and saves its work
 
 ## Automatic installation
 
-`AutoUpdatePreferences` (Settings › General, saved in `ade-state.json`):
-`automaticInstall` (default `true`, per-machine) and `onlyWhenIdle` (default
-`true`). A one-time migration (`autoUpdateDefaultOnMigratedV1` in
+One choice, `UpdateInstallTiming` (`shared/updateInstallTiming.ts`), says when a
+downloaded update installs:
+
+| Value | In Settings | What happens |
+| --- | --- | --- |
+| `when-idle` (default) | When my agents are done | Waits until nothing runs and nobody uses the computer |
+| `when-ready` | As soon as it's ready | Starts the countdown without an idle period; running agents still hold it |
+| `manual` | I'll do it | Nothing installs by itself |
+
+- **It follows the account.** `PUT /updates/install-timing` saves it in
+  `account_update_install_timing`, and `GET /updates/policy` returns it as
+  `installTiming` (null until the person picks one). It has its own table
+  because a row in `account_update_tracks` means the person picked a track.
+  The desktop (`adoptAccountInstallTiming`) and the brain
+  (`brainQuietAutoUpdater.ts`) write a non-null answer to this computer's own
+  settings, so an offline computer keeps the last one it read. With null, a
+  signed-out person or a server from before the field, each computer keeps its
+  own choice. If the account can't be reached, a pick fails and changes nothing.
+- **On disk it is still two switches**, `automaticInstall` and `onlyWhenIdle`,
+  in `<ADE home>/machine-app-settings.json` and in `ade-state.json`, because
+  older builds and the brain read those. `installTimingFromSwitches` and
+  `switchesFromInstallTiming` are the only mappers.
+- **The go-back pause stays on its computer.** It sets `automaticInstall` to
+  false there and leaves the choice alone. An account answer does not end it; a
+  newer version or a pick made on that computer does.
+- **A window-only update (`layer_renderer_only`) does not wait for agents**: it
+  stops none. It still waits for unsaved edits, dictation, a recording and two
+  minutes without input in the app.
+- **Why an update waits** is `AutoUpdateSnapshot.waitingFor`: a kind and
+  sometimes a count, never a name or a path. The checks that decide the install
+  fill it, so it needs no poll of its own. The app also writes it to
+  `<ADE home>/runtime/update-waiting.json` (`updateWaitingReport.ts`). The brain
+  sends it to other computers as `updateReadyVersion` and `updateWaitingFor` in
+  `runtimeInfo` and `ping`, only while that app runs. A brain with no app open
+  sends neither.
+- **By name**: `daex settings set updates.install <value>`. The older names
+  `general.auto-updates` and `general.auto-updates.idle` still work.
+
+A one-time migration (`autoUpdateDefaultOnMigratedV1` in
 `ade-state.json`) upgrades existing machines from the legacy `false` default on
 launch while respecting an active `wentBackFrom` rollback pause (keeping
 `automaticInstall: false` and setting `pausedAutomaticInstall: true` so a newer
@@ -916,9 +980,9 @@ only with the desktop closed and never on DAEX Cloud, dev or manual-install buil
 A box with no desktop data folder (or no file yet) has the default, on; an
 unreadable or corrupt file counts as off.
 
-- With idle-only on, the service polls `RuntimeActivitySummary` and starts the
+- With `when-idle`, the service polls `RuntimeActivitySummary` and starts the
   `autoApplyPending` countdown after a continuous idle grace period; activity
-  clears it. Without idle-only, a ready update starts the countdown at once.
+  clears it.
 - The toast "DAEX will update in Ns" offers **Cancel**, which sets
   `autoApplySuppressedUntil`.
 - `ADE_DISABLE_AUTO_UPDATE_APPLY=1` is the kill switch; dev launches and
@@ -931,10 +995,20 @@ unreadable or corrupt file counts as off.
   `remoteMachineModel.ts` — immediately for `automaticInstall === false` /
   `manual_download` / older hosts / blocked installs / compatibility warnings,
   or once >1 release behind for auto-updating hosts, excluding self-updating
-  cloud boxes and actively updating hosts) surface quietly in Settings › General
-  (`Needs attention`), the top-bar `Connections` indicator + popover (`Manual
-  updates` hint), and Settings › General › `Every machine` (`Manual updates`
-  tag).
+  cloud boxes and actively updating hosts) show at the top of Settings
+  (`Needs attention`), in the top-bar `Connections` indicator + popover (`Manual
+  updates` hint), and on the computer's row in Settings › Your computers.
+- **Which version a desktop call site reads**: `app.getVersion()` is the shell
+  binary on disk, and a fast layer never changes it. Desktop code wraps every
+  read (`effectiveAppVersion.ts`). `effectiveAppVersion(app.getVersion())` is
+  the version that runs: `app.getInfo`, the latest-release and track checks,
+  the version written to databases, chats, terminals, sync, DAEX Cloud and
+  issue reports. It also follows a renderer-only layer that was swapped in
+  without a relaunch. `shellAppVersion(app.getVersion())` is the installed
+  binary: `desktop-app.json`, `shell-compat.json`, the rescue archives, the
+  Windows and AppImage installers, the bundled runtime binaries and the bundle
+  ownership check. `check-repo-invariants.mjs` refuses a bare read outside
+  `bootShimEntry.ts`.
 - **Reported app version after a fast layer**: the brain reports the version
   the installed app runs, not only the shell binary's version
   (`readInstalledDesktopAppEffective` in `nativeHelperPaths.ts`). It is used
@@ -978,4 +1052,6 @@ scheduled wake, and Desktop window closed), keeping strictly one Brain running.
   tabs) while keeping `localRoots` / `activeLocalRoot` populated for legacy
   downgrade compatibility. `restoreUpdateWorkspaceOnLaunch` restores all
   windows and tabs identically on macOS and Windows, and falls back gracefully
-  on legacy `localRoots`-only snapshots.
+  on legacy `localRoots`-only snapshots. The tab that was in front stays in front,
+  also when its folder is missing or can't open: its window says why, and no
+  other project takes its place.

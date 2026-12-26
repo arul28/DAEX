@@ -12,6 +12,7 @@ import {
   invalidateExecutableLookupCache,
   refreshWindowsPersistedPathDirs,
   setPathEnvValue,
+  warmExecutableDirCacheAsync,
 } from "./cliExecutableResolver";
 import { getLocalProviderDefaultEndpoint, type LocalProviderFamily } from "../../../shared/modelRegistry";
 import { providerSelfUpdateEnv } from "../../../shared/pinnedToolSpawnEnv";
@@ -1420,6 +1421,7 @@ export async function detectCliAuthStatuses(options?: { force?: boolean; skipAut
   // Cached for 30 s, so a non-forced pass usually costs nothing. Provider CLIs
   // themselves are never looked up on the PATH: ADE runs its own copies.
   await refreshWindowsPersistedPathDirs({ force: options?.force === true });
+  await warmExecutableDirCacheAsync();
   // The login-shell PATH read starts a shell and blocks until it answers, so
   // a status read never pays for it; only a check that spawns the CLIs does.
   if ((options?.force && !skipAuthProbe) || process.platform === "win32") {
@@ -1428,27 +1430,53 @@ export async function detectCliAuthStatuses(options?: { force?: boolean; skipAut
 
   const cliChecks: CliName[] = ["claude", "codex", "cursor", "droid", "copilot", ...ACP_CLI_NAMES];
 
-  // Probe all CLIs in parallel
-  const statuses = await Promise.all(
-    cliChecks.map(async (cli): Promise<CliAuthStatus> => {
-      const pinned = pinnedCliCommand(cli);
-      const tool = pinnedToolForProvider(cli);
-      const presence = tool
-        ? pinnedToolPresence(tool.tool, tool.label, pinned?.command ?? null)
-        : { installed: pinned !== null, path: pinned?.command ?? null, state: "ready" as const, blocker: null, fetchAllowed: false };
-      const installed = pinned !== null;
-      const path = presence.path;
-      const pinnedDownloadPending = !installed && Boolean(tool) && (
-        presence.state === "downloading" || (presence.state === "missing" && presence.fetchAllowed)
-      );
-      const base = {
+  // Resolve each CLI's synchronous binary/presence check with an event-loop
+  // yield between CLIs so cold manifest/fs lookups never stall Brain RPCs,
+  // then run all async credential probes in parallel.
+  const resolvedChecks: Array<{
+    cli: CliName;
+    pinned: ReturnType<typeof pinnedCliCommand>;
+    pinnedDownloadPending: boolean;
+    base: {
+      cli: CliName;
+      installed: boolean;
+      path: string | null;
+      pinnedState: ReturnType<typeof pinnedToolPresence>["state"];
+      pinnedBlocker: string | null;
+      pinnedDownloadPending?: boolean;
+    };
+  }> = [];
+  for (let index = 0; index < cliChecks.length; index += 1) {
+    if (index > 0) await new Promise<void>((resolve) => setImmediate(resolve));
+    const cli = cliChecks[index]!;
+    const pinned = pinnedCliCommand(cli);
+    const tool = pinnedToolForProvider(cli);
+    const presence = tool
+      ? pinnedToolPresence(tool.tool, tool.label, pinned?.command ?? null)
+      : { installed: pinned !== null, path: pinned?.command ?? null, state: "ready" as const, blocker: null, fetchAllowed: false };
+    const installed = pinned !== null;
+    const path = presence.path;
+    const pinnedDownloadPending = !installed && Boolean(tool) && (
+      presence.state === "downloading" || (presence.state === "missing" && presence.fetchAllowed)
+    );
+    resolvedChecks.push({
+      cli,
+      pinned,
+      pinnedDownloadPending,
+      base: {
         cli,
         installed,
         path,
         pinnedState: presence.state,
         pinnedBlocker: presence.blocker,
         ...(pinnedDownloadPending ? { pinnedDownloadPending } : {}),
-      };
+      },
+    });
+  }
+
+  // Probe all CLIs in parallel
+  const statuses = await Promise.all(
+    resolvedChecks.map(async ({ cli, pinned, pinnedDownloadPending, base }): Promise<CliAuthStatus> => {
       // Disk-only sign-ins are read whether or not ADE's copy is here yet, so
       // a signed-in provider reads "downloading", not "not signed in". Copilot
       // chats run on ADE's runtime, so a sign-in counts with no CLI at all.
@@ -1675,8 +1703,8 @@ export type CliSignInLiveCheck = {
 };
 
 /**
- * Droid's own sign-in check, `droid doctor --checks auth --json` (1.0.0 and
- * 1.23.0): it loads the saved login, tries Factory's token refresh and asks
+ * Droid's own sign-in check, `droid doctor --checks auth --json` (1.0.0 to
+ * 1.42.0): it loads the saved login, tries Factory's token refresh and asks
  * Factory who it is. No model call, and it writes no credential (measured on
  * a dead login, 2026-11-28: about 0.5 s, `auth.v2.file` untouched). It needs
  * the network, so the one-provider check and a sign-in run it, and a status

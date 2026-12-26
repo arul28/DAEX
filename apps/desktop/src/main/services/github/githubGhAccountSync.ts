@@ -964,8 +964,7 @@ export type GithubGhAccountSync = ReturnType<typeof createGithubGhAccountSync>;
 
 /**
  * Which stored GitHub credentials came from the ADE account, for the status.
- * Shared by the desktop service and its headless twin so the two report the
- * same thing. Neither read throws: each swallows a store failure as "no".
+ * Neither read throws: each swallows a store failure as "no".
  */
 export function readGithubAccountCredentialState(
   pat: { isFromAccount(): boolean; state?: () => { patFromAccount: boolean; patOffHere: boolean; patAvailableInAccount: boolean; isCloudComputer: boolean } },

@@ -26,6 +26,8 @@ const SUBCOMMANDS = [
   "flow",
   "tests",
   "proof",
+  "scene",
+  "secrets",
   "apple",
   "expo",
   "android",

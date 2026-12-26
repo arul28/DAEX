@@ -593,6 +593,30 @@ describe("runProviderTask", () => {
     expect(launchArgvContainsRun(argv, ["-c", "mcp_servers.repo_tools.enabled=false"])).toBe(backgroundUtility);
   });
 
+  // Codex 0.180 gives an unnamed run's approvals to its AI reviewer, with nobody watching.
+  it.each([
+    ["names the person as the approver", "", true],
+    ["leaves the reviewer the person's own config names", 'approvals_reviewer = "auto_review"\n', false],
+  ])("a Codex run that may edit %s", async (_label, config, named) => {
+    spawnMock.mockImplementationOnce(() => createMockProcess());
+    const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-codex-reviewer-"));
+    fs.writeFileSync(path.join(codexHome, "config.toml"), config);
+    try {
+      await runProviderTask({
+        cwd: process.cwd(),
+        descriptor: { family: "openai", isCliWrapped: true, providerModelId: "gpt-6-luna" } as any,
+        prompt: "Fix it.",
+        feature: "unit-test",
+        permissionMode: "edit",
+        accountEnv: { CODEX_HOME: codexHome },
+        projectConfig: {} as any,
+      });
+    } finally {
+      fs.rmSync(codexHome, { recursive: true, force: true });
+    }
+    expect(launchArgvContainsRun(spawnMock.mock.calls[0]![1], ["-c", "approvals_reviewer=user"])).toBe(named);
+  });
+
   it("runs Copilot metadata prompts on a tool-less SDK utility session and releases the worker", async () => {
     copilotUtilityMock.mockResolvedValueOnce({ data: { content: '{"chatTitle":"Copilot title"}' } });
     const descriptor = {
@@ -711,7 +735,9 @@ describe("runProviderTask", () => {
     // One argv on POSIX, one folded `cmd.exe /c` line on Windows (`launchArgvContains`).
     const containsAll = (argv: unknown, values: string[]) => values.every((value) => launchArgvContains(argv, value));
     expect(containsAll(launched[0], ["--safe-mode", "--output-format", "text", "--model", "qwen3-coder-plus"])).toBe(true);
-    expect(containsAll(launched[1], ["--model", "kimi-code/kimi-for-coding", "--agent-file", "--output-format", "text", "--prompt"])).toBe(true);
+    expect(containsAll(launched[1], ["--model", "kimi-code/kimi-for-coding", "--agent-file", "--output-format", "text"])).toBe(true);
+    // Kimi 2.11 reads a separate prompt that starts with a dash as a flag.
+    expect(String(launched[1])).toContain("--prompt=");
     expect(launchArgvValueAfter(launched[1], "--agent-file")).toMatch(/ade-kimi-task-/);
     expect(launchArgvContains(launched[1], "--plan")).toBe(false);
     expect(containsAll(launched[2], ["--permission-mode", "plan", "--model", "grok-4.6", "--json-schema"])).toBe(true);

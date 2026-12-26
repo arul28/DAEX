@@ -9,7 +9,11 @@ import {
   resolveTrackManifestWithTrafficCopFallback,
   type TrafficCopAuthContext,
 } from "../../../shared/trafficCopClient";
-import { captureError } from "../../../shared/sentry/capture";
+import {
+  classifyRemoteUpdateTransportFailure,
+  describeFetchTransportFailure,
+} from "../../../shared/fetchTransportFailure";
+import { captureError, sendSentryLog } from "../../../shared/sentry/capture";
 import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
 import type { TrackSwitchCheckResult } from "../../../shared/types";
 import { DB_COMPAT_LEVEL, LEGACY_DB_COMPAT_LEVEL } from "../../../shared/releaseCompat";
@@ -66,11 +70,21 @@ export async function checkTrackSwitch(args: {
           target,
           error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 300),
         });
-        captureError(error, {
-          level: "warning",
-          tags: { area: "auto_update", step: "track_switch_traffic_cop_fallback" },
-          fingerprint: ["auto_update", "track_switch_traffic_cop_fallback"],
-        });
+        const transportKind = classifyRemoteUpdateTransportFailure(error, args.deps?.trafficCopBaseUrl);
+        if (transportKind) {
+          sendSentryLog("warn", "auto_update.remote_transport_failure", {
+            area: "auto_update",
+            step: "track_switch_traffic_cop_fallback",
+            kind: transportKind,
+            code: describeFetchTransportFailure(error) ?? transportKind,
+          });
+        } else {
+          captureError(error, {
+            level: "warning",
+            tags: { area: "auto_update", step: "track_switch_traffic_cop_fallback" },
+            fingerprint: ["auto_update", "track_switch_traffic_cop_fallback"],
+          });
+        }
       },
     });
     if (resolved.kind === "revoked") {

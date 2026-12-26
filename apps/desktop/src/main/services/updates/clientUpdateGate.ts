@@ -93,8 +93,8 @@ export function createClientUpdateGateService(args: {
   platform: NodeJS.Platform;
   arch: string;
   autoUpdate: AutoUpdateSource;
-  /** The account server's base URL; throws or returns "" when none is configured. */
-  directoryBaseUrl: () => string;
+  /** The account server's base URL; throws or returns nothing when none is configured. */
+  directoryBaseUrl: () => string | null;
   /** Optional signed-in account auth context so `/client/minimum` clamps to this account's ring. */
   getAuthContext?: () => Promise<TrafficCopAuthContext | null>;
   logger: GateLogger;
@@ -113,7 +113,7 @@ export function createClientUpdateGateService(args: {
     fetchBody: async () => {
       let base = "";
       try {
-        base = args.directoryBaseUrl();
+        base = args.directoryBaseUrl() ?? "";
       } catch {
         base = "";
       }

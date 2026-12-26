@@ -216,7 +216,7 @@ export async function cloudGitPreflight(
       return {
         ok: true,
         via: "unknown",
-        warning: `${name} isn't public on GitHub, and ${BRAND.NAME} couldn't read your account's GitHub sign-in on this computer. The new computer reads it itself; if no sign-in follows your account, its clone fails until GitHub is connected in Settings › GitHub.`,
+        warning: `${name} isn't public on GitHub, and ${BRAND.NAME} couldn't read your account's GitHub sign-in on this computer. The new computer reads it itself; if no sign-in follows your account, its clone fails until GitHub is connected in Settings › Integrations › GitHub.`,
       };
     }
     return {
@@ -228,6 +228,6 @@ export async function cloudGitPreflight(
   return {
     ok: true,
     via: "unknown",
-    warning: `${BRAND.NAME} couldn't reach GitHub to check ${repo.owner}/${repo.repo}. If it is private, the new computer can't clone it until GitHub is connected in Settings › GitHub.`,
+    warning: `${BRAND.NAME} couldn't reach GitHub to check ${repo.owner}/${repo.repo}. If it is private, the new computer can't clone it until GitHub is connected in Settings › Integrations › GitHub.`,
   };
 }

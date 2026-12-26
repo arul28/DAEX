@@ -79,9 +79,10 @@
   transition: border-color 140ms ease, box-shadow 140ms ease, background 140ms ease;
 }
 
-.ade-asc-flow[data-variant="card"] .ade-asc-input {
-  background: rgba(0, 0, 0, 0.28);
-  border-color: color-mix(in srgb, var(--color-fg) 12%, transparent);
+/* In the chat card: that card's own field and button colors (`promptCard.css`). */
+:is(.ade-asc-flow, .ade-asc-p8)[data-variant="card"] .ade-asc-input {
+  background: var(--pc-field);
+  border-color: var(--pc-line);
 }
 
 .ade-asc-input::placeholder {
@@ -166,6 +167,17 @@
   background: color-mix(in srgb, var(--color-fg) 9%, transparent);
   color: color-mix(in srgb, var(--color-fg) 36%, transparent);
   box-shadow: none;
+}
+
+:is(.ade-asc-flow, .ade-asc-p8)[data-variant="card"] .ade-asc-primary {
+  border-radius: 10px;
+  background: var(--pc-accent);
+  box-shadow: none;
+  color: var(--pc-accent-ink);
+}
+
+:is(.ade-asc-flow, .ade-asc-p8)[data-variant="card"] .ade-asc-primary:disabled {
+  opacity: 0.55;
 }
 
 .ade-asc-secondary {
@@ -425,7 +437,7 @@
 }
 
 .ade-asc-p8[data-variant="card"] .ade-asc-dropzone {
-  background: rgba(0, 0, 0, 0.24);
+  background: var(--pc-field);
 }
 
 .ade-asc-dropzone[data-loaded="true"] {
@@ -492,7 +504,7 @@
 }
 
 .ade-asc-p8[data-variant="card"] .ade-asc-p8-textarea {
-  background: rgba(0, 0, 0, 0.28);
+  background: var(--pc-field);
 }
 
 .ade-asc-p8-textarea:focus {

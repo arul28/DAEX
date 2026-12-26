@@ -1,25 +1,9 @@
-import fs from "node:fs";
-import path from "node:path";
-import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
 import { beforeEach, describe, expect, it } from "vitest";
 import { handleAccountVaultRoute, handleDirectoryLinearLeasePublish, MAX_ITEMS_PER_READ } from "../src/accountVault";
 import { assertDirectoryProvenance } from "../src/attention";
 import { WHERE_AS_BEFORE_KEY } from "../../account-directory/src/whereScope";
 import type { AttentionRelayEnv } from "../src/attentionShared";
-
-// Vitest 0.34 resolves bare specifiers through Vite, which cannot see
-// `node:sqlite`. `createRequire` loads the builtin directly.
-const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as {
-  DatabaseSync: new (path: string) => {
-    exec(sql: string): void;
-    prepare(sql: string): {
-      get(...values: never[]): unknown;
-      all(...values: never[]): unknown[];
-      run(...values: never[]): { changes?: number | bigint };
-    };
-  };
-};
+import { sqliteD1 } from "./sqliteD1";
 
 /**
  * The vault stores credentials sealed with a key this Worker holds — platform
@@ -33,55 +17,17 @@ const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as {
 // so a misconfigured secret is loud instead of silently weak.
 const TEST_KEY = btoa("0123456789abcdef0123456789abcdef");
 
-const MIGRATION = ["0009_account_vault.sql", "0016_vault_where.sql"]
-  .map((name) => fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "migrations", name), "utf8"))
-  .join(";");
-
-function createDatabase(): { db: D1Database; raw: InstanceType<typeof DatabaseSync> } {
-  const raw = new DatabaseSync(":memory:");
-  raw.exec(MIGRATION);
-  const prepare = (sql: string) => {
-    let bound: unknown[] = [];
-    const statement = {
-      bind(...values: unknown[]) {
-        bound = values;
-        return statement;
-      },
-      async first<T>(): Promise<T | null> {
-        return (raw.prepare(sql).get(...(bound as never[])) ?? null) as T | null;
-      },
-      async all<T>(): Promise<{ results: T[] }> {
-        return { results: raw.prepare(sql).all(...(bound as never[])) as T[] };
-      },
-      async run() {
-        const result = raw.prepare(sql).run(...(bound as never[]));
-        return { success: true, meta: { changes: Number(result.changes ?? 0) } };
-      },
-    };
-    return statement;
-  };
-  const db = {
-    prepare,
-    async batch(statements: Array<{ run(): Promise<unknown> }>) {
-      const results = [];
-      for (const statement of statements) results.push(await statement.run());
-      return results;
-    },
-  } as unknown as D1Database;
-  return { db, raw };
-}
-
 const USER = "user_ada";
 const OTHER_USER = "user_grace";
 
 describe("account vault", () => {
   let env: AttentionRelayEnv & { VAULT_ENCRYPTION_KEY?: string };
-  let raw: InstanceType<typeof DatabaseSync>;
+  let raw: ReturnType<typeof sqliteD1>["native"];
 
   beforeEach(() => {
-    const made = createDatabase();
-    raw = made.raw;
-    env = { DB: made.db, VAULT_ENCRYPTION_KEY: TEST_KEY } as never;
+    const { DB, native } = sqliteD1();
+    raw = native;
+    env = { DB, VAULT_ENCRYPTION_KEY: TEST_KEY } as never;
   });
 
   async function call(

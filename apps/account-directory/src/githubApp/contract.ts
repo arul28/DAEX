@@ -53,6 +53,14 @@ export const githubAppSignInPath = (id: string): string => `${GITHUB_APP_PATHS.s
 /** A sign-in id, made by the server: `gs_` and 32 hex characters. */
 export const GITHUB_APP_SIGN_IN_ID_PATTERN = /^gs_[0-9a-f]{32}$/;
 
+/**
+ * DAEX Upstream's own GitHub sign-in: another client id and other rows, with
+ * the same pages. Its other routes are DAEX Cloud's (`/cloud/upstream/github`).
+ * This exact path is registered at GitHub.
+ */
+export const UPSTREAM_GITHUB_CALLBACK_PATH = "/github/upstream/callback";
+export const UPSTREAM_GITHUB_SIGN_IN_ID_PATTERN = /^gu_[0-9a-f]{32}$/;
+
 export type GithubAppClientKind = "desktop" | "web" | "ios" | "cli";
 
 /**
@@ -161,6 +169,10 @@ export type GithubAppSignupMeta = {
   utmCampaign?: string | null;
   promoCode?: string | null;
   anonId?: string | null;
+  /** The kept Gravity ad click (`?daex_gr=` form), sent only under the web app's consent, GPC and region checks. */
+  gravity?: string | null;
+  /** The web app may report this sign-up to Gravity without a click (`daex_gm: "1"`), under the same checks. */
+  gravityMeasure?: boolean | null;
 };
 
 export type GithubAppAccountAuthStartRequest = {

@@ -19,6 +19,7 @@ import {
 import { appleRecordingsDirectory } from "./recording/appleRecordingsStore";
 import { bareSimulatorPowerOff, deleteAppleSimulator } from "./simulatorPower";
 import { resolveLaneAdeDir } from "../../../shared/adeDirNames";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 /**
  * What ending a lane does to its Apple device, on disk.
@@ -405,14 +406,13 @@ export async function endLaneDeviceRow(input: {
   retry?: boolean;
   logger: ReleaseLogger;
 }): Promise<{ device: AppleLaneDevice; deleted: boolean; complete: boolean } | null> {
-  const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
   let record: ReturnType<typeof readLaneAppleDeviceRecord> = null;
   let shared = true;
   try {
     record = readLaneAppleDeviceRecord(input.store, input.laneId);
     shared = record ? anotherLaneHoldsUdid(input.store, record.device.udid, input.laneId) : true;
   } catch (error) {
-    input.logger.warn?.("lane.end.apple_device_read_failed", { laneId: input.laneId, error: errorText(error) });
+    input.logger.warn?.("lane.end.apple_device_read_failed", { laneId: input.laneId, error: errorMessage(error) });
     return null;
   }
   if (!record) return null;
@@ -443,7 +443,7 @@ export async function endLaneDeviceRow(input: {
       writeAdeInstalledBundleIds(input.store, input.laneId, device.udid, ended.remainingBundleIds);
     }
   } catch (error) {
-    input.logger.warn?.("lane.end.apple_device_row_update_failed", { laneId: input.laneId, error: errorText(error) });
+    input.logger.warn?.("lane.end.apple_device_row_update_failed", { laneId: input.laneId, error: errorMessage(error) });
   }
   return { device, deleted: ended.deleted, complete: ended.complete };
 }
@@ -536,14 +536,13 @@ export async function releaseLaneAppleDevice(input: {
     removedDerivedData: 0,
   };
   if (!laneId) return result;
-  const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
   const directories = new Set<string>();
   for (const directory of input.derivedDataDirectories ?? []) {
     try {
       for (const retired of detachBuildProducts(directory)) directories.add(retired);
     } catch (error) {
-      input.logger.warn("lane.end.apple_derived_data_detach_failed", { laneId, directory, error: errorText(error) });
+      input.logger.warn("lane.end.apple_derived_data_detach_failed", { laneId, directory, error: errorMessage(error) });
     }
   }
 
@@ -573,7 +572,7 @@ export async function releaseLaneAppleDevice(input: {
       await input.removeDirectory(directory);
       result.removedDerivedData += 1;
     } catch (error) {
-      input.logger.warn("lane.end.apple_derived_data_remove_failed", { laneId, directory, error: errorText(error) });
+      input.logger.warn("lane.end.apple_derived_data_remove_failed", { laneId, directory, error: errorMessage(error) });
     }
   }
 
@@ -583,7 +582,7 @@ export async function releaseLaneAppleDevice(input: {
       await input.removeDirectory(recordingsDir);
       result.removedRecordings = true;
     } catch (error) {
-      input.logger.warn("lane.end.apple_recordings_remove_failed", { laneId, recordingsDir, error: errorText(error) });
+      input.logger.warn("lane.end.apple_recordings_remove_failed", { laneId, recordingsDir, error: errorMessage(error) });
     }
   }
 

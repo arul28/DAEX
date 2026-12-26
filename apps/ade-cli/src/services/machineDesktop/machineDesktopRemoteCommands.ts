@@ -51,7 +51,7 @@ export function isMachineDesktopStreamAction(action: string): boolean {
 /** What the ingress knows about the peer. Never the wire's claims. */
 export type MachineDesktopPeerFacts = {
   /** Set only for a peer that authenticated with its pairing secret. */
-  pairingRecord: { peerPlatform?: string | null; peerDeviceType?: string | null } | null;
+  pairingRecord: { accountOwnerUserId?: string | null; peerPlatform?: string | null; peerDeviceType?: string | null } | null;
   /** Set for a lane-share guest. */
   laneShareGuest?: unknown;
 };
@@ -106,6 +106,7 @@ export async function runMachineDesktopRemoteCommand(
     connectionId,
     deviceId: context.deviceId?.trim() || null,
     physicalScreen: ownerIosApp,
+    accountOwnerUserId: context.peer.pairingRecord?.accountOwnerUserId ?? null,
     sendFile: ownerIosApp,
   };
   switch (action) {

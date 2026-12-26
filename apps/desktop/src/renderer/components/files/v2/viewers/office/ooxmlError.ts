@@ -1,6 +1,8 @@
 // Why an office preview could not be produced, in terms the viewers can turn
 // into copy and a fallback. A raw exception is never shown to a user.
 
+import { FileTooLargeToStreamError } from "../../streamBytes";
+
 export type OoxmlFailureReason =
   /** The bytes are not a zip archive at all (a renamed CSV, a truncated download). */
   | "not-zip"
@@ -36,7 +38,7 @@ export class OoxmlError extends Error {
  */
 export function ooxmlFailureMessage(err: unknown): string {
   if (err instanceof OoxmlError && err.message) return err.message;
-  if (err instanceof Error && /too large to stream/i.test(err.message)) {
+  if (err instanceof FileTooLargeToStreamError) {
     return "This file is too large to preview. Open it externally.";
   }
   return "The file could not be parsed.";

@@ -41,7 +41,9 @@ daex app-control clear --selector "#name" --text
 daex app-control type "hello" --text                           # into focused editable field
 daex app-control press --key Enter --text                      # alias: key; modifiers: Alt, Control/Ctrl, Meta/Cmd, Shift
 daex app-control press --key "Meta+n" --text
-daex app-control scroll --x 120 --y 420 --delta-y 600 --text
+daex app-control scroll --down 600 --text                      # middle of the window; also --up/--left/--right <px>
+daex app-control scroll --selector ".sidebar" --down 400 --text # the panel around an element (any element target)
+daex app-control scroll --x 120 --y 420 --delta-y 600 --text   # the panel under a point
 daex app-control drag --from-x 120 --from-y 240 --to-x 420 --to-y 240 --text
 daex app-control drag --path "120,240;260,180;420,240" --text  # continuous polyline (2–128 viewport CSS points)
 daex app-control wait --text-match "Saved" --timeout-ms 8000 --text
@@ -50,6 +52,8 @@ daex app-control trace --limit 20 --text
 ```
 
 - `fill` and `type` support `<input type="date|time|datetime-local|month|week|color">` and `contenteditable` editors (including inside shadow roots and same-origin iframes).
+- `scroll` takes an element target, both `--x` and `--y`, or neither, never a point and an element together, and at most 100,000 px at a time. An element target gets the same covered-target check as a click.
+- There is no `eval`: App Control does not run JavaScript in the app for agents. Read with `observe`, `snapshot` or `logs`, then act with the commands above.
 - Read `hit:` and `effect:` (`observed`, `unconfirmed`, `not_checked`) after every act. On `unconfirmed`, re-observe or `wait` before retrying.
 
 ## 3. Source-backed chat context

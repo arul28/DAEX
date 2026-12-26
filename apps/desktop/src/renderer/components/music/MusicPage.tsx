@@ -4,6 +4,7 @@ import {
   CircleNotch,
   ClockCounterClockwise,
   Disc,
+  House,
   MagnifyingGlass,
   MusicNotes,
   MusicNotesSimple,
@@ -12,30 +13,53 @@ import {
   WarningCircle,
 } from "@phosphor-icons/react";
 
-import type { MusicItem, MusicLibraryKind } from "../../../shared/types/music";
+import type { MusicArtistRef, MusicArtwork, MusicItem, MusicLibraryKind } from "../../../shared/types/music";
 import { Banner } from "../ui/notice/Banner";
-import { ChatSceneBackdrop } from "../personalChats/ChatSceneBackdrop";
 import { MusicNowPlayingBar } from "./MusicNowPlayingBar";
 import { MusicPlayerCard } from "./MusicPlayer";
-import { queueableId } from "./musicQueue";
+import { queueFromList } from "./musicQueue";
 import { friendlyMusicError, musicActions, musicAvailable, useMusicLastError, useMusicState } from "./musicStore";
 import { ConnectButton, ConnectHero, SignInControls } from "./MusicWelcome";
 import { MusicAccountArea } from "./MusicAccount";
+import { ArtistView } from "./MusicArtistView";
 import { DetailView } from "./MusicDetailView";
+import { HomeView } from "./MusicHomeView";
 import { LibraryView, RecentView } from "./MusicLibraryView";
 import { QueueView } from "./MusicQueueView";
 import { SearchView } from "./MusicSearchView";
-import { SpotifyOnboarding, SpotifySetup, SpotifyDevices } from "./MusicProviderControls";
-import { MusicProviderBadge, useMusicProvider, useMusicProviderName } from "./musicProvider";
-import "./music.css";
+import { MusicFrame, MusicGate, useSpaceToggles } from "./MusicFrame";
+import { AppleMusicBadge } from "./musicParts";
+import { useMusicProvider } from "./musicProvider";
+import { SpotifyPage } from "./SpotifyPage";
 import { BRAND } from "../../../shared/brand";
 
 type View =
-  | { kind: "search" }
+  /** Apple Music, connected: what Apple recommends. Anyone else gets search. */
+  | { kind: "home" }
+  /** `focus`: opened to type in, not returned to. */
+  | { kind: "search"; focus?: boolean }
   | { kind: "recent" }
-  | { kind: "queue" }
+  /** `back`: what it covers. */
+  | { kind: "queue"; back: View }
   | { kind: "library"; library: MusicLibraryKind }
-  | { kind: "detail"; item: MusicItem; back: View };
+  | { kind: "detail"; item: MusicItem; back: View }
+  | { kind: "artist"; artist: MusicArtistRef; name: string; artwork: MusicArtwork | null; back: View };
+
+/** Where the page was left, for this window: opening another tab of DAEX and coming back returns to it. */
+let lastView: View = { kind: "home" };
+/** Search shows the signed-out welcome until something is typed. */
+const SIGNED_OUT_HOME: View = { kind: "search", focus: true };
+const returnTo = (view: View): View => (view.kind === "search" ? { kind: "search" } : view);
+
+const viewKey = (view: View): string => {
+  if (view.kind === "library") return `library:${view.library}`;
+  if (view.kind === "detail") return `${view.item.kind}:${view.item.id}`;
+  if (view.kind === "artist") return `artist:${view.artist.by}:${view.artist.id}`;
+  return view.kind;
+};
+
+/** Views under the one on top that stay mounted, hidden, so Back finds them as they were left. */
+const KEPT_VIEWS = 4;
 
 /** Whether the Now Playing card is shown (on wide windows) or folded into the bar. */
 const PLAYER_CARD_KEY = "ade.music.playerCard";
@@ -61,11 +85,15 @@ function usePlayerCardPreference(): [boolean, (open: boolean) => void] {
 /** The card needs this much page width; below it the bar takes over. */
 const PLAYER_CARD_MIN_WIDTH = 1080;
 
-/** True while the element is at least `minWidth` wide. One observer, no polling. */
-function useWideEnough(ref: React.RefObject<HTMLElement | null>, minWidth: number): boolean {
+/**
+ * Whether the element is at least `minWidth` wide, and the ref to put on it. One
+ * observer, no polling. The element is state, not a ref object: the page draws
+ * without it until the music state has loaded.
+ */
+function useWideEnough(minWidth: number): [React.RefCallback<HTMLElement>, boolean] {
+  const [el, setEl] = React.useState<HTMLElement | null>(null);
   const [wide, setWide] = React.useState(true);
   React.useLayoutEffect(() => {
-    const el = ref.current;
     if (!el) return undefined;
     setWide(el.clientWidth >= minWidth);
     const observer = new ResizeObserver((entries) => {
@@ -74,83 +102,91 @@ function useWideEnough(ref: React.RefObject<HTMLElement | null>, minWidth: numbe
     });
     observer.observe(el);
     return () => observer.disconnect();
-  }, [ref, minWidth]);
-  return wide;
+  }, [el, minWidth]);
+  return [setEl, wide];
 }
 
 export function MusicPage() {
-  const provider = useMusicProvider();
-  return <MusicPageContent key={provider} />;
+  return useMusicProvider() === "spotify" ? <SpotifyPage /> : <AppleMusicPage />;
 }
 
-function MusicPageContent() {
-  const provider = useMusicProvider();
-  const providerName = useMusicProviderName();
+function AppleMusicPage() {
   // Field selectors, not the whole state: the main process pushes once a second
   // while playing, and only the scrubber needs that.
   const hasState = useMusicState((s) => s !== null);
   const availability = useMusicState((s) => s?.availability ?? null);
   const message = useMusicState((s) => s?.message ?? null);
-  const queueRevision = useMusicState((s) => s?.queueRevision ?? 0);
   const hostStatus = useMusicState((s) => s?.host.status ?? "stopped");
-  const spotifyConfigured = useMusicState((s) => Boolean(s?.spotify?.configured));
   const authorized = useMusicState((s) => Boolean(s?.authorized));
-  const nowPlayingId = useMusicState((s) => s?.playback.nowPlaying?.id ?? null);
+  // Rows compare catalog ids; a library playlist plays under library ids.
+  const nowPlayingId = useMusicState((s) => s?.playback.nowPlaying?.catalogId ?? s?.playback.nowPlaying?.id ?? null);
   const isPlaying = useMusicState((s) => Boolean(s?.playback.isPlaying));
   const lastError = useMusicLastError();
-  const [view, setView] = React.useState<View>({ kind: "search" });
+  const [chosenView, setView] = React.useState<View>(lastView);
+  const drawn = React.useCallback((v: View): View => (v.kind === "home" && !authorized ? SIGNED_OUT_HOME : v), [authorized]);
+  const view = drawn(chosenView);
+  React.useEffect(() => {
+    lastView = returnTo(chosenView);
+  }, [chosenView]);
+  /** The player's message the user closed; a new one shows again. */
+  const [dismissed, setDismissed] = React.useState<string | null>(null);
+  React.useEffect(() => {
+    if (!message) setDismissed(null);
+  }, [message]);
   const [cardOpen, setCardOpen] = usePlayerCardPreference();
-  const pageRef = React.useRef<HTMLDivElement>(null);
-  const wide = useWideEnough(pageRef, PLAYER_CARD_MIN_WIDTH);
+  const [pageRef, wide] = useWideEnough(PLAYER_CARD_MIN_WIDTH);
 
-  // Start the player while the user is looking at the tab, so the first play is
-  // instant. The main process unloads it again after five idle minutes.
+  // Check that Music works, and start the player while the user is looking at
+  // the tab, so the first play is instant. The main process unloads it again
+  // after five idle minutes.
   React.useEffect(() => {
-    if (authorized) musicActions.warm();
-  }, [authorized]);
+    if (hasState) musicActions.warm();
+  }, [hasState, authorized]);
 
-  // Space plays and pauses while the tab is in front and no field has focus.
-  React.useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.code !== "Space" || event.defaultPrevented || event.repeat) return;
-      const target = event.target as HTMLElement | null;
-      if (target && (target.closest("input, textarea, select, [contenteditable='true']") || target.tagName === "BUTTON")) return;
-      if (!nowPlayingId) return;
-      event.preventDefault();
-      void musicActions.toggle();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [nowPlayingId]);
+  useSpaceToggles(nowPlayingId !== null);
 
-  const openDetail = (item: MusicItem) => {
+  const openArtist = React.useCallback((artist: MusicArtistRef, name: string, artwork: MusicArtwork | null = null) => {
+    setView((current) => {
+      // The page of the artist it was asked for. A song knows only the name.
+      const here = current.kind === "artist"
+        && (current.artist.by === "artist" && artist.by === "artist" ? current.artist.id === artist.id : current.name === name);
+      return here ? current : { kind: "artist", artist, name, artwork, back: returnTo(drawn(current)) };
+    });
+  }, [drawn]);
+  const openDetail = React.useCallback((item: MusicItem) => {
     if (item.kind === "artist") {
-      setView({ kind: "search" });
-      setPendingSearch(item.title);
+      openArtist({ by: "artist", id: item.id }, item.title, item.artwork);
       return;
     }
     if (item.kind === "song") return;
-    setView((current) => ({ kind: "detail", item, back: current.kind === "detail" ? current.back : current }));
-  };
-  const [pendingSearch, setPendingSearch] = React.useState<string | null>(null);
-
-  const playContainer = (item: MusicItem, shuffle?: boolean) => {
-    if (item.kind === "album" || item.kind === "playlist" || item.kind === "station") {
-      void musicActions.playCollection(item.kind, item.id, 0, shuffle);
-    } else if (item.kind === "song") {
-      void musicActions.playItems([queueableId(item) ?? item.id]);
+    // A station has no page: it plays.
+    if (item.kind === "station") {
+      void musicActions.playCollection("station", item.id);
+      return;
     }
-  };
+    setView((current) => ({ kind: "detail", item, back: returnTo(drawn(current)) }));
+  }, [drawn, openArtist]);
+  const openQueue = () => setView((current) => (current.kind === "queue" ? current : { kind: "queue", back: returnTo(drawn(current)) }));
+  // Signed out, Home is the search page. Results on it stay when sign-in succeeds.
+  const onSearched = React.useCallback(() => setView((current) => (current.kind === "home" ? { kind: "search" } : current)), []);
+  /** The lowest page that was on top here. One under it is drawn when Back gets there. */
+  const [lowest, setLowest] = React.useState(Infinity);
+
+  const playContainer = React.useCallback((item: MusicItem, shuffle?: boolean) => {
+    if (item.kind === "album" || item.kind === "playlist" || item.kind === "station") {
+      void musicActions.playCollection(item.kind, item.id, shuffle);
+    } else if (item.kind === "song") {
+      queueFromList([item], 0);
+    }
+  }, []);
 
   if (!musicAvailable()) {
     return (
       <MusicFrame>
         <div className="ade-music-center">
-          <section className="ade-music-gate ade-chat-scene-plane" data-testid="music-no-bridge">
-            <span className="ade-music-gate-glyph"><MusicNotes size={30} weight="fill" /></span>
-            <h1>Music isn't available here</h1>
+          <MusicGate icon={<MusicNotes size={30} weight="fill" />} title="Music isn't available here" testId="music-no-bridge">
             <p>Open the {BRAND.NAME} desktop app on this computer to use Music.</p>
-          </section>
+          </MusicGate>
         </div>
       </MusicFrame>
     );
@@ -178,25 +214,33 @@ function MusicPageContent() {
     );
   }
 
+  /** What the page's own button could not do. */
+  const gateError = lastError ? (
+    <Banner
+      layout="inline"
+      model={{
+        id: "music-unavailable-error",
+        tone: "error",
+        title: lastError,
+        report: { surface: "music_unavailable" },
+        dismiss: { onDismiss: musicActions.clearError },
+      }}
+    />
+  ) : null;
+
   if (availability === "unsupported") {
     return (
       <MusicFrame>
         <div className="ade-music-center">
-          <section className="ade-music-gate ade-chat-scene-plane" data-testid="music-unsupported" data-onboarding-anchor="music-setup">
-            <span className="ade-music-gate-glyph"><MusicNotes size={30} weight="fill" /></span>
-            <h1>Music isn't available here</h1>
-            <p>{message ?? `${providerName} is available on Windows and macOS.`}</p>
-            <MusicProviderBadge linked={false} height={24} />
-          </section>
+          <MusicGate icon={<MusicNotes size={30} weight="fill" />} title="Apple Music isn't available here" testId="music-unsupported">
+            <p>{message ?? "Apple Music is available on Windows and macOS."}</p>
+            {gateError}
+            <button type="button" className="kit-btn" onClick={() => void musicActions.selectProvider("spotify")}>
+              Use Spotify
+            </button>
+            <AppleMusicBadge height={24} />
+          </MusicGate>
         </div>
-      </MusicFrame>
-    );
-  }
-
-  if (availability === "unavailable" && provider === "spotify" && !spotifyConfigured) {
-    return (
-      <MusicFrame>
-        <div className="ade-music-center"><SpotifyOnboarding /></div>
       </MusicFrame>
     );
   }
@@ -205,40 +249,37 @@ function MusicPageContent() {
     return (
       <MusicFrame>
         <div className="ade-music-center">
-          <section className={`ade-music-gate ade-chat-scene-plane${provider === "spotify" ? " is-setup" : ""}`} data-testid="music-unavailable" data-onboarding-anchor="music-setup">
-            <span className="ade-music-gate-glyph is-muted"><WarningCircle size={30} weight="fill" /></span>
-            <h1>{`${providerName} isn't available right now`}</h1>
+          <MusicGate icon={<WarningCircle size={30} weight="fill" />} look="muted" title="Apple Music isn't available right now" testId="music-unavailable">
             <p>{message ?? `${BRAND.NAME} couldn't reach its music service.`}</p>
-            {lastError ? (
-              <Banner
-                layout="inline"
-                model={{
-                  id: "music-unavailable-error",
-                  tone: "error",
-                  title: lastError,
-                  report: { surface: "music_unavailable" },
-                  dismiss: { onDismiss: musicActions.clearError },
-                }}
-              />
-            ) : null}
-            {provider === "spotify" ? <SpotifySetup /> : null}
+            {gateError}
             <button type="button" className="kit-btn" onClick={() => void musicActions.refresh()}>
               <ArrowClockwise size={13} /> Try again
             </button>
-          </section>
+          </MusicGate>
         </div>
       </MusicFrame>
     );
   }
 
-  const main = (() => {
+  const layers: Array<{ key: string; view: View }> = [];
+  for (let at: View | null = view; at; at = "back" in at ? drawn(at.back) : null) layers.unshift({ key: viewKey(at), view: at });
+  layers.forEach((layer, depth) => {
+    layer.key = `${depth}:${layer.key}`;
+  });
+  const from = Math.min(lowest, layers.length - 1);
+  if (from !== lowest) setLowest(from);
+
+  /** A page under the one that is `visible` keeps its place, and reads no further. */
+  const draw = (view: View, visible: boolean) => {
     switch (view.kind) {
+      case "home":
+        return <HomeView onOpen={openDetail} onPlayContainer={playContainer} />;
       case "search":
         return (
           <SearchView
             authorized={authorized}
-            pendingTerm={pendingSearch}
-            onConsumePending={() => setPendingSearch(null)}
+            focusOnOpen={Boolean(view.focus)}
+            onSearched={onSearched}
             nowPlayingId={nowPlayingId}
             isPlaying={isPlaying}
             onOpen={openDetail}
@@ -250,48 +291,68 @@ function MusicPageContent() {
           <RecentView nowPlayingId={nowPlayingId} isPlaying={isPlaying} onOpen={openDetail} onPlayContainer={playContainer} />
         ) : <div className="ade-music-scroll"><ConnectHero compact /></div>;
       case "queue":
-        return <QueueView nowPlayingId={nowPlayingId} isPlaying={isPlaying} revision={queueRevision} hostStatus={hostStatus} />;
+        return <QueueView nowPlayingId={nowPlayingId} isPlaying={isPlaying} visible={visible} hostStatus={hostStatus} />;
       case "library":
         return authorized ? (
-          <LibraryView kind={view.library} nowPlayingId={nowPlayingId} isPlaying={isPlaying} onOpen={openDetail} onPlayContainer={playContainer} />
+          <LibraryView kind={view.library} visible={visible} nowPlayingId={nowPlayingId} isPlaying={isPlaying} onOpen={openDetail} onPlayContainer={playContainer} />
         ) : <div className="ade-music-scroll"><ConnectHero compact /></div>;
       case "detail":
         return (
           <DetailView
             item={view.item}
+            visible={visible}
             onBack={() => setView(view.back)}
             nowPlayingId={nowPlayingId}
             isPlaying={isPlaying}
           />
         );
+      case "artist":
+        return (
+          <ArtistView
+            artist={view.artist}
+            name={view.name}
+            artwork={view.artwork}
+            authorized={authorized}
+            onBack={() => setView(view.back)}
+            nowPlayingId={nowPlayingId}
+            isPlaying={isPlaying}
+            onOpen={openDetail}
+            onPlayContainer={playContainer}
+          />
+        );
     }
-  })();
+  };
+  const main = layers.slice(Math.max(from, layers.length - 1 - KEPT_VIEWS)).map((layer) => (
+    <div key={layer.key} style={{ display: layer.view === view ? "contents" : "none" }}>{draw(layer.view, layer.view === view)}</div>
+  ));
 
-  const isActive = (target: View) =>
-    view.kind === target.kind && (target.kind !== "library" || (view.kind === "library" && view.library === target.library));
+  const isActive = (kind: View["kind"], library?: MusicLibraryKind) =>
+    view.kind === kind && (view.kind !== "library" || view.library === library);
 
-  const toggleQueue = () => setView((current) => (current.kind === "queue" ? { kind: "search" } : { kind: "queue" }));
+  // Closing Up Next goes back to what it covered.
+  const toggleQueue = () => (view.kind === "queue" ? setView(view.back) : openQueue());
   // One player form at a time, so only one scrubber ticks: the card on wide
   // pages (unless the user folded it away), the bar otherwise.
   const showCard = cardOpen && wide && Boolean(nowPlayingId);
+  const alertText = lastError ?? (message === dismissed ? null : friendlyMusicError(message) ?? message) ?? "";
   const showBar = !showCard && (Boolean(nowPlayingId) || hostStatus === "starting");
 
   return (
-    <MusicFrame pageRef={pageRef}>
+    <MusicFrame pageRef={pageRef} openArtist={openArtist}>
       <div className="ade-music-layout">
         <aside className="ade-music-rail ade-chat-scene-plane" aria-label="Music">
           <div className="ade-music-rail-head">
-            <MusicProviderBadge linked={false} height={24} />
+            <AppleMusicBadge height={24} />
           </div>
-          {provider === "spotify" && authorized ? <SpotifyDevices /> : null}
           <nav className="ade-music-nav">
-            <RailItem icon={<MagnifyingGlass size={15} />} label="Search" active={isActive({ kind: "search" })} onClick={() => setView({ kind: "search" })} />
-            <RailItem icon={<ClockCounterClockwise size={15} />} label="Recently played" active={isActive({ kind: "recent" })} onClick={() => setView({ kind: "recent" })} />
-            <RailItem icon={<Queue size={15} />} label="Up Next" active={isActive({ kind: "queue" })} onClick={() => setView({ kind: "queue" })} />
+            {authorized ? <RailItem icon={<House size={15} />} label="Home" active={isActive("home")} onClick={() => setView({ kind: "home" })} /> : null}
+            <RailItem icon={<MagnifyingGlass size={15} />} label="Search" active={isActive("search")} onClick={() => setView({ kind: "search", focus: true })} />
+            <RailItem icon={<ClockCounterClockwise size={15} />} label="Recently played" active={isActive("recent")} onClick={() => setView({ kind: "recent" })} />
+            <RailItem icon={<Queue size={15} />} label="Up Next" active={isActive("queue")} onClick={openQueue} />
             <div className="ade-music-nav-label kit-eyebrow">Library</div>
-            <RailItem icon={<Playlist size={15} />} label="Playlists" active={isActive({ kind: "library", library: "playlists" })} onClick={() => setView({ kind: "library", library: "playlists" })} />
-            <RailItem icon={<Disc size={15} />} label="Albums" active={isActive({ kind: "library", library: "albums" })} onClick={() => setView({ kind: "library", library: "albums" })} />
-            <RailItem icon={<MusicNotesSimple size={15} />} label="Songs" active={isActive({ kind: "library", library: "songs" })} onClick={() => setView({ kind: "library", library: "songs" })} />
+            <RailItem icon={<Playlist size={15} />} label="Playlists" active={isActive("library", "playlists")} onClick={() => setView({ kind: "library", library: "playlists" })} />
+            <RailItem icon={<Disc size={15} />} label="Albums" active={isActive("library", "albums")} onClick={() => setView({ kind: "library", library: "albums" })} />
+            <RailItem icon={<MusicNotesSimple size={15} />} label="Songs" active={isActive("library", "songs")} onClick={() => setView({ kind: "library", library: "songs" })} />
           </nav>
           <div className="ade-music-rail-foot">
             {authorized ? (
@@ -305,19 +366,19 @@ function MusicPageContent() {
           </div>
         </aside>
         <main className="ade-music-main ade-chat-scene-plane" data-testid="music-main">
-          {message || lastError ? (
+          {alertText ? (
             <Banner
               layout="inline"
               style={{ margin: "10px 14px 0", flex: "none" }}
               model={{
                 id: "music-alert",
                 tone: "warning",
-                title: lastError ?? friendlyMusicError(message) ?? message ?? "",
-                actions: [{
-                  label: "Try again",
-                  onClick: musicActions.retry,
-                }],
-                dismiss: lastError ? { onDismiss: musicActions.clearError } : false,
+                title: alertText,
+                // Trying again cannot fix a sign-in that ended; connecting can.
+                actions: [!authorized && /connect again/i.test(alertText)
+                  ? { label: "Connect", onClick: () => { musicActions.clearError(); void musicActions.connect(); } }
+                  : { label: "Try again", onClick: musicActions.retry }],
+                dismiss: { onDismiss: () => { musicActions.clearError(); setDismissed(message); } },
                 report: lastError ? { surface: "music" } : false,
               }}
             />
@@ -325,7 +386,7 @@ function MusicPageContent() {
           {main}
         </main>
         {showCard ? (
-          <MusicPlayerCard queueOpen={view.kind === "queue"} onToggleQueue={toggleQueue} onCollapse={() => setCardOpen(false)} />
+          <MusicPlayerCard queue={{ open: view.kind === "queue", onToggle: toggleQueue }} onCollapse={() => setCardOpen(false)} />
         ) : null}
       </div>
       {showBar ? (
@@ -339,18 +400,9 @@ function MusicPageContent() {
   );
 }
 
-function MusicFrame({ children, pageRef }: { children: React.ReactNode; pageRef?: React.Ref<HTMLDivElement> }) {
-  return (
-    <div ref={pageRef} className="ade-chat-scene ade-music relative flex h-full min-h-0 flex-col text-fg" data-testid="music-page">
-      <ChatSceneBackdrop />
-      <div className="ade-music-frame" data-onboarding-anchor="music-page">{children}</div>
-    </div>
-  );
-}
-
 function RailItem({ icon, label, active, onClick }: { icon: React.ReactNode; label: string; active: boolean; onClick: () => void }) {
   return (
-    <button type="button" className="ade-music-nav-item" data-active={active ? "true" : undefined} aria-current={active ? "page" : undefined} onClick={onClick}>
+    <button type="button" className="ade-music-nav-item" aria-label={label} title={label} data-active={active ? "true" : undefined} aria-current={active ? "page" : undefined} onClick={onClick}>
       {icon}
       <span>{label}</span>
     </button>

@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import fsSync from "node:fs";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
+import { brainOwnedAppSettings } from "../settings/brainOwnedAppSettings";
 import type { Logger } from "../logging/logger";
 import {
   applyBuiltInBrowserSettingsPatch,
@@ -39,6 +40,16 @@ export function assertWritableDirectory(dir: string): void {
   }
 }
 
+export async function validateDownloadDirectory(folder: string): Promise<string> {
+  const dir = folder.trim();
+  if (!dir || !path.isAbsolute(dir)) throw new Error("The download folder must be an absolute path.");
+  await fs.mkdir(dir, { recursive: true });
+  const stat = await fs.stat(dir);
+  if (!stat.isDirectory()) throw new Error(`The download folder is not a directory: ${dir}`);
+  assertWritableDirectory(dir);
+  return dir;
+}
+
 export type BuiltInBrowserSettingsStore = {
   read: () => BuiltInBrowserSettingsPersisted | null | undefined;
   write: (state: BuiltInBrowserSettingsPersisted) => void;
@@ -59,6 +70,20 @@ export function createBuiltInBrowserSettingsController(args: {
       error: error instanceof Error ? error.message : String(error),
     });
     loaded = null;
+  }
+  const machine = args.store ? brainOwnedAppSettings() : null;
+  try {
+    const saved = machine?.read();
+    if (saved) {
+      loaded = {
+        ...loaded,
+        ...(saved["browser.tabLimit"] !== undefined ? { tabLimit: saved["browser.tabLimit"] ?? undefined } : {}),
+        ...(saved["browser.downloadDir"] !== undefined ? { downloadDir: saved["browser.downloadDir"] } : {}),
+        ...(saved["browser.searchEngine"] !== undefined ? { searchEngine: saved["browser.searchEngine"] ?? undefined } : {}),
+      };
+    }
+  } catch (error) {
+    args.getLogger?.()?.warn("built_in_browser.machine_settings_load_failed", { error: String(error) });
   }
   let current = normalizeBuiltInBrowserSettings(loaded);
   /**
@@ -109,17 +134,16 @@ export function createBuiltInBrowserSettingsController(args: {
     async update(patch: BuiltInBrowserSettingsPatch): Promise<BuiltInBrowserSettings> {
       let next = patch;
       if (patch.downloadDir !== undefined && patch.downloadDir !== null) {
-        const dir = patch.downloadDir.trim();
-        if (!dir || !path.isAbsolute(dir)) {
-          throw new Error("The download folder must be an absolute path.");
-        }
-        await fs.mkdir(dir, { recursive: true });
-        const stat = await fs.stat(dir);
-        if (!stat.isDirectory()) throw new Error(`The download folder is not a directory: ${dir}`);
-        assertWritableDirectory(dir);
-        next = { ...patch, downloadDir: dir };
+        next = { ...patch, downloadDir: await validateDownloadDirectory(patch.downloadDir) };
       }
       const candidate = applyBuiltInBrowserSettingsPatch(current, next);
+      if (next.tabLimit !== undefined || next.downloadDir !== undefined || next.searchEngine !== undefined) {
+        machine?.patch({
+          ...(next.tabLimit !== undefined ? { "browser.tabLimit": candidate.tabLimit } : {}),
+          ...(next.downloadDir !== undefined ? { "browser.downloadDir": candidate.downloadDir } : {}),
+          ...(next.searchEngine !== undefined ? { "browser.searchEngine": candidate.searchEngine } : {}),
+        });
+      }
       if (same(candidate, current)) return snapshot();
       if (candidate.tabLimit !== current.tabLimit) tabLimitChosen = true;
       current = candidate;

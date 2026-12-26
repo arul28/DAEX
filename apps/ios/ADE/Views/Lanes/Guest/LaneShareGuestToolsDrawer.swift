@@ -745,8 +745,8 @@ private struct LaneShareGuestMoveTab: View {
             .accessibilityHidden(true)
           if let move = store.activeMove, !move.stage.isFinal {
             Text(move.direction == .toGuest
-              ? "\(move.starterName ?? store.activeOwnerName) wants to move “\(move.chatTitle ?? "a chat")” to you"
-              : "Moving “\(move.chatTitle ?? "a chat")” to \(store.activeOwnerName)")
+              ? "\(StreamerMode.participant(move.starterName ?? store.activeOwnerName)) wants to move “\(move.chatTitle ?? "a chat")” to you"
+              : "Moving “\(move.chatTitle ?? "a chat")” to \(store.visibleOwnerName)")
               .font(.system(size: 14.5, weight: .medium))
               .foregroundStyle(ADEColor.textPrimary)
               .fixedSize(horizontal: false, vertical: true)
@@ -769,7 +769,7 @@ private struct LaneShareGuestMoveTab: View {
         .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 0, trailing: 0))
       }
       if let outcome = store.moveOutcomeMessage {
-        Label(outcome, systemImage: "checkmark.circle.fill")
+        Label(StreamerMode.notice(outcome), systemImage: "checkmark.circle.fill")
           .font(.footnote)
           .foregroundStyle(ADEColor.successText)
           .listRowBackground(Color.clear)

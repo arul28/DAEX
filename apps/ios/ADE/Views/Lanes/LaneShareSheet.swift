@@ -22,6 +22,7 @@ private struct LaneShareShareItem: Identifiable {
 }
 
 struct LaneShareSheet: View {
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   @Environment(\.dismiss) private var dismiss
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
@@ -387,6 +388,7 @@ struct LaneShareSheet: View {
             .autocorrectionDisabled()
             .submitLabel(.send)
             .focused($emailFocused)
+            .streamerFieldMask(streamerMode && typing && (!model.email.hasPrefix("@") || StreamerMode.hidesAddress(model.email)))
             .onSubmit { model.invite(sync: syncService) }
             .disabled(controlsDisabled || model.atLimit)
             .accessibilityLabel("Email address or GitHub collaborator to invite")
@@ -528,19 +530,13 @@ struct LaneShareCollaboratorAvatar: View {
   let collaborator: LaneShareCollaborator
   var size: CGFloat = 26
 
+  private var imageURL: URL? {
+    collaborator.avatarUrl.flatMap(URL.init(string:)).flatMap { $0.scheme == "https" ? $0 : nil }
+  }
+
   var body: some View {
-    Group {
-      if let url = collaborator.avatarUrl.flatMap(URL.init(string:)), url.scheme == "https" {
-        AsyncImage(url: url) { phase in
-          if let image = phase.image {
-            image.resizable().scaledToFill()
-          } else {
-            LaneShareMonogramView(name: "@\(collaborator.login)", seed: collaborator.login.lowercased(), size: size)
-          }
-        }
-      } else {
-        LaneShareMonogramView(name: "@\(collaborator.login)", seed: collaborator.login.lowercased(), size: size)
-      }
+    ADEAvatarImage(url: imageURL) {
+      LaneShareMonogramView(name: "@\(collaborator.login)", seed: collaborator.login.lowercased(), size: size)
     }
     .frame(width: size, height: size)
     .clipShape(Circle())
@@ -560,13 +556,19 @@ private extension View {
       ),
       presenting: model.pendingHighRisk
     ) { pending in
-      Button("Trust \(pending.who) and share", role: .destructive) {
-        model.pendingHighRisk = nil
-        pending.run()
+      if !StreamerMode.hidesAddress(pending.who) {
+        Button("Trust \(pending.who) and share", role: .destructive) {
+          model.pendingHighRisk = nil
+          pending.run()
+        }
       }
       Button("Cancel", role: .cancel) { model.pendingHighRisk = nil }
     } message: { pending in
-      Text("This access lets \(pending.who) act on your computer:\n\n" + pending.reasons.map { "• \($0)" }.joined(separator: "\n"))
+      if StreamerMode.hidesAddress(pending.who) {
+        Text("Stop sharing your screen and turn off Streamer mode to verify the email address before granting this access.")
+      } else {
+        Text("This access lets \(pending.who) act on your computer:\n\n" + pending.reasons.map { "• \($0)" }.joined(separator: "\n"))
+      }
     }
   }
 }
@@ -580,7 +582,7 @@ extension View {
     onRevoked: (() -> Void)? = nil
   ) -> some View {
     alert(
-      "Stop sharing with \(pending.wrappedValue?.guestLabel(fallback: "this guest") ?? "this guest")?",
+      "Stop sharing with \(StreamerMode.participant(pending.wrappedValue?.guestLabel(fallback: "this guest") ?? "this guest"))?",
       isPresented: Binding(
         get: { pending.wrappedValue != nil },
         set: { if !$0 { pending.wrappedValue = nil } }
@@ -623,6 +625,10 @@ struct LaneShareHeaderState: Equatable {
 
 extension SyncService {
   /// The header state of a chat's lane, from the last list its machine gave.
+  func laneShareHeaderState(for lane: LaneShareChatLane) -> LaneShareHeaderState? {
+    laneShareHeaderState(laneId: lane.laneId, laneName: lane.name, isPrimary: lane.isPrimary)
+  }
+
   func laneShareHeaderState(laneId: String, laneName: String, isPrimary: Bool? = nil) -> LaneShareHeaderState? {
     let resolvedPrimary = isPrimary ?? laneShareLaneIsPrimary(laneId: laneId, laneName: laneName, loaded: nil)
     guard let target = laneShareTarget(laneId: laneId, laneName: laneName, isPrimary: resolvedPrimary) else { return nil }
@@ -672,10 +678,11 @@ struct LaneShareHeaderButton: View {
 }
 
 extension View {
-  /// Reads the lane machine's share list when a chat of the lane opens, at
-  /// most once a minute per machine (`LaneShareStatusStore.staleAfter`).
+  /// Reads the lane machine's share list when a chat of the lane opens, or its
+  /// computer connects under it, at most once a minute per machine
+  /// (`LaneShareStatusStore.staleAfter`).
   func laneShareStatusRefresh(laneId: String?, sync: SyncService) -> some View {
-    task(id: "\(laneId ?? "")|\(sync.activeProjectId ?? "")") {
+    task(id: "\(laneId ?? "")|\(sync.activeProjectId ?? "")|\(sync.canAskForLiveRequests())") {
       guard let laneId, !laneId.isEmpty,
             let target = sync.laneShareTarget(laneId: laneId, laneName: "", isPrimary: false) else { return }
       LaneShareStatusStore.shared.refreshIfStale(target.machine, sync: sync)

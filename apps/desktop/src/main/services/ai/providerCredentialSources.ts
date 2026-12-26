@@ -609,6 +609,25 @@ export async function probeClaudeCredentialsFile(
   }
 }
 
+/**
+ * True when this `.credentials.json` holds a Claude login. The file alone is
+ * no proof: Claude Code also keeps MCP server sign-ins in it (`mcpOAuth`), and
+ * writes it for those while nobody is signed in to Claude. A file that can't
+ * be read or parsed counts as a login, so a real one is never replaced.
+ */
+export function claudeCredentialsFileHasLogin(credentialsPath: string): boolean {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(credentialsPath, "utf8");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    return code !== "ENOENT" && code !== "ENOTDIR" && code !== "EISDIR";
+  }
+  if (!raw.trim()) return false;
+  const parsed = safeJsonParse<unknown>(raw, null);
+  return !isRecord(parsed) || parseClaudeCredentials(parsed, "claude-credentials-file") !== null;
+}
+
 export async function readClaudeCredentials(
   options: ClaudeCredentialReadOptions = {},
 ): Promise<ClaudeLocalAuthCredentials | null> {

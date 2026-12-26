@@ -36,6 +36,9 @@ done
 | `04-cli.png` | mirrored terminal | landing `secondPage/chatMobile.webp` | 601×1292 (soft) |
 | `desktop.png` | desktop app (devices slide) | landing `images/hero/hero-desktop.webp` | 2572×1398 |
 
+The landing page no longer keeps `hero/hero-mobile.webp`, `hero/hero-desktop.webp`
+and `secondPage/chatMobile.webp`; the copies in `./screenshots` are the ones to edit.
+
 Replace any of these with fresh iPhone 16 Pro (1206×2622+) simulator captures —
 same filename, or the **Replace** button in the UI. `03`/`04` are upscaled ~2×
 and slightly soft; swap them first when new captures exist.

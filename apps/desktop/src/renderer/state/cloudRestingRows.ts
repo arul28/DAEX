@@ -1,4 +1,4 @@
-import type { LaneSummary, TerminalSessionSummary } from "../../shared/types";
+import type { LaneSummary, OpenProjectBinding, TerminalSessionSummary } from "../../shared/types";
 import { savedChatsMachineKey } from "../../shared/cloudSavedChats";
 import { machineIdOfSlot } from "../../shared/machineIdentity";
 import type { CrossMachineMachineLanes } from "./appStore";
@@ -49,6 +49,27 @@ export function claimSessionsLiveFirst<E extends { sessions: readonly TerminalSe
 }
 
 /**
+ * Which machine each session's calls go to, as the Work list shows it: the
+ * tab's own sessions first, then `claimSessionsLiveFirst` over the machine
+ * lists. Two checkouts can hold the same session id (a clone whose `.ade/` was
+ * copied), and the row the person sees is the tab's own.
+ */
+export function sessionOwnerBindings(
+  machines: readonly CrossMachineMachineLanes[],
+  own: { binding: OpenProjectBinding | null; sessionIds: ReadonlySet<string> | null },
+): Map<string, OpenProjectBinding> {
+  const owners = new Map<string, OpenProjectBinding>();
+  const ownIds = own.binding ? own.sessionIds : null;
+  for (const id of ownIds ?? []) owners.set(id, own.binding!);
+  const bound = machines.filter((machine) => machine.binding);
+  for (const { entry, session } of claimSessionsLiveFirst(bound, { claimed: ownIds ?? [] })) {
+    const id = session.id?.trim();
+    if (id) owners.set(id, entry.binding!);
+  }
+  return owners;
+}
+
+/**
  * An ADE Cloud computer that is not connected here and still exists: asleep,
  * stopped, or never connected in this window. Its work is listed as normal
  * rows, and opening one wakes the computer. Four signs, any one is enough:
@@ -59,7 +80,10 @@ export function claimSessionsLiveFirst<E extends { sessions: readonly TerminalSe
  * so its memo runs again when the index fills after the entries.
  */
 export function machineIsCloudResting(
-  entry: Pick<CrossMachineMachineLanes, "machineId" | "online" | "sessions" | "computerGone" | "binding">,
+  entry: Pick<CrossMachineMachineLanes, "machineId" | "online" | "computerGone" | "binding"> & {
+    sessions?: CrossMachineMachineLanes["sessions"];
+    hasCloudSavedCopySession?: boolean;
+  },
   cloudLaneComputers?: readonly AdeCloudLaneComputer[],
 ): boolean {
   if (entry.online || entry.computerGone === true) return false;
@@ -67,7 +91,8 @@ export function machineIsCloudResting(
   // A cloud computer's connection whose rows just dimmed: listed at once, its
   // saved copies replace the rows when the saved chats read lands.
   if (isCloudConnectionTarget(entry.machineId)) return true;
-  if (entry.sessions.some((session) => session.cloudSavedCopy === true)) return true;
+  if (entry.hasCloudSavedCopySession === true) return true;
+  if (entry.sessions?.some((session) => session.cloudSavedCopy === true)) return true;
   const hostname = entry.binding?.kind === "remote" ? entry.binding.hostname ?? null : null;
   return adeCloudLaneComputerForMachine({ hostname, targetId: entry.machineId }, cloudLaneComputers) != null;
 }
@@ -122,7 +147,10 @@ export function listedLanesOfMachine(
  * asleep. Any other machine that is offline is not listed at all.
  */
 export function machineShowsConnected(
-  entry: Pick<CrossMachineMachineLanes, "machineId" | "online" | "sessions" | "computerGone" | "binding">,
+  entry: Pick<CrossMachineMachineLanes, "machineId" | "online" | "computerGone" | "binding"> & {
+    sessions?: CrossMachineMachineLanes["sessions"];
+    hasCloudSavedCopySession?: boolean;
+  },
   cloudLaneComputers?: readonly AdeCloudLaneComputer[],
 ): boolean {
   return entry.online || machineIsCloudResting(entry, cloudLaneComputers);

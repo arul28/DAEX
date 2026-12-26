@@ -3,6 +3,7 @@ import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
 import { CircleNotch } from "@phosphor-icons/react";
 import type {
   AgentChatSession,
+  ChatSurfacePresentation,
   LaneLinearIssue,
   LaneSummary,
 } from "../../../shared/types";
@@ -18,9 +19,11 @@ import type {
   ExternalSessionSummary,
 } from "./importSessions/contract";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
+import { memoWithLatestHandlers } from "../../lib/stableIdentity";
 
 type WorkStartSurfaceProps = {
   draftKind: WorkDraftKind;
+  draftIsLead?: boolean;
   draftLaneId?: string | null;
   draftMachineId?: string | null;
   draftContextTargetId?: string | null;
@@ -58,8 +61,9 @@ type WorkStartSurfaceProps = {
   isTileVisible?: boolean;
 };
 
-export function WorkStartSurface({
+function WorkStartSurfaceUnmemoized({
   draftKind,
+  draftIsLead = false,
   draftLaneId = null,
   draftMachineId = null,
   draftContextTargetId = null,
@@ -98,7 +102,7 @@ export function WorkStartSurface({
   const runMachineId = draftMachineId ?? startOnMachineId;
   const foreignMachineId = runMachineId && runMachineId !== boundMachineId ? runMachineId : null;
   const foreignMachineLanes = useRootAppStore(
-    (state) => (foreignMachineId ? state.crossMachineLanesByMachineId[foreignMachineId]?.lanes ?? null : null),
+    (state) => (foreignMachineId ? state.crossMachineLaneCatalogByMachineId[foreignMachineId]?.lanes ?? null : null),
   );
   const laneForRunMachine = useCallback((laneId: string) => {
     if (!foreignMachineId) {
@@ -203,6 +207,13 @@ export function WorkStartSurface({
     }
   };
 
+  const draftPresentation = useMemo<ChatSurfacePresentation | undefined>(
+    () => (draftIsLead && draftKind === "chat"
+      ? { mode: "standard", messagePlaceholder: "What should your Lead run?" }
+      : undefined),
+    [draftIsLead, draftKind],
+  );
+
   if (!lanes.length && !foreignDraft) {
     return (
       <div className="flex h-full items-center justify-center px-6">
@@ -238,6 +249,8 @@ export function WorkStartSurface({
           popupHost={popupHost}
           composerHandleRef={composerHandleRef}
           workDraftKind={draftKind}
+          draftIsLead={draftIsLead}
+          presentation={draftPresentation}
           initialLinearIssueContext={initialLinearIssueContext}
           initialLinearIssueContextSource={initialLinearIssueContextSource}
           initialModelId={initialModelId}
@@ -261,3 +274,7 @@ export function WorkStartSurface({
     </div>
   );
 }
+
+export const WorkStartSurface = memoWithLatestHandlers(WorkStartSurfaceUnmemoized, {
+  keepIdentityFor: ["composerHandleRef"],
+});

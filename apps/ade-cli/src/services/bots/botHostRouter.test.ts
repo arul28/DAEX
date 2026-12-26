@@ -3,8 +3,17 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BotCallError, createBotHostRouter, type BotHostRouterDeps } from "./botHostRouter";
+import { expectedErrorKind } from "../../../../desktop/src/shared/expectedError";
 import { projectCtoBotId } from "./botMigration";
+import { cloudMoveSendRefusal } from "../power/cloudMoveMark";
 import { getSessionInputOrigin } from "../../../../desktop/src/main/services/chat/sessionInputOrigins";
+import {
+  configureExternalChatStore,
+  setExternalParentRouter,
+  spawnDeliveryKey,
+} from "../../../../desktop/src/main/services/chat/externalChats";
+import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
+import { createCrossScopeChats } from "../chat/crossScopeChats";
 import type { BotHome, BotId } from "../../../../desktop/src/shared/types/bots";
 
 const HERE = "device-here";
@@ -20,15 +29,17 @@ const cloudHome = (ids: { instanceId: string | null; deviceId: string | null; ma
 
 const dirs: string[] = [];
 afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
   for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
 type ChatFake = Record<string, (...args: never[]) => unknown>;
 
 function setup(
-  rows: { id: BotId; kind?: "bot" | "cto"; home: BotHome | null; deleted?: boolean; createdBy?: { kind: "person" } | { kind: "bot"; botId: BotId }; status?: { sessionId: string } }[],
+  rows: { id: BotId; kind?: "bot" | "cto"; home: BotHome | null; deleted?: boolean; createdBy?: { kind: "person" } | { kind: "bot"; botId: BotId }; status?: { sessionId: string; homeDeviceId?: string; texts?: true } }[],
   chat: ChatFake | null = null,
-  options: { cloudApi?: unknown; stateDir?: string; projects?: BotHostRouterDeps["projects"] } = {},
+  options: { cloudApi?: unknown; stateDir?: string; projects?: BotHostRouterDeps["projects"]; texts?: BotHostRouterDeps["texts"]; moveRefusal?: BotHostRouterDeps["moveRefusal"] } = {},
 ) {
   const bots = new Map(rows.filter((row) => !row.deleted).map((row) => [row.id, {
     id: row.id,
@@ -48,16 +59,17 @@ function setup(
     isDeleted: (id: BotId) => deleted.has(id),
     canonicalId: (id: BotId) => id,
     read: () => ({ bots: [...bots.values()], deleted: [], skipped: [] }),
-    onChange: () => () => {},
+    onChange: vi.fn((_listener: () => void) => () => {}),
+    write: vi.fn(async (_writes: unknown[]) => {}),
   };
   const bridgeCall = vi.fn(async (input: { machine: string; params?: Record<string, unknown> }) => ({ result: { from: input.machine } }));
   const scopesGet = vi.fn(async () => { throw new Error("no project runtime in this test"); });
-  const hostScout = vi.fn(async () => {
-    if (!chat) throw new Error("no bots scope runtime in this test");
-    return { runtime: { agentChatService: chat }, set: {} };
-  });
   const stateDir = options.stateDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "ade-bot-router-"));
   dirs.push(stateDir);
+  const hostScout = vi.fn(async () => {
+    if (!chat) throw new Error("no bots scope runtime in this test");
+    return { runtime: { agentChatService: chat, workspaceRoot: stateDir, projectRoot: stateDir }, set: {} };
+  });
   const router = createBotHostRouter({
     registry: registry as unknown as BotHostRouterDeps["registry"],
     // This machine has the app's checkout.
@@ -77,6 +89,8 @@ function setup(
     }),
     cloudApi: async () => (options.cloudApi ?? null) as never,
     serverVersion: "test",
+    ...(options.texts ? { texts: options.texts } : {}),
+    ...(options.moveRefusal ? { moveRefusal: options.moveRefusal } : {}),
     stateDir,
     logger: { info: () => {}, warn: () => {} } as never,
   });
@@ -99,6 +113,25 @@ describe("where a scout's calls go", () => {
   ])("%s", (_label, id, home, expected) => {
     const { router } = setup([{ id, home }]);
     expect(router.resolve(id)).toMatchObject(expected);
+  });
+
+  // Opening a project makes its `cto` folder, so a memory that never came would look whole.
+  it("says a project CTO's memory didn't come with a move, also once its project is open", async () => {
+    const rootPath = fs.mkdtempSync(path.join(os.tmpdir(), "ade-moved-lead-"));
+    dirs.push(rootPath);
+    const memoryDir = path.join(resolveAdeLayout(rootPath).adeDir, "cto");
+    const { router, scopesGet } = setup([{ id: CTO, home: machineHome(THERE) }], null, {
+      projects: { list: () => [{ projectId: "project-app", rootPath, displayName: "app", gitOriginUrl: ORIGIN, lastOpenedAt: 1 }] },
+    });
+    scopesGet.mockImplementation((async () => {
+      fs.mkdirSync(memoryDir, { recursive: true });
+      return { runtime: { projectRoot: rootPath, agentChatService: {} } };
+    }) as never);
+
+    fs.mkdirSync(memoryDir, { recursive: true });
+    expect((await router.openMovedScout(CTO)).memoryDir).toBe(memoryDir);
+    fs.rmSync(memoryDir, { recursive: true });
+    expect((await router.openMovedScout(CTO)).memoryDir).toBeNull();
   });
 
   it("refuses a deleted or unknown scout, even a project CTO whose checkout is here", () => {
@@ -128,7 +161,7 @@ describe("where a scout's calls go", () => {
     const { createMachineConnectionPool } = await import("../account/machineBridge");
     const pool = createMachineConnectionPool({
       poolId: "scout-test", pairedStoreFile: "unused", deviceName: () => "Studio",
-      initializeParams: () => ({}), appVersion: "test", projectRoots: () => [],
+      initializeParams: () => ({}), appVersion: "test",
       who: "agent", requestNoun: "call", logPrefix: "test",
     });
     // Exercise the real bridge wrapper, which carries the wire refusal as cause.
@@ -319,6 +352,18 @@ describe("a scout's identity: the person's fields", () => {
   });
 });
 
+// Every client reads this flag to offer texting; a computer on an older build never writes it.
+it("marks rows an older build wrote, once, and only for this computer's scouts", () => {
+  const { registry } = setup([
+    { id: SCOUT, home: machineHome(HERE), status: { sessionId: "s-here" } },
+    { id: CTO, home: machineHome(THERE), status: { sessionId: "s-there" } },
+  ], null, { texts: { readAccountToken: async () => null, relayBaseUrl: () => "", fetchImpl: vi.fn() as never, logger: { info: () => {}, warn: () => {} } as never } });
+  const changed = registry.onChange.mock.calls[0]![0];
+  changed();
+  changed();
+  expect(registry.write.mock.calls).toEqual([[[{ part: "status", botId: SCOUT, value: { sessionId: "s-here", texts: true } }]]]);
+});
+
 describe("asks kept for a resting cloud home", () => {
   const home = cloudHome({ instanceId: "i-1", deviceId: "device-cloud", machineKey: "machine-cloud" });
   const cloudAsk = (requestId: string) => ({
@@ -329,12 +374,13 @@ describe("asks kept for a resting cloud home", () => {
   // Data-loss path: an accepted ask stays on disk until the account's queue takes it.
   it("keeps an ask through a failed retry until the queue takes it, and refuses one it can't keep", async () => {
     let queueUp = false;
+    let refusedWith: Error | null = null;
     const sent: string[] = [];
     const sendChatMessage = vi.fn(async (_machineKey: string, _sessionId: string, message: { messageId: string }) => {
-      if (!queueUp) throw new Error("queue unavailable");
+      if (!queueUp) throw refusedWith ?? new Error("queue unavailable");
       sent.push(message.messageId);
     });
-    const rows = [{ id: SCOUT, home, status: { sessionId: "cloud-chat" } }];
+    const rows = [{ id: SCOUT, home, status: { sessionId: "cloud-chat", homeDeviceId: "device-cloud" } }];
     const { router, stateDir } = setup(rows, null, { cloudApi: { sendChatMessage } });
     const kept = (): string[] => JSON.parse(fs.readFileSync(path.join(stateDir, "deferred-asks.json"), "utf8"))
       .map((entry: { ask: { requestId: string } }) => entry.ask.requestId);
@@ -348,12 +394,47 @@ describe("asks kept for a resting cloud home", () => {
     expect(kept()).toEqual([]);
     expect(sent).toHaveLength(1);
 
-    // Nowhere to keep it (the state folder can't be made): refused, so the asker sends it again.
+    // Nothing can wake its computer (it is signed out): the asker is told why, and nothing waits unseen.
     queueUp = false;
+    refusedWith = Object.assign(new Error("Signed out."), { code: "computer_unavailable" });
+    await expect(router.port.ask(cloudAsk("r3"))).resolves.toEqual({ accepted: false, code: "home_offline", message: "Signed out." });
+    expect(kept()).toEqual([]);
+
+    // Nowhere to keep it (the state folder can't be made): refused, so the asker sends it again.
+    refusedWith = null;
     const file = path.join(stateDir, "not-a-folder");
     fs.writeFileSync(file, "");
     const blocked = setup(rows, null, { cloudApi: { sendChatMessage }, stateDir: path.join(file, "state") });
     await expect(blocked.router.port.ask(cloudAsk("r2"))).resolves.toMatchObject({ accepted: false, code: "home_offline" });
+  });
+
+  it("starts no turn while DAEX Cloud moves the scout's computer: the caller hears it is moving, and an ask waits with the files that move", async () => {
+    const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-moving-"));
+    dirs.push(adeHome);
+    vi.stubEnv("ADE_CLOUD_INSTANCE_ID", "abcde12345");
+    vi.useFakeTimers();
+    const mark = path.join(adeHome, "cloud", "moving.json");
+    fs.mkdirSync(path.dirname(mark));
+    fs.writeFileSync(mark, JSON.stringify({ until: Date.now() + 60 * 60_000 }));
+    const turn = vi.fn(async (input: { requestId?: string }) => ({ accepted: true, requestId: input?.requestId, delivery: "now" }));
+    const chat = new Proxy({} as ChatFake, { get: (_target, name) => (name === "then" ? undefined : turn) });
+    const { router, stateDir } = setup([{ id: SCOUT, home: machineHome(HERE), status: { sessionId: "chat-1", homeDeviceId: HERE } }], chat, { moveRefusal: () => cloudMoveSendRefusal(adeHome) });
+    const person = { role: "cto" as const, userClient: true, remoteBrain: false };
+
+    for (const method of ["ask", "chat.send", "chat.startScout", "chat.steer", "chat.approve", "chat.respondToInput", "chat.recoverTurn", "chat.startCodexRealtime"]) {
+      await expect(router.call({ botId: SCOUT, method, args: cloudAsk("r0") }, person), method).rejects.toMatchObject({ code: "computer_moving" });
+    }
+    await expect(router.port.ask(cloudAsk("r1"))).resolves.toMatchObject({ accepted: true });
+    await router.flushDeferred();
+    const kept = () => JSON.parse(fs.readFileSync(path.join(stateDir, "deferred-asks.json"), "utf8")).map((entry: { ask: { requestId: string } }) => entry.ask.requestId);
+    // A move takes longer than the fast tries go on.
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    expect([turn.mock.calls.length, kept()]).toEqual([0, ["r1"]]);
+
+    // Nothing else happens on this computer, and the ask goes all the same.
+    fs.rmSync(mark);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect([turn.mock.calls.map(([input]) => input.requestId), kept()]).toEqual([["r1"], []]);
   });
 
   it("uses caller-supplied launchId for chat.startScout and never reuses a cancelled in-flight launch", async () => {
@@ -465,13 +546,639 @@ describe("asks kept for a resting cloud home", () => {
     ]);
   });
 
-  it("marks bots.call no_session refusals as expected", async () => {
-    const { expectedErrorKind } = await import("../../../../desktop/src/shared/expectedError");
-    const { isExpectedOutcome } = await import("../../../../desktop/src/shared/sentry/expectedFailure");
-    const err = new BotCallError("This scout has no chat yet. Open it once to start one.", "no_session");
+  it("handles gone cloud computer relaunch, adProof, per-message cancel, and retry preservation", async () => {
+    const { CLOUD_BOT_COMPUTER_GONE_CODE } = await import("../../../../account-directory/src/cloud/contract");
+    const person = { role: "cto" as const, userClient: true, remoteBrain: false };
+    const deadHome = { ...cloudHome({ instanceId: "i-dead", deviceId: "device-dead", machineKey: "machine-dead" }), sizeId: "medium" } as BotHome;
+    const startLaunchCalls: Array<Record<string, unknown>> = [];
+    let failLaunch: Error | null = null;
+    let launchState: string = "starting";
+    const sendChatMessage = vi.fn(async () => {
+      throw Object.assign(new Error("gone"), { code: CLOUD_BOT_COMPUTER_GONE_CODE });
+    });
+    const startLaunch = vi.fn(async (args: Record<string, unknown>) => {
+      startLaunchCalls.push(args);
+      if (failLaunch) throw failLaunch;
+      return { launchId: args.launchId, state: "starting" };
+    });
+    const launchStatus = vi.fn(async (id: string) => ({ launchId: id, state: launchState }));
+    const { router, registry, bots } = setup(
+      [{ id: SCOUT, home: deadHome, status: { sessionId: "old-chat", homeDeviceId: "device-dead" } }],
+      null,
+      { cloudApi: { sendChatMessage, startLaunch, launchStatus } },
+    );
+    registry.write.mockImplementation(async (writes: unknown[]) => {
+      for (const w of writes as Array<{ part: string; botId: BotId; value: BotHome }>) {
+        if (w.part === "home") bots.get(w.botId)!.home = w.value;
+      }
+    });
+
+    // 409 cloud_bot_computer_gone resets home to pending cloud and launches with adProof for person's start.
+    const first = await router.call(
+      { botId: SCOUT, method: "chat.startScout", args: { text: "First msg", clientSendId: "send-1", launchId: "launch-a" } },
+      person,
+    );
+    expect(first).toMatchObject({ started: true, launchId: "launch-a" });
+    // The size the person picked outlives the deleted computer: the new one is asked for at that size.
+    expect(bots.get(SCOUT)!.home).toMatchObject({ kind: "cloud", instanceId: null, deviceId: null, machineKey: null, sizeId: "medium" });
+    expect(startLaunchCalls[0]).toMatchObject({ launchId: "launch-a", kind: "bot", sizeId: "medium", adProof: { chatId: "launch-a", messageId: "send-1" } });
+
+    // Second held message while booting shares the live launch and is listed with clientSendId.
+    await router.call(
+      { botId: SCOUT, method: "chat.startScout", args: { text: "Second msg", clientSendId: "send-2", launchId: "launch-a" } },
+      person,
+    );
+    expect(startLaunchCalls).toHaveLength(1);
+    expect(await router.call({ botId: SCOUT, method: "chat.heldStart" }, person)).toMatchObject({
+      held: [
+        { text: "First msg", clientSendId: "send-1" },
+        { text: "Second msg", clientSendId: "send-2" },
+      ],
+    });
+
+    // Retrying an already-held start with a new launchId keeps it held (and its order) if the new launch fails immediately.
+    launchState = "failed";
+    failLaunch = new Error("quota");
+    await expect(router.call(
+      { botId: SCOUT, method: "chat.startScout", args: { text: "First msg", clientSendId: "send-1", launchId: "launch-b" } },
+      person,
+    )).rejects.toThrow("quota");
+    expect(await router.call({ botId: SCOUT, method: "chat.heldStart" }, person)).toMatchObject({
+      held: [
+        { text: "First msg", clientSendId: "send-1" },
+        { text: "Second msg", clientSendId: "send-2" },
+      ],
+    });
+
+    // Cancelling one clientSendId removes only that entry and reports left: 1; cancelling all clears the rest.
+    failLaunch = null;
+    launchState = "starting";
+    await router.call(
+      { botId: SCOUT, method: "chat.startScout", args: { text: "First msg", clientSendId: "send-1", launchId: "launch-c" } },
+      person,
+    );
+    expect(await router.call({ botId: SCOUT, method: "chat.cancelStart", args: { clientSendId: "send-2" } }, person))
+      .toEqual({ cancelled: true, removed: 1, left: 1 });
+    expect(await router.call({ botId: SCOUT, method: "chat.cancelStart" }, person))
+      .toEqual({ cancelled: true, removed: 1, left: 0 });
+    expect(await router.call({ botId: SCOUT, method: "chat.heldStart" }, person)).toEqual({ held: [] });
+
+    // Agent ask never carries adProof on its relaunch.
+    bots.get(SCOUT)!.home = deadHome;
+    await router.port.ask(cloudAsk("ask-no-proof"));
+    expect(startLaunchCalls.at(-1)?.adProof).toBeUndefined();
+  });
+
+  it("keeps lastReplySeq monotonic across moves and delivers held asks when moved to an online machine", async () => {
+    const pendingHome = cloudHome({ instanceId: null, deviceId: null, machineKey: null });
+    const { router, bridgeCall, registry, bots } = setup(
+      [{ id: SCOUT, home: pendingHome }],
+      null,
+      { cloudApi: { startLaunch: vi.fn(async () => ({ launchId: "l-move" })) } },
+    );
+
+    // Queue an ask and a personStart while pending cloud, then move the scout to an online machine.
+    const person = { role: "cto" as const, userClient: true, remoteBrain: false };
+    await router.port.ask(cloudAsk("ask-move"));
+    await router.call({ botId: SCOUT, method: "chat.startScout", args: { text: "Wait for me", clientSendId: "p-move" } }, person);
+    bots.get(SCOUT)!.home = machineHome(THERE);
+    await router.flushDeferred();
+    expect(bridgeCall).toHaveBeenCalledWith(expect.objectContaining({ machine: "machine-there", params: expect.objectContaining({ method: "ask" }) }));
+    // Person's held start stays kept rather than dropped when moved to a remote machine.
+    expect(await router.call({ botId: SCOUT, method: "chat.heldStart" }, person)).toMatchObject({
+      held: [{ text: "Wait for me", clientSendId: "p-move" }],
+    });
+
+    // Status seq never goes backwards across moves when the new home writes a lower local count.
+    bots.get(SCOUT)!.home = machineHome(HERE);
+    (bots.get(SCOUT) as { readSeq?: number }).readSeq = 5;
+    (bots.get(SCOUT) as { status?: Record<string, unknown> }).status = { sessionId: "old-s", lastReplySeq: 5, lastReplyAt: "2026-12-03T00:00:00.000Z" };
+    let emitStatus!: (botId: BotId, status: { sessionId: string; lastReplySeq?: number; lastReplyAt?: string; state?: "idle" | "working" }) => void;
+    router.attachChatService({ onBotStatusChange: (cb) => { emitStatus = cb as never; return () => {}; } });
+    emitStatus(SCOUT, { sessionId: "new-s", lastReplySeq: 1, lastReplyAt: "2026-12-03T01:00:00.000Z", state: "idle" });
+    await vi.waitFor(() => expect(registry.write).toHaveBeenCalled());
+    const written = (registry.write.mock.calls.at(-1)?.[0] as Array<{ part: string; value: { lastReplySeq?: number } }>)
+      .find((w) => w.part === "status");
+    expect(written?.value.lastReplySeq).toBeGreaterThan(5);
+  });
+
+  it("holds a first message while bots.status still names the old computer, then sends it to the new chat", async () => {
+    const person = { role: "cto" as const, userClient: true, remoteBrain: false };
+    const sent: Array<{ machineKey: string; sessionId: string; text: string }> = [];
+    const sendChatMessage = vi.fn(async (machineKey: string, sessionId: string, body: { text: string }) => {
+      sent.push({ machineKey, sessionId, text: body.text });
+    });
+    const startLaunch = vi.fn(async (args: { launchId: string }) => ({ launchId: args.launchId, state: "starting" }));
+    const { router, bots } = setup(
+      [{
+        id: SCOUT,
+        home: cloudHome({ instanceId: null, deviceId: null, machineKey: null }),
+        status: { sessionId: "old-chat", homeDeviceId: "device-old" },
+      }],
+      null,
+      { cloudApi: { sendChatMessage, startLaunch } },
+    );
+
+    await router.call(
+      { botId: SCOUT, method: "chat.startScout", args: { text: "Hello new home", clientSendId: "send-1", launchId: "launch-new" } },
+      person,
+    );
+
+    // New cloud home writes `bots.home` before its own `bots.status` lands: must NOT send to the stale chat id.
+    bots.get(SCOUT)!.home = cloudHome({ instanceId: "i-new", deviceId: "device-new", machineKey: "machine-new" });
+    await router.flushDeferred();
+    expect(sent).toEqual([]);
+    expect(await router.call({ botId: SCOUT, method: "chat.heldStart" }, person)).toMatchObject({
+      held: [{ text: "Hello new home", clientSendId: "send-1" }],
+    });
+
+    // Once the new computer publishes its status row, the held message goes to the new chat.
+    // One that fails for a moment keeps its place: the message typed after it never goes first.
+    const start = async (text: string, clientSendId: string) =>
+      await router.call({ botId: SCOUT, method: "chat.startScout", args: { text, clientSendId } }, person);
+    await start("Not this", "send-back");
+    bots.get(SCOUT)!.status = { sessionId: "new-chat", homeDeviceId: "device-new" };
+    sendChatMessage.mockRejectedValueOnce(new Error("network"));
+    await router.flushDeferred();
+    expect(sent).toEqual([]);
+    // One the person takes back while an earlier one is out never goes.
+    sendChatMessage.mockImplementationOnce(async (machineKey, sessionId, body) => {
+      await router.call({ botId: SCOUT, method: "chat.cancelStart", args: { clientSendId: "send-back" } }, person);
+      sent.push({ machineKey, sessionId, text: body.text });
+    });
+    await start("And then this", "send-2");
+    await router.flushDeferred();
+    expect(sent).toEqual([
+      { machineKey: "machine-new", sessionId: "new-chat", text: "Hello new home" },
+      { machineKey: "machine-new", sessionId: "new-chat", text: "And then this" },
+    ]);
+    expect(await router.call({ botId: SCOUT, method: "chat.heldStart" }, person)).toEqual({ held: [] });
+  });
+
+  // Data-loss path: the order the person typed in, and no message that ends without a word.
+  it("a new message waits behind a kept one, and one the account refuses for good stays with its reason until it is dropped", async () => {
+    vi.useFakeTimers();
+    const person = { role: "cto" as const, userClient: true, remoteBrain: false };
+    const sent: string[] = [];
+    let answer: ((text: string) => Error | null) = () => new Error("network");
+    const sendChatMessage = vi.fn(async (_machineKey: string, _sessionId: string, body: { text: string }) => {
+      const error = answer(body.text);
+      if (error) throw error;
+      sent.push(body.text);
+    });
+    const rows = [{ id: SCOUT, home, status: { sessionId: "cloud-chat", homeDeviceId: "device-cloud" } }];
+    const cloud: { cloudApi: unknown } = { cloudApi: { sendChatMessage } };
+    const { router, stateDir, bots } = setup(rows, null, cloud);
+    const start = (text: string) => router.call({ botId: SCOUT, method: "chat.startScout", args: { text, clientSendId: `id-${text}` } }, person);
+    const read = async () => await router.call({ botId: SCOUT, method: "chat.heldStart" }, person) as { held: Array<{ text: string; sentAs: string }>; refused?: Array<{ id: string; text: string; reason: string }> };
+
+    await start("one");
+    // "one" fails again just before, and the account would take "two" now.
+    answer = (text) => (text === "one" ? new Error("network") : null);
+    await start("two");
+    expect(sent).toEqual([]);
+    expect((await read()).held.map((entry) => entry.text)).toEqual(["one", "two"]);
+
+    // "Try again" (the computer moves) keeps it first; a refusal for good lets the next one go.
+    answer = (text) => (text === "one" ? Object.assign(new Error("It moves."), { code: "computer_busy", status: 409 }) : null);
+    await router.flushDeferred();
+    expect(sent).toEqual([]);
+    answer = (text) => (text === "one" ? Object.assign(new Error("Too many are awake."), { code: "too_many_awake", status: 429 }) : null);
+    await router.flushDeferred();
+    expect(sent).toEqual([]);
+    answer = (text) => (text === "one" ? Object.assign(new Error("No credits left."), { code: "out_of_hours", status: 402 }) : null);
+    await router.flushDeferred();
+    expect(sent).toEqual(["two"]);
+    expect(await read()).toMatchObject({ held: [], refused: [{ id: "id-one", text: "one", reason: "No credits left." }] });
+
+    // One that waited a day is not dropped in silence either, and it holds up nobody.
+    answer = () => new Error("network");
+    await start("three");
+    const file = path.join(stateDir, "deferred-asks.json");
+    const entries = JSON.parse(fs.readFileSync(file, "utf8")) as Array<{ at: number; ask: { text: string } }>;
+    fs.writeFileSync(file, JSON.stringify(entries.map((entry) => (entry.ask.text === "three" ? { ...entry, at: entry.at - 25 * 60 * 60_000 } : entry))));
+    answer = () => null;
+    await start("four");
+    expect(sent).toEqual(["two", "four"]);
+    expect((await read()).refused?.map((entry) => entry.text)).toEqual(["one", "three"]);
+
+    // Its day can also end while the scout can take nothing and nothing else happens: windows hear of it.
+    answer = () => new Error("network");
+    await start("later");
+    const status = bots.get(SCOUT)!.status;
+    bots.get(SCOUT)!.status = null;
+    await vi.advanceTimersByTimeAsync(23 * 60 * 60_000);
+    expect((await read()).held.map((entry) => entry.text)).toEqual(["later"]);
+    const heard: string[] = [];
+    const stop = router.subscribe((event) => heard.push(event.kind));
+    await vi.advanceTimersByTimeAsync(61 * 60_000);
+    stop();
+    expect(heard).toEqual(["registry"]);
+    expect((await read()).refused?.map((entry) => entry.text)).toEqual(["one", "three", "later"]);
+    await router.call({ botId: SCOUT, method: "chat.cancelStart", args: { clientSendId: "id-later" } }, person);
+    bots.get(SCOUT)!.status = status;
+
+    // One that keeps failing for a moment is still tried when nothing else happens: once a minute, after the fast tries.
+    answer = () => new Error("network");
+    await start("five");
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    expect(sent).not.toContain("five");
+    const tries = sendChatMessage.mock.calls.length;
+    answer = () => null;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(sendChatMessage.mock.calls.length).toBe(tries + 1);
+    expect(sent.at(-1)).toBe("five");
+
+    // Two that overlap: the first one fails for a moment after the second was typed.
+    answer = (text) => (text === "six" ? new Error("network") : null);
+    const triesBefore = sendChatMessage.mock.calls.length;
+    await Promise.all([start("six"), start("seven")]);
+    expect(sent.at(-1)).toBe("five");
+    // The second is kept at once, not after one more try of the first: a server that doesn't answer takes minutes each.
+    expect(sendChatMessage.mock.calls.length).toBe(triesBefore + 1);
+    answer = () => null;
+    const ids = (await read()).held.map((entry) => entry.sentAs);
+    await router.flushDeferred();
+    expect(sent.slice(-2)).toEqual(["six", "seven"]);
+    // A window finds a kept message in the chat by the id it is sent with, not by its words.
+    expect(sendChatMessage.mock.calls.slice(-2).map(([, , body]) => (body as unknown as { messageId: string }).messageId)).toEqual(ids);
+
+    // The place counts from the moment a message comes in, also when the account's sign-in is slow for it.
+    answer = () => new Error("network");
+    const api = cloud.cloudApi;
+    let signedIn = (_api: unknown): void => {};
+    cloud.cloudApi = new Promise((resolve) => { signedIn = resolve; });
+    const eighth = start("eight");
+    await vi.advanceTimersByTimeAsync(0);
+    cloud.cloudApi = api;
+    const ninth = start("nine");
+    await vi.advanceTimersByTimeAsync(0);
+    signedIn(api);
+    await Promise.all([eighth, ninth]);
+    expect((await read()).held.map((entry) => entry.text)).toEqual(["eight", "nine"]);
+
+    // A full list takes no more and says so. No kept or refused message is dropped for another.
+    const full = JSON.parse(fs.readFileSync(file, "utf8")) as Array<{ refused?: string; ask: { requestId: string } }>;
+    const waiting = full.find((entry) => !entry.refused)!;
+    fs.writeFileSync(file, JSON.stringify([...full, ...Array.from({ length: 198 }, (_, index) => ({ ...waiting, ask: { ...waiting.ask, requestId: `more-${index}` } }))]));
+    await expect(start("ten")).rejects.toThrow("nothing was sent");
+    expect((await read()).refused?.map((entry) => entry.text)).toEqual(["one", "three"]);
+    expect((await read()).held).toHaveLength(200);
+    await router.call({ botId: SCOUT, method: "chat.cancelStart" }, person);
+
+    for (const clientSendId of ["id-one", "id-three"]) await router.call({ botId: SCOUT, method: "chat.cancelStart", args: { clientSendId } }, person);
+    expect(await read()).toEqual({ held: [] });
+  });
+
+  it("dedupes startScout by stored clientSendId after a restart while still steering a second message", async () => {
+    const person = { role: "cto" as const, userClient: true, remoteBrain: false };
+    const storedEvents: Array<{ event: { type: string; clientSendId?: string } }> = [
+      { event: { type: "user_message", clientSendId: "send-1" } },
+    ];
+    const sendMessage = vi.fn(async (args: { clientSendId?: string }) => {
+      storedEvents.push({ event: { type: "user_message", clientSendId: args.clientSendId } });
+    });
+    const chat: ChatFake = {
+      listBotSessions: vi.fn(async () => [{ sessionId: "chat-1" }]),
+      ensureIdentitySession: vi.fn(async () => ({ id: "chat-1" })),
+      getChatEventHistory: vi.fn(async () => ({ events: storedEvents })),
+      sendMessage,
+    };
+    const { router } = setup([{ id: SCOUT, home: machineHome(HERE) }], chat);
+
+    // Retry of the already-persisted clientSendId returns started without re-sending.
+    await expect(
+      router.call({ botId: SCOUT, method: "chat.startScout", args: { text: "First msg", clientSendId: "send-1" } }, person),
+    ).resolves.toEqual({ started: true, sessionId: "chat-1" });
+    expect(sendMessage).not.toHaveBeenCalled();
+
+    // A different clientSendId typed while starting still goes through as a steer.
+    await expect(
+      router.call({ botId: SCOUT, method: "chat.startScout", args: { text: "Second msg", clientSendId: "send-2" } }, person),
+    ).resolves.toEqual({ started: true, sessionId: "chat-1" });
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    expect(sendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: "chat-1", text: "Second msg", clientSendId: "send-2" }),
+      expect.objectContaining({ routeActiveToSteer: true }),
+    );
+
+    // A full queue drops the message: the caller must not read it as sent, or it deletes its copy.
+    sendMessage.mockResolvedValueOnce({ queued: false, reason: "queue_full" } as never);
+    await expect(
+      router.call({ botId: SCOUT, method: "chat.startScout", args: { text: "Third msg", clientSendId: "send-3" } }, person),
+    ).rejects.toThrow("queue is full");
+  });
+
+  it("maps missing screenshot files in chat.getImageDataUrl to expected not_found BotCallError", async () => {
+    const person = { role: "cto" as const, userClient: true, remoteBrain: false };
+    const { router } = setup([{ id: SCOUT, home: machineHome(HERE) }], {
+      listBotSessions: vi.fn(async () => [{ sessionId: "chat-1" }]),
+    });
+    const err = await router
+      .call({ botId: SCOUT, method: "chat.getImageDataUrl", args: { path: "screenshots/cleaned-up.png" } }, person)
+      .catch((error: unknown) => error);
+    expect(err).toBeInstanceOf(BotCallError);
+    expect((err as BotCallError).code).toBe("not_found");
+    expect((err as Error).message).toBe("That picture is no longer on this computer.");
     expect(expectedErrorKind(err)).toBe("user");
-    expect(isExpectedOutcome(new Error(`Remote DAEX service method bots.call failed (code -32000): ${err.message} Details: {"code":"no_session"}`))).toBe(true);
-    expect(isExpectedOutcome(new Error("This scout has no chat yet. Open it once to start one."))).toBe(true);
-    expect(isExpectedOutcome(new Error("Refusing to access DAEX runtime paths"))).toBe(true);
+  });
+
+  it("graduates an unbooted project Lead via findChat and migrates same-project, cross-project children, outbox, and mirrored cards", async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-adopt-lead-"));
+    dirs.push(stateDir);
+    configureExternalChatStore(path.join(stateDir, "external-chats.json"));
+    const leadId = "lead-unbooted-1";
+    const projARoot = path.join(stateDir, "proj-a");
+    const projBRoot = path.join(stateDir, "proj-b");
+    // Unbooted project A has the Lead's transcript on disk so `findChat` locates it.
+    const transcriptDir = resolveAdeLayout(projARoot).chatTranscriptsDir;
+    fs.mkdirSync(transcriptDir, { recursive: true });
+    fs.writeFileSync(path.join(transcriptDir, `${leadId}.jsonl`), "");
+
+    const reparentedA: unknown[] = [];
+    const reparentedB: unknown[] = [];
+    const leadDeleted: unknown[] = [];
+    let bootedA = false;
+
+    const projARuntime = {
+      projectRoot: projARoot,
+      project: { displayName: "Project A" },
+      sessionService: {
+        get: (id: string) => (id === leadId ? { id: leadId, lead: { childReportMode: "immediate" } } : null),
+      },
+      agentChatService: {
+        permissionLevelOf: (id: string) => (id === leadId ? "auto-edit" : null),
+        getSessionSummary: vi.fn(async (id: string) => (id === leadId ? { sessionId: leadId, status: "idle", modelId: "gpt-5.6-sol", title: "Release Lead" } : null)),
+        prepareCloudRestCapsule: vi.fn(async () => ({ capsule: null })),
+        readFullTranscriptEnvelopes: vi.fn(() => []),
+        listSessions: vi.fn(async () => [
+          { sessionId: leadId, archivedAt: null },
+          { sessionId: "child-a1", orchestrationParentSessionId: leadId, spawnKind: "subagent", archivedAt: null, title: "Worker A" },
+          { sessionId: "child-a2", orchestrationParentSessionId: leadId, spawnKind: "subagent", archivedAt: null, title: "Worker A2" },
+        ]),
+        listPendingInputs: vi.fn(({ sessionId }: { sessionId: string }) => ({
+          requests: sessionId === "child-a1"
+            ? [
+                {
+                  requestId: "req-a1",
+                  itemId: "req-a1",
+                  source: "codex",
+                  kind: "question",
+                  title: "Confirm migration?",
+                  questions: [{ id: "q1", question: "Confirm migration?" }],
+                  allowsFreeform: true,
+                  blocking: true,
+                  canProceedWithoutAnswer: false,
+                },
+                {
+                  requestId: "req-perm",
+                  itemId: "req-perm",
+                  source: "codex",
+                  kind: "permissions",
+                  title: "Grant permissions",
+                  questions: [],
+                  allowsFreeform: false,
+                  blocking: true,
+                  canProceedWithoutAnswer: false,
+                },
+              ]
+            : sessionId === "child-a2"
+              ? [{
+                  requestId: "req-a2",
+                  itemId: "req-a2",
+                  source: "codex",
+                  kind: "question",
+                  title: "Already mirrored by setParent",
+                  questions: [{ id: "q2", question: "Already mirrored?" }],
+                  allowsFreeform: true,
+                  blocking: true,
+                  canProceedWithoutAnswer: false,
+                }]
+              : [],
+        })),
+        setParent: vi.fn((args: { sessionId: string; parentSessionId: string }) => {
+          reparentedA.push(args);
+          // Simulate real `agentChatService.setParent` migrating child-a2's card itself.
+          if (args.sessionId === "child-a2") {
+            chats.router.mirrorChildPendingInput?.({
+              kind: "open",
+              parentSessionId: args.parentSessionId,
+              childSessionId: "child-a2",
+              childProjectRoot: projARoot,
+              childItemId: "req-a2",
+              eventKind: "tool_call",
+              requestKind: "question",
+              description: "Already mirrored by setParent",
+              detail: null,
+              request: {
+                requestId: "child_card:child-a2:req-a2",
+                itemId: "child_card:child-a2:req-a2",
+                source: "codex",
+                kind: "question",
+                title: "Already mirrored by setParent",
+                questions: [{ id: "q2", question: "Already mirrored?" }],
+                allowsFreeform: true,
+                blocking: true,
+                canProceedWithoutAnswer: false,
+                turnId: null,
+              },
+            });
+          }
+        }),
+        deleteSession: vi.fn(async (args: unknown) => { leadDeleted.push(args); }),
+      },
+    };
+
+    const projBRuntime = {
+      projectRoot: projBRoot,
+      sessionService: { get: () => null },
+      agentChatService: {
+        permissionLevelOf: (id: string) => (id === "child-b1" ? "auto-edit" : null),
+        listSessions: vi.fn(async () => [
+          { sessionId: "child-b1", orchestrationParentSessionId: leadId, spawnKind: "subagent", archivedAt: null, title: "Worker B" },
+        ]),
+        setParent: vi.fn((args: unknown) => { reparentedB.push(args); }),
+      },
+    };
+
+    let createdScoutSessionId = "";
+    const botsDeliveries: unknown[] = [];
+    const botsMirroredEvents: unknown[] = [];
+    const botsRuntime = {
+      agentChatService: {
+        permissionLevelOf: (id: string) => (id === createdScoutSessionId ? "full-auto" : null),
+        restoreSavedCloudChat: vi.fn(async (args: { sessionId: string }) => { createdScoutSessionId = args.sessionId; }),
+        listBotSessions: vi.fn(async () => [{ sessionId: createdScoutSessionId }]),
+        deliverExternalChildCompletion: vi.fn(async (wake: unknown) => {
+          botsDeliveries.push(wake);
+          return "delivered";
+        }),
+        receiveExternalChildPendingInput: vi.fn((event: unknown) => { botsMirroredEvents.push(event); }),
+        deleteSession: vi.fn(async () => undefined),
+      },
+      sessionService: {
+        get: (id: string) => (createdScoutSessionId && id === createdScoutSessionId ? { id: createdScoutSessionId, identityKey: "cto" } : null),
+      },
+    };
+
+    // Seed a backed-off local outbox wake for the unbooted Lead so graduation
+    // migrates and delivers it to the new Scout without pre-booting project A.
+    fs.writeFileSync(path.join(stateDir, "external-parent-wakes.json"), JSON.stringify([{
+      key: spawnDeliveryKey(leadId, "child-b1", "turn-b1"),
+      wake: {
+        parentSessionId: leadId,
+        childSessionId: "child-b1",
+        childTitle: "Worker B",
+        childProvider: "codex",
+        spawnKind: "subagent",
+        resultStatus: "completed",
+        summary: "done",
+        spawnCompletion: { childSessionId: "child-b1", childTitle: "Worker B", spawnKind: "subagent", status: "completed", childTurnId: "turn-b1" },
+        wakeText: "Worker B finished",
+        childProjectRoot: projBRoot,
+      },
+      target: { kind: "local" },
+      attempts: 1,
+      firstQueuedAt: Date.now(),
+      nextAttemptAt: Date.now() + 60_000,
+    }]));
+
+    const chats = createCrossScopeChats({
+      projectRegistry: {
+        list: () => [
+          { projectId: "project-a", rootPath: projARoot },
+          { projectId: "project-b", rootPath: projBRoot },
+        ],
+      },
+      scopeRegistry: {
+        get: async (projectId: string) => {
+          if (projectId === "project-a") {
+            bootedA = true;
+            return { runtime: projARuntime as never };
+          }
+          if (projectId === "project-b") return { runtime: projBRuntime as never };
+          throw new Error(`unexpected project ${projectId}`);
+        },
+        getIfBooted: (projectId: string) => {
+          if (projectId === "project-a" && bootedA) return Promise.resolve({ runtime: projARuntime as never });
+          if (projectId === "project-b") return Promise.resolve({ runtime: projBRuntime as never });
+          return null;
+        },
+        isOpenBlocked: () => false,
+      },
+      personalChatScope: null,
+      botsScope: {
+        stateRoot: path.join(stateDir, "bots"),
+        runtimeForDelivery: async () => botsRuntime as never,
+        peekRuntime: () => Promise.resolve(botsRuntime as never),
+      },
+      stateDir,
+    });
+    const restoreRouter = setExternalParentRouter(chats.router);
+    try {
+      // Seed an existing local cross-project mirrored card from child-b1 -> old leadId.
+      chats.router.mirrorChildPendingInput?.({
+        kind: "open",
+        parentSessionId: leadId,
+        childSessionId: "child-b1",
+        childProjectRoot: projBRoot,
+        childItemId: "item-b1",
+        eventKind: "tool_call",
+        requestKind: "question",
+        description: "Branch name?",
+        detail: null,
+        request: {
+          requestId: "child_card:child-b1:item-b1",
+          itemId: "child_card:child-b1:item-b1",
+          source: "codex",
+          kind: "question",
+          title: "Branch name?",
+          questions: [{ id: "q1", question: "Branch name?" }],
+          allowsFreeform: true,
+          blocking: true,
+          canProceedWithoutAnswer: false,
+          turnId: null,
+        },
+      });
+
+      const registry = {
+        available: () => true,
+        read: () => ({ bots: [], deleted: [], skipped: [] }),
+        write: vi.fn(async () => undefined),
+        onChange: () => () => {},
+        canonicalId: (id: BotId) => id,
+        get: () => null,
+        isDeleted: () => false,
+      };
+      const router = createBotHostRouter({
+        registry: registry as unknown as BotHostRouterDeps["registry"],
+        projects: {
+          list: () => [
+            { projectId: "project-a", rootPath: projARoot, displayName: "Project A", gitOriginUrl: null, lastOpenedAt: 1 },
+            { projectId: "project-b", rootPath: projBRoot, displayName: "Project B", gitOriginUrl: null, lastOpenedAt: 1 },
+          ],
+        },
+        scopes: {
+          get: async (id) => ({ runtime: (id === "project-a" ? projARuntime : projBRuntime) as never }),
+          getIfBooted: (id) => (id === "project-b" ? Promise.resolve({ runtime: projBRuntime as never }) : null),
+        },
+        botsScope: () => ({
+          runtimeForDelivery: async () => botsRuntime as never,
+          bootedRuntime: async () => botsRuntime as never,
+          laneId: async () => "bots-lane-1",
+          hostScout: async () => ({ runtime: botsRuntime as never, set: {} as never }),
+        }),
+        localDeviceId: () => HERE,
+        localMachineKey: () => "machine-here",
+        cloudInstanceId: () => null,
+        crossScopeChats: () => chats,
+        machineBridge: async () => null,
+        cloudApi: async () => null,
+        serverVersion: "test",
+        signedIn: () => true,
+        stateDir,
+        logger: { info: () => {}, warn: () => {} },
+      });
+
+      const adopted = await router.adoptChat(
+        { sessionId: leadId, name: "Release Scout" },
+        { role: "cto", userClient: true, remoteBrain: false },
+      );
+      expect(adopted.sessionId).toBe(createdScoutSessionId);
+      // Unbooted project A was discovered via findChat and booted.
+      expect(bootedA).toBe(true);
+      // Both same-project (child-a1, child-a2) and cross-project (child-b1) children were re-parented to the new Scout.
+      expect(reparentedA).toEqual([
+        { sessionId: "child-a1", parentSessionId: adopted.sessionId, spawnKind: "subagent", allowExternalParent: true },
+        { sessionId: "child-a2", parentSessionId: adopted.sessionId, spawnKind: "subagent", allowExternalParent: true },
+      ]);
+      expect(reparentedB).toEqual([{ sessionId: "child-b1", parentSessionId: adopted.sessionId, spawnKind: "subagent", allowExternalParent: true }]);
+      expect(leadDeleted).toEqual([{ sessionId: leadId, keepSubagents: true, keepCloudRunners: true }]);
+      // Cross-project card (item-b1) and mirrorable same-project cards (req-a1, req-a2) are on the new Scout;
+      // non-mirrorable `permissions` card (`req-perm`) is skipped and `req-a2` is never duplicated.
+      expect(chats.router.collectExternalChildPendingInputs?.(leadId)).toEqual([]);
+      const migratedCards = chats.router.collectExternalChildPendingInputs?.(adopted.sessionId) ?? [];
+      expect(migratedCards).toEqual(expect.arrayContaining([
+        expect.objectContaining({ parentSessionId: adopted.sessionId, childSessionId: "child-b1", childItemId: "item-b1" }),
+        expect.objectContaining({ parentSessionId: adopted.sessionId, childSessionId: "child-a1", childItemId: "req-a1" }),
+        expect.objectContaining({ parentSessionId: adopted.sessionId, childSessionId: "child-a2", childItemId: "req-a2" }),
+      ]));
+      expect(migratedCards.some((card) => card.childItemId === "req-perm")).toBe(false);
+      await vi.waitFor(() => expect(botsMirroredEvents).toEqual(expect.arrayContaining([
+        expect.objectContaining({ kind: "open", parentSessionId: adopted.sessionId, childSessionId: "child-b1", childItemId: "item-b1" }),
+        expect.objectContaining({ kind: "open", parentSessionId: adopted.sessionId, childSessionId: "child-a2", childItemId: "req-a2" }),
+      ])));
+      expect(botsMirroredEvents.filter((event) =>
+        (event as { kind?: string; childItemId?: string }).kind === "open"
+        && (event as { childItemId?: string }).childItemId === "req-a2")).toHaveLength(1);
+      // Queued outbox wake for the old Lead was migrated and delivered to the new Scout.
+      await vi.waitFor(() => expect(botsDeliveries).toEqual([
+        expect.objectContaining({ parentSessionId: adopted.sessionId, childSessionId: "child-b1" }),
+      ]));
+    } finally {
+      restoreRouter();
+      configureExternalChatStore(null);
+      chats.stop();
+    }
   });
 });

@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathsEqual } from "../shared/pathCompare";
 import type { Logger } from "../logging/logger";
 import { resolveBundledResource } from "./bundledResources";
 import {
@@ -67,6 +68,8 @@ export type TranscriptionStatus = {
   binaryInstalled: boolean;
   /** Runtime model present (downloaded). */
   modelInstalled: boolean;
+  /** Only the regular file downloaded to this computer can be removed. */
+  removableModelBytes?: number;
   /** A model download is currently in flight. */
   downloading: boolean;
   /** Resolved transcribe-cli binary path, when present. */
@@ -101,6 +104,7 @@ export type ModelInstallProgress = DownloadProgress & { stage?: "warmup" };
 export type TranscriptionService = {
   transcribe: (pcm: Int16Array | Float32Array, options?: { sampleRate?: number }) => Promise<TranscriptionResult>;
   getStatus: () => TranscriptionStatus;
+  removeModel: () => Promise<void>;
   /**
    * Download the speech model into the runtime model dir (idempotent + single-
    * flight). Resolves when the model is installed and warmed up; rejects on
@@ -286,6 +290,7 @@ export function createTranscriptionService({
   resourcesPath,
   modelDir,
   modelSource,
+  onModelChanged,
   glossary,
 }: {
   logger: Logger;
@@ -298,6 +303,7 @@ export function createTranscriptionService({
   modelDir?: string | null;
   /** Override the model download source (mainly for tests). */
   modelSource?: SpeechModelSource;
+  onModelChanged?: () => void;
   /** Optional pre-loaded glossary (mainly for tests). */
   glossary?: PreparedGlossary;
 }): TranscriptionService {
@@ -323,6 +329,7 @@ export function createTranscriptionService({
   // at a time, like the per-lane refresh serialization in jobEngine.
   let queueTail: Promise<unknown> = Promise.resolve();
 
+  let removingModel = false;
   let modelDownloadPromise: Promise<void> | null = null;
   // Final transcriptions queued or running; previews stand aside for them.
   let activeTranscribes = 0;
@@ -367,6 +374,45 @@ export function createTranscriptionService({
     return { raw: trimmed, cleaned };
   };
 
+  const downloadedModel = () => {
+    if (!modelDir?.trim() || pathsEqual(runtimeModelDir, engineDir)) return null;
+    try {
+      if (!fs.lstatSync(runtimeModelDir).isDirectory()) return null;
+      const stat = fs.lstatSync(speechModelPath(runtimeModelDir));
+      return stat.isFile() ? stat : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const removeModel = async () => {
+    if (removingModel || modelDownloadPromise) throw new Error("Wait for speech model setup to finish.");
+    if (activeTranscribes) throw new Error("Finish dictation before removing the speech model.");
+    const before = downloadedModel();
+    if (!before || !isSpeechModelInstalled(runtimeModelDir)) {
+      throw new Error("There is no installed speech model to remove.");
+    }
+    removingModel = true;
+    try {
+      await worker.unload();
+      const current = downloadedModel();
+      if (!current || current.dev !== before.dev || current.ino !== before.ino || current.mtimeMs !== before.mtimeMs) {
+        throw new Error("The speech model changed. Check Settings and try again.");
+      }
+      // The renderer supplies no path. Never remove the parent directory,
+      // the bundled engine, a fallback model, a link, or a partial download.
+      try {
+        fs.unlinkSync(speechModelPath(runtimeModelDir));
+      } catch (error) {
+        logger.warn("transcription.model_remove_failed", { code: (error as NodeJS.ErrnoException).code });
+        throw new Error("Close any other app using the speech model and check your file permissions, then try again.");
+      }
+      onModelChanged?.();
+    } finally {
+      removingModel = false;
+    }
+  };
+
   const getStatus = (): TranscriptionStatus => {
     const binaryPath = resolveBinary();
     const modelPath = resolveModel();
@@ -374,6 +420,7 @@ export function createTranscriptionService({
       installed: Boolean(binaryPath && modelPath),
       binaryInstalled: Boolean(binaryPath),
       modelInstalled: Boolean(modelPath),
+      removableModelBytes: modelPath === speechModelPath(runtimeModelDir) ? downloadedModel()?.size : undefined,
       downloading: modelDownloadPromise != null,
       binaryPath,
       modelPath,
@@ -384,6 +431,7 @@ export function createTranscriptionService({
     if (process.platform === "linux" && !resolveBinary()) {
       return Promise.reject(new TranscriptionError("engine_unsupported", "Voice transcription is unavailable in this Linux build because its speech engine is not included."));
     }
+    if (removingModel) return Promise.reject(new Error("Wait for speech model removal to finish."));
     // Join an in-flight install before checking disk: the model is on disk
     // while warm-up still runs, and a caller must not resolve ahead of it.
     if (modelDownloadPromise) return modelDownloadPromise;
@@ -410,6 +458,7 @@ export function createTranscriptionService({
       })
       .finally(() => {
         modelDownloadPromise = null;
+        onModelChanged?.();
       });
     return modelDownloadPromise;
   };
@@ -607,6 +656,7 @@ export function createTranscriptionService({
     pcm: Int16Array | Float32Array,
     options?: { sampleRate?: number },
   ): Promise<TranscriptionResult> => {
+    if (removingModel) return Promise.reject(new TranscriptionError("model_not_installed", "Voice model is being removed."));
     // Serialize: append to the queue tail so only one transcribe-cli runs at a time.
     activeTranscribes += 1;
     const run = queueTail.then(
@@ -629,7 +679,7 @@ export function createTranscriptionService({
 
   const preview = async (pcm: Int16Array | Float32Array): Promise<DictationPreview> => {
     if (!pcm?.length) throw new TranscriptionError("empty_audio", "No audio was captured.");
-    if (disposed || !worker.isAvailable() || pcm.length > MAX_DICTATION_PREVIEW_SAMPLES) return { retry: false };
+    if (disposed || removingModel || !worker.isAvailable() || pcm.length > MAX_DICTATION_PREVIEW_SAMPLES) return { retry: false };
     if (activeTranscribes > 0) return { retry: true };
     const status = getStatus();
     const config = workerConfig(status);
@@ -649,7 +699,7 @@ export function createTranscriptionService({
   };
 
   const prepare = (): void => {
-    if (disposed) return;
+    if (disposed || removingModel) return;
     const config = workerConfig(getStatus());
     if (!config || !worker.isAvailable()) return;
     worker.touch();
@@ -664,6 +714,7 @@ export function createTranscriptionService({
     transcribe,
     getStatus,
     downloadModel,
+    removeModel,
     preview,
     prepare,
     dispose() {

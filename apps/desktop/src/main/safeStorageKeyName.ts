@@ -121,6 +121,7 @@ function hasFilesSealedWithSharedKey(args: SafeStorageKeyNameArgs): boolean {
     // `githubService`, and the music stores.
     path.join(userSecretsDir, "github", "github-token.v1.bin"),
     path.join(musicDir, "apple-music-user-token.enc"),
+    // Written by versions that signed in to Spotify themselves.
     path.join(musicDir, "spotify-session.enc"),
   ];
   if (sealedFiles.some((filePath) => fs.existsSync(filePath))) return true;

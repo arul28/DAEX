@@ -9,6 +9,7 @@ import {
   QUESTION_SKIPPED_FOR_REPLY_ANSWER,
   splitAnswerForQuestion,
 } from "../../../shared/pendingInputAnswers";
+import { STALE_TURN_CODE } from "../../../shared/chatTranscript";
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
 
 /**
@@ -542,6 +543,7 @@ export type TurnRecoveryClick = {
   sessionId: string;
   turnId: string;
   action: AgentChatTurnRecoveryAction;
+  stale?: boolean;
   /** The card reading the click answered; a newer reading starts clean. */
   healthKey: string;
   clickedAtMs: number;
@@ -600,7 +602,7 @@ export async function runTurnRecoveryClick<T>(
   };
   if (typeof requestAnimationFrame === "function") requestAnimationFrame(markShown);
   else markShown();
-  const settle = (errorMessage: string | null) => {
+  const settle = (errorMessage: string | null, stale = false) => {
     const live = snapshot.recoveries.get(key);
     if (!live || live.clickedAtMs !== entry.clickedAtMs) return;
     const settledAtMs = nowMs();
@@ -613,14 +615,18 @@ export async function runTurnRecoveryClick<T>(
       clickToShownMs: live.shownAtMs == null ? null : Math.round(live.shownAtMs - live.clickedAtMs),
       clickToHostAnsweredMs: Math.round(settledAtMs - live.clickedAtMs),
     });
-    putTurnRecovery(key, { ...live, settledAtMs, errorMessage });
+    putTurnRecovery(key, { ...live, settledAtMs, errorMessage, stale });
   };
   try {
     const result = await run();
     settle(null);
     return result;
   } catch (error) {
-    settle(failureText(error));
+    // IPC and older hosts may preserve only the refusal text.
+    const message = failureText(error);
+    const stale = (error as { code?: unknown } | null)?.code === STALE_TURN_CODE
+      || /\bstale_turn\b|This stalled Codex turn is no longer active\.|This [^\n.]+ turn is no longer running\.|This Cursor turn can no longer be resumed\.|This recovery turn does not belong to the active chat session\.|This turn belongs to a previous provider\./.test(message);
+    settle(stale ? null : message, stale);
     return null;
   }
 }

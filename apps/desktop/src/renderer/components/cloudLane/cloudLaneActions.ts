@@ -10,13 +10,15 @@ import type {
   CloudLaneWorkState,
 } from "../../../shared/cloudLaneLife";
 import type { CloudTierRequestAnswerArgs } from "../../../shared/cloudTierRequest";
-import type { CloudTierId } from "../../../shared/cloudTiers";
+import type { CloudSizeId } from "../../../shared/cloudTiers";
 import type { CloudLaneMachine } from "../../../shared/cloudLaneLaunch";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { rootAppStoreApi } from "../../state/appStore";
-import { adeCloudLaneComputerForMachine, forgetCloudLaneComputer, type AdeCloudLaneComputer } from "../../state/adeCloudLaneIndex";
+import { adeCloudLaneComputerForMachine, forgetCloudLaneComputer, noteCloudLaneMachines, type AdeCloudLaneComputer } from "../../state/adeCloudLaneIndex";
 import { resolveAdeCloudLaneBinding } from "../chat/adeCloudLaneBinding";
 import { isAdeAvailable } from "../../lib/adeAvailability";
+import { connectMachine } from "../../lib/machineConnect";
+import { navigateToAppTarget } from "../../lib/openExternal";
 import { BRAND } from "../../../shared/brand";
 import { captureError } from "../../../shared/sentry/capture";
 import { cloudMachineAllows, type CloudComputerAction } from "../../../shared/cloudMac";
@@ -106,6 +108,7 @@ export async function deleteCloudLane(instanceId: string, options: CloudLaneDele
     ...(options.onlyChats ? { onlyChats: [...options.onlyChats] } : {}),
     ...(options.keepLane ? { keepLane: true } : {}),
     ...(typeof options.onlyIfRestedAt === "number" ? { onlyIfRestedAt: options.onlyIfRestedAt } : {}),
+    ...(typeof options.onlyBefore === "number" ? { onlyBefore: options.onlyBefore } : {}),
   });
   if (done.ok) forgetCloudLaneComputer(instanceId);
   return done;
@@ -124,7 +127,7 @@ export async function freeCloudLane(instanceId: string): Promise<CloudLaneFreeRe
 
 export async function changeCloudLaneTier(input: {
   instanceId: string;
-  sizeId: CloudTierId;
+  sizeId: CloudSizeId;
   timing: CloudLaneTierTiming;
   /** A resize only: grow the disk to this many GB in the same step. */
   diskGb?: number | null;
@@ -137,6 +140,33 @@ export async function changeCloudLaneTier(input: {
   return await call("changeTier", input);
 }
 
+/** The lane this computer was made for: from the lane index, read again when it doesn't know the computer yet. */
+async function laneIdOnComputer(machineKey: string): Promise<string | null> {
+  const known = adeCloudLaneComputerForMachine({ machineKey });
+  if (known) return known.laneId;
+  const result = await window.ade.cloud?.listMachines?.().catch(() => null);
+  if (result?.state !== "ok" || result.computersUnread) return null;
+  noteCloudLaneMachines(result.machines);
+  return adeCloudLaneComputerForMachine({ machineKey })?.laneId ?? null;
+}
+
+/**
+ * Opens the lane on the new computer a failed move kept (`keptTarget`): wakes
+ * and connects it first. A move ADE Web follows names no lane, so the computer
+ * says which. One that never came online, or has no lane, shows in Settings ›
+ * DAEX Cloud, where it can be started. Throws the plain reason it can't connect.
+ */
+export async function openKeptMoveTarget(job: Pick<CloudLaneJobSnapshot, "laneId" | "keptTarget">): Promise<void> {
+  const machineKey = job.keptTarget?.machineKey;
+  const laneId = machineKey ? job.laneId ?? await laneIdOnComputer(machineKey) : null;
+  if (!machineKey || !laneId) {
+    navigateToAppTarget({ kind: "settings", tab: "ade-cloud", anchor: "cloud-lanes" });
+    return;
+  }
+  const address = await connectMachine(machineKey);
+  navigateToAppTarget({ kind: "lane", laneId, machineId: address.kind === "remote" ? address.targetId : null });
+}
+
 export async function listCloudLaneJobs(): Promise<CloudLaneJobSnapshot[]> {
   if (!cloudLaneLifeAvailable()) return [];
   const jobs = await call("listJobs");
@@ -145,6 +175,11 @@ export async function listCloudLaneJobs(): Promise<CloudLaneJobSnapshot[]> {
 
 export async function retryCloudLaneJob(jobId: string): Promise<void> {
   await call("retryJob", { jobId });
+}
+
+/** Promotes a waiting ("when idle") tier-change job to run right now, stopping any running turn. */
+export async function promoteCloudLaneJobNow(jobId: string): Promise<CloudLaneJobSnapshot | null> {
+  return await call("promoteJobNow", { jobId });
 }
 
 export async function cancelCloudLaneJob(jobId: string): Promise<void> {

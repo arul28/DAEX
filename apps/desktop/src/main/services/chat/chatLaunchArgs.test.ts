@@ -62,12 +62,15 @@ describe("chatLaunchArgs (desktop action + sync host share this parser)", () => 
       codexSandbox: "workspace-write",
       workGroup: { id: "grp_daex-cloud-machine-cards", name: "DAEX Cloud Machine Cards", icon: "cloud", color: "violet" },
     });
-    // Malformed workGroup payloads are dropped at the untrusted launch boundary.
-    const badGroup = parseChatLaunchArgs(rawLaunch({
-      create: { provider: "codex", workGroup: { id: "bad id with spaces", name: "Test" } },
+    // `null` asks for an ungrouped chat, so it has to survive; a malformed group is refused, not dropped.
+    const grouped = (workGroup: unknown) => parseChatLaunchArgs(rawLaunch({
+      create: { provider: "codex", workGroup },
       message: { text: "go" },
-    }));
-    expect(badGroup.chat?.create).not.toHaveProperty("workGroup");
+    })).chat?.create;
+    expect(grouped(null)).toHaveProperty("workGroup", null);
+    expect(grouped(undefined)).not.toHaveProperty("workGroup");
+    expect(() => grouped({ id: "bad id with spaces", name: "Test" })).toThrow(/Invalid workGroup/);
+    expect(() => grouped("invalid")).toThrow(/Invalid workGroup/);
     // Fields a launch must not set from outside are dropped.
     expect(parsed.chat?.create).not.toHaveProperty("laneId");
     expect(parsed.chat?.create).not.toHaveProperty("identityKey");

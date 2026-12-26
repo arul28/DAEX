@@ -1352,7 +1352,12 @@ export function openSshRuntimeTransport(client: Client, command = "~/.ade/bin/ad
           stream.write(data);
         },
         close() {
-          stream.end();
+          // The whole channel, not only this side's input: a relay that still
+          // waits for its brain takes ended input for a caller that reads the
+          // answer. Writes past the SSH window are dropped, not flushed. No
+          // TERM signal: it could stop the relay between stopping an old brain
+          // and starting the next.
+          stream.destroy();
         },
       });
     });

@@ -1,7 +1,6 @@
 /**
  * Sleep for cloud machines: turning the provider's own idle sleep on for a box
- * once its brain keeps it awake while it works, waking a box for use, and what
- * unattended agents may do.
+ * once its brain keeps it awake while it works, and waking a box for use.
  *
  * Why the provider's sleep and not ADE's: the provider sleeps a box once nothing has
  * reached its URLs for the idle timeout, and does it whether or not any ADE
@@ -14,31 +13,21 @@
  * No Electron here: the desktop and the brain's `cloud` actions share it.
  */
 
-import { CLOUD_PLAN_PAST_DUE_SENTENCE, isCloudRefusalCode, type CloudAgentLimitsUpdate } from "../../../../../account-directory/src/cloud/contract";
+import { CLOUD_PLAN_PAST_DUE_SENTENCE, isCloudRefusalCode } from "../../../../../account-directory/src/cloud/contract";
 import { runWithConcurrency } from "../../../shared/concurrency";
 import { isCloudMacId } from "./cloudComputerRules";
-import { CloudApiError, type CloudApiClient } from "../../../shared/cloudApiClient";
-import { cloudAgentExtraDiskCentsOf } from "../../../shared/adeCloud/accountCalls";
-import { AdeExpectedError } from "../../../shared/expectedError";
 import {
   CLOUD_BACKSTOP_SLEEP_MINUTES,
-  CLOUD_DEFAULT_AGENT_LIMITS,
   CLOUD_WAKE_PORT,
   CLOUD_WAKE_PORT_LABEL,
-  cloudAlwaysAllowRulesEqual,
-  cloudShape,
-  normalizeCloudAlwaysAllowRules,
-  type CloudAgentLimits,
   type CloudWakeForUseResult,
 } from "../../../shared/adeCloud";
 import { getErrorMessage } from "../shared/utils";
 import { CloudProviderError, type CloudProvider, type CloudInstance, type CloudLogger, type CloudWakeAdProof } from "./cloudProvider";
-import type { CloudVault } from "./cloudAccess";
 import { CLOUD_MACHINE_KEY_METADATA } from "./cloudMachines";
 import type { CloudWakeReason } from "../../../shared/adeCloud/wakeReason";
 import { wakeThroughTransition } from "./cloudInstanceOps";
 import { cloudSleepPolicyOf } from "../../../shared/cloudMachineOfInstance";
-import { BRAND } from "../../../shared/brand";
 import { cloudComputerComingUp } from "../../../shared/wokenMachine";
 
 /**
@@ -172,14 +161,27 @@ export async function wakeCloudMachineForUse(
      * provider says "running" minutes before its DAEX answers.
      */
     notConnected?: boolean;
+    /** Optional coalesced list reader (e.g. `cloudMachines.readInstances`) that also records the read. */
+    listInstances?: () => Promise<CloudInstance[] | null>;
   } = {},
 ): Promise<CloudWakeForUseResult> {
   const now = options.now ?? (() => Date.now());
   // Bounded: this sits in front of a connect, which must not wait on a slow provider.
-  const instances = await Promise.race([
-    client.listInstances(),
-    new Promise<null>((resolve) => setTimeout(() => resolve(null), WAKE_LOOKUP_TIMEOUT_MS).unref?.()),
-  ]);
+  const listPromise = options.listInstances ? options.listInstances() : client.listInstances();
+  void listPromise.catch(() => undefined);
+  let lookupTimer: ReturnType<typeof setTimeout> | null = null;
+  let instances: CloudInstance[] | null;
+  try {
+    instances = await Promise.race([
+      listPromise,
+      new Promise<null>((resolve) => {
+        lookupTimer = setTimeout(() => resolve(null), WAKE_LOOKUP_TIMEOUT_MS);
+        lookupTimer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (lookupTimer) clearTimeout(lookupTimer);
+  }
   if (!instances) {
     options.logger?.warn?.("cloud.wake_lookup_timed_out", { timeoutMs: WAKE_LOOKUP_TIMEOUT_MS });
     return { state: "not_cloud" };
@@ -233,183 +235,3 @@ export async function wakeCloudMachineForUse(
 
 /** How long a wake for use may spend finding the box before the connect goes ahead as usual. */
 const WAKE_LOOKUP_TIMEOUT_MS = 5_000;
-
-/* What unattended agents may do, kept in the account. */
-
-/** The account vault item; the name dates from when it also held a dollar cap. This computer's copy sits in the shared credential file. */
-export const CLOUD_AGENT_LIMITS_VAULT_KEY = "cloud-budget";
-const CLOUD_AGENT_LIMITS_MACHINE_CREDENTIAL_KEY = "cloud.budget.v1";
-
-function parseAgentLimits(raw: unknown): CloudAgentLimits {
-  const value = raw && typeof raw === "object" ? raw as Record<string, unknown> : {};
-  const fallback = CLOUD_DEFAULT_AGENT_LIMITS;
-  const perDay = value.machinesPerDay;
-  return {
-    unattendedSpend: typeof value.unattendedSpend === "boolean" ? value.unattendedSpend : fallback.unattendedSpend,
-    machinesPerDay: typeof perDay === "number" && Number.isInteger(perDay) && perDay >= 0 && perDay <= 100 ? perDay : fallback.machinesPerDay,
-    maxShape: cloudShape(typeof value.maxShape === "string" ? value.maxShape : null)?.id ?? fallback.maxShape,
-    extraDiskMonthCents: cloudAgentExtraDiskCentsOf(value.extraDiskMonthCents),
-    allowMacStart: value.allowMacStart === true,
-    alwaysAllow: normalizeCloudAlwaysAllowRules(value.alwaysAllow),
-  };
-}
-
-/** v2 also held the dollar cap, now gone; only the agents part is read. */
-function parseStoredLimits(raw: string | null | undefined): CloudAgentLimits | null {
-  if (!raw) return null;
-  try {
-    const parsed = JSON.parse(raw) as { v?: unknown; agents?: unknown };
-    if (parsed?.v !== 2 && parsed?.v !== 3) return null;
-    return parseAgentLimits(parsed.agents);
-  } catch {
-    return null;
-  }
-}
-
-export type CloudAgentLimitsStore = {
-  read(): Promise<CloudAgentLimits>;
-  /** The whole value to the account vault item and this computer's copy: for a signed-out ADE or an older server. */
-  write(limits: CloudAgentLimits): Promise<CloudAgentLimits>;
-  /**
-   * Saves only the changed fields on the account server (`PUT /cloud/limits`),
-   * which merges them into the stored value (a newer ADE's fields stay) and
-   * refuses a change made in between (`ifRevision`). This computer's copy
-   * changes only after the server accepts. Null: signed out, or an older
-   * server without the route, so the caller uses `write`. A refusal or a
-   * failure throws the sentence (an expected error), and nothing is saved.
-   */
-  save?(changes: Partial<CloudAgentLimits>): Promise<CloudAgentLimits | null>;
-  /**
-   * Atomic read-modify-write against `GET /cloud/limits` + `PUT /cloud/limits`:
-   * computes `changes` from the exact snapshot whose `revision` is sent in
-   * `ifRevision`, so a concurrent removal on another device triggers `409 limits_changed`
-   * instead of being silently overwritten. Returns `null` when signed out or on an
-   * older server without `/cloud/limits`.
-   */
-  saveWith?(buildChanges: (current: CloudAgentLimits) => Partial<CloudAgentLimits> | null): Promise<CloudAgentLimits | null>;
-};
-
-/** The account server's limits routes; null when signed out or with no account service here. */
-type CloudAgentLimitsApi = Pick<CloudApiClient, "agentLimits" | "saveAgentLimits">;
-
-/** From the account when it answers, else this computer's copy, else the default (marked `fallback` when the account didn't answer). */
-export function createCloudAgentLimitsStore(deps: {
-  vault: () => CloudVault | null;
-  machineStore: () => { getSync(key: string): string | null; setSync(key: string, value: string): void } | null;
-  /** The account server, for `save`; null signed out. Left out: `save` always answers null. */
-  accountApi?: () => CloudAgentLimitsApi | null;
-  logger?: CloudLogger;
-}): Required<CloudAgentLimitsStore> {
-  const local = () => {
-    try {
-      return deps.machineStore();
-    } catch (error) {
-      deps.logger?.warn?.("cloud.agent_limits_local_unavailable", { error: getErrorMessage(error) });
-      return null;
-    }
-  };
-  /** This computer's copy only, after the account server saved the value itself. */
-  const keepHere = (limits: CloudAgentLimits): CloudAgentLimits => {
-    const next = parseAgentLimits(limits);
-    try {
-      local()?.setSync(CLOUD_AGENT_LIMITS_MACHINE_CREDENTIAL_KEY, JSON.stringify({ v: 3, agents: next }));
-    } catch (error) {
-      // The account holds the value; this copy only answers while the account can't.
-      deps.logger?.warn?.("cloud.agent_limits_local_write_failed", { error: getErrorMessage(error) });
-    }
-    return next;
-  };
-  return {
-    async read() {
-      // Authoritative account server first (`GET /cloud/limits`) so changes
-      // made from Settings, another computer, web, or iPhone take effect at
-      // once without waiting for vault sync. Signed out, offline, or an older
-      // 404 server falls back to the synced vault item, then this computer's copy.
-      const api = deps.accountApi?.() ?? null;
-      if (api) {
-        try {
-          const fromServer = await api.agentLimits();
-          if (fromServer) return keepHere({ ...fromServer.limits } as CloudAgentLimits);
-        } catch (error) {
-          deps.logger?.warn?.("cloud.agent_limits_server_read_failed", { error: getErrorMessage(error) });
-        }
-      }
-      const vault = deps.vault();
-      const got = vault
-        ? await vault.get().catch((error: unknown) => {
-          // This computer's copy answers instead.
-          deps.logger?.warn?.("cloud.agent_limits_account_read_failed", { error: getErrorMessage(error) });
-          return { ok: false as const };
-        })
-        : { ok: false as const };
-      const fromAccount = got.ok ? parseStoredLimits(got.value) : null;
-      if (fromAccount) return fromAccount;
-      const here = parseStoredLimits(local()?.getSync(CLOUD_AGENT_LIMITS_MACHINE_CREDENTIAL_KEY)) ?? CLOUD_DEFAULT_AGENT_LIMITS;
-      // The account answered and has nothing saved: these are the limits. Else
-      // another computer may have saved stricter ones (`fallback`).
-      return got.ok && got.value == null ? here : { ...here, fallback: true };
-    },
-    async write(limits) {
-      const next = parseAgentLimits(limits);
-      const raw = JSON.stringify({ v: 3, agents: next });
-      let savedHere = false;
-      try {
-        const store = local();
-        store?.setSync(CLOUD_AGENT_LIMITS_MACHINE_CREDENTIAL_KEY, raw);
-        savedHere = store != null;
-      } catch (error) {
-        deps.logger?.warn?.("cloud.agent_limits_local_write_failed", { error: getErrorMessage(error) });
-      }
-      const vault = deps.vault();
-      const saved = vault
-        ? await vault.set(raw).catch((error: unknown) => {
-          deps.logger?.warn?.("cloud.agent_limits_account_write_failed", { error: getErrorMessage(error) });
-          return false;
-        })
-        : false;
-      if (!saved && !savedHere) throw new Error(`${BRAND.NAME} couldn't save that to your account or this computer. Try again.`);
-      return next;
-    },
-    async save(changes) {
-      return await this.saveWith(() => changes);
-    },
-    async saveWith(buildChanges) {
-      const api = deps.accountApi?.() ?? null;
-      if (!api) return null;
-      try {
-        const current = await api.agentLimits();
-        if (!current) return null;
-        const currentLimits = parseAgentLimits(current.limits);
-        const changes = buildChanges(currentLimits);
-        // Nothing changed: the stored value is the answer (the server refuses an empty change).
-        if (!changes || Object.keys(changes).length === 0) return keepHere(currentLimits);
-        const saved = await api.saveAgentLimits({
-          limits: changes as CloudAgentLimitsUpdate["limits"],
-          ifRevision: current.revision,
-        });
-        return saved ? keepHere({ ...saved.limits } as CloudAgentLimits) : null;
-      } catch (error) {
-        if (error instanceof CloudApiError && error.status >= 400 && error.status < 500 && error.message) {
-          // The server's own sentence (`limits_changed`, `limits_unreadable`, a blocked account): no Report.
-          throw Object.assign(new AdeExpectedError(error.message, "user"), { code: error.code || null });
-        }
-        deps.logger?.warn?.("cloud.agent_limits_server_write_failed", { error: getErrorMessage(error) });
-        throw new AdeExpectedError(`${BRAND.NAME} couldn't reach your ${BRAND.NAME} account to save your agent limits. Try again.`, "network");
-      }
-    },
-  };
-}
-
-/** The fields of `next` that differ from `current`: what a save sends, so the server keeps every other field. */
-export function cloudAgentLimitsChanges(current: CloudAgentLimits, next: CloudAgentLimits): Partial<CloudAgentLimits> {
-  const changes: Partial<CloudAgentLimits> = {};
-  if (next.unattendedSpend !== current.unattendedSpend) changes.unattendedSpend = next.unattendedSpend;
-  if (next.machinesPerDay !== current.machinesPerDay) changes.machinesPerDay = next.machinesPerDay;
-  if (next.maxShape !== current.maxShape) changes.maxShape = next.maxShape;
-  if ((next.extraDiskMonthCents ?? null) !== (current.extraDiskMonthCents ?? null)) changes.extraDiskMonthCents = next.extraDiskMonthCents ?? null;
-  if ((next.allowMacStart === true) !== (current.allowMacStart === true)) changes.allowMacStart = next.allowMacStart === true;
-  if (!cloudAlwaysAllowRulesEqual(current.alwaysAllow, next.alwaysAllow)) {
-    changes.alwaysAllow = normalizeCloudAlwaysAllowRules(next.alwaysAllow);
-  }
-  return changes;
-}

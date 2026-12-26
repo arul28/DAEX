@@ -14,7 +14,7 @@ import {
 } from "./contract";
 import { isMacRow, macLiveDrive, recordMacLiveDrive } from "./macProvider";
 import { fail, json } from "./http";
-import { hoursMilliFor } from "./plans";
+import { hoursMilliFor, utcDay } from "./plans";
 import type { CloudProvider, CloudInstanceHealth, CloudInstanceMetrics } from "./provider";
 import { cloudEnvironmentOf, liveMilli, logCloud, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
 import type { CloudWaitUntil } from "./analytics";
@@ -260,8 +260,8 @@ export async function recordActivity(
   const openTerminals = report.openTerminals ?? null;
   const resourcesJson = report.resources ? JSON.stringify(report.resources) : null;
   const saved = await env.DB.prepare(`
-    insert into cloud_computer_activity (instance_id, busy, idle_since, sleeps_at, running_agents, reported_at, open_terminals, resources_json)
-    values (?, ?, ?, ?, ?, ?, ?, ?)
+    insert into cloud_computer_activity (instance_id, busy, idle_since, sleeps_at, running_agents, reported_at, open_terminals, resources_json, agents_quiet_since)
+    values (?, ?, ?, ?, ?, ?, ?, ?, ?)
     on conflict(instance_id) do update set
       busy = excluded.busy,
       idle_since = excluded.idle_since,
@@ -269,9 +269,12 @@ export async function recordActivity(
       running_agents = excluded.running_agents,
       reported_at = excluded.reported_at,
       open_terminals = excluded.open_terminals,
-      resources_json = excluded.resources_json
+      resources_json = excluded.resources_json,
+      agents_quiet_since = case when excluded.running_agents > 0 then null
+        else coalesce(cloud_computer_activity.agents_quiet_since, excluded.reported_at) end
     where excluded.reported_at >= cloud_computer_activity.reported_at
-  `).bind(instanceId, report.busy ? 1 : 0, report.idleSince, report.sleepsAt, report.runningAgents, report.reportedAt, openTerminals, resourcesJson).run();
+  `).bind(instanceId, report.busy ? 1 : 0, report.idleSince, report.sleepsAt, report.runningAgents, report.reportedAt, openTerminals, resourcesJson,
+    report.runningAgents > 0 ? null : report.reportedAt).run();
   const kept = (saved.meta?.changes ?? 0) > 0;
   if (kept && report.drive && isMacRow(computer)) await recordMacLiveDrive(env, instanceId, report.drive, now);
   forgetStatus(env, instanceId, waitUntil);
@@ -376,12 +379,15 @@ function memoryStatusOf(
  * for active/past free-wake windows (including delete-owed windows opened after
  * paid time, and charged sign-in waits) and flags `estimated: true` when an
  * earlier billed slice was settled before `computer.awake_since`.
+ * `recordedFreeMs`: this run's free time already on its day rows (a move's new
+ * computer once the old one went, a window's part of an earlier day).
  */
 export function computeRunCost(
   computer: Pick<ComputerRow, "status" | "status_changed_at" | "awake_since" | "multiplier_milli" | "provider" | "free_wake_started_at" | "free_wake_until">,
   running: boolean,
   awakeSince: number | null,
   now: number,
+  recordedFreeMs = 0,
 ): CloudComputerRunCost | null {
   if (!running) return null;
   const runStart = awakeSince ?? computer.awake_since;
@@ -396,14 +402,13 @@ export function computeRunCost(
 
   // An active free-wake window bills 0 right now, while preserving any paid slice before it opened (e.g., delete-owed).
   if (computer.free_wake_until != null && computer.free_wake_until > now) {
-    const paidBeforeFree = hasFreeWindow && computer.free_wake_started_at! > baseline
-      ? Math.max(0, freeStart - runStart)
-      : 0;
+    const beforeFree = hasFreeWindow && computer.free_wake_started_at! > baseline ? Math.max(0, freeStart - runStart) : 0;
+    const paidBeforeFree = Math.max(0, beforeFree - recordedFreeMs);
     return {
       accruedMilli: paidBeforeFree > 0 ? hoursMilliFor(paidBeforeFree, fullRate) : 0,
       rateMilliPerHour: 0,
       computedAt: now,
-      estimated: paidBeforeFree > 0,
+      estimated: beforeFree > 0,
     };
   }
 
@@ -416,17 +421,31 @@ export function computeRunCost(
   // `awake_since` advanced past `status_changed_at` (rate flip, resize, daily settle, or charged sign-in wait).
   // Clamp to `now` so a future `awake_since` never adds unelapsed time, and subtract any unbilled free interval.
   const openAt = Math.min(now, computer.awake_since);
-  const priorPaidMs = freeEnd > freeStart
+  const priorMs = freeEnd > freeStart
     ? Math.max(0, Math.min(openAt, freeStart) - runStart) + Math.max(0, openAt - Math.max(runStart, freeEnd))
     : Math.max(0, openAt - runStart);
-  const estimated = priorPaidMs > 0;
-  const priorMilli = estimated ? hoursMilliFor(priorPaidMs, fullRate) : 0;
+  const priorPaidMs = Math.max(0, priorMs - recordedFreeMs);
+  const priorMilli = priorPaidMs > 0 ? hoursMilliFor(priorPaidMs, fullRate) : 0;
   return {
     accruedMilli: openMilli + priorMilli,
     rateMilliPerHour: fullRate,
     computedAt: now,
-    estimated,
+    // Also when all of it reads free: a day's free time can be an earlier run's (`recordedFreeMsOf`).
+    estimated: priorMs > 0,
   };
+}
+
+/**
+ * The free time written to this run's days; only read when its stretch began
+ * anew since it woke, as nothing earlier is counted otherwise. A day holds all
+ * its runs together, so an earlier run's free time that day counts too: the
+ * figure is an estimate then, and errs to the low side.
+ */
+async function recordedFreeMsOf(env: Pick<CloudEnv, "DB">, computer: ComputerRow, runStart: number | null): Promise<number> {
+  if (runStart == null || computer.awake_since == null || computer.awake_since <= runStart) return 0;
+  const row = await env.DB.prepare("select coalesce(sum(free_ms), 0) as ms from cloud_computer_days where instance_id = ? and day >= ?")
+    .bind(computer.instance_id, utcDay(runStart)).first<{ ms: number }>();
+  return row?.ms ?? 0;
 }
 
 /**
@@ -452,7 +471,8 @@ async function buildComputerStatus(env: Pick<CloudEnv, "DB">, provider: Pick<Clo
   const status = fromEvent ? latest.status : computer.status;
   const running = status === "running";
   const awakeSince = running ? (fromEvent ? latest.at : computer.status_changed_at) : null;
-  const [health, metrics] = await Promise.all([
+  const [recordedFreeMs, health, metrics] = await Promise.all([
+    running ? recordedFreeMsOf(env, computer, awakeSince) : Promise.resolve(0),
     running ? provider.instanceHealth(id).catch((error: unknown): CloudInstanceHealth | null => {
       logCloud("cloud.computer_health_read_failed", { instanceId: id, message: error instanceof Error ? error.message : "unknown" });
       return null;
@@ -491,7 +511,7 @@ async function buildComputerStatus(env: Pick<CloudEnv, "DB">, provider: Pick<Clo
     verdicts: verdictsOf(health),
     cpu: running ? cpuStatusOf(metrics, brainResources, computer) : null,
     memoryUsage: running ? memoryStatusOf(metrics, brainResources, computer) : null,
-    runCost: computeRunCost(computer, running, awakeSince, now),
+    runCost: computeRunCost(computer, running, awakeSince, now, recordedFreeMs),
     readAt: now,
   };
 }

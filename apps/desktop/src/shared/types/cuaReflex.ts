@@ -64,7 +64,7 @@ export type ReflexStep = {
 
 export interface ReflexMuscleMemoryAdapter {
   /** Only return hits revalidated against this observation. Carry the recorded risk head. */
-  match(step: ReflexStep): { status: "miss" | "mismatch" | "blocked" | "skip" | "done"; reason?: string } | {
+  match(step: ReflexStep): { status: "miss" | "mismatch" | "incomplete" | "blocked" | "skip" | "done"; reason?: string } | {
     status: "hit";
     ref: string;
     label: string;

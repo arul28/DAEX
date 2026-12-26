@@ -5,11 +5,11 @@
  * `ctoArchiveCopy.ts`.
  *
  * Rules:
- * - A home never writes over another machine's index before it has taken
- *   that archive in. Chunks that can't be read any more (removed, or from a
- *   newer build) are skipped: their rows stay in the old home's archive.
+ * - An archive database takes in an unfamiliar index before writing over it,
+ *   including after the home lost its own database. A new home can skip lost
+ *   chunks after a wait because the old home still has the originals.
  * - An index this build can't read is left alone.
- * - A save removes only chunks of this machine's own previous index. Chunks of
+ * - A save removes only chunks of this database's own previous index. Chunks of
  *   an index it took over stay: the old home may still point at them before
  *   it hears of the move.
  * - A save skips a chunk the account holds only when its own previous index
@@ -45,6 +45,8 @@ type VaultRow = ReturnType<CtoAccountCopyVault["list"]>[number];
 
 /** How long a chunk a fresh index names may be missing before it counts as lost. */
 const CHUNK_SETTLE_MS = 10 * 60_000;
+/** Lives in archive.db, so a replacement database never inherits this proof. */
+const WRITTEN_INDEX_META = "copyIndex";
 
 type CtoArchiveCopyMemory = Partial<Pick<
   CtoMemoryService,
@@ -74,10 +76,11 @@ export function createCtoArchiveCopySync(args: {
     name.startsWith(CTO_ARCHIVE_COPY_CHUNK_PREFIX) ? `${chunkPrefix}${name.slice(CTO_ARCHIVE_COPY_CHUNK_PREFIX.length)}` : name;
   /** The archive stamp last written to the account from here; null: write on the next save. */
   let lastStamp: string | null = null;
-  /** The other machine's index this one took in (`owner|savedAt`). */
+  /** The index this database took in, including the exact set of chunks. */
   let takenFrom: string | null = null;
 
-  const indexIdentity = (index: CtoArchiveCopyIndex): string => `${index.ownerDeviceId}|${index.savedAt}`;
+  const indexIdentity = (index: CtoArchiveCopyIndex): string =>
+    JSON.stringify([index.ownerDeviceId, index.savedAt, index.chunks]);
 
   /** The archive index in the account: absent, readable, or there but not readable here. */
   const readIndex = (scope: string, rows: readonly VaultRow[]): { row: VaultRow | null; index: CtoArchiveCopyIndex | null; unreadable: boolean } => {
@@ -96,15 +99,24 @@ export function createCtoArchiveCopySync(args: {
    * chunk. False when the archive here couldn't store it, or a chunk of a
    * fresh index hasn't arrived yet: the next save tries again.
    */
-  const take = (scope: string, index: CtoArchiveCopyIndex): boolean => {
+  const take = (scope: string, index: CtoArchiveCopyIndex, recovering = false): boolean => {
     const importer = args.memory.importArchiveFromCopy;
     if (!args.vault || !importer) return false;
     const records: CtoArchiveRecord[] = [];
     let missing = 0;
     for (const key of index.chunks) {
       const rows = decodeCtoArchiveCopyChunk(args.vault.get(scope, CTO_ACCOUNT_COPY_VAULT_KIND, chunkVaultKey(key)));
-      if (rows) records.push(...rows);
-      else missing += 1;
+      if (!rows) {
+        missing += 1;
+        continue;
+      }
+      for (const row of rows) records.push(recovering ? { ...row, preservePinned: true } : row);
+    }
+    // The account may be the last surviving copy on a rebuilt home. Never
+    // retire chunks on a partial read, even if the index is months old.
+    if (recovering && (missing || records.length !== index.rows)) {
+      logger.warn("cto.archive_copy_recovery_incomplete", { expected: index.rows, rows: records.length, missing });
+      return false;
     }
     const stored = importer(records, missing ? [] : index.heat);
     const meta = { rows: records.length, chunks: index.chunks.length, missing, stored };
@@ -196,12 +208,15 @@ export function createCtoArchiveCopySync(args: {
         logger.warn("cto.archive_copy_index_unreadable", { reason });
         return;
       }
-      const ownIndex = current.index != null && args.sameDevice(current.index.ownerDeviceId, self);
-      if (stamp === lastStamp && ownIndex) return;
-      if (current.index && !ownIndex) {
-        // Same rule as the copy: with no home named, never over another machine's.
-        if (!home?.deviceId) return;
-        if (takenFrom !== indexIdentity(current.index) && !take(scope, current.index)) return;
+      const sameHome = current.index != null && args.sameDevice(current.index.ownerDeviceId, self);
+      // A rebuilt database inherits the device id, but not authority to retire
+      // chunks. Take even a zero-chunk index: it can still carry note heat.
+      const ownPrevious = current.index && sameHome && memory.readArchiveMeta?.(WRITTEN_INDEX_META) === indexIdentity(current.index)
+        ? current.index : null;
+      if (ownPrevious && stamp === lastStamp) return;
+      if (current.index && !ownPrevious) {
+        if (!sameHome && !home?.deviceId) return;
+        if ((sameHome || takenFrom !== indexIdentity(current.index)) && !take(scope, current.index, sameHome)) return;
       }
       const exported = memory.exportArchiveForCopy();
       if (!exported) return;
@@ -212,7 +227,6 @@ export function createCtoArchiveCopySync(args: {
         logger.info?.("cto.archive_copy_trimmed", { leftOut: pack.leftOut, floors: pack.floors });
       }
       const byKey = new Map(rows.filter((row) => row.kind === CTO_ACCOUNT_COPY_VAULT_KIND).map((row) => [row.key, row]));
-      const ownPrevious = ownIndex ? current.index : null;
       const written = writeChunks(scope, pack.chunks, byKey, new Set(ownPrevious?.chunks ?? []), reason);
       if (written == null) return;
       const index: CtoArchiveCopyIndex = {
@@ -230,6 +244,7 @@ export function createCtoArchiveCopySync(args: {
         logger.warn("cto.archive_copy_not_saved", { reason, answer, part: "index" });
         return;
       }
+      memory.writeArchiveMeta?.(WRITTEN_INDEX_META, indexIdentity(index));
       lastStamp = stamp;
       takenFrom = null;
       // Only after the new index is queued: until then the old one points at them.

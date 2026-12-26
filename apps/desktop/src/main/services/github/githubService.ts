@@ -1,23 +1,23 @@
 import { parseGithubResponseText } from "../../../shared/githubConditionalRequestCache";
-import fs from "node:fs";
 import { createGithubIssueOps } from "./githubIssueOps";
 import { createRepeatedFailureGate } from "../logging/repeatedFailure";
-import { appGrantAllowsCapability, diagnoseGitTransportMissingReason, gateAppCandidates } from "../../../shared/github/githubAppGrant";
+import {
+  appGrantAllowsCapability,
+  diagnoseGitTransportMissingReason,
+  diagnoseRepoCreateAccess,
+  gateAppCandidates,
+} from "../../../shared/github/githubAppGrant";
+
 import { createGithubAccountAppCredential } from "./githubAccountAppCredential";
-import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
-import { GITHUB_AUTH_MISSING_MESSAGE, GITHUB_CLI_SIGN_IN_REQUIRED, GITHUB_NOT_CONNECTED_MESSAGE, githubCliCredentialInventory, githubCliOnlyFromCache } from "./githubConnectMode";
+import { GITHUB_CLI_SIGN_IN_REQUIRED, githubCliCredentialInventory } from "./githubConnectMode";
 import { createGithubSessionEnv, readOwnEnvironmentGithubToken } from "./githubSessionEnv";
-import { peekGithubRepoOwnerFromGitConfig, readOriginUrlFromGitConfig } from "./gitConfigOrigin";
-import type { GitHubIssueLike, GitHubIssuePatch } from "../../../shared/laneGitHubIssue";
-import path from "node:path";
-import { safeStorage } from "electron";
-import { isSecureStorageAvailable } from "../shared/secureStorage";
+import type { createGithubOriginReader } from "./gitConfigOrigin";
+import type { createGithubUpstreamCredential } from "./githubUpstreamCredential";
+import type { GitHubIssuePatch } from "../../../shared/laneGitHubIssue";
 import type { Logger } from "../logging/logger";
-import { getMachineMainLogger } from "../logging/machineLogger";
 import { markExpected } from "../../../shared/expectedError";
 import { markExpectedGithubFailure } from "./githubExpectedFailure";
-import { runGit } from "../git/git";
-import { gitPushError } from "../git/gitPushFailure";
+import { publishProjectToGithub } from "./publishProjectToGithub";
 import type {
   GitHubAuthFailure,
   GitHubAppDeviceAuthPollResult,
@@ -34,16 +34,12 @@ import type {
   GitHubStatus,
   PublishProjectResult,
 } from "../../../shared/types";
-import { resolveAdeLayout } from "../../../shared/adeLayout";
 import { githubRepoRefFromRemoteUrl } from "../../../shared/githubRemote";
-import { resolveGithubRepoRef } from "./githubSshAlias";
 import { parseGitHubScopeHeaders } from "../../../shared/githubScopes";
 import type { SyncCredentialStore } from "../../../../../ade-cli/src/services/credentials/credentialStore";
-import { ghConfigDir } from "../../../../../ade-cli/src/services/credentials/ghConfigDir";
 import { createExpiringPromiseCache } from "../../../shared/expiringPromiseCache";
 import {
   GITHUB_CREDENTIAL_CACHE_TTL_MS,
-  GITHUB_STATUS_CACHE_TTL_MS,
   evaluateGithubCredentialCapabilities,
   githubOperationCredentialCandidates,
   githubOperationCredentialPrecedence,
@@ -54,7 +50,6 @@ import {
   type GithubOperationCredentialCapability,
 } from "../../../shared/githubOperationCredential";
 import {
-  assertGithubRepositoryOwner,
   classifyGitHubRepositoryApiPath,
   createGithubRepositoryRequestFallback,
   GITHUB_OWNER_NOT_FOUND_CODE,
@@ -65,16 +60,13 @@ import {
 } from "../../../shared/githubApiPath";
 import { codedError } from "../../../shared/codedError";
 import { githubConditionalRequestKey, sharedGithubConditionalRequestCache } from "./githubConditionalRequestStore";
-import { resolveExecutableFromKnownLocations } from "../ai/cliExecutableResolver";
 import { fetchAppInstallationStatusForRepo, type GitHubRelaySecretReader } from "./githubRelayConfig";
 import { createGitHubAppUserAuthService } from "./githubAppUserAuthService";
 import {
   appCredentialFailureEntry,
   resolveStoredAppUserTokenForRelay,
+  type AppUserAuthFailure,
 } from "./githubAppUserAuthFailure";
-import { GITHUB_REST_API_VERSION } from "./githubApiVersion";
-import { readCredentialWithState } from "./credentialReadState";
-import { isSecureStorageCheckPending } from "../shared/secureStorage";
 import {
   readGithubRepoStarState,
   requestGithubRawWithCredentialFallback,
@@ -87,19 +79,22 @@ import {
   type GithubRequestAccountingContext,
   type GithubRequestTokenSource,
 } from "./githubRequestAccounting";
-import { readGitTransportStatus, runGitWithGithubAuthFallback, setGitTransportTokenReader } from "../git/gitTransportAuth";
+import {
+  readGitTransportStatus,
+  setGitTransportTokenReader,
+} from "../git/gitTransportAuth";
 import { admitGithubRequest } from "./githubRequestGate";
-import { isCallerStoppedWaiting, startSharedWork } from "../runtime/callerScope";
+import { isCallerStoppedWaiting } from "../runtime/callerScope";
 import { attachGitHubServiceHealth } from "./githubStatusPage";
 import {
   classifyGitHubAuthFailure,
   classifyGitHubGraphqlCredentialFailure,
   GitHubRateLimitError,
+  fetchGithubWithConnectionRetry,
   githubRateLimitErrorMessage,
   githubRateLimitResourceForPath,
   githubRateLimitRetryAtMs,
   withGithubRateLimitResource,
-  isTransientGithubProbeFailure,
   readGitHubRateLimitState,
 } from "./githubRateLimit";
 import {
@@ -116,7 +111,6 @@ import {
   githubRequestBudget,
   githubCredentialNonRateLimitCooldown,
   githubCredentialRateLimitCooldown,
-  githubCredentialInventoryKey,
   githubCredentialRepositoryAccess,
   githubCredentialStates,
   githubCredentialTokenDigest,
@@ -131,60 +125,32 @@ import {
 } from "./githubCredentialHealth";
 
 import { nowIso, asString } from "../shared/utils";
-import { runReapedCommandStdout } from "../shared/runReapedCommand";
-import { createFailureBackoff, type FailureBackoff } from "../../../shared/failureBackoff";
 import {
   GITHUB_REST_ISSUE_PR_LIST_MAX_PAGES,
   collectGithubRestPages,
 } from "./githubRestPagination";
 import { listGithubAutolinksOrExplain } from "../../../shared/githubAutolinks";
-import { redactGitOutput } from "../../utils/redaction";
 import type { AccountVaultBridge } from "../account/accountVaultBridge";
 import { createGithubPatAccountSync } from "./githubPatAccountSync";
 import { createGithubGhAccountSync, readGithubAccountCredentialState } from "./githubGhAccountSync";
-import {
-  parseGhHostsFileToken,
-  resolve401TokenReplacement,
-  runGhAuthTokenCommand,
-} from "./ghCliAuth";
+import { resolve401TokenReplacement } from "./ghCliAuth";
 import { reportGithubAuthMethodSnapshot, type GithubAuthTelemetryCapture } from "../analytics/githubAuthTelemetry";
 import { BRAND } from "../../../shared/brand";
 
 export { fetchAdeLatestRelease } from "./adeReleaseFeed";
 
-const AUTH_STORE_FILE_NAME = "github-token.v1.bin";
-const MACHINE_TOKEN_KEY = "github.token.v1";
 const GITHUB_API_TIMEOUT_MS = 20_000;
 export const GITHUB_API_BODY_TIMEOUT_MS = 30_000;
-const GH_AUTH_TOKEN_CACHE_TTL_MS = 30_000;
-const GH_HOSTS_TOKEN_CACHE_MAX_ENTRIES = 32;
-const GITHUB_STATUS_FAILURE_COOLDOWN_MS = 30_000;
-const processGhHostsTokenCache = new Map<string, { expiresAt: number; token: string | null }>();
-
-function cacheGhHostsToken(hostsPath: string, token: string | null): void {
-  processGhHostsTokenCache.delete(hostsPath);
-  processGhHostsTokenCache.set(hostsPath, {
-    expiresAt: Date.now() + GH_AUTH_TOKEN_CACHE_TTL_MS,
-    token,
-  });
-  while (processGhHostsTokenCache.size > GH_HOSTS_TOKEN_CACHE_MAX_ENTRIES) {
-    const oldest = processGhHostsTokenCache.keys().next().value as string | undefined;
-    if (!oldest) break;
-    processGhHostsTokenCache.delete(oldest);
-  }
-}
 
 type GitHubAuthSource = GitHubStatus["authSource"];
 
-type GitHubCliAuthResult = {
+export type GitHubCliAuthResult = {
   token: string | null;
   ghCliPath: string | null;
   ghAuthError: string | null;
   expiring?: boolean;
   tokenExpiresAt?: string | null;
 };
-
-type GitHubCliAuthProvider = () => GitHubCliAuthResult | Promise<GitHubCliAuthResult>;
 
 type SharedGithubStatusProbe = {
   validated: {
@@ -197,7 +163,7 @@ type SharedGithubStatusProbe = {
   repoAccessError: string | null;
 };
 
-type SharedGithubStatusProbeResult =
+export type SharedGithubStatusProbeResult =
   | { ok: true; value: SharedGithubStatusProbe }
   | {
       ok: false;
@@ -206,20 +172,6 @@ type SharedGithubStatusProbeResult =
       rateLimit: GitHubRateLimitState | null;
       value?: SharedGithubStatusProbe;
     };
-
-type ProcessGithubAuthState = {
-  authCache: (GitHubCliAuthResult & { expiresAt: number }) | null;
-  authInFlight: Promise<GitHubCliAuthResult> | null;
-  statusCache: Map<string, { expiresAt: number; result: SharedGithubStatusProbeResult }>;
-  statusInFlight: Map<string, { promise: Promise<SharedGithubStatusProbeResult>; join(): Promise<SharedGithubStatusProbeResult> }>;
-  credentialInventoryRevision: number;
-  /** Spaces out `gh auth token` while it keeps failing; see readGhAuthToken. */
-  authFailureBackoff: FailureBackoff;
-  /** gh's hosts.yml (size and mtime) when the cached failure was recorded. */
-  authFailureHostsSignature: string | null;
-};
-
-const processGithubAuthStates = new WeakMap<GitHubCliAuthProvider, ProcessGithubAuthState>();
 
 class GitHubTokenValidationError extends Error {
   constructor(
@@ -230,22 +182,6 @@ class GitHubTokenValidationError extends Error {
     super(message);
     this.name = "GitHubTokenValidationError";
   }
-}
-
-function processGithubAuthState(provider: GitHubCliAuthProvider): ProcessGithubAuthState {
-  const existing = processGithubAuthStates.get(provider);
-  if (existing) return existing;
-  const created: ProcessGithubAuthState = {
-    authCache: null,
-    authInFlight: null,
-    statusCache: new Map(),
-    statusInFlight: new Map(),
-    credentialInventoryRevision: 0,
-    authFailureBackoff: createFailureBackoff({ baseMs: GH_AUTH_TOKEN_CACHE_TTL_MS, maxMs: 15 * 60_000 }),
-    authFailureHostsSignature: null,
-  };
-  processGithubAuthStates.set(provider, created);
-  return created;
 }
 
 /**
@@ -260,21 +196,16 @@ function accountingTokenSource(source: GitHubAuthSource): GithubRequestTokenSour
   return source === "none" ? "unknown" : source;
 }
 
-function githubStatusProbeKey(token: string, repo: GitHubRepoRef | null): string {
-  const tokenDigest = githubCredentialTokenDigest(token);
-  return `${tokenDigest}:${repo ? `${repo.owner.toLowerCase()}/${repo.name.toLowerCase()}` : "no-repo"}`;
-}
-
 type GitHubTokenLookup = GitHubCliAuthResult & {
   source: GitHubAuthSource;
   patTokenStored: boolean;
 };
 
-type GitHubTokenCandidate = GitHubTokenLookup & GithubCredentialCandidate & {
+export type GitHubTokenCandidate = GitHubTokenLookup & GithubCredentialCandidate & {
   token: string;
 };
 
-type GitHubCredentialInventory = {
+export type GitHubCredentialInventory = {
   candidates: GitHubTokenCandidate[];
   availableSources: Set<GitHubTokenCandidate["source"]>;
   failures: Array<{
@@ -307,96 +238,9 @@ class GithubCredentialAttemptError extends Error {
     super(message);
     this.name = "GithubCredentialAttemptError";
     // A refused token, a repository it cannot see, a rate limit or GitHub's
-    // own outage is an answer, not a defect in ADE. One classifier for this
-    // and the brain's copy (`githubExpectedFailure.ts`).
+    // own outage is an answer, not a defect in ADE (`githubExpectedFailure.ts`).
     markExpectedGithubFailure(this, authFailure);
   }
-}
-
-/**
- * Read the gh CLI's stored oauth token directly from its hosts.yml. gh keeps
- * file-based tokens here (keychain-stored ones won't appear — those need the
- * gh binary). This is the only auth path that works reliably in headless
- * contexts (the launchd brain) where spawning gh has proven fragile.
- */
-/** Size and mtime of gh's hosts.yml, which `gh auth login` and `logout` rewrite. */
-async function ghHostsFileSignature(env: NodeJS.ProcessEnv = process.env): Promise<string> {
-  try {
-    const stat = await fs.promises.stat(path.join(ghConfigDir(env), "hosts.yml"));
-    return `${stat.size}:${stat.mtimeMs}`;
-  } catch {
-    return "missing";
-  }
-}
-
-function readGhHostsFileToken(env: NodeJS.ProcessEnv = process.env): string | null {
-  const hostsPath = path.join(ghConfigDir(env), "hosts.yml");
-  const cached = processGhHostsTokenCache.get(hostsPath);
-  if (cached && cached.expiresAt > Date.now()) {
-    processGhHostsTokenCache.delete(hostsPath);
-    processGhHostsTokenCache.set(hostsPath, cached);
-    return cached.token;
-  }
-  try {
-    const raw = fs.readFileSync(hostsPath, "utf8");
-    const token = parseGhHostsFileToken(raw);
-    if (token) {
-      cacheGhHostsToken(hostsPath, token);
-      return token;
-    }
-  } catch {
-    // No hosts.yml or unreadable — fall through.
-  }
-  cacheGhHostsToken(hostsPath, null);
-  return null;
-}
-
-async function readGitHubCliAuthToken(): Promise<GitHubCliAuthResult> {
-  if (process.env.ADE_DISABLE_GH_AUTH_FALLBACK === "1") {
-    return { token: null, ghCliPath: null, ghAuthError: null };
-  }
-
-  // Only returns a non-expiring plaintext `oauth_token` when `hosts.yml` has
-  // no `refreshable_oauth_token` entry; expiring and keyring logins always
-  // fall through to `gh auth token` so `gh` manages refresh itself.
-  const hostsToken = readGhHostsFileToken();
-  if (hostsToken) {
-    return { token: hostsToken, ghCliPath: null, ghAuthError: null };
-  }
-
-  const resolved = resolveExecutableFromKnownLocations("gh");
-  if (!resolved?.path) {
-    return {
-      token: null,
-      ghCliPath: null,
-      ghAuthError: "GitHub CLI was not found. Install gh to use your CLI sign-in.",
-    };
-  }
-
-  // Reaped: when the keychain hangs, gh exits after ~3 s and its `security`
-  // helper is reaped on exit. On timeout, polite SIGTERM after
-  // GH_AUTH_TOKEN_TIMEOUT_MS ensures `gh` v2.108+ is never killed mid-refresh.
-  // Always github.com: without --hostname, gh picks GH_HOST, so a person
-  // signed in to a GitHub Enterprise host would hand ADE that host's token.
-  const { token, meta, result } = await runGhAuthTokenCommand({
-    resolvedPath: resolved.path,
-    maxBuffer: 256 * 1024,
-  });
-  if (token.length > 0) {
-    return {
-      token,
-      ghCliPath: resolved.path,
-      ghAuthError: null,
-      expiring: meta.expiring,
-      tokenExpiresAt: meta.expiresAt,
-    };
-  }
-  return {
-    token: null,
-    ghCliPath: resolved.path,
-    ghAuthError: result.stderr.trim()
-      || (result.error ? result.error.message : "GitHub CLI is installed, but `gh auth token` did not return a token."),
-  };
 }
 
 const githubResponseCleanup = new WeakMap<Response, () => void>();
@@ -514,11 +358,13 @@ function githubCredentialUsesUserQuota(candidate: { source: string }): boolean {
 }
 
 /**
- * The single choke point for every GitHub HTTP call this service makes — the
- * credential-fallback helper, the raw helper, and the token probes all land
- * here — which makes it the one place request accounting can be complete.
+ * The single choke point for every GitHub HTTP call this service makes, in the
+ * desktop app and in the brain: the credential-fallback helper, the raw helper,
+ * and the token probes all come here, which makes it the one place request
+ * accounting can be complete.
  */
 async function fetchGitHub(
+  host: Pick<GithubServiceHost, "fetchGithub" | "machineLogger" | "rules">,
   input: string | URL,
   init: RequestInit,
   accounting?: GithubRequestAccountingContext,
@@ -526,6 +372,7 @@ async function fetchGitHub(
    * Runs once the request has its slot, right before it is sent. A request can
    * wait in the queue while GitHub refuses the requests ahead of it; throwing
    * here (the credential is now cooling down) sends nothing and frees the slot.
+   * It also runs before a retry of a lost connection.
    */
   beforeSend?: () => void,
 ): Promise<Response> {
@@ -534,7 +381,7 @@ async function fetchGitHub(
   // GitHub's answer, not for ADE's own queue.
   const admission = await admitGithubRequest(input, init);
   const upstreamSignal = admission.signal;
-  if (beforeSend) {
+  if (beforeSend && host.rules.userQuotaIsShared) {
     try {
       beforeSend();
     } catch (error) {
@@ -544,7 +391,7 @@ async function fetchGitHub(
   }
   const controller = new AbortController();
   // Tagged, so a body read cut short by the caller leaving is not a GitHub failure.
-  const onUpstreamAbort = (): void => controller.abort(admission.callerGone());
+  const onUpstreamAbort = (): void => controller.abort(admission.callerGone() ?? upstreamSignal?.reason);
   if (upstreamSignal?.aborted) onUpstreamAbort();
   else upstreamSignal?.addEventListener("abort", onUpstreamAbort, { once: true });
   const cleanupUpstreamAbort = (): void => {
@@ -557,7 +404,16 @@ async function fetchGitHub(
   }, GITHUB_API_TIMEOUT_MS);
   timer.unref?.();
   try {
-    const response = await fetch(input, { ...init, signal: controller.signal });
+    const response = await fetchGithubWithConnectionRetry(
+      () => host.fetchGithub(input, { ...init, signal: controller.signal }),
+      init,
+      controller.signal,
+      (failure, retry) => {
+        host.machineLogger().warn("github.connection_failure", { ...failure, retry });
+        if (retry) recordGithubRequestTransportFailure({ url: input, context: accounting });
+      },
+      beforeSend,
+    );
     clearTimeout(timer);
     admission.answered(response.status);
     recordGithubRequestResponse({
@@ -583,7 +439,7 @@ async function fetchGitHub(
     if (controller.signal.aborted && controller.signal.reason instanceof Error) {
       throw controller.signal.reason;
     }
-    if (isFetchTransportFailure(error)) throw githubUnreachableError(error);
+    if (host.rules.namesUnreachableCause && isFetchTransportFailure(error)) throw githubUnreachableError(error);
     throw error;
   } finally {
     clearTimeout(timer);
@@ -656,78 +512,184 @@ export function parseNextLink(linkHeader: string | null): string | null {
   return null;
 }
 
-export function createGithubService({
-  logger,
-  projectRoot,
-  appDataDir,
-  credentialStore,
-  ghAuthTokenProvider,
-  githubRelaySecretReader,
-  getAccountAccessToken,
-  onAppUserAuthChanged,
-  getAccountVault,
-  getAccountUserId,
-  getAccountDirectoryBaseUrl,
-  productAnalyticsService,
-}: {
+/** What changed, so each owner drops only the caches that it ties to that credential. */
+export type GithubCredentialChange = "app" | "pat" | "account-gh" | "published";
+
+/** The `gh` CLI's login on this computer. */
+export type GithubCliLogin = {
+  /** `fresh`: ask `gh` again, for a token GitHub refused or one that is about to expire. */
+  read(options?: { fresh?: boolean }): Promise<GitHubCliAuthResult>;
+  /** The token this process can answer with now. Never waits for a `gh` process. */
+  peekToken(): string | null;
+  /** Whether the last token read expires, or null when that is not known. */
+  expiring(): boolean | null;
+  credentialsChanged(cause: GithubCredentialChange): void;
+};
+
+/** Where this computer keeps the pasted token (PAT), and what encrypts it. */
+export type GithubPatStorage = {
+  read(): string | null;
+  /** The same token, with whether THIS read could open the store. */
+  readWithState(): Promise<{ token: string | null; storeUnreadable: boolean }>;
+  /** For a `gh` upload: the saved token, with no effect on what the status reports. */
+  peek(): string | null;
+  save(token: string): void;
+  remove(): void;
+  /** The account's vault changed the saved token: forget the copy in memory, and return it. */
+  forget(): string | null;
+  /** A token is saved here that this process cannot decrypt. */
+  decryptionFailed(): boolean;
+};
+
+export type GithubStatusOptions = { forceRefresh?: boolean };
+
+type GithubStatusInput = {
+  inventory: GitHubCredentialInventory;
+  origin: Awaited<ReturnType<ReturnType<typeof createGithubOriginReader>["read"]>>;
+  forceRefresh: boolean;
+};
+
+/** The parts of a status lookup that every owner shares. */
+export type GithubStatusLookup = {
+  readInput(forceRefresh: boolean): Promise<GithubStatusInput>;
+  /** Asks GitHub about each credential. `probe` replaces the check of one credential. */
+  compute(input: GithubStatusInput, probe?: GithubStatusProbe): Promise<GitHubStatus>;
+  probe: GithubStatusProbe;
+  /** A kept status with the current credentials in it, or null when it no longer holds. */
+  refreshCached(status: GitHubStatus, input: GithubStatusInput): GitHubStatus | null;
+  forgetInventory(): void;
+  /** Ask the account for its App sign-in again, even after a recent "none". */
+  clearAccountAppNegative(): void;
+  reportAuthMethod(status: GitHubStatus): void;
+};
+
+type GithubStatusProbe = (
+  candidate: GitHubTokenCandidate,
+  repo: GitHubRepoRef | null,
+  forceRefresh: boolean,
+) => Promise<SharedGithubStatusProbeResult>;
+
+/** How long a status is kept, and which callers share one lookup. */
+export type GithubStatusReader = {
+  read(options: GithubStatusOptions): Promise<GitHubStatus>;
+  /** Wraps the complete answer, for an owner that shares all of it. */
+  share?(options: GithubStatusOptions, work: () => Promise<GitHubStatus>): Promise<GitHubStatus>;
+  cached(): GitHubStatus | null;
+  invalidate(): void;
+};
+
+/**
+ * Everything that is different between the desktop app and the brain. The
+ * service below imports no Electron, because the brain and the CLI bundle it:
+ * `desktopGithubService.ts` gives it `safeStorage`, and
+ * `createHeadlessGitHubService` gives it the encrypted credential file.
+ */
+export type GithubServiceHost = {
   logger: Logger;
   projectRoot: string;
-  appDataDir: string;
+  clientKind: "desktop" | "cli";
+  userAgent: string;
+  /** Sent with every REST call. */
+  apiHeaders: Record<string, string>;
+  /** Sent only with an `apiRequest` that has no body. */
+  bodylessHeaders?: Record<string, string>;
+  /** Sends one GitHub request. */
+  fetchGithub(input: string | URL, init: RequestInit): Promise<Response>;
+  /** Replaces `fetch` for the account directory, the GitHub status page and publishing. */
+  fetchImpl?: typeof fetch;
+  /**
+   * The machine sink, not `logger`: a GitHub quota belongs to a credential on
+   * this computer and every project runtime spends the same one, so filing the
+   * summary under whichever project opened last would split one number in two.
+   */
+  machineLogger(): Logger;
+  /**
+   * Fixes that only the desktop app has. The brain had its own copy of this
+   * service without them. Each one stays as it was until it is turned on there
+   * on purpose; then the rule goes away.
+   */
+  rules: {
+    /**
+     * A user's spent quota stops every credential of that user, and a request
+     * checks its credential again once it has its slot.
+     */
+    userQuotaIsShared: boolean;
+    /** "Can't reach GitHub (CODE)" in place of undici's bare `fetch failed`. */
+    namesUnreachableCause: boolean;
+    /** A REST failure carries GitHub's answer, for `githubApiFailure`. */
+    failureCarriesBody: boolean;
+  };
+  messages: { authMissing: string; writeAuthMissing: string };
+  /** The person chose "GitHub CLI only" for their account. */
+  cliOnly(): boolean;
+  originReader: ReturnType<typeof createGithubOriginReader>;
   credentialStore?: SyncCredentialStore | null;
-  ghAuthTokenProvider?: GitHubCliAuthProvider | null;
+  pat: GithubPatStorage;
+  gh: GithubCliLogin;
+  /** DAEX Upstream's GitHub sign-in, for a cloud computer with no other login. */
+  upstream?: ReturnType<typeof createGithubUpstreamCredential> | null;
+  /**
+   * Keep the whole credential inventory for its TTL, or only the App sign-in.
+   * The brain keeps only the App sign-in, so a token that the desktop app saves
+   * counts on the brain's next read.
+   */
+  keepsWholeInventory: boolean;
+  /** Counts the changes of the stored credentials. */
+  credentialRevision: { current(): number; bump(): void };
+  createStatusReader(lookup: GithubStatusLookup): GithubStatusReader;
+  runGh: Parameters<typeof createGithubIssueOps>[0]["runGh"];
   githubRelaySecretReader?: GitHubRelaySecretReader | null;
   getAccountAccessToken?: ((options?: { forceRefresh?: boolean }) => Promise<string | null>) | null;
-  /**
-   * Called when the stored GitHub App credential is replaced or removed.
-   *
-   * The relay ingress loop stops asking for a credential it just found broken,
-   * and that cooldown outlives the repair: after a successful device flow the
-   * user waits out the remainder of it before anything reconnects. The service
-   * cannot clear that itself — the ingress service must stay free of GitHub
-   * internals — so the owner that holds both wires this up.
-   */
-  onAppUserAuthChanged?: (() => void) | null;
-  /** For a pasted token to follow the owner's ADE account to their other machines. */
+  /** For a pasted token and a `gh` login to follow the owner's account to their other machines. */
   getAccountVault?: () => AccountVaultBridge | null | undefined;
   getAccountUserId?: () => string | null;
-  /**
-   * The account directory address. With the account token and user id, it
-   * turns on the account's GitHub App sign-in (`account_app`).
-   */
+  /** With the account token and user id, turns on the account's App sign-in (`account_app`). */
   getAccountDirectoryBaseUrl?: (() => string | null | undefined) | null;
+  getMachineKey?: (() => string | null | undefined) | null;
+  resolveAccountProjectId?: ((daexSlug?: string | null) => Promise<string | null> | string | null) | null;
   productAnalyticsService?: GithubAuthTelemetryCapture | null;
-}) {
-  const cliOnly = githubCliOnlyFromCache(resolveMachineAdeDir(), getAccountUserId);
-  const legacyGithubStateDir = resolveAdeLayout(projectRoot).githubSecretsDir;
-  const legacyTokenPath = path.join(legacyGithubStateDir, AUTH_STORE_FILE_NAME);
-  const githubStateDir = path.join(appDataDir, "secrets", "github");
-  const tokenPath = path.join(githubStateDir, AUTH_STORE_FILE_NAME);
-  // The machine sink, not `logger`: a GitHub quota belongs to a credential on
-  // this computer and every project runtime spends the same one, so filing the
-  // summary under whichever project opened last would split one number in two.
-  configureGithubRequestAccounting(getMachineMainLogger);
+  onAppUserAuthChanged?: (() => void) | null;
+  /** Gets a fresh status after a change of the pasted token or the account's `gh` login. */
+  onStatusChanged?: ((status: GitHubStatus) => void) | null;
+};
+
+export function createGithubService(host: GithubServiceHost) {
+  const {
+    logger,
+    projectRoot,
+    cliOnly,
+    originReader,
+    credentialStore,
+    upstream,
+    getAccountAccessToken,
+    getAccountVault,
+    getAccountUserId,
+    getAccountDirectoryBaseUrl,
+  } = host;
+  const authMissingMessage = (): string => cliOnly() ? GITHUB_CLI_SIGN_IN_REQUIRED : host.messages.authMissing;
+  let publishedToGithubListener: ((result: PublishProjectResult) => void) | null = null;
+  configureGithubRequestAccounting(host.machineLogger);
+  const requestGitHub = (
+    input: string | URL,
+    init: RequestInit,
+    accounting?: GithubRequestAccountingContext,
+    beforeSend?: () => void,
+  ): Promise<Response> => fetchGitHub(host, input, init, accounting, beforeSend);
   const appUserAuth = createGitHubAppUserAuthService({
     credentialStore,
     logger,
     // Device-flow exchanges and the App credential's own `/user` validation all
     // spend the GitHub App's quota, so they are attributed to it. The component
     // tag still separates the `oauth` legs from the `user` probe.
-    fetchImpl: (input, init) => fetchGitHub(input, init ?? {}, { tokenSource: "app" }),
-    userAgent: "ade-desktop",
+    fetchImpl: (input, init) => requestGitHub(input, init ?? {}, { tokenSource: "app" }),
+    userAgent: host.userAgent,
   });
 
-  let tokenDecryptionFailed = false;
-  let machineTokenReadFailed = false;
-  // Sticky across reads so the status can report it, and so the log line below
-  // fires on the transition instead of on every cached status refresh.
-  let credentialStoreUnreadable = false;
-  const ghAuthProvider = ghAuthTokenProvider ?? readGitHubCliAuthToken;
-  const sharedGhAuth = processGithubAuthState(ghAuthProvider);
-  let statusInFlight: Promise<GitHubStatus> | null = null;
-  let statusCacheGeneration = 0;
-  let statusInFlightGeneration = 0;
-  let cachedStatusCredentialInventoryKey: string | null = null;
-
+  type AppCredentialLookup = {
+    token: string | null;
+    failure: AppUserAuthFailure | null;
+    status: GitHubAppUserAuthStatus;
+  };
   // The revision guard rides alongside the TTL: signing out of the `gh` CLI
   // bumps it, and that must demote the write credential now rather than in
   // thirty seconds.
@@ -735,33 +697,35 @@ export function createGithubService({
     ttlMs: GITHUB_CREDENTIAL_CACHE_TTL_MS,
     build: buildCredentialInventory,
   });
+  /**
+   * Used in place of the inventory cache by an owner that reads the other
+   * credentials live. Every status read, PR call and relay poll builds an
+   * inventory, and building one asks for a GitHub App token, which on a stale
+   * access token is a refresh POST.
+   */
+  const appCredentialCache = createExpiringPromiseCache<AppCredentialLookup>({
+    ttlMs: GITHUB_CREDENTIAL_CACHE_TTL_MS,
+    build: buildAppCredential,
+  });
 
-  const invalidateCredentialInventory = (): void => {
+  const forgetInventory = (): void => {
     credentialInventoryCache.clear();
-    sharedGhAuth.credentialInventoryRevision += 1;
+    appCredentialCache.clear();
   };
 
-  const invalidateStatusCache = (): void => {
-    cachedStatus = null;
-    cachedAt = 0;
-    cachedStatusCredentialInventoryKey = null;
-    statusCacheGeneration += 1;
-  };
-
-  const credentialsChanged = (args: {
-    tokensToClear: Array<string | null | undefined>;
-    clearGhCaches?: boolean;
-  }): void => {
-    for (const token of new Set(args.tokensToClear.filter((value): value is string => Boolean(value)))) {
+  const credentialsChanged = (
+    cause: GithubCredentialChange,
+    changedTokens: Array<string | null | undefined>,
+  ): void => {
+    for (const token of new Set(changedTokens.filter((value): value is string => Boolean(value)))) {
       clearGithubCredentialHealth(token);
     }
-    if (args.clearGhCaches) {
-      sharedGhAuth.authCache = null;
-      sharedGhAuth.authFailureBackoff.reset();
-      sharedGhAuth.statusCache.clear();
-    }
-    invalidateCredentialInventory();
-    invalidateStatusCache();
+    host.gh.credentialsChanged(cause);
+    // The account's `gh` login says nothing about the App sign-in.
+    if (cause === "account-gh") credentialInventoryCache.clear();
+    else forgetInventory();
+    host.credentialRevision.bump();
+    statusReader.invalidate();
   };
 
   // --- account_app: the ADE account's GitHub App sign-in (see githubAccountAppCredential.ts).
@@ -770,14 +734,15 @@ export function createGithubService({
     credentialStore,
     logger,
     appUserAuth,
-    clientKind: "desktop",
+    clientKind: host.clientKind,
     getAccountAccessToken,
     getAccountUserId,
     getAccountDirectoryBaseUrl,
+    fetchImpl: host.fetchImpl,
     onChanged: () => {
       const previous = lastAccountAppToken;
       lastAccountAppToken = accountApp.lastToken();
-      credentialsChanged({ tokensToClear: [previous, lastAccountAppToken] });
+      credentialsChanged("app", [previous, lastAccountAppToken]);
       notifyAppUserAuthChanged();
     },
   });
@@ -786,7 +751,7 @@ export function createGithubService({
   /** Tells the owner the App credential changed, without letting it fail a call. */
   const notifyAppUserAuthChanged = (): void => {
     try {
-      onAppUserAuthChanged?.();
+      host.onAppUserAuthChanged?.();
     } catch (error) {
       logger.warn("github.app_user_auth_changed_notify_failed", {
         error: error instanceof Error ? error.message : String(error),
@@ -794,303 +759,60 @@ export function createGithubService({
     }
   };
 
-  /**
-   * Records whether the credential file was readable on the read that just ran,
-   * warning once per transition into unreadable.
-   */
-  const noteCredentialStoreReadState = (unreadable: boolean): boolean => {
-    if (unreadable !== credentialStoreUnreadable) {
-      credentialStoreUnreadable = unreadable;
-      if (unreadable) {
-        const fields = { reason: credentialStore?.getLastReadFailureReason?.() ?? null };
-        // The keychain's prompt is up: an expected wait, not a failure.
-        if (isSecureStorageCheckPending()) logger.info("github.credential_store_waiting_for_keychain", fields);
-        else logger.warn("github.credential_store_unreadable", fields);
-      }
-    }
-    return unreadable;
-  };
-
-  const readMachineToken = (): string | null => {
-    if (!credentialStore) return null;
-    // The read and the readability verdict come back together: an undecryptable
-    // store returns an EMPTY view instead of throwing, so an absent token means
-    // either "never connected" or "connected, but ADE cannot read it", and only
-    // the store's own read state tells the two apart.
-    const read = readCredentialWithState(credentialStore, MACHINE_TOKEN_KEY, {
-      onError: (error) => {
-        logger.warn("github.machine_token_read_failed", {
+  /** Sends a fresh status to the owner that asked for one. */
+  const emitStatusChanged = (): void => {
+    const { onStatusChanged } = host;
+    if (!onStatusChanged) return;
+    void getStatus({ forceRefresh: true })
+      .then(onStatusChanged)
+      .catch((error) => {
+        logger.warn("github.status_change_emit_failed", {
           error: error instanceof Error ? error.message : String(error),
         });
-      },
+      });
+  };
+
+  // Hoisted declarations, so each cache can be declared next to the
+  // invalidator that owns it rather than after every function it calls.
+  async function buildAppCredential(): Promise<AppCredentialLookup> {
+    const status = appUserAuth.getAuthStatus();
+    const resolved = await resolveStoredAppUserTokenForRelay({
+      status,
+      appUserAuth,
+      logger,
+      event: "github.app_user_token_unavailable",
     });
-    const unreadable = noteCredentialStoreReadState(read.unreadable);
-    if (read.value) {
-      machineTokenReadFailed = false;
-      return read.value;
-    }
-    machineTokenReadFailed = unreadable;
-    return null;
-  };
+    return { ...resolved, status };
+  }
 
-  const persistMachineToken = (token: string | null): void => {
-    if (!credentialStore) return;
-    try {
-      const clean = (token ?? "").trim();
-      if (clean) {
-        credentialStore.setSync(MACHINE_TOKEN_KEY, clean);
-      } else {
-        credentialStore.deleteSync(MACHINE_TOKEN_KEY);
-      }
-      machineTokenReadFailed = false;
-      // A write that landed re-sealed the store with a key this process holds,
-      // so whatever made the previous read unreadable no longer applies.
-      credentialStoreUnreadable = false;
-    } catch (error) {
-      machineTokenReadFailed = true;
-      logger.warn("github.machine_token_write_failed", {
-        error: error instanceof Error ? error.message : String(error),
-      });
-      throw error;
-    }
-  };
-
-  const syncMachineToken = (token: string | null): void => {
-    try {
-      persistMachineToken(token);
-    } catch {
-      // persistMachineToken already logged the write failure.
-    }
-  };
-
-  const readEncryptedToken = (candidatePath: string): string | null => {
-    if (!fs.existsSync(candidatePath)) return null;
-    try {
-      const bytes = fs.readFileSync(candidatePath);
-      if (!isSecureStorageAvailable(safeStorage)) {
-        // The keychain's prompt is up: not a decrypt failure, read again later.
-        if (isSecureStorageCheckPending()) return null;
-        tokenDecryptionFailed = true;
-        logger.warn("github.token_decryption_failed", {
-          reason: "os_secure_storage_unavailable",
-          message: "OS secure storage is unavailable; GitHub token cannot be decrypted. Please re-authenticate."
-        });
-        return null;
-      }
-      const decrypted = safeStorage.decryptString(bytes);
-      const parsed = JSON.parse(decrypted) as { token?: unknown };
-      const token = asString(parsed?.token);
-      tokenDecryptionFailed = false;
-      return token.trim().length ? token.trim() : null;
-    } catch (error) {
-      tokenDecryptionFailed = true;
-      logger.warn("github.token_decryption_failed", {
-        reason: "decrypt_or_parse_error",
-        message: "GitHub token exists but could not be decrypted. The token may be corrupted — please re-authenticate.",
-        error: error instanceof Error ? error.message : String(error)
-      });
-      return null;
-    }
-  };
-
-  const removeTokenFile = (candidatePath: string): void => {
-    try {
-      if (fs.existsSync(candidatePath)) fs.unlinkSync(candidatePath);
-    } catch {
-      // ignore
-    }
-  };
-
-  const persistEncryptedToken = (candidatePath: string, token: string | null): void => {
-    const clean = (token ?? "").trim();
-    if (!clean) {
-      removeTokenFile(candidatePath);
-      return;
-    }
-
-    if (!isSecureStorageAvailable(safeStorage)) {
-      // The machine credential store holds it instead (Linux with no keyring).
-      // The old file stays: this save can still fail, and it may become
-      // readable when the keyring is back.
-      if (credentialStore) return;
-      throw new Error("OS secure storage is unavailable. Cannot persist GitHub token.");
-    }
-
-    fs.mkdirSync(path.dirname(candidatePath), { recursive: true });
-    const encrypted = safeStorage.encryptString(JSON.stringify({ token: clean }));
-    fs.writeFileSync(candidatePath, encrypted);
-    try {
-      fs.chmodSync(candidatePath, 0o600);
-    } catch {
-      // ignore best-effort chmod
-    }
-  };
-
-  let migrationDone = false;
-  const migrateLegacyTokenIfNeeded = (): string | null => {
-    const globalToken = readEncryptedToken(tokenPath);
-    if (globalToken) {
-      syncMachineToken(globalToken);
-      tokenDecryptionFailed = false;
-      migrationDone = true;
-      return globalToken;
-    }
-
-    if (migrationDone) return null;
-    // The OS credential store has not answered: this file cannot be opened
-    // yet, so its silence now is "not readable yet", not "none there". Left
-    // unlatched, the read after the keychain answers migrates it as usual.
-    if (isSecureStorageCheckPending()) return null;
-
-    const legacyToken = readEncryptedToken(legacyTokenPath);
-    if (!legacyToken) { migrationDone = true; return null; }
-
-    try {
-      persistEncryptedToken(tokenPath, legacyToken);
-      syncMachineToken(legacyToken);
-      removeTokenFile(legacyTokenPath);
-      logger.info("github.token_migrated_to_global_store", { projectRoot });
-    } catch (error) {
-      logger.warn("github.token_migration_failed", {
-        projectRoot,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-    tokenDecryptionFailed = false;
-    migrationDone = true;
-    return legacyToken;
-  };
-
-  const readStoredPatToken = (): string | null => {
-    const machineToken = readMachineToken();
-    if (machineToken) {
-      tokenDecryptionFailed = false;
-      return machineToken;
-    }
-    // Reset, so only this read's legacy file can report itself unreadable.
-    tokenDecryptionFailed = false;
-    const token = migrateLegacyTokenIfNeeded();
-    if (token) return token;
-    tokenDecryptionFailed = tokenDecryptionFailed || machineTokenReadFailed;
-    return null;
-  };
-
-  const readEnvToken = (): string | null => {
+  async function buildCredentialInventory(): Promise<GitHubCredentialInventory> {
     // A `GH_TOKEN` ADE added for `gh` (githubSessionEnv.ts) is not this
     // process's own environment token.
-    return readOwnEnvironmentGithubToken(process.env);
-  };
-
-  const readGhAuthToken = async (): Promise<GitHubCliAuthResult> => {
-    if (process.env.ADE_DISABLE_GH_AUTH_FALLBACK === "1") {
-      sharedGhAuth.authCache = null;
-      return { token: null, ghCliPath: null, ghAuthError: null };
-    }
-    // A cached failure lasts up to 15 min; signing in or out of gh ends it.
-    if (
-      sharedGhAuth.authCache
-      && !sharedGhAuth.authCache.token
-      && sharedGhAuth.authFailureHostsSignature !== null
-      && (await ghHostsFileSignature()) !== sharedGhAuth.authFailureHostsSignature
-    ) {
-      sharedGhAuth.authCache = null;
-      sharedGhAuth.authFailureBackoff.reset();
-    }
-    const now = Date.now();
-    if (sharedGhAuth.authCache && sharedGhAuth.authCache.expiresAt > now) {
-      return {
-        token: sharedGhAuth.authCache.token,
-        ghCliPath: sharedGhAuth.authCache.ghCliPath,
-        ghAuthError: sharedGhAuth.authCache.ghAuthError,
-        expiring: sharedGhAuth.authCache.expiring,
-        tokenExpiresAt: sharedGhAuth.authCache.tokenExpiresAt,
-      };
-    }
-    if (sharedGhAuth.authInFlight) return await sharedGhAuth.authInFlight;
-    const work = Promise.resolve().then(() => ghAuthProvider());
-    sharedGhAuth.authInFlight = work;
-    try {
-      const result = await work;
-      // A failure that repeats (a locked keychain, a signed-out gh) is kept
-      // for longer each time instead of being retried every 30 s.
-      let ttlMs = GH_AUTH_TOKEN_CACHE_TTL_MS;
-      sharedGhAuth.authFailureHostsSignature = null;
-      if (result.token) {
-        sharedGhAuth.authFailureBackoff.reset();
-      } else if (result.ghCliPath) {
-        ttlMs = sharedGhAuth.authFailureBackoff.recordFailure();
-        sharedGhAuth.authFailureHostsSignature = await ghHostsFileSignature();
-      }
-      sharedGhAuth.authCache = { ...result, expiresAt: Date.now() + ttlMs };
-      return result;
-    } finally {
-      if (sharedGhAuth.authInFlight === work) sharedGhAuth.authInFlight = null;
-    }
-  };
-
-  const readEnvironmentAuthToken = (): GitHubTokenLookup | null => {
-    const envToken = readEnvToken();
-    return envToken
-      ? {
-          token: envToken,
-          source: "environment",
-          patTokenStored: false,
-          ghCliPath: null,
-          ghAuthError: null,
-        }
-      : null;
-  };
-
-  const readPatAuthToken = (): GitHubTokenLookup | null => {
-    const patToken = readStoredPatToken();
-    return patToken
-      ? {
-          token: patToken,
-          source: "pat",
-          patTokenStored: true,
-          ghCliPath: null,
-          ghAuthError: null,
-        }
-      : null;
-  };
-
-  // A hoisted declaration, so the cache that names it can be declared next to
-  // the invalidator that owns it rather than after every function it calls.
-  async function buildCredentialInventory(): Promise<GitHubCredentialInventory> {
-    const patLookup = readPatAuthToken();
-    const patTokenStored = Boolean(patLookup);
-    // Snapshotted here, next to `patTokenStored`, because the read that just ran
-    // is the one this verdict belongs to. `credentialStoreUnreadable` is shared
-    // mutable state: any other caller reading the same store during the `await`
-    // below would otherwise hand this inventory somebody else's outcome.
-    const storeUnreadableForThisRead = credentialStoreUnreadable;
-    const environment = readEnvironmentAuthToken();
-    const appStatus = appUserAuth.getAuthStatus();
-    const [appResult, gh, accountAppToken] = await Promise.all([
-      resolveStoredAppUserTokenForRelay({
-        status: appStatus,
-        appUserAuth,
-        logger,
-        event: "github.app_user_token_unavailable",
-      }),
-      readGhAuthToken(),
+    const environmentToken = readOwnEnvironmentGithubToken();
+    const [pat, appResult, gh, accountAppToken] = await Promise.all([
+      host.pat.readWithState(),
+      host.keepsWholeInventory ? buildAppCredential() : appCredentialCache.read(),
+      host.gh.read(),
       accountApp.readToken(),
     ]);
+    const patTokenStored = Boolean(pat.token);
     lastAccountAppToken = accountAppToken;
     const appToken = appResult.token;
     const appTokenStored = appToken != null || appUserAuth.getAuthStatus().tokenStored;
     // A different gh token than last time (a sign-in, sign-out, refresh or
     // switch) is reconciled with the account now; the same token costs nothing.
     ghAccountSync.noteLocalGhToken(gh.token, { expiring: gh.expiring, expiresAt: gh.tokenExpiresAt });
-    const accountGhToken = ghAccountSync.readAccountToken();
+    const accountGhToken = ghAccountSync.readAccountToken()
+      ?? (environmentToken || gh.token || pat.token ? null : await upstream?.readToken() ?? null);
     const candidates: GitHubTokenCandidate[] = [];
-    if (environment?.token) {
+    if (environmentToken) {
       candidates.push({
-        ...environment,
-        token: environment.token,
+        token: environmentToken,
         source: "environment",
         patTokenStored,
-        capabilities: ["read", "write", "issue-write"],
+        ghCliPath: null,
+        ghAuthError: null,
+        capabilities: ["read", "write", "issue-write", "repo-create"],
       });
     }
     if (appToken) {
@@ -1101,7 +823,7 @@ export function createGithubService({
         ghCliPath: null,
         ghAuthError: null,
         capabilities: ["read", "issue-write"],
-        userLogin: appStatus.userLogin,
+        userLogin: appResult.status.userLogin,
       });
     }
     if (gh.token) {
@@ -1110,15 +832,17 @@ export function createGithubService({
         token: gh.token,
         source: "gh",
         patTokenStored,
-        capabilities: ["read", "write", "issue-write"],
+        capabilities: ["read", "write", "issue-write", "repo-create"],
       });
     }
-    if (patLookup?.token) {
+    if (pat.token) {
       candidates.push({
-        ...patLookup,
-        token: patLookup.token,
+        token: pat.token,
         source: "pat",
-        capabilities: ["read", "write", "issue-write"],
+        patTokenStored,
+        ghCliPath: null,
+        ghAuthError: null,
+        capabilities: ["read", "write", "issue-write", "repo-create"],
       });
     }
     if (accountAppToken) {
@@ -1128,8 +852,8 @@ export function createGithubService({
         patTokenStored,
         ghCliPath: null,
         ghAuthError: null,
-        // Writes are gated per repository owner in `apiRequest` (githubAppGrant.ts).
-        capabilities: ["read", "write", "issue-write"],
+        // Writes and repo-create are gated per repository owner in `apiRequest` (githubAppGrant.ts).
+        capabilities: ["read", "write", "issue-write", "repo-create"],
         userLogin: accountApp.client?.peek().githubLogin ?? null,
       });
     }
@@ -1140,7 +864,7 @@ export function createGithubService({
         patTokenStored,
         ghCliPath: null,
         ghAuthError: null,
-        capabilities: ["read", "write", "issue-write"],
+        capabilities: ["read", "write", "issue-write", "repo-create"],
       });
     }
     return {
@@ -1151,23 +875,27 @@ export function createGithubService({
       patTokenStored,
       ghCliPath: gh.ghCliPath,
       ghAuthError: gh.ghAuthError,
-      // `readPatAuthToken()` above is the read that touched the store, so this
-      // is that read's outcome. An unreadable store also empties the App user
-      // token (same file), which is why it is reported once for the whole
-      // inventory rather than per source.
-      credentialStoreUnreadable: storeUnreadableForThisRead,
+      // The outcome of the PAT read above. An unreadable store also empties the
+      // App user token (same file), which is why it is reported once for the
+      // whole inventory rather than per source.
+      credentialStoreUnreadable: pat.storeUnreadable,
     };
   }
 
-  const readCredentialInventory = async (): Promise<GitHubCredentialInventory> =>
-    cliOnly()
-      ? readCliCredentialInventory()
-      : credentialInventoryCache.read(sharedGhAuth.credentialInventoryRevision);
+  const readCredentialInventory = async (): Promise<GitHubCredentialInventory> => {
+    if (cliOnly()) return await readCliCredentialInventory();
+    return host.keepsWholeInventory
+      ? await credentialInventoryCache.read(host.credentialRevision.current())
+      : await buildCredentialInventory();
+  };
 
   async function readCliCredentialInventory(): Promise<GitHubCredentialInventory> {
-    const gh = await readGhAuthToken();
+    const gh = await host.gh.read();
     ghAccountSync.noteLocalGhToken(gh.token, { expiring: gh.expiring, expiresAt: gh.tokenExpiresAt });
-    return githubCliCredentialInventory(gh, ghAccountSync.readAccountToken());
+    return githubCliCredentialInventory(
+      gh,
+      ghAccountSync.readAccountToken() ?? (gh.token ? null : await upstream?.readToken() ?? null),
+    );
   }
 
   /**
@@ -1231,51 +959,19 @@ export function createGithubService({
     (await readGitTransportAuthToken(context?.owner ?? null)).token;
   setGitTransportTokenReader(readGitTransportToken, logger);
 
-  const readAuthTokenSync = (): GitHubTokenLookup => {
-    const patLookup = cliOnly() ? null : readPatAuthToken();
-    const patTokenStored = Boolean(patLookup);
-    let ghFallback: GitHubTokenLookup = {
-      token: null,
-      source: "none",
-      patTokenStored,
-      ghCliPath: null,
-      ghAuthError: null,
-    };
-    return selectGithubOperationCredential<GitHubTokenLookup>({
-      environment: () => {
-        if (cliOnly()) return null;
-        const environment = readEnvironmentAuthToken();
-        return environment ? { ...environment, patTokenStored } : null;
-      },
+  /** The write credential a synchronous caller can have now. */
+  const readWriteTokenSync = (): string | null => {
+    const pat = cliOnly() ? null : host.pat.read();
+    return selectGithubOperationCredential<string>({
+      environment: () => cliOnly() ? null : readOwnEnvironmentGithubToken(),
       app: () => null,
-      gh: () => {
-        if (process.env.ADE_DISABLE_GH_AUTH_FALLBACK === "1") {
-          sharedGhAuth.authCache = null;
-          return null;
-        }
-        const cachedGh = sharedGhAuth.authCache && sharedGhAuth.authCache.expiresAt > Date.now()
-          ? sharedGhAuth.authCache
-          : null;
-        const hostsToken = cachedGh?.token ? null : readGhHostsFileToken();
-        const gh: GitHubCliAuthResult = cachedGh ?? {
-          token: hostsToken,
-          ghCliPath: null,
-          ghAuthError: hostsToken ? null : "GitHub auth has not been resolved yet.",
-        };
-        ghFallback = { ...gh, source: "none", patTokenStored };
-        return gh.token ? { ...gh, source: "gh", patTokenStored } : null;
-      },
-      pat: () => patLookup,
+      gh: () => host.gh.peekToken(),
+      pat: () => pat,
       // A write with no repository owner cannot check the App installation,
       // so the account's App sign-in never serves this ownerless pick.
       account_app: () => null,
-      account_gh: () => {
-        const token = ghAccountSync.readAccountToken();
-        return token
-          ? { token, source: "account_gh", patTokenStored, ghCliPath: null, ghAuthError: null }
-          : null;
-      },
-    }, "write") ?? ghFallback;
+      account_gh: () => ghAccountSync.readAccountToken() ?? upstream?.peekToken() ?? null,
+    }, "write");
   };
 
   const patAccountSync = createGithubPatAccountSync({
@@ -1283,7 +979,10 @@ export function createGithubService({
     getAccountVault,
     getAccountUserId,
     logger,
-    onTokenChanged: () => credentialsChanged({ tokensToClear: [], clearGhCaches: true }),
+    onTokenChanged: () => {
+      credentialsChanged("pat", [host.pat.forget()]);
+      emitStatusChanged();
+    },
   });
 
   // The account's copy of a gh login made on another machine. Adopting or
@@ -1296,82 +995,45 @@ export function createGithubService({
     getAccountUserId,
     logger,
     readLocalGhToken: async ({ fresh }) => {
-      if (fresh) {
-        // hosts.yml changed or an expiring token is due for refresh: bypass the cache.
-        sharedGhAuth.authCache = null;
-        processGhHostsTokenCache.clear();
-      }
-      const gh = await readGhAuthToken();
+      // Fresh: hosts.yml changed or an expiring token is due for refresh.
+      const gh = await host.gh.read({ fresh });
       return { token: gh.token, expiring: gh.expiring, expiresAt: gh.tokenExpiresAt };
     },
     onChanged: () => {
       const previous = lastAccountGhToken;
       lastAccountGhToken = ghAccountSync.readAccountToken();
-      credentialsChanged({ tokensToClear: [previous, lastAccountGhToken] });
+      credentialsChanged("account-gh", [previous, lastAccountGhToken]);
+      emitStatusChanged();
     },
   });
   lastAccountGhToken = ghAccountSync.readAccountToken();
 
-  /** Stores the token here; the promise settles once the account's copy did (at once when there is none to write). */
-  const persistToken = (token: string | null): Promise<void> => {
-    const clean = (token ?? "").trim();
-    // Read before the local copy goes: the account's copy goes only if it is this token.
-    if (!clean) patAccountSync.unpublish();
-    persistEncryptedToken(tokenPath, token);
-    persistMachineToken(token);
+  /**
+   * Stores or removes the token here; the promise settles once the account's
+   * copy did (at once when there is none to write).
+   */
+  const persistToken = (token: string): Promise<void> => {
+    const previousToken = host.pat.read();
     let accountCopy: Promise<void> = Promise.resolve();
-    if (clean) {
+    if (token) {
+      host.pat.save(token);
       patAccountSync.markLocal();
       // A token pasted here follows the account to its other machines.
-      accountCopy = patAccountSync.publish(clean);
+      accountCopy = patAccountSync.publish(token);
+    } else {
+      // Read before the local copy goes: the account's copy goes only if it is this token.
+      patAccountSync.unpublish();
+      host.pat.remove();
     }
-    if (!(token ?? "").trim()) {
-      removeTokenFile(legacyTokenPath);
-    } else if (fs.existsSync(legacyTokenPath)) {
-      removeTokenFile(legacyTokenPath);
-    }
+    credentialsChanged("pat", [previousToken, token]);
+    emitStatusChanged();
+    // Told again once the account's copy is written: a reader of that copy
+    // (the ADE Cloud git preflight) can race the first change. Never rejects.
+    if (token) void accountCopy.then(emitStatusChanged);
     return accountCopy;
   };
 
-  const detectRepo = async (): Promise<GitHubRepoRef | null> => {
-    const configOriginUrl = readOriginUrlFromGitConfig(projectRoot);
-    if (configOriginUrl) {
-      const repo = parseGitHubRepoFromRemoteUrl(configOriginUrl);
-      if (repo) return repo;
-    }
-    const res = await runGit(["remote", "get-url", "origin"], { cwd: projectRoot, timeoutMs: 8000 });
-    if (res.exitCode !== 0) return null;
-    return await resolveGithubRepoRef(res.stdout);
-  };
-
-  // Returns `{ repo, hasOrigin }` in one git invocation. `hasOrigin` is true
-  // for ANY `origin` remote (GitLab/Bitbucket/etc.), while `repo` is populated
-  // only when origin parses as GitHub. Callers use `hasOrigin` to hide the
-  // Publish-to-GitHub CTA on projects with non-GitHub remotes.
-  // `originUnknown` marks a failed read (a timeout, a broken repo) rather than
-  // git's own "No such remote" answer (exit 2), so no caller mistakes it for a
-  // project that is not on GitHub.
-  const detectOrigin = async (): Promise<{ repo: GitHubRepoRef | null; hasOrigin: boolean; originUnknown?: boolean }> => {
-    const configOriginUrl = readOriginUrlFromGitConfig(projectRoot);
-    if (configOriginUrl) {
-      const repo = parseGitHubRepoFromRemoteUrl(configOriginUrl);
-      if (repo) return { repo, hasOrigin: true };
-      // `git remote get-url` applies url.*.insteadOf rewrites that raw config
-      // parsing cannot see, so fall through once before treating it as non-GitHub.
-      const res = await runGit(["remote", "get-url", "origin"], { cwd: projectRoot, timeoutMs: 8000 });
-      if (res.exitCode !== 0) return { repo: null, hasOrigin: true };
-      return { repo: await resolveGithubRepoRef(res.stdout), hasOrigin: true };
-    }
-    const res = await runGit(["remote", "get-url", "origin"], { cwd: projectRoot, timeoutMs: 8000 });
-    if (res.exitCode !== 0) {
-      return res.exitCode === 2 && !res.timedOut
-        ? { repo: null, hasOrigin: false }
-        : { repo: null, hasOrigin: false, originUnknown: true };
-    }
-    const url = res.stdout.trim();
-    if (!url) return { repo: null, hasOrigin: false };
-    return { repo: await resolveGithubRepoRef(url), hasOrigin: true };
-  };
+  const detectRepo = async (): Promise<GitHubRepoRef | null> => (await originReader.read()).repo;
 
   const validateToken = async (
     token: string,
@@ -1385,15 +1047,15 @@ export function createGithubService({
     tokenType: NonNullable<GitHubStatus["tokenType"]>;
     rateLimit: GitHubRateLimitState | null;
   }> => {
-    const response = await fetchGitHub(
+    const response = await requestGitHub(
       "https://api.github.com/user",
       {
         method: "GET",
         headers: {
           accept: "application/vnd.github+json",
           authorization: `Bearer ${token}`,
-          "user-agent": "ade-desktop",
-          "x-github-api-version": GITHUB_REST_API_VERSION,
+          "user-agent": host.userAgent,
+          ...host.apiHeaders,
         },
       },
       { tokenSource },
@@ -1454,15 +1116,15 @@ export function createGithubService({
       };
     }
     try {
-      const response = await fetchGitHub(
+      const response = await requestGitHub(
         `https://api.github.com/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}`,
         {
           method: "GET",
           headers: {
             accept: "application/vnd.github+json",
             authorization: `Bearer ${candidate.token}`,
-            "user-agent": "ade-desktop",
-            "x-github-api-version": GITHUB_REST_API_VERSION,
+            "user-agent": host.userAgent,
+            ...host.apiHeaders,
           },
         },
         { tokenSource: candidate.source },
@@ -1510,10 +1172,12 @@ export function createGithubService({
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       const failure = classifyGitHubAuthFailure({ message });
+      // GitHub did not answer, so this says nothing about the token. With no
+      // failure here, the caller would record that the token has no access.
       return {
         ok: false,
         error: message,
-        authFailure: failure.authFailure.kind === "unknown" ? null : failure.authFailure,
+        authFailure: failure.authFailure,
         rateLimit: failure.rateLimit,
       };
     }
@@ -1564,63 +1228,6 @@ export function createGithubService({
     }
   };
 
-  const readSharedGithubStatusProbe = async (
-    candidate: GitHubTokenCandidate,
-    repo: GitHubRepoRef | null,
-    forceRefresh: boolean,
-  ): Promise<SharedGithubStatusProbeResult> => {
-    const key = githubStatusProbeKey(candidate.token, repo);
-    if (forceRefresh) {
-      const existing = sharedGhAuth.statusInFlight.get(key);
-      if (existing) await existing.join().catch(() => {});
-      const newer = sharedGhAuth.statusInFlight.get(key);
-      if (newer && newer !== existing) return await newer.join();
-      sharedGhAuth.statusCache.delete(key);
-    } else {
-      const cached = sharedGhAuth.statusCache.get(key);
-      if (cached && cached.expiresAt > Date.now()) return cached.result;
-      const inFlight = sharedGhAuth.statusInFlight.get(key);
-      if (inFlight) return await inFlight.join();
-    }
-
-    // Shared and cached: it runs to its end whoever stopped waiting, so an
-    // abandoned caller can never leave a cached "unreachable" behind.
-    const shared = startSharedWork(() => computeGithubStatusProbe(candidate, repo, forceRefresh));
-    const work = shared.promise;
-    sharedGhAuth.statusInFlight.set(key, shared);
-    try {
-      const result = await work;
-      let isNetworkFailure = false;
-      if (!result.ok) {
-        isNetworkFailure = isTransientGithubProbeFailure(result.error);
-      } else if (result.value.repoAccessOk === false) {
-        isNetworkFailure = isTransientGithubProbeFailure(result.value.repoAccessError);
-      }
-      sharedGhAuth.statusCache.set(key, {
-        expiresAt: Date.now() + (isNetworkFailure
-          ? GITHUB_STATUS_FAILURE_COOLDOWN_MS
-          : GH_AUTH_TOKEN_CACHE_TTL_MS),
-        result,
-      });
-      if (isNetworkFailure && sharedGhAuth.authCache?.token === candidate.token) {
-        sharedGhAuth.authCache.expiresAt = Math.max(
-          sharedGhAuth.authCache.expiresAt,
-          Date.now() + GITHUB_STATUS_FAILURE_COOLDOWN_MS,
-        );
-      }
-      while (sharedGhAuth.statusCache.size > 32) {
-        const oldest = sharedGhAuth.statusCache.keys().next().value as string | undefined;
-        if (!oldest) break;
-        sharedGhAuth.statusCache.delete(oldest);
-      }
-      return result;
-    } finally {
-      if (sharedGhAuth.statusInFlight.get(key) === shared) {
-        sharedGhAuth.statusInFlight.delete(key);
-      }
-    }
-  };
-
   // ETag cache for conditional GET requests. Responses that return 304 Not Modified
   // don't count against GitHub's rate limit, so this dramatically reduces API usage.
   // One per process, shared by every project's service and every credential
@@ -1632,11 +1239,10 @@ export function createGithubService({
   ): Promise<Response> => await requestGithubRawWithCredentialFallback({
     ...args,
     candidates: (await readCredentialInventory()).candidates,
-    fetchImpl: fetchGitHub,
-    accountingFetchImpl: fetchGitHub,
-    userAgent: "ade-desktop",
-    defaultHeaders: { "x-github-api-version": GITHUB_REST_API_VERSION },
-    authMissingMessage: cliOnly() ? GITHUB_CLI_SIGN_IN_REQUIRED : GITHUB_AUTH_MISSING_MESSAGE,
+    fetchImpl: requestGitHub,
+    userAgent: host.userAgent,
+    defaultHeaders: host.apiHeaders,
+    authMissingMessage: authMissingMessage(),
     onFallback: ({ capability, fromSource, toSource }) => {
       logger.info("github.credential_fallback_used", {
         capability,
@@ -1656,6 +1262,8 @@ export function createGithubService({
     /** Use only this credential, with no fallback to another (another account). */
     credentialSource?: GitHubTokenLookup["source"];
     repo?: GitHubRepoRef;
+    /** Target GitHub owner for owner-scoped operations such as `repo-create`. */
+    owner?: string | null;
     /**
      * Override the default `Accept` header. Used to request GitHub schema
      * previews (e.g. `application/vnd.github.merge-info-preview+json` for the
@@ -1681,18 +1289,18 @@ export function createGithubService({
         ).filter((candidate) =>
           (!args.credentialSource || candidate.source === args.credentialSource)
           && (!cliCredentialsOnly || !args.token || candidate.token === args.token.trim()));
-    // An App credential serves a write only where the installation on the
+    // An App credential serves a write/repo-create only where the installation on the
     // repository owner accepted the right; otherwise it would 403 on every
     // write (see `githubAppGrant.ts`).
-    const candidates = (capability === "issue-write" || capability === "write") && !explicitToken
+    const candidates = (capability === "issue-write" || capability === "write" || capability === "repo-create") && !explicitToken
       ? await gateAppCandidates(candidatePool, {
         capability,
-        owner: args.repo?.owner ?? classifyGitHubRepositoryApiPath(args.path)?.owner ?? null,
+        owner: args.owner ?? args.repo?.owner ?? classifyGitHubRepositoryApiPath(args.path)?.owner ?? null,
         readGrant: readAppIssueGrant,
       })
       : [...candidatePool];
     if (candidates.length === 0) {
-      throw new Error(cliOnly() ? GITHUB_CLI_SIGN_IN_REQUIRED : GITHUB_AUTH_MISSING_MESSAGE);
+      throw new Error(authMissingMessage());
     }
 
     const baseUrl = "https://api.github.com";
@@ -1722,7 +1330,8 @@ export function createGithubService({
     // else is tried after it.
     const spentQuota: { value: { of: GithubCredentialKeys; answer: GithubCooldown } | null } = { value: null };
     const noteSpentQuota = (candidate: GitHubTokenCandidate, answer: GithubCooldown): void => {
-      if (spentQuota.value || !isSpentUserQuota(answer) || !githubCredentialUsesUserQuota(candidate)) return;
+      if (!host.rules.userQuotaIsShared || spentQuota.value) return;
+      if (!isSpentUserQuota(answer) || !githubCredentialUsesUserQuota(candidate)) return;
       spentQuota.value = { of: githubCredentialKeys(candidate), answer };
     };
 
@@ -1767,9 +1376,9 @@ export function createGithubService({
       const headers: Record<string, string> = {
         accept,
         authorization: `Bearer ${candidate.token}`,
-        "content-type": args.body != null ? "application/json" : "text/plain",
-        "user-agent": "ade-desktop",
-        "x-github-api-version": GITHUB_REST_API_VERSION,
+        ...(args.body != null ? { "content-type": "application/json" } : host.bodylessHeaders),
+        "user-agent": host.userAgent,
+        ...host.apiHeaders,
       };
       let releaseConditionalRequest: (() => void) | null = null;
       // What a 304 answers with: the entry whose ETag was sent, this
@@ -1808,8 +1417,8 @@ export function createGithubService({
 
       let response: Response;
       try {
-        response = await fetchGitHub(
-          url.toString(),
+        response = await requestGitHub(
+          url,
           {
             method: args.method,
             headers,
@@ -1825,7 +1434,9 @@ export function createGithubService({
         );
       } catch (error) {
         releaseConditionalRequest?.();
-        if (!(error instanceof GithubCooledWhileQueuedError)) return recordTransportFailure(error);
+        if (!host.rules.userQuotaIsShared || !(error instanceof GithubCooledWhileQueuedError)) {
+          return recordTransportFailure(error);
+        }
         // Nothing was sent: the credential is cooling now, like the check above.
         firstUnavailable ??= error.cooldown;
         noteSpentQuota(candidate, error.cooldown);
@@ -1843,8 +1454,8 @@ export function createGithubService({
         }
         releaseGitHubResponse(response);
         delete headers["if-none-match"];
-        response = await fetchGitHub(
-          url.toString(),
+        response = await requestGitHub(
+          url,
           {
             method: args.method,
             headers,
@@ -1887,7 +1498,7 @@ export function createGithubService({
             failure.authFailure,
             failure.rateLimit,
             response.status,
-            data,
+            host.rules.failureCarriesBody ? data : null,
           ),
           failure.authFailure,
           { repositoryNotFound: ambiguousRepositoryNotFound },
@@ -1906,13 +1517,13 @@ export function createGithubService({
             retriedOn401,
             onAccountAppRejected: (rejected) => accountApp.onRejected(rejected),
             onGhRejected: async () => {
-              sharedGhAuth.authCache = null;
-              processGhHostsTokenCache.clear();
-              const refreshed = await readGhAuthToken();
+              const refreshed = await host.gh.read({ fresh: true });
               ghAccountSync.noteLocalGhToken(refreshed.token, { expiring: refreshed.expiring, expiresAt: refreshed.tokenExpiresAt });
               return refreshed.token;
             },
-            onAccountGhRejected: (rejected) => ghAccountSync.refreshAdoptedTokenOnRejected(rejected),
+            onAccountGhRejected: (rejected) => upstream && rejected === upstream.peekToken()
+              ? upstream.readToken(rejected)
+              : ghAccountSync.refreshAdoptedTokenOnRejected(rejected),
           });
           if (replacement) {
             candidates.splice(candidateIndex + 1, 0, { ...candidate, token: replacement });
@@ -2065,9 +1676,6 @@ export function createGithubService({
     });
   };
 
-  let cachedStatus: GitHubStatus | null = null;
-  let cachedAt = 0;
-
   // account_app: whether the installation on the status repository's owner
   // lets the account's App sign-in write, read before the status probes.
   let accountAppWriteVerdict: { token: string; owner: string; allowed: boolean } | null = null;
@@ -2102,48 +1710,70 @@ export function createGithubService({
   // credential, so a repeat would otherwise warn on every read.
   const tokenValidationFailures = createRepeatedFailureGate();
 
-  const computeStatus = async (opts: { forceRefresh?: boolean } = {}): Promise<GitHubStatus> => {
-    const startGeneration = statusCacheGeneration;
-    const cacheComputedStatus = (status: GitHubStatus, at: number, inventoryKey: string): GitHubStatus => {
-      if (statusCacheGeneration === startGeneration) {
-        cachedStatus = status;
-        cachedAt = at;
-        cachedStatusCredentialInventoryKey = inventoryKey;
-      }
-      return status;
+  const refreshCachedStatus: GithubStatusLookup["refreshCached"] = (cachedStatus, { inventory, origin }) => {
+    const { repo, hasOrigin, originUnknown } = origin;
+    if (
+      (cachedStatus.repo?.owner ?? null) !== (repo?.owner ?? null)
+      || (cachedStatus.repo?.name ?? null) !== (repo?.name ?? null)
+    ) return null;
+    const readCandidates = githubOperationCredentialCandidates(inventory.candidates, "read");
+    const writeCandidates = githubOperationCredentialCandidates(inventory.candidates, "write");
+    const activeReadSource = cachedStatus.authSource === "none" ? null : cachedStatus.authSource;
+    const activeWriteSource = cachedStatus.writeAuthSource && cachedStatus.writeAuthSource !== "none"
+      ? cachedStatus.writeAuthSource
+      : null;
+    const now = Date.now();
+    const unavailable = (candidates: GitHubTokenCandidate[], source: GitHubTokenCandidate["source"] | null): boolean => {
+      if (!source) return false;
+      const candidate = candidates.find((entry) => entry.source === source);
+      return !candidate || githubCredentialCooldown(candidate, now, { resource: "core" }) != null;
     };
-    if (opts.forceRefresh) {
-      cachedStatus = null;
-      cachedAt = 0;
-      cachedStatusCredentialInventoryKey = null;
-      sharedGhAuth.authCache = null;
-      sharedGhAuth.statusCache.clear();
-      processGhHostsTokenCache.clear();
-      invalidateCredentialInventory();
-      accountApp.clearNegative();
-    }
-    const [inventory, origin] = await Promise.all([
-      readCredentialInventory(),
-      detectOrigin().catch(() => ({ repo: null, hasOrigin: false })),
-    ]);
-    const { repo, hasOrigin } = origin;
+    if (unavailable(readCandidates, activeReadSource) || unavailable(writeCandidates, activeWriteSource)) return null;
+    const pauseUntilMs = githubBackgroundRequestPauseUntilMs(now, readCandidates);
+    return {
+      ...cachedStatus,
+      repo,
+      hasOrigin,
+      originUnknown,
+      patTokenStored: inventory.patTokenStored,
+      credentialStoreUnreadable: inventory.credentialStoreUnreadable,
+      ghCliPath: inventory.ghCliPath ?? cachedStatus.ghCliPath,
+      ghAuthError: inventory.ghAuthError,
+      writeAuthSource: activeWriteSource ?? "none",
+      credentialStates: githubCredentialStates({
+        candidates: inventory.candidates,
+        availableSources: inventory.availableSources,
+        sourceFailures: new Map(inventory.failures.map((failure) => [failure.source, failure] as const)),
+        activeReadSource,
+        activeWriteSource,
+      }),
+      backgroundRefreshPausedUntil: pauseUntilMs == null
+        ? null
+        : new Date(pauseUntilMs).toISOString(),
+    };
+  };
+
+  const computeStatus: GithubStatusLookup["compute"] = async (
+    { inventory, origin, forceRefresh },
+    probe = computeGithubStatusProbe,
+  ) => {
+    const { repo, hasOrigin, originUnknown } = origin;
     await noteAccountAppWriteGrant(inventory.candidates, repo);
     const readCandidates = githubOperationCredentialCandidates(inventory.candidates, "read");
     const primaryCandidate = readCandidates[0] ?? null;
     const writeCandidates = githubOperationCredentialCandidates(inventory.candidates, "write");
-    const credentialInventoryKey = githubCredentialInventoryKey(inventory.candidates);
     const inventoryFailuresBySource = new Map(
       inventory.failures.map((failure) => [failure.source, failure] as const),
     );
-    const statusCooldown = (candidate: GitHubTokenCandidate) => opts.forceRefresh === true
+    const statusCooldown = (candidate: GitHubTokenCandidate) => forceRefresh
       ? githubCredentialRateLimitCooldown(candidate, Date.now(), { resource: "core" })
       : githubCredentialCooldown(candidate, Date.now(), { resource: "core" });
     if (!primaryCandidate) {
       const failure = inventory.failures[0] ?? null;
-      return cacheComputedStatus({
+      return {
         tokenStored: inventory.appTokenStored,
         patTokenStored: inventory.patTokenStored,
-        tokenDecryptionFailed,
+        tokenDecryptionFailed: host.pat.decryptionFailed(),
         credentialStoreUnreadable: inventory.credentialStoreUnreadable,
         storageScope: "app",
         authSource: failure?.source ?? "none",
@@ -2151,6 +1781,7 @@ export function createGithubService({
         tokenType: "unknown",
         repo,
         hasOrigin,
+        originUnknown,
         userLogin: null,
         scopes: [],
         ghCliPath: inventory.ghCliPath,
@@ -2170,73 +1801,14 @@ export function createGithubService({
         repoAccessOk: null,
         repoAccessError: null,
         connected: false,
-      }, Date.now(), credentialInventoryKey);
+      };
     }
 
-    const now = Date.now();
-    if (cachedStatus && now - cachedAt < GITHUB_STATUS_CACHE_TTL_MS && cachedStatus.tokenStored) {
-      const repoChanged =
-        (cachedStatus.repo?.owner ?? null) !== (repo?.owner ?? null) ||
-        (cachedStatus.repo?.name ?? null) !== (repo?.name ?? null);
-      const cachedReadCandidate = cachedStatus.authSource === "none"
-        ? null
-        : readCandidates.find((candidate) => candidate.source === cachedStatus?.authSource) ?? null;
-      const cachedWriteCandidate = cachedStatus.writeAuthSource === "none"
-        ? null
-        : writeCandidates.find((candidate) => candidate.source === cachedStatus?.writeAuthSource) ?? null;
-      const cachedReadUnavailable = cachedStatus.authSource !== "none"
-        && (!cachedReadCandidate || statusCooldown(cachedReadCandidate) != null);
-      const cachedWriteUnavailable = cachedStatus.writeAuthSource !== "none"
-        && (!cachedWriteCandidate || statusCooldown(cachedWriteCandidate) != null);
-      if (
-        repoChanged
-        || cachedStatusCredentialInventoryKey !== credentialInventoryKey
-        || cachedReadUnavailable
-        || cachedWriteUnavailable
-      ) {
-        cachedStatus = null;
-        cachedAt = 0;
-        cachedStatusCredentialInventoryKey = null;
-      } else {
-        const activeReadSource = cachedStatus.authSource === "none" ? null : cachedStatus.authSource;
-        const activeWriteSource = cachedStatus.writeAuthSource
-          && cachedStatus.writeAuthSource !== "none"
-          ? cachedStatus.writeAuthSource
-          : null;
-        const pauseUntilMs = githubBackgroundRequestPauseUntilMs(Date.now(), readCandidates);
-        return {
-          ...cachedStatus,
-          repo,
-          hasOrigin,
-          patTokenStored: inventory.patTokenStored,
-          credentialStoreUnreadable: inventory.credentialStoreUnreadable,
-          ghCliPath: inventory.ghCliPath ?? cachedStatus.ghCliPath,
-          ghAuthError: inventory.ghAuthError,
-          writeAuthSource: activeWriteSource ?? "none",
-          credentialStates: githubCredentialStates({
-            candidates: inventory.candidates,
-            availableSources: inventory.availableSources,
-            sourceFailures: inventoryFailuresBySource,
-            activeReadSource,
-            activeWriteSource,
-          }),
-          backgroundRefreshPausedUntil: pauseUntilMs == null
-            ? null
-            : new Date(pauseUntilMs).toISOString(),
-        };
-      }
-    }
-
-    const probeCandidate = async (candidate: GitHubTokenCandidate): Promise<SharedGithubStatusProbeResult> => (
-      candidate.source === "gh"
-        ? await readSharedGithubStatusProbe(candidate, repo, opts.forceRefresh === true)
-        : await computeGithubStatusProbe(candidate, repo, opts.forceRefresh === true)
-    );
     const { active, activeWrite, failures } = await resolveGithubStatusCredentials({
       readCandidates,
       writeCandidates,
       cooldown: statusCooldown,
-      probe: probeCandidate,
+      probe: (candidate) => probe(candidate, repo, forceRefresh),
       capabilities: (candidate, value) => validatedCredentialCapabilities(candidate, value, repo),
       isRepositoryAccessFailure: (result) => result.authFailure.kind === "permission_denied"
         && result.value?.repoAccessOk === false,
@@ -2288,17 +1860,8 @@ export function createGithubService({
         .slice(0, activePrecedenceIndex)
         .map((source) => readFailuresBySource.get(source) ?? null)
         .find((failure) => failure != null) ?? null;
-      // Classic PATs and gh OAuth tokens expose scopes in the /user response.
-      // Fine-grained tokens do not expose selected repos and need a repo probe.
-      if (repo && validated.tokenType === "fine-grained" && repoAccessOk === false) {
-        logger.warn("github.repo_probe_failed", {
-          repo: `${repo.owner}/${repo.name}`,
-          tokenType: validated.tokenType,
-          error: repoAccessError,
-        });
-      }
       const connected = validatedCredentialCapabilities(candidate, value, repo).read;
-      const status: GitHubStatus = {
+      return {
         tokenStored: true,
         patTokenStored: inventory.patTokenStored,
         tokenDecryptionFailed: false,
@@ -2310,6 +1873,7 @@ export function createGithubService({
         tokenType: validated.tokenType,
         repo,
         hasOrigin,
+        originUnknown,
         userLogin: validated.userLogin,
         scopes: validated.scopes,
         ghCliPath: inventory.ghCliPath,
@@ -2340,7 +1904,6 @@ export function createGithubService({
         repoAccessError,
         connected,
       };
-      return cacheComputedStatus(status, now, credentialInventoryKey);
     }
 
     const failure = readCredentialFailures.find((entry) => entry.authFailure.kind === "rate_limited")
@@ -2350,7 +1913,7 @@ export function createGithubService({
         authFailure: classifyGitHubAuthFailure({ message: "GitHub authentication could not be verified." }).authFailure,
         rateLimit: null,
       };
-    return cacheComputedStatus({
+    return {
       tokenStored: true,
       patTokenStored: inventory.patTokenStored,
       tokenDecryptionFailed: false,
@@ -2361,6 +1924,7 @@ export function createGithubService({
       tokenType: detectGitHubTokenType(primaryCandidate.token),
       repo,
       hasOrigin,
+      originUnknown,
       userLogin: null,
       scopes: [],
       ghCliPath: inventory.ghCliPath,
@@ -2382,23 +1946,40 @@ export function createGithubService({
       repoAccessOk: null,
       repoAccessError: null,
       connected: false,
-    }, now, credentialInventoryKey);
+    };
   };
+  const statusReader = host.createStatusReader({
+    readInput: async (forceRefresh) => {
+      const [inventory, origin] = await Promise.all([
+        readCredentialInventory(),
+        originReader.read(forceRefresh),
+      ]);
+      return { inventory, origin, forceRefresh };
+    },
+    compute: computeStatus,
+    probe: computeGithubStatusProbe,
+    refreshCached: refreshCachedStatus,
+    forgetInventory,
+    clearAccountAppNegative: () => accountApp.clearNegative(),
+    reportAuthMethod: (status) => {
+      reportGithubAuthMethodSnapshot(host.productAnalyticsService, {
+        authMethod: status.authSource,
+        writeMethod: status.writeAuthSource ?? "none",
+        ghExpiring: host.gh.expiring(),
+        connectMode: cliOnly() ? "cli_only" : "default",
+      });
+    },
+  });
 
-  const getStatus = async (opts: { forceRefresh?: boolean } = {}): Promise<GitHubStatus> => {
-    while (statusInFlight) {
-      if (!opts.forceRefresh && statusInFlightGeneration === statusCacheGeneration) {
-        return await statusInFlight;
-      }
-      await statusInFlight.catch(() => {});
-    }
-    const generation = statusCacheGeneration;
-    // Corroborate a failing status against githubstatus.com. Shared with the
-    // headless (brain) service so both getStatus owners behave identically.
+  const readFullStatus = async (opts: GithubStatusOptions): Promise<GitHubStatus> => {
+    // Corroborate a failing status against githubstatus.com. Done at this
+    // single exit, so a cache hit still gets fresh corroboration.
     // Git's own sign-in is a separate leg from the API ladder; its check is
     // cached per repository, so this usually costs nothing.
-    const work = Promise.all([
-      computeStatus(opts).then((status) => attachGitHubServiceHealth(status, { logger })),
+    const [status, gitTransport] = await Promise.all([
+      // `fetchImpl` as it is, not `requestGitHub`: that would replace the
+      // status page lookup's own abort signal and defeat its timeout.
+      statusReader.read(opts).then((read) => attachGitHubServiceHealth(read, { logger, fetchImpl: host.fetchImpl })),
       readGitTransportStatus(projectRoot, readGitTransportToken, opts)
         .catch((error: unknown) => {
           logger.warn("github.git_transport_check_failed", {
@@ -2406,39 +1987,28 @@ export function createGithubService({
           });
           return null;
         }),
-    ]).then(async ([status, gitTransport]): Promise<GitHubStatus> => {
-      const usingCliOnly = cliOnly();
-      const resolvedStatus: GitHubStatus = {
-        ...status,
-        // Settings can remove a saved token even while GitHub actions ignore it.
-        patTokenStored: usingCliOnly ? Boolean(readStoredPatToken()) : status.patTokenStored,
-        gitTransport,
-        accountCredentials: readGithubAccountCredentialState(patAccountSync, ghAccountSync),
-        accountApp: usingCliOnly ? null : await accountApp.statusFor(status.repo, readAppIssueGrant),
-      };
-      reportGithubAuthMethodSnapshot(productAnalyticsService, {
-        authMethod: resolvedStatus.authSource,
-        writeMethod: resolvedStatus.writeAuthSource ?? "none",
-        ghExpiring: sharedGhAuth.authCache?.expiring ?? null,
-        connectMode: usingCliOnly ? "cli_only" : "default",
-      });
-      return resolvedStatus;
-    });
-    statusInFlight = work;
-    statusInFlightGeneration = generation;
-    try {
-      return await work;
-    } finally {
-      if (statusInFlight === work) statusInFlight = null;
-    }
+    ]);
+    const usingCliOnly = cliOnly();
+    return {
+      ...status,
+      // Settings can remove a saved token even while GitHub actions ignore it.
+      patTokenStored: usingCliOnly ? Boolean((await host.pat.readWithState()).token) : status.patTokenStored,
+      gitTransport,
+      accountCredentials: readGithubAccountCredentialState(patAccountSync, ghAccountSync),
+      accountApp: usingCliOnly ? null : await accountApp.statusFor(status.repo, readAppIssueGrant),
+    };
   };
+
+  const getStatus = async (opts: GithubStatusOptions = {}): Promise<GitHubStatus> => statusReader.share
+    ? await statusReader.share(opts, () => readFullStatus(opts))
+    : await readFullStatus(opts);
 
   const verifyStoredPat = async (
     status?: GitHubStatus,
   ): Promise<GitHubCredentialVerification> => {
     const [inventory, origin] = await Promise.all([
       readCredentialInventory(),
-      detectOrigin().catch(() => ({ repo: null, hasOrigin: false })),
+      originReader.read(),
     ]);
     const candidate = inventory.candidates.find((entry) => entry.source === "pat") ?? null;
     return await verifyGithubCredentialSource({
@@ -2565,7 +2135,7 @@ export function createGithubService({
       // This machine's own App sign-in first; the account's when it has none.
       appUserAuth: accountApp.relayAppUserAuth,
       logger,
-      secretReader: githubRelaySecretReader,
+      secretReader: host.githubRelaySecretReader,
       forceRefresh: args.forceRefresh,
       userRequested: args.userRequested,
       getAccountAccessToken,
@@ -2578,15 +2148,7 @@ export function createGithubService({
     apiRequestAllPages,
     readCredentialCandidates: async () => (await readCredentialInventory()).candidates,
     logger,
-    runGh: async (ghArgs, options) => {
-      const resolved = resolveExecutableFromKnownLocations("gh");
-      if (!resolved?.path) throw new Error("GitHub CLI was not found. Install gh, or remove the pictures.");
-      return await runReapedCommandStdout(resolved.path, ghArgs, {
-        cwd: options.cwd,
-        timeoutMs: options.timeoutMs,
-        maxBuffer: 1024 * 1024,
-      });
-    },
+    runGh: host.runGh,
   });
   const readAppIssueGrant = issueOps.readAppIssueGrant;
   // --- account_app: `GH_TOKEN` for `gh` in shells and chats (githubSessionEnv.ts).
@@ -2597,10 +2159,11 @@ export function createGithubService({
     // The account's copy of a `gh` login, for an owner without the App.
     peekAccountGhToken: () => ghAccountSync.readAccountToken(),
     // Saved PAT fallback for PR proof uploads (`use=upload`).
-    peekAccountPatToken: () => (cliOnly() ? null : readStoredPatToken()),
+    peekAccountPatToken: () => (cliOnly() ? null : host.pat.peek()),
+    readUpstreamToken: upstream?.enabled ? () => upstream.readToken() : null,
     readGrant: readAppIssueGrant,
     readRepoOwner: async () => (await detectRepo().catch(() => null))?.owner ?? null,
-    peekRepoOwner: () => peekGithubRepoOwnerFromGitConfig(projectRoot),
+    peekRepoOwner: originReader.peekOwner,
   });
 
   const getIssue = async (owner: string, name: string, number: number): Promise<GitHubIssue | null> => {
@@ -2677,7 +2240,7 @@ export function createGithubService({
     files: Record<string, { content: string }>;
   }): Promise<{ id: string; htmlUrl: string }> => {
     const files: Record<string, { content: string }> = {};
-    for (const [filename, file] of Object.entries(args.files)) {
+    for (const [filename, file] of Object.entries(args.files ?? {})) {
       const normalizedFilename = filename.trim();
       if (!normalizedFilename || typeof file?.content !== "string") continue;
       files[normalizedFilename] = { content: file.content };
@@ -2766,12 +2329,45 @@ export function createGithubService({
     return data ?? null;
   };
 
+  const diagnoseAccountAppRepoCreateError = async (
+    targetOwner: string | null,
+    repoName: string,
+  ): Promise<Error & { code?: string; manageUrl?: string | null; installUrl?: string }> => {
+    const inventory = await readCredentialInventory();
+    const accountAppCandidate = inventory.candidates.find((c) => c.source === "account_app");
+    if (accountAppCandidate && targetOwner) {
+      const grant = await readAppIssueGrant(targetOwner, accountAppCandidate.token, { identity: "account_app" }).catch(() => null);
+      const diagnosis = diagnoseRepoCreateAccess({ owner: targetOwner, accountAppGrant: grant });
+      if (diagnosis.status === "needs_approval") {
+        const err = new Error(
+          `Your ${BRAND.NAME} GitHub installation needs repository creation permission approved on GitHub before creating '${targetOwner}/${repoName}'.`,
+        ) as Error & { code?: string; manageUrl?: string | null };
+        err.code = "github_app_repo_create_needs_approval";
+        err.manageUrl = diagnosis.manageUrl;
+        return err;
+      }
+      if (diagnosis.status === "not_installed") {
+        const err = new Error(
+          `${BRAND.NAME}'s GitHub App is not installed on '${targetOwner}'. Install it on GitHub or sign in with the gh CLI or a token.`,
+        ) as Error & { code?: string; installUrl?: string };
+        err.code = "github_app_cannot_create_repo";
+        err.installUrl = diagnosis.installUrl;
+        return err;
+      }
+    }
+    const err = new Error(
+      `${BRAND.NAME} for GitHub can't create new repositories here. Create an empty one at https://github.com/new?name=${encodeURIComponent(repoName)} and publish again, or sign in with the gh CLI or a token.`,
+    ) as Error & { code?: string };
+    err.code = "github_app_cannot_create_repo";
+    return err;
+  };
+
   const createRepository = async (args: {
     owner?: string | null;
     name: string;
     description?: string;
     isPrivate: boolean;
-  }): Promise<{ owner: string; name: string; fullName: string; cloneUrl: string; sshUrl: string; htmlUrl: string; defaultBranch: string; isPrivate: boolean }> => {
+  }): Promise<{ owner: string; name: string; fullName: string; repoId?: number | null; cloneUrl: string; sshUrl: string; htmlUrl: string; defaultBranch: string; isPrivate: boolean }> => {
     const body: Record<string, unknown> = {
       name: args.name,
       private: args.isPrivate,
@@ -2780,7 +2376,7 @@ export function createGithubService({
     if (args.description != null && args.description.trim().length > 0) {
       body.description = args.description.trim();
     }
-    const owner = asString(args.owner).trim();
+    const requestedOwner = asString(args.owner).trim();
     // A 404 on the org route, or on the owner lookup, means GitHub has no owner
     // by that name that this account can create repositories under.
     const rethrowAsOwnerNotFound = (error: unknown, account: string): never => {
@@ -2789,13 +2385,39 @@ export function createGithubService({
       }
       throw error;
     };
-    // `/user/repos` creates under whichever account the credential belongs
-    // to, so the personal route stays on the write credential whose login
-    // decided it: a fallback credential can be another account.
-    const writeAuth = await readAuthToken("write");
-    const route = await resolveGithubCreateRepositoryRoute(owner, {
-      readAuthenticatedLogin: async () => (writeAuth.token
-        ? (await validateToken(writeAuth.token, accountingTokenSource(writeAuth.source))).userLogin
+
+    const inventory = await readCredentialInventory();
+    const hasAppCandidate = inventory.candidates.some((c) => c.source === "account_app" || c.source === "app");
+    // Only look up login up front when an App candidate needs owner-scoped grant gating.
+    const resolvedOwner = requestedOwner
+      || (hasAppCandidate
+        ? await (async () => {
+            const readAuth = await readAuthToken("read").catch(() => null);
+            return readAuth?.token
+              ? (await validateToken(readAuth.token, accountingTokenSource(readAuth.source)).catch(() => null))?.userLogin ?? ""
+              : "";
+          })()
+        : "");
+    const targetOwner = resolvedOwner.trim() || null;
+
+    const repoCreateCandidates = await gatedInventoryCandidates(inventory, "repo-create", targetOwner);
+    const primaryRepoCreate = resolveGithubOperationCredentialCandidate({
+      candidates: repoCreateCandidates,
+      capability: "repo-create",
+      isAvailable: (candidate) => !githubCredentialCooldown(candidate, Date.now(), { resource: "core" }),
+    });
+
+    if (!primaryRepoCreate) {
+      const hasAnyApp = inventory.candidates.some((c) => c.source === "account_app" || c.source === "app");
+      if (hasAnyApp) {
+        throw await diagnoseAccountAppRepoCreateError(targetOwner, args.name);
+      }
+      throw new Error(authMissingMessage());
+    }
+
+    const route = await resolveGithubCreateRepositoryRoute(requestedOwner, {
+      readAuthenticatedLogin: async () => (primaryRepoCreate.token
+        ? (await validateToken(primaryRepoCreate.token, accountingTokenSource(primaryRepoCreate.source))).userLogin
         : null),
       readAccountType: async (account) => {
         const { data } = await apiRequest<Record<string, unknown>>({
@@ -2806,25 +2428,65 @@ export function createGithubService({
       },
       onLoginLookupFailed: (error) => {
         logger.warn("github.publish.login_lookup_failed", {
-          owner,
+          owner: requestedOwner,
           error: error instanceof Error ? error.message : String(error),
         });
       },
     });
-    const { data } = await apiRequest<Record<string, unknown>>({
-      method: "POST",
-      path: route.path,
-      body,
-      ...(route.organization || !writeAuth.token ? {} : { credentialSource: writeAuth.source }),
-    }).catch((error: unknown) => {
-      if (route.organization) rethrowAsOwnerNotFound(error, route.organization);
-      throw error;
-    });
-    const identity = repoIdentityFromGitHubResponse(data, owner, args.name);
+
+    const attemptCreate = async (source: GitHubTokenCandidate["source"]) =>
+      await apiRequest<Record<string, unknown>>({
+        method: "POST",
+        path: route.path,
+        body,
+        capability: "repo-create",
+        owner: targetOwner,
+        credentialSource: source,
+      });
+
+    let data: Record<string, unknown>;
+    try {
+      const response = await attemptCreate(primaryRepoCreate.source);
+      data = response.data;
+    } catch (error) {
+      // If `account_app` returned 403 (e.g. GitHub org policy or personal-account UAT restriction),
+      // automatically fail over to the next non-app `repo-create` candidate (`gh`, `pat`, `account_gh`).
+      const isAppForbidden = primaryRepoCreate.source === "account_app"
+        && ((error instanceof GithubCredentialAttemptError && error.status === 403)
+          || /resource not accessible by integration/i.test(error instanceof Error ? error.message : String(error)));
+      if (isAppForbidden) {
+        const fallbackCandidates = repoCreateCandidates.filter((c) => c.source !== "account_app" && c.source !== "app");
+        let fallbackData: Record<string, unknown> | null = null;
+        let lastFallbackError: unknown = null;
+        for (const fallback of fallbackCandidates) {
+          try {
+            fallbackData = (await attemptCreate(fallback.source)).data;
+            break;
+          } catch (fbErr) {
+            lastFallbackError = fbErr;
+          }
+        }
+        if (fallbackData) {
+          data = fallbackData;
+        } else if (lastFallbackError) {
+          if (route.organization) rethrowAsOwnerNotFound(lastFallbackError, route.organization);
+          throw lastFallbackError;
+        } else {
+          throw await diagnoseAccountAppRepoCreateError(targetOwner, args.name);
+        }
+      } else {
+        if (route.organization) rethrowAsOwnerNotFound(error, route.organization);
+        throw error;
+      }
+    }
+
+    const identity = repoIdentityFromGitHubResponse(data, requestedOwner, args.name);
+    const repoId = typeof data.id === "number" && Number.isFinite(data.id) ? data.id : null;
     return {
       owner: identity.owner,
       name: identity.name,
       fullName: identity.fullName,
+      ...(repoId !== null ? { repoId } : {}),
       cloneUrl: asString(data.clone_url),
       sshUrl: asString(data.ssh_url),
       htmlUrl: asString(data.html_url),
@@ -2840,6 +2502,7 @@ export function createGithubService({
     owner: string;
     name: string;
     fullName: string;
+    repoId: number | null;
     cloneUrl: string;
     sshUrl: string;
     htmlUrl: string;
@@ -2852,10 +2515,12 @@ export function createGithubService({
       path: `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`,
     });
     const identity = repoIdentityFromGitHubResponse(data, owner, name);
+    const repoId = typeof data.id === "number" && Number.isFinite(data.id) ? data.id : null;
     return {
       owner: identity.owner,
       name: identity.name,
       fullName: identity.fullName,
+      repoId,
       cloneUrl: asString(data.clone_url),
       sshUrl: asString(data.ssh_url),
       htmlUrl: asString(data.html_url),
@@ -2868,186 +2533,40 @@ export function createGithubService({
   const publishCurrentProject = async (
     args: { owner?: string; name: string; description?: string; isPrivate: boolean },
   ): Promise<PublishProjectResult> => {
-    const writeAuth = await readAuthToken("write");
-    const token = writeAuth.token;
-    const requestedOwner = asString(args.owner).trim() || null;
-    // With no write credential, an App-only sign-in is not "not connected":
-    // DAEX for GitHub asks for no Administration right, so its user token
-    // can read and push but GitHub refuses it a new repository. Say so, and
-    // still publish into an empty repository the person made on GitHub.
-    let appOnlyExisting: Awaited<ReturnType<typeof getRepository>> | null = null;
-    if (!token) {
-      const readAuth = await readAuthToken("read").catch(() => null);
-      const appOnly = Boolean(readAuth?.token) && (readAuth?.source === "app" || readAuth?.source === "account_app");
-      if (!appOnly) {
-        const err = new Error(cliOnly()
-          ? GITHUB_CLI_SIGN_IN_REQUIRED
-          : GITHUB_NOT_CONNECTED_MESSAGE) as Error & { code?: string };
-        err.code = "github_not_connected";
-        throw err;
-      }
-      const appLogin = requestedOwner
-        ?? (await validateToken(readAuth!.token!, accountingTokenSource(readAuth!.source)).catch(() => null))?.userLogin
-        ?? null;
-      const existing = appLogin ? await getRepository(appLogin, args.name).catch(() => null) : null;
-      if (!existing || existing.size > 0 || existing.isPrivate !== args.isPrivate) {
-        const err = new Error(
-          `${BRAND.NAME} for GitHub can't create new repositories. Create an empty one with this name on GitHub and publish again, or sign in with the gh CLI or a token on this computer.`,
-        ) as Error & { code?: string };
-        err.code = "github_app_cannot_create_repo";
-        throw err;
-      }
-      appOnlyExisting = existing;
-    }
-
-    const existingRemote = await runGit(["remote", "get-url", "origin"], { cwd: projectRoot, timeoutMs: 8_000 });
-    if (existingRemote.exitCode === 0 && existingRemote.stdout.trim().length > 0) {
-      const err = new Error("This project already has a GitHub remote named 'origin'.") as Error & { code?: string };
-      err.code = "remote_already_exists";
-      throw err;
-    }
-
-    // If a previous publish attempt created the GitHub repo but then failed
-    // before push (auth/network), `createRepository` will 422 with "name
-    // already exists". Recover by GETting the existing repo and reusing its
-    // cloneUrl — but only when it's empty (size=0), so we never overwrite
-    // an unrelated user repo with the same name.
-    let created: { owner: string; name: string; fullName: string; cloneUrl: string; sshUrl: string; htmlUrl: string; defaultBranch: string; isPrivate: boolean };
-    if (appOnlyExisting) {
-      created = {
-        owner: appOnlyExisting.owner,
-        name: appOnlyExisting.name,
-        fullName: appOnlyExisting.fullName,
-        cloneUrl: appOnlyExisting.cloneUrl,
-        sshUrl: appOnlyExisting.sshUrl,
-        htmlUrl: appOnlyExisting.htmlUrl,
-        defaultBranch: appOnlyExisting.defaultBranch,
-        isPrivate: appOnlyExisting.isPrivate,
-      };
-    } else {
-      try {
-        created = await createRepository({
-          owner: requestedOwner,
-          name: args.name,
-          description: args.description,
-          isPrivate: args.isPrivate,
-        });
-      } catch (createErr) {
-        const message = createErr instanceof Error ? createErr.message : String(createErr);
-        const isNameTaken = /already exists/i.test(message);
-        if (!isNameTaken) throw createErr;
-
-        const validated = requestedOwner || !token
-          ? null
-          : await validateToken(token, accountingTokenSource(writeAuth.source))
-              .catch(() => ({ userLogin: null as string | null }));
-        const owner = requestedOwner || validated?.userLogin;
-        if (!owner) throw createErr;
-
-        const existing = await getRepository(owner, args.name);
-        // Reuse only an empty repository with the visibility asked for: pushing
-        // a project meant to be private into a public leftover publishes it.
-        const takenReason = existing.size > 0
-          ? "already exists and contains commits"
-          : existing.isPrivate !== args.isPrivate
-            ? `already exists and is ${existing.isPrivate ? "private" : "public"}`
-            : null;
-        if (takenReason) {
-          const taken = new Error(
-            `A GitHub repo named '${owner}/${args.name}' ${takenReason}. Pick a different name.`,
-          ) as Error & { code?: string };
-          taken.code = "repo_name_taken";
-          throw taken;
-        }
-        created = {
-          owner: existing.owner,
-          name: existing.name,
-          fullName: existing.fullName,
-          cloneUrl: existing.cloneUrl,
-          sshUrl: existing.sshUrl,
-          htmlUrl: existing.htmlUrl,
-          defaultBranch: existing.defaultBranch,
-          isPrivate: existing.isPrivate,
-        };
-      }
-    }
-    // Never push anywhere but the owner the user picked.
-    assertGithubRepositoryOwner(requestedOwner, created);
-
-    // After createRepository succeeds, the GitHub repo exists. If we then
-    // fail to add the local origin or push to it, we must remove the local
-    // origin we may have added so that a retry isn't blocked by the
-    // remote_already_exists guard at the top of this function.
-    const cleanupLocalOrigin = async (): Promise<void> => {
-      try {
-        await runGit(["remote", "remove", "origin"], { cwd: projectRoot, timeoutMs: 8_000 });
-      } catch {
-        // best-effort
-      }
-    };
-
-    const remoteAddRes = await runGit(["remote", "add", "origin", created.cloneUrl], {
-      cwd: projectRoot,
-      timeoutMs: 8_000,
-    });
-    if (remoteAddRes.exitCode !== 0) {
-      await cleanupLocalOrigin();
-      throw new Error(`Failed to add origin remote: ${redactGitOutput(remoteAddRes.stderr.trim()) || `exit ${remoteAddRes.exitCode}`}`);
-    }
-
-    const headRes = await runGit(["rev-parse", "--verify", "HEAD"], { cwd: projectRoot, timeoutMs: 5_000 });
-    let resultState: "pushed" | "remote_added";
-    if (headRes.exitCode === 0) {
-      const pushRes = await runGitWithGithubAuthFallback(["push", "-u", "origin", "HEAD"], {
-        cwd: projectRoot,
-        timeoutMs: 5 * 60_000,
-      });
-      if (pushRes.exitCode !== 0) {
-        await cleanupLocalOrigin();
-        throw gitPushError(pushRes.stderr.trim() || `exit ${pushRes.exitCode}`, {
-          prefix: "Failed to push to origin:",
-        });
-      }
-      resultState = "pushed";
-    } else {
-      resultState = "remote_added";
-    }
-
-    cachedStatus = null;
-    cachedAt = 0;
-    cachedStatusCredentialInventoryKey = null;
-
-    return {
-      state: resultState,
-      owner: created.owner,
-      name: created.name,
-      fullName: created.fullName,
-      htmlUrl: created.htmlUrl,
-      isPrivate: created.isPrivate,
-    };
+    return publishProjectToGithub({
+      projectRoot, logger, getAccountDirectoryBaseUrl, getAccountAccessToken, getMachineKey: host.getMachineKey,
+      resolveAccountProjectId: host.resolveAccountProjectId, fetchImpl: host.fetchImpl,
+      readCredentialInventory, readAuthToken, cliOnly, diagnoseAccountAppRepoCreateError, getRepository, createRepository,
+      validateLogin: async (token, source) => (await validateToken(token, accountingTokenSource(source))).userLogin,
+      invalidateStatusCache: () => {
+        host.gh.credentialsChanged("published");
+        appCredentialCache.clear();
+        statusReader.invalidate();
+      },
+      notify: (result) => publishedToGithubListener?.(result),
+    }, args);
   };
 
-  const readUploadToken = (): string | null => {
-    const ghCopy = ghAccountSync.readAccountToken()?.trim() || null;
-    if (ghCopy && !/^gh[us]_/.test(ghCopy)) return ghCopy;
-    if (cliOnly()) return null;
-    const pat = readStoredPatToken()?.trim() || null;
-    return pat && !/^gh[us]_/.test(pat) ? pat : null;
+  /** The token when `gh --attach` can use it: any but a GitHub App's own. */
+  const uploadToken = (raw: string | null): string | null => {
+    const token = raw?.trim() || null;
+    return token && !/^gh[us]_/.test(token) ? token : null;
   };
 
   return {
     // Names the project it describes, so a renderer that asked for another
     // project (mid switch) can drop it. See GitHubRemoteStatus.
     getRemoteStatus: async (): Promise<GitHubRemoteStatus> => ({
-      ...(await detectOrigin()),
+      ...(await originReader.read()),
       projectRoot,
     }),
 
     getStatus,
     /** Cached authenticated GitHub login(s) (write + read), lowercase, for echo attribution without I/O. */
     getCachedActorLogins: (): string[] => {
+      const cached = statusReader.cached();
       const logins = new Set<string>();
-      for (const candidate of [cachedStatus?.writeUserLogin, cachedStatus?.userLogin]) {
+      for (const candidate of [cached?.writeUserLogin, cached?.userLogin]) {
         const trimmed = candidate?.trim().toLowerCase();
         if (trimmed) logins.add(trimmed);
       }
@@ -3058,17 +2577,18 @@ export function createGithubService({
     /** The same from cached values only (a synchronous environment build). */
     peekSessionGithubEnv: (env: NodeJS.ProcessEnv) => sessionGithubEnv.peekForSession(env),
     /** Non-App token suitable for `gh --attach` (account `gh` login copy or stored PAT), or null. */
-    readUploadToken,
+    readUploadToken: (): string | null =>
+      uploadToken(ghAccountSync.readAccountToken()) ?? (cliOnly() ? null : uploadToken(host.pat.peek())),
     /** Non-App token suitable for `gh --attach` (respecting CLI-only mode), or null. */
     readUploadTokenAsync: async (): Promise<string | null> => {
       const onlyCli = cliOnly();
       if (!onlyCli) {
-        const envToken = readEnvToken()?.trim() || null;
-        if (envToken && !/^gh[us]_/.test(envToken)) return envToken;
+        const envToken = uploadToken(readOwnEnvironmentGithubToken());
+        if (envToken) return envToken;
       }
-      const localGh = (await readGhAuthToken()).token?.trim() || null;
-      if (localGh && !/^gh[us]_/.test(localGh)) return localGh;
-      return readUploadToken();
+      const ghToken = uploadToken((await host.gh.read()).token) ?? uploadToken(ghAccountSync.readAccountToken());
+      if (ghToken || onlyCli) return ghToken;
+      return uploadToken((await host.pat.readWithState()).token);
     },
     verifyStoredPat,
 
@@ -3105,7 +2625,7 @@ export function createGithubService({
       const result = await appUserAuth.pollDeviceAuth(args);
       if (result.status === "authorized") {
         const currentToken = appUserAuth.getStoredTokenForHealth();
-        credentialsChanged({ tokensToClear: [previousToken, currentToken] });
+        credentialsChanged("app", [previousToken, currentToken]);
         notifyAppUserAuthChanged();
       }
       return result;
@@ -3114,7 +2634,7 @@ export function createGithubService({
     clearAppUserAuth(): GitHubAppUserAuthStatus {
       const previousToken = appUserAuth.getStoredTokenForHealth();
       const status = appUserAuth.clearAuth();
-      credentialsChanged({ tokensToClear: [previousToken] });
+      credentialsChanged("app", [previousToken]);
       notifyAppUserAuthChanged();
       // account_app: delete the removed token at GitHub through the account
       // directory (best effort; the record here is already gone).
@@ -3128,15 +2648,7 @@ export function createGithubService({
      * account's copy (the ADE Cloud git preflight) is told after that.
      */
     setToken(token: string): { accountCopy: Promise<void> } {
-      const previousToken = readStoredPatToken();
-      const accountCopy = persistToken(token);
-      tokenDecryptionFailed = false;
-      const currentToken = token.trim();
-      credentialsChanged({
-        tokensToClear: [previousToken, currentToken],
-        clearGhCaches: true,
-      });
-      return { accountCopy };
+      return { accountCopy: persistToken(token.trim()) };
     },
 
     /**
@@ -3146,7 +2658,7 @@ export function createGithubService({
      * change (the revision) and a `gh auth switch` (the digest) both move it.
      */
     async getCredentialRevision(): Promise<string> {
-      const revision = sharedGhAuth.credentialInventoryRevision;
+      const revision = host.credentialRevision.current();
       try {
         // The same cooldown-aware selection `getReadTokenOrThrowAsync` uses, so
         // the identity names the credential that actually minted the URL.
@@ -3181,7 +2693,7 @@ export function createGithubService({
           const previous = lastAccountAppToken;
           accountApp.purge();
           lastAccountAppToken = null;
-          credentialsChanged({ tokensToClear: [previous] });
+          credentialsChanged("app", [previous]);
         }
       }
     },
@@ -3215,36 +2727,26 @@ export function createGithubService({
     },
 
     clearToken(): void {
-      const previousToken = readStoredPatToken();
-      persistToken(null);
-      tokenDecryptionFailed = false;
-      credentialsChanged({
-        tokensToClear: [previousToken],
-        clearGhCaches: true,
-      });
+      void persistToken("");
     },
 
-    async getRepoOrThrow(): Promise<GitHubRepoRef> {
-      const repo = await detectRepo();
-      if (!repo) throw new Error("Unable to detect GitHub repo from git remote 'origin'.");
-      return repo;
-    },
+    getRepoOrThrow: originReader.getRepoOrThrow,
 
     getTokenOrThrow(): string {
-      const token = readAuthTokenSync().token;
-      if (!token) throw new Error(cliOnly() ? GITHUB_CLI_SIGN_IN_REQUIRED : GITHUB_AUTH_MISSING_MESSAGE);
+      const token = readWriteTokenSync();
+      if (!token) throw new Error(authMissingMessage());
       return token;
     },
 
     async getTokenOrThrowAsync(): Promise<string> {
       const token = (await readAuthToken("write")).token;
-      if (!token) throw new Error(cliOnly() ? GITHUB_CLI_SIGN_IN_REQUIRED : "GitHub write access is unavailable. Connect GitHub CLI or add a personal access token in Settings.");
+      if (!token) throw new Error(cliOnly() ? GITHUB_CLI_SIGN_IN_REQUIRED : host.messages.writeAuthMissing);
       return token;
     },
 
     async getReadTokenOrThrowAsync(): Promise<string> {
       const token = (await readAuthToken("read")).token;
-      if (!token) throw new Error(cliOnly() ? GITHUB_CLI_SIGN_IN_REQUIRED : GITHUB_AUTH_MISSING_MESSAGE);
+      if (!token) throw new Error(authMissingMessage());
       return token;
     },
 
@@ -3252,11 +2754,7 @@ export function createGithubService({
     async getGitTransportTokenOrThrowAsync(opts: { owner?: string | null } = {}): Promise<string> {
       const token = (await readGitTransportAuthToken(opts.owner ?? null)).token;
       if (!token) {
-        const error = new Error(
-          cliOnly()
-            ? GITHUB_CLI_SIGN_IN_REQUIRED
-            : GITHUB_AUTH_MISSING_MESSAGE,
-        ) as Error & { code?: string };
+        const error = new Error(authMissingMessage()) as Error & { code?: string };
         error.code = "GITHUB_AUTH_MISSING";
         throw error;
       }
@@ -3300,6 +2798,9 @@ export function createGithubService({
     createRepository,
     getRepository,
     publishCurrentProject,
+    setOnPublishedToGithub: (listener: ((result: PublishProjectResult) => void) | null) => {
+      publishedToGithubListener = listener;
+    },
 
     // Polling/picker read helpers
     listRepoAutolinks,

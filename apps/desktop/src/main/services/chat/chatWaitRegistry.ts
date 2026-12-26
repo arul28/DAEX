@@ -550,7 +550,10 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
     checkTimer.unref?.();
   }
 
-  /** A chat emitted an event: wake its long-polls and re-check waiters on it. */
+  /**
+   * A chat emitted an event: wake its long-polls and re-check waiters on it,
+   * and those that matched and are held for it: an answer can have ended the hold.
+   */
   const signal = (sessionId: string): void => {
     const waiting = listeners.get(sessionId);
     if (waiting?.size) {
@@ -559,7 +562,9 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
         for (const listener of [...waiting]) listener();
       }, 0);
     }
-    if (waiters.some((waiter) => waiter.targetSessionIds.includes(sessionId))) scheduleCheck();
+    if (waiters.some((waiter) =>
+      waiter.targetSessionIds.includes(sessionId)
+      || (waiter.matchedWhileDeferred === true && deliverToOf(waiter) === sessionId))) scheduleCheck();
   };
 
   return {

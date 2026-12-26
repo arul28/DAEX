@@ -12,16 +12,11 @@ on:
 permissions:
   contents: read
 
-# The test steps run in three parallel jobs of one matrix, about 2.5 minutes
-# of tests each (medians over 90 runs). In a row they take 7 minutes and the
-# whole job about 9, which would hold up ci-pass and the beta behind it on
-# every push to main. The vitest config caps Windows at 4 threads (EMFILE),
-# so groups do not run side by side in one job. The groups follow the
-# measured step times: ade-cli (stdio RPC daemon 71 s, service/layout/IPC
-# 49 s, the rest under 15 s), desktop-sync (CRDT/sync/device registry 100 s,
-# PR-origin/attention 38 s), desktop-platform (runtime connection pool
-# 66 s, path/spawn/window/update 42 s, the rest under 15 s). Each test step
-# runs in exactly one group.
+# Each test step runs in exactly one of three parallel jobs. Keep Vitest
+# invocations sequential within a job because Windows caps them at four
+# workers to avoid EMFILE. The two filtered chat suites have their own
+# cold starts and fit beside sync tests while desktop-platform checks the
+# runtime, installer and native helper.
 jobs:
   tests:
     runs-on: windows-latest
@@ -44,6 +39,32 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+
+      - name: Check Windows Temp under a DAEX user profile and a checkout
+        if: matrix.group == 'ade-cli'
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from "node:assert/strict";
+          import { spawnSync } from "node:child_process";
+          import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+          import { tmpdir } from "node:os";
+          import { join } from "node:path";
+          const profile = mkdtempSync(join(tmpdir(), "daex-profile-"));
+          const temp = join(profile, "AppData", "Local", "Temp");
+          mkdirSync(temp, { recursive: true });
+          mkdirSync(join(profile, ".ade"));
+          writeFileSync(join(profile, ".ade", "ade.db"), "");
+          const check = () => spawnSync(process.execPath, ["scripts/check-test-temp.mjs"], {
+            encoding: "utf8", env: { ...process.env, USERPROFILE: profile, TEMP: temp, TMP: temp },
+          });
+          const allowed = check();
+          assert.equal(allowed.status, 0, allowed.stderr);
+          mkdirSync(join(profile, ".git"));
+          const blocked = check();
+          assert.equal(blocked.status, 1);
+          assert.match(blocked.stderr, /Tests refused:/);
+          NODE
 
       # Caches the installed node_modules, not npm's download cache: on
       # Windows the slow part of `npm ci` is writing ~100k files, which took
@@ -100,6 +121,7 @@ jobs:
           cd apps/ade-cli && npx vitest run
           src/bootstrap.test.ts
           src/cli.test.ts
+          src/cliFastPath.test.ts
           src/stdioRpcDaemon.test.ts
           src/commands/deeplinks.test.ts
           src/lib/cliDelegation.test.ts
@@ -112,7 +134,9 @@ jobs:
           src/services/credentials/credentialStore.test.ts
           src/services/machineDesktop/machineDesktopFileSend.test.ts
           src/services/projects/machineLayout.test.ts
+          src/services/projects/projectHome.test.ts
           src/services/projects/projectIconResolver.test.ts
+          src/services/projects/projectMove/moveGitLinks.test.ts
           src/services/projects/projectRegistry.test.ts
           src/services/runtime/adeCliShim.test.ts
           src/services/runtime/brainCleanIdleExit.test.ts
@@ -122,6 +146,13 @@ jobs:
           src/services/sync/syncHostSingleton.test.ts
           src/services/sync/syncLoopbackCollision.test.ts
           src/services/sync/syncService.test.ts
+
+      # The agent evals build their own native .exe shims with csc.exe and run
+      # Case 05 under PowerShell 5.1, so only a Windows runner covers those
+      # parts. Offline: no model, no network, no DAEX brain.
+      - name: Test Windows agent-eval shims, grader, and sandbox
+        if: matrix.group == 'ade-cli'
+        run: node --test scripts/agent-evals/fleet-failures/fleet-failures.test.mjs
 
       # The standalone PowerShell installer (apps/ade-cli/scripts/install-runtime.ps1)
       # has no runnable harness off a Windows host: its POSIX twin is covered by
@@ -134,6 +165,13 @@ jobs:
       - name: Test Windows standalone installer and uninstall cleanup scripts
         if: matrix.group == 'desktop-platform'
         run: cd apps/desktop && node --test ./scripts/windows-uninstall-cleanup.test.mjs
+
+      # Lint runs oxlint's native binary and its JS plugins, which reserve
+      # memory differently on Windows. The Linux job (lint-desktop) cannot show
+      # that the same command works on a Windows computer.
+      - name: Run the desktop lint and its tests on Windows
+        if: matrix.group == 'desktop-platform'
+        run: cd apps/desktop && npm run test:lint-tooling && npm run lint:ci
 
       # Consolidated desktop-platform Vitest run so localRuntimeConnectionPool
       # overlaps with the 29 path/spawn/window/update/SDK/smoke suites on all 4
@@ -161,9 +199,14 @@ jobs:
           src/main/windowAppearance.test.ts
           src/renderer/lib/pathUtils.test.ts
           src/main/services/shared/pathCompare.test.ts
+          src/main/services/lanes/hotSpareFs.test.ts
           src/main/services/chat/codexApprovalContainment.test.ts
+          src/main/services/chat/cursorSdkPolicy.test.ts
+          src/main/services/chat/readOnlyShellCommand.test.ts
           src/main/services/externalSessions/discoveryUtils.test.ts
           src/main/services/externalSessions/externalSessionsService.test.ts
+          src/main/services/lanes/laneEnvironmentService.test.ts
+          src/main/services/chat/scheduledWorkCheck.test.ts
           src/main/services/lanes/laneStorageLifecycle.test.ts
           src/main/services/lanes/deletedLaneSnapshots.test.ts
           src/main/services/chat/piSession.test.ts
@@ -174,8 +217,18 @@ jobs:
           src/main/services/remoteRuntime/remoteBootstrap.test.ts
 
       - name: Test Windows PowerShell session-reference prompt
-        if: matrix.group == 'desktop-platform'
+        if: matrix.group == 'desktop-sync'
         run: cd apps/desktop && npx vitest run src/main/services/chat/agentChatServiceInteractionMode.test.ts -t "activity guidance"
+
+      # The import opens another app's SQLite file, compares real Windows paths
+      # and replaces a half-written copy in place.
+      - name: Test Windows T3 Code import reader and writer
+        if: matrix.group == 'desktop-sync'
+        run: >-
+          cd apps/desktop && npx vitest run
+          src/main/services/chat/externalChatHistoryImport.test.ts
+          src/main/services/chat/agentChatServiceCreate.test.ts
+          -t "T3"
 
       # The co-pilot's brake, gate and drawings are C++ that no other runner can
       # build. `--live` installs the real hooks, posts real input and captures

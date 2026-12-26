@@ -110,7 +110,7 @@ function formatKindForNumFmtId(id: number, customCode: string | undefined): Cell
  * minute and unknowable without context; treating it as time renders `01` for
  * a month-only format, which is the rarer of the two collisions.
  */
-export function classifyFormatCode(code: string): CellFormatKind {
+function classifyFormatCode(code: string): CellFormatKind {
   const stripped = code
     .replace(/"[^"]*"/g, "")
     .replace(/\\./g, "")
@@ -164,7 +164,7 @@ const MS_PER_DAY = 86_400_000;
  * shifted by one, which the `serial >= 60` branch corrects. The 1904 system
  * (old Mac Excel) starts at 1904-01-01 with serial 0.
  */
-export function formatExcelSerial(serial: number, kind: CellFormatKind, date1904: boolean): string {
+function formatExcelSerial(serial: number, kind: CellFormatKind, date1904: boolean): string {
   const epochMs = date1904 ? Date.UTC(1904, 0, 1) : Date.UTC(1899, 11, 30);
   const dayShift = !date1904 && serial < 60 ? 1 : 0;
   const ms = epochMs + (serial + dayShift) * MS_PER_DAY;

@@ -17,12 +17,17 @@ import {
 } from "./machineLayout";
 import { accountRepoScopeKey } from "../../../../desktop/src/shared/accountSettingsScope";
 import { codedError } from "../../../../desktop/src/shared/codedError";
-import { markExpected } from "../../../../desktop/src/shared/expectedError";
+import { AdeExpectedError, markExpected } from "../../../../desktop/src/shared/expectedError";
 import { isFsAccessRefusal } from "../../../../desktop/src/shared/fsAccessRefusal";
+import { withTimeout } from "../../../../desktop/src/main/services/shared/withTimeout";
+import { isWindowsTransientLockError, retryWindowsSyncLock } from "../../../../desktop/src/main/services/shared/layers/layerFileIo";
 import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
 import { findMoveInProgress, readMovedMarker, type MovedMarker } from "./projectMove/moveJournal";
 import { statIdentity } from "./fileIdentity";
 import { isAdeInstallHome, normalizeProjectRootPath, realpathIfExists } from "./projectRoots";
+import { readProjectFolderMarks, readProjectFolderStates } from "./projectFolderPresence";
+import { assertProjectRootReadable } from "./projectRootAccess";
+import { copyProjectHomeFrom, findProjectHome, openProjectHome, openProjectHomeAsync, relocateProjectHome, type OpenProjectHomeOptions } from "./projectHome";
 import { pathsEqual } from "../../../../desktop/src/main/services/shared/pathCompare";
 import { ExclusiveFileLockTimeoutError, withExclusiveFileLockSync } from "../../lib/exclusiveFileLock";
 import { forwardLogToSentry } from "../../../../desktop/src/shared/sentry/logBridge";
@@ -224,9 +229,21 @@ function ensureProjectAdeDir(rootPath: string): void {
  */
 const REGISTRY_READ_CACHE_MS = 5_000;
 
-/** A machine home's name and the other name of the same home (`importStrandedSiblingList`). */
 /** Written once `importStrandedSiblingList` has run in a home. */
 const SIBLING_IMPORT_MARKER = "sibling-projects-imported.json";
+
+/** The ids of the projects the import left for the next start; null when none ran. A marker of an older build left none. */
+function projectsWaitingForSiblingImport(marker: string): string[] | null {
+  if (!fs.existsSync(marker)) return null;
+  try {
+    const { waiting } = JSON.parse(fs.readFileSync(marker, "utf8")) as { waiting?: unknown };
+    return Array.isArray(waiting) ? waiting.filter((id): id is string => typeof id === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+/** A machine home's name and the other name of the same home (`importStrandedSiblingList`). */
 const SIBLING_HOME_NAMES = new Map<string, string>([
   [ADE_DIR_NAME, LEGACY_ADE_DIR_NAME],
   [LEGACY_ADE_DIR_NAME, ADE_DIR_NAME],
@@ -268,14 +285,16 @@ function coerceRecord(
   value: unknown,
   registration: ProjectRegistrationIntent,
   ownAdeDir?: string,
+  /** Keep the saved folder and id: a look at the folder would hold this process. */
+  asSaved = false,
 ): ProjectRecord | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
   const rootPath =
-    typeof record.rootPath === "string" ? normalizeRoot(record.rootPath) : "";
+    typeof record.rootPath !== "string" ? "" : asSaved ? record.rootPath : normalizeRoot(record.rootPath);
   if (!rootPath) return null;
-  if (isDisallowedProjectRoot(rootPath, os.homedir(), ownAdeDir)) return null;
-  const projectId = deriveProjectId(rootPath);
+  if (!asSaved && isDisallowedProjectRoot(rootPath, os.homedir(), ownAdeDir)) return null;
+  const projectId = asSaved && typeof record.projectId === "string" ? record.projectId : deriveProjectId(rootPath);
   const now = Date.now();
   return {
     projectId,
@@ -332,6 +351,24 @@ function rememberOrigin(rootPath: string, raw: string | undefined, now: number):
   if (fileOriginChecks.size >= ORIGIN_CACHE_LIMIT) fileOriginChecks.clear();
   fileOriginChecks.set(rootPath, { at: now, url });
   return url;
+}
+
+type CheckoutOrigins = Awaited<ReturnType<typeof readCheckoutOrigins>>;
+/** How long a project list waits for one checkout's config, for a disk that stopped after its folder answered. */
+const ORIGIN_READ_BUDGET_MS = 1_000;
+/** One read per checkout at a time: a disk that stopped holds one thread of the pool, not one per list. */
+const pendingOriginReads = new Map<string, { startedAt: number; read: Promise<CheckoutOrigins> }>();
+
+/** The checkout's origins off the event loop, or null when its disk did not answer in time. */
+function readCheckoutOriginsInTime(rootPath: string): Promise<CheckoutOrigins | null> {
+  let pending = pendingOriginReads.get(rootPath);
+  if (!pending) {
+    const read = readCheckoutOrigins(rootPath).finally(() => pendingOriginReads.delete(rootPath));
+    pending = { startedAt: Date.now(), read };
+    pendingOriginReads.set(rootPath, pending);
+  }
+  // One already past its time is not waited out again.
+  return withTimeout(pending.read, Math.max(0, pending.startedAt + ORIGIN_READ_BUDGET_MS - Date.now()));
 }
 
 /**
@@ -466,8 +503,11 @@ export class ProjectRegistry {
     if (options?.skipOrigins) return this.read().projects;
     // Each record reads its origin from the project's git config (mtime-cached);
     // a refused project's folder is not read, and keeps its saved origin.
-    return this.read().projects.map((record) =>
-      withCanonicalOrigin(record, { readFolder: !this.folderReadSkip(record.projectId, record.rootPath) }));
+    return this.read().projects.map((record) => this.withCurrentOrigin(record));
+  }
+
+  private withCurrentOrigin(record: ProjectRecord): ProjectRecord {
+    return withCanonicalOrigin(record, { readFolder: !this.folderReadSkip(record.projectId, record.rootPath) });
   }
 
   /**
@@ -478,22 +518,29 @@ export class ProjectRegistry {
     this.folderReadSkip = skip;
   }
 
-  /** Same precedence and account-link check as list(), without a serial
-   * .git/config walk on the RPC thread when the file cache is cold. */
+  /**
+   * Same precedence and account-link check as list(), for a project list a
+   * client waits for. Each folder is asked whether it is there first, off the
+   * event loop and in bounded time (`readProjectFolderStates`), and only one
+   * that is has its git config read. Any other (deleted, on a drive that is
+   * away, on a mount that does not answer) keeps its saved origin.
+   */
   async listForRpc(): Promise<ProjectRecord[]> {
-    const records = this.read().projects;
+    const records = (await this.readAskingFolders()).projects;
+    const states = await readProjectFolderStates(records);
     const now = Date.now();
-    return Promise.all(records.map(async (record) => {
+    return Promise.all(records.map(async (record, index) => {
       const { rootPath } = record;
-      if (this.folderReadSkip(record.projectId, rootPath)) return withCanonicalOrigin(record, { readFolder: false });
-      const cached = fileOriginChecks.get(rootPath);
-      if (cached && now - cached.at < FILE_ORIGIN_RECHECK_MS && (cached.url || record.gitOriginUrl)) {
-        return withCanonicalOrigin(record);
+      if (states[index] !== "present" || this.folderReadSkip(record.projectId, rootPath)) {
+        return withCanonicalOrigin(record, { readFolder: false });
       }
-      const origins = await readCheckoutOrigins(rootPath);
-      const url = rememberOrigin(rootPath, origins.simple, now)
-        ?? canonicalGitOriginUrl(record.gitOriginUrl)
-        ?? canonicalGitOriginUrl(origins.raw ?? null);
+      const saved = record.gitOriginUrl ? canonicalGitOriginUrl(record.gitOriginUrl) : null;
+      const cached = fileOriginChecks.get(rootPath);
+      const known = cached && now - cached.at < FILE_ORIGIN_RECHECK_MS ? cached.url ?? saved : null;
+      if (known) return withResolvedOrigin(record, known);
+      const origins = await readCheckoutOriginsInTime(rootPath);
+      if (!origins) return withResolvedOrigin(record, saved);
+      const url = rememberOrigin(rootPath, origins.simple, now) ?? saved ?? canonicalGitOriginUrl(origins.raw ?? null);
       return withResolvedOrigin(record, url);
     }));
   }
@@ -504,13 +551,16 @@ export class ProjectRegistry {
     );
   }
 
+  // One record's lookup reads only that project's git config, not every project's.
   get(projectId: ProjectId): ProjectRecord | null {
-    return this.list().find((record) => record.projectId === projectId) ?? null;
+    const record = this.read().projects.find((candidate) => candidate.projectId === projectId);
+    return record ? this.withCurrentOrigin(record) : null;
   }
 
   findByRootPath(rootPath: string): ProjectRecord | null {
     const normalized = normalizeRoot(rootPath);
-    return this.list().find((record) => record.rootPath === normalized) ?? null;
+    const record = this.read().projects.find((candidate) => candidate.rootPath === normalized);
+    return record ? this.withCurrentOrigin(record) : null;
   }
 
   /**
@@ -521,8 +571,10 @@ export class ProjectRegistry {
    * other. Records come over whole (name, account links, CTO) with their
    * database records, and no project folder is touched, so one whose data is
    * gone opens to the missing-data screen, not an empty project. A marker in
-   * this home makes it once: a project removed afterwards stays removed. The
-   * other list is only read. Returns how many projects came over.
+   * this home makes it once: a project removed afterwards stays removed. It
+   * names the projects whose settings could not be copied: they wait, out of
+   * the list, for the next start. The other list is only read. Returns how
+   * many projects came over.
    */
   importStrandedSiblingList(): number {
     const sibling = SIBLING_HOME_NAMES.get(path.basename(this.layout.adeDir).toLowerCase());
@@ -530,7 +582,8 @@ export class ProjectRegistry {
     const siblingDir = path.join(path.dirname(this.layout.adeDir), sibling);
     if (!isRealDirectory(this.layout.adeDir) || !isRealDirectory(siblingDir)) return 0;
     const marker = path.join(this.layout.adeDir, SIBLING_IMPORT_MARKER);
-    if (fs.existsSync(marker)) return 0;
+    const waiting = projectsWaitingForSiblingImport(marker);
+    if (waiting?.length === 0) return 0;
     let parsed: { version?: unknown; projects?: unknown };
     try {
       parsed = JSON.parse(fs.readFileSync(path.join(siblingDir, "projects.json"), "utf8")) as typeof parsed;
@@ -547,10 +600,24 @@ export class ProjectRegistry {
         catalogVisibility: stored?.catalogVisibility === "recent" || parsed.version === 1 ? "recent" : "system",
         registrationSource: isProjectRegistrationSource(stored?.registrationSource) ? stored.registrationSource : "runtime-auto",
       }, this.layout.adeDir);
-      return record ? [record] : [];
+      return record && (!waiting || waiting.includes(record.projectId)) ? [record] : [];
+    });
+    // The settings first: once a project is in the list, it opens without them.
+    const listed = new Set(this.read().projects.flatMap((known) => [known.rootPath, known.projectId]));
+    const failed: string[] = [];
+    const ready = candidates.filter((record) => {
+      if (listed.has(record.rootPath) || listed.has(record.projectId)) return false;
+      try {
+        copyProjectHomeFrom(siblingDir, record.rootPath, this.layout.adeDir);
+        return true;
+      } catch (error) {
+        failed.push(record.projectId);
+        forwardLogToSentry("warn", "project_registry.sibling_settings_not_copied", { code: (error as NodeJS.ErrnoException).code ?? null, error });
+        return false;
+      }
     });
     const imported = this.mutate("import_sibling_list", { from: siblingDir, candidates: candidates.length }, (file) => {
-      const fresh = candidates.filter((record) =>
+      const fresh = ready.filter((record) =>
         !file.projects.some((known) => known.rootPath === record.rootPath || known.projectId === record.projectId));
       return { file: fresh.length > 0 ? { ...file, projects: [...file.projects, ...fresh] } : null, result: fresh };
     });
@@ -566,8 +633,16 @@ export class ProjectRegistry {
         // No database record there (never opened), or this home has its own.
       }
     }
-    writeFileAtomic(marker, `${JSON.stringify({ from: siblingDir, importedAt: new Date().toISOString(), projects: imported.length })}\n`);
+    writeFileAtomic(marker, `${JSON.stringify({ from: siblingDir, importedAt: new Date().toISOString(), projects: imported.length, waiting: failed })}\n`);
     return imported.length;
+  }
+
+  /** A project that `importStrandedSiblingList` left out because its settings could not be copied, now added by hand: they come first, or this throws. */
+  private copyWaitingSettings(projectId: ProjectId, rootPath: string): void {
+    const waiting = projectsWaitingForSiblingImport(path.join(this.layout.adeDir, SIBLING_IMPORT_MARKER));
+    const sibling = SIBLING_HOME_NAMES.get(path.basename(this.layout.adeDir).toLowerCase());
+    if (!sibling || !waiting?.includes(projectId)) return;
+    copyProjectHomeFrom(path.join(path.dirname(this.layout.adeDir), sibling), rootPath, this.layout.adeDir);
   }
 
   /**
@@ -577,6 +652,11 @@ export class ProjectRegistry {
    */
   findAtRootPath(rootPath: string): ProjectRecord | null {
     return this.findAtRootPaths([rootPath]).get(rootPath) ?? null;
+  }
+
+  /** Whether folders are there, and worktrees, off the event loop and in bounded time (`readProjectFolderMarks`), for the desktop. */
+  readFolderMarks(records: readonly { rootPath: string }[]): ReturnType<typeof readProjectFolderMarks> {
+    return readProjectFolderMarks(records);
   }
 
   /** `findAtRootPath` for several roots, from one read of the list. */
@@ -600,14 +680,17 @@ export class ProjectRegistry {
     return found;
   }
 
+  /** `hadBefore`: this computer had the project already, and only this list did not name it (`machineStateMigration.ts`). */
   add(
     rootPath: string,
     registration: ProjectRegistrationIntent = SYSTEM_PROJECT_REGISTRATION,
+    { hadBefore = false }: { hadBefore?: boolean } = {},
   ): ProjectRecord {
     const normalized = normalizeRoot(rootPath);
     if (isDisallowedProjectRoot(normalized, os.homedir(), this.layout.adeDir)) {
-      throw new Error(
+      throw new AdeExpectedError(
         `Refusing to register the user home directory or filesystem root as a ${BRAND.NAME} project. Choose a project folder.`,
+        "user",
       );
     }
     assertDevTestMachineMayOpenProject(normalized, this.layout.adeDir);
@@ -616,13 +699,17 @@ export class ProjectRegistry {
       stat = fs.statSync(normalized);
     } catch (error) {
       // A recent project whose folder was moved or deleted since.
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        throw new Error(`Project folder not found: ${normalized}. It may have been moved or deleted.`);
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOTDIR") {
+        throw new AdeExpectedError(`Project root is not a directory: ${normalized}`, "user");
+      }
+      if (code === "ENOENT") {
+        throw new AdeExpectedError(`Project folder not found: ${normalized}. It may have been moved or deleted.`, "user");
       }
       throw error;
     }
     if (!stat.isDirectory()) {
-      throw new Error(`Project root is not a directory: ${normalized}`);
+      throw new AdeExpectedError(`Project root is not a directory: ${normalized}`, "user");
     }
 
     assertProjectNotMovedAway(normalized);
@@ -633,6 +720,13 @@ export class ProjectRegistry {
     const known = this.read().projects.find(matches) ?? null;
     this.assertProjectDataAvailable(known);
     ensureProjectAdeDir(normalized);
+    // Before the record: a project with a record and no folder in DAEX's home
+    // is one an older DAEX had, and the host that opens it brings its settings
+    // over (`projectHome.ts`). A new project has none to bring.
+    if (!known && !hadBefore) {
+      this.copyWaitingSettings(projectId, normalized);
+      openProjectHome(normalized, { known: false, machineDir: this.layout.adeDir });
+    }
     this.recordDatabaseIfPresent(projectId, normalized);
     // Outside the lock: it can start git, which can take seconds. The folder's
     // origin replaces the saved one, so the file follows a changed origin.
@@ -691,6 +785,12 @@ export class ProjectRegistry {
       return { file, result: next };
     });
     return updated ? withCanonicalOrigin(updated) : null;
+  }
+
+  /** Read the origin of `rootPath` again at the next list: DAEX just changed it. */
+  invalidateOriginCache(rootPath: string): void {
+    fileOriginChecks.delete(rootPath);
+    gitOriginCheckedAt.delete(rootPath);
   }
 
   /**
@@ -774,8 +874,16 @@ export class ProjectRegistry {
       if (projects.length === file.projects.length) return { file: null, result: false };
       return { file: { ...file, projects }, result: true };
     });
-    if (removed) this.forgetDatabaseIdentity(projectId);
-    return removed;
+    if (!removed) return false;
+    this.forgetDatabaseIdentity(projectId);
+    try {
+      // An alias a listed id had was ignored; now it would lead to a folder
+      // the project only resolved to for a moment.
+      this.updateAliases((aliases) => aliases[projectId] !== undefined && delete aliases[projectId]);
+    } catch (error) {
+      forwardLogToSentry("warn", "project_registry.alias_write_failed", { code: (error as NodeJS.ErrnoException).code ?? null, error });
+    }
+    return true;
   }
 
   private touchRecord(projectId: ProjectId): ProjectRecord {
@@ -963,8 +1071,12 @@ export class ProjectRegistry {
    * record is re-keyed; the old id is kept as an alias (in its own file, for
    * the same reason as the identity files) so links made before the move
    * still find the project. The database identity moves with it.
+   *
+   * The alias is stored first: when it can't be, the list keeps the old folder
+   * and the caller can try again. A caller that never does passes
+   * `listAnyway`: the list is changed all the same, then the error is thrown.
    */
-  relocate(oldRoots: string[], newRoot: string): ProjectRecord {
+  relocate(oldRoots: string[], newRoot: string, options: { listAnyway?: boolean } = {}): ProjectRecord {
     // The old folder is gone by now, so it can't be resolved to its real
     // path: match every spelling the caller knew (`/tmp` and `/private/tmp`).
     const oldCandidates = oldRoots.map((root) => path.resolve(root));
@@ -976,6 +1088,7 @@ export class ProjectRegistry {
     // Outside the lock: it can start git, which can take seconds. The new
     // folder's origin first, as in `add`.
     const knownOrigin = currentOriginForSave(newNormalized, this.read().projects.find(isOld)?.gitOriginUrl ?? null);
+    let aliasError: unknown = null;
     const { next, oldId } = this.mutate("relocate", { projectId: newId, rootPath: newNormalized }, (file) => {
       const index = file.projects.findIndex(isOld);
       const existing = index >= 0 ? file.projects[index]! : null;
@@ -999,27 +1112,51 @@ export class ProjectRegistry {
         (record, i) => i !== index && record.projectId !== newId,
       );
       projects.splice(index >= 0 ? Math.min(index, projects.length) : projects.length, 0, relocated);
-      return {
-        file: { ...file, projects },
-        result: { next: relocated, oldId: existing?.projectId ?? oldCandidateIds[0]! },
-      };
+      const oldId = existing?.projectId ?? oldCandidateIds[0]!;
+      try {
+        this.updateAliases((aliases) => {
+          for (const [from, to] of Object.entries(aliases)) {
+            if (to === oldId) aliases[from] = newId;
+          }
+          aliases[oldId] = newId;
+          delete aliases[newId];
+          return true;
+        });
+      } catch (error) {
+        if (!options.listAnyway) throw error;
+        aliasError = error;
+      }
+      return { file: { ...file, projects }, result: { next: relocated, oldId } };
     });
     this.forgetDatabaseIdentity(oldId);
     this.recordDatabaseIfPresent(newId, newNormalized);
-    this.updateAliases((aliases) => {
-      for (const [from, to] of Object.entries(aliases)) {
-        if (to === oldId) aliases[from] = newId;
-      }
-      aliases[oldId] = newId;
-      delete aliases[newId];
-      return true;
-    });
+    try {
+      relocateProjectHome(oldCandidates, newNormalized, this.layout.adeDir);
+    } catch (error) {
+      // The key in the project brings a copy of its settings at the next open.
+      forwardLogToSentry("warn", "project_home.relocate_failed", { code: (error as NodeJS.ErrnoException).code ?? null, error });
+    }
+    if (aliasError) throw aliasError;
     return withCanonicalOrigin(next);
   }
 
-  /** The current id of a project that was moved, given an id it had before. */
+  /**
+   * The current id of a project that was moved, given an id it had before.
+   * Null for an id a listed project has now, whatever an alias says: a folder
+   * that resolved elsewhere for a moment (a mapped drive, a link) leaves one.
+   * An id that changed more than once is followed to the first listed project,
+   * so an alias to an id that came back still leads there.
+   */
   resolveMovedProjectId(projectId: ProjectId): ProjectId | null {
-    return this.readAliases()[projectId] ?? null;
+    const listedIds = new Set(this.read().projects.map((project) => project.projectId));
+    if (listedIds.has(projectId)) return null;
+    const aliases = this.readAliases();
+    const seen = new Set([projectId]);
+    for (let current = aliases[projectId]; current !== undefined && !seen.has(current); current = aliases[current]) {
+      if (listedIds.has(current) || aliases[current] === undefined) return current;
+      seen.add(current);
+    }
+    return null;
   }
 
   /** The project with this id, or, for an id it had before a move, under its current id. */
@@ -1063,10 +1200,12 @@ export class ProjectRegistry {
    * Change `project-aliases.json` under the list's lock. A move and a read
    * that finds a changed id can both rewrite it, and without the lock one
    * erases the other's alias. `change` returns whether it changed anything.
+   * Throws, and writes nothing, when the aliases there cannot be read. It
+   * waits longer for a held file than a read does: nothing repeats a move.
    */
-  private updateAliases(change: (aliases: Record<ProjectId, ProjectId>) => boolean): void {
+  private updateAliases(change: (aliases: Record<ProjectId, ProjectId>) => boolean, readWaitsMs?: readonly number[]): void {
     this.withRegistryLock("aliases", () => {
-      const aliases = this.readAliases();
+      const aliases = this.readAliasesStrict(readWaitsMs);
       if (!change(aliases)) return;
       fs.mkdirSync(path.dirname(this.aliasesPath()), { recursive: true });
       writeFileAtomic(this.aliasesPath(), `${JSON.stringify(aliases, null, 2)}\n`);
@@ -1079,7 +1218,23 @@ export class ProjectRegistry {
 
   private readAliases(): Record<ProjectId, ProjectId> {
     try {
-      const parsed = JSON.parse(fs.readFileSync(this.aliasesPath(), "utf8")) as unknown;
+      return this.readAliasesStrict(ALIASES_READ_RETRY_WAITS_MS);
+    } catch {
+      return {};
+    }
+  }
+
+  /** Throws when the file is there and cannot be read (another program holds it); no file, or a damaged one, holds no aliases. */
+  private readAliasesStrict(waitsMs?: readonly number[]): Record<ProjectId, ProjectId> {
+    let raw: string;
+    try {
+      raw = retryWindowsSyncLock(() => fs.readFileSync(this.aliasesPath(), "utf8"), { waitsMs });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+      throw error;
+    }
+    try {
+      const parsed = JSON.parse(raw) as unknown;
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
       return Object.fromEntries(
         Object.entries(parsed as Record<string, unknown>).filter(
@@ -1145,6 +1300,36 @@ export class ProjectRegistry {
     );
   }
 
+  /**
+   * `read()` for a caller that can wait. When it would look at each folder on
+   * the event loop, the folders are asked first whether they answer: again,
+   * since an answer kept from before can be older than the disk's failure.
+   */
+  private async readAskingFolders(): Promise<ProjectRegistryFile> {
+    let saved: unknown;
+    try {
+      // On this thread, as `read()`: a pool whose threads all wait on hung folders would never get to it.
+      const identity = statIdentity(fs.statSync(this.layout.projectsPath));
+      const current = this.currentRead(identity);
+      if (current) return current;
+      const raw = this.readCache?.identity === identity ? this.readCache.raw : null;
+      saved = (JSON.parse(raw ?? fs.readFileSync(this.layout.projectsPath, "utf8")) as { projects?: unknown } | null)?.projects;
+    } catch {
+      return this.read(); // It reports a file it can't use.
+    }
+    if (Array.isArray(saved)) {
+      const folders = saved.filter((record): record is { rootPath: string } => typeof record?.rootPath === "string");
+      await readProjectFolderStates(folders, { fresh: true });
+    }
+    return this.read();
+  }
+
+  /** The last read while it still stands for the unchanged file: no folder is looked at. */
+  private currentRead(identity: string): ProjectRegistryFile | null {
+    const cached = this.readCache;
+    return cached?.identity === identity && Date.now() - cached.at < REGISTRY_READ_CACHE_MS ? cloneRegistryFile(cached.file) : null;
+  }
+
   private read(): ProjectRegistryFile {
     // Other processes (CLI, a second brain) rewrite this file by rename, so the
     // inode changes on every write; size and mtime cover in-place edits.
@@ -1159,11 +1344,10 @@ export class ProjectRegistry {
       }
       throw error;
     }
+    const current = this.currentRead(identity);
+    if (current) return current;
     const now = Date.now();
     const cached = this.readCache?.identity === identity ? this.readCache : null;
-    if (cached && now - cached.at < REGISTRY_READ_CACHE_MS) {
-      return cloneRegistryFile(cached.file);
-    }
     // An unchanged file holds the same text, so only the roots are normalized
     // again. Reading it again on the event loop held a Windows brain 2.7 s
     // while its disk stalled (2026-11-04).
@@ -1184,7 +1368,8 @@ export class ProjectRegistry {
    * Parse `projects.json`. A record's id is not trusted from the file: it is
    * the hash of the folder as this machine resolves it now. `changedIds`
    * lists records whose stored id differs from that, and `dropped` the ones
-   * this read could not keep; `noteReadFindings` reports both.
+   * this read could not keep; `noteReadFindings` reports both. Only a folder
+   * that must not be read now (`folderReadSkip`) stays as saved.
    */
   private readFromDisk(knownRaw?: string): {
     /** Null when the file was missing. */
@@ -1231,7 +1416,7 @@ export class ProjectRegistry {
             registrationSource: isProjectRegistrationSource(stored?.registrationSource)
               ? stored.registrationSource
               : "runtime-auto",
-          }, this.layout.adeDir);
+          }, this.layout.adeDir, !isLegacy && storedId !== null && storedRoot !== null && this.folderReadSkip(storedId, storedRoot));
       if (!record) {
         dropped.push({ storedId, storedRoot, reason: storedRoot ? "disallowed_or_unresolvable_root" : "no_root" });
         continue;
@@ -1270,46 +1455,90 @@ export class ProjectRegistry {
    * Report what a read found, and keep a changed id working: the stored id
    * becomes an alias of the new one, so the brain still finds the project by
    * the id every window and phone holds. Each finding is reported once per
-   * process (`projectRegistryJournal.ts`).
+   * process (`projectRegistryJournal.ts`), and a changed id only once its
+   * alias is stored, so the report says whether the old id still works.
+   * Returns the changes whose alias could not be stored, for a write that follows.
    */
-  private noteReadFindings(read: { changedIds: ChangedProjectId[]; dropped: DroppedProjectRecord[] }): void {
+  private noteReadFindings(read: { file: ProjectRegistryFile; changedIds: ChangedProjectId[]; dropped: DroppedProjectRecord[] }): readonly ChangedProjectId[] {
     if (read.dropped.length > 0) reportDroppedRecords(read.dropped, this.layout.projectsPath);
-    if (read.changedIds.length === 0) return;
-    reportChangedProjectIds(read.changedIds, this.layout.projectsPath);
-    // Until the next write stores the new ids, every read finds the same
-    // changes; skip the lock when the aliases already say so.
-    const known = this.readAliases();
-    for (const change of read.changedIds) {
+    if (read.changedIds.length === 0) return [];
+    const failures = new Map<ChangedProjectId, string>();
+    // Decided before anything is written: an id a listed project has now is
+    // that project's, and one that two folders were stored under names neither.
+    // Carrying such an id would send its holders to the wrong project.
+    const listedIds = new Set(read.file.projects.map((project) => project.projectId));
+    const carried = read.changedIds.filter((change) => {
+      if (listedIds.has(change.storedId)) failures.set(change, "old_id_names_another_project");
+      else if (read.changedIds.some((other) => other.storedId === change.storedId && other.projectId !== change.projectId)) {
+        failures.set(change, "old_id_names_two_projects");
+      }
+      return !failures.has(change);
+    });
+    for (const change of carried) {
       try {
         fs.copyFileSync(this.databaseIdentityPath(change.storedId), this.databaseIdentityPath(change.projectId), fs.constants.COPYFILE_EXCL);
-      } catch {
-        // The project had no database here yet, or the new id already has its own.
+      } catch (error) {
+        // ENOENT: the project had no database here yet. EEXIST: the new id
+        // already has its own. Anything else leaves the new id without the
+        // record that keeps a lost database from being replaced by an empty one.
+        const code = (error as NodeJS.ErrnoException).code ?? "unknown";
+        if (code !== "ENOENT" && code !== "EEXIST") failures.set(change, `database_record_not_copied:${code}`);
       }
     }
-    if (read.changedIds.every((change) => known[change.storedId] === change.projectId && known[change.projectId] === undefined)) return;
-    try {
-      this.updateAliases((aliases) => {
-        let changed = false;
-        for (const change of read.changedIds) {
-          // The same edge rule `relocate` keeps: the new id never has an alias
-          // of its own, so a folder that flips back and forth cannot make a cycle.
-          if (aliases[change.storedId] !== change.projectId) {
-            aliases[change.storedId] = change.projectId;
-            changed = true;
-          }
-          if (aliases[change.projectId] !== undefined) {
-            delete aliases[change.projectId];
-            changed = true;
-          }
-        }
-        return changed;
-      });
-    } catch (error) {
-      forwardLogToSentry("warn", "project_registry.alias_write_failed", {
-        code: (error as NodeJS.ErrnoException).code ?? null,
-        error,
-      });
+    const isAliased = (aliases: Record<ProjectId, ProjectId>, change: ChangedProjectId) =>
+      aliases[change.storedId] === change.projectId && aliases[change.projectId] === undefined;
+    // Until the next write stores the new ids, every read finds the same
+    // changes; skip the lock when the aliases already say so.
+    let settled: readonly ChangedProjectId[] = read.changedIds;
+    let unsaved: readonly ChangedProjectId[] = [];
+    const aliases = this.readAliases();
+    if (!carried.every((change) => isAliased(aliases, change))) {
+      try {
+        this.aliasChangedIds(carried);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code ?? null;
+        forwardLogToSentry("warn", "project_registry.alias_write_failed", { code, error });
+        unsaved = carried;
+        // Another program has the file for a moment: the next read finds the
+        // same changes and stores them, so there is no outcome to report yet.
+        if (code === "EBUSY" || isWindowsTransientLockError(error)) {
+          settled = read.changedIds.filter((change) => !carried.includes(change));
+        } else for (const change of carried) failures.set(change, `alias_write_failed:${code ?? "unknown"}`);
+      }
     }
+    reportChangedProjectIds(
+      settled.map((change) => ({ ...change, failure: failures.get(change) ?? null })),
+      this.layout.projectsPath,
+    );
+    return unsaved;
+  }
+
+  /**
+   * Older aliases that lead to a changed id stay as they are, and
+   * `resolveMovedProjectId` follows them. Rewriting them here would lose them
+   * when the folder resolves to its stored id again.
+   */
+  private aliasChangedIds(changedIds: readonly ChangedProjectId[]): void {
+    this.updateAliases((aliases) => {
+      // The list was read without the lock. A stored id that has left it since
+      // was carried by the write that replaced it, perhaps by a move further on.
+      const list = fs.readFileSync(this.layout.projectsPath, "utf8");
+      let changed = false;
+      for (const change of changedIds) {
+        if (!list.includes(JSON.stringify(change.storedId))) continue;
+        // The same edge rule `relocate` keeps: the new id never has an alias
+        // of its own, so a folder that flips back and forth cannot make a cycle.
+        if (aliases[change.storedId] !== change.projectId) {
+          aliases[change.storedId] = change.projectId;
+          changed = true;
+        }
+        if (aliases[change.projectId] !== undefined) {
+          delete aliases[change.projectId];
+          changed = true;
+        }
+      }
+      return changed;
+    }, ALIASES_READ_RETRY_WAITS_MS);
   }
 
   private journalPath(): string {
@@ -1322,8 +1551,7 @@ export class ProjectRegistry {
    * read, a change and a rename: without the lock, two writers that overlap
    * each keep their own copy, and the second rename erases what the first one
    * added. Re-entrant in this process (a write that finds a changed id
-   * updates the aliases under the same lock). A lock older than 15 s is
-   * abandoned, since a holder only reads and writes one file.
+   * updates the aliases under the same lock).
    */
   private withRegistryLock<T>(op: string, task: (lockWaitMs: number | null) => T): T {
     const lockPath = `${this.layout.projectsPath}.lock`;
@@ -1337,7 +1565,7 @@ export class ProjectRegistry {
         } finally {
           heldRegistryLocks.delete(lockPath);
         }
-      }, { waitMs: REGISTRY_LOCK_WAIT_MS, staleAfterMs: REGISTRY_LOCK_STALE_MS, label: `the ${BRAND.NAME} project list` });
+      }, { waitMs: REGISTRY_LOCK_WAIT_MS, label: `the ${BRAND.NAME} project list` });
     } catch (error) {
       if (!(error instanceof ExclusiveFileLockTimeoutError)) throw error;
       // A holder that never lets go must not stop ADE from opening projects:
@@ -1359,10 +1587,16 @@ export class ProjectRegistry {
   ): T {
     return this.withRegistryLock(op, (lockWaitMs) => {
       const read = this.readFromDisk();
-      this.noteReadFindings(read);
+      const unsaved = this.noteReadFindings(read);
       const { file, result } = change(cloneRegistryFile(read.file));
       if (file) {
-        this.write(file);
+        // The stored id is all that is left to make a missing alias from, so
+        // it stays in the list until a later read has stored the alias.
+        const storedIds = new Map(unsaved.map((entry) => [entry.projectId, entry.storedId]));
+        this.write({
+          ...file,
+          projects: file.projects.map((record) => ({ ...record, projectId: storedIds.get(record.projectId) ?? record.projectId })),
+        });
         try {
           journalRegistryWrite({ journalPath: this.journalPath(), op, detail, before: read.file.projects, after: file.projects, lockWaitMs });
         } catch {
@@ -1393,14 +1627,56 @@ export class ProjectRegistry {
 }
 
 const REGISTRY_LOCK_WAIT_MS = 2_000;
-const REGISTRY_LOCK_STALE_MS = 15_000;
+/** At most about 40 ms: this runs on the brain's event loop. */
+const ALIASES_READ_RETRY_WAITS_MS = [0, 2, 5, 10, 20] as const;
 const heldRegistryLocks = new Set<string>();
 
-export function assertLocalProjectDataAvailable(projectRoot: string): void {
+/**
+ * This project's folder in DAEX's home (`projectHome.ts`), found, made or
+ * brought over. Every host calls it before it reads a setting. Throws while
+ * the project's data is missing (a disk that is not connected).
+ */
+export function openLocalProjectHome(projectRoot: string, logger: OpenProjectHomeOptions["logger"]): string {
+  const root = normalizeRoot(projectRoot);
+  return openProjectHome(root, { known: assertLocalProjectDataAvailable(root) !== null, logger });
+}
+
+export async function openLocalProjectHomeAsync(projectRoot: string, logger: OpenProjectHomeOptions["logger"]): Promise<string> {
+  const root = normalizeRoot(projectRoot);
+  return await openProjectHomeAsync(root, { known: assertLocalProjectDataAvailable(root) !== null, logger });
+}
+
+/**
+ * Brings the settings of the projects over that no host opened yet, so their
+ * names and icons show, and a backup of DAEX's home holds them. One project
+ * at a time, each only when its folder answers. Never throws.
+ */
+export async function openProjectHomesInBackground(
+  registry: ProjectRegistry,
+  options: { refused: (record: ProjectRecord) => boolean; logger: NonNullable<OpenProjectHomeOptions["logger"]> },
+): Promise<void> {
+  // Without the Git addresses: they are in the project folders, and one of those may not answer.
+  for (const record of registry.list({ skipOrigins: true })) {
+    try {
+      if (options.refused(record)) continue;
+      const [state] = await readProjectFolderStates([record]);
+      if (state !== "present" || findProjectHome(record.rootPath)) continue;
+      await assertProjectRootReadable(record.rootPath);
+      await openLocalProjectHomeAsync(record.rootPath, options.logger);
+    } catch (error) {
+      options.logger.warn("project_home.background_open_failed", { root: record.rootPath, error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+}
+
+/** Returns the project's record, or null when this computer's list has none. */
+export function assertLocalProjectDataAvailable(projectRoot: string): ProjectRecord | null {
   assertProjectNotMovedAway(projectRoot);
   assertProjectNotBeingMoved(projectRoot);
   const registry = new ProjectRegistry();
-  registry.assertProjectDataAvailable(registry.findByRootPath(projectRoot));
+  const record = registry.findByRootPath(projectRoot);
+  registry.assertProjectDataAvailable(record);
+  return record;
 }
 
 /**

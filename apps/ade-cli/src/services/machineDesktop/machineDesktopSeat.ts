@@ -21,7 +21,8 @@ import { createMachineDesktopInbox } from "./machineDesktopInbox";
 import { createMachineDesktopHost, type MachineDesktopHost } from "./machineDesktopHost";
 import { createMachineDesktopPhysical } from "./machineDesktopPhysical";
 import { readPhysicalConsent } from "./machineDesktopPhysicalConsent";
-import { physicalDriverBinary, startPhysicalDriver } from "./machineDesktopPhysicalDriver";
+import { physicalDriverBinary } from "../../../../desktop/src/main/services/shared/shareScreen";
+import { startPhysicalDriver } from "./machineDesktopPhysicalDriver";
 
 /** Where machine sessions keep their state: `<ADE home>/machine-desktop`. */
 export function machineDesktopRoot(adeDir: string): string {
@@ -92,6 +93,7 @@ export function createMachineDesktopHostForMachine(args: {
   adeDir: string;
   logger: Logger;
   machineLabel?: () => string | null;
+  signedInUserId: () => string | null;
 }): MachineDesktopHost {
   let service: MacDesktopRuntimeService | null = null;
   let streamFor: typeof import("../../../../desktop/src/main/services/macDesktop/macDesktopSyncStream").createMacDesktopSyncStreamFor | null = null;
@@ -116,6 +118,7 @@ export function createMachineDesktopHostForMachine(args: {
       platform: process.platform,
       available: () => physicalDriverBinary() !== null,
       consent: () => readPhysicalConsent(args.adeDir),
+      signedInUserId: args.signedInUserId,
       startDriver: () => startPhysicalDriver({ adeDir: args.adeDir, logger: args.logger }),
       logger: args.logger,
     }),

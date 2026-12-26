@@ -1,6 +1,27 @@
 import React from "react";
-import type { BranchPullRequest, LaneSummary, OpenProjectBinding } from "../../../shared/types";
+import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
+import { githubRepoRefFromRemoteUrl } from "../../../shared/githubRemote";
+import type { BranchPullRequest, GithubDirectBranch, LaneSummary, OpenProjectBinding } from "../../../shared/types";
+import { useAccountGithubBranches } from "../../lib/useAccountGithubReads";
 import type { LaneBranchOption } from "./laneUtils";
+
+/** The repository on GitHub for an origin; account origins come without a scheme (`github.com/owner/repo`). */
+export function githubRepoOfOrigin(originUrl: string | null | undefined): { owner: string; name: string } | null {
+  const raw = originUrl?.trim() ?? "";
+  if (!raw) return null;
+  return githubRepoRefFromRemoteUrl(raw.includes("://") || /^[^/]*:/.test(raw) ? raw : `https://${raw}`);
+}
+
+/** GitHub's branches as a copy lists its remote ones, so a launch names the pushed copy. */
+export function githubLaneBranches(branches: readonly GithubDirectBranch[]): LaneBranchOption[] {
+  return branches.map((branch) => ({
+    name: `origin/${branch.name}`,
+    isCurrent: false,
+    isRemote: true,
+    upstream: null,
+    lastCommitSha: branch.sha,
+  }));
+}
 
 /** Where `loadLaneStartMenuData` puts what it reads. */
 export type LaneStartMenuSink = {
@@ -50,8 +71,9 @@ export function loadLaneStartMenuData(
  * The start-from menu's data for a surface that only shows the menu (Settings
  * → Lanes → New lanes): that machine's lanes (who has which branch open), then
  * `loadLaneStartMenuData` through its primary lane. Reloads when the pin's
- * machine changes. The New lane dialog calls `loadLaneStartMenuData` itself,
- * inside its own per-open, per-target load.
+ * machine changes. A DAEX Cloud pin has no main checkout: its branches are the
+ * repository's on GitHub, read with the account's sign-in. The New lane dialog
+ * calls `loadLaneStartMenuData` itself, inside its own per-open, per-target load.
  */
 export function useLaneStartMenuData(pin: OpenProjectBinding | null): {
   lanes: LaneSummary[];
@@ -65,6 +87,9 @@ export function useLaneStartMenuData(pin: OpenProjectBinding | null): {
   const [branchesLoading, setBranchesLoading] = React.useState(true);
   const [pullRequests, setPullRequests] = React.useState<BranchPullRequest[]>([]);
   const [gitUserName, setGitUserName] = React.useState("");
+  const accountOrigin = isAdeCloudBinding(pin) ? pin.gitOriginUrl ?? null : null;
+  const github = useAccountGithubBranches(React.useMemo(() => githubRepoOfOrigin(accountOrigin), [accountOrigin]));
+  const githubBranches = React.useMemo(() => githubLaneBranches(github.branches), [github.branches]);
   React.useEffect(() => {
     let cancelled = false;
     const isCurrent = () => !cancelled;
@@ -75,7 +100,7 @@ export function useLaneStartMenuData(pin: OpenProjectBinding | null): {
     setPullRequests([]);
     setGitUserName("");
     // No machine: an empty menu, and nothing is sent.
-    const target = pin;
+    const target = isAdeCloudBinding(pin) ? null : pin;
     if (!target) {
       setBranchesLoading(false);
       return;
@@ -103,5 +128,7 @@ export function useLaneStartMenuData(pin: OpenProjectBinding | null): {
     // Keyed on the pin's identity, not the object.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pin?.key]);
-  return { lanes, branches, branchesLoading, pullRequests, gitUserName };
+  return accountOrigin
+    ? { lanes, branches: githubBranches, branchesLoading: github.loading && githubBranches.length === 0, pullRequests, gitUserName }
+    : { lanes, branches, branchesLoading, pullRequests, gitUserName };
 }

@@ -234,8 +234,9 @@ export function readQuickPromptPopupHideReason(value: unknown): QuickPromptPopup
  * the chat it started (on the machine of `pin`, the one its launch was sent
  * to; never left out), a route of the app the pop-up can't show (Settings,
  * from the voice setup), or an in-app link clicked in the box (a chip, a
- * menu's "Settings…" row), which the window opens as if clicked there. `tool`:
- * the tool of that chat the person asked for on one of its cards (Take over).
+ * menu's "Settings…" row, an issue's web link), which the window opens as if
+ * clicked there. `tool`: the tool of that chat the person asked for on one of
+ * its cards (Take over).
  */
 export type QuickPromptOpenInMain = QuickPromptOpen & { tool?: QuickPromptTool };
 

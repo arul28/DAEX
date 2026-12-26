@@ -53,6 +53,24 @@ func cursorCloudRelativeAge(_ date: Date?) -> String? {
   return "\(hours / 24)d"
 }
 
+/// What the pane last showed for one computer and project (`ScreenMemory`), so
+/// it opens on its agents and the read under it only corrects them.
+@MainActor
+final class CursorCloudPaneMemory {
+  var fleet: CursorCloudFleetResult?
+  var statusPreset: CursorCloudStatusPreset = .all
+  var laneFilterId: String?
+  var showArchived = false
+  let place = ListPlace()
+
+  static func shared(scope: String) -> CursorCloudPaneMemory {
+    if let kept = ScreenMemory.shared.value("cursor-cloud", scope: scope, as: CursorCloudPaneMemory.self) { return kept }
+    let memory = CursorCloudPaneMemory()
+    ScreenMemory.shared.store(memory, "cursor-cloud", scope: scope)
+    return memory
+  }
+}
+
 @MainActor
 final class CursorCloudPaneStore: ObservableObject {
   enum Phase: Equatable {
@@ -60,13 +78,13 @@ final class CursorCloudPaneStore: ObservableObject {
   }
 
   @Published var statusPreset: CursorCloudStatusPreset = .all {
-    didSet { if oldValue != statusPreset { applyFilters() } }
+    didSet { if oldValue != statusPreset { filterChanged() } }
   }
   @Published var laneFilterId: String? {
-    didSet { if oldValue != laneFilterId { applyFilters() } }
+    didSet { if oldValue != laneFilterId { filterChanged() } }
   }
   @Published var showArchived = false {
-    didSet { if oldValue != showArchived { applyFilters() } }
+    didSet { if oldValue != showArchived { filterChanged() } }
   }
 
   @Published private(set) var entries: [CursorCloudFleetEntry] = []
@@ -75,34 +93,64 @@ final class CursorCloudPaneStore: ObservableObject {
   @Published private(set) var phase: Phase = .idle
   @Published private(set) var relayLive = false
   @Published private(set) var keyMissing = false
+  /// Why the last read failed while the agents of an earlier one still show.
+  @Published private(set) var refreshError: String?
 
   var archivedCount: Int { entries.filter(\.agent.isArchived).count }
 
   private let syncService: SyncService
+  private let memory: CursorCloudPaneMemory
+  private let memoryScope: String
+  /// The row the list was left on.
+  var place: ListPlace { memory.place }
 
   init(syncService: SyncService) {
     self.syncService = syncService
+    // The agents are the ones the focused computer's Cursor connection sees.
+    memoryScope = syncService.settingsScope
+    memory = CursorCloudPaneMemory.shared(scope: memoryScope)
+    // The storage itself: these are put back, not changed.
+    _statusPreset = Published(initialValue: memory.statusPreset)
+    _laneFilterId = Published(initialValue: memory.laneFilterId)
+    _showArchived = Published(initialValue: memory.showArchived)
+    if let fleet = memory.fleet {
+      show(fleet)
+      phase = .loaded
+    }
   }
 
   func reload() async {
-    if phase == .loaded { /* soft refresh keeps prior rows visible */ }
-    if entries.isEmpty { phase = .loading }
-    keyMissing = false
+    if memory.fleet == nil && entries.isEmpty { phase = .loading }
     do {
       let result = try await syncService.fetchCursorCloudFleet()
-      entries = result.items
-      relayLive = result.relayLive
-      rebuildLaneOptions()
-      applyFilters()
+      show(result)
+      if syncService.settingsScope == memoryScope { memory.fleet = result }
+      keyMissing = false
+      refreshError = nil
       phase = .loaded
     } catch let error {
       let message = error.localizedDescription
-      if message.range(of: "api key", options: .caseInsensitive) != nil
-        || message.range(of: "cursor api key", options: .caseInsensitive) != nil {
-        keyMissing = true
-      }
-      phase = entries.isEmpty ? .failed(message) : .loaded
+      keyMissing = message.range(of: "api key", options: .caseInsensitive) != nil
+      let hasAnswer = memory.fleet != nil || !entries.isEmpty
+      refreshError = hasAnswer ? message : nil
+      phase = hasAnswer ? .loaded : .failed(message)
     }
+  }
+
+  private func show(_ fleet: CursorCloudFleetResult) {
+    relayLive = fleet.relayLive
+    guard entries != fleet.items || laneOptions.isEmpty else { return }
+    entries = fleet.items
+    rebuildLaneOptions()
+    applyFilters()
+  }
+
+  private func filterChanged() {
+    memory.statusPreset = statusPreset
+    memory.laneFilterId = laneFilterId
+    memory.showArchived = showArchived
+    memory.place.topRow = nil
+    applyFilters()
   }
 
   private func rebuildLaneOptions() {

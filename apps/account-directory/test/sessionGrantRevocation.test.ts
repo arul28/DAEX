@@ -128,6 +128,7 @@ async function expectErrorCode(response: Response, status: number, code: string)
 
 describe("session-linked grant cleanup and signed-out route enforcement", () => {
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -230,6 +231,68 @@ describe("session-linked grant cleanup and signed-out route enforcement", () => 
       { machine_key: "machine-2", clerk_session_id: null },
       { machine_key: "machine-3", clerk_session_id: null },
     ]);
+  });
+
+  it("a revoke Clerk answers 404: done only when the token is what's gone; under a missing or another OAuth app than its own the grant is kept, and wrong settings spend no try and are reported once a day", async () => {
+    const { db, env } = makeEnv();
+    const now = Date.now();
+    await completeDeviceSignIn(env, {
+      machineKey: "machine-1",
+      accessToken: await mintToken({ sub: "user_1", audience: OAUTH_CLIENT_ID }),
+      refreshToken: "rt_1",
+      now,
+    });
+    db.exec("update machine_grants set revoke_requested_at = ?1, revoke_next_at = ?1", now);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const notFound = () => Response.json({ errors: [{ code: "resource_not_found", message: "Resource not found" }] }, { status: 404 });
+    let revoke = notFound;
+    let application = notFound;
+    const asked = { revoke: 0, application: 0 };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input).split("/oauth_applications/oa_test_app")[1];
+      expect(path).toMatch(/^(\/revoke_token)?$/);
+      asked[path ? "revoke" : "application"] += 1;
+      return path ? revoke() : application();
+    }));
+    const logged = vi.spyOn(console, "log");
+    const misconfigured = () => logged.mock.calls.filter(([line]) => String(line).includes("directory.grant_revoke_misconfigured")).length;
+    const grant = () => db.rows("select revoke_attempts, revoke_next_at from machine_grants")[0] as { revoke_attempts: number; revoke_next_at: number } | undefined;
+    const retry = (settings: Partial<typeof env> = {}) => {
+      const at = grant()!.revoke_next_at;
+      vi.setSystemTime(at);
+      return runMachineGrantRevokes({ ...env, ...settings }, at);
+    };
+
+    // The app id is wrong, however long it stays so: the sign-in may still be live, so it is never given up.
+    for (let run = 0; run < 15; run += 1) await retry();
+    application = () => Response.json({ object: "oauth_application", id: "oa_test_app", client_id: "another-app" });
+    await retry();
+    expect(grant()).toEqual({ revoke_attempts: 0, revoke_next_at: expect.any(Number) });
+    await retry({ CLERK_OAUTH_APPLICATION_ID: undefined });
+    expect(grant()?.revoke_attempts).toBe(0);
+    const logLines = 17 + 2; // Each try's own, two hours apart, and one report a day.
+    expect(misconfigured()).toBe(logLines);
+
+    // Clerk can't say, or something else answered: an ordinary failed try.
+    application = () => new Response("busy", { status: 503 });
+    await retry();
+    revoke = () => new Response("<html>Not found</html>", { status: 404 });
+    application = () => Response.json({ client_id: OAUTH_CLIENT_ID });
+    const applicationAsked = asked.application;
+    await retry();
+    expect([grant()?.revoke_attempts, asked.application]).toEqual([2, applicationAsked]);
+
+    // The right app now, but the sign-in was made with an earlier one: it may still be live there.
+    revoke = notFound;
+    db.exec("update machine_grants set oauth_client_id = 'earlier-app'");
+    await retry();
+    expect([grant()?.revoke_attempts, misconfigured()]).toEqual([3, logLines]);
+    db.exec("update machine_grants set oauth_client_id = ?", OAUTH_CLIENT_ID);
+
+    // The sign-in's own app, and Clerk has no such token: the grant is over, in one try.
+    asked.revoke = 0;
+    await retry();
+    expect([grant(), asked.revoke]).toEqual([undefined, 1]);
   });
 
   it("blocks early session revocation before callback and catches session-only logins past 10 grants", async () => {

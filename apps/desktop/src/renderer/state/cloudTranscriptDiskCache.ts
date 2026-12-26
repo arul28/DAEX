@@ -1,5 +1,13 @@
 import type { AgentChatEventEnvelope, AgentChatSessionSummary } from "../../shared/types/chat";
-import { residentChatEventBytes } from "../components/chat/chatHistoryWindow";
+import { unresolvedApprovalRequestEnvelopes } from "../../shared/chatPendingInputRetention";
+import {
+  hasClippedLeadingAssistantMessage,
+  messageAlignedSnapshotStart,
+} from "../../shared/chatSnapshotBoundary";
+import {
+  estimatedChatEventResidentBytes,
+  residentChatEventBytes,
+} from "../components/chat/chatHistoryWindow";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
 import { accountScope, onAccountScope, type AccountScope } from "./accountScopedStorage";
 
@@ -34,7 +42,7 @@ import { accountScope, onAccountScope, type AccountScope } from "./accountScoped
 export const CLOUD_TRANSCRIPT_DISK_CACHE_MAX_SESSIONS = 60;
 export const CLOUD_TRANSCRIPT_DISK_CACHE_MAX_BYTES_TOTAL = 12 * 1024 * 1024;
 export const CLOUD_TRANSCRIPT_DISK_CACHE_MAX_BYTES_PER_SESSION = 2 * 1024 * 1024;
-export const CLOUD_TRANSCRIPT_DISK_CACHE_MAX_EVENTS = 80;
+export const CLOUD_TRANSCRIPT_DISK_CACHE_MAX_EVENTS = 250;
 export const CLOUD_TRANSCRIPT_DISK_WRITE_COALESCE_MS = 450;
 const CLOUD_TRANSCRIPT_DISK_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -64,6 +72,12 @@ export type CloudTranscriptDiskCacheEntry = {
   turnActive: boolean;
   historyCursor: number | null;
   headTrimmed: boolean;
+  /** Tail byte offset & generation from the host snapshot so reopen can delta-resume via `afterOffset`. */
+  tailEndOffset?: number | null;
+  historyGeneration?: number | null;
+  routeKey?: string | null;
+  /** Origin of this cached tail (`live`, hover `prefetch`, or resting `saved`). */
+  source?: "live" | "prefetch" | "saved";
   model: CloudTranscriptCachedModel | null;
   updatedAtMs: number;
   lastAccessedAtMs: number;
@@ -75,6 +89,10 @@ export type CloudTranscriptDiskCacheWriteInput = {
   turnActive?: boolean;
   historyCursor?: number | null;
   headTrimmed?: boolean;
+  tailEndOffset?: number | null;
+  historyGeneration?: number | null;
+  routeKey?: string | null;
+  source?: "live" | "prefetch" | "saved";
   model?: CloudTranscriptCachedModel | null;
   updatedAtMs?: number;
 };
@@ -101,6 +119,43 @@ let limits: ResolvedLimits = { ...DEFAULT_LIMITS };
 
 /** Insertion-ordered LRU map (oldest first, newest last). */
 const hotCache = new Map<string, CloudTranscriptDiskCacheEntry>();
+/** Maintained incrementally in O(1) across every hotCache mutation. */
+let hotCacheTotalBytes = 0;
+
+function hotCacheSet(sessionId: string, entry: CloudTranscriptDiskCacheEntry, moveToEnd = true): void {
+  const previous = hotCache.get(sessionId);
+  if (previous) {
+    hotCacheTotalBytes -= previous.estimatedBytes;
+    if (moveToEnd) hotCache.delete(sessionId);
+  }
+  hotCache.set(sessionId, entry);
+  hotCacheTotalBytes += entry.estimatedBytes;
+}
+
+function hotCacheDelete(sessionId: string): boolean {
+  const previous = hotCache.get(sessionId);
+  if (!previous) return false;
+  hotCache.delete(sessionId);
+  hotCacheTotalBytes -= previous.estimatedBytes;
+  return true;
+}
+
+function hotCacheClear(): void {
+  hotCache.clear();
+  hotCacheTotalBytes = 0;
+}
+
+/** Trailing throttle window for active streaming disk-cache writes (ms). */
+const STREAMING_DISK_WRITE_THROTTLE_MS = 1_500;
+const pendingStreamingWrites = new Map<string, CloudTranscriptDiskCacheWriteInput>();
+let streamingWriteTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearStreamingWriteTimer(): void {
+  if (streamingWriteTimer != null) {
+    clearTimeout(streamingWriteTimer);
+    streamingWriteTimer = null;
+  }
+}
 /**
  * Entries read from IndexedDB before `accountScope()` settled. Once the first
  * account status arrives, entries matching that userId promote into `hotCache`
@@ -277,18 +332,52 @@ function scrubSensitiveValue(value: unknown, depth: number): unknown {
   return cleaned;
 }
 
+const sanitizedEnvelopeCache = new WeakMap<AgentChatEventEnvelope, AgentChatEventEnvelope>();
+const sanitizedEnvelopeBytesCache = new WeakMap<AgentChatEventEnvelope, number>();
+
 /**
  * Defensively strip any sensitive/transient fields from cached events before
  * storing on disk. Transcript events already exclude `isSecret` values by
  * contract; this guards against accidental credential fields in metadata.
+ *
+ * WeakMap-memoized per `AgentChatEventEnvelope` so repeated tail flushes skip
+ * the recursive depth-5 walk on the 79 unchanged events in O(1).
  */
 function sanitizeEventsForDisk(events: readonly AgentChatEventEnvelope[]): AgentChatEventEnvelope[] {
-  return events.map((envelope) => {
+  const out = new Array<AgentChatEventEnvelope>(events.length);
+  for (let i = 0; i < events.length; i += 1) {
+    const envelope = events[i]!;
+    const cached = sanitizedEnvelopeCache.get(envelope);
+    if (cached) {
+      out[i] = cached;
+      continue;
+    }
     const raw = envelope.event;
-    if (!raw || typeof raw !== "object") return envelope;
+    if (!raw || typeof raw !== "object") {
+      sanitizedEnvelopeCache.set(envelope, envelope);
+      out[i] = envelope;
+      continue;
+    }
     const cleaned = scrubSensitiveValue(raw, 5);
-    return cleaned === raw ? envelope : { ...envelope, event: cleaned as AgentChatEventEnvelope["event"] };
-  });
+    const sanitized = cleaned === raw ? envelope : { ...envelope, event: cleaned as AgentChatEventEnvelope["event"] };
+    sanitizedEnvelopeCache.set(envelope, sanitized);
+    out[i] = sanitized;
+  }
+  return out;
+}
+
+function estimateSanitizedEventsBytes(events: readonly AgentChatEventEnvelope[]): number {
+  let total = 0;
+  for (let i = 0; i < events.length; i += 1) {
+    const env = events[i]!;
+    let bytes = sanitizedEnvelopeBytesCache.get(env);
+    if (bytes === undefined) {
+      bytes = residentChatEventBytes([env]);
+      sanitizedEnvelopeBytesCache.set(env, bytes);
+    }
+    total += bytes;
+  }
+  return total;
 }
 
 function normalizeModel(model: CloudTranscriptCachedModel | null | undefined): CloudTranscriptCachedModel | null {
@@ -361,22 +450,124 @@ function fitEventsToCaps(
   historyCursor: number | null,
   headTrimmed: boolean,
 ): { events: AgentChatEventEnvelope[]; historyCursor: number | null; headTrimmed: boolean; estimatedBytes: number } {
-  let sliced = rawEvents.length > limits.maxEvents
-    ? rawEvents.slice(-limits.maxEvents)
-    : rawEvents.slice();
+  let start = rawEvents.length > limits.maxEvents
+    ? rawEvents.length - limits.maxEvents
+    : 0;
+  if (start > 0) {
+    // Align count cuts back to the start of the leading assistant reply so
+    // persisting a long streamed response never stores a mid-message or
+    // mid-scene slice that paints raw HTML/JS on reopen.
+    const alignBudget = Math.max(0, Math.floor(limits.maxBytesPerSession / 2));
+    start = messageAlignedSnapshotStart(
+      rawEvents,
+      start,
+      alignBudget,
+      (index) => estimatedChatEventResidentBytes(rawEvents[index]!),
+    );
+  }
+  let sliced = start > 0 ? rawEvents.slice(start) : rawEvents.slice();
   let trimmed = headTrimmed || sliced.length < rawEvents.length;
   sliced = sanitizeEventsForDisk(sliced);
-  let bytes = residentChatEventBytes(sliced) + MODEL_METADATA_OVERHEAD_BYTES;
+  // Compute unresolved cards from `rawEvents` upfront so when byte-trimming
+  // drops older rows we reserve their budget BEFORE reply-boundary alignment
+  // (preventing a later prepend from slicing into an already-aligned reply).
+  const unresolvedFromRaw = unresolvedApprovalRequestEnvelopes(rawEvents);
+  const missingUnresolvedFor = (windowEvents: readonly AgentChatEventEnvelope[]): AgentChatEventEnvelope[] => {
+    if (!unresolvedFromRaw.length) return [];
+    const presentItemIds = new Set<string>();
+    for (const envelope of windowEvents) {
+      if (envelope.event.type === "approval_request" || envelope.event.type === "structured_question") {
+        const itemId = typeof envelope.event.itemId === "string" ? envelope.event.itemId.trim() : "";
+        if (itemId.length) presentItemIds.add(itemId);
+      }
+    }
+    return sanitizeEventsForDisk(unresolvedFromRaw.filter((envelope) => {
+      if (envelope.event.type !== "approval_request" && envelope.event.type !== "structured_question") return false;
+      const itemId = typeof envelope.event.itemId === "string" ? envelope.event.itemId.trim() : "";
+      return itemId.length > 0 && !presentItemIds.has(itemId);
+    }));
+  };
+  const computeReservedCards = (
+    windowEvents: readonly AgentChatEventEnvelope[],
+  ): { cards: AgentChatEventEnvelope[]; bytes: number } => {
+    const cards = missingUnresolvedFor(windowEvents);
+    const cardBytes = cards.length > 0 ? estimateSanitizedEventsBytes(cards) : 0;
+    if (cardBytes + MODEL_METADATA_OVERHEAD_BYTES > limits.maxBytesPerSession) {
+      return { cards: [], bytes: 0 };
+    }
+    return { cards, bytes: cardBytes };
+  };
+  let { cards: reservedCards, bytes: reservedBytes } = sliced.length < rawEvents.length
+    ? computeReservedCards(sliced)
+    : { cards: [], bytes: 0 };
+  let bytes = estimateSanitizedEventsBytes(sliced) + MODEL_METADATA_OVERHEAD_BYTES;
   // If a single session exceeds the per-session byte ceiling (e.g. giant tool
-  // output in an older event), keep the newest tail that fits so we still paint
-  // recent messages instantly instead of dropping the whole chat.
-  while (sliced.length > 1 && bytes > limits.maxBytesPerSession) {
+  // output in an older event), keep the newest message-aligned tail that fits
+  // (reserving space for any unresolved cards outside the tail).
+  if (sliced.length > 1 && bytes + reservedBytes > limits.maxBytesPerSession) {
+    // Re-check against the post-trim candidate budget: any card dropped by the
+    // byte cut itself will also be pinned ahead of the window.
+    const allUnresolvedSanitized = unresolvedFromRaw.length > 0 ? sanitizeEventsForDisk(unresolvedFromRaw) : [];
+    const maxCardReserve = allUnresolvedSanitized.length > 0 ? estimateSanitizedEventsBytes(allUnresolvedSanitized) : 0;
+    const effectiveReserve = maxCardReserve + MODEL_METADATA_OVERHEAD_BYTES <= limits.maxBytesPerSession
+      ? maxCardReserve
+      : 0;
+    const budgetForEvents = Math.max(0, limits.maxBytesPerSession - MODEL_METADATA_OVERHEAD_BYTES - effectiveReserve);
+    let keptBytes = 0;
+    let byteStart = sliced.length;
+    for (let index = sliced.length - 1; index >= 0; index -= 1) {
+      const envBytes = estimateSanitizedEventsBytes([sliced[index]!]);
+      if (byteStart < sliced.length && keptBytes + envBytes > budgetForEvents) break;
+      keptBytes += envBytes;
+      byteStart = index;
+    }
+    if (byteStart > 0) {
+      // First try aligning backward within the remaining byte headroom.
+      const remainingHeadroom = Math.max(0, budgetForEvents - keptBytes);
+      let aligned = messageAlignedSnapshotStart(
+        sliced,
+        byteStart,
+        remainingHeadroom,
+        (index) => estimateSanitizedEventsBytes([sliced[index]!]),
+      );
+      // If aligning backward didn't fit (e.g. huge reply exceeded the byte
+      // ceiling), drop the clipped leading reply prefix rather than persisting
+      // a broken mid-fence fragment — unless dropping it would leave nothing.
+      if (aligned > 0 && hasClippedLeadingAssistantMessage(sliced.slice(aligned), { allowStreamingUnclosedTail: true })) {
+        let nextBoundary = aligned + 1;
+        while (nextBoundary < sliced.length) {
+          const ev = sliced[nextBoundary]!.event;
+          if (ev.type === "user_message" || (ev.type === "status" && ev.turnStatus === "started")) break;
+          nextBoundary += 1;
+        }
+        if (nextBoundary < sliced.length) aligned = nextBoundary;
+      }
+      sliced = sliced.slice(aligned);
+      trimmed = true;
+      bytes = estimateSanitizedEventsBytes(sliced) + MODEL_METADATA_OVERHEAD_BYTES;
+    }
+    ({ cards: reservedCards, bytes: reservedBytes } = computeReservedCards(sliced));
+  }
+  while (sliced.length > 1 && bytes + reservedBytes > limits.maxBytesPerSession) {
     sliced = sliced.slice(Math.max(1, Math.floor(sliced.length / 2)));
     trimmed = true;
-    bytes = residentChatEventBytes(sliced) + MODEL_METADATA_OVERHEAD_BYTES;
+    ({ cards: reservedCards, bytes: reservedBytes } = computeReservedCards(sliced));
+    bytes = estimateSanitizedEventsBytes(sliced) + MODEL_METADATA_OVERHEAD_BYTES;
   }
-  if (bytes > limits.maxBytesPerSession && sliced.length === 1) {
+  if (bytes + reservedBytes > limits.maxBytesPerSession && sliced.length === 1) {
+    if (reservedCards.length > 0 && reservedBytes + MODEL_METADATA_OVERHEAD_BYTES <= limits.maxBytesPerSession) {
+      return {
+        events: reservedCards,
+        historyCursor: null,
+        headTrimmed: true,
+        estimatedBytes: reservedBytes + MODEL_METADATA_OVERHEAD_BYTES,
+      };
+    }
     return { events: [], historyCursor: null, headTrimmed: true, estimatedBytes: 0 };
+  }
+  if (reservedCards.length > 0) {
+    sliced = [...reservedCards, ...sliced];
+    bytes = estimateSanitizedEventsBytes(sliced) + MODEL_METADATA_OVERHEAD_BYTES;
   }
   // If we dropped events off the head of the caller's window, clear any `0`
   // ("head reached") cursor so scrolling up knows older history exists.
@@ -390,13 +581,13 @@ function fitEventsToCaps(
 }
 
 function enforceHotCacheLru(): string[] {
+  if (hotCache.size <= limits.maxSessions && hotCacheTotalBytes <= limits.maxBytesTotal) {
+    return [];
+  }
   const evicted: string[] = [];
-  let totalBytes = 0;
-  for (const entry of hotCache.values()) totalBytes += entry.estimatedBytes;
-  for (const [sessionId, entry] of hotCache) {
-    if (hotCache.size <= limits.maxSessions && totalBytes <= limits.maxBytesTotal) break;
-    hotCache.delete(sessionId);
-    totalBytes -= entry.estimatedBytes;
+  for (const [sessionId] of hotCache) {
+    if (hotCache.size <= limits.maxSessions && hotCacheTotalBytes <= limits.maxBytesTotal) break;
+    hotCacheDelete(sessionId);
     evicted.push(sessionId);
   }
   return evicted;
@@ -453,7 +644,7 @@ async function evictOldestHalfOnQuota(db: IDBDatabase): Promise<void> {
     doomed.push(sessionId);
   }
   for (const sessionId of doomed) {
-    hotCache.delete(sessionId);
+    hotCacheDelete(sessionId);
     pendingWrites.delete(sessionId);
   }
   if (doomed.length > 0) {
@@ -466,6 +657,7 @@ async function evictOldestHalfOnQuota(db: IDBDatabase): Promise<void> {
 
 /** Flush all coalesced writes & deletes to IndexedDB immediately. */
 export async function flushCloudTranscriptDiskWrites(): Promise<void> {
+  flushPendingCloudTranscriptStreamingWrites();
   if (flushTimer != null) {
     clearTimeout(flushTimer);
     flushTimer = null;
@@ -582,7 +774,7 @@ function adoptHydratedEntries(entries: readonly CloudTranscriptDiskCacheEntry[],
   for (const entry of matching) {
     // Live writes since boot always win over older disk records.
     if (hotCache.has(entry.sessionId)) continue;
-    hotCache.set(entry.sessionId, entry);
+    hotCacheSet(entry.sessionId, entry, false);
     adopted = true;
   }
   const evicted = enforceHotCacheLru();
@@ -642,15 +834,75 @@ export function peekCloudTranscriptDiskCache(
  */
 export function touchCloudTranscriptDiskCache(sessionId: string | null | undefined): CloudTranscriptDiskCacheEntry | null {
   if (!sessionId) return null;
+  if (pendingStreamingWrites.has(sessionId)) {
+    flushPendingCloudTranscriptStreamingWrites(sessionId);
+  }
   const existing = hotCache.get(sessionId);
   if (!existing) return null;
   const touched: CloudTranscriptDiskCacheEntry = {
     ...existing,
     lastAccessedAtMs: Date.now(),
   };
-  hotCache.delete(sessionId);
-  hotCache.set(sessionId, touched);
+  hotCacheSet(sessionId, touched, true);
   return touched;
+}
+
+/**
+ * Drain deferred streaming writes into `hotCache` + IndexedDB queue.
+ * Called automatically on turn-end, chat switch / `touchCloudTranscriptDiskCache`,
+ * `visibilitychange`, `pagehide`, `beforeunload`, and every 1,500 ms while streaming.
+ */
+export function flushPendingCloudTranscriptStreamingWrites(sessionId?: string): void {
+  if (sessionId) {
+    const pending = pendingStreamingWrites.get(sessionId);
+    if (!pending) return;
+    pendingStreamingWrites.delete(sessionId);
+    if (pendingStreamingWrites.size === 0) clearStreamingWriteTimer();
+    const wrote = writeCloudTranscriptDiskCache(sessionId, pending);
+    if (!wrote) deleteCloudTranscriptDiskCache(sessionId);
+    return;
+  }
+  clearStreamingWriteTimer();
+  if (pendingStreamingWrites.size === 0) return;
+  const batch = [...pendingStreamingWrites.entries()];
+  pendingStreamingWrites.clear();
+  for (const [id, input] of batch) {
+    const wrote = writeCloudTranscriptDiskCache(id, input);
+    if (!wrote) deleteCloudTranscriptDiskCache(id);
+  }
+}
+
+/**
+ * Throttled disk-cache mirror for active streaming frames (1,500 ms trailing).
+ * RAM `agentChatSessionViewCacheBySessionId` already guarantees 0 ms paint
+ * during streaming; deferring disk-cache sanitization off rAF avoids running
+ * depth-5 scrubs & byte sums 30x/sec per streaming tile. Turn-end (`turnActive: false`),
+ * first write for an uncached session, chat switch, and page hide flush immediately.
+ */
+export function scheduleCloudTranscriptDiskCacheStreamingWrite(
+  sessionId: string,
+  input: CloudTranscriptDiskCacheWriteInput,
+): boolean {
+  if (!sessionId || !Array.isArray(input.events) || input.events.length === 0) {
+    pendingStreamingWrites.delete(sessionId);
+    return false;
+  }
+  if (currentAccountOwner().kind === "signed-out") return false;
+  if (!input.turnActive || !hotCache.has(sessionId)) {
+    pendingStreamingWrites.delete(sessionId);
+    if (pendingStreamingWrites.size === 0) clearStreamingWriteTimer();
+    return writeCloudTranscriptDiskCache(sessionId, input);
+  }
+  pendingStreamingWrites.set(sessionId, input);
+  if (streamingWriteTimer == null) {
+    const scheduledGen = cacheGeneration;
+    streamingWriteTimer = setTimeout(() => {
+      streamingWriteTimer = null;
+      if (scheduledGen !== cacheGeneration) return;
+      flushPendingCloudTranscriptStreamingWrites();
+    }, STREAMING_DISK_WRITE_THROTTLE_MS);
+  }
+  return true;
 }
 
 /**
@@ -675,6 +927,18 @@ export function writeCloudTranscriptDiskCache(
 
   const now = Date.now();
   const mergedModel = normalizeModel(input.model ?? existing?.model ?? null);
+  const rawTailEndOffset = input.tailEndOffset === undefined ? existing?.tailEndOffset : input.tailEndOffset;
+  const rawHistoryGeneration = input.historyGeneration === undefined ? existing?.historyGeneration : input.historyGeneration;
+  const rawRouteKey = input.routeKey === undefined ? existing?.routeKey : input.routeKey;
+  const tailEndOffset = typeof rawTailEndOffset === "number" && Number.isSafeInteger(rawTailEndOffset) && rawTailEndOffset >= 0
+    ? rawTailEndOffset
+    : null;
+  const historyGeneration = typeof rawHistoryGeneration === "number" && Number.isSafeInteger(rawHistoryGeneration)
+    ? rawHistoryGeneration
+    : null;
+  const routeKey = typeof rawRouteKey === "string" && rawRouteKey.trim()
+    ? rawRouteKey.trim()
+    : null;
   const entry: CloudTranscriptDiskCacheEntry = {
     sessionId,
     accountId: owner.kind === "user" ? owner.userId : null,
@@ -682,14 +946,18 @@ export function writeCloudTranscriptDiskCache(
     turnActive: input.turnActive === true,
     historyCursor: fitted.historyCursor,
     headTrimmed: fitted.headTrimmed,
+    ...(tailEndOffset != null && historyGeneration != null
+      ? { tailEndOffset, historyGeneration, ...(routeKey ? { routeKey } : {}) }
+      : {}),
+    ...(input.source ? { source: input.source } : {}),
     model: mergedModel,
     updatedAtMs: input.updatedAtMs ?? now,
     lastAccessedAtMs: now,
     estimatedBytes: fitted.estimatedBytes,
   };
 
-  hotCache.delete(sessionId);
-  hotCache.set(sessionId, entry);
+  pendingStreamingWrites.delete(sessionId);
+  hotCacheSet(sessionId, entry, true);
   pendingDeletes.delete(sessionId);
   const evicted = enforceHotCacheLru();
   for (const id of evicted) {
@@ -718,12 +986,16 @@ export function updateCloudTranscriptDiskCacheModel(
   if (!existing) return;
   const merged = normalizeModel({ ...existing.model, ...model });
   if (!merged) return;
+  const pendingStreaming = pendingStreamingWrites.get(sessionId);
+  if (pendingStreaming) {
+    pendingStreamingWrites.set(sessionId, { ...pendingStreaming, model: merged });
+  }
   const updated: CloudTranscriptDiskCacheEntry = {
     ...existing,
     model: merged,
     updatedAtMs: Date.now(),
   };
-  hotCache.set(sessionId, updated);
+  hotCacheSet(sessionId, updated, false);
   const owner = currentAccountOwner();
   if (owner.kind === "user") {
     pendingWrites.set(sessionId, updated);
@@ -734,7 +1006,9 @@ export function updateCloudTranscriptDiskCacheModel(
 /** Remove a deleted/archived session from both the hot mirror and IndexedDB. */
 export function deleteCloudTranscriptDiskCache(sessionId: string | null | undefined): void {
   if (!sessionId) return;
-  hotCache.delete(sessionId);
+  pendingStreamingWrites.delete(sessionId);
+  if (pendingStreamingWrites.size === 0) clearStreamingWriteTimer();
+  hotCacheDelete(sessionId);
   pendingWrites.delete(sessionId);
   pendingDeletes.add(sessionId);
   scheduleFlush();
@@ -758,17 +1032,22 @@ async function clearIndexedDbStore(generation: number): Promise<void> {
 export function clearCloudTranscriptDiskCache(): void {
   cacheGeneration += 1;
   consecutiveFlushFailures = 0;
+  clearStreamingWriteTimer();
+  pendingStreamingWrites.clear();
   if (flushTimer != null) {
     clearTimeout(flushTimer);
     flushTimer = null;
   }
-  hotCache.clear();
+  hotCacheClear();
   pendingHydratedEntries = null;
   pendingWrites.clear();
   pendingDeletes.clear();
   hydratedGeneration = null;
   hydrationInFlight = null;
-  if (canUseIndexedDb()) {
+  // Always attempt an IndexedDB wipe on sign-out / account switch even if an
+  // earlier quota or open error disabled writes (`diskDisabled`).
+  if (typeof indexedDB !== "undefined") {
+    diskDisabled = false;
     void clearIndexedDbStore(cacheGeneration);
   }
   notifyHydrated();
@@ -787,7 +1066,7 @@ onAccountScope((next, previous) => {
       for (const [sessionId, entry] of hotCache) {
         if (entry.accountId === null) {
           const tagged: CloudTranscriptDiskCacheEntry = { ...entry, accountId: owner.userId };
-          hotCache.set(sessionId, tagged);
+          hotCacheSet(sessionId, tagged, false);
           pendingWrites.set(sessionId, tagged);
           queued = true;
         }
@@ -807,10 +1086,20 @@ onAccountScope((next, previous) => {
 
 registerAccountOwnedCache("cloudTranscriptDiskCache", clearCloudTranscriptDiskCache);
 
-// Best-effort flush on page hide / unload so recently viewed cloud chats survive reloads.
+// Best-effort flush on page hide / visibility hidden / unload so recently viewed cloud chats survive reloads.
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
   window.addEventListener("pagehide", () => {
     void flushCloudTranscriptDiskWrites();
+  });
+  window.addEventListener("beforeunload", () => {
+    void flushCloudTranscriptDiskWrites();
+  });
+}
+if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") {
+      void flushCloudTranscriptDiskWrites();
+    }
   });
 }
 
@@ -835,11 +1124,9 @@ export function cloudTranscriptDiskCacheStatsForTests(): {
   sessionIdsOldestFirst: string[];
   diskDisabled: boolean;
 } {
-  let totalBytes = 0;
-  for (const entry of hotCache.values()) totalBytes += entry.estimatedBytes;
   return {
     sessionCount: hotCache.size,
-    totalBytes,
+    totalBytes: hotCacheTotalBytes,
     sessionIdsOldestFirst: [...hotCache.keys()],
     diskDisabled,
   };

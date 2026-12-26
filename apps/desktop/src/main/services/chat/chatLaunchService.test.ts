@@ -542,6 +542,8 @@ describe("chatLaunchService", () => {
     const cancelled = await h.service.cancel({ launchId: LAUNCH_ID });
     expect(cancelled?.phase).toBe("cancelled");
     expect(h.deps.abortEnvironment).toHaveBeenCalledWith({ laneId: LANE_ID, worktreePath: laneSummary().worktreePath });
+    // While the lane is still looked up there is no setup to abort: the signal stops the one that would start.
+    expect(vi.mocked(h.deps.runEnvironment).mock.lastCall?.[0].signal?.aborted).toBe(true);
     expect(h.calls).toContain("lane.delete");
     expect(h.calls.some((call) => call.startsWith("chat.create"))).toBe(false);
   });
@@ -664,11 +666,14 @@ describe("chatLaunchService", () => {
     reloaded.dispose();
   });
 
-  it("a setup the memory guard stopped moves the computer up instead of growing the disk, and goes on at the new size across its restarts", async () => {
+  it.each<[string, { to?: string }, RegExp, string]>([
+    ["Medium", {}, /^Setup needed more than 4 GB, so DAEX moved this computer to Medium, which uses credits\.$/, "medium"],
+    ["16 GB", { to: "c-4x16" }, /^Setup needed more than 8 GB, so DAEX moved this computer to 16 GB, which uses more credits\.$/, "c-4x16"],
+  ])("a setup the memory guard stopped moves the computer up to %s instead of growing the disk, and goes on at the new size across its restarts", async (_label, verdict, said, size) => {
     const h = harness({ hasEnvironment: true, templateName: "npm packages" });
     const moreMemory = vi.fn(async ({ signal }: { signal: AbortSignal }) => ({
       state: "growing" as const,
-      detail: "Moving this computer to Medium",
+      detail: "Moving this computer up",
       ready: new Promise<boolean>((resolve) => signal.addEventListener("abort", () => resolve(false), { once: true })),
     }));
     const environmentDisk = {
@@ -676,7 +681,7 @@ describe("chatLaunchService", () => {
       setupEnded: vi.fn(),
       diskFull: vi.fn(() => ({ grow: true as const })),
       makeRoom: vi.fn(),
-      outOfMemory: vi.fn(() => ({ upsize: true as const })),
+      outOfMemory: vi.fn(() => ({ upsize: true as const, ...verdict })),
       moreMemory,
     };
     const service = createChatLaunchService({ ...h.deps, environmentDisk });
@@ -687,17 +692,20 @@ describe("chatLaunchService", () => {
       overallStatus: "failed",
       steps: [{ kind: "setup-script", label: "Setup script", status: "failed", error: "Setup used nearly all of this computer's memory (4 GB), so ADE stopped it before the computer had to restart. Use a bigger size, or make setup use less memory, then retry." }],
     } as never);
-    await h.waitFor((snapshot) => snapshot.stages.find((stage) => stage.id === "environment")?.detail === "Moving this computer to Medium");
+    await h.waitFor((snapshot) => snapshot.stages.find((stage) => stage.id === "environment")?.detail === "Moving this computer up");
     service.dispose();
     h.service.dispose();
     await new Promise<void>((resolve) => setImmediate(resolve));
 
-    // The move's restart, then one more while setup runs again: each resumes it, and says why the computer is bigger.
+    // The move's restart, then one more while setup runs again: each resumes it, and says why the computer is bigger, in
+    // words and, for the apps, by its size.
     for (let restart = 1; restart <= 2; restart += 1) {
       const runEnvironment = setupRunning();
       const resumed = createChatLaunchService({ ...h.deps, environmentDisk, runEnvironment });
       await vi.waitFor(() => expect(runEnvironment).toHaveBeenCalled());
-      expect(resumed.get({ launchId: LAUNCH_ID })?.stages.find((stage) => stage.id === "environment")?.detail).toMatch(/moved this computer to Medium/);
+      const environment = resumed.get({ launchId: LAUNCH_ID })?.stages.find((stage) => stage.id === "environment");
+      expect(environment?.detail).toMatch(said);
+      expect(environment?.autoSize).toEqual({ why: "setup_memory", to: size });
       resumed.dispose();
     }
     const reloaded = createChatLaunchService({ ...h.deps, environmentDisk, runEnvironment: setupPasses() });
@@ -707,6 +715,33 @@ describe("chatLaunchService", () => {
     expect(environmentDisk.diskFull).not.toHaveBeenCalled();
     expect(environmentDisk.makeRoom).not.toHaveBeenCalled();
     reloaded.dispose();
+  });
+
+  it("a restart before the bigger size is asked for sets up again, and never says the computer moved", async () => {
+    const h = harness({ hasEnvironment: true, templateName: "npm packages" });
+    // Still asking the server what the launch may do when the brain stops.
+    const moreMemory = vi.fn(({ signal }: { signal: AbortSignal }) => new Promise<null>((resolve) => signal.addEventListener("abort", () => resolve(null), { once: true })));
+    const environmentDisk = { setupStarting: vi.fn(), setupEnded: vi.fn(), diskFull: vi.fn(() => ({ grow: true as const })), makeRoom: vi.fn(), outOfMemory: vi.fn(() => ({ upsize: true as const })), moreMemory };
+    const service = createChatLaunchService({ ...h.deps, environmentDisk });
+    await service.start(chatArgs());
+    h.laneCreate.resolve(laneSummary());
+    h.environment.resolve({
+      laneId: LANE_ID,
+      overallStatus: "failed",
+      steps: [{ kind: "setup-script", label: "Setup script", status: "failed", error: "Setup used nearly all of this computer's memory (4 GB), so ADE stopped it before the computer had to restart. Use a bigger size, or make setup use less memory, then retry." }],
+    } as never);
+    await vi.waitFor(() => expect(moreMemory).toHaveBeenCalled());
+    service.dispose();
+    h.service.dispose();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    const runEnvironment = setupRunning();
+    const resumed = createChatLaunchService({ ...h.deps, environmentDisk, runEnvironment });
+    await vi.waitFor(() => expect(runEnvironment).toHaveBeenCalled());
+    const environment = resumed.get({ launchId: LAUNCH_ID })?.stages.find((stage) => stage.id === "environment");
+    expect(environment).toMatchObject({ status: "running", detail: "npm packages" });
+    expect(environment?.autoSize).toBeUndefined();
+    resumed.dispose();
   });
 
   it("Start now while setup runs again after the grow's restart starts the agent at once, and a later restart reads as interrupted instead of rerunning setup under it", async () => {

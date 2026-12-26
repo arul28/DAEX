@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { handleRequest, resetSpendGuardsForTests, signPushRelayRequest, type PushRelayEnv } from "../src/relay";
 import { resetApnsJwtCache } from "../src/apns";
+import { sqliteD1 } from "./sqliteD1";
 
 type MachineRow = { machine_key: string; secret: string; created_at: string; last_seen_at: string };
 type DeviceRow = {
@@ -19,356 +20,36 @@ type DeviceRow = {
 type ActivityTokenRow = { machine_key: string; device_id: string; activity_id: string; token: string; updated_at: string };
 type SuppressionRow = { machine_key: string; suppression_key: string; content_hash: string; published_at: string };
 
-class FakeD1Statement {
-  private values: unknown[] = [];
+type RateCounter = { window_start: number; count: number; updated_at: string };
 
-  constructor(
-    private readonly sql: string,
-    private readonly db: FakeD1Database,
-  ) {}
+/** The relay's D1 on the real schema, with the stored rows the assertions read as properties. */
+class RelayD1 {
+  private readonly data = sqliteD1();
 
-  bind(...values: unknown[]): this {
-    this.values = values;
-    return this;
+  prepare = this.data.DB.prepare;
+  readonly batch = this.data.DB.batch;
+  readonly insert = this.data.insert;
+  readonly failNextBatchAt = this.data.failNextBatchAt;
+  readonly beforeFirst = this.data.beforeFirst;
+
+  get machines() {
+    return this.data.stored<MachineRow>("machines");
   }
 
-  async first<T>(): Promise<T | null> {
-    return this.db.first<T>(this.sql, this.values);
+  get devices() {
+    return this.data.stored<DeviceRow>("device_registrations");
   }
 
-  async all<T>(): Promise<{ results: T[] }> {
-    return { results: this.db.all<T>(this.sql, this.values) };
+  get activityTokens() {
+    return this.data.stored<ActivityTokenRow>("live_activity_tokens");
   }
 
-  async run(): Promise<{ success: boolean }> {
-    this.db.run(this.sql, this.values);
-    return { success: true };
-  }
-}
-
-type RevokedMachineRow = { user_id: string; machine_key: string; revoked_at: string };
-
-class FakeD1Database {
-  machines: MachineRow[] = [];
-  devices: DeviceRow[] = [];
-  activityTokens: ActivityTokenRow[] = [];
-  suppressions: SuppressionRow[] = [];
-  revokedMachines: RevokedMachineRow[] = [];
-  rateCounters = new Map<string, { window_start: number; count: number; updated_at: string }>();
-  private nextBatchFailureIndex: number | null = null;
-
-  prepare(sql: string): FakeD1Statement {
-    return new FakeD1Statement(sql, this);
+  get suppressions() {
+    return this.data.stored<SuppressionRow>("publish_suppression");
   }
 
-  async batch(statements: FakeD1Statement[]): Promise<Array<{ success: boolean }>> {
-    const snapshot = {
-      machines: this.machines.map((row) => ({ ...row })),
-      devices: this.devices.map((row) => ({ ...row })),
-      activityTokens: this.activityTokens.map((row) => ({ ...row })),
-      suppressions: this.suppressions.map((row) => ({ ...row })),
-      rateCounters: new Map(
-        [...this.rateCounters].map(([key, value]) => [key, { ...value }]),
-      ),
-    };
-    try {
-      const results: Array<{ success: boolean }> = [];
-      for (const [index, statement] of statements.entries()) {
-        if (index === this.nextBatchFailureIndex) {
-          throw new Error(`injected batch failure at statement ${index}`);
-        }
-        results.push(await statement.run());
-      }
-      return results;
-    } catch (error) {
-      this.machines = snapshot.machines;
-      this.devices = snapshot.devices;
-      this.activityTokens = snapshot.activityTokens;
-      this.suppressions = snapshot.suppressions;
-      this.rateCounters = snapshot.rateCounters;
-      throw error;
-    } finally {
-      this.nextBatchFailureIndex = null;
-    }
-  }
-
-  failNextBatchAt(index: number): void {
-    this.nextBatchFailureIndex = index;
-  }
-
-  first<T>(sql: string, values: unknown[]): T | null {
-    if (sql.includes("from attention_revoked_machines")) {
-      // Keyed by machine key alone: the legacy machine-signed routes have no
-      // account id, so revocation on ANY account blocks the key.
-      const [machineKey] = values;
-      const row = [...this.revokedMachines]
-        .filter((entry) => entry.machine_key === machineKey)
-        .sort((left, right) => right.revoked_at.localeCompare(left.revoked_at))[0];
-      return (row ? { revoked_at: row.revoked_at } : null) as T | null;
-    }
-    if (sql.includes("from machines")) {
-      const [machineKey] = values;
-      return (this.machines.find((row) => row.machine_key === machineKey) ?? null) as T | null;
-    }
-    if (sql.includes("from publish_suppression")) {
-      const [machineKey, suppressionKey] = values;
-      const row = this.suppressions.find(
-        (entry) => entry.machine_key === machineKey && entry.suppression_key === suppressionKey,
-      );
-      return (row ? { content_hash: row.content_hash } : null) as T | null;
-    }
-    if (sql.startsWith("insert into rate_counters") && sql.includes("returning count")) {
-      if (sql.includes("case when")) {
-        // Rate-limit path: atomic increment with inline window rollover; the
-        // WHERE guard makes an over-limit window a no-op (no write, no row).
-        const [bucket, nowSeconds, updatedAt, windowSeconds, limit] = values as [string, number, string, number, number];
-        const existing = this.rateCounters.get(bucket);
-        if (!existing || nowSeconds - existing.window_start >= windowSeconds) {
-          this.rateCounters.set(bucket, { window_start: nowSeconds, count: 1, updated_at: updatedAt });
-          return { count: 1 } as T;
-        }
-        if (existing.count < limit) {
-          existing.count += 1;
-          existing.updated_at = updatedAt;
-          return { count: existing.count } as T;
-        }
-        return null; // WHERE guard suppressed the update → rejected, no write
-      }
-      // Budget path: a batched add-and-read (no window rollover). The
-      // isolate flushes its pending request count as one increment.
-      const [bucket, windowStart, increment, updatedAt] = values as [string, number, number, string];
-      const existing = this.rateCounters.get(bucket);
-      if (!existing) {
-        this.rateCounters.set(bucket, { window_start: windowStart, count: increment, updated_at: updatedAt });
-        return { count: increment } as T;
-      }
-      existing.count += increment;
-      existing.updated_at = updatedAt;
-      return { count: existing.count } as T;
-    }
-    if (sql.includes("from rate_counters")) {
-      const [bucket] = values as string[];
-      const row = this.rateCounters.get(bucket);
-      return (row ? { window_start: row.window_start, count: row.count } : null) as T | null;
-    }
-    return null;
-  }
-
-  all<T>(sql: string, values: unknown[]): T[] {
-    if (sql.includes("from device_registrations")) {
-      const [machineKey] = values;
-      return this.devices
-        .filter((row) => row.machine_key === machineKey)
-        .map((row) => ({ ...row })) as T[];
-    }
-    if (sql.includes("from live_activity_tokens")) {
-      const [machineKey, activityId] = values;
-      return this.activityTokens
-        .filter(
-          (row) => row.machine_key === machineKey && row.activity_id === activityId,
-        )
-        .map((row) => ({ ...row })) as T[];
-    }
-    if (sql.includes("from publish_suppression") && sql.includes("suppression_key in (")) {
-      const [machineKey, ...keys] = values;
-      return this.suppressions
-        .filter((row) => row.machine_key === machineKey && keys.includes(row.suppression_key))
-        .map((row) => ({ suppression_key: row.suppression_key, content_hash: row.content_hash })) as T[];
-    }
-    return [];
-  }
-
-  run(sql: string, values: unknown[]): void {
-    if (sql.startsWith("insert into rate_counters")) {
-      const [bucket, windowStart, updatedAt] = values as [string, number, string];
-      const existing = this.rateCounters.get(bucket);
-      if (!existing) {
-        this.rateCounters.set(bucket, { window_start: windowStart, count: 1, updated_at: updatedAt });
-        return;
-      }
-      if (sql.includes("count = rate_counters.count + 1")) {
-        existing.count += 1;
-        existing.updated_at = updatedAt;
-      } else {
-        existing.window_start = windowStart;
-        existing.count = 1;
-        existing.updated_at = updatedAt;
-      }
-      return;
-    }
-    if (sql.startsWith("update rate_counters set count = count + 1")) {
-      const [updatedAt, bucket] = values as [string, string];
-      const existing = this.rateCounters.get(bucket);
-      if (existing) {
-        existing.count += 1;
-        existing.updated_at = updatedAt;
-      }
-      return;
-    }
-    if (sql.startsWith("delete from rate_counters")) {
-      return; // prune — not asserted in tests
-    }
-    if (sql.startsWith("insert into machines")) {
-      const [machineKey, secret, createdAt, lastSeenAt] = values as string[];
-      // Mirror `on conflict(machine_key) do nothing`: the primary key is unique.
-      if (this.machines.some((row) => row.machine_key === machineKey)) return;
-      this.machines.push({ machine_key: machineKey, secret, created_at: createdAt, last_seen_at: lastSeenAt });
-      return;
-    }
-    if (sql.startsWith("update machines set last_seen_at")) {
-      const [lastSeenAt, machineKey] = values as string[];
-      const machine = this.machines.find((row) => row.machine_key === machineKey);
-      if (machine) machine.last_seen_at = lastSeenAt;
-      return;
-    }
-    if (sql.includes("insert into device_registrations")) {
-      const [
-        machineKey,
-        deviceId,
-        apnsToken,
-        pushToStartToken,
-        bundleId,
-        apsEnvironment,
-        platform,
-        deviceName,
-        registeredAt,
-        updatedAt,
-        generation,
-        clearPushToStartToken,
-      ] =
-        values as Array<string | number | null>;
-      const existing = this.devices.find(
-        (row) => row.machine_key === machineKey && row.device_id === deviceId,
-      );
-      if (existing) {
-        existing.apns_token = (apnsToken as string | null) ?? existing.apns_token;
-        existing.push_to_start_token = clearPushToStartToken === 1
-          ? null
-          : (pushToStartToken as string | null) ?? existing.push_to_start_token;
-        existing.bundle_id = bundleId as string;
-        existing.aps_environment = apsEnvironment as string;
-        existing.platform = (platform as string | null) ?? existing.platform;
-        existing.device_name = (deviceName as string | null) ?? existing.device_name;
-        existing.updated_at = updatedAt as string;
-        existing.generation = generation as string;
-        return;
-      }
-      this.devices.push({
-        machine_key: machineKey as string,
-        device_id: deviceId as string,
-        apns_token: apnsToken as string | null,
-        push_to_start_token: pushToStartToken as string | null,
-        bundle_id: bundleId as string,
-        aps_environment: apsEnvironment as string,
-        platform: platform as string | null,
-        device_name: deviceName as string | null,
-        registered_at: registeredAt as string,
-        updated_at: updatedAt as string,
-        generation: generation as string,
-      });
-      return;
-    }
-    if (sql.startsWith("update device_registrations set apns_token = null")) {
-      const [, machineKey, deviceId] = values as string[];
-      const device = this.devices.find((row) => row.machine_key === machineKey && row.device_id === deviceId);
-      if (device) device.apns_token = null;
-      return;
-    }
-    if (sql.startsWith("update device_registrations set push_to_start_token = null")) {
-      const [, machineKey, deviceId] = values as string[];
-      const device = this.devices.find((row) => row.machine_key === machineKey && row.device_id === deviceId);
-      if (device) device.push_to_start_token = null;
-      return;
-    }
-    if (sql.startsWith("delete from device_registrations where machine_key = ? and device_id = ?")) {
-      const [machineKey, deviceId] = values as string[];
-      this.devices = this.devices.filter(
-        (row) => !(row.machine_key === machineKey && row.device_id === deviceId),
-      );
-      return;
-    }
-    if (sql.includes("insert into live_activity_tokens")) {
-      const [machineKey, deviceId, activityId, token, updatedAt] = values as string[];
-      const existing = this.activityTokens.find(
-        (row) => row.machine_key === machineKey && row.device_id === deviceId && row.activity_id === activityId,
-      );
-      if (existing) {
-        existing.token = token;
-        existing.updated_at = updatedAt;
-        return;
-      }
-      this.activityTokens.push({
-        machine_key: machineKey,
-        device_id: deviceId,
-        activity_id: activityId,
-        token,
-        updated_at: updatedAt,
-      });
-      return;
-    }
-    if (sql.startsWith("delete from live_activity_tokens where machine_key = ? and device_id = ? and activity_id = ?")) {
-      const [machineKey, deviceId, activityId] = values as string[];
-      this.activityTokens = this.activityTokens.filter(
-        (row) => !(row.machine_key === machineKey && row.device_id === deviceId && row.activity_id === activityId),
-      );
-      return;
-    }
-    if (sql.startsWith("delete from live_activity_tokens where machine_key = ? and device_id = ?")) {
-      const [machineKey, deviceId] = values as string[];
-      this.activityTokens = this.activityTokens.filter(
-        (row) => !(row.machine_key === machineKey && row.device_id === deviceId),
-      );
-      return;
-    }
-    if (sql.includes("insert into publish_suppression")) {
-      const [
-        machineKey,
-        suppressionKey,
-        contentHash,
-        publishedAt,
-        expectedMachineKey,
-        expectedDeviceId,
-        expectedGeneration,
-      ] = values as string[];
-      if (expectedMachineKey) {
-        const currentDevice = this.devices.find(
-          (row) =>
-            row.machine_key === expectedMachineKey
-            && row.device_id === expectedDeviceId,
-        );
-        if (!currentDevice || currentDevice.generation !== expectedGeneration) {
-          return;
-        }
-      }
-      const existing = this.suppressions.find(
-        (row) => row.machine_key === machineKey && row.suppression_key === suppressionKey,
-      );
-      if (existing) {
-        existing.content_hash = contentHash;
-        existing.published_at = publishedAt;
-        return;
-      }
-      this.suppressions.push({
-        machine_key: machineKey,
-        suppression_key: suppressionKey,
-        content_hash: contentHash,
-        published_at: publishedAt,
-      });
-      return;
-    }
-    if (
-      sql.startsWith("delete from publish_suppression")
-      && sql.includes("substr(suppression_key")
-    ) {
-      const [machineKey, prefixLength, prefix] = values as [string, number, string];
-      this.suppressions = this.suppressions.filter(
-        (row) =>
-          row.machine_key !== machineKey
-          || row.suppression_key.slice(0, prefixLength) !== prefix,
-      );
-      return;
-    }
-    // Retention deletes are exercised implicitly; the fake keeps them no-ops.
+  get rateCounters(): ReadonlyMap<string, RateCounter> {
+    return new Map(this.data.stored<RateCounter & { bucket: string }>("rate_counters").map(({ bucket, ...counter }) => [bucket, counter]));
   }
 }
 
@@ -386,7 +67,7 @@ async function generateTestP8(): Promise<string> {
   return `-----BEGIN PRIVATE KEY-----\n${body}\n-----END PRIVATE KEY-----`;
 }
 
-function makeEnv(db: FakeD1Database, apnsKey: string | undefined): PushRelayEnv {
+function makeEnv(db: RelayD1, apnsKey: string | undefined): PushRelayEnv {
   return {
     DB: db as unknown as D1Database,
     APNS_KEY: apnsKey,
@@ -428,7 +109,7 @@ function ipRequest(path: string, ip: string, init: RequestInit = {}): Request {
   });
 }
 
-async function claimMachine(db: FakeD1Database, env: PushRelayEnv): Promise<void> {
+async function claimMachine(db: RelayD1, env: PushRelayEnv): Promise<void> {
   const response = await handleRequest(
     new Request(`https://push.example/machines/${MACHINE_KEY}/claim`, {
       method: "POST",
@@ -440,11 +121,11 @@ async function claimMachine(db: FakeD1Database, env: PushRelayEnv): Promise<void
 }
 
 describe("push relay", () => {
-  let db: FakeD1Database;
+  let db: RelayD1;
   let apnsKey: string;
 
   beforeEach(async () => {
-    db = new FakeD1Database();
+    db = new RelayD1();
     apnsKey = P8_TEST_KEY || (await generateTestP8());
     resetApnsJwtCache();
     resetSpendGuardsForTests();
@@ -614,7 +295,7 @@ describe("push relay", () => {
     expect(signature).toBe("sha256=5c5c3a3081a0c6bec96c4191a88ab17b59382b902c6071672ea6d8daa30764f3"); // gitleaks:allow
   });
 
-  it("rolls back the fake D1 batch when a later statement fails", async () => {
+  it("rolls back a D1 batch when a later statement fails", async () => {
     db.failNextBatchAt(1);
     await expect(db.batch([
       db.prepare("insert into machines(machine_key, secret, created_at, last_seen_at) values (?, ?, ?, ?)")
@@ -1321,7 +1002,7 @@ describe("push relay", () => {
     };
     // Other isolates already spent today's budget.
     const today = new Date().toISOString().slice(0, 10);
-    db.rateCounters.set(`budget:${today}`, { window_start: 0, count: 100, updated_at: new Date().toISOString() });
+    db.insert("rate_counters", { bucket: `budget:${today}`, window_start: 0, count: 100, updated_at: new Date().toISOString() });
     const burst = await Promise.all(Array.from({ length: 20 }, (_, index) => handleRequest(
       ipRequest(`/machines/${"d".repeat(40)}/devices`, `7.7.7.${index}`, { method: "GET" }),
       env,
@@ -1336,23 +1017,12 @@ describe("push relay", () => {
   // retried through them; what still fails is a 503 the client retries, and a
   // real query error still surfaces as one.
   describe("when D1 fails", () => {
-    const failing = (pattern: string, failures: number, message: string) => {
-      const prepare = db.prepare.bind(db);
-      let left = failures;
-      vi.spyOn(db, "prepare").mockImplementation((sql: string) => {
-        const statement = prepare(sql);
-        if (sql.includes(pattern)) {
-          const first = statement.first.bind(statement);
-          statement.first = (async () => {
-            if (left > 0) {
-              left -= 1;
-              throw new Error(message, { cause: new Error(message.replace(/^D1_ERROR: /, "")) });
-            }
-            return first();
-          }) as typeof statement.first;
-        }
-        return statement;
+    const failing = (pattern: RegExp, failures: number, message: string) => {
+      const thrown = vi.fn(() => {
+        throw new Error(message, { cause: new Error(message.replace(/^D1_ERROR: /, "")) });
       });
+      db.beforeFirst(pattern, failures, thrown);
+      return thrown;
     };
     const settle = async (requests: Array<Promise<Response>>) => {
       const settled = Promise.all(requests.map((request) => request.then(
@@ -1368,16 +1038,17 @@ describe("push relay", () => {
     );
 
     it.each([
-      ["a read blip is retried", "from machines", 1, "D1_ERROR: internal error; reference = 0f3a9c", { status: 401, retryAfter: null }],
-      ["a reset outlasting the retries is a 503", "from machines", 99, "D1_ERROR: Internal error in D1 DB storage caused object to be reset; reference = r", { status: 503, retryAfter: "5" }],
-      ["an overloaded database outlasting the retries is a 503", "from machines", 99, "D1_ERROR: D1 DB is overloaded. Requests queued for too long.", { status: 503, retryAfter: "5" }],
-      ["a query error is not retried or hidden", "from machines", 1, "D1_ERROR: no such column: secret", { thrown: "D1_ERROR: no such column: secret" }],
+      ["a read blip is retried", /from machines/, 1, "D1_ERROR: internal error; reference = 0f3a9c", { status: 401, retryAfter: null }],
+      ["a reset outlasting the retries is a 503", /from machines/, 99, "D1_ERROR: Internal error in D1 DB storage caused object to be reset; reference = r", { status: 503, retryAfter: "5" }],
+      ["an overloaded database outlasting the retries is a 503", /from machines/, 99, "D1_ERROR: D1 DB is overloaded. Requests queued for too long.", { status: 503, retryAfter: "5" }],
+      ["a query error is not retried or hidden", /from machines/, 1, "D1_ERROR: no such column: secret", { thrown: "D1_ERROR: no such column: secret" }],
     ] as const)("%s", async (_label, pattern, failures, message, expected) => {
       vi.useFakeTimers();
       try {
-        failing(pattern, failures, message);
+        const thrown = failing(pattern, failures, message);
         // An unknown machine is a 401: the request ran to its real answer.
         expect(await settle([hit("6.6.6.1")])).toEqual([expected]);
+        expect(thrown).toHaveBeenCalled();
       } finally {
         vi.useRealTimers();
       }
@@ -1386,9 +1057,10 @@ describe("push relay", () => {
     it("keeps every request waiting on a budget reservation through a blip", async () => {
       vi.useFakeTimers();
       try {
-        failing("insert into rate_counters", 1, "D1_ERROR: Internal error in D1 DB storage caused object to be reset; reference = n");
+        const thrown = failing(/insert into rate_counters/, 1, "D1_ERROR: Internal error in D1 DB storage caused object to be reset; reference = n");
         const results = await settle(Array.from({ length: 5 }, (_, index) => hit(`6.6.7.${index}`)));
         expect(results).toEqual(Array.from({ length: 5 }, () => ({ status: 401, retryAfter: null })));
+        expect(thrown).toHaveBeenCalled();
       } finally {
         vi.useRealTimers();
       }
@@ -1404,23 +1076,10 @@ describe("push relay", () => {
         IP_RATE_LIMIT_PER_MIN: "1000",
       };
       // Yesterday finished over its cap on other isolates.
-      db.rateCounters.set("budget:2026-10-07", { window_start: 0, count: 50, updated_at: "2026-10-07T23:59:00.000Z" });
+      db.insert("rate_counters", { bucket: "budget:2026-10-07", window_start: 0, count: 50, updated_at: "2026-10-07T23:59:00.000Z" });
       let releaseLateFlush: () => void = () => {};
-      const lateFlush = new Promise<void>((resolve) => { releaseLateFlush = resolve; });
-      const prepare = db.prepare.bind(db);
-      let holdNextBudgetFlush = true;
-      vi.spyOn(db, "prepare").mockImplementation((sql: string) => {
-        const statement = prepare(sql);
-        if (holdNextBudgetFlush && sql.startsWith("insert into rate_counters")) {
-          holdNextBudgetFlush = false;
-          const first = statement.first.bind(statement);
-          statement.first = (async () => {
-            await lateFlush;
-            return first();
-          }) as typeof statement.first;
-        }
-        return statement;
-      });
+      const lateFlush = vi.fn(() => new Promise<void>((resolve) => { releaseLateFlush = resolve; }));
+      db.beforeFirst(/^insert into rate_counters/, 1, lateFlush);
       const hit = () => handleRequest(
         ipRequest(`/machines/${"d".repeat(40)}/devices`, "8.8.8.8", { method: "GET" }),
         env,
@@ -1430,6 +1089,7 @@ describe("push relay", () => {
       const lastOfYesterday = hit();
       vi.setSystemTime(new Date("2026-10-08T00:00:00.100Z"));
       expect((await hit()).status).not.toBe(429);
+      expect(lateFlush).toHaveBeenCalled();
       // Yesterday's flush resolves after today began, carrying yesterday's 51.
       releaseLateFlush();
       await lastOfYesterday;
@@ -1486,7 +1146,7 @@ describe("push relay", () => {
     // live_activity_tokens rows when it revokes, but nothing stops an older or
     // modified binary from re-creating them with values it still holds locally,
     // so every legacy write path is gated on the revocation too.
-    db.revokedMachines.push({
+    db.insert("attention_revoked_machines", {
       user_id: "account-a",
       machine_key: MACHINE_KEY,
       revoked_at: "2026-08-05T08:00:00.000Z",
@@ -1530,7 +1190,7 @@ describe("push relay", () => {
     // de-authorization path, so "revoked somewhere" is the safe read: the cost
     // of over-blocking is a re-pair, the cost of under-blocking is a stolen
     // machine still pushing to its former owner's phone.
-    db.revokedMachines.push({
+    db.insert("attention_revoked_machines", {
       user_id: "some-other-account",
       machine_key: MACHINE_KEY,
       revoked_at: "2026-08-05T08:00:00.000Z",

@@ -131,25 +131,6 @@
   }
 }
 
-html.dx-js .dxp-chat.is-in .dxp-line {
-  animation: dxp2-pop 0.6s var(--dx-ease) var(--d, 0s) both;
-}
-/* /ios: the scouts' notes land on the lock screen one after another as it comes on screen (--r from useArrive; phones and reduced motion show them all). */
-.dxp4-lock {
-  --r: 1;
-}
-.dxp4-note {
-  --u: clamp(0, calc((var(--r) - var(--t, 0)) * 6), 1);
-  opacity: var(--u);
-  transform: translate3d(0, calc((1 - var(--u)) * -18px), 0) scale(calc(0.95 + var(--u) * 0.05));
-}
-@media (prefers-reduced-motion: reduce) {
-  .dxp4-note {
-    opacity: 1;
-    transform: none;
-  }
-}
-
 /* /web: a light runs along each wire once the wires are drawn (no light under reduced motion). */
 .dxp4-pulse {
   opacity: clamp(0, calc((var(--w, 1) - 0.9) * 10), 1);

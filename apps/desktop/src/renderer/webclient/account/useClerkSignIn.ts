@@ -10,6 +10,7 @@ import {
   type ClerkSignUp,
 } from "./clerkFrontendApi";
 import { runClerkCaptcha, signUpNeedsCaptcha } from "./clerkCaptcha";
+import { expectedErrorKind } from "../../../shared/expectedError";
 import { captureError } from "../../../shared/sentry/capture";
 import { forgetWebGravityAttribution, webGravityMeasure } from "../preConnectAnalytics";
 import { IN_APP_BROWSER_GOOGLE_HINT, isEmbeddedInAppBrowser } from "./inAppBrowser";
@@ -23,7 +24,7 @@ import {
 
 /**
  * What ADE's own sign-in card needs to run a Clerk sign-in on its page.
- * Built by the web shell (`WebClientRoot`), for two callers:
+ * Built by the boot shell (`WebClientBoot`), for two callers:
  *  - ADE Web's signed-out page: `finish` starts ADE Web's OAuth sign-in, which
  *    Clerk completes at once because this page just made the session;
  *  - the page a desktop or CLI sign-in opens (`/sign-in?continue=…`): `finish`
@@ -361,6 +362,15 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
         sendXSignupConversion();
         return finishOAuth(created.createdSessionId);
       }
+      // OAuth providers (e.g. GitHub without public email, Apple) can return
+      // `missing_requirements` for `email_address`: hand off cleanly to Clerk's
+      // hosted page instead of dead-ending on an error (ADE-WEB-Y).
+      if (
+        created.status === "missing_requirements"
+        && (created.missingFields.includes("email_address") || created.unverifiedFields.includes("email_address"))
+      ) {
+        return handToHostedPage();
+      }
       reportSignUpIncomplete(created, "oauth");
       throw new ClerkApiError({
         code: "sign_up_incomplete",
@@ -405,6 +415,7 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
 
   useEffect(() => {
     let cancelled = false;
+    const abortController = new AbortController();
     finishedRef.current = false;
     void (async () => {
       try {
@@ -413,7 +424,10 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
           { href: landingUrl ?? window.location.href },
           landingUrl ? () => undefined : (url) => window.history.replaceState(null, "", url),
         );
-        const [env, initialClient] = await Promise.all([api.environment(), api.client()]);
+        const [env, initialClient] = await Promise.all([
+          api.environment(abortController.signal),
+          api.client(abortController.signal),
+        ]);
         if (cancelled) return;
         if (!env.emailCodeEnabled && env.socialStrategies.length === 0) {
           reportUnavailable("no_sign_in_methods");
@@ -532,9 +546,11 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
         setStep(session ? { kind: "choose", session } : { kind: "form" });
       } catch (cause) {
         if (cancelled) return;
-        // Cross-origin FAPI calls (`origin_invalid`) intentionally degrade to
-        // Clerk's hosted sign-in page without raising a Sentry issue.
-        if (!(cause instanceof ClerkApiError && cause.code === "origin_invalid")) {
+        // Cross-origin FAPI calls (`origin_invalid`) and transient network/timeout
+        // errors intentionally degrade to Clerk's hosted sign-in page without
+        // raising a Sentry issue (ADE-WEB-N).
+        const isExpectedNetwork = expectedErrorKind(cause) === "network";
+        if (!(cause instanceof ClerkApiError && cause.code === "origin_invalid") && !isExpectedNetwork) {
           reportUnavailable("load_failed", cause);
         }
         setStep({ kind: "unavailable" });
@@ -542,6 +558,7 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
     })();
     return () => {
       cancelled = true;
+      abortController.abort();
     };
   }, [api, finish, resumeOAuth, startClerkOAuth]);
 
@@ -599,6 +616,9 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
               utmCampaign: origin.attribution?.utm_campaign ?? null,
               promoCode: origin.promoCode?.() ?? null,
               anonId: origin.anonId ?? null,
+              // The same two values, under the same checks, as `signupMetadataParam`.
+              gravity: origin.gravity?.() ?? null,
+              gravityMeasure: webGravityMeasure(),
             },
           } : {}),
         }),

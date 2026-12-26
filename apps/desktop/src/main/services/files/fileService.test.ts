@@ -4,7 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
+import { decode as decodeJpeg } from "jpeg-js";
+import { PNG } from "pngjs";
 import * as git from "../git/git";
+import * as exchange from "../shared/replaceKeepingOriginal";
+import { createDiffService } from "../diffs/diffService";
 import { createFileService } from "./fileService";
 import { expectedErrorKind } from "../../../shared/expectedError";
 import { projectAttachmentsDir } from "../../../shared/chatAttachmentStagingFs";
@@ -12,9 +16,10 @@ import { gitGrepArgs } from "./fileSearchIndexService";
 
 function createLaneServiceStub(rootPath: string) {
   return {
+    getLaneBaseAndBranch: () => ({ worktreePath: rootPath }),
     resolveWorkspaceById: vi.fn(() => ({
       id: "workspace-1",
-      laneId: "lane-1",
+      laneId: "workspace-1",
       rootPath,
     })),
     getFilesWorkspaces: vi.fn(() => []),
@@ -100,6 +105,38 @@ describe("fileService", () => {
     }
   });
 
+  // Windows makes file links only with Developer Mode or admin rights.
+  it.skipIf(process.platform === "win32")("refuses a project link into DAEX's runtime folders, also for a diff", async () => {
+    const rootPath = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ade-file-service-data-link-")));
+    const service = createFileService({ laneService: createLaneServiceStub(rootPath) });
+    const diffs = createDiffService({ laneService: createLaneServiceStub(rootPath) });
+    try {
+      for (const folder of [".ade/secrets", ".ade/agent-configs", ".ade/cto", ".ade/skills", "app/.ade/secrets"]) {
+        fs.mkdirSync(path.join(rootPath, folder), { recursive: true });
+        fs.writeFileSync(path.join(rootPath, folder, "key"), "TOKEN");
+      }
+      fs.symlinkSync(path.join("app", ".ade", "secrets", "key"), path.join(rootPath, "inner"));
+      fs.writeFileSync(path.join(rootPath, ".ade", "ade.db.bak"), "TOKEN");
+      fs.symlinkSync(".ade", path.join(rootPath, ".daex"));
+      fs.symlinkSync(path.join(".ade", "secrets", "key"), path.join(rootPath, "notes"));
+      fs.symlinkSync(path.join(".ade", "secrets"), path.join(rootPath, "docs"));
+      fs.symlinkSync(path.join(".ade", "agent-configs"), path.join(rootPath, "conf"));
+      fs.symlinkSync(path.join(".ade", "ade.db.bak"), path.join(rootPath, "old"));
+      fs.symlinkSync(".ade", path.join(rootPath, "all"));
+      // The Files tab opens the first two by their own path, under both names of the folder, and a project shares its skills.
+      for (const file of [".ade/agent-configs/key", ".daex/agent-configs/key", "all/skills/key"]) {
+        expect((await service.readFile({ workspaceId: "workspace-1", path: file })).content).toBe("TOKEN");
+      }
+      for (const file of ["notes", "docs/key", "conf/key", "old", "all/cto/key", "inner"]) {
+        await expect(service.readFile({ workspaceId: "workspace-1", path: file }), file).rejects.toThrow("runtime paths");
+        await expect(diffs.getFileDiff({ laneId: "lane-1", filePath: file, mode: "unstaged" }), file).rejects.toThrow("runtime paths");
+      }
+    } finally {
+      service.dispose();
+      removeTestTree(rootPath);
+    }
+  });
+
   // A lane-sharing guest's read (`refuseIgnored`): never a file git ignores,
   // nothing under `.ade/`, and no link that resolves to either.
   it.each<[string, string, boolean]>([
@@ -165,6 +202,9 @@ describe("fileService", () => {
         });
       }
       const service = createFileService({ laneService: createLaneServiceStub(rootPath) });
+      // A cold listing starts git status in the background. Finish that read
+      // first so Git cannot still hold the working directory during cleanup.
+      await service.refreshGitDecorations({ workspaceId: "workspace-1", forceFresh: true });
       const page = await service.listTreeChildren({ workspaceId: "workspace-1", parentPath });
       expect(page.children.map((child) => child.name).sort()).toEqual([...tracked, "new.ts"].sort());
     } finally {
@@ -200,7 +240,41 @@ describe("fileService", () => {
       expect(quick.some((item) => item.path === ".env")).toBe(false);
       const unicodeQuick = await service.quickOpen({ workspaceId: "workspace-1", query: "秘密", refuseIgnored: true });
       expect(unicodeQuick.some((item) => item.path.includes("秘密"))).toBe(false);
+
+      // A browser diff save can reach this warm index with no watcher attached.
+      const findNewFile = () => service.quickOpen({ workspaceId: "workspace-1", query: "new-file" });
+      service.writeTextAtomic({ laneId: "workspace-1", relPath: "src/new-file.ts", text: "saved" });
+      expect((await findNewFile()).map((item) => item.path)).toEqual(["src/new-file.ts"]);
+      const ignoreFile = fs.existsSync(path.join(rootPath, ".GITIGNORE")) ? ".GITIGNORE" : ".gitignore";
+      service.writeTextAtomic({ laneId: "workspace-1", relPath: ignoreFile, text: ".env\nsecrets/\nsrc/new-file.ts\n" });
+      expect(await findNewFile()).toEqual([]);
     } finally {
+      removeTestTree(rootPath);
+    }
+  });
+
+  it("does not search through a directory link after a save warmed the name index", async () => {
+    const rootPath = fs.mkdtempSync(path.join(os.tmpdir(), "ade-file-search-"));
+    const service = createFileService({ laneService: createLaneServiceStub(rootPath) });
+    const search = async () => (await service.searchText({
+      workspaceId: "workspace-1", query: "search sample", includeIgnored: true,
+    })).map((match) => match.path).sort();
+    try {
+      // Keep Git discovery inside this non-repository even with a custom TMPDIR.
+      vi.stubEnv("GIT_CEILING_DIRECTORIES", fs.realpathSync(path.dirname(rootPath)));
+      const source = path.join(rootPath, "source");
+      const alias = path.join(rootPath, "alias");
+      fs.mkdirSync(source);
+      fs.writeFileSync(path.join(source, "note.txt"), "search sample");
+      expect(await search()).toEqual(["source/note.txt"]);
+      service.writeTextAtomic({ laneId: "workspace-1", relPath: "alias/note.txt", text: "search sample" });
+      expect(await search()).toEqual(["alias/note.txt", "source/note.txt"]);
+      fs.renameSync(alias, path.join(rootPath, "saved"));
+      fs.symlinkSync(source, alias, "junction");
+      expect(await search()).toEqual(["source/note.txt"]);
+    } finally {
+      vi.unstubAllEnvs();
+      service.dispose();
       removeTestTree(rootPath);
     }
   });
@@ -247,8 +321,66 @@ describe("fileService", () => {
     }
   });
 
+  it("sends a screenshot over the picture limit as a JPEG of the same size, only when asked and never to a guest", async () => {
+    const laneRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ade-file-service-screenshot-")));
+    const service = createFileService({ laneService: createLaneServiceStub(laneRoot) });
+    try {
+      const png = new PNG({ width: 1500, height: 1000 });
+      for (let at = 0; at < png.data.length; at += 4) png.data.set([(at >> 9) & 255, (at >> 14) & 255, 90, 255], at);
+      const bytes = PNG.sync.write(png, { deflateLevel: 0 });
+      expect(bytes.byteLength).toBeGreaterThan(2_500_000);
+      fs.writeFileSync(path.join(laneRoot, "shot.png"), bytes);
+      const read = (more: Record<string, unknown>) => service.readFile({ workspaceId: "workspace-1", path: "shot.png", maxImageBytes: 2_500_000, ...more });
+
+      const copy = await read({ compressPngForInline: true });
+      expect(copy).toMatchObject({ mimeType: "image/jpeg", size: bytes.byteLength, jpegCopyOf: { mimeType: "image/png", width: 1500, height: 1000 } });
+      const shown = decodeJpeg(Buffer.from(copy.content, "base64"), { useTArray: true });
+      expect([shown.width, shown.height]).toEqual([1500, 1000]);
+      for (const refused of [{}, { compressPngForInline: true, refuseIgnored: true }]) {
+        expect(await read(refused)).toMatchObject({ content: "" });
+      }
+      expect(fs.readFileSync(path.join(laneRoot, "shot.png")).equals(bytes)).toBe(true);
+    } finally {
+      removeTestTree(laneRoot);
+    }
+  });
+
+  it("marks non-UTF-8 text with how it was decoded, and refuses a text save over UTF-16", async () => {
+    const rootPath = fs.mkdtempSync(path.join(os.tmpdir(), "ade-file-service-decoding-"));
+    const service = createFileService({ laneService: createLaneServiceStub(rootPath) });
+    try {
+      const write = (name: string, bytes: Buffer) => {
+        fs.writeFileSync(path.join(rootPath, name), bytes);
+        return service.readFile({ workspaceId: "workspace-1", path: name });
+      };
+      // Windows PowerShell 5.1 `>` output: UTF-16LE with a byte-order mark.
+      const utf16 = await write("out.txt", Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("café\r\n", "utf16le")]));
+      expect(utf16).toMatchObject({ isBinary: false, previewKind: "text", textDecoding: "utf-16le" });
+      expect(utf16.content).toBe("café\r\n");
+      // A client that does not know `textDecoding` (an earlier DAEX build)
+      // sees editable text: its save must not rewrite the file as UTF-8.
+      const save = (args: { text: string; encoding?: "base64" }) => service.writeWorkspaceText({ workspaceId: "workspace-1", path: "out.txt", ...args });
+      expect(() => save({ text: "café\r\n" })).toThrow(/UTF-16/);
+      expect(fs.readFileSync(path.join(rootPath, "out.txt")).subarray(0, 2)).toEqual(Buffer.from([0xff, 0xfe]));
+      save({ text: Buffer.from("café\r\n", "utf8").toString("base64"), encoding: "base64" });
+      expect(fs.readFileSync(path.join(rootPath, "out.txt"), "utf8")).toBe("café\r\n");
+      // A Windows-1252 CSV: its accented letters must not become U+FFFD.
+      const legacy = await write("calls.csv", Buffer.from([0x6e, 0x61, 0x6d, 0x65, 0x0a, 0x63, 0x61, 0x66, 0xe9, 0x0a]));
+      expect(legacy).toMatchObject({ content: "name\ncafé\n", textDecoding: "windows-1252" });
+      const plain = await write("plain.csv", Buffer.from("name\ncafé\n", "utf8"));
+      expect(plain).toMatchObject({ content: "name\ncafé\n", isPartial: false });
+      expect(plain.textDecoding).toBeUndefined();
+      expect(plain.modifiedAtMs).toBe(fs.statSync(path.join(rootPath, "plain.csv")).mtimeMs);
+    } finally {
+      removeTestTree(rootPath);
+    }
+  });
+
   it("writes workspace text atomically for any resolved workspace and reports real failures", async () => {
     const rootPath = fs.mkdtempSync(path.join(os.tmpdir(), "ade-file-service-write-"));
+    vi.spyOn(os, "tmpdir").mockReturnValue(rootPath);
+    const home = path.join(rootPath, "host");
+    vi.stubEnv("ADE_HOME", home);
     const laneService = createLaneServiceStub(rootPath);
     const service = createFileService({ laneService });
 
@@ -259,6 +391,83 @@ describe("fileService", () => {
       // Immediate save path: no trust step, no read-only gate, atomic replace.
       service.writeWorkspaceText({ workspaceId: "workspace-1", path: "docs/notes.md", text: "# new\n" });
       expect(fs.readFileSync(path.join(rootPath, "docs", "notes.md"), "utf8")).toBe("# new\n");
+
+      // The computer may have changed the file since the reconnecting editor
+      // read it. Same-length changes and deletions must survive a stale retry.
+      const retry = (expectedText: string, text: string) => service.writeWorkspaceText({
+        workspaceId: "workspace-1", path: "docs/notes.md", retry: { expectedText, text },
+      });
+      // A timed-out request can reach the host after its recovery read.
+      const file = { workspaceId: "workspace-1", path: "docs/notes.md" };
+      const editorSave = { id: "one-editor-save", sequence: 2 };
+      await service.readFile({ ...file, editorSave });
+      expect((await service.readFile({ ...file, editorSave })).content).toBe("# new\n");
+      // Even a conflict that never reaches a retry write must block a late request.
+      expect(() => service.writeWorkspaceText({
+        ...file, editorSave: { ...editorSave, sequence: 1 }, text: "late",
+      })).toThrow(/newer save/);
+      const notes = path.join(rootPath, "docs", "notes.md");
+      // The fence belongs to this file, even when two requests share an id.
+      const sibling = { ...file, path: "other.md" };
+      service.writeWorkspaceText({ ...sibling, text: "unrelated", editorSave: { ...editorSave, sequence: 1 } });
+      expect(fs.readFileSync(path.join(rootPath, sibling.path), "utf8")).toBe("unrelated");
+
+      // Another editor can still have the old file open after the swap.
+      const writer = fs.openSync(notes, "r+");
+      try {
+        retry("# new\n", "é\r\n");
+        fs.writeSync(writer, "late edit");
+        expect(fs.fstatSync(writer).nlink).toBeGreaterThan(0);
+      } finally {
+        fs.closeSync(writer);
+      }
+      expect(fs.readFileSync(notes, "utf8")).toBe("é\r\n");
+      // Write to the actual file immediately before the OS exchange. A final
+      // check followed by a blind rename would silently lose this writer.
+      const replace = exchange.replaceKeepingOriginal;
+      const competingWrite = vi.spyOn(exchange, "replaceKeepingOriginal").mockImplementationOnce((target, staged) => {
+        fs.writeFileSync(target, "è\r\n");
+        return replace(target, staged);
+      });
+      try {
+        expect(() => retry("é\r\n", "stale")).toThrow(/changed on disk/);
+      } finally {
+        competingWrite.mockRestore();
+      }
+      expect(() => retry("é\r\n", "stale")).toThrow(/changed on disk/);
+      expect(fs.readFileSync(notes, "utf8")).toBe("è\r\n");
+      fs.unlinkSync(notes);
+      expect(() => retry("", "stale")).toThrow();
+      expect(fs.readdirSync(path.dirname(notes))).toEqual([]);
+      fs.writeFileSync(notes, "è\r\n");
+
+      // Simulate a host dying with the new bytes visible and the competing
+      // edit still awaiting verification. Even a fresh service must stop.
+      const interrupted = vi.spyOn(exchange, "replaceKeepingOriginal").mockImplementationOnce((target, staged) => {
+        fs.writeFileSync(target, "competing");
+        replace(target, staged);
+        throw new Error("host stopped");
+      });
+      const restarted = createFileService({ laneService: createLaneServiceStub(rootPath) });
+      try {
+        expect(() => retry("è\r\n", "new")).toThrow(/interrupted/);
+        expect(fs.readFileSync(notes, "utf8")).toBe("new");
+        const markers = path.join(home, "save-recovery");
+        const [marker] = fs.readdirSync(markers);
+        const retained = fs.readFileSync(path.join(markers, marker!), "utf8");
+        if (process.platform !== "win32") expect(fs.statSync(markers).mode & 0o077).toBe(0);
+        expect(fs.readdirSync(retained).some((name) =>
+          fs.readFileSync(path.join(retained, name), "utf8") === "competing",
+        )).toBe(true);
+        expect(() => restarted.writeWorkspaceText({
+          ...file, editorSave: { ...editorSave, sequence: 1 }, text: "late",
+        })).toThrow(/interrupted/);
+        await expect(restarted.readFile({ ...file, editorSave })).rejects.toThrow(/interrupted/);
+      } finally {
+        interrupted.mockRestore();
+        restarted.dispose();
+      }
+      fs.unlinkSync(notes);
 
       // A replace is a new inode: an edited script keeps its executable bit
       // and a .env keeps its owner-only bits. A new file keeps the default.
@@ -314,6 +523,7 @@ describe("fileService", () => {
         }
       }
     } finally {
+      vi.unstubAllEnvs();
       removeTestTree(rootPath);
     }
   });

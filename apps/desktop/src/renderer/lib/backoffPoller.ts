@@ -11,7 +11,7 @@ export type BackoffPollerOptions = {
   read: () => Promise<boolean>;
 };
 
-export type BackoffPoller = {
+type BackoffPoller = {
   /** Begins polling. `immediate` reads now instead of after the base delay. */
   start(options?: { immediate?: boolean }): void;
   /** Stops polling and forgets the backoff. */

@@ -50,14 +50,49 @@ daex usage limits --all-machines --text
   punctuation, then whole words; only a unique match counts;
   `selectAccountMachine`). A flag quoted together with its value is refused.
 - The project there is `--project` (`--machine-project` where `--project` is
-  taken), else this repo's checkout by normalized origin. `--personal` targets
+  taken): a project id, name or path there, an account project id, `owner/name`,
+  or a GitHub or DAEX repository address. Else this repo's checkout by normalized origin. `--personal` targets
   projectless chats. This shell's lane is never sent.
 - An offline machine fails at once with its last-seen time; nothing queues.
   `--all-machines` reports each failing machine as a row.
+- `--all-machines` reads every clone of this repo on each machine, never a Git
+  worktree registered beside it (`repositoryCheckouts` in `cliAllMachines.ts`),
+  a session id once per machine. A second clone's rows name its folder.
+  `projects.list` says of each folder `exists: true` or `false` (deleted), or
+  `folderState`: `driveMissing` (its drive is not plugged in) or `unknown` (its
+  disk does not answer now; with `exists: true` it did before). A clone that may
+  be there is read in place of a deleted or `driveMissing` one. A clone here whose
+  disk does not answer, and a `driveMissing` folder the command is for (by id, by
+  path, or the one the shell stands in), are a row that says so, and the clones
+  that can be read are listed beside it. The CLI looks at neither folder itself,
+  nor at the shell's own folder when the command names another project: a blocked
+  read there also keeps the process from ending. An id is never read as a folder;
+  an `owner/name` is only inside a project here whose disk answers, by the brain's
+  word (`selectorFolder`).
+- `--all-machines` with `--project-root <project id|owner/name>` (or
+  `--machine-project`) reads that project's folders here too, never the current
+  folder's (`localSide`). With no folder of it here, only the other machines are
+  read, and stderr says so. A project id of this computer means nothing on another
+  one: a machine that sent no project list is asked by the repository's address.
+- `--machine` without `--machine-project` goes to one folder there: the
+  repository's main one, else the one a person opened last. A folder whose drive
+  is not plugged in goes after every one that may be there; a slow disk keeps its
+  place (`pickLiveCheckout`, which the desktop's copies follow too).
+- A Git worktree registered as a project is used only when a command names it by
+  its own id, path or name. When a machine has the repository only as a worktree,
+  the command is refused with the worktree's path and id, and `--clone` makes a
+  real copy there.
+  `--project-root <project id|owner/name>` on this computer follows the same
+  rule, and a worktree is never published as the account's copy.
 - `--machine` works on `chat`, `lanes`, `groups`, `shell`, `terminal`,
   `projects`, `usage`, `drafts`, `apple`, `expo`, `android`, `asc`, `link`,
   `screen`, `app-control`, `files push|pull`, `providers status` and `secrets
-  list|copy` (and aliases); other commands refuse it. `daex doctor --machine
+  list|copy` (and aliases); other commands refuse it. Individual per-lane DAEX
+  Cloud VMs are refused as `--machine` targets for remote work borrowing; pass
+  `--machine cloud [--os linux|mac] [--size ...]` (or `daex devices use
+  app@cloud|screen@cloud|android@cloud`) to offload tools to a private per-chat
+  DAEX Cloud runner while the agent stays where it is (from a DAEX Cloud
+  computer, only the other OS). `daex doctor --machine
   <name>` reads that machine's health from here (one machine, read-only).
 - `groups … --machine` (and `chat group --machine`): a group named without an
   id takes the id that machine already has for the name, else this machine's
@@ -90,7 +125,9 @@ survive between runs. A new copy waits up to 20 s, else answers
 - **Background.** The shell is archived as soon as it starts, so no list there
   shows it; its owner chat still reads and stops it. Put all steps in one call.
 - **Git moves code.** The CLI sends the commit, its remote branch and the patch
-  (≤16 MiB). A commit not on origin is refused ("Push it first").
+  (≤16 MiB). A commit not on origin is refused with the
+  push command to run: a first `daex apple device-create --machine` needs it
+  too, because the new device belongs to the copy.
 - **Never lose work there.** Unpushed commits or uncommitted edits made in the
   copy refuse a sync and name the files. `--code as-is` runs in the copy as it
   is; `--code fresh` resets anyway (old names `--no-sync`, `--discard`).
@@ -122,7 +159,9 @@ survive between runs. A new copy waits up to 20 s, else answers
 - **`--no-code`** (old `--scratch`) runs in an empty folder under
   `<ADE_HOME>/remote-work/scratch/`, removed when the shell ends. It never
   holds the chat's work copy, so a long one (a keep-awake loop, a log follow)
-  does not refuse the chat's screen, Apple or App Control calls there.
+  does not refuse the chat's screen, Apple or App Control calls there. The
+  command comes after `--`, or as one line with `-c`, which that machine's own
+  shell reads.
 - **Screenshots come back.** `daex screen screenshot --out <path> --machine`
   and `daex apple screenshot --out` take the shot there and copy it to
   `<path>` here.
@@ -134,11 +173,23 @@ survive between runs. A new copy waits up to 20 s, else answers
   asks the chat's machine; silence never deletes. Copies holding unpushed work
   survive the soft cleanups; copies in use or whose device is in use are kept.
   An unreadable `copies.json` stops every change.
+- **Cleanup by id.** `daex shell clean remote-work-<id> [--machine <name>]` (or
+  `daex lanes delete remote-work-<id>`) deletes another chat's copy, in every
+  project there (`remoteWorkCopyDelete.ts`). With `--machine` the brain here finds
+  the chat by the id saved with it, lets that chat, a chat above it or the person
+  through, and forwards the owner's own `release_remote_work_copy`. Without it,
+  the machine that holds the copy decides (`delete_remote_work_copy`): the
+  person, or a chat there above the owner (the one that started it, or one above
+  that, in any project open there). Answer: `{ released, removed,
+  kept? }`; each `kept` copy has its reason (unpushed work without `--force`, a
+  command still running) and the CLI exits 1.
 - **The simulator.** `daex apple … --machine <name>` with no `--lane` uses the
-  copy as its lane (`remoteWorkLaneIdFor`), preferring one of the user's own free
-  simulators; a device DAEX made is held while the copy exists.
+  copy as its lane (`remoteWorkLaneIdFor`) and makes a new simulator for it,
+  held while the copy exists. It never takes one that is there already: a
+  simulator another project's lane attached has no mark on it.
 - **Where it shows.** The chat's brain records each forwarded shell and
-  simulator call in memory (`noteRemoteWork`); the chat's row and header show
+  simulator call and saves it with the chat (`noteRemoteWork`), so a restart
+  keeps it; the chat's row and header show
   that machine's mark ([tool-use marks](../terminals-and-sessions/ui-surfaces.md#tool-use-marks)),
   whose menu lists the commands and Stop. Settings › Your computers lists copies
   (`remote_work.list`, `remote_work.delete`).
@@ -272,6 +323,17 @@ actions and anything machine-wide. The account pairing is the trust boundary.
   replay (`isReplaySafeAdeAction`) runs again while the machine comes back,
   for about a minute (a cloud computer restarting for a disk grow takes about
   15 s), then answers or fails with the last error.
+- **A cloud computer that sleeps under a call** (`throughSleep`). Its connection
+  looks open for a while. So before a call that may start it goes out on a
+  connection quiet for 2 s, one ping must come back in 3 s (`answersNow`; 15 s
+  with other calls under way on it). If
+  not, the connection is dropped, a sleeping computer is started, and the call
+  goes once. A refusal with `computer_sleeping` comes before anything runs, so
+  the call is tried again: for 45 s while the computer only does not answer,
+  after a refusal for a minute (a Mac: 5). The command says so. What went out
+  and got no answer may have run and is never sent again, except a child's
+  report (the parent keeps one per turn). A plain read and `--no-wake` start
+  nothing.
 - **Identity.** Each request carries a `remoteCaller` claim; the target binds it
   to the authenticated paired device as `remote:<device>:<chat>`
   (`foreignCallerSessionId`). A local process claiming `ade-agent-remote` without

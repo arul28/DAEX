@@ -5,10 +5,7 @@
  */
 
 import type { AgentChatCodexPlugin, AgentChatCodexPluginOrigin } from "./types/chat";
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
+import { isRecord } from "./guards";
 
 function stringField(value: unknown): string | null {
   if (typeof value !== "string") return null;

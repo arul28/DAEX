@@ -32,9 +32,15 @@ const minifyBundle = !devMainReadyMarker && process.env.ADE_BUILD_MINIFY !== "0"
 const inProcessProjectRuntime = Boolean(devMainReadyMarker) || process.env.ADE_BUILD_IN_PROCESS_RUNTIME === "1";
 
 export default defineConfig({
+  // Only for `--watch`. None of these holds a source of the bundle, and a
+  // build, a test run or a packaging step that writes there would rebuild main
+  // and restart the running app.
+  ignoreWatch: ["dist", "native", "resources", "release", "coverage", ".vite"].flatMap((dir) => [dir, `${dir}/**`]),
   entry: {
     "main/bootShim": "src/main/bootShimEntry.ts",
     "main/main": "src/main/main.ts",
+    // The boot shim of a `dev:desktop --harness` build loads it by path. Built only there, so no package has it.
+    ...(devMainReadyMarker && !releaseBuild ? { "main/harnessIsolation": "src/main/harnessIsolation.ts" } : {}),
     "main/cursorSdkWorker": "src/main/services/chat/cursorSdkWorker.ts",
     "main/droidSdkWorker": "src/main/services/chat/droidSdkWorker.ts",
     "main/copilotSdkWorker": "src/main/services/chat/copilotSdkWorker.ts",
@@ -50,6 +56,7 @@ export default defineConfig({
     "main/packagedRuntimeSmoke": "src/main/packagedRuntimeSmoke.ts",
     "preload/preload": "src/preload/preload.ts",
     "preload/browserMedia": "src/preload/browserMedia.ts",
+    "preload/liveVideoEncoder": "src/preload/liveVideoEncoder.ts",
     "preload/startupRecovery": "src/preload/startupRecoveryPreload.ts",
     "preload/originMigrate": "src/preload/originMigratePreload.ts"
   },
@@ -109,5 +116,7 @@ export default defineConfig({
     __ADE_POSTHOG_HOST__: JSON.stringify(process.env.ADE_POSTHOG_HOST?.trim() ?? ""),
     __ADE_RELEASE_BUILD__: JSON.stringify(releaseBuild),
     __ADE_IN_PROCESS_PROJECT_RUNTIME__: JSON.stringify(inProcessProjectRuntime),
+    // `dev:desktop --harness`: the dev launcher's build only, so every other bundle drops its code.
+    __ADE_DEV_HARNESS__: JSON.stringify(Boolean(devMainReadyMarker) && !releaseBuild),
   },
 });

@@ -12,8 +12,6 @@ import {
   SETTINGS_ENTRIES,
   SETTINGS_TABS,
   isAdeCloudSettingEntry,
-  findSettingsEntries,
-  scoreSettingsEntry,
   settingsEntryById,
   type SettingEntry,
   type SettingWebScope,
@@ -24,6 +22,7 @@ import { adeCloudEnabled } from "../../state/cloudAccess";
 import { isMacPlatform } from "../../lib/platform";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { BRAND } from "../../../shared/brand";
+import { searchSettings } from "../../../shared/settingsSearch";
 
 export * from "../../../shared/settingsManifest";
 
@@ -181,19 +180,9 @@ export function settingsGroupsForTab(tab: SettingsTabId): string[] {
   return seen;
 }
 
-/** Matching reachable entries across every tab, best match first. */
-export function searchSettingsEntries(query: string): SettingEntry[] {
-  const q = query.trim();
-  if (!q) return [];
-  const phrase = availableSettingsEntries()
-    .map((entry) => ({ entry, score: scoreSettingsEntry(entry, q) }))
-    .filter((row): row is { entry: SettingEntry; score: number } => row.score !== null)
-    .sort((left, right) => left.score - right.score)
-    .map((row) => row.entry);
-  // People type words, not our titles: "names for branches" finds Branch names.
-  if (phrase.length > 0 && !/\s/.test(q)) return phrase;
-  const found = new Set(phrase);
-  return [...phrase, ...findSettingsEntries(q, 20, (entry) => !isSettingAvailable(entry)).filter((entry) => !found.has(entry))];
+/** Matching reachable entries across every tab, best match first. The sidebar and Cmd-K (with `everyWord`) both use it. */
+export function searchSettingsEntries(query: string, options: { limit?: number; everyWord?: boolean } = {}): SettingEntry[] {
+  return searchSettings(query, { ...options, excluded: (entry) => !isSettingAvailable(entry) });
 }
 
 /**

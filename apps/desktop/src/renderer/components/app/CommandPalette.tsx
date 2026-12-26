@@ -39,16 +39,20 @@ import type {
   TerminalSessionSummary,
   WorktreeParentRef,
 } from "../../../shared/types";
-import type { SearchResultItem } from "../../../shared/types/search";
-import { parseDeeplink } from "../../../shared/deeplinks";
+import { SEARCH_DOC_KINDS, type SearchResultItem } from "../../../shared/types/search";
+import { isAdeAvailable } from "../../lib/adeAvailability";
+import { PaletteTabRow } from "./PaletteTabRow";
+import { canOpenTabInNewWindow, useOpenTabSearch, type OpenTabRow } from "./useOpenTabSearch";
+import { navigateToAppTarget } from "../../lib/openExternal";
+import { landHostedSearchResult } from "./searchResultNavigation";
+import { belongsToCopy, paletteSearchScope, searchHitKey } from "./paletteSearchScope";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import { extractError } from "../../lib/format";
-import { linearIssueRef } from "../../../shared/issueRefs";
-import { openIssueInSheet } from "../../lib/issueNavigation";
 import { isChatToolType } from "../../lib/sessions";
 import { goalOpAllowed } from "../../../shared/chatGoals";
 import { chatProfileFor } from "../../../shared/providerCapabilities";
 import { chatToolProvider } from "../../../shared/sessionSpawnNesting";
+import { isBotsScopePin } from "../../../shared/botScreen";
 import { restartAgentSession, setChatGoal as setChatGoalFromPalette } from "../terminals/sessionLifecycleActions";
 import {
   appendWorkSearchFilter,
@@ -62,11 +66,11 @@ import {
   type SessionFilingBucket,
 } from "../../lib/terminalAttention";
 import { nextSnoozeDeadlineMs } from "../../lib/sessionSnooze";
+import { isEffectiveLeadSession, useOptimisticLeadMembershipVersion } from "../leads/leadApi";
 import {
   ENTITY_SECTION_PREVIEW,
   SearchResultRow,
   ShowMoreRow,
-  relativeFilePathForResult,
   useUniversalSearch,
   type UniversalSearchHit,
 } from "./commandPaletteSearch";
@@ -137,7 +141,6 @@ import { openNewChatPageEditor } from "../projectDashboard/openPageEditor";
 import { cn } from "../ui/cn";
 import { Z_LAYERS } from "../ui/zLayers";
 import { DIALOG_SCRIM_STYLE } from "../ui/dialog/Dialog";
-import { setPendingSessionAnchor } from "../terminals/pendingSessionAnchors";
 import {
   CHAT_FIND_PALETTE_GROUP,
   useChatFindPaletteCommand,
@@ -146,9 +149,10 @@ import { readStoredPrsRoute } from "../prs/prsRouteState";
 import { lanePrTagRoutePath, type LaneTabPrTag } from "../lanes/lanePageModel";
 import { focusShownLanesFilter } from "../../lib/lanesFilterFocus";
 import { useCommandPaletteLanePr } from "./commandPaletteLanePr";
+import { musicPaletteCommands } from "../music/musicPaletteCommands";
 import { writeStoredProjectRoute } from "./projectRouteStorage";
 import { AddProjectWays } from "../projects/AddProjectWays";
-import { askToPublishToGitHub, copyOpenedFolderTo, holdCopiesUntilPublished, localOriginOf, type CopyPlace } from "../projects/accountProjectCopies";
+import { type CopyPlace } from "../projects/accountProjectCopies";
 import { AddProjectForm, openProjectCopy } from "../projects/AddProjectForm";
 import type { CopyOpenTarget } from "../projects/projectCopies";
 import { CreateProjectForm } from "../projects/CreateProjectForm";
@@ -161,16 +165,20 @@ import {
   availableSettingsEntries,
   availableSettingsTabs,
   clearWebMachineBindingResolver,
+  searchSettingsEntries,
   setWebMachineBindingResolver,
   settingsEntryPath,
   settingsTabLabel,
 } from "../settings/settingsManifest";
 import { useAdeCloudEnabled } from "../../state/cloudAccess";
+import { useUpstreamReaches } from "../../state/cloudAccountStore";
+import { useMachinesWithoutUpstream } from "../../state/upstreamLanes";
 import { useTabCopyPin } from "../../state/repositoryScope";
 import { isImeComposing } from "../../lib/imeComposition";
 import { InlineErrorNotice } from "../ui/notice";
 import { BRAND } from "../../../shared/brand";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
+import { UPSTREAM_ROUTE } from "../../../shared/upstreamRoutes";
 import { brandSearchQueries } from "../../../shared/brandSearch";
 
 export type CommandPaletteIntent =
@@ -224,6 +232,8 @@ function lanePrCommand(
   };
 }
 
+const SETTING_COMMAND_PREFIX = "setting-";
+
 /** Hand-written hints for settings whose "tab · group" caption says too little. */
 const SETTING_ENTRY_HINTS: Record<string, string> = {
   "appearance.chat-font-size": "Change how large chat messages appear",
@@ -271,31 +281,67 @@ const PALETTE_SNOOZE_TICK_MAX_DELAY_MS = 10 * 60 * 1000;
 /** Stable empty array so the "no sessions yet" case never re-memoizes the index. */
 const EMPTY_SESSIONS: TerminalSessionSummary[] = [];
 
-/**
- * Anchor a session's content at the hit a search result's deep link names: the
- * message (chat, event seq) or scrollback byte (terminal, offset). The surface
- * consumes the anchor when it next mounts.
- */
-function anchorSessionHit(sessionId: string, deepLink: string | null | undefined): void {
-  const linkTarget = deepLink ? parseDeeplink(deepLink) : null;
-  if (linkTarget?.ok && linkTarget.target.kind === "session") {
-    setPendingSessionAnchor(sessionId, {
-      event: linkTarget.target.event,
-      offset: linkTarget.target.offset,
-    });
-  }
-}
-
 const NO_COMMANDS: Command[] = [];
 
 export function CommandPalette({
   open,
   onOpenChange,
   intent = "default",
+  repoUrl,
 }: {
   open: boolean;
   onOpenChange: (v: boolean) => void;
   intent?: CommandPaletteIntent;
+  /** The repository that the "project-clone" intent starts with. */
+  repoUrl?: string;
+}) {
+  // The palette lists settings, so it has to agree with the settings page about
+  // which ones exist. On web that depends on whether a project tab is bound —
+  // the manifest reads it back through this resolver even while closed.
+  const hasProjectBinding = useAppStore((s) => s.projectBinding != null);
+  const machineBoundRef = useRef(hasProjectBinding);
+  machineBoundRef.current = hasProjectBinding;
+  const resolverRef = useRef<() => boolean>();
+  if (!resolverRef.current) resolverRef.current = () => machineBoundRef.current;
+  setWebMachineBindingResolver(resolverRef.current);
+  useEffect(() => {
+    const installed = resolverRef.current!;
+    return () => clearWebMachineBindingResolver(installed);
+  }, []);
+
+  // Keep the heavy palette body (store subscriptions, thread index, facet sorts)
+  // unmounted while closed; remain mounted only while open or playing its exit
+  // transition, then tear down on `onExitComplete`.
+  const [mounted, setMounted] = useState(open);
+  if (open && !mounted) setMounted(true);
+  const handleExitComplete = useCallback(() => {
+    setMounted(false);
+  }, []);
+
+  if (!open && !mounted) return null;
+  return (
+    <CommandPaletteBody
+      open={open}
+      onOpenChange={onOpenChange}
+      intent={intent}
+      repoUrl={repoUrl}
+      onExitComplete={handleExitComplete}
+    />
+  );
+}
+
+function CommandPaletteBody({
+  open,
+  onOpenChange,
+  intent = "default",
+  repoUrl,
+  onExitComplete,
+}: {
+  open: boolean;
+  onOpenChange: (v: boolean) => void;
+  intent?: CommandPaletteIntent;
+  repoUrl?: string;
+  onExitComplete: () => void;
 }) {
   const location = useLocation();
   const navigate = useNavigate();
@@ -314,24 +360,6 @@ export function CommandPalette({
   const setWorkViewState = useAppStore((s) => s.setWorkViewState);
   const switchProjectToPath = useAppStore((s) => s.switchProjectToPath);
   const switchRemoteProject = useAppStore((s) => s.switchRemoteProject);
-  // The palette lists settings, so it has to agree with the settings page about
-  // which ones exist. On web that depends on whether a project tab is bound —
-  // the manifest reads it back through this resolver.
-  // Installed during render because `isSettingAvailable` is consulted mid-render
-  // (nav, search, the palette) and an effect would install it a render too late.
-  // The effect exists only to take it back down on unmount, and only if it is
-  // still ours — the module global outlives this component otherwise.
-  const machineBoundRef = useRef(false);
-  machineBoundRef.current = projectBinding != null;
-  // One stable function identity for this component's whole life, so the
-  // unmount cleanup can tell its own resolver from the other surface's.
-  const resolverRef = useRef<() => boolean>();
-  if (!resolverRef.current) resolverRef.current = () => machineBoundRef.current;
-  setWebMachineBindingResolver(resolverRef.current);
-  useEffect(() => {
-    const installed = resolverRef.current!;
-    return () => clearWebMachineBindingResolver(installed);
-  }, []);
   const hasActiveProject = Boolean(project?.rootPath);
 
   // Thread results are read straight out of the Work tab's per-project session
@@ -387,9 +415,9 @@ export function CommandPalette({
   // also *starts* the cross-machine sync and fires a `project.listRecent` on
   // mount, and the palette is mounted for the whole session. Whatever the Work
   // tab's sync has populated is what we search.
-  const foreignMachines = useRootAppStore(
+  const foreignMachines = useMachinesWithoutUpstream(useRootAppStore(
     (s) => s.crossMachineLanesByMachineId,
-  );
+  ));
   /**
    * Which machine owns the tab's own sessions and lanes. Remote-bound tabs make
    * that another Mac, and without saying so those threads look local: unmarked
@@ -407,6 +435,7 @@ export function CommandPalette({
   const [actionOutcome, setActionOutcome] =
     useState<ProjectActionOutcome | null>(null);
   const [q, setQ] = useState("");
+  const searchInput = useRef<HTMLInputElement>(null);
   const [filterMenuKey, setFilterMenuKey] = useState<WorkFilterMenuKey | null>(
     null,
   );
@@ -457,7 +486,6 @@ export function CommandPalette({
     };
   }, [boundRuntimeName, boundTargetId, projectBinding, remoteSnapshot]);
   const listRef = useRef<HTMLUListElement>(null);
-  const normalFlatCountRef = useRef(0);
   const browseRequestRef = useRef(0);
   const detailRequestRef = useRef(0);
   // Tracks the location whose path is currently loaded into `browseInput`, so
@@ -488,7 +516,7 @@ export function CommandPalette({
   // a disabled "Offline" chip, so it never silently drops off the list.
   const addProjectPlaces = useMemo(
     () => [
-      { key: LOCAL_PLACE_KEY, name: LOCAL_PROJECT_LOCATION.name, isLocal: true },
+      ...(isWebClientMode() ? [] : [{ key: LOCAL_PLACE_KEY, name: LOCAL_PROJECT_LOCATION.name, isLocal: true }]),
       ...remoteLocations.map((location) => ({
         key: location.kind === "remote" ? location.targetId : LOCAL_PLACE_KEY,
         name: location.name,
@@ -739,8 +767,12 @@ export function CommandPalette({
     // desktop and Android reads below: a closed palette shows no tools, and
     // keying on the tab alone read the simulator status on every switch.
     if (!open || !tabCopyPin) return undefined;
+    if (isBotsScopePin(tabCopyPin)) {
+      setSupportsIosSimulator(false);
+      return undefined;
+    }
     let cancelled = false;
-    void window.ade?.iosSimulator?.getStatus(tabCopyPin)?.then((status) => {
+    void window.ade?.iosSimulator?.getStatus(tabCopyPin, { known: true })?.then((status) => {
       if (!cancelled && typeof status.supported === "boolean") {
         setSupportsIosSimulator(status.supported);
       }
@@ -772,6 +804,7 @@ export function CommandPalette({
   );
 
   const cloudEnabled = useAdeCloudEnabled();
+  const upstreamReaches = useUpstreamReaches(open);
   const commands: Command[] = useMemo(() => {
     // The palette is mounted for the life of the window; while it is closed
     // nothing reads the list, so a lane or selection change does not rebuild it.
@@ -796,8 +829,8 @@ export function CommandPalette({
       // Clones onto this machine, and the web client has no clone surface for it.
       ...(isWebClientMode() ? [] : [{
         id: "project-clone",
-        title: "Add from GitHub",
-        hint: "Pick a repository, then the computers for a copy",
+        title: "Open project from GitHub",
+        hint: "Pick a repository or paste a GitHub URL",
         group: "Projects",
         closeOnRun: false,
         run: startProjectClone,
@@ -868,6 +901,18 @@ export function CommandPalette({
         group: "Navigation",
         run: () => navigate("/bots?new=1"),
       },
+      ...(upstreamReaches
+        ? [
+            {
+              id: "go-upstream",
+              title: `Go to ${BRAND.UPSTREAM_NAME}`,
+              hint: "Work on open source issues with your own AI plan",
+              keywords: ["upstream", "open source", "oss", "donate", "issues", "contribute"],
+              group: "Navigation" as const,
+              run: () => navigate(UPSTREAM_ROUTE),
+            },
+          ]
+        : []),
       {
         id: "go-cto",
         title: "Go to CTO",
@@ -893,6 +938,7 @@ export function CommandPalette({
         group: "Navigation",
         run: () => navigate("/history"),
       },
+      ...musicPaletteCommands(),
       // Automations is the one tab the web client hides outright: the host
       // registers no `automations.*` action, so its page is a coming-soon
       // screen there. Offering a command that leads to it would be the palette
@@ -931,15 +977,12 @@ export function CommandPalette({
       // auto-rebase toggle rather than only commits that mention rebasing.
       // Each lands on its own card via the manifest's anchor.
       ...availableSettingsEntries().map((entry) => ({
-        id: `setting-${entry.id}`,
+        id: `${SETTING_COMMAND_PREFIX}${entry.id}`,
         title: entry.label,
         hint:
           SETTING_ENTRY_HINTS[entry.id] ??
           `${settingsTabLabel(entry.tab)} · ${entry.group}`,
         group: "Settings",
-        // Keywords never render; they widen what the palette's own filter
-        // matches on, so "crash" reaches "Send a report to ADE".
-        keywords: entry.keywords,
         run: () => navigate(settingsEntryPath(entry)),
       })),
       // One entry per Work tool, plus the picker. Generated from the tools
@@ -967,7 +1010,7 @@ export function CommandPalette({
       {
         id: "action-new-chat",
         title: selectedLane
-          ? `Start a new chat in ${selectedLane.name}`
+          ? `Start a new chat in ${laneDisplayName(selectedLane)}`
           : "Start a new chat",
         hint: selectedLane
           ? "Create a chat in the selected lane"
@@ -1189,16 +1232,41 @@ export function CommandPalette({
     startProjectClone,
     startProjectCreate,
     startProjectRemote,
+    upstreamReaches,
     workToolContext,
   ]);
 
-  const parsedWorkQuery = useMemo(() => parseWorkSearchQuery(q), [q]);
+  const scope = useMemo(() => paletteSearchScope(q), [q]);
+  const parsedWorkQuery = useMemo(() => parseWorkSearchQuery(scope.query), [scope.query]);
+  const indexFilters = /(?:^|\s)(?:since|session):/i.test(scope.query);
+  const filteredSearch = !!scope.projectFilter || indexFilters || parsedWorkQuery.filterTokens.length > 0 || parsedWorkQuery.tracked != null;
+  const searchWork = !scope.commandsOnly && !scope.tabsOnly;
+  const openTabs = useOpenTabSearch(open && mode === "default", parsedWorkQuery.terms.join(" "));
+  const visibleTabs = useMemo(() => {
+    if (scope.commandsOnly || (filteredSearch && !scope.tabsOnly)) return [];
+    if (scope.tabsOnly) return openTabs.rows;
+    const needle = scope.query.toLowerCase();
+    const score = (row: OpenTabRow) => {
+      const label = row.label.toLowerCase();
+      return (label === needle ? 10 : label.startsWith(needle) ? 4 : 0) + (row.current ? -2 : row.windowId == null ? 1 : 0);
+    };
+    return [...openTabs.rows].sort((a, b) => score(b) - score(a)).slice(0, 4);
+  }, [filteredSearch, openTabs.rows, scope]);
 
   const filtered = useMemo(() => {
+    if (scope.tabsOnly || (filteredSearch && !scope.commandsOnly)) return NO_COMMANDS;
     if (parsedWorkQuery.terms.length === 0) return commands;
-    return commands.filter((command) => {
+    // Settings use the Settings search, so both find the same card, best first.
+    const settingRank = new Map(searchSettingsEntries(parsedWorkQuery.terms.join(" "), { everyWord: true })
+      .map((entry, rank) => [`${SETTING_COMMAND_PREFIX}${entry.id}`, rank]));
+    const settings = commands
+      .filter((command) => settingRank.has(command.id))
+      .sort((left, right) => settingRank.get(left.id)! - settingRank.get(right.id)!);
+    const others = commands.filter((command) => {
+      if (command.id.startsWith(SETTING_COMMAND_PREFIX)) return false;
       const searchable = [
         command.title,
+        command.group,
         command.hint ?? "",
         ...(command.keywords ?? []),
       ]
@@ -1207,14 +1275,15 @@ export function CommandPalette({
       // The word "ade" also matches as "daex": people still type the old name.
       return parsedWorkQuery.terms.every((term) => brandSearchQueries(term).some((variant) => searchable.includes(variant)));
     });
-  }, [commands, parsedWorkQuery.terms]);
+    return [...others, ...settings];
+  }, [commands, filteredSearch, parsedWorkQuery.terms, scope.commandsOnly, scope.tabsOnly]);
 
   const isFocusedChat = Boolean(
     activeSessionTarget && isChatToolType(activeSessionTarget.toolType),
   );
   const suggestedCommands = usePaletteSuggestions({
     open,
-    defaultMode: mode === "default",
+    defaultMode: mode === "default" && searchWork && !filteredSearch,
     q,
     commands,
     filtered,
@@ -1227,8 +1296,6 @@ export function CommandPalette({
     focusedChatId: activeSessionTarget?.id,
     runtimePinKey,
     runtimePinRef,
-    normalFlatCountRef,
-    setSelectedIdx,
   });
 
   const grouped = useMemo(() => {
@@ -1266,13 +1333,12 @@ export function CommandPalette({
   const {
     command: chatFindCommand,
     keepFocusOnCloseRef,
-    handOffChatFind,
-  } = useChatFindPaletteCommand({ open, inDefaultMode: mode === "default", words: chatFindWords });
+  } = useChatFindPaletteCommand({ open, inDefaultMode: mode === "default" && searchWork && !filteredSearch, words: chatFindWords });
   const canEntitySearch =
     open &&
     mode === "default" &&
-    hasActiveProject &&
-    parsedWorkQuery.backendQueries.some((candidate) => candidate.length > 0);
+    searchWork &&
+    (!!scope.projectFilter || parsedWorkQuery.backendQueries.some((candidate) => candidate.length > 0));
 
   // Built once per session/lane list, not per keystroke — the palette can be
   // opened against hundreds of sessions and the lowercasing is the expensive
@@ -1305,16 +1371,17 @@ export function CommandPalette({
     const timer = window.setTimeout(() => setFilingEpoch((value) => value + 1), delay);
     return () => window.clearTimeout(timer);
   }, [filingEpoch, mode, open, threadSessionsForFiling]);
-  const effectiveFilingBuckets = useMemo<ReadonlyMap<string, SessionFilingBucket>>(
-    () => effectiveSessionFilingBuckets(threadSessionsForFiling, filingNowMs),
-    [filingNowMs, threadSessionsForFiling],
-  );
+  const optimisticLeadMembershipVersion = useOptimisticLeadMembershipVersion();
+  const effectiveFilingBuckets = useMemo<ReadonlyMap<string, SessionFilingBucket>>(() => {
+    void optimisticLeadMembershipVersion;
+    return effectiveSessionFilingBuckets(threadSessionsForFiling, filingNowMs, isEffectiveLeadSession);
+  }, [filingNowMs, optimisticLeadMembershipVersion, threadSessionsForFiling]);
   const threadMatches = useMemo(
     () =>
-      open && mode === "default"
-        ? rankThreads(threadIndex, trimmedQuery, effectiveFilingBuckets)
+      open && mode === "default" && searchWork && !indexFilters && !scope.projectFilter
+        ? rankThreads(threadIndex, scope.query, effectiveFilingBuckets)
         : [],
-    [effectiveFilingBuckets, mode, open, threadIndex, trimmedQuery],
+    [effectiveFilingBuckets, indexFilters, mode, open, scope, searchWork, threadIndex],
   );
 
   const workFacetOptions = useMemo<
@@ -1324,7 +1391,7 @@ export function CommandPalette({
       lane: new Set(),
       provider: new Set(),
       status: new Set(),
-      type: new Set(),
+      type: new Set(SEARCH_DOC_KINDS),
       machine: new Set(),
     };
     for (const entry of threadIndex) {
@@ -1332,9 +1399,6 @@ export function CommandPalette({
       if (entry.provider) values.provider.add(entry.provider);
       const filingBucket = effectiveFilingBuckets.get(entry.session.id);
       if (filingBucket) values.status.add(filingBucket);
-      values.type.add(
-        isChatToolType(entry.session.toolType) ? "chat" : "terminal",
-      );
       if (entry.machineName) values.machine.add(entry.machineName);
     }
     const options: Record<WorkSearchFilterKey, string[]> = {
@@ -1352,23 +1416,26 @@ export function CommandPalette({
 
   const {
     loading: searchLoading,
+    partial: searchPartial,
+    truncated: searchTruncated,
     sessionResults,
     sections: entitySections,
     flatEntities,
     expandedKinds,
     toggleExpandKind,
-  } = useUniversalSearch(q, canEntitySearch, open && hasActiveProject);
+  } = useUniversalSearch(scope.query || (scope.projectFilter ? "kind:project" : ""), canEntitySearch, open && mode === "default", scope.projectFilter, visibleTabs);
 
   const workResults = useMemo(
     () =>
       buildWorkResults({
         parsedWorkQuery,
+        projectBinding,
         sessionResults,
         threadIndex,
         threadMatches,
         effectiveFilingBuckets,
       }),
-    [effectiveFilingBuckets, parsedWorkQuery, sessionResults, threadIndex, threadMatches],
+    [effectiveFilingBuckets, parsedWorkQuery, projectBinding, sessionResults, threadIndex, threadMatches],
   );
 
   const visibleWorkResults = useMemo(
@@ -1379,15 +1446,21 @@ export function CommandPalette({
   // `buildPaletteSections` is the ONE statement of palette order: the rendered
   // nodes and the flat keyboard index are both produced by walking the array it
   // returns, so ↓↓↵ always runs the row you are looking at.
-  const commandsLead = commandsLeadPaletteResults(
-    q,
+  const commandsLead = scope.commandsOnly || commandsLeadPaletteResults(
+    scope.query,
     filtered.map((command) => command.title),
   );
   const chatFindOffered = chatFindCommand != null;
+  const entitiesLead = filteredSearch || /^#\d+/.test(scope.query) || entitySections.some(
+    (section) => section.rows[0]?.title.toLowerCase() === scope.query.toLowerCase(),
+  );
   const paletteSections = useMemo(
     () =>
       buildPaletteSections({
         suggestedCount: suggestedCommands.length,
+        tabCount: visibleTabs.length,
+        searching: !!trimmedQuery,
+        entitiesLead,
         commandsLead,
         threadCount: visibleWorkResults.length,
         commandCount: filtered.length,
@@ -1396,6 +1469,9 @@ export function CommandPalette({
       }),
     [
       chatFindOffered,
+      visibleTabs.length,
+      trimmedQuery,
+      entitiesLead,
       commandsLead,
       filtered.length,
       flatEntities.length,
@@ -1404,7 +1480,34 @@ export function CommandPalette({
     ],
   );
   const totalFlat = paletteSectionsTotal(paletteSections);
-  normalFlatCountRef.current = totalFlat - suggestedCommands.length;
+  // Restore by destination, never by ordinal. New windows, indexed results
+  // and suggestions can all arrive after the first arrow press.
+  const rowKeys = useMemo(() => walkPaletteSections(paletteSections, ({ key, count }) => {
+    if (!count) return [];
+    switch (key) {
+      case "tabs": return visibleTabs.map((row) => `tab:${row.key}`);
+      case "chatFind": return ["find"];
+      case "suggested": return suggestedCommands.map((cmd) => `suggest:${cmd.id}`);
+      case "commands": return renderedCommands.map((cmd) => `command:${cmd.id}`);
+      case "threads": return visibleWorkResults.map((result) => result.type === "thread"
+        ? `thread:${result.match.entry.machineId}:${result.match.entry.session.id}`
+        : `result:${searchHitKey(result.item)}`);
+      case "entities": return flatEntities.map((entity) => entity.type === "result" ? `result:${searchHitKey(entity.item)}` : `more:${entity.kind}`);
+    }
+  }).flat(), [flatEntities, paletteSections, renderedCommands, suggestedCommands, visibleTabs, visibleWorkResults]);
+  const previousRows = useRef({ q, rowKeys });
+  useLayoutEffect(() => {
+    const previous = previousRows.current;
+    previousRows.current = { q, rowKeys };
+    if (previous.q !== q || !open) {
+      selection.reset();
+    } else if (selection.picked()) {
+      const key = previous.rowKeys[selection.get()];
+      const next = key ? rowKeys.indexOf(key) : -1;
+      if (next >= 0) selection.set(next);
+      else selection.reset();
+    }
+  }, [open, q, rowKeys, selection]);
 
   const browseRows = useMemo<BrowseRow[]>(() => {
     if (!browseResult) return [];
@@ -1569,18 +1672,6 @@ export function CommandPalette({
   ]);
 
   useEffect(() => {
-    if (mode !== "default") return;
-    const selectedIdx = selection.get();
-    if (totalFlat === 0) {
-      if (selectedIdx !== 0) setSelectedIdx(0);
-      return;
-    }
-    if (selectedIdx >= totalFlat) {
-      setSelectedIdx(Math.max(0, totalFlat - 1));
-    }
-  }, [mode, selection, setSelectedIdx, totalFlat]);
-
-  useEffect(() => {
     if (!open || mode !== "project-browse") {
       return;
     }
@@ -1727,6 +1818,7 @@ export function CommandPalette({
       token: ReturnType<typeof parseWorkSearchQuery>["filterTokens"][number],
     ) => {
       setQ((current) => removeWorkSearchFilterToken(current, token));
+      searchInput.current?.focus();
       setSelectedIdx(0);
     },
     [],
@@ -1734,8 +1826,11 @@ export function CommandPalette({
 
   const addWorkFilter = useCallback(
     (key: WorkSearchFilterKey, value: string) => {
-      setQ((current) => appendWorkSearchFilter(current, key, value));
+      setQ((current) => key === "type"
+        ? `${current.trim()} kind:${value}`.trim()
+        : appendWorkSearchFilter(current, key, value));
       setFilterMenuKey(null);
+      searchInput.current?.focus();
       setSelectedIdx(0);
     },
     [],
@@ -1799,139 +1894,65 @@ export function CommandPalette({
     [navigate, onOpenChange],
   );
 
-  /** A thread row; one that matched on a message opens at that message, with find ready. */
+  const activateTab = useCallback(async (row: OpenTabRow, newWindow = false) => {
+    if (await openTabs.activate(row, newWindow)) onOpenChange(false);
+  }, [onOpenChange, openTabs.activate]);
+
+  const activateResult = useCallback(
+    async (hit: UniversalSearchHit, newWindow = false) => {
+      const { sourcePin, ...item } = hit;
+      const pin = sourcePin ?? tabCopyPin;
+      const openResult = window.ade.app.openSearchResult;
+      if (pin && isAdeAvailable(openResult)) {
+        if (item.kind === "chat") keepFocusOnCloseRef.current = true;
+        onOpenChange(false);
+        const landed = await openResult!({ item, pin, newWindow, query: chatFindWords }).catch(() => false);
+        if (landed) return;
+      } else if (pin && belongsToCopy(hit, pin)) {
+        onOpenChange(false);
+        const landed = await landHostedSearchResult({ item, pin, query: chatFindWords }, (target) => {
+          navigateToAppTarget(target);
+        }).catch(() => false);
+        if (landed) return;
+      }
+      showToast({
+        tone: "error", title: "Couldn’t open that result",
+        message: "The project or computer may no longer be available.",
+        report: { surface: "command_palette_search", headline: "Couldn’t open that result" },
+      });
+    },
+    [chatFindWords, keepFocusOnCloseRef, onOpenChange, tabCopyPin],
+  );
+
   const activateThreadResult = useCallback(
-    (entry: ThreadIndexEntry, contentHit: SearchResultItem | null) => {
-      if (contentHit?.kind === "chat" && contentHit.sessionId === entry.session.id && !entry.binding) {
-        anchorSessionHit(entry.session.id, contentHit.deepLink);
-        handOffChatFind(entry.session.id);
+    (entry: ThreadIndexEntry, contentHit: SearchResultItem | null, newWindow = false) => {
+      if (contentHit) return void activateResult(contentHit, newWindow);
+      const pin = entry.binding ?? tabCopyPin;
+      if ((newWindow || (entry.binding && entry.machineOnline)) && pin && isAdeAvailable(window.ade.app.openSearchResult)) {
+        const { session } = entry;
+        const kind = isChatToolType(session.toolType) ? "chat" : "terminal";
+        return void activateResult({
+          kind, id: `${kind}:${session.id}:meta`, title: session.title, sessionId: session.id,
+          laneId: session.laneId, laneName: entry.laneName, sourcePin: pin,
+          snippet: "", matchRanges: [], deepLink: "", updatedAt: session.startedAt,
+        }, newWindow);
       }
       activateThread(entry);
     },
-    [activateThread, handOffChatFind],
-  );
-
-  const activateResult = useCallback(
-    (item: UniversalSearchHit) => {
-      switch (item.kind) {
-        case "chat":
-        case "terminal": {
-          const sessionId = item.sessionId;
-          if (!sessionId) break;
-          // Message/chunk hits carry an anchor in their deep link (event seq
-          // for chat, byte offset for terminal scrollback) — hand it off so
-          // the session's content surface positions to the hit.
-          anchorSessionHit(sessionId, item.deepLink);
-          // The jump above lands on the hit; the find bar then walks the rest.
-          if (item.kind === "chat") handOffChatFind(sessionId);
-          // The Work tab stays mounted (keep-alive), so its select-session
-          // listener focuses the target; the navigate switches the visible tab.
-          window.dispatchEvent(
-            new CustomEvent("ade:work:select-session", {
-              detail: { sessionId, laneId: item.laneId ?? undefined },
-            }),
-          );
-          navigate(
-            `/work?sessionId=${encodeURIComponent(sessionId)}${
-              item.laneId ? `&laneId=${encodeURIComponent(item.laneId)}` : ""
-            }`,
-          );
-          break;
-        }
-        case "lane": {
-          if (item.laneId) {
-            navigate(
-              `/lanes?laneId=${encodeURIComponent(item.laneId)}&focus=single`,
-            );
-          } else {
-            navigate("/lanes");
-          }
-          break;
-        }
-        case "pr": {
-          const prId = item.id.startsWith("pr:") ? item.id.slice(3) : item.id;
-          navigate(`/prs?prId=${encodeURIComponent(prId)}`);
-          break;
-        }
-        case "commit": {
-          const parsed = item.deepLink ? parseDeeplink(item.deepLink) : null;
-          const target =
-            parsed?.ok && parsed.target.kind === "commit"
-              ? parsed.target
-              : null;
-          const laneId = target?.laneId ?? item.laneId ?? null;
-          if (laneId && target?.sha) {
-            navigate(
-              `/lanes?laneId=${encodeURIComponent(laneId)}&focus=single&commitSha=${encodeURIComponent(target.sha)}`,
-            );
-          } else if (item.laneId) {
-            navigate(
-              `/lanes?laneId=${encodeURIComponent(item.laneId)}&focus=single`,
-            );
-          } else {
-            navigate("/lanes");
-          }
-          break;
-        }
-        case "branch": {
-          if (item.laneId) {
-            navigate(
-              `/lanes?laneId=${encodeURIComponent(item.laneId)}&focus=single`,
-            );
-          } else {
-            navigate("/lanes");
-          }
-          break;
-        }
-        case "file": {
-          // Route through Files navigation state (never local-only externalPath)
-          // so files open reliably on both local and remote-bound project tabs,
-          // carrying the responding machine's pin when the hit came from another computer.
-          const relative = relativeFilePathForResult(item);
-          if (relative) {
-            navigate("/files", {
-              state: {
-                openFilePath: relative.path,
-                ...(item.laneId ? { laneId: item.laneId } : { preferPrimary: true }),
-                ...(item.sourcePin ? { filesPin: item.sourcePin } : {}),
-                ...(relative.line && relative.line > 0 ? { startLine: relative.line } : {}),
-              },
-            });
-          } else {
-            navigate("/files");
-          }
-          break;
-        }
-        case "linear": {
-          const identifier = item.id.startsWith("linear:")
-            ? item.id.slice(7)
-            : item.id;
-          const ref = identifier ? linearIssueRef(identifier) : null;
-          if (ref) {
-            openIssueInSheet({ ref, source: "palette" });
-          } else {
-            navigate("/lanes");
-          }
-          break;
-        }
-        case "artifact": {
-          navigate("/history");
-          break;
-        }
-        default:
-          break;
-      }
-      onOpenChange(false);
-    },
-    [handOffChatFind, lanes, navigate, onOpenChange, project?.rootPath],
+    [activateResult, activateThread, tabCopyPin],
   );
 
   const activateFlat = useCallback(
-    (index: number) => {
+    (index: number, newWindow = false) => {
       // Same walk the renderer does, so the offset resolved here is the offset
       // that produced the row on screen.
       const hit = paletteSectionAt(paletteSections, index);
       if (!hit) return;
+      if (hit.section.key === "tabs") {
+        const tab = visibleTabs[hit.offset];
+        if (tab) void activateTab(tab, newWindow);
+        return;
+      }
       if (hit.section.key === "suggested") {
         const command = suggestedCommands[hit.offset];
         if (command) runCommand(command);
@@ -1944,8 +1965,8 @@ export function CommandPalette({
       if (hit.section.key === "threads") {
         const result = visibleWorkResults[hit.offset];
         if (!result) return;
-        if (result.type === "thread") activateThreadResult(result.match.entry, result.contentHit);
-        else activateResult(result.item);
+        if (result.type === "thread") activateThreadResult(result.match.entry, result.contentHit, newWindow);
+        else void activateResult(result.item, newWindow);
         return;
       }
       if (hit.section.key === "commands") {
@@ -1955,11 +1976,13 @@ export function CommandPalette({
       }
       const entity = flatEntities[hit.offset];
       if (!entity) return;
-      if (entity.type === "result") activateResult(entity.item);
+      if (entity.type === "result") void activateResult(entity.item, newWindow);
       else toggleExpandKind(entity.kind);
     },
     [
       activateResult,
+      activateTab,
+      visibleTabs,
       activateThreadResult,
       chatFindCommand,
       flatEntities,
@@ -1991,26 +2014,20 @@ export function CommandPalette({
       try {
         // One tab per repo: the machine is a dimension of the tab, not a second
         // tab, so opening a project on another machine just rebinds this one.
-        // Kept until the open succeeds: a failed open can be tried again with the same copies.
-        const copyTo = folderCopiesRef.current;
-        let origin: string | null = null;
         if (activeRemoteTargetId) {
           const remoteProject = await window.ade.remoteRuntime.addProject(
             activeRemoteTargetId,
             nextTarget,
           );
-          origin = remoteProject.gitOriginUrl;
           await switchRemoteProject(
             activeRemoteTargetId,
             remoteProject.projectId,
           );
         } else {
           await switchProjectToPath(nextTarget);
-          if (copyTo.length > 0) origin = await localOriginOf(nextTarget);
         }
         folderCopiesRef.current = [];
         onOpenChange(false);
-        if (copyTo.length > 0) copyOpenedFolderTo(copyTo, origin, browseMachineName, nextTarget);
       } catch (error) {
         setBrowseError(extractError(error));
       } finally {
@@ -2057,21 +2074,21 @@ export function CommandPalette({
       if (event.key === "ArrowDown") {
         if (totalFlat === 0) return;
         event.preventDefault();
-        setSelectedIdx((prev) => (prev + 1) % totalFlat);
+        selection.pick((prev) => (prev + 1) % totalFlat);
         return;
       }
       if (event.key === "ArrowUp") {
         if (totalFlat === 0) return;
         event.preventDefault();
-        setSelectedIdx((prev) => (prev - 1 + totalFlat) % totalFlat);
+        selection.pick((prev) => (prev - 1 + totalFlat) % totalFlat);
         return;
       }
       if (event.key === "Enter") {
         event.preventDefault();
-        activateFlat(selection.get());
+        if (!event.repeat) activateFlat(selection.get(), event.metaKey || event.ctrlKey);
       }
     },
-    [activateFlat, selection, setSelectedIdx, totalFlat],
+    [activateFlat, selection, totalFlat],
   );
 
   const handleBrowseKeyDown = useCallback(
@@ -2202,7 +2219,8 @@ export function CommandPalette({
     mode === "project-clone" ||
     mode === "project-remote" ||
     mode === "project-success";
-  const isWideAddFlow = mode === "project-add" || mode === "project-clone" || mode === "project-remote";
+  const isLauncher = mode === "project-add" || mode === "project-create";
+  const isWideAddFlow = mode === "project-clone" || mode === "project-remote";
   // Percentages, not vh/vw: the hosted client scales the UI with `body { zoom }`
   // (`webclient/adapter/misc.ts`), and viewport units ignore that zoom while
   // everything they size gets painted `zoom`x larger. At 110% a `86vh` cap is
@@ -2215,7 +2233,7 @@ export function CommandPalette({
     ? "h-[620px] max-h-[86%]"
     : isAddFlow
       ? "max-h-[92%]"
-      : "max-h-[400px]";
+      : "max-h-[min(72%,620px)]";
   const widthClass = isBrowsing
     ? "w-[1080px]"
     : isWideAddFlow
@@ -2223,22 +2241,31 @@ export function CommandPalette({
       : isAddFlow
         ? "w-[640px]"
         : "w-[680px]";
-  const positionClass = isBrowsing
-    ? "fixed inset-0 z-[130] m-auto"
-    : isAddFlow
-      ? "fixed inset-0 z-[130] m-auto h-fit"
-      : "fixed left-1/2 top-[12%] z-[130] -translate-x-1/2";
+  const positionClass = isLauncher
+    ? "fixed inset-x-0 mx-auto ade-project-launcher"
+    : isBrowsing
+      ? "fixed inset-0 m-auto"
+      : isAddFlow
+        ? "fixed inset-0 m-auto h-fit"
+        : "fixed left-1/2 top-[12%] -translate-x-1/2";
   const inputPlaceholder = isBrowsing
     ? activeRemoteTargetId
       ? `Browse ${browseMachineName} by path…`
       : "Paste a path, type to filter, or drop a folder anywhere…"
-    : "Search commands, projects, and threads…";
+    : scope.commandsOnly ? "Search commands…"
+    : scope.tabsOnly ? "Search open tabs…"
+    : `Search ${BRAND.NAME} across projects or type > for commands…`;
 
   const openCreatedOrClonedProject = useCallback(
     async (
-      result: { rootPath: string; displayName: string; projectId?: string },
+      result: { rootPath: string; displayName: string; projectId?: string; alreadyOpened?: boolean },
       location: ProjectLocation,
     ) => {
+      if (result.alreadyOpened) {
+        navigate("/work");
+        onOpenChange(false);
+        return;
+      }
       writeStoredProjectRoute(
         location.kind === "remote" && result.projectId
           ? `remote:${location.targetId}:${result.projectId}`
@@ -2246,10 +2273,21 @@ export function CommandPalette({
         "/work",
       );
       try {
-        if (location.kind === "remote" && result.projectId) {
-          await switchRemoteProject(location.targetId, result.projectId);
+        const currentBinding = useAppStore.getState().projectBinding;
+        const alreadyOpen = location.kind === "remote" && result.projectId
+          ? currentBinding?.kind === "remote"
+            && currentBinding.targetId === location.targetId
+            && currentBinding.projectId === result.projectId
+          : currentBinding?.kind === "local" && currentBinding.rootPath === result.rootPath;
+        if (!alreadyOpen) {
+          if (location.kind === "remote" && result.projectId) {
+            await switchRemoteProject(location.targetId, result.projectId);
+          } else {
+            await switchProjectToPath(result.rootPath);
+          }
         } else {
-          await switchProjectToPath(result.rootPath);
+          // It opened behind Home while it published.
+          useAppStore.getState().cancelNewTab();
         }
         navigate("/work");
         onOpenChange(false);
@@ -2281,7 +2319,7 @@ export function CommandPalette({
   const handleProjectActionSuccess = useCallback(
     async (
       verb: "Created" | "Cloned",
-      result: { rootPath: string; displayName: string; projectId?: string },
+      result: { rootPath: string; displayName: string; projectId?: string; alreadyOpened?: boolean },
     ) => {
       if (verb === "Created") {
         await openCreatedOrClonedProject(result, activeProjectLocation);
@@ -2345,21 +2383,13 @@ export function CommandPalette({
     />
   );
 
-  /**
-   * A new project on the picked computer. Keyed by that computer: a change of
-   * computer (or a fallback to this one) starts the form over, so a folder
-   * read from one computer is never created on another. `standalone` (its own
-   * screen) names the computer; on Add project the list above it does.
-   */
-  const createProjectForm = (
-    onCancel: () => void,
-    standalone: boolean,
-    extra: { onBusyChange?: (busy: boolean) => void; copyTo?: CopyPlace[] } = {},
-  ) => (
+  // The standalone form can be opened on a remote computer. Keep its
+  // folder and create operation pinned to the same target.
+  const createProjectForm = (onCancel: () => void) => (
     <CreateProjectForm
-      onBusyChange={extra.onBusyChange}
       key={activeRemoteTargetId ?? LOCAL_PLACE_KEY}
-      machineName={standalone && activeRemoteTargetId ? browseMachineName : undefined}
+      targetId={activeRemoteTargetId ?? null}
+      machineName={activeRemoteTargetId ? browseMachineName : undefined}
       unavailableReason={
         placeDisconnected
           ? `${browseMachineName} is not connected. Create waits until it connects again.`
@@ -2384,19 +2414,6 @@ export function CommandPalette({
       onCancel={onCancel}
       onCreated={async (result) => {
         await handleProjectActionSuccess("Created", result);
-        // Open now: Publish opens for it, and the other ticked computers clone it from GitHub.
-        if (extra.copyTo?.length) {
-          holdCopiesUntilPublished({ name: result.displayName, places: extra.copyTo });
-          return;
-        }
-        // A new project lives only here until it is on GitHub: offer Publish
-        // right away (DAEX Cloud and other computers get code from GitHub).
-        showToast({
-          tone: "success",
-          title: `Created ${result.displayName}`,
-          message: `Publish it to GitHub to use it on ${BRAND.CLOUD_NAME} and your other computers.`,
-          actions: [{ label: "Publish to GitHub", onClick: () => askToPublishToGitHub() }],
-        });
       }}
     />
   );
@@ -2415,16 +2432,18 @@ export function CommandPalette({
 
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <AnimatePresence>
+      <AnimatePresence onExitComplete={onExitComplete}>
         {open && (
           <Dialog.Portal forceMount>
             <Dialog.Overlay asChild>
               <motion.div
-                // The app's one dialog scrim (its tint and light blur; the fade
-                // is this motion's). `blur-2xl` over the whole window read as a
-                // different app taking over — and it is a full-window backdrop
-                // filter per frame of the fade.
-                style={{ ...DIALOG_SCRIM_STYLE, zIndex: Z_LAYERS.commandPalette }}
+                style={isAddFlow ? {
+                  ...DIALOG_SCRIM_STYLE,
+                  backdropFilter: "none",
+                  WebkitBackdropFilter: "none",
+                  background: "color-mix(in srgb, var(--color-bg) 50%, transparent)",
+                  zIndex: Z_LAYERS.commandPalette,
+                } : { ...DIALOG_SCRIM_STYLE, zIndex: Z_LAYERS.commandPalette }}
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
@@ -2452,7 +2471,8 @@ export function CommandPalette({
                   "overflow-hidden rounded-2xl",
                   "flex flex-col focus:outline-none",
                 )}
-                style={isAddFlow || (isBrowsing && !isDragging) ? undefined : {
+                style={isAddFlow || (isBrowsing && !isDragging) ? { zIndex: Z_LAYERS.commandPalettePanel } : {
+                  zIndex: Z_LAYERS.commandPalettePanel,
                   background:
                     "radial-gradient(120% 120% at 0% 0%, rgba(167,139,250,0.10), transparent 55%), " +
                     "radial-gradient(100% 100% at 100% 100%, rgba(82,56,175,0.10), transparent 60%), " +
@@ -2464,7 +2484,7 @@ export function CommandPalette({
                     : "0 36px 100px -28px rgba(0,0,0,0.88), 0 0 0 1px rgba(167,139,250,0.22), 0 18px 48px -24px rgba(167,139,250,0.28)",
                   transition: "box-shadow 160ms ease",
                 }}
-                variants={reducedMotion ? undefined : fadeScale}
+                variants={reducedMotion || isLauncher ? undefined : fadeScale}
                 initial="initial"
                 animate="animate"
                 exit="exit"
@@ -2520,7 +2540,7 @@ export function CommandPalette({
 
                 {isAddFlow ? (
                   <div
-                    className="ade-project-heading relative grid gap-2 px-4 py-3"
+                    className="ade-project-heading relative flex gap-2"
                   >
                     {showAddFlowBack ? (
                       <button
@@ -2535,9 +2555,7 @@ export function CommandPalette({
                         <ArrowLeft size={14} weight="regular" />
                         Back
                       </button>
-                    ) : (
-                      <span className="inline-flex h-8 w-8" aria-hidden />
-                    )}
+                    ) : null}
                     <div key={mode} className="ade-project-title">
                       <h2 className="max-w-full truncate text-fg" title={addFlowTitle}>{addFlowTitle}</h2>
                     </div>
@@ -2559,6 +2577,7 @@ export function CommandPalette({
                       className="shrink-0 text-[var(--color-muted-fg)]"
                     />
                     <input
+                      ref={searchInput}
                       data-tour={
                         isBrowsing ? "project.browserInput" : undefined
                       }
@@ -2576,7 +2595,7 @@ export function CommandPalette({
                         isBrowsing ? handleBrowseKeyDown : handleDefaultKeyDown
                       }
                       placeholder={inputPlaceholder}
-                      className="ade-palette-search h-[52px] w-full border-0 bg-transparent text-[15px] text-[var(--color-fg)] shadow-none outline-none placeholder:text-[var(--color-muted-fg)] focus:border-transparent focus:shadow-none"
+                      className="ade-palette-search h-[52px] min-w-0 flex-1 border-0 bg-transparent text-[15px] text-[var(--color-fg)] shadow-none outline-none placeholder:text-[var(--color-muted-fg)] focus:border-transparent focus:shadow-none"
                       autoFocus
                     />
                     {!isBrowsing && searchLoading ? (
@@ -2586,7 +2605,19 @@ export function CommandPalette({
                         className="shrink-0 animate-spin text-[var(--color-muted-fg)]"
                       />
                     ) : null}
-                    {!isBrowsing ? (
+                    {!isBrowsing && !scope.commandsOnly && !filteredSearch && (
+                      <button
+                        type="button"
+                        aria-pressed={scope.tabsOnly}
+                        className="kit-btn kit-btn-ghost shrink-0 aria-pressed:bg-fg/10 aria-pressed:text-accent"
+                        data-size="sm"
+                        onMouseDown={(event) => event.preventDefault()}
+                        onClick={() => setQ(scope.tabsOnly ? scope.query : `kind:tab ${q}`)}
+                      >
+                        Tabs only
+                      </button>
+                    )}
+                    {!isBrowsing && searchWork ? (
                       <WorkFilterBar
                         query={q}
                         parsed={parsedWorkQuery}
@@ -2604,34 +2635,38 @@ export function CommandPalette({
                 {isAddFlow ? (
                   <div className="ade-project-view min-h-0 flex-1 overflow-auto p-4 sm:p-6">
                     {mode === "project-add" ? (
-                      // One screen: what to add (a GitHub repo, a folder, a
-                      // new project), then the computers for it. ADE Web
-                      // adds GitHub repos only.
-                      isWebClientMode() ? addProjectRepoForm() : (
-                        <AddProjectWays
-                          repoForm={addProjectRepoForm}
-                          places={addProjectPlaces}
-                          onPlaceChange={(key) => {
-                            const remote = remoteLocations.find((location) => location.kind === "remote" && location.targetId === key);
-                            setSelectedProjectLocation(remote ?? null);
-                          }}
-                          onOpenFolder={(copyTo) => {
-                            startProjectBrowse();
-                            folderCopiesRef.current = copyTo;
-                          }}
-                          newProjectForm={(onBusyChange, copyTo) => createProjectForm(() => onOpenChange(false), false, { onBusyChange, copyTo })}
-                          onCancel={() => onOpenChange(false)}
-                        />
-                      )
+                      // 2-Door Add Project UX on both Desktop and Web:
+                      // New project (default) and Open project (From GitHub | Open local folder).
+                      <AddProjectWays
+                        repoForm={addProjectRepoForm}
+                        places={addProjectPlaces}
+                        onPlaceChange={(key) => {
+                          const remote = remoteLocations.find((location) => location.kind === "remote" && location.targetId === key);
+                          setSelectedProjectLocation(remote ?? null);
+                        }}
+                        onOpenFolder={() => {
+                          startProjectBrowse();
+                          folderCopiesRef.current = [];
+                        }}
+                        // A folder source belongs to Open project. Changing it must
+                        // neither reset the other draft nor redirect a web create.
+                        newProjectForm={(onBusyChange, onGithubLoginChange) => (
+                          <CreateProjectForm
+                            onBusyChange={onBusyChange}
+                            onGithubLoginChange={onGithubLoginChange}
+                            onCancel={() => onOpenChange(false)}
+                            onCreated={(result) => openCreatedOrClonedProject(result, LOCAL_PROJECT_LOCATION)}
+                          />
+                        )}
+                        onCancel={() => onOpenChange(false)}
+                      />
                     ) : mode === "project-create" ? (
                       // Opened straight to New project (the Home picker, a
                       // menu): Cancel closes. From the chooser, it goes back.
-                      createProjectForm(
-                        () => (addFlowEnteredDirectly ? onOpenChange(false) : setMode("project-add")),
-                        true,
-                      )
+                      createProjectForm(() => (addFlowEnteredDirectly ? onOpenChange(false) : setMode("project-add")))
                     ) : mode === "project-clone" ? (
                       <AddProjectForm
+                        initialUrl={repoUrl}
                         initialMachineIds={
                           selectedProjectLocation
                             ? [
@@ -2950,8 +2985,8 @@ export function CommandPalette({
                           </div>
                         ) : trimmedQuery.length > 0 ? (
                           <div className="px-4 py-6 text-sm text-[var(--color-muted-fg)]">
-                            No matches — try kind:chat, lane:&lt;name&gt;,
-                            since:7d, or &quot;exact phrase&quot;
+                            {scope.tabsOnly ? "No open tabs match." : scope.commandsOnly ? "No matching commands."
+                              : "No matches. Try project: followed by a name, kind:chat, or an exact phrase in quotes."}
                           </div>
                         ) : (
                           <div className="px-4 py-6 text-sm text-[var(--color-muted-fg)]">
@@ -2974,7 +3009,7 @@ export function CommandPalette({
                               visibleWorkResults.length > 0
                                 ? [
                                     <li key="threads">
-                                      <div className="px-4 py-1.5 text-[10px] font-mono font-semibold uppercase tracking-[0.16em] text-[var(--color-muted-fg)]">
+                                      <div className="px-4 py-1.5 text-xs font-medium text-muted-fg">
                                         {trimmedQuery
                                           ? "Work results"
                                           : "Recent threads"}
@@ -2985,7 +3020,7 @@ export function CommandPalette({
                                           if (result.type === "content") {
                                             return (
                                               <SearchResultRow
-                                                key={result.item.id}
+                                                key={searchHitKey(result.item)}
                                                 item={result.item}
                                                 query={entityQuery}
                                                 index={index}
@@ -2997,7 +3032,7 @@ export function CommandPalette({
                                           return (
                                             <ThreadResultRow
                                               key={
-                                                result.match.entry.session.id
+                                                `${result.match.entry.machineId}:${result.match.entry.session.id}`
                                               }
                                               entry={result.match.entry}
                                               query={trimmedQuery}
@@ -3042,7 +3077,7 @@ export function CommandPalette({
                               });
                               return groups.map((group, groupIndex) => (
                                 <li key={group.label}>
-                                  <div className="px-4 py-1.5 text-[10px] font-mono font-semibold uppercase tracking-[0.16em] text-[var(--color-muted-fg)]">
+                                  <div className="px-4 py-1.5 text-xs font-medium text-muted-fg">
                                     {group.label}
                                   </div>
                                   <ul>
@@ -3091,7 +3126,7 @@ export function CommandPalette({
                                     section.total - ENTITY_SECTION_PREVIEW;
                                   return (
                                     <li key={`entity:${section.kind}`}>
-                                      <div className="px-4 py-1.5 text-[10px] font-mono font-semibold uppercase tracking-[0.16em] text-[var(--color-muted-fg)]">
+                                      <div className="px-4 py-1.5 text-xs font-medium text-muted-fg">
                                         {section.label}
                                       </div>
                                       <ul>
@@ -3099,7 +3134,7 @@ export function CommandPalette({
                                           const index = start + rowIndex;
                                           return (
                                             <SearchResultRow
-                                              key={item.id}
+                                              key={searchHitKey(item)}
                                               item={item}
                                               query={entityQuery}
                                               index={index}
@@ -3130,6 +3165,27 @@ export function CommandPalette({
                             return walkPaletteSections(
                               paletteSections,
                               (section, startIndex) => {
+                                if (section.key === "tabs") {
+                                  if (visibleTabs.length === 0) return [];
+                                  return [(
+                                    <li key="tabs">
+                                      <div className="flex items-center justify-between px-4 py-1.5 text-xs font-medium text-muted-fg">
+                                        Open tabs
+                                        {visibleTabs.length < openTabs.rows.length && (
+                                          <button type="button" className="hover:text-fg" onMouseDown={(event) => event.preventDefault()} onClick={() => setQ(`kind:tab ${q}`)}>
+                                            All {openTabs.rows.length} tabs
+                                          </button>
+                                        )}
+                                      </div>
+                                      <ul>
+                                        {visibleTabs.map((row, i) => (
+                                          <PaletteTabRow key={row.key} row={row} query={scope.query} selection={selection}
+                                            index={startIndex + i} onActivate={activateTab} />
+                                        ))}
+                                      </ul>
+                                    </li>
+                                  )];
+                                }
                                 if (section.key === "suggested") {
                                   return renderCommandGroups(
                                     [{ label: "Suggested", items: suggestedCommands }],
@@ -3157,7 +3213,14 @@ export function CommandPalette({
                         </ul>
                       )}
                     </div>
-                    <PaletteFooterHints />
+                    {(openTabs.notice || searchPartial || searchTruncated) && (
+                      <div role="status" className="px-4 py-2 text-xs text-muted-fg">
+                        {openTabs.notice || (searchPartial
+                          ? "Some projects couldn’t be searched."
+                          : "Showing top matches. Filter by project or type to narrow results.")}
+                      </div>
+                    )}
+                    <PaletteFooterHints selection={selection} rowKeys={rowKeys} tabs={visibleTabs} />
                   </>
                 )}
               </motion.div>
@@ -3175,7 +3238,19 @@ export function CommandPalette({
  * per-row shortcut chips already use, so the palette has exactly one key-cap
  * treatment.
  */
-function PaletteFooterHints() {
+function PaletteFooterHints({ selection, rowKeys, tabs }: {
+  tabs: readonly OpenTabRow[];
+  selection: ReturnType<typeof usePaletteSelection>;
+  rowKeys: string[];
+}) {
+  const index = React.useSyncExternalStore(selection.subscribe, selection.get, selection.get);
+  const key = rowKeys[index] ?? "";
+  const tab = key.startsWith("tab:");
+  const command = key.startsWith("command:") || key.startsWith("suggest:");
+  const more = key.startsWith("more:");
+  const newWindow = tab
+    ? canOpenTabInNewWindow(tabs.find((row) => row.key === key.slice(4)))
+    : key.startsWith("thread:") || key.startsWith("result:");
   return (
     <div
       className="flex shrink-0 items-center gap-2 border-t px-4 py-2 text-[11px] text-[var(--color-muted-fg)]"
@@ -3188,7 +3263,13 @@ function PaletteFooterHints() {
       <kbd className="ml-2 rounded border border-[var(--color-border)] bg-[var(--color-surface)] px-1.5 py-0.5 font-mono text-[10px]">
         ↵
       </kbd>
-      <span>Select</span>
+      <span>{tab ? "Switch" : command ? "Run" : more ? "Show more" : key === "find" ? "Find" : "Open"}</span>
+      {newWindow && isAdeAvailable(window.ade.app.openSearchResult) && (
+        <span className="ml-2 inline-flex items-center gap-2">
+          <kbd className="rounded border border-[var(--color-border)] bg-[var(--color-surface)] px-1.5 py-0.5 font-mono text-[10px]">{isMacPlatform() ? "⌘↵" : "Ctrl+↵"}</kbd>
+          New window
+        </span>
+      )}
       <kbd className="ml-2 rounded border border-[var(--color-border)] bg-[var(--color-surface)] px-1.5 py-0.5 font-mono text-[10px]">
         Esc
       </kbd>
@@ -3304,7 +3385,7 @@ function BrowsePreview({
           <div className="truncate font-mono text-[11px] text-[var(--color-muted-fg)]">
             {highlightedPath}
           </div>
-          {showingDetailForPath?.worktreeOf ? (
+          {showingDetailForPath?.worktreeOf && !showingDetailForPath.worktreeOf.missing ? (
             <div className="text-[11px] leading-relaxed text-[var(--color-muted-fg)]">
               Opening will offer to add it as a lane in{" "}
               {showingDetailForPath.worktreeOf.displayName}.

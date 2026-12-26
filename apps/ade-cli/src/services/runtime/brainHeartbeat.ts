@@ -1,11 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { SUSPEND_GAP_THRESHOLD_MS } from "../power/suspendGapDetector";
-import { writeJsonAtomic } from "./atomicJson";
+import { writeJsonAtomic, writeJsonAtomicAsync } from "./atomicJson";
 import { isMachineEndpointName } from "../projects/machineLayout";
+import { BRAIN_HEARTBEAT_INTERVAL_MS } from "../../../../desktop/src/main/services/runtime/brainRestartCause";
 
-// Re-exported from its old home so existing importers keep working.
-export { writeJsonAtomic };
+// Re-exported from their old home so existing importers keep working.
+export { BRAIN_HEARTBEAT_INTERVAL_MS, writeJsonAtomic };
 
 /**
  * External liveness proof for the brain.
@@ -48,9 +49,6 @@ export function servesMachineRuntimeEndpoint(
 ): boolean {
   return isMachineEndpointName(requestedSocketPath, machineEndpointNames);
 }
-
-/** How often the brain refreshes the heartbeat. */
-export const BRAIN_HEARTBEAT_INTERVAL_MS = 15_000;
 
 /**
  * How old a heartbeat may get before the brain counts as STALE.
@@ -160,6 +158,14 @@ export function readBrainHeartbeat(runtimeDir: string): BrainHeartbeat | null {
 
 export function writeBrainHeartbeat(runtimeDir: string, heartbeat: BrainHeartbeat): void {
   writeJsonAtomic(brainHeartbeatPath(runtimeDir), heartbeat, `${heartbeat.pid}.${heartbeat.seq}`);
+}
+
+export function writeBrainHeartbeatAsync(
+  runtimeDir: string,
+  heartbeat: BrainHeartbeat,
+  options?: { shouldCommit?: () => boolean },
+): Promise<void> {
+  return writeJsonAtomicAsync(brainHeartbeatPath(runtimeDir), heartbeat, `${heartbeat.pid}.${heartbeat.seq}`, options);
 }
 
 export type BrainHeartbeatVerdict =
@@ -292,7 +298,22 @@ export function startBrainHeartbeat(args: {
   // signal `suspendGapDetector` gives the rest of the brain — recorded here so
   // that the first beat after a wake says so on disk.
   let expectedAt: number | null = null;
-  const beat = (): void => {
+  let stopped = false;
+  let writeInFlight: Promise<void> | null = null;
+  let pendingRecord: BrainHeartbeat | null = null;
+
+  const reportWriteFailure = (error: unknown): void => {
+    // Report once. A heartbeat that cannot be written degrades to "absent",
+    // which the checker treats as "nothing to judge" -- never as a wedge.
+    if (!warnedOnce) {
+      warnedOnce = true;
+      args.warn?.("brain.heartbeat_write_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+
+  const buildRecord = (): BrainHeartbeat => {
     seq += 1;
     const ts = now();
     const overdueBy = expectedAt === null ? 0 : ts - expectedAt;
@@ -304,23 +325,61 @@ export function startBrainHeartbeat(args: {
       // matching `brainLoopWatchdog`.
       (args.info ?? args.warn)?.("brain.suspend_gap", { source: "heartbeat", gapMs: record.suspendGapMs });
     }
+    return record;
+  };
+
+  // Startup writes synchronously once so the file exists before the brain
+  // announces ready; every periodic beat afterwards writes off the event loop
+  // so disk/AV stalls on Windows never freeze the brain main thread.
+  try {
+    writeBrainHeartbeat(args.runtimeDir, buildRecord());
+  } catch (error) {
+    reportWriteFailure(error);
+  }
+
+  const flushPendingBeats = async (first: BrainHeartbeat): Promise<void> => {
+    let current: BrainHeartbeat | null = first;
     try {
-      writeBrainHeartbeat(args.runtimeDir, record);
-    } catch (error) {
-      // Report once. A heartbeat that cannot be written degrades to "absent",
-      // which the checker treats as "nothing to judge" -- never as a wedge.
-      if (!warnedOnce) {
-        warnedOnce = true;
-        args.warn?.("brain.heartbeat_write_failed", {
-          error: error instanceof Error ? error.message : String(error),
-        });
+      while (current && !stopped) {
+        try {
+          await writeBrainHeartbeatAsync(args.runtimeDir, current, { shouldCommit: () => !stopped });
+        } catch (error) {
+          if (!stopped) reportWriteFailure(error);
+        }
+        current = stopped ? null : pendingRecord;
+        pendingRecord = null;
+      }
+    } finally {
+      writeInFlight = null;
+      if (stopped) {
+        // If `stop()` ran while a rename was already in the kernel, clean up
+        // ONLY if the on-disk record still belongs to this instance so a
+        // replacement brain's freshly written heartbeat is never removed.
+        const onDisk = readBrainHeartbeat(args.runtimeDir);
+        if (onDisk && onDisk.pid === pid && onDisk.startedAt === startedAt) {
+          await fs.promises.unlink(brainHeartbeatPath(args.runtimeDir)).catch(() => {});
+        }
       }
     }
   };
-  beat();
-  const timer = setInterval(beat, intervalMs);
+
+  const beatAsync = (): Promise<void> => {
+    if (stopped) return Promise.resolve();
+    const record = buildRecord();
+    if (writeInFlight) {
+      // Coalesce overlapping ticks on a slow disk: keep only the newest beat.
+      pendingRecord = record;
+      return writeInFlight;
+    }
+    writeInFlight = flushPendingBeats(record);
+    return writeInFlight;
+  };
+
+  const timer = setInterval(beatAsync, intervalMs);
   timer.unref?.();
   return () => {
+    stopped = true;
+    pendingRecord = null;
     clearInterval(timer);
     try { fs.unlinkSync(brainHeartbeatPath(args.runtimeDir)); } catch { /* best effort */ }
   };

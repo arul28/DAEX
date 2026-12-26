@@ -441,6 +441,7 @@ export function AccountMachineRow({
                 surface: "account_machine_connect",
                 code: errorInfo ? `connect_${errorInfo.kind}` : null,
                 technicalDetail: errorInfo?.detail ?? null,
+                remoteMachineKey: machine.machineKey,
               },
             }}
           />
@@ -461,7 +462,7 @@ export function AccountMachineRow({
               id: `account-machine-rename-error-${row.id}`,
               tone: "error",
               title: renameError,
-              report: { surface: "account_machine_rename" },
+              report: { surface: "account_machine_rename", remoteMachineKey: machine.machineKey },
               dismiss: { onDismiss: () => setRenameError(null) },
             }}
           />

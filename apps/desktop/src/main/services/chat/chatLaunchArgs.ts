@@ -21,20 +21,22 @@ import type {
 import { chatLaunchKindOf, normalizeChatLaunchPriorStages } from "../../../shared/chatLaunch";
 import { normalizeChatContextAttachments } from "../../../shared/chatContextAttachments";
 import { normalizeCopilotAutoTier } from "../../../shared/copilotAutoTier";
+import { AdeExpectedError } from "../../../shared/expectedError";
 import { normalizeHarnessPreset } from "../../../shared/harnessPresets";
 import { normalizeLaneCreator } from "../../../shared/laneCreator";
+import { normalizeSessionLeadConfig } from "../../../shared/lead";
 import { parseLaneGitHubIssueValue } from "../../../shared/laneGitHubIssue";
 import { parseLaneJiraIssueValue } from "../../../shared/laneJiraIssue";
 import { parseLaneLinearIssueValue } from "../../../shared/laneLinearIssue";
 import { normalizeLaneBranchVarValues } from "../../../shared/laneBranchName";
 import { normalizeLaneStart } from "../../../shared/laneStart";
 import { parseGuestCommentSelections, parseThreadCommentClientIds, type ChatThreadCommentSelection } from "../../../shared/threadComments";
-import { normalizeSessionWorkGroup } from "../../../shared/workGroups";
+import { readRequestedWorkGroup } from "../../../shared/workGroups";
 import { isRecord } from "../shared/utils";
 import { normalizeClientSendId } from "./chatClientSendLedger";
 
 /** `{ clientSendId }` when the value is a usable id (`normalizeClientSendId`), else nothing. */
-function clientSendIdField(value: unknown): { clientSendId?: string } {
+export function clientSendIdField(value: unknown): { clientSendId?: string } {
   const clientSendId = normalizeClientSendId(value);
   return clientSendId ? { clientSendId } : {};
 }
@@ -196,8 +198,14 @@ export function parseAgentChatCreateFields(value: Record<string, unknown>): Omit
   // The launching machine's copy of that preset, for a list not synced here yet.
   const presetSnapshot = parsed.presetId ? normalizeHarnessPreset(value.presetSnapshot) : null;
   if (presetSnapshot && presetSnapshot.id === parsed.presetId) parsed.presetSnapshot = presetSnapshot;
-  const workGroup = normalizeSessionWorkGroup(value.workGroup);
-  if (workGroup) parsed.workGroup = workGroup;
+  const workGroup = readRequestedWorkGroup(value.workGroup);
+  if (workGroup !== undefined) parsed.workGroup = workGroup;
+  if (value.lead != null && !parsed.runtimeActor) {
+    const lead = normalizeSessionLeadConfig(value.lead);
+    if (!lead) throw new AdeExpectedError("lead must be a valid Lead configuration.", "user");
+    parsed.lead = lead;
+  }
+  if (value.noParent === true) parsed.noParent = true;
 
   return parsed;
 }
@@ -211,11 +219,13 @@ function parseAgentChatMessageFields(value: Record<string, unknown>): Omit<Agent
     ...(asTrimmedString(value.reasoningEffort) ? { reasoningEffort: asTrimmedString(value.reasoningEffort)! } : {}),
     ...(asTrimmedString(value.executionMode) ? { executionMode: asTrimmedString(value.executionMode)! as AgentChatSendArgs["executionMode"] } : {}),
     ...(asTrimmedString(value.interactionMode) ? { interactionMode: asTrimmedString(value.interactionMode)! as AgentChatSendArgs["interactionMode"] } : {}),
-    // Send timing only (`chatSendTiming.ts`): when the person pressed Enter.
-    ...(typeof value.clientSubmittedAtMs === "number" && Number.isFinite(value.clientSubmittedAtMs)
-      ? { clientSubmittedAtMs: value.clientSubmittedAtMs }
-      : {}),
+    ...clientSubmittedAtField(value.clientSubmittedAtMs),
   };
+}
+
+/** When the person pressed Enter (`AgentChatSendArgs.clientSubmittedAtMs`), when the value is a time. */
+export function clientSubmittedAtField(value: unknown): { clientSubmittedAtMs?: number } {
+  return typeof value === "number" && Number.isFinite(value) ? { clientSubmittedAtMs: value } : {};
 }
 
 /** The guest comments the owner named for this send; only with the chat's own comments. */
@@ -320,6 +330,7 @@ function parseSentByMetadata(value: unknown): AgentChatSentByMetadata | null {
 export function normalizeChatLaunchLaneMode(mode: unknown): ChatLaunchLaneConfig["mode"] | null {
   if (mode === "new" || mode === "root" || mode === "child") return "new";
   if (mode === "existing" || mode === "import") return "existing";
+  if (mode === "primary") return "primary";
   return null;
 }
 

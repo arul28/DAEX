@@ -118,16 +118,19 @@ function Labels({ labels }: { labels: GitHubIssueDetail["labels"] }) {
 function Activity({
   issue,
   defaultOpen,
+  given,
   onComment,
   readOnlyReason,
 }: {
   issue: GitHubIssueDetail;
   defaultOpen: boolean;
+  given?: GitHubIssueComment[];
   onComment?: (body: string) => Promise<void>;
   readOnlyReason?: string | null;
 }) {
   const [expanded, setExpanded] = useState(defaultOpen);
-  const [comments, setComments] = useState<GitHubIssueComment[] | null>(null);
+  const [read, setComments] = useState<GitHubIssueComment[] | null>(null);
+  const comments = given ?? read;
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   // The machine that reads GitHub for the repository.
@@ -150,7 +153,7 @@ function Activity({
   const version = `${issue.updatedAt}:${issue.commentCount}`;
   const [loadedVersion, setLoadedVersion] = useState<string | null>(null);
   useEffect(() => {
-    if (!expanded || error || nothingToRead) return;
+    if (given || !expanded || error || nothingToRead) return;
     if (comments && loadedVersion === version) return;
     let cancelled = false;
     setLoading(true);
@@ -166,7 +169,7 @@ function Activity({
     return () => { cancelled = true; };
     // `pin` is compared by key.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [comments, error, expanded, issue.number, issue.owner, issue.repo, loadedVersion, nothingToRead, pin?.key, version]);
+  }, [comments, error, expanded, given, issue.number, issue.owner, issue.repo, loadedVersion, nothingToRead, pin?.key, version]);
 
   return (
     <section className="ade-issue-section">
@@ -231,11 +234,14 @@ function Activity({
 export function GitHubIssueView({
   issue,
   activityDefaultOpen = false,
+  comments,
   sideExtra,
   editing,
 }: {
   issue: GitHubIssueDetail;
   activityDefaultOpen?: boolean;
+  /** The comments, when the host already has them. Absent: read through the project's machine. */
+  comments?: GitHubIssueComment[];
   sideExtra?: React.ReactNode;
   editing?: GitHubIssueEditing;
 }) {
@@ -324,6 +330,7 @@ export function GitHubIssueView({
           <Activity
             issue={issue}
             defaultOpen={activityDefaultOpen}
+            given={comments}
             onComment={editable ? editing?.onComment : undefined}
             readOnlyReason={readOnlyReason}
           />

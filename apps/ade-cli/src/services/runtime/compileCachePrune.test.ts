@@ -19,9 +19,14 @@ const OLDER = "v22.13.1-arm64-aaaaaaaa-501";
 const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
 
+let fixtureRoot: string;
 let root: string;
-beforeEach(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-compile-cache-prune-")); });
-afterEach(() => { fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(`${root}-outside`, { recursive: true, force: true }); });
+beforeEach(() => {
+  fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-compile-cache-prune-"));
+  root = path.join(fixtureRoot, "cache");
+  fs.mkdirSync(root);
+});
+afterEach(() => { fs.rmSync(fixtureRoot, { recursive: true, force: true }); });
 
 function makeTag(name: string, ageMs = 0) {
   fs.mkdirSync(path.join(root, name));
@@ -50,7 +55,7 @@ describe("pruneStaleCompileCacheTags", () => {
     makeTag(CURRENT);
     makeTag(NEWER, HOUR);
     makeTag(OLDER, 2 * HOUR);
-    const outside = `${root}-outside`;
+    const outside = path.join(fixtureRoot, "outside");
     fs.mkdirSync(outside);
     const old = new Date(Date.now() - 40 * DAY);
     fs.writeFileSync(path.join(outside, "keep.txt"), "keep");
@@ -181,7 +186,7 @@ describe("pruneActiveCompileCache", () => {
     if (symlinksSupported) {
       const activeDir = path.join(root, CURRENT);
       fs.mkdirSync(activeDir);
-      const outside = `${root}-outside`;
+      const outside = path.join(fixtureRoot, "outside");
       const outsideFile = writeActiveFile(outside, "victim.bin", 512, 30 * DAY, nowMs);
       createTestDirectoryLink(outside, path.join(activeDir, "linked-dir"));
       await pruneActiveCompileCache(activeDir, { maxBytes: 0, nowMs });

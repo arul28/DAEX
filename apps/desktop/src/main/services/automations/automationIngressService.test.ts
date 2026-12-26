@@ -5,6 +5,15 @@ import { WebSocket, type ClientOptions } from "ws";
 import type { AutomationIngressEventRecord } from "../../../shared/types";
 import { createAutomationIngressService, type AutomationIngressService } from "./automationIngressService";
 
+const renamed = vi.hoisted(() => ({ to: null as { owner: string; name: string } | null }));
+vi.mock("../../../../../ade-cli/src/services/projects/accountProjectAliases", async (importOriginal) => {
+  const actual = await importOriginal<{ canonicalGithubRepoHere: (repo: { owner: string; name: string }) => { owner: string; name: string } }>();
+  return {
+    ...actual,
+    canonicalGithubRepoHere: (repo: { owner: string; name: string }) => renamed.to ?? actual.canonicalGithubRepoHere(repo),
+  };
+});
+
 const receivedAt = "2026-06-02T00:00:00.000Z";
 
 function makeLogger() {
@@ -65,7 +74,9 @@ describe("automationIngressService", () => {
   afterEach(() => {
     service?.dispose();
     service = null;
+    renamed.to = null;
     vi.useRealTimers();
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
   });
 
@@ -263,10 +274,13 @@ describe("automationIngressService", () => {
       nextCursor: "seq:2",
     }), { headers: { "content-type": "application/json" } }));
 
+    const waitSignal = vi.fn();
+    vi.stubEnv("ADE_GITHUB_RELAY_API_BASE_URL", "https://relay.example.com/");
     service = createAutomationIngressService({
       logger: makeLogger() as never,
       automationService: {
         updateIngressStatus: (patch: Record<string, unknown>) => updates.push(patch),
+        eventWaits: { has: () => true, start() {}, signal: waitSignal },
         dispatchIngressTrigger,
         getIngressCursor: (source: string) => cursors.get(source) ?? null,
         setIngressCursor: ({ source, cursor }: { source: string; cursor: string | null }) => {
@@ -281,7 +295,6 @@ describe("automationIngressService", () => {
       } as never,
       secretService: {
         getSecret: (ref: string) => {
-          if (ref === "automations.githubRelay.apiBaseUrl") return "https://relay.example.com/";
           if (ref === "automations.githubRelay.remoteProjectId") return "project 1";
           if (ref === "automations.githubRelay.accessToken") return "relay-token";
           return null;
@@ -294,6 +307,9 @@ describe("automationIngressService", () => {
 
     await service.pollNow();
 
+    expect(waitSignal).toHaveBeenCalledWith(expect.objectContaining({
+      event: "github.pr_review_submitted", number: 42, repo: "arul28/ADE", targetBranch: "main", at: receivedAt,
+    }));
     // `github.pr_*` rules match only the typed event. Sending it where a poller
     // also does would start one rule twice for one PR.
     const typedCalls = dispatchIngressTrigger.mock.calls.filter(([args]) => args.triggerType !== "github-webhook");
@@ -1059,6 +1075,150 @@ describe("automationIngressService", () => {
 
     expect(ingestGithubWebhook).toHaveBeenCalledTimes(2);
     expect(cursors.get("github-relay")).toBe("seq:102");
+  });
+
+  it("shows a first drain's skipped history to armed waits, but never to saved rules, across a repository rename", async () => {
+    renamed.to = { owner: "arul28", name: "DAEX" };
+    let cursor: string | null = null;
+    const closed = (seq: number, number: number, merged: boolean) => ({
+      cursor: `seq:${seq}`, eventId: `delivery-${seq}`, githubEvent: "pull_request", createdAt: receivedAt,
+      payload: {
+        action: "closed", repository: { full_name: "arul28/DAEX" },
+        pull_request: { number, title: "PR", merged, head: { ref: "topic" }, base: { ref: "main" } },
+      },
+    });
+    const history = [closed(1, 41, true), closed(2, 42, false), closed(3, 43, true)];
+    let failSecondPage = true;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const query = new URL(String(input)).searchParams;
+      const after = Number(query.get("after")?.slice(4) ?? 0);
+      if (query.get("order") !== "asc") return Response.json({ events: history.slice(-1), nextCursor: `seq:${history.length}` });
+      if (after === 2 && failSecondPage) {
+        failSecondPage = false;
+        return new Response("offline", { status: 503 });
+      }
+      const events = history.slice(after, after + 2);
+      return Response.json({
+        events, nextCursor: events.at(-1)?.cursor ?? `seq:${after}`, hasMore: after + 2 < history.length,
+      });
+    });
+    const signal = vi.fn();
+    const dispatchIngressTrigger = vi.fn(async (_: Record<string, unknown>) => null);
+    service = createAutomationIngressService({
+      logger: makeLogger() as never,
+      automationService: {
+        updateIngressStatus: vi.fn(),
+        eventWaits: { has: () => true, start() {}, signal },
+        dispatchIngressTrigger,
+        getIngressCursor: () => cursor,
+        setIngressCursor: (entry: { cursor: string | null }) => { cursor = entry.cursor; },
+      } as never,
+      secretService: { getSecret: () => null } as never,
+      githubService: {
+        detectRepo: async () => ({ owner: "arul28", name: "ADE" }),
+        getAppUserTokenForRelay: async () => "ghu_app_user_token",
+      },
+      listRules: () => [],
+      relayDispatchesTypedGithubEvents: true,
+    });
+
+    await service.pollNow();
+    expect(cursor).toBeNull();
+    await service.pollNow();
+    expect(cursor).toBe("seq:3");
+    expect(dispatchIngressTrigger).not.toHaveBeenCalled();
+    // The wait was armed under the origin's old name.
+    for (const [number, event] of [[41, "github.pr_merged"], [42, "github.pr_closed"], [43, "github.pr_merged"]]) {
+      expect(signal).toHaveBeenCalledWith({ event, number, repo: "arul28/ADE", targetBranch: "main", at: receivedAt });
+    }
+
+    signal.mockClear();
+    history.push(closed(4, 44, true));
+    await service.pollNow();
+    expect(dispatchIngressTrigger.mock.calls.map(([args]) => args.eventKey)).toEqual(["delivery-4", "delivery-4:github.pr_merged"]);
+    expect(signal).toHaveBeenCalledWith(expect.objectContaining({ number: 44, repo: "arul28/ADE" }));
+  });
+
+  it("shows skipped history to a wait that an earlier event can satisfy, and only then", async () => {
+    const run = {
+      cursor: "seq:1", eventId: "delivery-1", githubEvent: "workflow_run", createdAt: receivedAt,
+      payload: {
+        action: "completed", repository: { full_name: "arul28/ADE" },
+        workflow_run: {
+          id: 900, run_attempt: 1, name: "CI", status: "completed", conclusion: "success", event: "push",
+          head_branch: "main", head_repository: { full_name: "arul28/ADE" },
+        },
+      },
+    };
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ events: [run], nextCursor: "seq:1", hasMore: false }));
+    const armedAfter = (ms: number, selector: object) => ({
+      status: "waiting", event: "github.workflow_run_completed", createdAt: new Date(Date.parse(receivedAt) + ms).toISOString(), ...selector,
+    });
+    const signalled = async (wait: object, arming = false) => {
+      const signal = vi.fn();
+      let cursor: string | null = null;
+      service = createAutomationIngressService({
+        logger: makeLogger() as never,
+        automationService: {
+          updateIngressStatus: vi.fn(),
+          eventWaits: { has: () => true, start() {}, signal, list: () => [wait], hasArmingWorkflow: () => arming },
+          getIngressCursor: () => cursor,
+          setIngressCursor: (entry: { cursor: string | null }) => { cursor = entry.cursor; },
+        } as never,
+        secretService: { getSecret: () => null } as never,
+        githubService: {
+          detectRepo: async () => ({ owner: "arul28", name: "ADE" }),
+          getAppUserTokenForRelay: async () => "ghu_app_user_token",
+        },
+        listRules: () => [],
+      });
+      await service.pollNow();
+      service.dispose();
+      return signal.mock.calls.length;
+    };
+    expect(await signalled(armedAfter(60_000, { branch: "main" })), "a branch wait armed well after").toBe(0);
+    expect(await signalled(armedAfter(60_000, { runId: "900" })), "a named run stays finished").toBe(1);
+    expect(await signalled(armedAfter(2_000, { branch: "main" })), "within the clocks' difference").toBe(1);
+    expect(await signalled(armedAfter(60_000, { branch: "main" }), true), "a run wait still being set up").toBe(1);
+  });
+
+  it("repairs waits after an absence longer than the history the relay still holds, also when that is under a day", async () => {
+    const HOUR_MS = 60 * 60_000;
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.parse(receivedAt) });
+    let held: Record<string, number> = {};
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ events: [], nextCursor: "seq:1", hasMore: false, ...held }));
+    const reconcile = vi.fn(async (_repo: string, _cursor: string | null, _createdBefore?: number) => {});
+    service = createAutomationIngressService({
+      logger: makeLogger() as never,
+      automationService: {
+        updateIngressStatus: vi.fn(),
+        eventWaits: { has: () => true, start() {}, signal: vi.fn(), reconcile },
+        getIngressCursor: DRAINED_BEFORE.get,
+        setIngressCursor: DRAINED_BEFORE.set,
+      } as never,
+      secretService: { getSecret: () => null } as never,
+      githubService: {
+        detectRepo: async () => ({ owner: "arul28", name: "ADE" }),
+        getAppUserTokenForRelay: async () => "ghu_app_user_token",
+      },
+      listRules: () => [],
+    });
+    /** Whether a drain after `hours` away repairs the waits, and those older than how many hours. */
+    const drainAfter = async (hours: number, answer: Record<string, number>) => {
+      vi.setSystemTime(Date.now() + hours * HOUR_MS);
+      held = answer;
+      reconcile.mockClear();
+      await service!.pollNow();
+      return reconcile.mock.calls.map(([, , createdBefore]) => (Date.now() - createdBefore!) / HOUR_MS);
+    };
+    // A full database left four hours of history.
+    const fourHours = { retentionDays: 1, retentionMs: 4 * HOUR_MS };
+
+    expect(await drainAfter(0, fourHours), "a cold start").toEqual([4]);
+    expect(await drainAfter(3, fourHours)).toEqual([]);
+    expect(await drainAfter(6, fourHours)).toEqual([4]);
+    expect(await drainAfter(6, { retentionDays: 2 }), "a relay without retentionMs").toEqual([]);
+    expect(await drainAfter(49, { retentionDays: 2 })).toEqual([48]);
   });
 
   it("replays stale pages when a GitHub automation rule is enabled and keeps cursor writes page-scoped", async () => {

@@ -1,8 +1,9 @@
 import * as Sentry from "@sentry/cloudflare";
-import { retryD1Reads } from "./cloudflareTransient";
+import { retryD1Reads } from "../../worker-common/src/cloudflareTransient";
 import { handleRequest, pruneRelayState, sweepRelayState, type PushRelayEnv } from "./relay";
-import { reportJobFailure, reportRequest, type PostHogLogsEnv } from "./posthogLogs";
-import { sentryOptions, type SentryEnv } from "./sentry";
+import { reportJobFailure, reportRequest, type PostHogLogsEnv } from "../../worker-common/src/posthogLogs";
+import { sentryOptions } from "./sentry";
+import type { SentryEnv } from "../../worker-common/src/sentry";
 
 const WORKER_NAME = "ade-push-relay";
 

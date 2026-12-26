@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createLinearAgentService, describeToolCall, type LinearAgentServiceDeps } from "./linearAgentService";
+import { createLinearAgentService, type LinearAgentServiceDeps } from "./linearAgentService";
 
 function serviceHarness(sessions: Record<string, unknown>[] = []) {
   let hooks: Parameters<LinearAgentServiceDeps["automation"]["setLinearAgentHooks"]>[0] = null;
@@ -207,25 +207,6 @@ describe("Linear agent step lines", () => {
       .map((call) => call[1])
       .filter((body) => (body as { type?: string }).type === "action");
 
-  it.each([
-    ["a bare command after a cd into the lane", "cd /Users/admin/Projects/ADE/.ade/worktrees/lane-1 && npm test", "npm test"],
-    ["a Codex bash -lc wrapper", "/bin/zsh -lc 'cd /Users/admin/Projects/ADE/.ade/worktrees/lane-1 && git status'", "git status"],
-    ["a PowerShell -Command wrapper", "powershell.exe -NoProfile -Command \"cd 'C:\\Users\\me\\.ade\\worktrees\\lane-1'; npm test\"", "npm test"],
-    ["a cmd /c wrapper", "cmd /c \"cd C:\\Users\\me\\.ade\\worktrees\\lane-1 && npm test\"", "npm test"],
-    ["a cd into another checkout, which names the repository", "cd /Users/admin/Projects/other-repo && git status", "cd /Users/admin/Projects/other-repo && git status"],
-    ["a cd up into a sibling checkout", "cd ../other-repo && git status", "cd ../other-repo && git status"],
-    ["a relative cd inside the lane", "cd apps/desktop && npx vitest run", "npx vitest run"],
-  ])("shows the command itself for %s", (_label, command, parameter) => {
-    expect(describeToolCall("Bash", { command })).toEqual({ action: "Ran", parameter });
-  });
-
-  it("names a bare cd by the tool's own description, and an edit by its path inside the lane", () => {
-    expect(describeToolCall("Bash", { command: "cd /Users/admin/.ade/worktrees/lane-1", description: "Enter the lane" }))
-      .toEqual({ action: "Ran", parameter: "Enter the lane" });
-    expect(describeToolCall("Edit", { file_path: "C:\\Users\\me\\.ade\\worktrees\\lane-1\\src\\main.ts" }))
-      .toEqual({ action: "Edited", parameter: "src\\main.ts" });
-  });
-
   it("posts each command the agent ran, and skips the user's own ! shell runs", () => {
     const harness = serviceHarness(chatSession);
     harness.service.onChatEvent({ sessionId: "chat-1", event: {
@@ -235,20 +216,6 @@ describe("Linear agent step lines", () => {
       type: "command", command: "ls ~", cwd: "/lane", output: "", itemId: "cmd-2", status: "completed", source: "userShell",
     } } as never);
     expect(postedSteps(harness)).toEqual([{ type: "action", action: "Ran", parameter: "npm test" }]);
-    harness.service.dispose();
-  });
-
-  it("keeps every file of one Codex file-change item", () => {
-    const harness = serviceHarness(chatSession);
-    for (const path of ["/Users/admin/.ade/worktrees/lane-1/src/a.ts", "/Users/admin/.ade/worktrees/lane-1/src/b.ts"]) {
-      harness.service.onChatEvent({ sessionId: "chat-1", event: {
-        type: "file_change", path, diff: "", kind: "modify", itemId: "patch-1", status: "completed",
-      } } as never);
-    }
-    expect(postedSteps(harness)).toEqual([
-      { type: "action", action: "Edited", parameter: "src/a.ts" },
-      { type: "action", action: "Edited", parameter: "src/b.ts" },
-    ]);
     harness.service.dispose();
   });
 });

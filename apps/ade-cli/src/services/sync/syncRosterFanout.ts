@@ -123,6 +123,7 @@ export function priorityRosterProject(project: SyncRosterProject, cap = ROSTER_P
       || chat.snoozedUntil
       || chat.snoozedAt
       || chat.nextWakeAt
+      || chat.awaitingOwnWorkAt
     ) {
       keep.add(chat.id);
     }
@@ -146,11 +147,17 @@ export function priorityRosterProject(project: SyncRosterProject, cap = ROSTER_P
     keep.add(chat.id);
   }
   for (const id of [...keep]) {
-    let parentId = byId.get(id)?.chatSessionId ?? byId.get(id)?.orchestrationParentSessionId ?? null;
+    let parentId = byId.get(id)?.chatSessionId
+      ?? byId.get(id)?.orchestrationParentSessionId
+      ?? byId.get(id)?.launchedBySessionId
+      ?? null;
     let guard = 0;
     while (parentId && byId.has(parentId) && !keep.has(parentId) && guard < 8) {
       keep.add(parentId);
-      parentId = byId.get(parentId)?.chatSessionId ?? byId.get(parentId)?.orchestrationParentSessionId ?? null;
+      parentId = byId.get(parentId)?.chatSessionId
+        ?? byId.get(parentId)?.orchestrationParentSessionId
+        ?? byId.get(parentId)?.launchedBySessionId
+        ?? null;
       guard += 1;
     }
   }
@@ -306,10 +313,19 @@ function rosterProjectHead(project: SyncRosterProject): Omit<SyncRosterProject, 
   return head;
 }
 
-// A roster project object is never changed after it is built, and the builder
-// returns the same object for a project that did not change, so its digest
-// (and its paged copy) are computed once per object.
+// A roster project or chat object is never mutated after it is built. When the
+// builder reuses unchanged references across ticks, per-chat and per-project
+// digests hit O(1) without running `JSON.stringify` + SHA-1 over 500 resting rows.
 const rosterProjectDigests = new WeakMap<SyncRosterProject, RosterProjectDigest>();
+const rosterChatDigests = new WeakMap<SyncRosterChat, string>();
+
+function digestRosterChat(chat: SyncRosterChat): string {
+  const known = rosterChatDigests.get(chat);
+  if (known !== undefined) return known;
+  const digest = sha1(JSON.stringify(chat));
+  rosterChatDigests.set(chat, digest);
+  return digest;
+}
 
 function digestRosterProject(project: SyncRosterProject): RosterProjectDigest {
   const known = rosterProjectDigests.get(project);
@@ -323,8 +339,14 @@ function computeRosterProjectDigest(project: SyncRosterProject): RosterProjectDi
   const chats = new Map<string, string>();
   const chatActivityParts: string[] = [];
   for (const chat of project.chats) {
-    chats.set(chat.id, sha1(JSON.stringify(chat)));
-    chatActivityParts.push(`${chat.id}:${chat.status}:${chat.awaitingInput ? 1 : 0}:${chat.archived ? 1 : 0}`);
+    chats.set(chat.id, digestRosterChat(chat));
+    // Collapse `turnOpenWorkCount` into absent / 0 / >0 so non-focused projects
+    // push immediately when silent-turn stall detection arms or clears (1→0 / 0→1)
+    // without churning on every parallel tool start/finish.
+    const openWorkBucket = chat.turnOpenWorkCount === 0 ? "0" : chat.turnOpenWorkCount != null ? "1" : "";
+    chatActivityParts.push(
+      `${chat.id}:${chat.status}:${chat.awaitingInput ? 1 : 0}:${chat.archived ? 1 : 0}:${chat.awaitingOwnWorkAt ? 1 : 0}:${openWorkBucket}`,
+    );
   }
   chatActivityParts.sort();
   const head = sha1(JSON.stringify(rosterProjectHead(project)));

@@ -1,11 +1,13 @@
-import { readBoundedBody, sha256Hex } from "../sinkUtils";
-import { scrubString } from "../sentryScrub";
+import { readBoundedBody } from "../sinkUtils";
+import { sha256Hex } from "../../../worker-common/src/crypto";
+import { scrubString } from "../../../worker-common/src/sentryScrub";
 import { unsettledPhoneMilli, unsettledPhoneMilliByUser } from "./credits";
 import { trustedHttpsOrigin } from "../trustedOrigin";
 import { captureCloudAction, captureCloudFreePlan, type CloudActionOrigin, type CloudWaitUntil } from "./analytics";
 import { CLOUD_WEB_BILLING_RETURN_PARAM, type CloudBillingReturnOutcome, type CloudCheckoutResult, type CloudFreeUnlockResult, type CloudPlanCleanupPick } from "./contract";
 import { freeModelsHoldOf, unlockFreePlanWithCard } from "./freePlanGithub";
 import { claimCardForFreeUnlock, isCloudBlocked, sendOwnerAlert } from "./blocks";
+import { ACCOUNT_DELETED_MESSAGE, deletionRecorded } from "./deletedAccount";
 import { accountEmail, sendCloudEmail } from "./email";
 import { json } from "./http";
 import { cloudReturnPageHtml } from "./returnPage";
@@ -20,6 +22,7 @@ import {
   compPlanOf,
   groupByUser,
   hasAccountTest,
+  hydrateUpstreamCredits,
   isCompAccount,
   isPaidDowngrade,
   paidPlanOf,
@@ -34,6 +37,7 @@ import {
   isProduction,
   logCloud,
   reportCloudFailure,
+  withBotLinks,
   type AccountRow,
   type CloudEnv,
   type CloudPlanChange,
@@ -240,6 +244,12 @@ async function expireOpenCheckouts(env: CloudEnv, customer: string): Promise<voi
   }
 }
 
+/** The account, for what Stripe is asked for it. A deleted one's sign-in token works for up to an hour more: refused before Stripe is asked anything. */
+async function loadLiveAccount(env: CloudEnv, userId: string, now: number): Promise<AccountRow> {
+  if (await deletionRecorded(env, userId)) throw new CloudBillingError("not_found", ACCOUNT_DELETED_MESSAGE, 404);
+  return loadAccount(env, userId, now);
+}
+
 /**
  * Checkout for a plan. A paid account asking for its other plan changes it in
  * place (`changePaidPlan`); a downgrade carries the person's pick (`cleanup`).
@@ -255,7 +265,7 @@ export async function createCheckoutUrl(
 ): Promise<CloudCheckoutResult> {
   const plan = requested ?? "plus";
   const { planPrice } = billingConfig(env, plan);
-  const account = await loadAccount(env, userId, now);
+  const account = await loadLiveAccount(env, userId, now);
   // The apps show the test plan (`ownerAccounts.ts`), so a change picked from
   // them could charge something other than what it says: none while a test runs.
   if (hasAccountTest(account)) {
@@ -380,7 +390,7 @@ const CARD_REFUSED_MESSAGE = "This card can't unlock free credits. Pick a plan, 
  */
 export async function createFreeUnlockUrl(env: CloudEnv, userId: string, back: BillingReturnUrlFor, ctx: { now: number; waitUntil?: CloudWaitUntil }): Promise<CloudFreeUnlockResult> {
   const waitUntil: CloudWaitUntil = ctx.waitUntil ?? ((promise) => { void promise; });
-  const account = await loadAccount(env, userId, ctx.now);
+  const account = await loadLiveAccount(env, userId, ctx.now);
   if (account.free_card_unlocked_at != null) return { url: null, unlocked: true };
   // `freeModelsHoldOf`: on a Free account with no card on file; a check still running clears on its own.
   const hold = freeModelsHoldOf(account);
@@ -402,7 +412,8 @@ export async function createFreeUnlockUrl(env: CloudEnv, userId: string, back: B
         captureCloudFreePlan(env, waitUntil, userId, "card_refused", null, ctx.now);
         throw new CloudBillingError("card_refused", claim === "taken" ? CARD_USED_MESSAGE : CARD_REFUSED_MESSAGE, 409);
       }
-      await unlockFreePlanWithCard(env, account, "card_on_file", { now: ctx.now, waitUntil });
+      // Nothing changed: another request unlocked it, or the account was deleted meanwhile, which this refuses.
+      if (!await unlockFreePlanWithCard(env, account, "card_on_file", { now: ctx.now, waitUntil })) await loadLiveAccount(env, userId, ctx.now);
       return { url: null, unlocked: true };
     }
     const customer = await ensureCustomer(env, account, ctx.now);
@@ -421,6 +432,7 @@ export async function createFreeUnlockUrl(env: CloudEnv, userId: string, back: B
       // Stripe 2026-09-30.endive replaced `payment_method_types` with `allowed_payment_method_types`.
       "allowed_payment_method_types[0]": "card",
       "payment_method_options[card][request_three_d_secure]": "any",
+      "custom_text[submit][message]": "$0.00 — you won't be charged. This is a one-time check to unlock free DAEX Cloud hours.",
       success_url: back("card"),
       cancel_url: back("card_cancelled"),
     });
@@ -484,13 +496,21 @@ export async function freeUnlockSessionsOf(env: CloudEnv, customerId: string, us
  * the backstop both call it, so it may run again for one session: the unlock
  * and the card's claim are once-only in SQL, an account already unlocked
  * claims no second card, and a refused session is kept (`refusedUnlockKey`, a
- * row that alerts nobody) so the person hears it once.
+ * row that alerts nobody) so the person hears it once. Stripe sends an event
+ * again for days: nothing is claimed, written or sent for an account deleted
+ * by then, or with no row (its Checkout made one, `createFreeUnlockUrl`).
  * True when this call unlocked the account.
  */
 export async function onFreeUnlockCompleted(env: CloudEnv, session: StripeObject, now: number, waitUntil: CloudWaitUntil): Promise<boolean> {
   const metadata = objectOf(session.metadata);
   const userId = textOf(session.client_reference_id) ?? textOf(metadata?.ade_user_id);
   if (!userId) return false;
+  const live = await env.DB.prepare(`select free_card_unlocked_at from cloud_accounts where user_id = ?1 and deleted_at is null
+    and not exists (select 1 from account_erasures where user_id = ?1)`).bind(userId).first<{ free_card_unlocked_at: number | null }>();
+  if (!live) {
+    logCloud("cloud.free_unlock_no_account", { status: textOf(session.status) });
+    return false;
+  }
   // Dated when the page opened, so a later look at the same page counts nothing more.
   const openedAt = typeof session.created === "number" ? session.created * 1000 : now;
   if (session.status !== "complete") {
@@ -503,13 +523,11 @@ export async function onFreeUnlockCompleted(env: CloudEnv, session: StripeObject
     reportCloudFailure("cloud.free_unlock_no_setup_intent", { userId });
     return false;
   }
+  if (live.free_card_unlocked_at != null) return false;
   const refusedKey = await refusedUnlockKey(textOf(session.id) ?? setupIntentId);
-  const known = await env.DB.prepare(`
-    select (select kind from cloud_owner_alerts where alert_key = ?) as refused, (select free_card_unlocked_at from cloud_accounts where user_id = ?) as unlocked_at
-  `).bind(refusedKey, userId).first<{ refused: string | null; unlocked_at: number | null }>();
-  if (known?.unlocked_at != null) return false;
-  if (known?.refused != null) {
-    if (known.refused !== REFUSED_TOLD) await tellCardRefused(env, userId, refusedKey, known.refused.endsWith(":taken"));
+  const refused = await env.DB.prepare("select kind from cloud_owner_alerts where alert_key = ?").bind(refusedKey).first<{ kind: string }>();
+  if (refused) {
+    if (refused.kind !== REFUSED_TOLD) await tellCardRefused(env, userId, refusedKey, refused.kind.endsWith(":taken"));
     return false;
   }
   const intent = await stripeRequest(env, "GET", `/setup_intents/${encodeURIComponent(setupIntentId)}?expand[]=payment_method`);
@@ -785,7 +803,7 @@ export async function pickPlanCleanup(env: CloudEnv, userId: string, planId: unk
 }
 
 export async function createPortalUrl(env: CloudEnv, userId: string, back: BillingReturnUrlFor, now: number): Promise<{ url: string }> {
-  const account = await loadAccount(env, userId, now);
+  const account = await loadLiveAccount(env, userId, now);
   if (!account.stripe_customer_id) throw new CloudBillingError("no_billing", "There's nothing to manage until you've bought a plan.", 409);
   try {
     const session = await stripeRequest(env, "POST", "/billing_portal/sessions", {
@@ -865,7 +883,7 @@ async function holdsExtraHoursItem(env: CloudEnv, subscriptionId: string): Promi
 }
 
 export async function setExtraHours(env: CloudEnv, userId: string, enabled: boolean, now: number): Promise<void> {
-  const account = await loadAccount(env, userId, now);
+  const account = await loadLiveAccount(env, userId, now);
   if (accountRules(account) !== "paid") throw new CloudBillingError("needs_paid_plan", "Extra credits need a paid plan.", 403);
   if (enabled && (!account.stripe_subscription_id || stripeRules(account) !== "paid")) {
     throw new CloudBillingError("needs_paid_plan", "Extra credits need a paid subscription on file. Pick a plan in Settings › DAEX Cloud to subscribe first.", 403);
@@ -1134,7 +1152,8 @@ export function subscriptionFactsOf(env: CloudEnv, id: string, subscription: Str
 async function reconcileExtraHoursPrice(env: CloudEnv, userId: string, subscription: SubscriptionFacts, now: number): Promise<void> {
   const item = subscription.hoursItem;
   if (!item) return;
-  const account = await env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(userId).first<AccountRow>();
+  const account = await env.DB.prepare("select plan, paid_plan, stripe_status from cloud_accounts where user_id = ?")
+    .bind(userId).first<Pick<AccountRow, "plan" | "paid_plan" | "stripe_status">>();
   if (!account || account.plan !== "paid" || account.stripe_status === "past_due") return;
   const plan = paidPlanOf(account);
   const target = extraHoursPriceFor(env, plan);
@@ -1684,8 +1703,10 @@ export async function reportExtraHours(env: CloudEnv, now = Date.now()): Promise
     env.DB.prepare("select * from cloud_computers where deleted_at is null and awake_since is not null and user_id in (select value from json_each(?))")
       .bind(JSON.stringify(accounts.map((account) => account.user_id))).all<ComputerRow>(),
     unsettledPhoneMilliByUser(env, accounts, now),
+    hydrateUpstreamCredits(env, accounts),
   ]);
-  const awakeByUser = groupByUser(awake.results ?? []);
+  const awakeRows = await withBotLinks(env, awake.results ?? []);
+  const awakeByUser = groupByUser(awakeRows);
 
   for (const account of accounts) {
     const live = liveUsedMilli(account, awakeByUser.get(account.user_id) ?? [], now) + (phoneMilliByUser.get(account.user_id) ?? 0);

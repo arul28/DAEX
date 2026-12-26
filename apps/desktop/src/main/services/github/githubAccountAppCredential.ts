@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { updateCredentialKeySync, type UpdatableCredentialStore } from "../../../shared/updateCredentialKey";
+import { updateCredentialKeyAsync, updateCredentialKeySync, type UpdatableCredentialStore } from "../../../shared/updateCredentialKey";
 import {
   createAccountAppTokenClient,
   GITHUB_ACCOUNT_APP_TOKEN_KEY,
   type AccountAppTokenClient,
   type AccountAppTokenStore,
 } from "../../../shared/github/accountAppTokenClient";
-import { resolveTrustedAccountDirectoryBaseUrl } from "../../../shared/accountDirectory";
+import { parseTrustedAccountDirectoryBaseUrl } from "../../../shared/accountDirectory";
 import type { GitHubAccountAppStatus, GitHubRepoRef } from "../../../shared/types";
 import {
   appGrantAllowsCapability,
@@ -22,9 +22,8 @@ import type { GitHubRelayAuthAuditLog } from "./githubRelayConfig";
  * The `account_app` credential for one GitHub service: the ADE account's
  * GitHub App sign-in, served by the account directory.
  *
- * The desktop GitHub service and its headless twin (the brain, also on a cloud
- * computer) each build one of these and call it from a few small blocks, so
- * the two stay the same:
+ * `githubService.ts` builds one of these for each app (the desktop, and the
+ * brain, also on a cloud computer) and calls it from a few small blocks:
  *
  * - the credential inventory asks `readToken()` (a cache read; a request only
  *   when the cached token reached its stop time);
@@ -68,6 +67,9 @@ function storeAdapter(store: CredentialStoreLike): AccountAppTokenStore {
     update: (mutator) => {
       updateCredentialKeySync(store, GITHUB_ACCOUNT_APP_TOKEN_KEY, mutator);
     },
+    updateAsync: async (mutator) => {
+      await updateCredentialKeyAsync(store, GITHUB_ACCOUNT_APP_TOKEN_KEY, mutator);
+    },
     identity: () => `account-app:${store.credentialStoreIdentity?.() ?? "unnamed"}`,
   };
 }
@@ -97,7 +99,7 @@ export function createGithubAccountAppCredential(deps: {
       getAccountUserId: () => getAccountUserId(),
       getDirectoryBaseUrl: () => {
         try {
-          return resolveTrustedAccountDirectoryBaseUrl(getDirectoryBaseUrl() ?? null);
+          return parseTrustedAccountDirectoryBaseUrl(getDirectoryBaseUrl());
         } catch {
           return null;
         }
@@ -202,7 +204,7 @@ export function createGithubAccountAppCredential(deps: {
   const adoptLocalSignIn = async (): Promise<void> => {
     if (!adoption) return;
     // A cache entry of another account (an account switch) is dropped first.
-    client?.dropForeignEntry();
+    await client?.dropForeignEntryAsync();
     await adoption.run();
   };
 

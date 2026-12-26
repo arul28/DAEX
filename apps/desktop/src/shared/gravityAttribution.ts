@@ -138,6 +138,11 @@ function cleanLandingUrl(value: unknown): string | undefined {
   }
 }
 
+/** Whether a Gravity click's capture timestamp is fresh (not expired and within allowed clock skew). */
+export function isGravityAttributionFresh(capturedAt: number, nowMs: number): boolean {
+  return capturedAt <= nowMs + FUTURE_SKEW_MS && nowMs - capturedAt <= GRAVITY_ATTRIBUTION_MAX_AGE_MS;
+}
+
 /**
  * The attribution with every field checked, or null when it holds no usable
  * click or is older than `GRAVITY_ATTRIBUTION_MAX_AGE_MS` at `nowMs`. Unknown
@@ -149,7 +154,7 @@ export function sanitizeGravityAttribution(value: unknown, nowMs: number): Gravi
   const click = cleanClick(source.click);
   const capturedAt = source.capturedAt;
   if (!click || typeof capturedAt !== "number" || !Number.isFinite(capturedAt)) return null;
-  if (capturedAt > nowMs + FUTURE_SKEW_MS || nowMs - capturedAt > GRAVITY_ATTRIBUTION_MAX_AGE_MS) return null;
+  if (!isGravityAttributionFresh(capturedAt, nowMs)) return null;
   const out: GravityAttribution = { click, capturedAt: Math.floor(capturedAt) };
   if (typeof source.visitorId === "string" && PIXEL_ID_VALUE.test(source.visitorId)) out.visitorId = source.visitorId;
   if (typeof source.sessionId === "string" && PIXEL_ID_VALUE.test(source.sessionId)) out.sessionId = source.sessionId;

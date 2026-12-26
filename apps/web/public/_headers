@@ -9,8 +9,6 @@
 /.well-known/apple-app-site-association
   Content-Type: application/json
 
-/videos/*
-  Cache-Control: public, max-age=86400, s-maxage=31536000
 /film/*
   Cache-Control: public, max-age=86400, s-maxage=31536000
 /images/*

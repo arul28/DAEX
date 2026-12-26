@@ -138,12 +138,29 @@ extension SyncService {
 struct SettingsWebhooksPage: View {
   let syncService: SyncService
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  /// Nil until they were read once; opened again, the page starts from what it
+  /// last showed for this computer and project.
   @State private var automations: [MobileWebhookAutomation]?
+  @State private var loadedScope: String
   @State private var errorMessage: String?
+
+  init(syncService: SyncService) {
+    self.syncService = syncService
+    let scope = syncService.settingsScope
+    _loadedScope = State(initialValue: scope)
+    _automations = State(initialValue: Self.known(scope))
+  }
+
+  private static func known(_ scope: String) -> [MobileWebhookAutomation]? {
+    ScreenMemory.shared.value("settings-webhooks", scope: scope)
+  }
+
+  private var hasRows: Bool { automations?.isEmpty == false }
+  private var connected: Bool { syncService.connectionState == .connected }
 
   var body: some View {
     List {
-      if let errorMessage {
+      if let errorMessage, !hasRows {
         Section {
           ADESettingsNotice(message: errorMessage, tone: .warn)
             .listRowBackground(Color.clear)
@@ -182,20 +199,33 @@ struct SettingsWebhooksPage: View {
     .navigationTitle("Webhooks")
     .navigationBarTitleDisplayMode(.inline)
     .settingsPageClose()
+    .adeRefreshNotice(hasRows ? errorMessage : nil) { Task { await load() } }
     .refreshable { await load() }
-    .task { await load() }
+    .task(id: "\(connected):\(syncService.settingsScope)") {
+      if connected || automations == nil { await load() }
+    }
   }
 
   private func load() async {
+    let scope = syncService.settingsScope
+    if loadedScope != scope {
+      automations = Self.known(scope)
+      errorMessage = nil
+      loadedScope = scope
+    }
     guard syncService.supportsWebhookAutomations else {
       errorMessage = "Update \(Brand.name) on your computer to see webhooks here."
-      automations = []
+      if automations == nil { automations = [] }
       return
     }
     do {
-      automations = try await syncService.fetchWebhookAutomations()
+      let read = try await syncService.fetchWebhookAutomations()
+      guard scope == syncService.settingsScope else { return }
+      if read != automations { automations = read }
       errorMessage = nil
+      ScreenMemory.shared.store(read, "settings-webhooks", scope: scope)
     } catch {
+      guard !Task.isCancelled, scope == syncService.settingsScope else { return }
       errorMessage = error.localizedDescription
       if automations == nil { automations = [] }
     }
@@ -248,6 +278,15 @@ struct WebhookAutomationDetailPage: View {
   @State private var openDelivery: MobileWebhookDeliverySummary?
   @State private var copied = false
 
+  init(syncService: SyncService, automation: MobileWebhookAutomation) {
+    self.syncService = syncService
+    self.automation = automation
+    _deliveries = State(initialValue: ScreenMemory.shared.value(
+      "settings-webhook:\(automation.hookId)",
+      scope: syncService.settingsScope
+    ))
+  }
+
   var body: some View {
     List {
       Section {
@@ -286,7 +325,7 @@ struct WebhookAutomationDetailPage: View {
       }
 
       Section {
-        if let errorMessage {
+        if let errorMessage, deliveries?.isEmpty != false {
           Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
             .font(.system(size: 13))
             .foregroundStyle(ADEColor.warning)
@@ -315,6 +354,7 @@ struct WebhookAutomationDetailPage: View {
     .navigationTitle(automation.ruleName)
     .navigationBarTitleDisplayMode(.inline)
     .settingsPageClose()
+    .adeRefreshNotice(deliveries?.isEmpty == false ? errorMessage : nil) { Task { await load() } }
     .refreshable { await load() }
     .task { await load() }
     .sheet(item: $openDelivery) { delivery in
@@ -345,10 +385,15 @@ struct WebhookAutomationDetailPage: View {
   }
 
   private func load() async {
+    let scope = syncService.settingsScope
     do {
-      deliveries = try await syncService.fetchWebhookDeliveries(hookId: automation.hookId)
+      let read = try await syncService.fetchWebhookDeliveries(hookId: automation.hookId)
+      guard scope == syncService.settingsScope else { return }
+      if read != deliveries { deliveries = read }
       errorMessage = nil
+      ScreenMemory.shared.store(read, "settings-webhook:\(automation.hookId)", scope: scope)
     } catch {
+      guard !Task.isCancelled else { return }
       errorMessage = error.localizedDescription
       if deliveries == nil { deliveries = [] }
     }

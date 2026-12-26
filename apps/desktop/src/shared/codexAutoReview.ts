@@ -1,13 +1,15 @@
 /**
  * Codex's auto-review (codex app-server 0.172).
  *
- * With `approvals_reviewer = "auto_review"` in the person's Codex config,
- * Codex routes an approval (a sandbox escape, a blocked network call, an MCP
- * approval) to a reviewer subagent instead of the person, and reports it as
+ * In DAEX's Auto, or with `approvals_reviewer = "auto_review"` in the person's
+ * Codex config, Codex routes an approval (a sandbox escape, a blocked network
+ * call, an MCP approval) to a reviewer subagent, not the person, and reports it as
  * `item/autoApprovalReview/started` and `…/completed` (`[UNSTABLE]` in the
  * schema): a status (`approved`, `denied`, `timedOut`, `aborted`), a risk
- * level, the user authorization it read, and its rationale. Codex's default
- * is `user`, and DAEX keeps it: DAEX never turns the reviewer on.
+ * level, the user authorization it read, and its rationale. Codex 0.180 makes
+ * the reviewer its own default for `on-request` in the workspace sandbox;
+ * outside Auto DAEX names the person instead (`codexReviewerUnlessConfigured`
+ * in chats, `codexPersonReviewerArgs` for the CLI).
  *
  * A denied action can still be approved by the person through
  * `thread/approveGuardianDeniedAction { threadId, event }`, where `event` is
@@ -20,6 +22,8 @@
  *
  * Pure: imported by the brain and the renderer.
  */
+
+import { isRecord } from "./guards";
 
 export type CodexAutoReviewVerdict = "approved" | "denied" | "timedOut" | "aborted";
 export type CodexAutoReviewRisk = "low" | "medium" | "high" | "critical";
@@ -36,10 +40,6 @@ export function parseCodexAutoReviewItemId(itemId: string | null | undefined): s
   if (typeof itemId !== "string" || !itemId.startsWith(ITEM_PREFIX)) return null;
   const reviewId = itemId.slice(ITEM_PREFIX.length).trim();
   return reviewId || null;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value != null && typeof value === "object" && !Array.isArray(value);
 }
 
 function text(value: unknown): string | null {

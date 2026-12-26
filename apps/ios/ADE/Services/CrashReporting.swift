@@ -1,4 +1,5 @@
 import Combine
+import Darwin
 import Foundation
 import Sentry
 
@@ -78,8 +79,11 @@ enum CrashReporting {
       options.tracePropagationTargets = firstPartyTargets
       options.enableCaptureFailedRequests = true
       options.failedRequestTargets = firstPartyTargets
+      // With both rates 0 the SDK never draws the screen. Any rate above 0
+      // draws it on the main thread all through the launch, error or not, so
+      // the choice is per launch and a chosen one keeps every error's replay.
       options.sessionReplay.sessionSampleRate = 0
-      options.sessionReplay.onErrorSampleRate = 1.0
+      options.sessionReplay.onErrorSampleRate = LaunchRecorder.thisLaunch == .sentryOnError ? 1.0 : 0
       options.sessionReplay.maskAllText = true
       options.sessionReplay.maskAllImages = true
       options.beforeBreadcrumb = { crumb in ADECrashScrubber.scrub(crumb) }
@@ -100,10 +104,9 @@ enum CrashReporting {
       }
     }
     // The tags every ADE Sentry project carries (`sentryCommonTags` in
-    // `shared/sentry/config.ts`). `is_internal` is set for Apple's review farm
-    // only; a person's phone has no team-install marker. The OS is Sentry's
-    // own `os` tag. `machine_id` is this app on this phone, the value PostHog
-    // events carry (`DirectPostHogProductAnalyticsSink.machineID`).
+    // `shared/sentry/config.ts`). The OS is Sentry's own `os` tag. `machine_id`
+    // is this app on this phone, the value PostHog events carry
+    // (`DirectPostHogProductAnalyticsSink.machineID`).
     let reportEnvironment = sentryEnvironment(isDevelopmentRun: isDevelopmentRun, releaseChannel: distribution.releaseChannel)
     SentrySDK.configureScope { scope in
       scope.setTag(value: "ios", key: "surface")
@@ -111,21 +114,38 @@ enum CrashReporting {
       scope.setTag(value: isDevelopmentRun ? "development" : distribution.releaseChannel, key: "release_channel")
       scope.setTag(value: reportEnvironment, key: "environment")
       scope.setTag(value: distribution.rawValue, key: "distribution")
-      if let review = ADEAnalyticsReviewContext.current {
-        scope.setTag(value: review.rawValue, key: "review_context")
-        scope.setTag(value: "true", key: "is_internal")
-      }
+      // Lets hangs be compared between launches with and without a recorder.
+      scope.setTag(value: LaunchRecorder.thisLaunch.rawValue, key: "launch_recorder")
       if let machineID = DirectPostHogProductAnalyticsSink.machineID {
         scope.setTag(value: machineID, key: "machine_id")
       }
     }
+    setReviewTags()
     setUser(accountId: nil)
+  }
+
+  /// Marks, or stops marking, every later event as one from Apple's review farm.
+  /// `is_internal` means only that here: a person's phone has no team-install
+  /// marker.
+  static func setReviewTags() {
+    guard didStart else { return }
+    let review = ADEAnalyticsReviewContext.current
+    SentrySDK.configureScope { scope in
+      if let review {
+        scope.setTag(value: review.rawValue, key: "review_context")
+        scope.setTag(value: "true", key: "is_internal")
+      } else {
+        scope.removeTag(key: "review_context")
+        scope.removeTag(key: "is_internal")
+      }
+    }
   }
 
   /// Reports a handled error. `context` holds short facts such as `area`; values
   /// are scrubbed before they are sent. Cancellations and benign offline states
-  /// are dropped, because they are not bugs.
-  static func capture(_ error: Error, context: [String: String] = [:]) {
+  /// are dropped, because they are not bugs. `withText: false` leaves out what
+  /// the error says: a computer's answer can name a project or a folder.
+  static func capture(_ error: Error, context: [String: String] = [:], withText: Bool = true) {
     if error is CancellationError { return }
     if let urlError = error as? URLError, benignURLErrorCodes.contains(urlError.code) { return }
     // A paired machine that is asleep, busy or on a slow link; the user is
@@ -134,13 +154,49 @@ enum CrashReporting {
     let area = context["area"] ?? "unknown"
     let typeName = errorTypeName(error)
     let fingerprint = ["ios", area, typeName]
-    _ = SentrySDK.capture(error: reportableError(error, typeName: typeName)) { scope in
+    var reported = reportableError(error, typeName: typeName)
+    if !withText {
+      let bare = reported as NSError
+      reported = NSError(domain: bare.domain, code: bare.code, userInfo: [NSLocalizedDescriptionKey: typeName])
+    }
+    _ = SentrySDK.capture(error: reported) { scope in
       scope.setFingerprint(fingerprint)
       scope.setTag(value: area, key: "area")
       scope.setContext(value: ADECrashScrubber.scrubDictionary(context as [String: Any]), key: "ade")
+      guard withText else { return }
       // The associated values, which the title must not carry, with every
       // quoted value (a machine name, a route label) left out.
       scope.setExtra(value: redactedErrorDescription(error), key: "error_description")
+    }
+  }
+
+  /// Reports a project change or copy that failed beside the message the
+  /// person sees: its category and codes, never its text. An expected refusal
+  /// (no connection, a rule of the account, a folder to choose) is not a bug,
+  /// so it stays a breadcrumb.
+  static func captureProjectFailure(_ error: Error, area: String) {
+    var context = ["area": area]
+    var expected = false
+    if let change = error as? AccountProjectsClient.ChangeError {
+      if let status = change.status {
+        context["category"] = status >= 500 || change.unconfirmed ? "server" : "refused"
+        context["status"] = String(status)
+      } else {
+        context["category"] = "no_answer"
+      }
+      context["code"] = change.code
+      expected = change.status == nil || change.code == "verification_required"
+    } else if let copy = error as? PhoneCopyFailure {
+      context["category"] = copy.isRefusal ? "refused" : "copy_stopped"
+      expected = copy.isRefusal
+    } else {
+      context["category"] = "failed"
+      context["code"] = String((error as NSError).code)
+    }
+    if expected {
+      breadcrumb(area, message: "expected refusal", data: context)
+    } else {
+      capture(error, context: context, withText: false)
     }
   }
 
@@ -222,6 +278,7 @@ enum CrashReporting {
       scope.setTag(value: screen, key: "screen")
     }
     breadcrumb("screen", message: screen)
+    MainStackMonitor.checkSoon()
   }
 
   /// Sets the Sentry user. A non-empty `accountId` (the Clerk user id) is hashed
@@ -285,13 +342,60 @@ enum CrashReporting {
     )
   }
 
+  /// Early cold-launch window in which an unattributed hang (no in-app frame
+  /// and no shown ADE screen yet) gets its own `launch_no_app_frame`
+  /// fingerprint so launch freezes do not merge into the post-launch
+  /// `no_app_frame` catch-all bucket (`ADE-IOS-3D`).
+  static let launchHangWindowSeconds = 10
+
+  static func appHangSecondsSinceLaunch(
+    hangSnapshotSeconds: Int?,
+    appContext: [String: Any]?,
+    eventTimestamp: Date?
+  ) -> Int? {
+    if let hangSnapshotSeconds { return hangSnapshotSeconds }
+    guard let eventTimestamp, let rawStart = appContext?["app_start_time"] else { return nil }
+    let startDate: Date?
+    if let date = rawStart as? Date {
+      startDate = date
+    } else if let text = rawStart as? String {
+      startDate = (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(text))
+        ?? (try? Date.ISO8601FormatStyle(includingFractionalSeconds: false).parse(text))
+    } else if let number = rawStart as? NSNumber {
+      startDate = Date(timeIntervalSince1970: number.doubleValue)
+    } else {
+      startDate = nil
+    }
+    guard let startDate else { return nil }
+    let elapsed = eventTimestamp.timeIntervalSince(startDate)
+    guard elapsed.isFinite, elapsed >= 0 else { return nil }
+    return Int(elapsed)
+  }
+
+  static func appHangFingerprintSite(
+    innermostAppFunction: String?,
+    shownScreen: String?,
+    isMetricKitHang: Bool,
+    secondsSinceLaunch: Int?
+  ) -> String {
+    if let innermostAppFunction { return innermostAppFunction }
+    if !isMetricKitHang, let shownScreen { return "screen:\(shownScreen)" }
+    if !isMetricKitHang,
+       let secondsSinceLaunch,
+       (0...launchHangWindowSeconds).contains(secondsSinceLaunch) {
+      return "launch_no_app_frame"
+    }
+    return "no_app_frame"
+  }
+
   /// One issue per kind of app hang, not per duration. The SDK titles a hang
   /// with its length ("App hanging between 3.9 and 4.7 seconds") and the
   /// phone's stacks differ in system frames, so Sentry made a new issue for
   /// nearly every hang. The kind is the exception type (`App Hang Fully
   /// Blocked`, `Fatal App Hang Fully Blocked` for a watchdog kill) plus where
   /// the main thread was: the innermost ADE function when the phone named
-  /// one, else the ADE screen shown (`screen` tag), else `no_app_frame`.
+  /// one, else the ADE screen shown (`screen` tag), else `launch_no_app_frame`
+  /// within the early cold-launch window, else `no_app_frame`.
   /// Keying a stack with no ADE frame on its innermost system library split
   /// one freeze into many issues (SwiftUI, CoreFoundation, QuartzCore, … by
   /// where the sampler caught it); the screen is what tells which view hung.
@@ -314,18 +418,33 @@ enum CrashReporting {
     let screenTag: String? = event.tags?["screen"]
     // Only one of ADE's own screen names reaches a fingerprint.
     let shownScreen: String? = screenTag.flatMap { ADEAnalyticsScreen(rawValue: $0)?.rawValue }
-    let screenSite: String? = isMetricKitHang ? nil : shownScreen.map { "screen:\($0)" }
-    let site: String = innermostAppFunction(frames) ?? screenSite ?? "no_app_frame"
+    // A MetricKit report arrives a day later, so this launch's age and publish
+    // counts say nothing about it.
+    let hangSnapshot: [String: Any]? = isMetricKitHang ? nil : ADEHangContext.shared.snapshot(at: event.timestamp)
+    // Fatal cold-launch hangs are reported on the next launch, so `hangSnapshot`
+    // is nil. Fall back to Sentry's per-event `context.app.app_start_time` vs
+    // `event.timestamp` so fatal launch hangs still bucket as `launch_no_app_frame`.
+    let secondsSinceLaunch = isMetricKitHang
+      ? nil
+      : appHangSecondsSinceLaunch(
+        hangSnapshotSeconds: hangSnapshot?["seconds_since_launch"] as? Int,
+        appContext: event.context?["app"],
+        eventTimestamp: event.timestamp
+      )
+    let site = appHangFingerprintSite(
+      innermostAppFunction: innermostAppFunction(frames),
+      shownScreen: shownScreen,
+      isMetricKitHang: isMetricKitHang,
+      secondsSinceLaunch: secondsSinceLaunch
+    )
     let kind = isMetricKitHang ? ["ios", "mx_hang"] : ["ios", "app_hang", type]
     event.fingerprint = kind + [site]
-    // A MetricKit report arrives a day later, so this launch's publish counts
-    // say nothing about it.
     if isMetricKitHang { return }
     // What fed the main thread before the hang. Many hangs hold no ADE frame
     // at all: the stack is SwiftUI working through view updates (ADE-IOS-27,
     // 8 seconds after launch) and says nothing about which state kept
     // changing. The publish counts and the app's age do.
-    if var hang = ADEHangContext.shared.snapshot(at: event.timestamp) {
+    if var hang = hangSnapshot {
       // A phone in Low Power Mode or running hot is slowed down: a 4 s SwiftUI
       // update with no ADE frame on a throttled CPU (ADE-IOS-2M came at 5%
       // battery) reads differently from one on a cool, charged phone.
@@ -670,12 +789,13 @@ enum ADECrashScrubber {
     #"lin_(?:api|oauth)_[A-Za-z0-9]{20,}"#,
     #"sntrys_[A-Za-z0-9_=-]{20,}"#,
     #"(?:xai-|gsk_|hf_|npm_|sk_live_|sk_test_|rk_live_)[A-Za-z0-9_-]{16,}"#,
+    #"\b(?:crsr|grok)_[A-Za-z0-9]{24,}"#,
     #"ya29\.[A-Za-z0-9._-]{20,}"#,
     #"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"#,
     #"(?i)(?:Bearer|Basic)\s+\S+"#,
     #"(?i)(?<=://)[^\s/@:]+:[^\s/@]+(?=@)"#,
     #"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)"#,
-    #"(?i)\b(?:api[_-]?key|token|secret|password|authorization|cookie|code|pin)\s*[:=]\s*\S+"#,
+    #"(?i)\b(?:api[_-]?key|token|secret|password|authorization|cookie|code|pin|(?:__clerk_)?ticket)"?\s*[:=]\s*(?:"[^"\n]*"|[^\s&#",;}]+)"#,
     #"phc_[A-Za-z0-9_-]{8,}"#,
     #"/Users/[^/\s]+"#,
   ].compactMap { try? NSRegularExpression(pattern: $0) }
@@ -788,10 +908,51 @@ final class ADEHangContext {
   private static let reported = 10
 
   private let lock = NSLock()
-  private let startedAt = ProcessInfo.processInfo.systemUptime
-  private let startedDate = Date()
+  /// Matched pair captured together at init so `hangUptime` stays aligned with
+  /// `ProcessInfo.processInfo.systemUptime` even across device sleep or iOS
+  /// prewarming (never breaking publish-bucket mapping).
+  private let startedAt: TimeInterval
+  private let startedDate: Date
+  /// Launch-age anchor: prefers kernel `p_starttime` only on a non-prewarmed
+  /// cold launch when the gap to `startedDate` is within the launch window.
+  private let launchStartDate: Date
   private var counts: [String: [Int]] = [:]
   private var newestSecond: [String: Int] = [:]
+
+  init() {
+    let nowUptime = ProcessInfo.processInfo.systemUptime
+    let nowDate = Date()
+    self.startedDate = nowDate
+    self.startedAt = nowUptime
+    let isPrewarmed = ProcessInfo.processInfo.environment["ActivePrewarm"] == "1"
+    if !isPrewarmed,
+       let procStart = Self.processStartDate(),
+       procStart <= nowDate {
+      let gap = nowDate.timeIntervalSince(procStart)
+      if gap >= 0, gap <= Double(CrashReporting.launchHangWindowSeconds), gap <= nowUptime {
+        self.launchStartDate = procStart
+      } else {
+        self.launchStartDate = nowDate
+      }
+    } else {
+      self.launchStartDate = nowDate
+    }
+  }
+
+  /// Kernel process start timestamp (`KERN_PROC_PID` `kp_proc.p_starttime`), so
+  /// lazy initialization of `ADEHangContext.shared` after a cold-launch freeze
+  /// still measures launch age from actual process start.
+  private static func processStartDate() -> Date? {
+    var info = kinfo_proc()
+    var size = MemoryLayout<kinfo_proc>.stride
+    var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
+    let status = sysctl(&mib, u_int(mib.count), &info, &size, nil, 0)
+    guard status == 0, size == MemoryLayout<kinfo_proc>.stride else { return nil }
+    let tv = info.kp_proc.p_starttime
+    guard tv.tv_sec > 0, (0..<1_000_000).contains(tv.tv_usec) else { return nil }
+    let seconds = Double(tv.tv_sec) + Double(tv.tv_usec) / 1_000_000.0
+    return Date(timeIntervalSince1970: seconds)
+  }
 
   func notePublish(_ source: String, uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
     let second = Int(uptime)
@@ -810,9 +971,11 @@ final class ADEHangContext {
     guard hangUptime >= startedAt else { return nil }
     let hangSecond = Int(hangUptime)
     let nowSecond = max(Int(uptime), hangSecond)
+    let eventDate = date ?? Date()
+    let launchAgeSeconds = max(0, Int(eventDate.timeIntervalSince(launchStartDate)))
     lock.lock()
     defer { lock.unlock() }
-    var result: [String: Any] = ["seconds_since_launch": Int(hangUptime - startedAt)]
+    var result: [String: Any] = ["seconds_since_launch": launchAgeSeconds]
     // A hang so long that its start has left the ring: the counts are gone.
     guard nowSecond - hangSecond <= Self.kept - Self.reported else { return result }
     var publishes: [String: Any] = [:]

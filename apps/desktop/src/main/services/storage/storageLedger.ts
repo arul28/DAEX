@@ -220,6 +220,8 @@ export const LEDGER_LAYOUT_COVERAGE: Readonly<Record<string, string | null>> = {
   context: null,
   history: null,
   reflections: null,
+  // Intentionally unmanaged: one empty file that names the project's settings.
+  "project-keys": null,
   // Intentionally unmanaged: credentials. Never auto-managed by storage tooling.
   secrets: null,
 };

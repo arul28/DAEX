@@ -174,11 +174,11 @@ a leaked child process holding a temp tree open starves later test suites.
 have it open must accept `EPERM|EACCES|EBUSY` on `win32` as contention — see
 `isLockContention()` in
 `apps/ade-cli/src/services/credentials/credentialFileIo.ts`. The shared
-exclusive lock (`isExclusiveFileLockContention` in
+exclusive lock (`lockContention()` in
 `apps/ade-cli/src/lib/exclusiveFileLock.ts`, used by the socket spawn lock and
-the service install lock) accepts only `EEXIST` and `EBUSY`: libuv opens with
-`FILE_SHARE_DELETE`, so a delete-pending name does not occur there, and
-retrying `EPERM`/`EACCES` would hide a real permission error behind a timeout.
+the service install lock) accepts `EEXIST` and `EBUSY` for the whole wait, and
+`EPERM`/`EACCES` only for the first second: a delete-pending name clears in a
+moment, and a longer wait would hide a real permission error behind a timeout.
 Measure on Windows before widening either one.
 Directory removal needs bounded retries (`removeCursorSdkRuntimePath()` in
 `apps/desktop/src/main/services/chat/cursorSdkPool.ts` retries `fs.rmSync` 40×

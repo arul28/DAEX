@@ -2,7 +2,8 @@
 // (Clerk JWTs) and Linear viewer-organization tokens.
 
 import { createRemoteJWKSet, decodeJwt, jwtVerify, type JWTPayload } from "jose";
-import { isRecord, json, readNested, readString, type RelayEnv, sha256Hex } from "./shared";
+import { isRecord, json, readNested, readString, type RelayEnv } from "./shared";
+import { sha256Hex } from "../../worker-common/src/crypto";
 
 type LinearViewerOrganizationResult =
   | { authorized: true; organizationId: string }
@@ -44,6 +45,9 @@ function isAllowedAccountToken(payload: JWTPayload, oauthClientIds: string[]): b
   const clientId = typeof (payload as Record<string, unknown>).client_id === "string"
     ? String((payload as Record<string, unknown>).client_id)
     : null;
+  // The iPhone app signs in with Clerk itself: its session token names a session
+  // (`sid`) and no client or audience. A token made for any OAuth client names that client.
+  if (payload.aud === undefined && clientId === null && typeof payload.sid === "string" && payload.sid) return true;
   return oauthClientIds.some((id) =>
     audienceIncludes(payload.aud, id) || payload.azp === id || clientId === id);
 }

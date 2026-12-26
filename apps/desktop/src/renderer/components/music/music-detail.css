@@ -41,3 +41,11 @@
 .ade-music-hero-sub { color: var(--color-fg); font-size: 15px; font-weight: 600; opacity: 0.86; }
 .ade-music-hero-meta { color: var(--kit-text-3); font-size: 11.5px; }
 .ade-music-hero-actions { display: flex; gap: 10px; margin-top: 14px; }
+
+.ade-music-hero.is-artist { align-items: center; }
+.ade-music-hero-art.is-round { border-radius: 999px; }
+/* Stays in view beside a long list of top songs. */
+.ade-music-latest { position: sticky; top: 12px; }
+@container music (max-width: 900px) {
+  .ade-music-latest { position: static; }
+}

@@ -6,6 +6,7 @@ import {
   unsignedIpaCommand,
 } from "../src/cloud/phoneRevylUnsignedIpa";
 import type { CloudEnv } from "../src/cloud/store";
+import { sqliteD1 } from "./sqliteD1";
 
 const originalFetch = globalThis.fetch;
 
@@ -18,62 +19,14 @@ const APP_ID = "11111111-1111-4111-8111-111111111111";
 const VERSION_ID = "22222222-2222-4222-8222-222222222222";
 const JOB_ID = "33333333-3333-4333-8333-333333333333";
 
-function makeFakeDb() {
-  const builds = new Map<string, { id: string; user_id: string; job: string; ended_at: number | null }>();
-  const db = {
-    prepare(sql: string) {
-      let binds: unknown[] = [];
-      return {
-        bind(...args: unknown[]) {
-          binds = args;
-          return this;
-        },
-        async first<T>() {
-          if (sql.includes("from cloud_phone_revyl")) {
-            return {
-              user_id: "user-1",
-              external_id: "ade-user-1",
-              app_id: APP_ID,
-            } as T;
-          }
-          if (sql.includes("from cloud_phone_builds")) {
-            const active = [...builds.values()].find((b) => b.ended_at === null);
-            return (active ?? null) as T;
-          }
-          return null as T;
-        },
-        async all<T>() {
-          return { results: [] as T[] };
-        },
-        async run() {
-          if (sql.startsWith("insert into cloud_phone_builds")) {
-            const hasActive = [...builds.values()].some((b) => b.ended_at === null);
-            if (hasActive) return { meta: { changes: 0 } };
-            const id = String(binds[0]);
-            builds.set(id, { id, user_id: String(binds[1]), job: "unknown", ended_at: null });
-            return { meta: { changes: 1 } };
-          }
-          if (sql.startsWith("delete from cloud_phone_builds")) {
-            const id = String(binds[0]);
-            const deleted = builds.delete(id);
-            return { meta: { changes: deleted ? 1 : 0 } };
-          }
-          if (sql.includes("update cloud_phone_builds set job = ?")) {
-            const job = String(binds[0]);
-            const id = String(binds[1]);
-            const row = builds.get(id);
-            if (row) row.job = job;
-            return { meta: { changes: row ? 1 : 0 } };
-          }
-          return { meta: { changes: 0 } };
-        },
-      };
-    },
-  };
-  return { db, builds };
+/** The account's Revyl app, on the real schema. */
+function makeDb() {
+  const db = sqliteD1();
+  db.insert("cloud_phone_revyl", { user_id: "user-1", external_id: "ade-user-1", app_id: APP_ID, created_at: 0, updated_at: 0 });
+  return { db: db.DB, builds: () => db.stored<{ job: string }>("cloud_phone_builds") };
 }
 
-function makeEnv(db: unknown): CloudEnv {
+function makeEnv(db: D1Database): CloudEnv {
   return {
     DB: db,
     REVYL_PARTNER_API_KEY: "partner-secret",
@@ -137,7 +90,7 @@ describe("phoneRevylUnsignedIpa contract", () => {
   });
 
   it("starts unsigned .ipa build without Apple Developer secrets and unclaims on 4xx refusal", async () => {
-    const { db, builds } = makeFakeDb();
+    const { db, builds } = makeDb();
     const env = makeEnv(db);
 
     // Rejects prebuilt flag.
@@ -166,7 +119,7 @@ describe("phoneRevylUnsignedIpa contract", () => {
       { refusal: async () => null, onEnded: async () => undefined },
     );
     expect(refusedRes.status).toBe(422);
-    expect(builds.size).toBe(0);
+    expect(builds()).toHaveLength(0);
 
     // Successful start claims, records build_job_id, and enforces remaining runner maxSeconds cap.
     let capturedTimeoutSeconds: unknown = null;
@@ -197,11 +150,11 @@ describe("phoneRevylUnsignedIpa contract", () => {
     expect(okRes.status).toBe(200);
     expect(await okRes.json()).toEqual({ build_job_id: JOB_ID });
     expect(capturedTimeoutSeconds).toBe(180);
-    expect([...builds.values()][0]?.job).toBe(JOB_ID);
+    expect(builds()[0]?.job).toBe(JOB_ID);
   });
 
   it("enforces app_id tenant isolation on build.download_url", async () => {
-    const { db } = makeFakeDb();
+    const { db } = makeDb();
     const env = makeEnv(db);
 
     // Another app's version must be rejected with 404.

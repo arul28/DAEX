@@ -2,7 +2,6 @@ import type { SyncCredentialStore } from "../../../../../ade-cli/src/services/cr
 import { DEFAULT_GITHUB_RELAY_API_BASE_URL } from "../github/githubRelayConfig";
 import type { AdeDb } from "../state/kvDb";
 
-export const LINEAR_RELAY_API_BASE_REF = "automations.linearRelay.apiBaseUrl";
 export const LINEAR_RELAY_WEBHOOK_ID_REF = "automations.linearRelay.webhookId";
 export const LINEAR_RELAY_ORGANIZATION_ID_REF = "automations.linearRelay.organizationId";
 export const LINEAR_RELAY_SECRET_REF = "automations.linearRelay.secretRef";
@@ -28,10 +27,10 @@ function readString(db: LinearRelayKvStore, key: string): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
-export function resolveLinearRelayBaseUrl(db: LinearRelayKvStore): string {
+/** From this computer's environment, else DAEX's own; the same for every project. */
+export function resolveLinearRelayBaseUrl(): string {
   return (
-    readString(db, LINEAR_RELAY_API_BASE_REF)
-    || process.env[LINEAR_RELAY_API_BASE_ENV_KEY]?.trim()
+    process.env[LINEAR_RELAY_API_BASE_ENV_KEY]?.trim()
     || DEFAULT_LINEAR_RELAY_API_BASE_URL
   ).replace(/\/+$/, "");
 }

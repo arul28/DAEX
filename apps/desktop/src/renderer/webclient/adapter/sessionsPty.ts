@@ -10,7 +10,12 @@ import type {
   TerminalSessionDetail,
   TerminalSessionSummary,
 } from "../../../shared/types";
-import type { WorkBoardMoveTarget } from "../../../shared/types/chat";
+import { SESSIONS_INVALIDATED_SESSION_ID } from "../../../shared/types/sessions";
+import type {
+  GenerateLeadAvatarArgs,
+  SetSessionLeadArgs,
+  WorkBoardMoveTarget,
+} from "../../../shared/types/chat";
 import type { SessionWorkGroup, WorkGroupSummary } from "../../../shared/workGroups";
 import type {
   SyncTerminalHistoryResponsePayload,
@@ -150,7 +155,7 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
     events.on("sessionsInvalidated", () => {
       invalidateSessionLists();
       events.emit("sessionsChanged", {
-        sessionId: "__ade_web_invalidation__",
+        sessionId: SESSIONS_INVALIDATED_SESSION_ID,
         reason: "meta-updated",
       });
     })
@@ -526,7 +531,7 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
       );
       invalidateSessionLists();
       events.emit("sessionsChanged", {
-        sessionId: "__ade_web_invalidation__",
+        sessionId: SESSIONS_INVALIDATED_SESSION_ID,
         reason: "meta-updated",
       });
       return result;
@@ -544,7 +549,7 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
       );
       invalidateSessionLists();
       events.emit("sessionsChanged", {
-        sessionId: "__ade_web_invalidation__",
+        sessionId: SESSIONS_INVALIDATED_SESSION_ID,
         reason: "meta-updated",
       });
       return typeof result === "number" ? result : (result?.updated ?? 0);
@@ -556,6 +561,34 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
         {},
         { fallback: [], idempotent: true },
       );
+    },
+    setLead: async (
+      args: SetSessionLeadArgs,
+      pin?: RuntimePinArg,
+    ): Promise<TerminalSessionSummary | null> => {
+      assertWebRuntimePinRoutable("sessions.setLead", pin, infra);
+      const result = await commands.call<TerminalSessionSummary | null>(
+        "work.setLead",
+        args,
+        mutation,
+      );
+      invalidateSessionLists();
+      notifySessionsChanged([args.sessionId]);
+      return result ?? null;
+    },
+    generateLeadAvatar: async (
+      args: GenerateLeadAvatarArgs,
+      pin?: RuntimePinArg,
+    ): Promise<TerminalSessionSummary | null> => {
+      assertWebRuntimePinRoutable("sessions.generateLeadAvatar", pin, infra);
+      const result = await commands.call<TerminalSessionSummary | null>(
+        "work.generateLeadAvatar",
+        args,
+        mutation,
+      );
+      invalidateSessionLists();
+      notifySessionsChanged([args.sessionId]);
+      return result ?? null;
     },
     /**
      * Work-board drag. No optimistic patch: a move writes several lifecycle
@@ -936,6 +969,8 @@ function startCliSessionArgs(record: Record<string, unknown>): Record<string, un
   return {
     laneId: record.laneId,
     provider: runtimeProvider ?? providerFromToolType(record.toolType),
+    // The chat's Terminal tool names its chat, so the terminal is a part of that chat there too.
+    ...(record.toolType === "shell" && record.chatSessionId ? { chatSessionId: record.chatSessionId } : {}),
     title: record.title,
     initialInput: runtimeProvider
       ? launch.initialPrompt ?? record.initialInput ?? null

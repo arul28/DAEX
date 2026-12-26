@@ -4,9 +4,8 @@
  */
 
 import fs from "node:fs";
-import path from "node:path";
 import type { SessionDeltaSummary } from "../../../shared/types";
-import { parseNumstatRecordsZ, safeJsonParse } from "./utils";
+import { gitStatusRecordsZ, parseNumstatRecordsZ, safeJsonParse } from "./utils";
 
 // ── Row types ────────────────────────────────────────────────────────────────
 
@@ -50,18 +49,6 @@ export function safeJsonParseArray(raw: string | null | undefined): string[] {
   return parsed.map((entry) => String(entry));
 }
 
-export function readFileIfExists(filePath: string): string {
-  try {
-    return fs.readFileSync(filePath, "utf8");
-  } catch {
-    return "";
-  }
-}
-
-export function ensureDirFor(filePath: string) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-}
-
 export function ensureDir(dirPath: string) {
   fs.mkdirSync(dirPath, { recursive: true });
 }
@@ -93,14 +80,7 @@ export function parseNumStat(stdout: string): ParsedNumStat {
  */
 export function parsePorcelainPaths(stdout: string): string[] {
   const out = new Set<string>();
-  const records = stdout.split("\0");
-  for (let index = 0; index < records.length; index += 1) {
-    const record = records[index] ?? "";
-    if (record.length < 4) continue;
-    const code = record.slice(0, 2);
-    out.add(record.slice(3));
-    if (code.includes("R") || code.includes("C")) index += 1;
-  }
+  for (const { path } of gitStatusRecordsZ(stdout)) out.add(path);
   return [...out];
 }
 
@@ -180,23 +160,6 @@ export function parseChatTranscriptDelta(rawTranscript: string): {
     touchedFiles: [...new Set(touched)].sort(),
     failureLines: failureLines.slice(-16)
   };
-}
-
-export function formatCommand(command: unknown): string {
-  if (Array.isArray(command)) {
-    return command.map((part) => {
-      const value = String(part);
-      if (!value.length) return "''";
-      if (/^[a-zA-Z0-9_./:-]+$/.test(value)) return value;
-      return `'${value.replace(/'/g, `'\"'\"'`)}'`;
-    }).join(" ");
-  }
-  if (typeof command === "string") return command.trim();
-  return JSON.stringify(command);
-}
-
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
 export function asString(value: unknown): string {

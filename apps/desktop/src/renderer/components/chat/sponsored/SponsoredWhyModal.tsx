@@ -15,6 +15,7 @@ import { Dialog } from "../../ui/dialog";
 
 export type SponsoredWhyContext =
   | { kind: "cloud"; chatTitle?: string | null }
+  | { kind: "runner"; chatTitle?: string | null }
   | { kind: "phone"; chatTitle?: string | null }
   | { kind: "timed"; chatTitle?: string | null }
   | { kind: "routed"; laneName?: string | null; proved?: boolean }
@@ -65,6 +66,8 @@ type ModalCopy = {
   lead: string;
   sectionLabel: string;
   item: { name: string; meta: string };
+  /** One more fact about the item, under it. */
+  note?: string;
   turnOff: string;
 };
 
@@ -81,12 +84,15 @@ function modalCopyFor(context: SponsoredWhyContext, paidPlan: boolean, discountP
       const count = s.count ?? 1;
       if (s.kind === "computer") {
         const extra = count > 1 ? ` (+${count - 1} more running)` : "";
+        const label = s.runnerChatId
+          ? `${lane ?? `Borrowed ${BRAND.CLOUD_NAME} computer`}${extra}`
+          : `${lane ?? `${BRAND.CLOUD_NAME} computer`}${extra}`;
         return {
           kicker: "Bottom-left sidebar card",
           title: `Your background ${BRAND.CLOUD_NAME} work is on ad-supported pricing`,
           lead: `You have ads turned on so ${BRAND.CLOUD_NAME} stays super affordable. Even while you work elsewhere, you have cloud compute running in the background — showing one quiet card here keeps it at ${discount} without interrupting your open chat.`,
-          sectionLabel: "Background cloud work",
-          item: { name: `${lane ?? `${BRAND.CLOUD_NAME} computer`}${extra}`, meta: context.proved ? `Running · ${discount} active` : "Running · ad-supported pricing" },
+          sectionLabel: s.runnerChatId ? "Borrowed cloud computer" : "Background cloud work",
+          item: { name: label, meta: context.proved ? `Running · ${discount} active` : "Running · ad-supported pricing" },
           turnOff: localAndPlan,
         };
       }
@@ -110,6 +116,15 @@ function modalCopyFor(context: SponsoredWhyContext, paidPlan: boolean, discountP
         turnOff: localAndPlan,
       };
     }
+    case "runner":
+      return {
+        kicker: `Borrowed ${BRAND.CLOUD_NAME} computer`,
+        title: `This chat is running tools on ${BRAND.CLOUD_NAME} at ad-supported pricing`,
+        lead: `Your chat stays local while its apps, screens, or builds run on a borrowed ${BRAND.CLOUD_NAME} computer. Because you have ads turned on, showing a card here keeps that cloud computer at ${discount} while you work in this chat.`,
+        sectionLabel: "Borrowed cloud computer",
+        item: { name: context.chatTitle?.trim() || "This chat", meta: `Borrowed computer · ${discount}` },
+        turnOff: localAndPlan,
+      };
     case "phone":
       return {
         kicker: `${BRAND.CLOUD_NAME} iPhone`,
@@ -135,6 +150,7 @@ function modalCopyFor(context: SponsoredWhyContext, paidPlan: boolean, discountP
         lead: `This chat uses ${BRAND.NAME} Free Models — hosted AI models we provide with no API key or paid subscription required. Showing a sponsored card here helps pay for the model so we can keep offering them free.`,
         sectionLabel: "Model in this chat",
         item: { name: `${BRAND.NAME} Free Models`, meta: "Supported by ads · no credits used" },
+        note: "If no ad can be served on your connection, some of these models pause until one can.",
         turnOff: `Switch this chat to your own provider, or turn ${BRAND.NAME} Free Models off in Settings → ${BRAND.CLOUD_NAME}. They have their own switch: the Ads switch there is for ${BRAND.CLOUD_NAME} prices and doesn't change these chats.`,
       };
     case "cloud":
@@ -215,6 +231,7 @@ export function SponsoredWhyModalHost() {
             <span className="ade-sponsored-why-row-name">{copy.item.name}</span>
             <span className="ade-sponsored-why-row-meta">{copy.item.meta}</span>
           </div>
+          {copy.note ? <p className="ade-sponsored-why-note">{copy.note}</p> : null}
         </div>
         <div className="ade-sponsored-why-turnoff">
           <div className="ade-sponsored-why-turnoff-title">Want to turn ads off? No problem.</div>

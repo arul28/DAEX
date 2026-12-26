@@ -13,6 +13,9 @@ import {
 } from "../services/runtime/updatePolicyStore";
 import { VERSION } from "./cliRequest";
 import { DEFAULT_AUTO_UPDATE_PREFERENCES } from "../../../desktop/src/shared/types/core";
+import { parseUpdateWaitingFor, UPDATE_WAITING_REPORT_FILE, type HostUpdateReady } from "../../../desktop/src/shared/updateInstallTiming";
+import { brainOwnedAppSettings } from "../../../desktop/src/main/services/settings/brainOwnedAppSettings";
+import { processIsAlive } from "../../../desktop/src/main/services/shared/processOrphans";
 
 /**
  * What a brain tells other devices about its last update, in every handshake
@@ -30,6 +33,10 @@ import { DEFAULT_AUTO_UPDATE_PREFERENCES } from "../../../desktop/src/shared/typ
  *   stops after the app answered (`updateBlockReport.ts`), with a `message`.
  *
  * Both are ages, not times: the reader's clock is another machine's.
+ *
+ * `runtimeInfo` and the `ping` reply also carry `updateReadyVersion` and
+ * `updateWaitingFor` (`readMachineUpdateReady`): a kind and a count, never
+ * what the work is.
  */
 
 /** Read when this module loads, at brain start, before any sleep. */
@@ -86,16 +93,12 @@ export function parseUpdateBlockedReport(
 }
 
 /**
- * Reads the report without touching the disk on the event loop: `read`
- * answers from the last read and starts the next one at most every 5 s
- * (never two at once). The first read starts when the reader is made. The
- * file is parsed once per change; a file that cannot be read or parsed is
- * logged once.
+ * Reads a small JSON file without touching the disk on the event loop: the
+ * answer is the last read, and the next one starts at most every 5 s (never
+ * two at once). The first read starts when the reader is made. The file is
+ * parsed once per change; one that cannot be read or parsed is logged once.
  */
-export function createUpdateBlockedReader(runtimeDir: string, warn?: Warn): {
-  read(nowMs: number, installedVersion: () => string | null): SyncHostUpdateBlock | null;
-} {
-  const filePath = path.join(runtimeDir, "update-blocked.json");
+function createReportFileReader(filePath: string, unreadableEvent: string, warn?: Warn): (nowMs: number) => unknown {
   let text: string | null = null;
   let parsed: unknown = null;
   let reading = false;
@@ -109,7 +112,7 @@ export function createUpdateBlockedReader(runtimeDir: string, warn?: Warn): {
     try {
       parsed = JSON.parse(value.replace(/^\uFEFF/, ""));
     } catch (error) {
-      warn?.("brain.update_block_unreadable", { reason: "json", message: error instanceof Error ? error.message : String(error) });
+      warn?.(unreadableEvent, { reason: "json", message: error instanceof Error ? error.message : String(error) });
     }
   };
   const refresh = (nowMs: number) => {
@@ -124,7 +127,7 @@ export function createUpdateBlockedReader(runtimeDir: string, warn?: Warn): {
         }
         // Kept: the last good report. Said once, so a file held by a scan
         // does not log on every tick.
-        if (!warnedRead) warn?.("brain.update_block_unreadable", { reason: "read", code: error?.code ?? null });
+        if (!warnedRead) warn?.(unreadableEvent, { reason: "read", code: error?.code ?? null });
         warnedRead = true;
       })
       .finally(() => {
@@ -132,77 +135,101 @@ export function createUpdateBlockedReader(runtimeDir: string, warn?: Warn): {
       });
   };
   refresh(Date.now());
-  return {
-    read(nowMs, installedVersion) {
-      refresh(nowMs);
-      return parseUpdateBlockedReport(parsed, nowMs, installedVersion);
-    },
+  return (nowMs) => {
+    refresh(nowMs);
+    return parsed;
   };
+}
+
+export function createUpdateBlockedReader(runtimeDir: string, warn?: Warn): {
+  read(nowMs: number, installedVersion: () => string | null): SyncHostUpdateBlock | null;
+} {
+  const report = createReportFileReader(path.join(runtimeDir, "update-blocked.json"), "brain.update_block_unreadable", warn);
+  return { read: (nowMs, installedVersion) => parseUpdateBlockedReport(report(nowMs), nowMs, installedVersion) };
+}
+
+let waitingReader: ReturnType<typeof createReportFileReader> | null = null;
+
+function primeMachineUpdateReady(warn?: Warn): void {
+  waitingReader ??= createReportFileReader(
+    path.join(resolveMachineAdeLayout().adeDir, "runtime", UPDATE_WAITING_REPORT_FILE),
+    "brain.update_waiting_unreadable",
+    warn,
+  );
+}
+
+/**
+ * The update this machine's desktop app downloaded and holds, and why
+ * (`updateWaitingReport.ts`). Empty when there is none, or that app quit.
+ */
+export function readMachineUpdateReady(nowMs = Date.now()): HostUpdateReady {
+  primeMachineUpdateReady();
+  const raw = waitingReader?.(nowMs) as { version?: unknown; waitingFor?: unknown; pid?: unknown } | null | undefined;
+  if (!raw || typeof raw.version !== "string" || !raw.version || typeof raw.pid !== "number" || !processIsAlive(raw.pid)) return {};
+  const waitingFor = parseUpdateWaitingFor(raw.waitingFor);
+  return { updateReadyVersion: raw.version, ...(waitingFor ? { updateWaitingFor: waitingFor } : {}) };
 }
 
 let machineReader: ReturnType<typeof createUpdateBlockedReader> | null = null;
 let automaticInstallReader: ReturnType<typeof createAutomaticInstallReader> | null = null;
 
 /**
- * Reads `autoUpdatePreferences.automaticInstall` from desktop `ade-state.json`
- * without blocking the event loop: `read` returns the cached boolean (the
- * product default when the file or the setting is absent, `undefined` when
- * unreadable) and refreshes asynchronously at most once per
+ * This machine's automatic-install setting, without blocking the event loop:
+ * `read` returns the last answer and refreshes at most once per
  * `REFRESH_INTERVAL_MS`. The same rule the quiet updater installs by
- * (`readDesktopAutomaticInstallEnabled`).
+ * (`readDesktopAutomaticInstallEnabled`): a go-back pause, then the machine
+ * settings, then the desktop's `ade-state.json` (none when `statePath` is
+ * null), then the product default. `undefined` when the state is unreadable.
  */
 export function createAutomaticInstallReader(statePath: string | null, warn?: Warn): {
   read(nowMs?: number): boolean | undefined;
 } {
-  if (!statePath) return { read: () => undefined };
-  // `undefined` until the first read, so a first "not found" still sets the default.
-  let text: string | null | undefined = undefined;
+  const machineSettings = brainOwnedAppSettings(resolveMachineAdeLayout().adeDir);
   let value: boolean | undefined = undefined;
   let reading = false;
   let lastReadAt = Number.NEGATIVE_INFINITY;
-  let warnedRead = false;
-  const take = (raw: string | null) => {
-    if (raw === text) return;
-    text = raw;
-    value = undefined;
-    if (raw == null) {
-      value = DEFAULT_AUTO_UPDATE_PREFERENCES.automaticInstall;
-      return;
-    }
+  let warned = false;
+  const readState = async (): Promise<{ paused: boolean; automaticInstall: boolean } | null> => {
     try {
-      const parsed = JSON.parse(raw.replace(/^\uFEFF/, "")) as {
+      const raw = statePath ? await fs.promises.readFile(statePath, "utf8") : "{}";
+      const state = JSON.parse(raw.replace(/^\uFEFF/, "")) as {
         autoUpdatePreferences?: { automaticInstall?: unknown };
+        wentBackFrom?: { pausedAutomaticInstall?: unknown };
+      } | null;
+      const saved = state?.autoUpdatePreferences?.automaticInstall;
+      return {
+        paused: state?.wentBackFrom?.pausedAutomaticInstall === true,
+        automaticInstall: typeof saved === "boolean" ? saved : DEFAULT_AUTO_UPDATE_PREFERENCES.automaticInstall,
       };
-      const saved = parsed?.autoUpdatePreferences?.automaticInstall;
-      value = typeof saved === "boolean" ? saved : DEFAULT_AUTO_UPDATE_PREFERENCES.automaticInstall;
     } catch (error) {
-      warn?.("brain.automatic_install_pref_unreadable", {
-        reason: "json",
-        message: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 300),
-      });
+      const code = (error as NodeJS.ErrnoException)?.code ?? null;
+      if (code === "ENOENT") return { paused: false, automaticInstall: DEFAULT_AUTO_UPDATE_PREFERENCES.automaticInstall };
+      if (!warned) {
+        warn?.("brain.automatic_install_pref_unreadable", {
+          code,
+          message: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 300),
+        });
+      }
+      warned = true;
+      return null;
     }
   };
-  const refresh = (nowMs: number) => {
+  const refresh = async (nowMs: number): Promise<void> => {
     if (reading || nowMs - lastReadAt < REFRESH_INTERVAL_MS) return;
     reading = true;
     lastReadAt = nowMs;
-    fs.promises.readFile(statePath, "utf8")
-      .then(take, (error: NodeJS.ErrnoException) => {
-        if (error?.code === "ENOENT") {
-          take(null);
-          return;
-        }
-        if (!warnedRead) warn?.("brain.automatic_install_pref_unreadable", { reason: "read", code: error?.code ?? null });
-        warnedRead = true;
-      })
-      .finally(() => {
-        reading = false;
-      });
+    const [state, choice] = await Promise.all([
+      readState(),
+      // Unreadable: the quiet updater installs nothing then.
+      machineSettings.readUpdatesPreferences().then((saved) => saved.automaticInstall, () => false),
+    ]);
+    value = state ? !state.paused && (choice ?? state.automaticInstall) : undefined;
+    reading = false;
   };
-  refresh(Date.now());
+  void refresh(Date.now());
   return {
     read(nowMs = Date.now()) {
-      refresh(nowMs);
+      void refresh(nowMs);
       return value;
     },
   };
@@ -216,9 +243,11 @@ export function primeMachineAutomaticInstall(warn?: Warn): void {
   // A desktop installed later makes the folder: looked for at most every
   // `REFRESH_INTERVAL_MS`, then its saved choice is read from then on.
   if (!isMachineHomeWithoutDesktopState(process.env, process.platform)) {
-    automaticInstallReader = createAutomaticInstallReader(resolveDesktopGlobalStatePath(process.env, process.platform), warn);
+    const statePath = resolveDesktopGlobalStatePath(process.env, process.platform);
+    automaticInstallReader = statePath ? createAutomaticInstallReader(statePath, warn) : { read: () => undefined };
     return;
   }
+  const headlessReader = isBrainQuietAutoUpdateEligible(VERSION) ? createAutomaticInstallReader(null, warn) : null;
   let checkedAt = Date.now();
   let fileReader: ReturnType<typeof createAutomaticInstallReader> | null = null;
   automaticInstallReader = {
@@ -229,14 +258,14 @@ export function primeMachineAutomaticInstall(warn?: Warn): void {
         if (statePath) fileReader = createAutomaticInstallReader(statePath, warn);
       }
       if (fileReader) return fileReader.read(nowMs);
-      return isBrainQuietAutoUpdateEligible(VERSION) && DEFAULT_AUTO_UPDATE_PREFERENCES.automaticInstall;
+      return headlessReader ? headlessReader.read(nowMs) : false;
     },
   };
 }
 
 /**
- * This machine's desktop `autoUpdatePreferences.automaticInstall` (the
- * product default on a headless box), or `undefined` when unknown. Non-blocking.
+ * Whether this machine installs updates by itself, or `undefined` when
+ * unknown. Non-blocking.
  */
 export function readMachineAutomaticInstall(): boolean | undefined {
   primeMachineAutomaticInstall();
@@ -249,6 +278,7 @@ export function readMachineAutomaticInstall(): boolean | undefined {
  * installer and the desktop app (on every platform) write one.
  */
 export function primeMachineUpdateBlock(warn?: Warn): void {
+  primeMachineUpdateReady(warn);
   if (machineReader) return;
   machineReader = createUpdateBlockedReader(path.join(resolveMachineAdeLayout().adeDir, "runtime"), warn);
 }

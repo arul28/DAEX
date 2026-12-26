@@ -19,6 +19,12 @@ struct CloudMachineScreen: View {
 
   private var shownId: String { movedTo ?? instanceId }
 
+  /// Goes on to the new computer a move ended on.
+  private func openKept(_ target: String) {
+    if store.selectedId == shownId { store.selectedId = target }
+    movedTo = target
+  }
+
   /// The shown Mac and its phase while it moves; nil once it settles.
   private var macMovingKey: String? {
     guard let phase = store.machine(shownId)?.macPhase, phase.isMoving else { return nil }
@@ -31,7 +37,8 @@ struct CloudMachineScreen: View {
         VStack(alignment: .leading, spacing: 16) {
           CloudMachineFacts(store: store, machine: machine)
           if let move = store.move(for: machine.instanceId) {
-            CloudMoveCard(store: store, move: move)
+            // On the kept computer's own page there is nothing to open.
+            CloudMoveCard(store: store, move: move, onOpenKept: move.keptTargetId == machine.instanceId ? nil : openKept)
           }
           CloudDiskParts(store: store, machine: machine)
           CloudMachineSizeCard(store: store, machine: machine)
@@ -43,9 +50,10 @@ struct CloudMachineScreen: View {
       } else if store.phase == .loading {
         ADELoadingStateView(title: "Loading computer…")
           .containerRelativeFrame(.vertical)
-      } else if let move = store.move(for: shownId), move.state != "failed" {
-        // The move deleted this computer and hasn't said it's done yet: its card until it does.
-        CloudMoveCard(store: store, move: move)
+      } else if let move = store.move(for: shownId) {
+        // The move deleted this computer and hasn't said it's done yet: its card until it does. Or
+        // the move failed after this computer went: its card says why, and opens the new one if it kept one.
+        CloudMoveCard(store: store, move: move, onOpenKept: openKept)
           .frame(maxWidth: ADESettingsPageLayout.readingWidth)
           .padding(16)
       } else {
@@ -54,11 +62,22 @@ struct CloudMachineScreen: View {
           .padding(16)
       }
     }
+    .scrollIndicators(.hidden)
     .adeAtmosphericBackground(.subtle, accent: CloudBrandColor.mark)
     .refreshable { await store.reload() }
-    .navigationTitle(store.machine(shownId)?.displayName ?? "Computer")
+    .navigationTitle(store.machine(shownId).map { store.displayName(for: $0) } ?? "Computer")
     .navigationBarTitleDisplayMode(.inline)
     .onChange(of: instanceId) { _, _ in movedTo = nil }
+    // Which computers are a scout's: opened from a link, nothing read the scouts yet. One that
+    // reads as nobody's asks again: a scout may have moved there since.
+    .task(id: shownId) {
+      let scouts = BotsStore.shared
+      if let machine = store.machine(shownId), machine.noLane, scouts.cloudScout(instanceId: shownId, machineKey: machine.machineKey) == nil {
+        await scouts.reload()
+      } else {
+        await scouts.loadOnce()
+      }
+    }
     // A Mac on its way up or down (queued, starting, stopping) says when it
     // settles only to a new read: read again while the page is open, a few
     // seconds apart at first, then slower, never past the bound.
@@ -78,12 +97,10 @@ struct CloudMachineScreen: View {
       guard gone, !wasGone, store.phase != .loading, store.endedMove(from: shownId) == nil else { return }
       // A move of this computer deletes it before it says it's done, and its
       // ending reads the lists before it is noted as ended: go on to the new
-      // computer when the lists have it, else wait for the move's end below.
-      if let move = store.move(for: shownId), move.state != "failed", move.sourceInstanceId == shownId {
-        if let target = move.targetInstanceId, store.machine(target) != nil {
-          if store.selectedId == shownId { store.selectedId = target }
-          movedTo = target
-        }
+      // computer once the move ended there, else its card stays until the end below.
+      // One that failed for good stays too when it took this computer: the card says what happened.
+      if let move = store.move(for: shownId), move.sourceInstanceId == shownId, !move.failedForGood || move.sourceDeleted == true {
+        if move.landed, let target = move.targetInstanceId, store.machine(target) != nil { openKept(target) }
         return
       }
       if pops {
@@ -117,12 +134,26 @@ struct CloudMachineScreen: View {
 struct CloudMoveCard: View {
   @ObservedObject var store: CloudPaneStore
   let move: CloudServerMove
+  /// Opens the new computer a failed move kept (`keptTargetId`).
+  var onOpenKept: ((String) -> Void)? = nil
+  /// Without `onOpenKept`, a plain link opens it: Settings' stack has no path of computers to push on.
+  var linksKept = false
   @Environment(\.openURL) private var openURL
 
   private var failed: Bool { move.state == "failed" }
+  /// The new computer to open: kept by a failed move, and on this page's list.
+  private var kept: String? { move.keptTargetId.flatMap { store.machine($0) == nil ? nil : $0 } }
 
   private var title: String {
-    failed ? "Couldn't move to \(move.kindWords)" : "Moving to \(move.kindWords)"
+    if move.keptTargetId != nil { return "The move stopped, and the new computer stays" }
+    return failed ? "Couldn't move to \(move.kindWords)" : "Moving to \(move.kindWords)"
+  }
+
+  /// What a failed move left when the server gave no reason.
+  private var failedSentence: String {
+    cloudPhoneWords(move.error) ?? (move.keptTargetId == nil
+      ? "\(Brand.cloudName) couldn't finish the move.\(move.sourceDeleted == true || move.isUndoing ? "" : " The computer stays as it was.")"
+      : "The old computer was deleted before the move finished, so \(Brand.name) kept the new one with the files that arrived.")
   }
 
   private var sentence: String {
@@ -132,20 +163,36 @@ struct CloudMoveCard: View {
   var body: some View {
     ADEKitCard(title: title, symbol: failed ? "exclamationmark.triangle" : "arrow.left.arrow.right", hint: move.sourceName) {
       VStack(alignment: .leading, spacing: 10) {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-          if !move.isFinished { ProgressView().controlSize(.small) }
-          Text(sentence)
-            .font(.system(size: 13))
-            .foregroundStyle(ADEColor.textSecondary)
-            .fixedSize(horizontal: false, vertical: true)
+        // A failed move's message is its reason, which the notice below says.
+        if !failed || sentence != failedSentence {
+          HStack(alignment: .firstTextBaseline, spacing: 8) {
+            if !move.isFinished { ProgressView().controlSize(.small) }
+            Text(sentence)
+              .font(.system(size: 13))
+              .foregroundStyle(ADEColor.textSecondary)
+              .fixedSize(horizontal: false, vertical: true)
+          }
         }
         if failed {
-          ADESettingsNotice(message: cloudPhoneWords(move.error) ?? "\(Brand.cloudName) couldn't finish the move. The computer stays as it was.", tone: .crit, dismiss: {
+          // No × until the server settled which computer stays: put away sooner, that news would be lost.
+          ADESettingsNotice(message: failedSentence, tone: .crit, dismiss: move.isUndoing ? nil : {
             store.dismissMove(move.moveId)
           })
         }
-        if move.approval != nil || move.canCancel {
+        if move.approval != nil || move.canCancel || (kept != nil && (onOpenKept != nil || linksKept)) {
           CloudFlowRow {
+            if let kept, onOpenKept != nil || linksKept {
+              let label = Label("Open the new computer", systemImage: "arrow.right.circle")
+              Group {
+                if let onOpenKept {
+                  Button { ADEHaptics.light(); onOpenKept(kept) } label: { label }
+                } else {
+                  NavigationLink { CloudMachineScreen(store: store, instanceId: kept) } label: { label }
+                }
+              }
+              .buttonStyle(ADEKitButtonStyle(prominent: true))
+              .adeInspectable("Cloud.OpenKeptComputer")
+            }
             if let url = move.approval {
               Button { ADEHaptics.light(); openURL(url) } label: {
                 Label("Approve the new computer", systemImage: "checkmark.shield")
@@ -165,136 +212,138 @@ struct CloudMoveCard: View {
       }
     }
     // Keyed on the move's id: a newer read of the same move keeps one follow.
-    .task(id: move.isFinished ? nil : move.moveId) {
-      guard !move.isFinished else { return }
+    .task(id: move.isSettled ? nil : move.moveId) {
+      guard !move.isSettled else { return }
       await store.followMove(move.moveId)
     }
   }
 }
 
-/// The computer's size: the sizes of its own kind, each with how fast it uses
-/// hours (never a price). A change restarts it now, so running chats and
-/// terminals stop; their chats are saved first. A size of the other kind
-/// (standard ↔ full computer) is a move the account server runs: a new
-/// computer, the files copied over, this one deleted. On a server too old for
-/// moves it shows why (a move needs ADE on a computer) and stays off.
+/// The computer's size: Standard or Full, then ◀ ▶ through its sizes, each with
+/// how fast it uses credits (never a price). A size of its own kind restarts it
+/// now, so running chats and terminals stop; their chats are saved first. One of
+/// the other kind is a move the account server runs: a new computer, the files
+/// copied over, this one deleted; a Scout's too. On a server too old for moves
+/// it says why (a move needs DAEX on a computer) and stays off.
 struct CloudMachineSizeCard: View {
   @ObservedObject var store: CloudPaneStore
+  @ObservedObject private var botsStore = BotsStore.shared
+  /// A change of this computer may run from another screen (its size request in a chat).
+  @ObservedObject private var actions = CloudComputerActions.shared
   let machine: CloudPhoneMachine
+  /// The size stepped to; nil shows the one it has.
+  @State private var pickedId: String?
+  @State private var memory = CloudSizeMemory()
   @State private var ask: CloudPhoneTier?
 
+  private var isScout: Bool {
+    store.botId(of: machine) != nil || botsStore.cloudScout(instanceId: machine.instanceId, machineKey: machine.machineKey) != nil
+  }
+
+  private var shape: CloudComputerShape? {
+    machine.resources.map { CloudComputerShape(type: machine.type, cpu: $0.cpu, memoryGb: $0.memoryGb) }
+  }
+
   var body: some View {
-    let tiers = store.tiers
-    if store.canManage, machine.allows("resize"), !machine.isMac, let current = cloudPhoneTier(of: machine, in: tiers) {
-      let busy = store.busy.contains(machine.instanceId) || machine.isMoving || store.isMoving(machine.instanceId)
-      let otherKind = store.movesUnsupported ? tiers.first { $0.type != current.type } : nil
-      ADEKitCard(title: "Size", symbol: "cpu", hint: "More CPU and memory use \(store.words.unit) faster.", flush: true) {
-        VStack(alignment: .leading, spacing: 0) {
-          ForEach(Array(tiers.enumerated()), id: \.element.id) { index, tier in
-            if index > 0 { ADESettingsHairline() }
-            row(tier, current: current, busy: busy)
-          }
-          if let otherKind {
-            Text(cloudPhoneKindChangeReason(to: otherKind))
-              .font(.system(size: 12))
-              .foregroundStyle(ADEColor.textMuted)
-              .fixedSize(horizontal: false, vertical: true)
-              .padding(.horizontal, ADEKit.inset)
-              .padding(.top, 4)
-              .padding(.bottom, 12)
-          }
+    let all = store.allSizes
+    if store.canManage, machine.allows("resize"), !machine.isMac, let current = cloudPhoneTier(of: machine, in: all) {
+      let sizes = cloudPickerSizes(all, keeping: current.id)
+      let picked = sizes.first { $0.id == pickedId } ?? current
+      let busy = store.busy.contains(machine.instanceId) || actions.isRunning(machine.instanceId) || machine.isMoving || store.isMoving(machine.instanceId)
+      ADEKitCard(title: "Size", symbol: "cpu", hint: "Full computers and more memory use \(store.words.unit) faster.") {
+        VStack(alignment: .leading, spacing: 14) {
+          CloudSizeStepper(
+            sizes: sizes,
+            selected: picked,
+            currentId: current.id,
+            currentRate: store.words.hourly(milli: cloudPricing()?.computer(machine.id)?.rateMilli ?? atPriceNow(current).multiplierMilli),
+            memory: $memory,
+            words: store.words,
+            leftMilli: store.hoursLeftMilli,
+            ad: CloudAdPriceWords(AccountCloudStore.shared.account, for: machine),
+            onSelect: { pickedId = $0.id }
+          )
+          .disabled(busy)
+          if picked.id != current.id { change(from: current, to: picked, busy: busy) }
         }
       }
-      .confirmationDialog(
+      // Another computer in the same view, or its change went through: start from the size it has.
+      .onChange(of: [machine.instanceId, current.id]) { _, _ in
+        pickedId = nil
+        memory = CloudSizeMemory()
+      }
+      .alert(
         confirmTitle(current: current),
         isPresented: Binding(get: { ask != nil }, set: { if !$0 { ask = nil } }),
-        titleVisibility: .visible,
         presenting: ask
-      ) { tier in
-        if tier.type == current.type {
-          Button("Change to \(tier.label)") { Task { await store.changeSize(machine, to: tier) } }
+      ) { size in
+        if size.kind == current.kind {
+          Button("Change to \(size.label)") { Task { await store.changeSize(machine, to: size) } }
         } else {
-          Button("Move to \(tier.label)") { Task { await store.startMove(machine, to: tier) } }
+          Button("Move to \(size.label)", role: .destructive) { Task { await store.startMove(machine, to: size) } }
         }
         Button("Cancel", role: .cancel) {}
-      } message: { tier in
-        if tier.type == current.type {
-          Text("It restarts on the new size, so running chats and terminals stop. Their chats are saved first. \(rates(current: current, tier: tier))")
+      } message: { size in
+        if size.kind == current.kind {
+          Text(cloudRestartQuestion(then: [memoryDown(size), rates(current: current, tier: size)]))
         } else {
-          Text("\(Brand.name) copies its files to a new computer and deletes this one. Its lane and chats come along. It takes a few minutes and uses \(store.words.unit) on both while it copies. \(rates(current: current, tier: tier))")
+          Text(cloudMoveQuestion(carries: carries, from: current.kind, then: [memoryDown(size), rates(current: current, tier: size)]))
         }
       }
     }
+  }
+
+  /// The size at the price this computer pays for it now.
+  private func atPriceNow(_ tier: CloudPhoneTier) -> CloudPhoneTier {
+    machine.borrowedByCloudChat ? tier : tier.atPriceNow(cloudPricing())
+  }
+
+  /// What the change is (a restart, or a move to a new computer), the disk after it, and its button.
+  @ViewBuilder
+  private func change(from current: CloudPhoneTier, to size: CloudPhoneTier, busy: Bool) -> some View {
+    let moving = size.kind != current.kind
+    let blocked = moving && store.movesUnsupported
+      ? cloudPhoneKindChangeReason(to: size)
+      : cloudSizeDiskRefusal(size, change: moving ? .move : .restart, diskGb: machine.resources?.diskGb, from: shape)
+    VStack(alignment: .leading, spacing: 10) {
+      if let blocked {
+        ADESettingsNotice(message: blocked, tone: .warn)
+      } else {
+        let what = moving
+          ? "\(size.kind.label) is another kind of computer, so this is a move. \(carries) to a new computer, and this one is deleted."
+          : "It restarts at the new size in a few minutes. Everything on it stays."
+        Text([what, cloudSizeDiskLine(size, diskGb: machine.resources?.diskGb, from: shape)].compactMap { $0 }.joined(separator: " "))
+          .font(.footnote)
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      Button("\(moving ? "Move" : "Change") to \(size.shortLabel)") { ask = size }
+        .buttonStyle(ADEKitButtonStyle(prominent: !moving, tone: moving ? .warn : .neutral, wide: true, adaptive: true))
+        .disabled(busy || blocked != nil)
+        .adeInspectable("Cloud.ChangeSize", metadata: ["size": size.id])
+    }
+  }
+
+  private var carries: String { cloudMoveCarries(scout: isScout, noLane: machine.noLane) }
+
+  private func memoryDown(_ size: CloudPhoneTier) -> String? {
+    cloudMemoryDownSentence(fromGb: machine.resources?.memoryGb, toGb: size.memoryGb)
   }
 
   /// "4 credits an hour now → 1 credit an hour on Medium. 418 credits last about 418 h on Medium."
   private func rates(current: CloudPhoneTier, tier: CloudPhoneTier) -> String {
     // Pricing v3: this computer's own price now, and both prices of the new size.
-    let pricing = cloudPricing()
-    let hours = store.hoursLeftMilli.flatMap { store.words.hoursOn(tier.atPriceNow(pricing), leftMilli: $0) }
-    let line = CloudAdPriceWords(AccountCloudStore.shared.account)?
-      .changeRates(nowMilli: pricing?.computer(machine.id)?.rateMilli, to: tier, words: store.words)
-      ?? store.words.changeRates(from: current.atPriceNow(pricing), to: tier.atPriceNow(pricing))
+    let hours = store.hoursLeftMilli.flatMap { store.words.hoursOn(atPriceNow(tier), leftMilli: $0) }
+    let line = CloudAdPriceWords(AccountCloudStore.shared.account, for: machine)?
+      .changeRates(nowMilli: cloudPricing()?.computer(machine.id)?.rateMilli, to: tier, words: store.words)
+      ?? store.words.changeRates(from: atPriceNow(current), to: atPriceNow(tier))
     return "\(line).\(hours.map { " \($0)" } ?? "")"
   }
 
   private func confirmTitle(current: CloudPhoneTier) -> String {
     guard let ask else { return "Change \(machine.displayName)?" }
-    if ask.type == current.type { return "Change \(machine.displayName) to \(ask.label)?" }
-    return "Move \(machine.displayName) to a \(ask.full ? "Full" : "Standard") computer?"
-  }
-
-  @ViewBuilder
-  private func tierTags(_ tier: CloudPhoneTier, isCurrent: Bool) -> some View {
-    if tier.full { ADEKitTag(text: "Full computer") }
-    if isCurrent { ADEKitTag(text: "Current", tone: .ok) }
-  }
-
-  private func row(_ tier: CloudPhoneTier, current: CloudPhoneTier, busy: Bool) -> some View {
-    let isCurrent = tier.id == current.id
-    // Time left at each size, at the price paid now (Free's Small with ads: Unlimited).
-    let now = tier.atPriceNow(cloudPricing())
-    let sameKind = tier.type == current.type
-    return Button { ask = tier } label: {
-      HStack(spacing: 12) {
-        CloudSizeIcon(tierId: tier.id, height: 11)
-          .frame(width: 28, height: 28)
-          .background(CloudBrandColor.violet.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-        VStack(alignment: .leading, spacing: 2) {
-          // The name never breaks: its tags go under it when they don't fit
-          // beside it, and on a very narrow row the tags stack and the name
-          // truncates instead of pushing the rate off the card.
-          let name = Text(tier.label).font(.system(size: 14.5, weight: .semibold)).foregroundStyle(ADEColor.textPrimary)
-            .lineLimit(1)
-          ViewThatFits(in: .horizontal) {
-            HStack(spacing: 6) { name.fixedSize(); HStack(spacing: 6) { tierTags(tier, isCurrent: isCurrent) }.fixedSize() }
-            VStack(alignment: .leading, spacing: 4) { name.fixedSize(); HStack(spacing: 6) { tierTags(tier, isCurrent: isCurrent) }.fixedSize() }
-            VStack(alignment: .leading, spacing: 4) { name; VStack(alignment: .leading, spacing: 4) { tierTags(tier, isCurrent: isCurrent) } }
-          }
-          Text("\(tier.cpu) CPU · \(cloudGbText(tier.memoryGb)) GB memory")
-            .font(.system(size: 12.5))
-            .foregroundStyle(ADEColor.textSecondary)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-        Spacer(minLength: 8)
-        Text(tier.isFreeOnlyWithAds(now: now) ? "Free with ads" : store.hoursLeftMilli.map { now.hoursLeftLabel($0) } ?? (now.usesHours ? "Uses \(store.words.unit)" : "Unlimited"))
-          .font(.system(size: 13, weight: .semibold))
-          .monospacedDigit()
-          .foregroundStyle(CloudBrandColor.mark)
-          .fixedSize()
-      }
-      .padding(.horizontal, ADEKit.inset)
-      .padding(.vertical, 10)
-      .frame(maxWidth: .infinity, alignment: .leading)
-    }
-    .buttonStyle(ADEKitRowButtonStyle(dimsWhenDisabled: !isCurrent))
-    .disabled(isCurrent || (!sameKind && store.movesUnsupported) || busy)
-    .accessibilityHint(
-      isCurrent ? "Its size now."
-        : sameKind ? "\(now.hoursLine(leftMilli: store.hoursLeftMilli, words: store.words)). It restarts on the new size."
-        : store.movesUnsupported ? cloudPhoneKindChangeReason(to: tier)
-        : "\(now.hoursLine(leftMilli: store.hoursLeftMilli, words: store.words)). \(Brand.name) moves it to a new computer."
-    )
+    if ask.kind == current.kind { return "Change \(machine.displayName) to \(ask.label)?" }
+    return "Move \(machine.displayName) to a \(ask.kind.label) computer?"
   }
 }
 
@@ -306,9 +355,13 @@ struct CloudMachineSizeCard: View {
 /// lane's saved work. Its size and caches are the cards above.
 struct CloudMachineControls: View {
   @ObservedObject var store: CloudPaneStore
+  /// An open delete question names each borrowed computer, and one can arrive after the question.
+  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  private var syncService: SyncService { syncPublishes.service }
   /// The phone's own account read: a connected machine's copy (`store.account`)
   /// carries that machine's country, so ads are never read from it.
   @ObservedObject private var accountStore = AccountCloudStore.shared
+  @ObservedObject private var botsStore = BotsStore.shared
   let machine: CloudPhoneMachine
   /// False when this page was opened from the lane's own at-rest screen.
   var showsOpenWork = true
@@ -325,6 +378,16 @@ struct CloudMachineControls: View {
 
   @ObservedObject private var computerActions = CloudComputerActions.shared
 
+  private var scout: BotSummary? {
+    botsStore.cloudScout(instanceId: machine.instanceId, machineKey: machine.machineKey)
+  }
+  /// Also one whose scout this phone hasn't read: the account server says it is a scout's.
+  private var isScouts: Bool { scout != nil || store.botId(of: machine) != nil }
+  /// It holds no lane and is surely no scout's.
+  private var isNobodys: Bool {
+    machine.noLane && botsStore.surelyNoScout(instanceId: machine.instanceId, machineKey: machine.machineKey, botId: store.botId(of: machine))
+  }
+
   /// An action runs on it now, from this page or from the lane's status sheet.
   private var working: Bool { store.busy.contains(machine.instanceId) || computerActions.isRunning(machine.instanceId) }
   private var busy: Bool { working || machine.isMoving || store.isMoving(machine.instanceId) }
@@ -336,14 +399,14 @@ struct CloudMachineControls: View {
   }
   /// Why Wake can't run now (no credits for its full price); nil when it can.
   private var wakeRefusal: String? {
-    cloudManualWakeRefusal(accountStore.account ?? store.account, tier: cloudPhoneTier(of: machine, in: store.tiers), isMac: machine.isMac)
+    cloudManualWakeRefusal(accountStore.account ?? store.account, tier: cloudPhoneTier(of: machine, in: store.allSizes), isMac: machine.isMac)
   }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       ADEEyebrow("Actions")
       CloudFlowRow {
-        if showsOpenWork, let key = machine.machineKey {
+        if showsOpenWork, !machine.isBorrowed, let key = machine.machineKey {
           if machine.isAwake {
             Button {
               ADEHaptics.light()
@@ -377,7 +440,7 @@ struct CloudMachineControls: View {
         }
         if machine.isMac, machine.isAwake {
           Button { ADEHaptics.light(); macScreenOpen = true } label: { Label("View screen", systemImage: "display") }
-            .buttonStyle(ADEKitButtonStyle(prominent: !showsOpenWork))
+            .buttonStyle(ADEKitButtonStyle(prominent: !showsOpenWork || machine.isBorrowed))
         }
         if store.canManage {
           if idle != nil {
@@ -393,13 +456,20 @@ struct CloudMachineControls: View {
           }
           // A Mac starts and stops (its stop keeps only the drive); one the server
           // can't wake now, or whose drive is gone, offers no start.
+          if machine.signedOut, machine.unavailable == nil {
+            Button { ADEHaptics.light(); Task { await store.signIn(machine) } } label: {
+              Label(computerActions.isSigningIn(machine.instanceId) ? "Signing in…" : CloudMacWords.signInLabel, systemImage: "person.crop.circle.badge.checkmark")
+            }
+              .buttonStyle(ADEKitButtonStyle(prominent: true))
+              .disabled(busy)
+          }
           if machine.isAwake {
             Button { ADEHaptics.light(); Task { await askSleep() } } label: {
               Label(machine.isMac ? "Stop now" : "Sleep now", systemImage: machine.isMac ? "stop.circle" : "moon")
             }
               .buttonStyle(ADEKitButtonStyle())
               .disabled(busy || checkingSleep)
-          } else if machine.isAsleep, machine.unavailable == nil, machine.macPhase != .driveLost, machine.macPhase != .stopping {
+          } else if machine.isAsleep, !machine.signedOut, machine.unavailable == nil, machine.macPhase != .driveLost, machine.macPhase != .stopping {
             Button { ADEHaptics.light(); Task { await store.wake(machine) } } label: {
               Label(machine.isMac ? "Start" : "Wake", systemImage: machine.isMac ? "play.circle" : "sun.max")
             }
@@ -423,8 +493,10 @@ struct CloudMachineControls: View {
               .buttonStyle(ADEKitButtonStyle(tone: .crit))
               .disabled(busy)
           }
-          if machine.noLane {
-            Button(role: .destructive) { confirmDelete = true } label: { Label("Delete computer", systemImage: "trash") }
+          // A scout's computer goes with the scout, in its settings.
+          if machine.isBorrowed || isNobodys {
+            let label = machine.isBorrowed ? CloudBorrowedDeleteWords.button(mac: machine.isMac) : "Delete computer"
+            Button(role: .destructive) { confirmDelete = true } label: { Label(label, systemImage: "trash") }
               .buttonStyle(ADEKitButtonStyle(tone: .crit))
               .disabled(busy)
           }
@@ -457,8 +529,29 @@ struct CloudMachineControls: View {
       if let lane = machine.lane {
         CloudSavedWorkRow(syncService: store.syncService, laneId: lane.laneId, machineKey: machine.machineKey)
       }
-      // The note explains Free computer, so it shows only with that button.
-      if machine.noLane || store.canManage {
+      // The note explains Free computer or Delete computer, so it shows only with that button.
+      if isScouts {
+        if store.canManage {
+          Text("To remove \(scout.map { "\($0.name)'s" } ?? "this") computer, move or delete \(scout?.name ?? "its \(Brand.botNoun)") in \(scout == nil ? "the \(Brand.botNoun)'s" : "its") settings.")
+            .font(.system(size: 12))
+            .foregroundStyle(ADEColor.textMuted)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      } else if machine.isBorrowed {
+        if store.canManage {
+          Text("Deleting it removes everything saved only on it. \(CloudBorrowedDeleteWords.borrowerStays)")
+            .font(.system(size: 12))
+            .foregroundStyle(ADEColor.textMuted)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      } else if machine.noLane, botsStore.lastError != nil {
+        if store.canManage {
+          Text("\(Brand.name) couldn't check whether a \(Brand.botNoun) lives on this computer, so you can't delete it yet. Pull down to try again.")
+            .font(.system(size: 12))
+            .foregroundStyle(ADEColor.textMuted)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      } else if machine.noLane ? isNobodys : store.canManage {
         Text(machine.noLane
           ? "Deleting it removes everything on its disk for good."
           : machine.isMac
@@ -478,10 +571,27 @@ struct CloudMachineControls: View {
     } message: { ask in
       Text(ask.message)
     }
-    .confirmationDialog("Delete \(machine.displayName)?", isPresented: $confirmDelete, titleVisibility: .visible) {
-      Button("Delete it", role: .destructive) { Task { await store.deleteComputer(machine) } }
+    .alert(
+      machine.isBorrowed
+        ? "Delete this \(CloudBorrowedDeleteWords.noun(mac: machine.isMac))?"
+        : "Delete \(machine.displayName)?",
+      isPresented: $confirmDelete
+    ) {
+      Button(
+        machine.isBorrowed ? CloudBorrowedDeleteWords.button(mac: machine.isMac) : "Delete it",
+        role: .destructive
+      ) { Task { await store.deleteComputer(machine) } }
+      Button("Cancel", role: .cancel) {}
     } message: {
-      Text("Everything on its disk is gone for good: repos, lanes, and any work not pushed.")
+      if machine.isBorrowed {
+        Text(CloudBorrowedDeleteWords.message(stays: CloudBorrowedDeleteWords.borrowerStays))
+      } else {
+        Text(cloudPrependingBorrowedDelete(
+          syncService.cloudBorrowedInstances(onComputer: machine.instanceId),
+          subject: .computer,
+          to: "Everything on its disk is gone for good: repos, lanes, and any work not pushed."
+        ))
+      }
     }
     .alert(machine.isMac ? "Delete the Mac and its drive without saving?" : "Delete the computer without saving?", isPresented: $confirmDeleteUnsaved) {
       Button(machine.isMac ? "Delete the Mac" : "Delete computer", role: .destructive) { Task { await store.deleteWithoutSaving(machine) } }
@@ -490,7 +600,7 @@ struct CloudMachineControls: View {
       // The free's own reason first, when it gave one.
       let reason = nonEmptyTrimmed(store.freeFailures[machine.instanceId]).map { $0.last.map(".!?".contains) == true ? $0 : $0 + "." }
         ?? "\(Brand.name) couldn't push the lane's work to GitHub."
-      Text("\(reason) The lane and its chats stay, with the work already on GitHub; anything else on the \(machine.isMac ? "drive" : "disk") is gone for good. \(machine.isMac ? "Your next message starts a new Mac." : "Your next message makes a new computer.")")
+      Text("\(reason) Work that isn't on GitHub is lost for good. The lane and its chats stay.")
     }
     .alert(heldWords?.confirmTitle ?? "", isPresented: $confirmDeleteHeld) {
       Button(CloudIdleHeldWords.confirmLabel, role: .destructive) {
@@ -499,12 +609,11 @@ struct CloudMachineControls: View {
       }
       Button("Cancel", role: .cancel) {}
     } message: {
-      Text(heldWords?.confirmBody ?? "")
+      Text(heldWords.map { cloudHeldDeleteBody($0, instanceId: machine.instanceId, sync: syncService) } ?? "")
     }
-    .confirmationDialog(
+    .alert(
       CloudComputerActionWords.freeTitle(machine.displayName, mac: machine.isMac),
-      isPresented: $confirmFree,
-      titleVisibility: .visible
+      isPresented: $confirmFree
     ) {
       Button(CloudComputerActionWords.freeButton(mac: machine.isMac)) { Task { await store.freeComputer(machine) } }
       Button("Cancel", role: .cancel) {}
@@ -718,10 +827,9 @@ struct CloudSavedLaneWorkCard: View {
       }
     }
     .task(id: ReadKey(machineIds: store.machines.map(\.instanceId), refreshes: store.refreshes)) { await load() }
-    .confirmationDialog(
+    .alert(
       "Delete the saved work of \(forgetAsk.map(name) ?? "this lane")?",
       isPresented: Binding(get: { forgetAsk != nil }, set: { if !$0 { forgetAsk = nil } }),
-      titleVisibility: .visible,
       presenting: forgetAsk
     ) { backup in
       Button("Delete saved work", role: .destructive) { Task { await forget(backup) } }
@@ -1025,7 +1133,7 @@ enum CloudLaneComputerDelete {
         }
       } else {
         do {
-          try await client.deleteSavedChats(machineKey: machineKey, laneId: laneId)
+          try await client.deleteSavedChats(machineKey: machineKey, laneId: laneId, ended: true)
         } catch {
           chatsLeft = true
         }
@@ -1075,6 +1183,10 @@ struct CloudLaneDeleteSheet: View {
         VStack(alignment: .leading, spacing: 14) {
           if let failure {
             ADESettingsNotice(message: failure, tone: .crit, dismiss: { self.failure = nil })
+          }
+          let borrowed = syncService.cloudBorrowedInstances(onComputer: target.instanceId, laneId: target.laneId)
+          if let borrowedWarning = cloudBorrowedDeleteSentence(borrowed, subject: .lane) {
+            ADESettingsNotice(message: borrowedWarning, tone: .warn)
           }
           Text("\(Brand.name) deletes the lane, its computer and its chats.")
             .font(.subheadline)
@@ -1210,17 +1322,18 @@ struct CloudLaneDeleteSheet: View {
 
 struct CloudMachineChips: View {
   @ObservedObject var store: CloudPaneStore
+  let onOpenComputer: (String) -> Void
 
   var body: some View {
     CloudFlowRow {
       ForEach(store.machines) { machine in
         Button {
           ADEHaptics.light()
-          store.selectedId = machine.instanceId
+          onOpenComputer(machine.instanceId)
         } label: {
           HStack(spacing: 6) {
             ADEKitDot(tone: cloudStateTone(machine))
-            Text(machine.displayName).lineLimit(1)
+            Text(store.displayName(for: machine)).lineLimit(1)
           }
           .font(.subheadline)
           .padding(.horizontal, 12)

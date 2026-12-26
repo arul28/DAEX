@@ -12,12 +12,12 @@
  */
 import { plainErrorText } from "../../lib/plainError";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { SpinnerGap, X } from "@phosphor-icons/react";
+import { ArrowSquareOut, SpinnerGap, X } from "@phosphor-icons/react";
 import type { OpenProjectBinding } from "../../../shared/types";
 import type { CloudSignInStatus } from "../../../shared/cloudSignIns";
 import { useCloudComputer } from "../remoteTargets/useCloudComputer";
 import { ClaudePassSignInSheet, type ClaudePassRequest } from "../settings/providers/cloud/ClaudePassSignInSheet";
-import { CardBannerButtons, CardError, cardEscapeHandler } from "./composerCardParts";
+import { CardError, cardEscapeHandler } from "./composerCardParts";
 import { ProviderCardFrame } from "./providerCardFrame";
 import { ProviderSignInComposer, providerSignInSpec, type ProviderSignInNeed } from "./ProviderSignInCard";
 import { BRAND } from "../../../shared/brand";
@@ -127,11 +127,12 @@ function CloudClaudePassCard({
   const heading = need.reason === "failed-turn" ? "Approve a Claude pass again" : "Approve a Claude pass";
   const reason = need.reason === "failed-turn"
     ? `${machineName} has no Claude pass that works. Approve one, and your message sends again.`
-    : `${machineName} runs on ${BRAND.CLOUD_NAME}. One approve lets your cloud chats use your Claude plan for about a year.`;
+    : `This chat runs on ${BRAND.CLOUD_NAME}. One approve lets your cloud chats use your Claude plan for about a year.`;
 
   return (
     <ProviderCardFrame
       brandId="claude"
+      provider="claude"
       heading={heading}
       turn={saved}
       testId="cloud-claude-pass-card"
@@ -140,8 +141,17 @@ function CloudClaudePassCard({
       onKeyDown={cardEscapeHandler({ responding: sheetOpen, onDecline: onDismiss })}
       tools={(
         <>
-          <span className="ade-icc-chip" title={`This chat runs on ${machineName}`}>on {machineName}</span>
-          <CardBannerButtons onOpenSettings={onOpenSettings} onDecline={onDismiss} testIdPrefix="cloud-claude-pass" />
+          <span className="ade-psc-place" title={`This chat runs on ${machineName}`}><span>on {machineName}</span></span>
+          <button
+            type="button"
+            className="ade-icc-close"
+            aria-label="Not now"
+            title="Not now (Esc)"
+            data-testid="cloud-claude-pass-decline"
+            onClick={onDismiss}
+          >
+            <X size={12} weight="bold" />
+          </button>
         </>
       )}
     >
@@ -153,18 +163,21 @@ function CloudClaudePassCard({
         ) : (
           <>
             <p className="ade-icc-reason">{reason}</p>
-            <div className="ade-sis-start-row">
+            <div className="ade-psc-footer">
+              <button type="button" className="ade-psc-ghost" data-edge="start" onClick={onOpenSettings}>
+                Open settings <ArrowSquareOut size={11} aria-hidden />
+              </button>
+              <button type="button" className="ade-psc-ghost" onClick={onSignInHere}>
+                Sign in on {machineName} instead
+              </button>
               <button
                 type="button"
-                className="ade-icc-primary ade-icc-primary-brand"
+                className="ade-icc-primary ade-icc-primary-brand ade-psc-primary"
                 autoFocus
                 data-testid="cloud-claude-pass-start"
                 onClick={() => setSheetOpen(true)}
               >
-                Approve a pass
-              </button>
-              <button type="button" className="ade-icc-link ade-icc-link-dim" onClick={onSignInHere}>
-                Sign in on {machineName} instead
+                <span className="ade-psc-primary-label">Approve a pass</span>
               </button>
             </div>
           </>

@@ -23,6 +23,11 @@ export class EventBus<TEvents extends Record<string, unknown>> {
     }
   }
 
+  hasListeners<K extends keyof TEvents>(event: K): boolean {
+    const eventListeners = this.listeners.get(event);
+    return Boolean(eventListeners && eventListeners.size > 0);
+  }
+
   clear(): void {
     this.listeners.clear();
   }

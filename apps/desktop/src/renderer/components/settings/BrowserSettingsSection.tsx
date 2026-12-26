@@ -14,6 +14,7 @@ import {
   ModernRow,
   ModernRows,
   ModernSection,
+  SettingsMoreRow,
   SettingsNumber,
   SettingsSelect,
   SettingsTextField,
@@ -30,18 +31,9 @@ const SEARCH_ENGINE_OPTIONS: readonly { value: BuiltInBrowserSearchEngineId; lab
   { value: "custom", label: "Custom…" },
 ];
 
-/** Tab limit, download folder, address bar search, trusted local certificates. */
-export function BrowserSettingsSection() {
-  if (!isAdeAvailable(window.ade?.builtInBrowser?.browserSettings)) return null;
-  return (
-    <>
-      <BrowserBehaviourSection />
-      <BrowserTrustedCertificatesSection />
-    </>
-  );
-}
-
-function BrowserBehaviourSection() {
+/** Tabs, downloads and the address bar's search. */
+export function BrowserBehaviourSection() {
+  const available = isAdeAvailable(window.ade?.builtInBrowser?.browserSettings);
   const snapshot = useBrowserSettings();
   const loadStatus = useBrowserSettingsStatus();
   const settings = snapshot ?? BUILT_IN_BROWSER_SETTINGS_DEFAULTS;
@@ -86,13 +78,16 @@ function BrowserBehaviourSection() {
     await browserSettingsActions.set({ downloadDir: chosen });
   };
 
+  if (!available) {
+    return (
+      <ModernSection group={`${BRAND.NAME} browser`} anchor="browser-settings" title="The browser">
+        <p className="ade-modern-muted">{`Update ${BRAND.NAME} on this computer to change its browser here.`}</p>
+      </ModernSection>
+    );
+  }
+
   return (
-    <ModernSection
-      group={`${BRAND.NAME} browser`}
-      anchor="browser-settings"
-      title="Browser behaviour"
-      hint={`For the ${BRAND.NAME} browser on this computer.`}
-    >
+    <ModernSection group={`${BRAND.NAME} browser`} anchor="browser-settings" title="The browser">
       {loadStatus === "failed" ? (
         <Banner
           layout="inline"
@@ -108,8 +103,8 @@ function BrowserBehaviourSection() {
       <ModernRows>
         <ModernRow
           anchor="browser-tab-limit"
-          title="Tabs per project"
-          hint={`How many tabs this computer's browser keeps open for each project, and for chats with no project, ${BUILT_IN_BROWSER_TAB_LIMIT_MIN}–${BUILT_IN_BROWSER_TAB_LIMIT_MAX}. Agents close their own.`}
+          title="Tabs for each project"
+          hint={`${BUILT_IN_BROWSER_TAB_LIMIT_MIN} to ${BUILT_IN_BROWSER_TAB_LIMIT_MAX}. Agents close their own.`}
           control={(
             <span
               onBlur={commitLimit}
@@ -118,7 +113,7 @@ function BrowserBehaviourSection() {
               }}
             >
               <SettingsNumber
-                ariaLabel="Tabs per project"
+                ariaLabel="Tabs for each project"
                 value={draftLimit ?? settings.tabLimit}
                 min={BUILT_IN_BROWSER_TAB_LIMIT_MIN}
                 max={BUILT_IN_BROWSER_TAB_LIMIT_MAX}
@@ -130,8 +125,8 @@ function BrowserBehaviourSection() {
         />
         <ModernRow
           anchor="browser-download-folder"
-          title="Download folder"
-          hint={settings.downloadDir ?? "Your Downloads folder."}
+          title="Downloads go to"
+          hint={settings.downloadDir ?? "Your Downloads folder"}
           control={(
             <span className="ade-modern-inline-actions">
               <button
@@ -140,7 +135,7 @@ function BrowserBehaviourSection() {
                 disabled={busy != null || !snapshot}
                 onClick={() => void act(chooseFolder)}
               >
-                Choose…
+                Choose
               </button>
               {settings.downloadDir ? (
                 <button
@@ -159,7 +154,7 @@ function BrowserBehaviourSection() {
         <ModernRow
           anchor="browser-search-engine"
           title="Search engine"
-          hint={`What the address bar searches with when you type words instead of an address. Used by this computer's ${BRAND.NAME} browser.`}
+          hint="When you type words in the address bar."
           control={(
             <SettingsSelect
               ariaLabel="Search engine"
@@ -246,7 +241,7 @@ function certificateEndpoint(certificate: BuiltInBrowserTrustedCertificate): str
  * "isn't trusted" banner, and the way to take that back.
  * Read when Settings opens and after each change; nothing polls.
  */
-function BrowserTrustedCertificatesSection() {
+export function BrowserTrustedCertificatesLine() {
   const api = trustedCertificatesApi();
   const [certificates, setCertificates] = useState<BuiltInBrowserTrustedCertificate[] | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
@@ -266,12 +261,13 @@ function BrowserTrustedCertificatesSection() {
   });
 
   return (
-    <ModernSection
-      group={`${BRAND.NAME} browser`}
+    <SettingsMoreRow
+      title="Certificates you trust"
+      value={loadFailed ? "Couldn't read" : certificates == null ? "…" : certificates.length || "None"}
+      entryIds={["general.browser-certificates"]}
       anchor="browser-trusted-certificates"
-      title="Trusted local certificates"
-      hint="Self-signed HTTPS certificates you trusted for a local or private address. A site whose certificate changes asks again."
     >
+      <p className="ade-modern-muted">For HTTPS pages on your own network. If a certificate changes, the browser asks again.</p>
       {loadFailed ? (
         <Banner
           layout="inline"
@@ -316,7 +312,7 @@ function BrowserTrustedCertificatesSection() {
         </ModernRows>
       ) : certificates ? (
         <p className="ade-modern-muted">
-          None. When a local HTTPS page's certificate isn't trusted, the {BRAND.NAME} browser offers to trust it above the page.
+          None yet. When a page's certificate isn't trusted, the browser offers to trust it above the page.
         </p>
       ) : null}
       {certificates && certificates.length > 1 ? (
@@ -343,7 +339,7 @@ function BrowserTrustedCertificatesSection() {
           }}
         />
       ) : null}
-    </ModernSection>
+    </SettingsMoreRow>
   );
 }
 
@@ -354,7 +350,7 @@ function BrowserTrustedCertificatesSection() {
  * Block still wins, and a combined camera+microphone request needs both
  * switches — never the microphone because only camera was enabled.
  */
-export function BrowserAutoGrantSection() {
+export function BrowserAutoGrantLine() {
   const snapshot = useBrowserSettings();
   const settings = snapshot ?? BUILT_IN_BROWSER_SETTINGS_DEFAULTS;
   const { busy, error, run } = useSettingsAction();
@@ -365,29 +361,32 @@ export function BrowserAutoGrantSection() {
       key: "camera" as const,
       anchor: "browser-auto-camera",
       title: "Camera",
-      hint: "Let a site an agent opens use your camera without asking. Only enable this while testing a video feature.",
+      hint: "Turn it on only while you test a video feature.",
     },
     {
       key: "microphone" as const,
       anchor: "browser-auto-microphone",
       title: "Microphone",
-      hint: "Let a site an agent opens use your microphone without asking. Only enable this while testing audio.",
+      hint: "Turn it on only while you test audio.",
     },
     {
       key: "geolocation" as const,
       anchor: "browser-auto-geolocation",
       title: "Location",
-      hint: "Let a site an agent opens read your approximate location without asking.",
+      hint: "Your approximate location.",
     },
   ];
 
+  const allowed = rows.filter((row) => settings.autoGrant[row.key]).map((row) => row.title.toLowerCase());
+
   return (
-    <ModernSection
-      group={`${BRAND.NAME} browser`}
+    <SettingsMoreRow
+      title="Camera, microphone and location"
+      value={allowed.length ? `Allowed: ${allowed.join(", ")}` : "Asks you first"}
+      entryIds={["general.browser-auto-grant"]}
       anchor="browser-auto-grant"
-      title="Let agents approve these without asking"
-      hint="All off by default. Sites you blocked stay blocked."
     >
+      <p className="ade-modern-muted">What a site an agent opens may use without asking you. Sites you blocked stay blocked.</p>
       <ModernRows>
         {rows.map((row) => (
           <ModernRow
@@ -422,6 +421,6 @@ export function BrowserAutoGrantSection() {
       {settings.autoGrant.camera || settings.autoGrant.microphone
         ? <p className="ade-modern-muted">Camera and microphone also need the operating system's permission for {BRAND.NAME}.</p>
         : null}
-    </ModernSection>
+    </SettingsMoreRow>
   );
 }

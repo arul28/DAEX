@@ -53,6 +53,7 @@ import { useActiveRepositoryReader } from "../../state/repositoryScope";
 import { useSimilarIssues } from "./useSimilarIssues";
 import type { JiraCreateMeta, JiraUser } from "../../../shared/types/jira";
 import {
+  jiraConnectionIdentity,
   loadJiraAssignableUsers,
   loadJiraCreateMeta,
   loadJiraIssue,
@@ -239,6 +240,7 @@ export function IssueCreateDialog({ request, onClose }: { request: IssueCreateRe
   const [jiraProjectsLoaded, setJiraProjectsLoaded] = useState(false);
   const jiraProjectDefaulted = useRef(false);
   const jiraProjectTouched = useRef(false);
+  const jiraIdentity = jiraConnectionIdentity(jiraConnection.status);
   useEffect(() => {
     const readPin = pinRef.current;
     if (provider !== "jira" || !readPin) return;
@@ -260,32 +262,37 @@ export function IssueCreateDialog({ request, onClose }: { request: IssueCreateRe
   }, [jiraBindingRetry, pinKey, projectRoot, provider]);
   useEffect(() => {
     const siteUrl = jiraConnection.status?.siteUrl;
-    if (provider !== "jira" || !jiraConnection.status?.connected || !siteUrl) {
+    if (provider !== "jira" || jiraIdentity === null || !siteUrl) {
       setJiraProjectsLoaded(false);
       return;
     }
     let cancelled = false;
     setJiraProjectsLoaded(false);
-    void loadJiraProjects(projectRoot, { siteUrl, pin: pinRef.current }).then(() => {
-      if (!cancelled) setJiraProjectsLoaded(true);
-    }).catch(() => {
-      if (!cancelled) setJiraProjectsLoaded(true);
+    void loadJiraProjects(projectRoot, { siteUrl, pin: pinRef.current }).catch(() => undefined).then(() => {
+      if (cancelled) return;
+      // Another connection has other projects, so the default is chosen again.
+      jiraProjectDefaulted.current = false;
+      setJiraProjectsLoaded(true);
     });
     return () => { cancelled = true; };
-  }, [jiraConnection.status?.connected, jiraConnection.status?.siteUrl, pinKey, projectRoot, provider]);
+  }, [jiraConnection.status?.siteUrl, jiraIdentity, pinKey, projectRoot, provider]);
   useEffect(() => {
     if (provider !== "jira" || !jiraProjectsLoaded || !jiraBindingLoaded || jiraProjectDefaulted.current) return;
-    jiraProjectDefaulted.current = true;
-    if (jiraProjectTouched.current) return;
-    const boundProjectKey = jiraBoundProjectKeys[0];
-    const lastUsedProjectKey = jiraProjects.projects.some((entry) => entry.key === jira.projectKey) ? jira.projectKey : null;
+    // Without a list, nothing tells which projects this account can use. The
+    // draft keeps its project until a list comes, then the choice is made again.
+    const hasList = jiraProjects.projects.length > 0;
+    const listed = (key: string) => jiraProjects.projects.some((entry) => entry.key === key);
+    jiraProjectDefaulted.current = hasList;
+    if (jiraProjectTouched.current && (!hasList || listed(jira.projectKey))) return;
+    const boundProjectKey = hasList ? jiraBoundProjectKeys.find(listed) : jiraBoundProjectKeys[0];
+    const lastUsedProjectKey = listed(jira.projectKey) ? jira.projectKey : null;
     const projectKey = boundProjectKey ?? lastUsedProjectKey ?? jiraProjects.projects[0]?.key;
     if (projectKey && projectKey !== jira.projectKey) {
       setJira((current) => ({ ...current, projectKey, issueTypeId: "", assigneeAccountId: null, priorityId: null, labels: [] }));
     }
   }, [jira.projectKey, jiraBindingLoaded, jiraBoundProjectKeys, jiraProjects.projects, jiraProjectsLoaded, provider]);
   useEffect(() => {
-    if (provider !== "jira" || !jiraConnection.status?.connected || !jira.projectKey) {
+    if (provider !== "jira" || jiraIdentity === null || !jira.projectKey) {
       setJiraMeta(null);
       setJiraUsers([]);
       setJiraLabels([]);
@@ -303,6 +310,8 @@ export function IssueCreateDialog({ request, onClose }: { request: IssueCreateRe
         const firstSupported = meta?.issueTypes.find((entry) => !entry.fields.some((field) => field.required && !field.supported));
         return { ...current, issueTypeId: firstSupported?.id ?? "" };
       });
+      // A pick that the pickers can't show came from another connection. It is not sent.
+      if (meta) setJira((current) => meta.priorities.some((entry) => entry.id === current.priorityId) ? current : { ...current, priorityId: null });
     }).catch((error: unknown) => {
       if (!cancelled) setJiraMetaError(error instanceof Error ? error.message : "Couldn't load Jira issue types.");
     });
@@ -310,12 +319,20 @@ export function IssueCreateDialog({ request, onClose }: { request: IssueCreateRe
       loadJiraAssignableUsers(projectRoot, { projectKey: jira.projectKey }, pinRef.current),
       loadJiraLabels(projectRoot, "", pinRef.current),
     ]).then(([users, labels]) => {
-      if (!cancelled) { setJiraUsers(users); setJiraLabels(labels); }
+      if (cancelled) return;
+      setJiraUsers(users);
+      setJiraLabels(labels);
+      if (!pinRef.current) return;
+      setJira((current) => ({
+        ...current,
+        assigneeAccountId: users.some((entry) => entry.accountId === current.assigneeAccountId) ? current.assigneeAccountId : null,
+        labels: current.labels.filter((label) => labels.includes(label)),
+      }));
     }).catch((error: unknown) => {
       if (!cancelled) setJiraCatalogError(error instanceof Error ? error.message : "Couldn't load Jira fields.");
     });
     return () => { cancelled = true; };
-  }, [jira.projectKey, jiraConnection.status?.connected, pinKey, projectRoot, provider]);
+  }, [jira.projectKey, jiraIdentity, pinKey, projectRoot, provider]);
   const refreshJiraProjects = useCallback(() => { void jiraProjects.refresh().catch(() => undefined); }, [jiraProjects.refresh]);
 
   const applyGitHubTemplate = (next: GitHubIssueTemplate | null) => {
@@ -649,7 +666,7 @@ export function IssueCreateDialog({ request, onClose }: { request: IssueCreateRe
                 id: "jira-create-not-connected",
                 tone: "warning",
                 title: "Jira is not connected",
-                detail: jiraConnection.status?.error?.message ?? "Connect Jira on this machine before creating issues.",
+                detail: jiraConnection.status?.error?.message ?? "Connect Jira before creating issues.",
                 actions: [
                   { label: "Jira settings", onClick: () => { window.location.hash = `#${settingsRouteFor("integrations.jira")}`; } },
                   { label: "Retry", onClick: () => { void jiraConnection.refresh(); } },

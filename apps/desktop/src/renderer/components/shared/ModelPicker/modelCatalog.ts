@@ -14,6 +14,7 @@ import {
   type ModelDescriptor,
   type ProviderFamily,
 } from "../../../../shared/modelRegistry";
+import type { CloudRestingModel } from "../../../../shared/cloudSavedModels";
 import type { ProviderGroupKey } from "../../../../shared/modelCatalog";
 import type {
   AgentChatModelCatalog,
@@ -23,6 +24,8 @@ import type {
 } from "../../../../shared/types";
 import { PROVIDER_BADGE_COLORS } from "../providerModelSelectorGrouping";
 import {
+  accountModelDescriptor,
+  accountModelsAreFrom,
   DEFAULT_RUNTIME_CATALOG_SCOPE,
   getSharedRuntimeCatalog,
   isPersonalChatCatalogScopeKey,
@@ -31,6 +34,7 @@ import {
   peekRuntimeCatalogScopeParse,
   rememberRuntimeCatalogScopeParse,
   runtimeCatalogScopeDescriptors,
+  setAccountModelDescriptors,
 } from "./runtimeCatalogCache";
 import { BRAND } from "../../../../shared/brand";
 
@@ -165,23 +169,106 @@ export function getRuntimeCatalogModelDescriptor(
   return peekRuntimeCatalogScopeDescriptors(scopeKey)?.get(id);
 }
 
+function mergeAccountOverLive(account: ModelDescriptor, live: ModelDescriptor): ModelDescriptor {
+  const tiers = account.reasoningTiers ?? [];
+  const defaultEffort = live.defaultReasoningEffort && tiers.includes(live.defaultReasoningEffort)
+    ? live.defaultReasoningEffort
+    : account.defaultReasoningEffort;
+  return {
+    ...live,
+    displayName: account.displayName,
+    family: account.family,
+    reasoningTiers: [...tiers],
+    capabilities: {
+      ...live.capabilities,
+      reasoning: tiers.length > 0 || live.capabilities.reasoning,
+    },
+    ...(defaultEffort ? { defaultReasoningEffort: defaultEffort } : { defaultReasoningEffort: undefined }),
+    ...(account.providerRoute ? { providerRoute: account.providerRoute, isCliWrapped: account.isCliWrapped } : {}),
+    ...(account.providerModelId ? { providerModelId: account.providerModelId, shortId: account.shortId } : {}),
+    ...(account.credentialId ? { credentialId: account.credentialId } : {}),
+  };
+}
+
 export function resolveModelDescriptorWithRuntimeCatalog(
   modelId: string | null | undefined,
   scopeKey: string = DEFAULT_RUNTIME_CATALOG_SCOPE,
+  preferAccount = false,
 ): ModelDescriptor | undefined {
   const id = modelId?.trim();
   if (!id) return undefined;
-  return getRuntimeCatalogModelDescriptor(id, scopeKey) ?? resolveModelDescriptor(id);
+  if (preferAccount) {
+    const live = getRuntimeCatalogModelDescriptor(id, scopeKey);
+    const account = accountModelDescriptor(scopeKey, id) ?? accountModelDescriptor(null, id);
+    if (account && live) return mergeAccountOverLive(account, live);
+    return account ?? live ?? resolveModelDescriptor(id);
+  }
+  return getRuntimeCatalogModelDescriptor(id, scopeKey)
+    ?? accountModelDescriptor(scopeKey, id)
+    ?? accountModelDescriptor(null, id)
+    ?? resolveModelDescriptor(id);
+}
+
+/**
+ * The route of a model whose id names no model of the registry: one of a key
+ * saved in DAEX (`claude:<key>:<model>`), or one this build does not know yet.
+ * Without it the model reads as OpenCode's, which can't run it.
+ */
+function routeFields(route: { providerRoute?: string; providerModelId?: string; credentialId?: string }): Partial<ModelDescriptor> {
+  const { providerRoute, providerModelId, credentialId } = route;
+  return {
+    ...(providerRoute ? { providerRoute: providerRoute === "pi" ? "pi-sdk" : providerRoute, isCliWrapped: providerRoute !== "opencode" } : {}),
+    ...(providerModelId ? { providerModelId, shortId: providerModelId } : {}),
+    ...(credentialId ? { credentialId } : {}),
+  };
+}
+
+/**
+ * Keep the names and effort levels of models the account server listed, for
+ * `resolveModelDescriptorWithRuntimeCatalog`. With a scope: what that DAEX
+ * Cloud computer saved. With none: DAEX Cloud's list for every computer, which
+ * only names the models this build's registry lacks (an OpenCode model there
+ * reads as a guess from its id).
+ */
+export function rememberAccountModels(
+  scopeKey: string | null,
+  models: ReadonlyArray<Pick<CloudRestingModel, "id" | "provider" | "displayName" | "credentialId" | "providerRoute" | "providerModelId"> & { reasoningTiers: readonly string[] }>,
+): void {
+  if (accountModelsAreFrom(scopeKey, models)) return;
+  const registry = scopeKey === null ? new Set(MODEL_REGISTRY.map((model) => model.id)) : null;
+  const descriptors = new Map<string, ModelDescriptor>();
+  for (const model of models) {
+    const { id, provider, displayName, reasoningTiers } = model;
+    if (registry?.has(id)) continue;
+    const { defaultReasoningEffort, ...base } = resolveModelDescriptor(id) ?? createUnknownModelPlaceholder(id);
+    descriptors.set(id, {
+      ...rebucketOpenCodeFamily(base),
+      id,
+      displayName,
+      family: pickerFamilyForCatalogGroup(provider, base.family),
+      capabilities: {
+        ...base.capabilities,
+        reasoning: reasoningTiers.length > 0 || base.capabilities.reasoning,
+      },
+      reasoningTiers: [...reasoningTiers],
+      ...(defaultReasoningEffort && reasoningTiers.includes(defaultReasoningEffort) ? { defaultReasoningEffort } : {}),
+      // The server lists only the Cursor models that a chat can run.
+      ...(provider === "cursor" ? { cursorAvailability: { cli: base.cursorAvailability?.cli === true, sdk: true } } : {}),
+      ...routeFields(model),
+    });
+  }
+  setAccountModelDescriptors(scopeKey, models, descriptors);
 }
 
 /** `resolveModelDescriptorWithRuntimeCatalog`, then the registry by exact id (a model the catalog and its aliases don't name). */
 export function resolveScopedModelDescriptor(
   modelId: string | null | undefined,
   scopeKey: string,
+  preferAccount = false,
 ): ModelDescriptor | undefined {
   const id = modelId?.trim();
   if (!id) return undefined;
-  return resolveModelDescriptorWithRuntimeCatalog(id, scopeKey) ?? getModelById(id);
+  return resolveModelDescriptorWithRuntimeCatalog(id, scopeKey, preferAccount) ?? getModelById(id);
 }
 
 export function createUnknownModelPlaceholder(modelId: string): ModelDescriptor {
@@ -274,6 +361,7 @@ export function mergeSelectorModels(
   filter?: (model: ModelDescriptor) => boolean,
   catalogMode: "all" | "available-only" = "all",
   scopeKey: string = DEFAULT_RUNTIME_CATALOG_SCOPE,
+  preferAccount = false,
 ): ModelDescriptor[] {
   const merged = new Map<string, ModelDescriptor>();
   const selectedId = String(selectedModelId ?? "").trim();
@@ -291,7 +379,7 @@ export function mergeSelectorModels(
   }
 
   for (const rawId of availableIdSet) {
-    const descriptor = resolveModelDescriptorWithRuntimeCatalog(rawId, scopeKey);
+    const descriptor = resolveModelDescriptorWithRuntimeCatalog(rawId, scopeKey, preferAccount);
     if (descriptor) {
       if (descriptor.deprecated) continue;
       if (filter && !filter(descriptor)) continue;
@@ -304,7 +392,7 @@ export function mergeSelectorModels(
   }
 
   if (selectedId && !merged.has(selectedId)) {
-    const selectedDescriptor = resolveModelDescriptorWithRuntimeCatalog(selectedId, scopeKey);
+    const selectedDescriptor = resolveModelDescriptorWithRuntimeCatalog(selectedId, scopeKey, preferAccount);
     if (selectedDescriptor && !selectedDescriptor.deprecated && (!filter || filter(selectedDescriptor))) {
       merged.set(selectedDescriptor.id, rebucketOpenCodeFamily(selectedDescriptor));
     } else if (!selectedDescriptor) {
@@ -529,7 +617,9 @@ export function descriptorsFromAgentChatModelCatalog(
               : model.providerId || provider.key || subsection.key || undefined,
             // A key-backed row carries its credential so selecting it can hand
             // the launch the same key the row came from.
-            ...(model.credentialId ? { credentialId: model.credentialId } : {}),
+            ...(model.credentialId
+              ? routeFields({ credentialId: model.credentialId, providerRoute: model.provider, providerModelId: model.runtimeModelId })
+              : {}),
             ...(model.credentialId && subsection.label ? { credentialLabel: subsection.label } : {}),
           };
           if (filter && !filter(descriptor)) continue;

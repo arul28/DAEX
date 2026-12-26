@@ -49,6 +49,23 @@ function fitSide(value: unknown, min: number, max: number): number {
   return value;
 }
 
+/** A Mac mirror can rotate the same pixel budget. Private seats and older
+ * helpers still use the original axis-specific limits. */
+export function parseMacDisplaySize(payload: Record<string, unknown>): MachineDesktopStartSize {
+  const fit = payload.fit;
+  if (payload.resolution === "fit" && isRecord(fit)
+      && typeof fit.width === "number" && typeof fit.height === "number" && fit.width < fit.height) {
+    return {
+      kind: "fit",
+      size: {
+        width: fitSide(fit.width, LIMITS.minHeight, LIMITS.maxHeight),
+        height: fitSide(fit.height, LIMITS.minWidth, LIMITS.maxWidth),
+      },
+    };
+  }
+  return parseMachineDesktopStartSize(payload);
+}
+
 /** Reads `resolution` and `fit` from a start's arguments. Refuses a malformed `fit`; an unknown preset is the default, as before. */
 export function parseMachineDesktopStartSize(payload: Record<string, unknown>): MachineDesktopStartSize {
   const { resolution, fit } = payload;

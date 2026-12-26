@@ -39,6 +39,7 @@ export const ADE_ACTION_DOMAIN_NAMES = [
   "composio_apps",
   "app_store_connect",
   "integration_connect",
+  "project_publish",
   "cloud",
   "cloud_phone",
   "mcp_registry",

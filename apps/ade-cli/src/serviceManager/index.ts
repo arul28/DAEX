@@ -305,6 +305,7 @@ export function getRuntimeServiceStatus(): ServiceManagerStatusResult {
         installed: null,
         running: null,
         path: null,
+        unsupported: true,
         message: `${BRAND.NAME} service status is not supported on ${process.platform}.`,
       };
   }

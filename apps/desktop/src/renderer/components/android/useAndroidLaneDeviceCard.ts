@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 import type { OpenProjectBinding } from "../../../shared/types";
-import type { AndroidLaneDeviceStatus } from "../../../shared/types/androidEmulator";
+import type { AndroidKnownStatus, AndroidLaneDeviceStatus } from "../../../shared/types/androidEmulator";
 import { logRendererDebugEvent } from "../../lib/debugLog";
 import { androidLaneDeviceName } from "./androidDeviceState";
 import { useDeviceMachinePin } from "../apple/useDeviceMachinePin";
@@ -72,9 +72,9 @@ async function readCard(entry: CardEntry): Promise<void> {
   if (!api?.getStatus) return;
   const { laneId } = entry;
   const seq = ++entry.readSeq;
-  let status: Awaited<ReturnType<typeof api.getStatus>>;
+  let status: AndroidKnownStatus;
   try {
-    status = await api.getStatus({ laneId }, entry.machine.pin);
+    status = await api.getStatus({ laneId, known: true }, entry.machine.pin);
   } catch (cause: unknown) {
     if (seq !== entry.readSeq) return;
     // A failed read is not "no device": the card keeps what it last read.

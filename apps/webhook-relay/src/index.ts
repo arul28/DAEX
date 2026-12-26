@@ -1,13 +1,15 @@
 import * as Sentry from "@sentry/cloudflare";
 import { runBetaTimer, type BetaTimerEnv } from "./betaTimer";
 import { RepoEventsDurableObject as RepoEventsDurableObjectClass } from "./repoEventsDurableObject";
-import { cloudflareTransientKind, logCloudflareTransient, retryD1Reads, transientUnavailableResponse } from "./cloudflareTransient";
+import { cloudflareTransientKind, logCloudflareTransient, retryD1Reads, transientUnavailableResponse } from "../../worker-common/src/cloudflareTransient";
 import { handleRequest, type RelayEnv } from "./relay";
 import { handleCustomHookEmail, InboundMailboxFullError, retryHookForwards } from "./customHooks";
 import { purgeDeletedAccounts } from "./accountPurge";
-import { scrubString } from "./sentryScrub";
-import { reportJobFailure, reportRequest, routeTemplate, type PostHogLogsEnv } from "./posthogLogs";
-import { sentryOptions, type SentryEnv } from "./sentry";
+import { pruneAllExpiredEvents } from "./eventRetention";
+import { scrubString } from "../../worker-common/src/sentryScrub";
+import { reportJobFailure, reportRequest, routeTemplate, type PostHogLogsEnv } from "../../worker-common/src/posthogLogs";
+import { sentryOptions } from "./sentry";
+import type { SentryEnv } from "../../worker-common/src/sentry";
 
 const WORKER_NAME = "ade-github-webhook-relay";
 
@@ -70,11 +72,12 @@ export default Sentry.withSentry(sentryOptions, {
     }
   },
 
-  // The cron jobs: start ADE's Beta workflow (src/betaTimer.ts), and send
+  // The cron jobs: start ADE's Beta workflow (src/betaTimer.ts), send
   // forwarded webhook deliveries the account directory didn't take yet
-  // (customHooks.ts; one indexed read when none waits), and purge the
+  // (customHooks.ts; one indexed read when none waits), purge the
   // accounts deleted in the last day (accountPurge.ts; one directory read
-  // each when none was). Awaited, so a throw reaches the Sentry wrapper.
+  // each when none was), and delete expired events (eventRetention.ts).
+  // Awaited, so a throw reaches the Sentry wrapper.
   async scheduled(_event: ScheduledEvent, env: BetaTimerEnv & RelayEnv & SentryEnv & PostHogLogsEnv, ctx: ExecutionContext): Promise<void> {
     const forwards = retryHookForwards({ ...env, DB: retryD1Reads(env.DB) }).catch((error: unknown) => {
       reportJobFailure(env, ctx, WORKER_NAME, "hook_forwards", error);
@@ -82,13 +85,18 @@ export default Sentry.withSentry(sentryOptions, {
     const purges = purgeDeletedAccounts(env).catch((error: unknown) => {
       reportJobFailure(env, ctx, WORKER_NAME, "account_purge", error);
     });
+    const retention = pruneAllExpiredEvents(env).catch((error: unknown) => {
+      // Sentry too, a D1 timeout included: while this fails, the database fills up.
+      Sentry.captureException(error);
+      reportJobFailure(env, ctx, WORKER_NAME, "event_retention", error);
+    });
     try {
       await runBetaTimer(env);
     } catch (error) {
       reportJobFailure(env, ctx, WORKER_NAME, "beta_timer", error);
       throw error;
     } finally {
-      await Promise.all([forwards, purges]);
+      await Promise.all([forwards, purges, retention]);
     }
   },
 });

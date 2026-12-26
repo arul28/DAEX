@@ -24,6 +24,7 @@ mod keys;
 mod lane;
 mod launch;
 mod media;
+mod now_playing;
 mod procs;
 mod protocol;
 mod wallpaper;
@@ -453,6 +454,9 @@ fn main() {
     if std::env::args().any(|a| a == "--version") {
         println!("{VERSION}");
         return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("now-playing") {
+        std::process::exit(now_playing::run());
     }
     let out = Arc::new(Output::new());
     let driver = Arc::new(Driver {

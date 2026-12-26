@@ -1,7 +1,7 @@
 import type { AgentChatEventEnvelope } from "../../../../shared/types";
 import { SPONSORED_PICK_CARD_VARIANT } from "../../../../shared/sponsoredPick";
 import { CLOUD_SPONSORED_MESSAGE_MAX_CHARS, type CloudSponsoredDevice, type CloudSponsoredMessage } from "../../../../shared/adeCloud";
-import { adeFreeModelsRefusalOf } from "../adeFreeModelsRefusal";
+import { adeFreeModelsRefusalOf, adeFreeModelsRefusalWantsAd } from "../adeFreeModelsRefusal";
 
 /** A card is asked for only under a reply this recent: an old chat opened later gets none. */
 export const SPONSORED_TURN_FRESH_MS = 24 * 60 * 60_000;
@@ -176,7 +176,8 @@ export function lastUserMessage(events: readonly AgentChatEventEnvelope[], now =
  * a failed or stopped turn, or when the person already wrote again.
  *
  * `pausedRecovery` (an ADE Free Models chat): a turn the account server
- * refused because no card showed for a long time (`free_models_no_cards`)
+ * refused because no card showed for a long time (`free_models_no_cards`), or
+ * no ad could be served (`free_models_no_ads`),
  * still gets its card, under the person's request alone. That card request
  * is what lets the models run again; without it a paused chat could never
  * show one.
@@ -262,14 +263,19 @@ export function lastFinishedTurn(
   };
 }
 
-/** The turn ending at `doneIndex` failed with the account server's no-cards refusal. */
+/** The turn failed with a refusal an ad can end (`free_models_no_cards`, `free_models_no_ads`). */
+function refusalWantsAd(event: Extract<AgentChatEventEnvelope["event"], { type: "error" }>): boolean {
+  const code = typeof event.errorInfo === "object" ? event.errorInfo?.code : undefined;
+  return adeFreeModelsRefusalWantsAd(adeFreeModelsRefusalOf(code, event.message, event.detail));
+}
+
+/** Whether the turn ending at `doneIndex` failed that way. */
 function turnRefusedForCards(events: readonly AgentChatEventEnvelope[], doneIndex: number, turnId: string | undefined): boolean {
   for (let index = doneIndex - 1; index >= 0; index -= 1) {
     const event = events[index]!.event;
     if (event.type === "user_message") return false;
     if (event.type !== "error" || (turnId && event.turnId && event.turnId !== turnId)) continue;
-    const code = typeof event.errorInfo === "object" ? event.errorInfo?.code : undefined;
-    if (adeFreeModelsRefusalOf(code, event.message, event.detail) === "no_cards") return true;
+    if (refusalWantsAd(event)) return true;
   }
   return false;
 }
@@ -355,8 +361,7 @@ export function compactSponsoredTailEvents(
     } else if (event.type === "ade_card" && event.variant === SPONSORED_PICK_CARD_VARIANT) {
       keep.add(index);
     } else if (event.type === "error") {
-      const code = typeof event.errorInfo === "object" ? event.errorInfo?.code : undefined;
-      if (adeFreeModelsRefusalOf(code, event.message, event.detail) === "no_cards") keep.add(index);
+      if (refusalWantsAd(event)) keep.add(index);
       else activeErrorIndexes.push(index);
     }
   }
@@ -433,8 +438,7 @@ export function compactSponsoredTailEvents(
       if (event.type === "ade_card" && event.variant === SPONSORED_PICK_CARD_VARIANT) {
         keep.add(index);
       } else if (event.type === "error") {
-        const code = typeof event.errorInfo === "object" ? event.errorInfo?.code : undefined;
-        if (adeFreeModelsRefusalOf(code, event.message, event.detail) === "no_cards") {
+        if (refusalWantsAd(event)) {
           keep.add(index);
         } else if (errorsKept < MAX_SPONSORED_TAIL_ERRORS) {
           keep.add(index);

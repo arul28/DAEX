@@ -543,6 +543,7 @@ struct LaneCreateSheet: View {
       ScrollView {
         branchOptionStack(items: items, selected: selected, onSelect: onSelect)
       }
+      .scrollIndicators(.hidden)
       .frame(maxHeight: 320)
       .scrollBounceBehavior(.basedOnSize)
     } else {

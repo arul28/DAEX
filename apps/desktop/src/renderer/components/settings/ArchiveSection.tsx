@@ -24,7 +24,9 @@ import type { OpenProjectBinding } from "../../../shared/types";
 import { useEveryCopyRead } from "../../state/everyCopyRead";
 import { CopyReadErrors, CopyReadsPending, KindFilterSearchBar, LaneColorMark, machineHint } from "./EveryCopyList";
 import { MetaLine } from "./MetaLine";
-import { NoProjectCopyNotice } from "./ProjectCopyScope";
+import { NoProjectCopyNotice } from "./ProjectComputersNotice";
+import { borrowedLead } from "../cloudLane/borrowedLead";
+import { borrowedRunnersWarningForLanesAndChats, readBorrowersOnce } from "../cloudLane/cloudRunnerDeleteNotice";
 
 /**
  * Settings → Deleted & Archived → Archive: every lane, chat and shell you
@@ -429,11 +431,26 @@ export function ArchiveSection() {
     if (targets.length === 0) return;
     const refs = targets.map((row) => toRef(row.item));
     const hasLane = refs.some((ref) => ref.kind === "lane");
+    const laneIds = targets.filter((row) => row.item.kind === "lane").map((row) => row.item.id);
+    const laneIdSet = new Set(laneIds);
+    const chatIds = targets
+      .filter((row) => row.item.kind !== "lane" && (!row.item.laneId || !laneIdSet.has(row.item.laneId)))
+      .map((row) => row.item.id);
+    const extraSessions = rows
+      .filter((row) => row.item.kind !== "lane")
+      .map(({ item }) => ({
+        id: item.id,
+        laneId: item.laneId,
+        ...(item.parentChatId ? { orchestrationParentSessionId: item.parentChatId, spawnKind: "subagent" as const } : {}),
+      }));
+    if (!(await readBorrowersOnce(...targets.map((row) => row.pin)))) return;
+    const runnerWarning = borrowedRunnersWarningForLanesAndChats(laneIds, chatIds, extraSessions);
+    const baseMessage = hasLane
+      ? "Gone for good — transcripts and lane folders too. Branches stay. Any subagents are deleted too."
+      : "Gone for good — transcripts too. Any subagents are deleted too.";
     const ok = await confirmDialog({
       title: `Delete ${describeRefs(refs)}?`,
-      message: hasLane
-        ? "Gone for good — transcripts and lane folders too. Branches stay."
-        : "Gone for good — transcripts too.",
+      message: borrowedLead(runnerWarning, baseMessage),
       confirmLabel: "Delete",
       destructive: true,
     });
@@ -475,7 +492,7 @@ export function ArchiveSection() {
       setBusy(false);
       reloadRows(targets);
     }
-  }, [reloadRows, report]);
+  }, [reloadRows, report, rows]);
 
   const selectedRows = React.useMemo(
     () => visible.filter((row) => selected.has(row.key)),
@@ -573,7 +590,7 @@ export function ArchiveSection() {
           />
 
           {noCopy ? (
-            <NoProjectCopyNotice />
+            <NoProjectCopyNotice what="Archived lanes and chats" />
           ) : !loaded ? (
             <p className="ade-modern-muted">Loading the archive…</p>
           ) : visible.length === 0 && query.trim() ? (

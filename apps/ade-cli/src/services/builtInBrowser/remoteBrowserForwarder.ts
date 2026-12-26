@@ -18,11 +18,13 @@ import {
   type BuiltInBrowserRemoteRequestAck,
 } from "../../../../desktop/src/shared/types/builtInBrowserRemote";
 import type {
+  BuiltInBrowserAvailability,
   BuiltInBrowserOtherMachineTabs,
   BuiltInBrowserRouteSummary,
   BuiltInBrowserTabMachine,
 } from "../../../../desktop/src/shared/types/builtInBrowser";
-import { DesktopBridgeUnavailableError } from "./desktopBridgeClient";
+import { DesktopBridgeTimeoutError, DesktopBridgeUnavailableError } from "./desktopBridgeClient";
+import { markExpected } from "../../../../desktop/src/shared/expectedError";
 import { createRemoteBrowserBroadcaster } from "./remoteBrowserBroadcast";
 import { nameTabOwners, type DescribeOwners } from "./remoteBrowserOwnerNames";
 import { receiveRemoteCallFiles } from "./remoteBrowserReceivedFiles";
@@ -664,9 +666,10 @@ export function createRemoteBrowserForwarder(args: {
       }
     }
     const available = browsers.map(({ machine, tabCount }) => `${machine.name} (${tabCount} tabs)`).join(", ");
+    const nextStep = args.noDesktopNextStep?.("<url>");
     unavailable.message += available
       ? ` Available browsers: ${available}. Run \`daex browser status\` and name the tab with --tab.`
-      : ` No remote desktop answered. Open ${BRAND.NAME} Desktop on a connected machine.`;
+      : ` No remote desktop answered. ${nextStep ?? `Open ${BRAND.NAME} Desktop on a connected machine.`}`;
     throw unavailable;
   }
 
@@ -748,6 +751,17 @@ export function createRemoteBrowserForwarder(args: {
     return await runHere(ctx, call);
   }
 
+  /** The chat's newest tab on that desktop that no person took: the one its background open may load over. */
+  async function untouchedTabOn(record: Record<string, unknown>, clientId: string): Promise<string | null> {
+    const { chatSessionId, laneId, tabCollection } = record;
+    if (!stringOrNull(chatSessionId)) return null;
+    const status = await callDesktop("getStatus", { chatSessionId, laneId, tabCollection }, clientId);
+    const tabs = status.taken && status.ok && isRecord(status.result) && Array.isArray(status.result.tabs) ? status.result.tabs : [];
+    const own = tabs.filter((tab) => isRecord(tab) && tab.ownerChatSessionId === chatSessionId
+      && tab.openedBy === "chat" && tab.keptByPerson === false && !tab.isolatedProfile);
+    return stringOrNull(own.at(-1)?.id);
+  }
+
   /** "Put this URL on a screen": `navigate`, `createTab`, `showPanel`. */
   async function routeOpen(
     ctx: RouteContext & { isolated: boolean; userKnown: boolean },
@@ -785,8 +799,15 @@ export function createRemoteBrowserForwarder(args: {
     // (or one from a desktop too old to take commands) uses the request
     // path, which brings the Browser pane up. A request to show something
     // may land on any connected desktop when that one does not answer.
-    // The request path only navigates; a new tab is its `newTab` flag.
-    const requestInput = method === "createTab" && isRecord(input) ? { ...input, newTab: true } : input;
+    // The request path only navigates; a new tab is its `newTab` flag. It
+    // cannot say "background" or "an app outside this one" either, so those
+    // ask for a new tab too: they never load over a page the person took.
+    const outsideApp = record.agentCaller === true && !stringOrNull(record.chatSessionId) && !stringOrNull(record.laneId);
+    const wantsNewTab = method === "createTab"
+      || ((record.background === true || outsideApp) && !stringOrNull(record.tabId));
+    const requestInput = wantsNewTab && isRecord(input) ? { ...input, newTab: true } : input;
+    // What the user's own desktop is asked: it may name a tab only that one has.
+    let targetInput = requestInput;
     let forwarded: BuiltInBrowserForwardedToDesktop | null = null;
     let isolatedStaysHere = false;
     if (ctx.toUserDesktop && remoteTargetId) {
@@ -798,6 +819,10 @@ export function createRemoteBrowserForwarder(args: {
         const host: BrowserHost = { kind: "desktop", clientId: remoteTargetId, label: outcome.taken ? outcome.desktopLabel : UNNAMED_USER_DESKTOP };
         if (outcome.taken && outcome.ok) return finish(ctx, host, outcome.result);
         if (outcome.taken && !outcome.needsPane) throw onMachine(new Error(outcome.error), host, ctx);
+        if (outcome.taken && method === "navigate" && wantsNewTab && !isolated && record.reuseOwnedTab === true && record.newTab !== true) {
+          const tabId = await untouchedTabOn(record, remoteTargetId);
+          if (tabId) targetInput = { ...record, tabId };
+        }
         if (isolated && (!outcome.taken || !outcome.requestCarriesSignIn)) isolatedStaysHere = true;
       } else if (isolated) {
         // No command path to confirm the request path keeps the sign-in.
@@ -808,7 +833,7 @@ export function createRemoteBrowserForwarder(args: {
         // has not said its request path keeps the sign-in.
         forwarded = showToUser && !isolated
           ? await forwardToUser(requestInput, remoteTargetId)
-          : await forward(requestInput, remoteTargetId, isolated);
+          : await forward(targetInput, remoteTargetId, isolated);
         if (forwarded.acknowledged) {
           rememberHost(ctx.chatSessionId, "user-desktop");
           return forwarded;
@@ -826,17 +851,36 @@ export function createRemoteBrowserForwarder(args: {
     } catch (error) {
       if (!(error instanceof DesktopBridgeUnavailableError)) throw onMachine(error, HERE, ctx);
       if (isolated) {
+        const next = here ? args.noDesktopNextStep?.(stringOrNull(record.url) ?? "") : null;
+        const laneScreenHint = next
+          ? ` For a browser on this machine's own lane screen instead (separate lane-screen browser session, not an isolated ${BRAND.NAME} Desktop tab): ${next}`
+          : "";
         throw new Error(
-          `An isolated tab (--isolated or --profile) opens in the ${BRAND.NAME} browser of the computer the user sits at, or on this machine. Neither took it: the user's computer did not answer (or its ${BRAND.NAME} is too old to keep an isolated sign-in for a localhost page), and ${BRAND.NAME} Desktop is not open here. It was not sent anywhere else, because another desktop would open it in the user's own sign-in.`,
+          `An isolated tab (--isolated or --profile) opens in the ${BRAND.NAME} browser of the computer the user sits at, or on this machine. Neither took it: the user's computer did not answer (or its ${BRAND.NAME} is too old to keep an isolated sign-in for a localhost page), and ${BRAND.NAME} Desktop is not open here. It was not sent anywhere else, because another desktop would open it in the user's own sign-in.${laneScreenHint}`,
         );
       }
       if (here) {
+        const next = args.noDesktopNextStep?.(stringOrNull(record.url) ?? "");
         throw new Error(
-          `--here asks for the browser on this machine, but ${BRAND.NAME} Desktop is not open here. Run the command without --here to use the browser on the user's computer, or open ${BRAND.NAME} Desktop on this machine.`,
+          `--here asks for the browser on this machine, but ${BRAND.NAME} Desktop is not open here. Run the command without --here to use the browser on the user's computer, or open ${BRAND.NAME} Desktop on this machine.${next ? ` ${next}` : ""}`,
         );
       }
-      const notTaken = forwarded ?? await forwardToUser(requestInput, remoteTargetId);
-      return notTaken.acknowledged ? notTaken : await openOnOwnScreenInstead(notTaken, record);
+      let notTaken = forwarded ?? await forwardToUser(requestInput, remoteTargetId);
+      // A quiet open has only asked the user's own desktop. Another one that is
+      // open beats no tab at all.
+      if (forwarded && record.background === true && !showToUser && !noDesktopConnected()) {
+        notTaken = await forward(requestInput, null);
+      }
+      if (notTaken.acknowledged) return notTaken;
+      // Asked to stay out of sight: a window on the lane's screen is not that,
+      // and a tab opened there is not one the next `daex browser` can drive.
+      if (record.background === true) {
+        const next = args.noDesktopNextStep?.(stringOrNull(record.url) ?? "");
+        throw markExpected(new Error(
+          `${BRAND.NAME} Desktop is not running, so no background tab was opened (--background needs its browser). Open ${BRAND.NAME} Desktop and run the command again.${next ? ` To use this machine's own lane screen instead: ${next}` : ""}`,
+        ), "environment");
+      }
+      return await openOnOwnScreenInstead(notTaken, record);
     }
     if (showToUser && !forwarded && !isolated && !here && (remoteTargetId || !ctx.userKnown)) {
       // Also put it on the other screen: the one the user is talking from,
@@ -970,24 +1014,50 @@ export function createRemoteBrowserForwarder(args: {
     // This machine's own status is read without building its collection when
     // it is not the chat's browser: listing must not restore saved tabs.
     const primaryKnown = primary !== null;
-    const [ownStatus, others] = await Promise.all([
-      primaryKnown ? Promise.resolve(primary) : !localBridge && !ctx.here ? null : call(ctx.localBase).catch((error) => {
-        if (error instanceof DesktopBridgeUnavailableError && !ctx.here) return null;
-        throw onMachine(error, HERE, ctx);
-      }),
+    const [ownOutcome, others] = await Promise.all([
+      primaryKnown
+        ? Promise.resolve<{ status: unknown; availability: BuiltInBrowserAvailability }>({ status: primary, availability: "ready" })
+        : !localBridge && !ctx.here
+          ? Promise.resolve<{ status: unknown; availability: BuiltInBrowserAvailability }>({ status: null, availability: "unavailable" })
+          : call(ctx.localBase).then(
+            (res): { status: unknown; availability: BuiltInBrowserAvailability } => ({ status: res, availability: "ready" }),
+            (error): { status: unknown; availability: BuiltInBrowserAvailability } => {
+              if (error instanceof DesktopBridgeUnavailableError && !ctx.here) {
+                return { status: null, availability: "unavailable" };
+              }
+              if (error instanceof DesktopBridgeTimeoutError && !ctx.here) {
+                return { status: null, availability: "timed_out" };
+              }
+              throw onMachine(error, HERE, ctx);
+            },
+          ),
       listEverywhere(ctx, primaryHost),
     ]);
+    const ownStatus = ownOutcome.status;
+    const availability: BuiltInBrowserAvailability = ownOutcome.availability;
     const machine = machineOf(primaryHost, ctx);
     const status = isRecord(ownStatus) ? ownStatus : {};
     const route = routeSummary(ctx);
+    route.availability = availability;
     if (ownStatus === null) {
-      route.reason = others.length
-        ? "No local browser is connected. Use --tab with a tab on a listed desktop."
-        : "No local browser is connected and no remote desktop answered.";
+      route.reason = availability === "timed_out"
+        ? others.length
+          ? `This machine's ${BRAND.NAME} Desktop browser did not answer in time. Use --tab with a tab on a listed desktop, or retry once Desktop is responsive.`
+          : `This machine's ${BRAND.NAME} Desktop browser did not answer in time and no remote desktop answered.`
+        : others.length
+          ? "No local browser is connected. Use --tab with a tab on a listed desktop."
+          : "No local browser is connected and no remote desktop answered.";
+      route.isolatedTabs = availability === "timed_out"
+        ? `unavailable right now (this machine's ${BRAND.NAME} Desktop browser did not answer in time)`
+        : `unavailable (no ${BRAND.NAME} Desktop browser is connected here; isolated tabs never fall back to another desktop or your normal browser)`;
       route.browser = others[0]?.machine ?? machine;
+      // An agent that reads only "unavailable" waits or gives up, though its own screen can show the page.
+      const nextStep = availability === "unavailable" && !others.length ? args.noDesktopNextStep?.("<url>") : null;
+      if (nextStep) route.reason += ` ${nextStep}`;
     }
     const merged = {
       ...status,
+      availability,
       tabs: annotateTabs(status.tabs, machine),
       machine,
       otherBrowsers: others.filter((entry) => ownStatus === null || entry.tabs.length > 0 || entry.machine.userComputer),

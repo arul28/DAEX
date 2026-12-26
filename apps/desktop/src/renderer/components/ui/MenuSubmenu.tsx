@@ -9,8 +9,9 @@ import React, {
 } from "react";
 import type { Icon } from "@phosphor-icons/react";
 
+import { isImeComposing } from "../../lib/imeComposition";
 import { fixedFrameOf, fixedRect, fixedViewport } from "../../lib/webZoom";
-import { Z_LAYERS } from "./zLayers";
+import { ViewportOverlayHost } from "./ViewportOverlayHost";
 
 /**
  * Hover *intent*, not hover. A menu is a list you scan by dragging the pointer
@@ -31,6 +32,8 @@ export const SUBMENU_CLOSE_DELAY_MS = 300;
 const VIEWPORT_MARGIN = 8;
 /** Panel overlaps its trigger row slightly so the pointer never crosses a gap. */
 const PANEL_OVERLAP = 3;
+/** Selector matching both `role="menu"` submenu panels and bespoke `ContextMenuSurface` menus. */
+const MENU_SURFACE_SELECTOR = "[role='menu'], [data-menu-surface], .ade-liquid-glass-menu";
 
 export type MenuSubmenuProps = {
   /** Row label. */
@@ -54,6 +57,8 @@ export type MenuSubmenuProps = {
   panelStyle?: CSSProperties;
   /** Minimum panel width; defaults to the session menu's own min width. */
   panelMinWidth?: number;
+  /** Reposition an open panel when async entries change its size. */
+  remeasureKey?: string;
   "data-testid"?: string;
   title?: string;
   disabled?: boolean;
@@ -70,18 +75,8 @@ export type MenuSubmenuProps = {
  * A menu row that expands a second panel to its right on hover-intent, flipping
  * to the left when the viewport has no room.
  *
- * The panel is `position: fixed` and rendered inline rather than portalled: a
- * portal would escape the host menu's `onPointerDown` stop-propagation guard,
- * and every menu in the app relies on that guard to keep a click inside itself
- * from reaching the document-level dismiss listener. Fixed positioning already
- * escapes the lane menu's `overflow-y: auto` clip, which was the only reason to
- * want a portal.
- *
- * This is the layer that owns that fixed panel, so `ade-ui/no-fixed-overlay`
- * stays a deliberate warning here rather than a defect: the hosts it names
- * (banner, toast viewport, Dialog, HeaderSheet) are different surfaces, and
- * `docs/design/notices.md` already lists `ContextMenu` — which renders through
- * this panel — as the primitive for a right-click menu and its click-away.
+ * The viewport host escapes the parent menu's scroll clip. Keep it inline
+ * so clicks in nested panels stay inside the menu's pointer-down guard.
  */
 export function MenuSubmenu({
   label,
@@ -94,6 +89,7 @@ export function MenuSubmenu({
   panelClassName,
   panelStyle,
   panelMinWidth = 180,
+  remeasureKey,
   "data-testid": testId,
   title,
   disabled = false,
@@ -137,6 +133,7 @@ export function MenuSubmenu({
     );
     clearTimers();
     openRef.current = false;
+    focusPanelRef.current = false;
     setOpen(false);
     setPosition(null);
     if (hoverBackground && triggerRef.current) {
@@ -147,17 +144,26 @@ export function MenuSubmenu({
 
   const scheduleOpen = useCallback(() => {
     if (disabled || open) return;
+    // Don't open a sibling submenu over an inline text field (e.g. Rename or
+    // Set tag) while the user is typing inside the same menu.
+    if (hasActiveEditorIn(triggerRef.current?.closest(MENU_SURFACE_SELECTOR) ?? null)) return;
     clearTimers();
     openTimer.current = setTimeout(() => {
       openTimer.current = null;
+      if (hasActiveEditorIn(triggerRef.current?.closest(MENU_SURFACE_SELECTOR) ?? null)) return;
       openNow();
     }, SUBMENU_OPEN_DELAY_MS);
   }, [clearTimers, disabled, open, openNow]);
 
   const scheduleClose = useCallback(() => {
+    // Keep the panel open while an inline text field inside it (e.g. Rename or
+    // Set tag) has focus; moving the pointer away while typing would otherwise
+    // blur the field, commit half-typed text, and close the menu.
+    if (hasActiveEditorIn(panelRef.current)) return;
     clearTimers();
     closeTimer.current = setTimeout(() => {
       closeTimer.current = null;
+      if (hasActiveEditorIn(panelRef.current)) return;
       closeNow();
     }, SUBMENU_CLOSE_DELAY_MS);
   }, [clearTimers, closeNow]);
@@ -186,7 +192,7 @@ export function MenuSubmenu({
       top = Math.max(viewport.top + VIEWPORT_MARGIN, viewport.bottom - VIEWPORT_MARGIN - height);
     }
     setPosition({ left, top });
-  }, [open, panelMinWidth]);
+  }, [open, panelMinWidth, remeasureKey]);
 
   // A hidden panel cannot take focus, so this waits for the clamp to place it.
   useEffect(() => {
@@ -224,13 +230,18 @@ export function MenuSubmenu({
           if (hoverBackground && !open) event.currentTarget.style.background = "transparent";
           scheduleClose();
         }}
-        onFocus={() => clearTimers()}
+        onFocus={() => {
+          // Pointer entry can schedule an open before the row takes focus.
+          if (closeTimer.current) clearTimers();
+        }}
         onClick={() => { if (!disabled) openNow(); }}
         onKeyDown={(event) => {
+          if (event.defaultPrevented || isImeComposing(event)) return;
           if (event.key === "ArrowRight" || event.key === "Enter" || event.key === " ") {
             event.preventDefault();
-            focusPanelRef.current = true;
             openNow();
+            if (position) focusFirstItem(panelRef.current);
+            else focusPanelRef.current = true;
           } else if (event.key === "ArrowLeft" || event.key === "Escape") {
             if (!open) return;
             event.preventDefault();
@@ -244,7 +255,7 @@ export function MenuSubmenu({
         {icon}
         {label}
         {hint ? (
-          <span className="ml-auto max-w-[10rem] shrink-0 truncate text-[10px] text-muted-fg/50">
+          <span className="ml-auto max-w-[10rem] shrink-0 truncate text-[11px] text-muted-fg">
             {hint}
           </span>
         ) : null}
@@ -253,58 +264,99 @@ export function MenuSubmenu({
         </span>
       </button>
       {open ? (
-        <div
-          ref={panelRef}
-          role="menu"
-          className={panelClassName ?? "ade-liquid-glass-menu py-1"}
-          style={{
-            position: "fixed",
-            zIndex: Z_LAYERS.menuPanel,
-            minWidth: panelMinWidth,
-            maxHeight: `calc(100vh - ${VIEWPORT_MARGIN * 2}px)`,
-            overflowY: "auto",
-            left: position?.left ?? 0,
-            top: position?.top ?? 0,
-            visibility: position ? "visible" : "hidden",
-            ...panelStyle,
-          }}
-          onPointerEnter={clearTimers}
-          onPointerLeave={scheduleClose}
-          onKeyDown={(event) => {
-            // A nested submenu's panel sits inside this one and handles its
-            // own keys; they bubble here but are not ours.
-            if (event.target instanceof Element && event.target.closest("[role='menu']") !== panelRef.current) return;
-            if (event.key === "Escape" || event.key === "ArrowLeft") {
-              event.preventDefault();
-              event.stopPropagation();
-              returnFocusAndClose();
-              return;
-            }
-            if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-              event.preventDefault();
-              moveFocus(panelRef.current, event.key === "ArrowDown" ? 1 : -1);
-              return;
-            }
-            // A field inside the submenu keeps Home and End for its caret.
-            const inField = event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement;
-            if ((event.key === "Home" || event.key === "End") && !inField) {
-              event.preventDefault();
-              const items = focusableItems(panelRef.current);
-              items[event.key === "Home" ? 0 : items.length - 1]?.focus();
-            }
-          }}
-        >
-          {children}
-        </div>
+        <ViewportOverlayHost layer="menuPanel">
+          <div
+            ref={panelRef}
+            role="menu"
+            tabIndex={-1}
+            className={panelClassName ?? "ade-liquid-glass-menu py-1"}
+            style={{
+              position: "absolute",
+              pointerEvents: "auto",
+              minWidth: panelMinWidth,
+              maxHeight: `calc(100% - ${VIEWPORT_MARGIN * 2}px)`,
+              overflowY: "auto",
+              left: position?.left ?? 0,
+              top: position?.top ?? 0,
+              visibility: position ? "visible" : "hidden",
+              ...panelStyle,
+            }}
+            onPointerOver={focusHoveredMenuItem}
+            onPointerEnter={clearTimers}
+            onPointerLeave={scheduleClose}
+            onKeyDown={(event) => {
+              // A nested submenu's panel sits inside this one and handles its
+              // own keys; they bubble here but are not ours.
+              if (event.target instanceof Element && event.target.closest("[role='menu']") !== panelRef.current) return;
+              const inField = isEditableField(event.target);
+              if (event.key === "Escape") {
+                if (event.defaultPrevented || isImeComposing(event)) return;
+                event.preventDefault();
+                event.stopPropagation();
+                returnFocusAndClose();
+                return;
+              }
+              // An inline editable field (input, textarea, contenteditable) owns
+              // caret-navigation keys so typing/editing never blurs or closes the
+              // submenu mid-edit.
+              if (inField) return;
+              if (event.key === "ArrowLeft") {
+                event.preventDefault();
+                event.stopPropagation();
+                returnFocusAndClose();
+                return;
+              }
+              if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                event.preventDefault();
+                moveFocus(panelRef.current, event.key === "ArrowDown" ? 1 : -1);
+                return;
+              }
+              if (event.key === "Home" || event.key === "End") {
+                event.preventDefault();
+                const items = focusableItems(panelRef.current);
+                items[event.key === "Home" ? 0 : items.length - 1]?.focus();
+              }
+            }}
+          >
+            {children}
+          </div>
+        </ViewportOverlayHost>
       ) : null}
     </>
   );
 }
 
+function isEditableField(target: EventTarget | null): boolean {
+  if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) return true;
+  return target instanceof HTMLElement && target.isContentEditable;
+}
+
+function hasActiveEditorIn(container: Element | null): boolean {
+  if (!container || typeof document === "undefined") return false;
+  const active = document.activeElement;
+  // A Radix editor such as the lane emoji picker can live in a portal. Its
+  // trigger stays here even when neither pointer nor focus is in the panel.
+  return Boolean(active && container.contains(active) && isEditableField(active))
+    || container.querySelector('[aria-haspopup="dialog"][aria-expanded="true"]') != null;
+}
+
+/** Let Enter act on the row under the pointer. Nested panels handle their own rows. */
+export function focusHoveredMenuItem(event: React.PointerEvent<HTMLDivElement>): void {
+  if (event.pointerType === "touch" || !(event.target instanceof Element)) return;
+  const panel = event.currentTarget;
+  const row = event.target.closest<HTMLElement>('button, [role="menuitem"]');
+  if (!row || row.closest(MENU_SURFACE_SELECTOR) !== panel) return;
+  // A disabled row cannot take focus. Keep arrow navigation in this panel
+  // without leaving Enter armed on the previously hovered command.
+  const target = row.matches(':disabled, [aria-disabled="true"]') ? panel : row;
+  if (target === document.activeElement || hasActiveEditorIn(panel)) return;
+  target.focus({ preventScroll: true });
+}
+
 /** The panel's own enabled rows; a nested submenu's rows are its own. */
 function focusableItems(panel: HTMLElement | null): HTMLElement[] {
   if (!panel) return [];
-  return Array.from(panel.querySelectorAll<HTMLElement>("button:not([disabled])"))
+  return Array.from(panel.querySelectorAll<HTMLElement>('button:not(:disabled, [aria-disabled="true"])'))
     .filter((item) => item.closest("[role='menu']") === panel);
 }
 
@@ -376,7 +428,7 @@ export function MenuSubmenuStatus({
 export const MENU_ITEM_CLASS =
   "flex w-full items-center gap-2 rounded px-3 py-1.5 text-left text-xs transition-colors hover:bg-fg/[0.07] focus-visible:bg-fg/[0.07] outline-none";
 export const DESTRUCTIVE_ITEM_CLASS =
-  "flex w-full items-center gap-2 rounded px-3 py-1.5 text-left text-xs text-red-300 transition-colors hover:bg-red-500/10";
+  "flex w-full items-center gap-2 rounded px-3 py-1.5 text-left text-xs text-[color:var(--menu-danger,var(--color-error))] transition-colors hover:bg-red-500/10";
 
 /**
  * Icon colours a menu row may take. A tinted icon tells the rows apart at a
@@ -396,7 +448,7 @@ const MENU_ICON_TONE_CLASS: Record<MenuIconTone, string> = {
 };
 
 export function MenuRowIcon({ icon: Icon, danger = false, tone }: { icon: Icon; danger?: boolean; tone?: MenuIconTone }) {
-  const colorClass = danger ? "text-red-300/70" : tone ? MENU_ICON_TONE_CLASS[tone] : "text-fg/45";
+  const colorClass = danger ? "text-[color:var(--menu-danger,var(--color-error))]" : tone ? MENU_ICON_TONE_CLASS[tone] : "text-fg/45";
   return (
     <span
       aria-hidden

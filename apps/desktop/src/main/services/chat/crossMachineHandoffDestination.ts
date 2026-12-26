@@ -25,6 +25,7 @@ import {
 } from "../../../shared/crossMachineHandoff";
 import { gitRemoteIdentity, isSameGitRepository, peerGitRemoteIdentity } from "../github/githubSshAlias";
 import { crossMachineScheduledWorkId } from "../../../shared/deterministicChatSessionId";
+import { laneSetupFailure } from "../../../shared/laneSetupBackground";
 import { getModelById, resolveModelAlias, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
 import type {
   AgentChatAcceptCrossMachineHandoffResult,
@@ -36,6 +37,7 @@ import type {
   AgentChatEventEnvelope,
   AgentChatSendArgs,
   AgentChatSession,
+  LaneEnvInitProgress,
   LaneSummary,
 } from "../../../shared/types";
 import type { GitRunOptions, GitRunResult } from "../git/git";
@@ -209,9 +211,10 @@ export type CrossMachineHandoffDestinationDeps<TManaged extends { session: Agent
   gitEnv: () => Promise<NodeJS.ProcessEnv>;
   fastForwardLane: (args: { laneId: string; expectedHead: string }) => Promise<unknown>;
   /** A lane's environment setup; absent means this host cannot run it. */
-  runLaneSetup: ((laneId: string) => Promise<void>) | null | undefined;
+  /** A failed step ends in the progress it returns, not in a throw. */
+  runLaneSetup: ((laneId: string) => Promise<LaneEnvInitProgress>) | null | undefined;
   /** The scheduler once it has loaded; null when this host has none. */
-  scheduledWork: () => Promise<Pick<ChatScheduledWorkScheduler, "upsert"> | null>;
+  scheduledWork: () => Promise<Pick<ChatScheduledWorkScheduler, "upsert" | "list"> | null>;
   chat: {
     /** The chat's session row, when it is an ADE chat of this project. */
     readChatRow: (sessionId: string) => { laneId: string; archivedAt?: string | null } | null;
@@ -386,10 +389,14 @@ export function createCrossMachineHandoffDestination<TManaged extends { session:
       return "failed";
     }
     void (async () => {
-      let status: "completed" | "failed" = "completed";
+      let status: "completed" | "failed" | "not_needed" = "completed";
       let message: string | null = null;
       try {
-        await setup(laneId);
+        const progress = await setup(laneId);
+        const failure = laneSetupFailure(progress);
+        if (failure) throw new Error(failure);
+        // Stopped without a failure: the lane is being deleted or archived.
+        if (progress.overallStatus === "failed") status = "not_needed";
       } catch (error) {
         status = "failed";
         message = error instanceof Error ? error.message : String(error);
@@ -770,18 +777,29 @@ export function createCrossMachineHandoffDestination<TManaged extends { session:
     ].filter((line): line is string => line != null).join("\n\n");
   };
 
-  /** Recreates the chat's carried scheduled work (wakeups, crons, loops) on the chat here. */
+  /**
+   * Recreates the chat's carried scheduled work (wakeups, crons, loops) on the
+   * chat here. `reopens`: the chat comes back and is still locked, so its move
+   * away cancelled the rows that are cancelled here, and they start again. In
+   * any other case the person cancelled them.
+   */
   const recreateScheduledWork = async (
     capsule: AgentChatCrossMachineHandoffCapsule,
     destinationSessionId: string,
+    options?: { reopens: boolean },
   ): Promise<void> => {
     // Most single moves carry none; they must not depend on the scheduler.
     if (!capsule.scheduledWork?.length) return;
     const scheduler = await deps.scheduledWork();
     if (!scheduler) throw new Error("Scheduled work is not ready yet. Try the handoff again in a moment.");
+    const cancelledByMove = new Set(options?.reopens
+      ? scheduler.list(destinationSessionId).filter((schedule) => schedule.status === "cancelled").map((schedule) => schedule.id)
+      : []);
     for (const [index, item] of capsule.scheduledWork.entries()) {
+      const id = item.id?.trim() || crossMachineScheduledWorkId(capsule.handoffId, index);
       await scheduler.upsert({
-        id: item.id?.trim() || crossMachineScheduledWorkId(capsule.handoffId, index),
+        ...(cancelledByMove.has(id) ? { status: "scheduled", pausedFlag: false, ...(item.kind === "cron" ? { fireAt: undefined } : {}) } : {}),
+        id,
         sessionId: destinationSessionId,
         kind: item.kind,
         prompt: item.prompt,
@@ -1066,16 +1084,21 @@ export function createCrossMachineHandoffDestination<TManaged extends { session:
       }
 
       if (!receiptStep("unlocked")) {
-        const latestMove = deps.chat.readMove(address.sessionId);
-        if (
-          latestMove?.record.handoffId === address.arrivalHandoffId
-          && latestMove.record.state === "continued"
-          && !latestMove.record.resumedHere
-        ) {
+        const lockingMove = () => {
+          const move = deps.chat.readMove(address.sessionId);
+          return move?.record.handoffId === address.arrivalHandoffId
+            && move.record.state === "continued"
+            && !move.record.resumedHere
+            ? move
+            : null;
+        };
+        await recreateScheduledWork(capsule, address.sessionId, { reopens: lockingMove() !== null });
+        const move = lockingMove();
+        if (move) {
           deps.chat.writeMove(address.sessionId, {
-            ...latestMove,
+            ...move,
             record: {
-              ...latestMove.record,
+              ...move.record,
               state: "returned",
               checkpoint: "marked",
               targetLaneId: null,
@@ -1086,7 +1109,6 @@ export function createCrossMachineHandoffDestination<TManaged extends { session:
             },
           });
         }
-        await recreateScheduledWork(capsule, address.sessionId);
 
         const returnPrompt = capsule.mode === "brief"
           ? [

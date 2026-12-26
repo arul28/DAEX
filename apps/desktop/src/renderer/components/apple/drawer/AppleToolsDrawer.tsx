@@ -65,6 +65,8 @@ export interface AppleToolsDrawerProps {
    * back to opening the file itself.
    */
   onOpenProof?: ((artifactId: string) => void) | undefined;
+  /** A command reached the simulator (`noteDeviceInput`, from the pane's body). */
+  onDeviceInput?: (() => void) | undefined;
   className?: string;
 }
 
@@ -100,6 +102,7 @@ export function AppleToolsDrawer({
   chatSessionId = null,
   activeRecordingId = null,
   onOpenProof,
+  onDeviceInput,
   className,
 }: AppleToolsDrawerProps) {
   // A ref, never a dep: the binding object is rebuilt on every cross-machine
@@ -107,7 +110,7 @@ export function AppleToolsDrawer({
   const pinRef = useRef<OpenProjectBinding>(pin);
   pinRef.current = pin;
   const scope = useMemo<AppleDrawerScope>(() => ({ laneId, deviceUdid: device.udid, chatSessionId: null }), [device.udid, laneId]);
-  const actions = useAppleDrawerActions({ scope, pinRef, visible });
+  const actions = useAppleDrawerActions({ scope, pinRef, visible, onDeviceInput });
   const [foregroundApp, setForegroundApp] = useState<string | null>(null);
   const group = useAppleDrawerGroup(chatSessionId);
   const reportError = actions.reportError;

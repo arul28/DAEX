@@ -100,10 +100,10 @@ struct SettingsSharingPage: View {
       }
       Button("Cancel", role: .cancel) { pendingLeave = nil }
     } message: { entry in
-      Text("You'll lose access immediately. \(entry.ownerDisplayName) can invite you again.")
+      Text("You'll lose access immediately. \(StreamerMode.participant(entry.ownerDisplayName)) can invite you again.")
     }
     .alert(
-      "Stop sharing with \(pendingStop?.guestLabel(fallback: "this guest") ?? "this guest")?",
+      "Stop sharing with \(StreamerMode.participant(pendingStop?.guestLabel(fallback: "this guest") ?? "this guest"))?",
       isPresented: Binding(get: { pendingStop != nil }, set: { if !$0 { pendingStop = nil } }),
       presenting: pendingStop
     ) { entry in
@@ -153,16 +153,19 @@ struct SettingsSharingPage: View {
         }
         ForEach(requests) { request in
           let isWake = request.kind == "wake"
-          let liveMachine = isWake
-            ? ProjectCopyMachine.everyLiveCopy(sync: syncService).first
-            : syncService.laneShareLiveMachine(accountMachineKey: request.machineKey)
+          let copy: LaneShareLiveCopy = isWake
+            ? ProjectCopyMachine.everyLiveCopy(sync: syncService).first.map { .one($0) } ?? .offline
+            : syncService.laneShareLiveCopy(accountMachineKey: request.machineKey, laneId: request.laneId)
           let sameProject = isWake || syncService.laneShareMatchesOpenProject(repoKey: request.repoKey)
-          let machine = sameProject ? liveMachine : nil
-          let differentProjectName: String? = (!isWake && liveMachine != nil && !sameProject)
+          let machine = sameProject ? copy.machine : nil
+          // No open copy is known to have the lane: its project says where to go.
+          let differentProjectName: String? = copy.isUnknown || (copy != .offline && !sameProject)
             ? (request.projectLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
             : nil
-          let offlineName: String? = liveMachine == nil
-            ? (isWake ? "Computer offline" : (syncService.laneShareMachineName(accountMachineKey: request.machineKey) ?? "Computer offline"))
+          let offlineName: String? = machine == nil && differentProjectName == nil
+            ? (isWake ? "Computer offline" : (syncService.laneShareMachineName(accountMachineKey: request.machineKey)
+              ?? copy.machineName
+              ?? "Computer offline"))
             : nil
           LaneShareRequestRow(
             request: request,
@@ -171,7 +174,7 @@ struct SettingsSharingPage: View {
             disabled: running != nil,
             offlineMachineName: offlineName,
             differentProjectName: differentProjectName,
-            isPrimaryLane: syncService.laneShareLaneIsPrimary(laneId: request.laneId, laneName: request.laneLabel, loaded: nil),
+            isPrimaryLane: syncService.laneShareLaneIsPrimary(laneId: request.laneId, laneName: request.laneLabel, on: copy),
             onApprove: { role in
               guard let machine else { return }
               Task { await approve(request, role: role, on: machine) }
@@ -266,17 +269,18 @@ struct SettingsSharingPage: View {
           .adeSettingsListRow()
       }
       ForEach(groups) { group in
-        let liveMachine = syncService.laneShareLiveMachine(accountMachineKey: group.machineKey)
+        let copy = syncService.laneShareLiveCopy(accountMachineKey: group.machineKey, laneId: group.laneId)
         let sameProject = syncService.laneShareMatchesOpenProject(repoKey: group.repoKey)
-        let editableMachine = sameProject ? liveMachine : nil
+        let editableMachine = sameProject ? copy.machine : nil
         Button {
           open(group, on: editableMachine)
         } label: {
           SettingsSharingLaneHeaderRow(
             group: group,
-            machineName: liveMachine?.name ?? syncService.laneShareMachineName(accountMachineKey: group.machineKey),
-            live: liveMachine != nil,
-            sameProject: sameProject
+            machineName: copy.machine?.name ?? syncService.laneShareMachineName(accountMachineKey: group.machineKey) ?? copy.machineName,
+            live: copy != .offline,
+            opensOnMachine: copy.isAmbiguous,
+            opensProject: !sameProject || copy.isUnknown
           )
           .contentShape(Rectangle())
         }
@@ -315,7 +319,7 @@ struct SettingsSharingPage: View {
       laneId: group.laneId,
       navigationLaneId: machine.navigationLaneId(group.laneId),
       laneName: group.laneLabel,
-      isPrimary: syncService.laneShareLaneIsPrimary(laneId: group.laneId, laneName: group.laneLabel, loaded: nil)
+      isPrimary: syncService.laneShareLaneIsPrimary(laneId: group.laneId, laneName: group.laneLabel, on: .one(machine))
     )
   }
 
@@ -354,7 +358,7 @@ struct SettingsSharingPage: View {
   }
 
   private func approve(_ request: LaneShareRequest, role: LaneShareRole?, on machine: ProjectCopyMachine) async {
-    await run("request:\(request.id)", failure: "Couldn’t respond to \(request.who)") {
+    await run("request:\(request.id)", failure: "Couldn’t respond to \(request.participantLabel)") {
       let wake = try await syncService.approveLaneShareRequest(request.id, role: role, on: machine)
       ADEHaptics.success()
       if wake != "refused" { answeredRequestIds.insert(request.id) }
@@ -365,7 +369,7 @@ struct SettingsSharingPage: View {
 
   /// No, on the lane's computer when it is live, else through the directory.
   private func deny(_ request: LaneShareRequest, on machine: ProjectCopyMachine?) async {
-    await run("request:\(request.id)", failure: "Couldn’t respond to \(request.who)") {
+    await run("request:\(request.id)", failure: "Couldn’t respond to \(request.participantLabel)") {
       if let machine {
         try await syncService.denyLaneShareRequest(request.id, on: machine)
         await store.refreshAll(force: true)
@@ -400,7 +404,7 @@ struct SettingsSharingPage: View {
     await run("stop:\(entry.grantId)", failure: "Couldn’t stop sharing") {
       try await store.revokeGivenFromDirectory(grantId: entry.grantId)
       ADEHaptics.success()
-      toast = ADEToastMessage(text: "Stopped sharing with \(entry.guestLabel(fallback: "guest"))", kind: .success)
+      toast = ADEToastMessage(text: "Stopped sharing with \(StreamerMode.participant(entry.guestLabel(fallback: "guest")))", kind: .success)
     }
   }
 }
@@ -454,9 +458,13 @@ private struct SettingsSharingLaneHeaderRow: View {
   let group: SettingsSharingLaneGroup
   let machineName: String?
   let live: Bool
-  var sameProject = true
+  /// Two copies of the project on that computer have the lane, so nothing here
+  /// says which one an edit would reach.
+  var opensOnMachine = false
+  /// The lane is another project's, or no open copy is known to have it.
+  var opensProject = false
 
-  private var editable: Bool { live && sameProject }
+  private var editable: Bool { live && !opensProject && !opensOnMachine }
 
   var body: some View {
     HStack(spacing: 12) {
@@ -491,9 +499,9 @@ private struct SettingsSharingLaneHeaderRow: View {
     .accessibilityHint(
       editable
         ? "Opens sharing settings"
-        : (live
-          ? "Open \(group.projectLabel.isEmpty ? "this project" : group.projectLabel) to manage sharing. Swipe a person to stop sharing."
-          : "Computer offline. Swipe a person to stop sharing.")
+        : (!live
+          ? "Computer offline. Swipe a person to stop sharing."
+          : "Open \(!opensProject ? "it on \(machineName ?? "its computer")" : (group.projectLabel.isEmpty ? "this project" : group.projectLabel)) to manage sharing. Swipe a person to stop sharing.")
     )
   }
 
@@ -503,8 +511,13 @@ private struct SettingsSharingLaneHeaderRow: View {
       Text("Computer offline")
         .font(.system(size: 12, weight: .medium))
         .foregroundStyle(ADEColor.textMuted)
-    } else if !sameProject {
+    } else if opensProject {
       Text(group.projectLabel.isEmpty ? "Open project" : "Open \(group.projectLabel)")
+        .font(.system(size: 12, weight: .medium))
+        .foregroundStyle(ADEColor.textMuted)
+        .lineLimit(1)
+    } else if opensOnMachine {
+      Text(machineName.map { "Open on \($0)" } ?? "Open on its computer")
         .font(.system(size: 12, weight: .medium))
         .foregroundStyle(ADEColor.textMuted)
         .lineLimit(1)
@@ -542,11 +555,11 @@ private struct SettingsSharingInviteRow: View {
 
   var body: some View {
     HStack(alignment: .top, spacing: 12) {
-      LaneShareMonogramView(name: entry.ownerDisplayName, seed: entry.monogramSeed, size: 34, ringed: true)
+      LaneShareMonogramView(name: StreamerMode.participant(entry.ownerDisplayName), seed: entry.monogramSeed, size: 34, ringed: true)
       VStack(alignment: .leading, spacing: 9) {
         VStack(alignment: .leading, spacing: 2) {
           HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text("\(entry.ownerDisplayName) invited you")
+            Text("\(StreamerMode.participant(entry.ownerDisplayName)) invited you")
               .font(.system(size: 15, weight: .semibold))
               .foregroundStyle(ADEColor.textPrimary)
               .lineLimit(1)
@@ -598,7 +611,7 @@ private struct SettingsSharingReceivedRow: View {
 
   var body: some View {
     HStack(spacing: 12) {
-      LaneShareMonogramView(name: entry.ownerDisplayName, seed: entry.monogramSeed, size: 34, ringed: true)
+      LaneShareMonogramView(name: StreamerMode.participant(entry.ownerDisplayName), seed: entry.monogramSeed, size: 34, ringed: true)
       VStack(alignment: .leading, spacing: 2) {
         Text(entry.laneDisplayName)
           .font(.system(size: 15, weight: .semibold))
@@ -626,9 +639,9 @@ private struct SettingsSharingReceivedRow: View {
   /// "Harris · finance-app", or "From Harris".
   private var fromLine: String {
     guard let project = entry.projectLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !project.isEmpty else {
-      return "From \(entry.ownerDisplayName)"
+      return "From \(StreamerMode.participant(entry.ownerDisplayName))"
     }
-    return "\(entry.ownerDisplayName) · \(project)"
+    return "\(StreamerMode.participant(entry.ownerDisplayName)) · \(project)"
   }
 }
 
@@ -641,7 +654,7 @@ private struct SettingsSharingOutgoingRow: View {
 
   var body: some View {
     HStack(spacing: 12) {
-      LaneShareMonogramView(name: request.ownerDisplayName, seed: (request.giverLabel ?? request.id).lowercased(), size: 34, pending: true)
+      LaneShareMonogramView(name: StreamerMode.participant(request.ownerDisplayName), seed: (request.giverLabel ?? request.id).lowercased(), size: 34, pending: true)
       VStack(alignment: .leading, spacing: 2) {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
           Text(request.laneDisplayName)
@@ -673,7 +686,7 @@ private struct SettingsSharingOutgoingRow: View {
       .buttonStyle(LaneShareTactileButtonStyle())
       .fixedSize()
       .disabled(disabled)
-      .accessibilityLabel("Withdraw your request to \(request.ownerDisplayName)")
+      .accessibilityLabel("Withdraw your request to \(StreamerMode.participant(request.ownerDisplayName))")
     }
   }
 
@@ -681,7 +694,7 @@ private struct SettingsSharingOutgoingRow: View {
     switch request.kind {
     case "upgrade": return "Requested \(request.wantedRole?.title ?? "more access")"
     case "wake": return "Requested wake"
-    default: return "Waiting for \(request.ownerDisplayName)"
+    default: return "Waiting for \(StreamerMode.participant(request.ownerDisplayName))"
     }
   }
 }
@@ -790,16 +803,6 @@ private struct SettingsSharingDefaultsSection: View {
 // MARK: - Machines of directory rows
 
 extension SyncService {
-  /// The live copy of the open project on the account machine `accountMachineKey`,
-  /// where a directory row's action (Let in, the share sheet) can run now.
-  func laneShareLiveMachine(accountMachineKey: String?) -> ProjectCopyMachine? {
-    guard let key = accountMachineKey?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !key.isEmpty else { return nil }
-    return ProjectCopyMachine.everyLiveCopy(sync: self).first { machine in
-      let fleetKey = machine.isFocused ? focusedMachineKey : machine.id
-      return AccountService.shared.accountMachineKey(forFleetKey: fleetKey)?.lowercased() == key
-    }
-  }
-
   /// The account machine's name, for "Open on <machine>".
   func laneShareMachineName(accountMachineKey: String?) -> String? {
     guard let key = accountMachineKey?.lowercased(), !key.isEmpty else { return nil }

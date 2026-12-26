@@ -23,6 +23,7 @@ import { isScoutTool, ScoutToolRowLead } from "../bots/ScoutToolFace";
 import { maskShellCommandArgs, replaceInternalToolNames } from "./toolPresentation";
 import { openLinkFromUi } from "../../lib/openExternal";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
+import { useChatLinkOpener } from "./useChatLinkOpener";
 import { pinKey } from "../../state/pinKey";
 import type { OpenProjectBinding } from "../../../shared/types";
 import { looksLikeWorkspacePath, useChatWorkspacePathOpener, useChatWorkspacePaths } from "./chatWorkspacePaths";
@@ -32,6 +33,7 @@ import { computerUseActionText } from "../../../shared/computerUseActionPresenta
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { withChatPin } from "./chatMachinePin";
 import { BRAND } from "../../../shared/brand";
+import { isBotsScopePin } from "../../../shared/botScreen";
 import { ChatCommandBackgroundAction } from "./ChatCommandBackgroundAction";
 
 const NAVIGATION_SURFACES = new Set(["work", "lanes", "cto"]);
@@ -297,16 +299,25 @@ function entryHasResolvedPayload(entry: ChatWorkLogEntry): boolean {
   return false;
 }
 
-function resolvedEntryStatus(entry: ChatWorkLogEntry): EntryStatus {
-  if (entry.status === "failed") return "failed";
-  if (entry.status === "interrupted") return "interrupted";
-  if (entry.status === "completed") return "completed";
-  if (entry.status === "running" && entryHasResolvedPayload(entry)) return "completed";
+/**
+ * `live`: the entry's turn still runs, so its status is the truth: a running
+ * call with text so far is a progress line or streamed output, not an answer.
+ * In a turn that is over, a call that got something but no end counts as done.
+ */
+function resolvedEntryStatus(entry: ChatWorkLogEntry, live: boolean): EntryStatus {
+  if (!live && entry.status === "running" && entryHasResolvedPayload(entry)) return "completed";
   return entry.status;
 }
 
-function workLogStatusGlyph(entry: ChatWorkLogEntry) {
-  const status = resolvedEntryStatus(entry);
+/** What a tool that still runs last said about how far it is, on one short line. */
+export function runningToolProgress(entry: ChatWorkLogEntry | undefined): string | null {
+  if (entry?.status !== "running" || !entry.progress) return null;
+  const line = entry.progress.trim().split("\n").at(-1)!.trim();
+  return line.length > 60 ? `${line.slice(0, 59)}…` : line || null;
+}
+
+function workLogStatusGlyph(entry: ChatWorkLogEntry, live: boolean) {
+  const status = resolvedEntryStatus(entry, live);
   if (status === "completed") {
     return <Check size={12} weight="bold" className="shrink-0 text-emerald-400" aria-hidden />;
   }
@@ -324,8 +335,8 @@ function workLogStatusGlyph(entry: ChatWorkLogEntry) {
   );
 }
 
-function workLogEntryKindToneClass(entry: ChatWorkLogEntry): string {
-  const status = resolvedEntryStatus(entry);
+function workLogEntryKindToneClass(entry: ChatWorkLogEntry, live: boolean): string {
+  const status = resolvedEntryStatus(entry, live);
   if (status === "failed") return "text-red-300/80";
   if (status === "running") return "text-violet-200/75";
   if (status === "interrupted") return "text-amber-200/75";
@@ -478,6 +489,7 @@ export function webResultCount(entry: ChatWorkLogEntry): number | null {
 }
 
 function WebSearchResultRows({ entry }: { entry: ChatWorkLogEntry }) {
+  const openChatLink = useChatLinkOpener();
   const results = webSearchResults(entry);
   if (results.length === 0) return null;
   const total = typeof entry.resultsTotal === "number" ? entry.resultsTotal : results.length;
@@ -504,7 +516,7 @@ function WebSearchResultRows({ entry }: { entry: ChatWorkLogEntry }) {
           <button
             key={`${display.href}:${index}`}
             type="button"
-            onClick={(event) => openLinkFromUi(display.href, event)}
+            onClick={(event) => openChatLink(display.href, event)}
             className={cn(className, "transition-colors hover:bg-cyan-400/[0.06] hover:text-cyan-50")}
             title={display.href}
           >
@@ -525,11 +537,38 @@ function WebSearchResultRows({ entry }: { entry: ChatWorkLogEntry }) {
   );
 }
 
+function WebSearchActionLinks({ actions }: { actions: ReturnType<typeof webSearchUrlActions> }) {
+  const openChatLink = useChatLinkOpener();
+  return (
+    <div className="mt-1 ml-[18px] flex min-w-0 max-w-full flex-wrap gap-1.5 border-t border-fg/[0.05] pt-2">
+      {actions.slice(0, 6).map((action, index) => {
+        const label = action.title ?? action.url ?? `Result ${index + 1}`;
+        return (
+          <button
+            key={`${action.url}:${index}`}
+            type="button"
+            onClick={(event) => openChatLink(action.url, event)}
+            className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-cyan-300/15 bg-cyan-400/[0.06] px-2 py-0.5 text-left font-sans text-[length:calc(var(--chat-font-size)*10/14)] text-cyan-100/78 transition-colors hover:border-cyan-300/30 hover:bg-cyan-400/[0.11] hover:text-cyan-50"
+            title={action.url}
+          >
+            <Globe size={10} weight="bold" className="shrink-0" aria-hidden />
+            <span className="min-w-0 truncate">{label}</span>
+            <ArrowSquareOut size={10} weight="bold" className="shrink-0 text-cyan-100/45" aria-hidden />
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 function ToolCallRow({
   entry,
+  live = false,
   onNavigateSuggestion,
 }: {
   entry: ChatWorkLogEntry;
+  /** The entry's turn still runs. */
+  live?: boolean;
   onNavigateSuggestion?: (suggestion: OperatorNavigationSuggestion) => void;
 }) {
   const navigationSuggestions = useMemo(
@@ -553,7 +592,8 @@ function ToolCallRow({
   const argText = computerUse
     ? computerUseActionText(computerUse)
     : replaceInternalToolNames(entryArgText(entry));
-  const kindTone = workLogEntryKindToneClass(entry);
+  const kindTone = workLogEntryKindToneClass(entry, live);
+  const progress = live ? runningToolProgress(entry) : null;
   const searchResults = webSearchResults(entry);
   const resultCount = webResultCount(entry);
   // Structured results are the richer, deduped surface; fall back to raw action
@@ -582,7 +622,7 @@ function ToolCallRow({
         aria-expanded={open}
         className="flex w-full min-w-0 max-w-full flex-1 items-center gap-2.5 rounded-[6px] px-1.5 py-1 text-left transition-colors hover:bg-fg/[0.025]"
       >
-        {workLogStatusGlyph(entry)}
+        {workLogStatusGlyph(entry, live)}
         {scoutLead ? (
           <ScoutToolRowLead baseName={scoutTool} args={readRecord(entry.args) ?? {}} />
         ) : computerUse ? (
@@ -603,6 +643,9 @@ function ToolCallRow({
           >
             {failureText}
           </span>
+        ) : null}
+        {progress ? (
+          <span className="ml-auto min-w-0 max-w-[50%] shrink truncate font-sans text-[length:calc(var(--chat-font-size)*11/14)] text-fg/50">{progress}</span>
         ) : null}
         {resultCount !== null ? (
           <span
@@ -642,26 +685,7 @@ function ToolCallRow({
         </div>
       ) : null}
       {open && searchResults.length > 0 ? <WebSearchResultRows entry={entry} /> : null}
-      {open && searchUrlActions.length > 0 ? (
-        <div className="mt-1 ml-[18px] flex min-w-0 max-w-full flex-wrap gap-1.5 border-t border-fg/[0.05] pt-2">
-          {searchUrlActions.slice(0, 6).map((action, index) => {
-            const label = action.title ?? action.url ?? `Result ${index + 1}`;
-            return (
-              <button
-                key={`${action.url}:${index}`}
-                type="button"
-                onClick={(event) => openLinkFromUi(action.url, event)}
-                className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-cyan-300/15 bg-cyan-400/[0.06] px-2 py-0.5 text-left font-sans text-[length:calc(var(--chat-font-size)*10/14)] text-cyan-100/78 transition-colors hover:border-cyan-300/30 hover:bg-cyan-400/[0.11] hover:text-cyan-50"
-                title={action.url}
-              >
-                <Globe size={10} weight="bold" className="shrink-0" aria-hidden />
-                <span className="min-w-0 truncate">{label}</span>
-                <ArrowSquareOut size={10} weight="bold" className="shrink-0 text-cyan-100/45" aria-hidden />
-              </button>
-            );
-          })}
-        </div>
-      ) : null}
+      {open && searchUrlActions.length > 0 ? <WebSearchActionLinks actions={searchUrlActions} /> : null}
       {open && visibleDetailBody ? (
         <>
           <FlatPre failed={failureText !== null}>{visibleDetailBody}</FlatPre>
@@ -749,7 +773,7 @@ function ToolCallsPanel({
   const latest = entries[entries.length - 1]!;
   const latestArg = replaceInternalToolNames(entryArgText(latest));
   const latestSlug = workLogEntryKindSlug(latest);
-  const latestTone = workLogEntryKindToneClass(latest);
+  const latestTone = workLogEntryKindToneClass(latest, false);
   const Caret = panelOpen ? CaretDown : CaretRight;
 
   return (
@@ -765,7 +789,7 @@ function ToolCallsPanel({
         <span className="shrink-0 text-[length:calc(var(--chat-font-size)*10/14)] tabular-nums text-fg/30">({entries.length})</span>
         {panelOpen ? null : (
           <span className="ml-1 flex min-w-0 flex-1 items-center gap-1.5">
-            {workLogStatusGlyph(latest)}
+            {workLogStatusGlyph(latest, false)}
             <span className={cn("shrink-0 font-mono text-[length:calc(var(--chat-font-size)*11/14)] font-medium tracking-tight", latestTone)}>
               {latestSlug}
             </span>
@@ -786,8 +810,10 @@ function ToolCallsPanel({
   );
 }
 
+/** One turn's calls: under the working line while it runs (`live`), or under the ended turn's summary. */
 export function ChatToolActivityDetails({
   entries,
+  live = false,
   className,
   onNavigateSuggestion,
   onInsertDraft,
@@ -795,6 +821,7 @@ export function ChatToolActivityDetails({
   sessionId,
 }: {
   entries: ChatWorkLogEntry[];
+  live?: boolean;
   className?: string;
   onNavigateSuggestion?: (suggestion: OperatorNavigationSuggestion) => void;
   onInsertDraft?: (text: string) => void;
@@ -841,7 +868,7 @@ export function ChatToolActivityDetails({
       ) : null}
       <div className="max-h-72 min-w-0 max-w-full space-y-0.5 overflow-x-hidden overflow-y-auto overscroll-contain pr-1">
         {visibleEntries.map((entry) => (
-          <ToolCallRow key={entry.id} entry={entry} onNavigateSuggestion={onNavigateSuggestion} />
+          <ToolCallRow key={entry.id} entry={entry} live={live} onNavigateSuggestion={onNavigateSuggestion} />
         ))}
       </div>
     </div>
@@ -1299,8 +1326,10 @@ function LocalhostServersStrip({
 }) {
   const detectedUrls = useMemo(() => collectLocalhostUrls(entries), [entries]);
   // The chat's machine: `localhost` in its output is that machine's.
-  const runtimePin = useChatRuntimeScope().pin;
-  const urls = useLiveLocalhostUrls(detectedUrls, runtimePin);
+  const { homePin: runtimePin, scoutRests } = useChatRuntimeScope();
+  const skipLocalhostProbes = (scoutRests !== undefined && !runtimePin)
+    || (runtimePin?.kind === "remote" && isBotsScopePin(runtimePin));
+  const urls = useLiveLocalhostUrls(skipLocalhostProbes ? [] : detectedUrls, runtimePin);
   const [busy, setBusy] = useState(false);
   if (urls.length === 0) return null;
 

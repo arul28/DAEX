@@ -20,6 +20,8 @@ import {
   type CursorCloudRelayCredentialStore,
 } from "./cursorCloudRelayConfig";
 import { BRAND } from "../../../shared/brand";
+import { errorMessage } from "../../../shared/runtimeErrors";
+import { isRecord } from "../../../shared/guards";
 
 const DEFAULT_CURSOR_CLOUD_RELAY_POLL_INTERVAL_MS = 45_000;
 const CURSOR_CLOUD_RELAY_PAGE_LIMIT = 500;
@@ -96,10 +98,6 @@ type CursorCloudRelayEventsResponse = {
   secretKnown: boolean;
 };
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value && typeof value === "object" && !Array.isArray(value));
-}
-
 function readString(source: Record<string, unknown> | null | undefined, key: string): string | null {
   const value = source?.[key];
   return typeof value === "string" && value.trim() ? value.trim() : null;
@@ -123,10 +121,6 @@ function accountTokenSubject(token: string | null): string | null {
   } catch {
     return null;
   }
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 function parseRelaySequence(cursor: string): number | null {
@@ -258,7 +252,7 @@ export function createCursorCloudIngressService(deps: CursorCloudIngressServiceD
   };
 
   const getStatus = (): CursorCloudIngressStatus => {
-    const relayBaseUrl = resolveCursorCloudRelayBaseUrl(deps.db);
+    const relayBaseUrl = resolveCursorCloudRelayBaseUrl();
     const persisted = readCursorCloudRelayPersistedState(deps.db);
     let secret: string | null = null;
     let secretError: string | null = null;
@@ -324,7 +318,7 @@ export function createCursorCloudIngressService(deps: CursorCloudIngressServiceD
   const setup = async (): Promise<CursorCloudIngressStatus> => {
     clearUnauthorizedPause();
     try {
-      const relayBaseUrl = resolveCursorCloudRelayBaseUrl(deps.db);
+      const relayBaseUrl = resolveCursorCloudRelayBaseUrl();
       const storedSecret = readCursorCloudWebhookSecret(deps.db, deps.credentialStore);
       const secret = storedSecret && storedSecret.length >= MIN_CURSOR_WEBHOOK_SECRET_LENGTH
         ? storedSecret

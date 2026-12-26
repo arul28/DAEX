@@ -26,6 +26,7 @@ import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import { cloudChoiceKey } from "../../../shared/providerLoginsCloudSetting";
 import { loginUsability } from "../../../shared/savedLoginUsability";
 import { accountIdentityOf, type ProviderLoginLocalState, type ProviderLoginProvider } from "../../../shared/types/providerLogins";
+import { hasAntigravityKeyringProbe } from "../ai/antigravityAuth";
 import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
 import { whereAllowsMachine } from "../../../shared/whereScope";
 import { isRecord } from "../shared/utils";
@@ -33,9 +34,11 @@ import {
   adoptOldCodexKeyFile,
   applyCodexKey,
   applyQwenKey,
+  appliedEntryState,
   appliedEntryUnchanged,
   applySignIn,
   emptyAppliedState,
+  hasAppliedTargets,
   readAppliedState,
   readBackLoginHashes,
   readBackLogins,
@@ -51,7 +54,7 @@ import { REMOVED_OWN_LOGINS_SETTING, ownLoginCodeOf, removedOwnLoginCodes } from
 import { carryRow, type CarryBundle, type ParsedLogin } from "./providerLoginCarry";
 import { copilotCarriedHash, setCopilotCarriedToken } from "./providerLoginCopilotEnv";
 import { readOpenCodeCarryMark, readOpenCodeCredentialValue } from "../opencode/openCodeCredentials";
-import { notifyProviderLoginsChanged, restartProviderRuntimesWhenIdle, type ProviderLoginRestartOptions } from "./providerLoginHooks";
+import { notifyProviderLoginsChanged, type ProviderLoginRestartOptions } from "./providerLoginHooks";
 import { PROVIDER_LOGIN_VAULT_KIND, isOriginOf, loginContentHash, parseProviderLoginKey, readProviderLoginPayload, shortHash } from "./providerLoginPayload";
 import type { ProviderLoginStateFile } from "./providerLoginState";
 import {
@@ -59,6 +62,8 @@ import {
   GITHUB_LOGIN_KEY_ID,
   SAVED_KEYS,
   accountGithubLogin,
+  clearLocalSlotsForPlace,
+  isAppliedShadowedByOsStore,
   isForChosenComputers,
   isOffHere,
   accountHash,
@@ -275,8 +280,7 @@ export function createApplyPass(s: SyncShared) {
   }
 
   function afterApplyChange(provider: string, switched?: ProviderLoginRestartOptions["switched"]): void {
-    noteProviderLoginChanged(provider);
-    restartProviderRuntimesWhenIdle(provider, switched ? { switched } : undefined);
+    noteProviderLoginChanged(provider, switched ? { restart: { switched } } : undefined);
   }
 
   /** The words for a pick in "Switched to <label>." (step 3d): the account's email, else the computer the sign-in came from. */
@@ -394,33 +398,47 @@ export function createApplyPass(s: SyncShared) {
         continue;
       }
       const pick = picked.signIn;
-      // When the person explicitly chose one account for this computer, never
-      // silently substitute a different account while that key is still syncing.
-      const chosenKey = policy.down ? state.chosen?.[place] : undefined;
-      if (chosenKey && pick.row.key !== chosenKey) {
-        const chosenRow = rows.find((row) => row.kind === PROVIDER_LOGIN_VAULT_KIND && !row.deleted && row.key === chosenKey);
-        const chosenIdentity = chosenRow ? accountIdentityOf(picked.provider, metaFor(vault, chosenRow)?.account ?? null) : null;
-        const pickIdentity = accountIdentityOf(picked.provider, pick.meta.account);
-        if (!chosenIdentity || chosenIdentity !== pickIdentity) continue;
-      }
       const parsedKey = parseProviderLoginKey(pick.row.key)!;
+      // When the person explicitly chose one copy for this computer (e.g. a live
+      // sibling copy when another copy of the same account expired), honor that
+      // exact row instead of letting `pickCloudSignIn` swap to an expired sibling.
+      const chosenKey = policy.down ? state.chosen?.[place] : undefined;
+      let chosenRow = pick.row;
+      let chosenMeta = pick.meta;
+      let chosenParsed = parsedKey;
+      if (chosenKey && chosenKey !== pick.row.key) {
+        const exactRow = rows.find((row) =>
+          row.kind === PROVIDER_LOGIN_VAULT_KIND && !row.deleted && !row.withheld && row.readable && row.key === chosenKey && !removedOwnRow(vault, row));
+        const exactMeta = exactRow ? metaFor(vault, exactRow) : null;
+        const exactParsed = exactRow ? parseProviderLoginKey(exactRow.key) : null;
+        if (exactRow && exactMeta && exactParsed) {
+          chosenRow = exactRow;
+          chosenMeta = exactMeta;
+          chosenParsed = exactParsed;
+        } else {
+          const fallbackRow = rows.find((row) => row.kind === PROVIDER_LOGIN_VAULT_KIND && !row.deleted && row.key === chosenKey);
+          const chosenIdentity = fallbackRow ? accountIdentityOf(picked.provider, metaFor(vault, fallbackRow)?.account ?? null) : null;
+          const pickIdentity = accountIdentityOf(picked.provider, pick.meta.account);
+          if (!chosenIdentity || chosenIdentity !== pickIdentity) continue;
+        }
+      }
       // This computer's own copy is its own sign-in, or one the person signed out of here: never written back down.
       // After it was turned off here, its copy comes from the account like any other.
-      const back = Boolean(turnedOff[pick.row.key]) || state.applied[place]?.source === pick.row.key || state.chosen?.[place] === pick.row.key;
-      const mine = isOriginOf(parsedKey.origin12, origin12);
+      const back = Boolean(turnedOff[chosenRow.key]) || state.applied[place]?.source === chosenRow.key || state.chosen?.[place] === chosenRow.key;
+      const mine = isOriginOf(chosenParsed.origin12, origin12);
       if (!policy.ownCopy && mine && !back) continue;
       wants.set(place, {
         kind: "signin",
         place,
         provider: pick.provider,
-        slot: pick.slot,
-        key: pick.row.key,
-        contentHash: pick.meta.contentHash,
-        class: pick.meta.class,
+        slot: chosenMeta.slot,
+        key: chosenRow.key,
+        contentHash: chosenMeta.contentHash,
+        class: chosenMeta.class,
         own: mine && !back,
         // Access-only, unless this computer took the renewal over.
-        owned: policy.renewal && pick.meta.class === "renewing" && (!mine || back) && pick.row.refreshOwner === deviceId,
-        expiresAt: pick.meta.expiresAt,
+        owned: policy.renewal && chosenMeta.class === "renewing" && (!mine || back) && chosenRow.refreshOwner === deviceId,
+        expiresAt: chosenMeta.expiresAt,
       });
     }
     if (!policy.savedKeysAndEnv) return wants;
@@ -471,12 +489,71 @@ export function createApplyPass(s: SyncShared) {
   }
 
   function saveApplied(): void {
-    if (!s.appliedCache) return;
-    rememberAppliedHashes(s.appliedCache);
-    try {
-      writeAppliedState(deps.adeDir, s.appliedCache);
-    } catch (error) {
-      deps.logger.warn("provider_login.applied_write_failed", { code: (error as NodeJS.ErrnoException)?.code ?? null });
+    if (s.appliedCache) s.saveApplied(s.appliedCache);
+  }
+
+  /**
+   * Drop applied entries on an own computer that a local sign-in superseded
+   * (modified files/slot/store, another captured login at the same place, or
+   * an OS keyring login shadowing the applied file). Keeps the entry intact if
+   * removing a shadowed file fails or hits a Windows lock so `appliedLoginHashes`
+   * continues preventing phantom re-capture.
+   */
+  async function pruneSupersededApplied(
+    state: AppliedStateFile,
+    marks: ProviderLoginStateFile,
+    providers: Set<ProviderLoginProvider> | null,
+    changed: Set<string>,
+  ): Promise<void> {
+    for (const [place, have] of Object.entries(state.applied)) {
+      if (providers && !providers.has(have.provider)) continue;
+      if (!hasAppliedTargets(have)) continue;
+      const slots = [...localSlotsAt(have.provider, place)];
+      if (slots.some((local) => local.state === "settling" || local.state === "unreadable")) continue;
+      const diskState = appliedEntryState(have);
+      if (diskState === "unreadable") continue;
+      // If capture still recognizes the parsed login on disk as this applied
+      // copy, a cosmetic file rewrite (formatting/metadata) is not a replacement.
+      const sameAppliedObserved = slots.some((local) =>
+        local.state === "from_account" && (!local.key || local.key === have.source));
+      const diskChanged = diskState === "changed" && !sameAppliedObserved;
+      const otherLocal = slots.some((local) =>
+        (OWN_LOGIN_STATES.has(local.state) || local.state === "removed_from_account") && local.key !== have.source);
+      const osStoreActive = Boolean(carryRow(have.provider).osStore?.(ctx));
+      const shadowedByOsStore = isAppliedShadowedByOsStore(have, marks, ctx)
+        || (diskState === "missing" && osStoreActive);
+      if (!diskChanged && !otherLocal && !shadowedByOsStore) continue;
+      // Remove DAEX's untouched shadowed file OR inactive OpenCode credential row
+      // before dropping tracking, so DAEX sign-out never leaves synced credentials behind.
+      const needsCleanup = (shadowedByOsStore && diskState === "present")
+        || (Boolean(have.openCode) && (diskChanged || otherLocal));
+      if (needsCleanup) {
+        try {
+          const result = await removeApplied(have);
+          // For shadowed files, `kept > 0` means the file couldn't be removed cleanly.
+          // For OpenCode, `removeApplied` removes only DAEX's unchanged row id and leaves
+          // the user's new active row untouched; `kept` only increments if DAEX's row itself changed.
+          if (shadowedByOsStore && result.kept) {
+            deps.logger.warn("provider_login.remove_failed", { provider: have.provider, place, code: "EBUSY" });
+            continue;
+          }
+        } catch (error: unknown) {
+          deps.logger.warn("provider_login.remove_failed", {
+            provider: have.provider,
+            place,
+            code: (error as NodeJS.ErrnoException)?.code ?? null,
+          });
+          continue;
+        }
+      }
+      delete state.applied[place];
+      clearLocalSlotsForPlace(s, have.provider, place, { source: have.source });
+      changed.add(have.provider);
+      const logKey = `${place} ${have.source}`;
+      if (!keptLocalLogged.has(logKey)) {
+        keptLocalLogged.add(logKey);
+        deps.logger.info("provider_login.down_kept_local", { provider: have.provider, place, reason: "changed_here" });
+      }
     }
   }
 
@@ -548,21 +625,35 @@ export function createApplyPass(s: SyncShared) {
    * reads back empty). A sign-in the person made here, in the account or
    * not, always stays.
    */
-  function mayWriteDown(provider: ProviderLoginProvider, place: string, have: AppliedEntry | null): boolean {
-    return have ? appliedEntryUnchanged(have) && !signedInHere(provider, place) : noLoginHere(provider, place);
+  function mayWriteDown(provider: ProviderLoginProvider, place: string, have: AppliedEntry | null, chosenHere = false): boolean {
+    return have ? appliedEntryUnchanged(have) && !signedInHere(provider, place) : noLoginHere(provider, place, chosenHere);
   }
 
   /**
    * No sign-in at the place here: capture read every slot as signed out (not
    * settling, not unreadable), and the files read back empty.
    */
-  function noLoginHere(provider: ProviderLoginProvider, place: string): boolean {
+  function noLoginHere(provider: ProviderLoginProvider, place: string, allowUnprobedAntigravity = false): boolean {
     // A provider capture did not look at here (Antigravity in a Mac's Keychain), or one
     // whose login may sit in the OS keychain or keyring, is never "signed out".
     if (carryRow(provider).osStore?.(ctx)) return false;
     let looked = false;
     for (const local of localSlotsAt(provider, place)) {
       if (local.state !== "not_signed_in") return false;
+      looked = true;
+    }
+    // Pi keeps every sub-provider in one auth.json: when another sub-provider
+    // was parsed from that file (and the file is neither settling nor unreadable),
+    // a missing slot is positively absent rather than unobserved.
+    if (!looked && provider === "pi") {
+      const all = [...(localStates.get("pi")?.values() ?? [])];
+      looked = all.length > 0 && all.every((local) =>
+        local.state !== "settling" && local.state !== "unreadable" && local.state !== "not_checked");
+    }
+    // Headless Linux with no D-Bus session bus keeps keyring presence unknown
+    // (`null`) so background capture never deletes an Allowed copy; an explicit
+    // user switch (`chosenHere`) still installs when no keyring probe or file exists.
+    if (!looked && allowUnprobedAntigravity && provider === "antigravity" && !hasAntigravityKeyringProbe(ctx.env, ctx.platform)) {
       looked = true;
     }
     return looked && readBackLoginHashes(provider, piSlotOf(provider, place), ctx).length === 0;
@@ -670,8 +761,9 @@ export function createApplyPass(s: SyncShared) {
     const pending = new Set(vault.pendingKeys?.(ACCOUNT_SCOPE_ALL, PROVIDER_LOGIN_VAULT_KIND) ?? []);
     const marks = s.loadState(accountUserId);
     const marksBefore = JSON.stringify(marks);
-    const wants = desiredPlaces(vault, setting, origin12, deviceId, state, marks);
     const changed = new Set<string>();
+    if (policy.down && captureRan) await pruneSupersededApplied(state, marks, providers, changed);
+    const wants = desiredPlaces(vault, setting, origin12, deviceId, state, marks);
     // ADE Cloud's pick changed for a provider (not a renewal, not the first pick here): its open chats say so (step 3d).
     const switches = new Map<string, NonNullable<ProviderLoginRestartOptions["switched"]>>();
     const noteSwitch = (provider: string, before: string | null, after: string): void => {
@@ -721,9 +813,19 @@ export function createApplyPass(s: SyncShared) {
           });
         }
         delete state.applied[place];
-        // It stays out: no other account takes its place by itself.
-        if (policy.down) state.declined = { ...(state.declined ?? {}), [place]: now() };
-        localStates.get(provider)?.delete(`applied:${place}`);
+        // It stays out: no other account takes its place by itself, unless a
+        // replacement account was already chosen for this place (finishing switch).
+        const chosenReplacement = state.chosen?.[place];
+        const chosenReplacementRow = chosenReplacement && chosenReplacement !== have.source ? rows.get(chosenReplacement) : undefined;
+        const switchingHere = Boolean(chosenReplacementRow && !chosenReplacementRow.deleted && !chosenReplacementRow.withheld);
+        if (policy.down) {
+          if (switchingHere) {
+            if (state.declined?.[place] != null) delete state.declined[place];
+          } else {
+            state.declined = { ...(state.declined ?? {}), [place]: now() };
+          }
+        }
+        clearLocalSlotsForPlace(s, provider, place, { source: have.source, resetToSignedOut: switchingHere });
         changed.add(provider);
         deps.logger.info("provider_login.removed", { provider, place, reason: source.deleted ? "signed_out_everywhere" : "turned_off_here" });
         have = null;
@@ -733,7 +835,7 @@ export function createApplyPass(s: SyncShared) {
         // A sign-in made here lifts a sign-out the sync down kept to.
         if (state.declined?.[place] != null && signedInHere(provider, place)) delete state.declined[place];
         // What the sync down wrote is gone, and nobody wrote another: the person signed out here. It stays signed out.
-        if (have && have.loginHashes.length && noLoginHere(provider, place)) {
+        if (!chosenHere && have && have.loginHashes.length && noLoginHere(provider, place)) {
           state.declined = { ...(state.declined ?? {}), [place]: now() };
           if (provider === "codex" && source) jobs.codexAccounts?.keepOut(marks, accountIdentityOf("codex", metaFor(vault, source)?.account ?? null));
           deps.logger.info("provider_login.down_declined", { provider, place, reason: "signed_out_here" });
@@ -777,19 +879,32 @@ export function createApplyPass(s: SyncShared) {
       const owned = want.kind === "signin" && want.owned;
       // A copy that can't work here is never written; one written before it expired stays as it is (the person's files).
       const dead = want.kind === "signin" && deadHere(want, chosenHere);
-      // The same copy, and the same owner: nothing to do. A change of owner (a takeover, or the origin's claim back) writes again.
-      if (have && have.source === wantSource && have.contentHash === want.contentHash && Boolean(have.owned) === owned) {
-        const written = have.files.length || have.pi || have.qwen || have.openCode;
+      // The same copy, and the same owner: nothing to do while the written copy is still intact on disk.
+      // A change of owner (a takeover, or the origin's claim back) or a missing/changed file runs through apply.
+      const haveDiskState = have && hasAppliedTargets(have) ? appliedEntryState(have) : null;
+      if (
+        have
+        && have.source === wantSource
+        && have.contentHash === want.contentHash
+        && Boolean(have.owned) === owned
+        && (haveDiskState === null || haveDiskState === "present" || haveDiskState === "unreadable")
+      ) {
+        if (haveDiskState !== "unreadable") {
+          if (state.chosen?.[place]) delete state.chosen[place];
+          if (chosenHere && state.declined?.[place] != null) delete state.declined[place];
+        }
+        const written = hasAppliedTargets(have);
         applyStates.set(place, { state: want.kind === "key" ? "key" : written ? (dead ? "expired" : "applied") : "own", key: want.kind === "key" ? "key" : want.key });
         continue;
       }
       if (want.kind === "signin" && want.own && isOwnLoginHere(provider, want.key)) {
         state.applied[place] = { provider, source: wantSource, contentHash: want.contentHash, accessOnly: false, renewalSafe: true, files: [], loginHashes: [], appliedAt: now() };
+        if (state.chosen?.[place] === want.key) delete state.chosen[place];
         applyStates.set(place, { state: "own", key: want.key });
         continue;
       }
       const mayWrite = policy.down
-        ? captureRan && mayWriteDown(provider, place, have)
+        ? captureRan && mayWriteDown(provider, place, have, chosenHere)
         : captureRan ? mayOverwrite(provider, place, have) : mayOverwriteUnobserved(provider, place, have);
       if (!mayWrite) {
         applyStates.set(place, { state: "kept_local", key: want.kind === "key" ? "key" : want.key });
@@ -857,6 +972,7 @@ export function createApplyPass(s: SyncShared) {
       }
       notInstalledLogged.delete(place);
       state.applied[place] = result.entry;
+      if (provider === "antigravity" && marks.keychain?.antigravity) delete marks.keychain.antigravity;
       if (state.chosen?.[place]) delete state.chosen[place];
       if (state.declined?.[place] != null) delete state.declined[place];
       if (marks.offHere?.[wantSource]) delete marks.offHere[wantSource];
@@ -881,9 +997,11 @@ export function createApplyPass(s: SyncShared) {
     // Never on an own computer: the sync down writes sign-ins only.
     if (signedOutSince()) return;
     const envProviders = takeover ? null : providers;
-    if (policy.savedKeysAndEnv && (!envProviders || SAVED_KEYS.some((spec) => spec.provider && envProviders.has(spec.provider)))) {
+    const savedKeyMatchesEnvPass = (spec: (typeof SAVED_KEYS)[number]): boolean =>
+      !envProviders || spec.providers.some((reader) => envProviders.has(reader));
+    if (policy.savedKeysAndEnv && SAVED_KEYS.some(savedKeyMatchesEnvPass)) {
       for (const spec of SAVED_KEYS) {
-        if (envProviders && (!spec.provider || !envProviders.has(spec.provider))) continue;
+        if (!savedKeyMatchesEnvPass(spec)) continue;
         const want = spec.provider ? wants.get(spec.provider) : null;
         // Copilot's key never goes into the brain's env: the launch helper gives it to Copilot processes only (G1 Q3).
         // An old value apply set here leaves.
@@ -905,19 +1023,14 @@ export function createApplyPass(s: SyncShared) {
     }
     // A provider whose variable now differs from before this pass (set, changed, or taken away) restarts when idle.
     for (const spec of SAVED_KEYS) {
-      if (env[spec.env] !== envBefore.get(spec.env)) changed.add(spec.provider ?? spec.id);
+      if (env[spec.env] !== envBefore.get(spec.env)) {
+        for (const reader of spec.providers) changed.add(reader);
+      }
     }
 
     if (signedOutSince()) return;
     if (JSON.stringify(marks) !== marksBefore) s.saveState(marks);
-    if (JSON.stringify(state) !== before) {
-      rememberAppliedHashes(state);
-      try {
-        writeAppliedState(deps.adeDir, state);
-      } catch (error) {
-        deps.logger.warn("provider_login.applied_write_failed", { code: (error as NodeJS.ErrnoException)?.code ?? null });
-      }
-    }
+    if (JSON.stringify(state) !== before) s.saveApplied(state);
     for (const provider of changed) afterApplyChange(provider, switches.get(provider));
     if (changed.size) notifyProviderLoginsChanged();
   }

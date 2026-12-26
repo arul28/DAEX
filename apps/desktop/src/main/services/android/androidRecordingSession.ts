@@ -568,7 +568,7 @@ export function createAndroidRecordingSessions(deps: AndroidRecordingSessionDeps
     async recordList(args) {
       const laneId = requireLaneId(args?.laneId);
       const active = recordings.get(laneId);
-      const done = listAndroidRecordings(deps.dataDir, laneId);
+      const done = args.activeOnly === true ? [] : listAndroidRecordings(deps.dataDir, laneId);
       return { laneId, recordings: active ? [{ ...active.recording, durationMs: active.recorder.elapsedMs() }, ...done] : done };
     },
 

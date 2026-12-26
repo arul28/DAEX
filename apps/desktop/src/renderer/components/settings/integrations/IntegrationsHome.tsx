@@ -49,6 +49,7 @@ import { showToast } from "../../app/toast/toastStore";
 import { requirePin } from "../../../state/repositoryScope";
 import { MachineIntegrationWarning } from "./MachineIntegrationWarning";
 import { isWebClientMode } from "../../../lib/webClientMode";
+import { githubStatusPin } from "../ProjectCopyScope";
 import { Banner } from "../../ui/notice";
 import { AnchoredMenu } from "../../ui/AnchoredMenu";
 import { useAnchoredActionMenu } from "../../remoteTargets/MachineActionsMenu";
@@ -95,7 +96,9 @@ async function readSummary(id: IntegrationId, pin: OpenProjectBinding | null): P
     return asc ? appStoreConnectSummary(await asc.getStatus()) : UNKNOWN;
   }
   if (id === "github") {
-    const status = await window.ade.github.getStatus(undefined, pin);
+    const answers = githubStatusPin(pin);
+    if (answers === undefined) return OFFLINE;
+    const status = await window.ade.github.getStatus(undefined, answers);
     if (status.authFailure || status.credentialStoreUnreadable) return { tone: "warn", label: "Needs attention" };
     if (status.connected) {
       return {
@@ -446,6 +449,9 @@ export function IntegrationsHome({
     () => allRows.filter((row) => row.statusKind !== "idle" && row.statusKind !== "unavailable"),
     [allRows],
   );
+  // The tab lists every app that is set up; only the ones that answer count as connected.
+  const readyCount = connectedRows.filter((row) => row.statusKind === "connected" || row.statusKind === "on").length;
+  const attentionCount = connectedRows.filter((row) => row.statusKind === "attention").length;
   const showHereFilter = Boolean(scopes.thisMachineKey) && (scopes.machines.length > 2 || connectedRows.length >= 6);
   const visibleConnectedRows = useMemo(
     () => (connectedFilter === "here" && showHereFilter ? connectedRows.filter((row) => row.activeHere) : connectedRows),
@@ -520,7 +526,10 @@ export function IntegrationsHome({
               {connectedPreview.map((item) => <span key={item.key}><RowIcon icon={item.icon} size={24} /></span>)}
             </span>
           ) : null}
-          <span>{connectedRows.length} connected</span>
+          <span>
+            {readyCount} connected
+            {attentionCount > 0 ? <span className="ade-ca-attention">, {attentionCount} {attentionCount === 1 ? "needs" : "need"} you</span> : null}
+          </span>
         </button>
       </div>
 

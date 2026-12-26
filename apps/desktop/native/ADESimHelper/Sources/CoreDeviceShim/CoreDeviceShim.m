@@ -102,7 +102,7 @@ typedef struct MetadataResponse (*Metadata)(uintptr_t) __attribute__((swiftcall)
 typedef void (*Send)(uint16_t, uint16_t, uint32_t, uint64_t, uint64_t, void *, void *, void *, void * __attribute__((swift_context)), void ** __attribute__((swift_error_result))) __attribute__((swiftcall));
 typedef void (*Barrier)(void *, void *, void * __attribute__((swift_context))) __attribute__((swiftcall));
 
-bool SSCoreDeviceSendControl(void *capability, uint64_t data0, uint64_t data1) {
+bool SSCoreDeviceSendControlWithBarrier(void *capability, uint64_t data0, uint64_t data1, bool barrier) {
     if (!SSCoreDeviceInitialize()) return false;
     void *metadata = ((void **)capability)[3], *witness = ((void **)capability)[4];
     if (!metadata || !witness) return false;
@@ -113,7 +113,11 @@ bool SSCoreDeviceSendControl(void *capability, uint64_t data0, uint64_t data1) {
     void *errorFlag = NULL;
     ((Send)sendTarget)(0xff61, 0x5b, 0, data0, data1, error, metadata, witness, capability, &errorFlag);
     if (errorFlag) destroy(error, errorMetadata);
-    else ((Barrier)barrierTarget)(metadata, witness, capability);
+    else if (barrier) ((Barrier)barrierTarget)(metadata, witness, capability);
     free(error);
     return errorFlag == NULL;
+}
+
+bool SSCoreDeviceSendControl(void *capability, uint64_t data0, uint64_t data1) {
+    return SSCoreDeviceSendControlWithBarrier(capability, data0, data1, true);
 }

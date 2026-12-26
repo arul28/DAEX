@@ -1,6 +1,6 @@
 /**
  * The brain's start opens, one at a time, the scopes the brain before it had
- * a chat or CLI turn running in when it stopped
+ * a running chat, CLI turn or active watch in when it stopped
  * (`takeLiveTurnProjectsFromStoppedBrains`). Opening a scope runs its chat
  * service's restart continue, so those chats continue within seconds instead
  * of when a window or phone next opens it.

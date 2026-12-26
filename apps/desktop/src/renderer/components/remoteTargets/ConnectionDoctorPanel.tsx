@@ -50,6 +50,8 @@ function failureLabel(failure: RemoteRuntimeDoctorFailure | undefined): string |
       return "No answer in time";
     case "unreachable":
       return "Nothing answered";
+    case "clock_skew":
+      return "Clocks out of sync";
     case "pairing":
       return "Pairing out of date";
     case "authentication":

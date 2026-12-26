@@ -72,9 +72,10 @@ function subscribe(listener: () => void): () => void {
 let hostSessionIdOnScreen: string | null = null;
 
 /**
- * The Work page, while it is the active page, names the chat its tools pane
- * serves. Only that chat can host a visiting PR: a chat on another page (the
- * CTO, Browser, a side chat) has no PR tool on screen. Answers the release.
+ * The Work page, while it is the active page, names the chat or CLI session
+ * its tools pane serves. Only that one can host a visiting PR: a chat on
+ * another page (the CTO, Browser, a side chat) has no PR tool on screen.
+ * Answers the release.
  */
 export function registerVisitingPrHost(hostSessionId: string): () => void {
   hostSessionIdOnScreen = hostSessionId;
@@ -88,6 +89,11 @@ export function registerVisitingPrHost(hostSessionId: string): () => void {
 /** Whether this chat's PR tool is on screen in Work to take a visiting PR. */
 export function canHostVisitingPr(hostSessionId: string | null | undefined): boolean {
   return Boolean(hostSessionId) && hostSessionId === hostSessionIdOnScreen;
+}
+
+/** The session whose tools pane is on screen in Work, for a click in a terminal outside a chat. */
+export function visitingPrHostOnScreen(): string | null {
+  return hostSessionIdOnScreen;
 }
 
 /** Show `pr` in the host chat's PR tool, replacing any PR visiting there. */

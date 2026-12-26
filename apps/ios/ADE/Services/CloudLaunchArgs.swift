@@ -93,15 +93,29 @@ private func cloudCutText(_ value: inout RemoteJSONValue, length: Int, keep: Int
 /// attachments (issues and links). e. The create fields (mode, model, effort,
 /// Fast) are never dropped: nil when even they are over, and the start is
 /// refused with `cloudLaunchTooBigMessage`.
-func cloudLaunchAppArgs(create: [String: RemoteJSONValue], message: [String: RemoteJSONValue]) -> RemoteJSONValue? {
-  func args(_ message: [String: RemoteJSONValue]) -> RemoteJSONValue {
-    .object([
+func cloudLaunchAppArgs(
+  create: [String: RemoteJSONValue],
+  message: [String: RemoteJSONValue],
+  cloudFileIntents: [String?]? = nil
+) -> RemoteJSONValue? {
+  let intentsValue: RemoteJSONValue? = { () -> RemoteJSONValue? in
+    guard let cloudFileIntents, cloudFileIntents.contains(where: { $0 == "user_prompt" }) else { return nil }
+    return .array(cloudFileIntents.map { intent -> RemoteJSONValue in
+      intent == "user_prompt" ? .string("user_prompt") : .null
+    })
+  }()
+  func args(_ message: [String: RemoteJSONValue], includeFileIntents: Bool = true) -> RemoteJSONValue {
+    var root: [String: RemoteJSONValue] = [
       "kind": .string("chat"),
       "chat": .object(["create": .object(create), "message": .object(message)]),
-    ])
+    ]
+    if includeFileIntents, let intentsValue {
+      root["cloudFileIntents"] = intentsValue
+    }
+    return .object(root)
   }
-  func fits(_ message: [String: RemoteJSONValue]) -> Bool {
-    cloudLaunchArgsBytes(args(message)) <= cloudLaunchMaxArgsBytes
+  func fits(_ message: [String: RemoteJSONValue], includeFileIntents: Bool = true) -> Bool {
+    cloudLaunchArgsBytes(args(message, includeFileIntents: includeFileIntents)) <= cloudLaunchMaxArgsBytes
   }
   if fits(message) { return args(message) }
 
@@ -129,7 +143,7 @@ func cloudLaunchAppArgs(create: [String: RemoteJSONValue], message: [String: Rem
 
   lighter["contextAttachments"] = nil
   lighter["attachments"] = nil
-  return fits(lighter) ? args(lighter) : nil
+  return fits(lighter, includeFileIntents: true) ? args(lighter, includeFileIntents: true) : nil
 }
 
 /// The words `chat.permissions` takes (`CHAT_PERMISSION_MODES` in launches.ts).

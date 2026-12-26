@@ -70,7 +70,7 @@ describe("runGitMergeTree", () => {
 });
 
 describe("runGitOrThrow", () => {
-  it("renames a stale linked-worktree index.lock and retries the git command", async () => {
+  it("recovers an old linked-worktree index.lock only when it can verify that the lock is unused", async () => {
     const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-git-lock-"));
     const worktreeRoot = path.join(repoRoot, "lane-worktree");
 
@@ -89,7 +89,15 @@ describe("runGitOrThrow", () => {
     const staleDate = new Date(Date.now() - 5 * 60_000);
     fs.utimesSync(lockPath, staleDate, staleDate);
 
-    await runGitOrThrow(["add", "-A", "--", "."], { cwd: worktreeRoot, timeoutMs: 15_000 });
+    const add = runGitOrThrow(["add", "-A", "--", "."], { cwd: worktreeRoot, timeoutMs: 15_000 });
+    if (process.platform === "win32") {
+      // The Windows host cannot rule out an open handle, even on an old lock.
+      await expect(add).rejects.toThrow(/index\.lock/);
+      expect(fs.existsSync(lockPath)).toBe(true);
+      expect(git(worktreeRoot, ["diff", "--cached", "--name-only"])).toBe("");
+      return;
+    }
+    await add;
 
     expect(fs.existsSync(lockPath)).toBe(false);
     expect(fs.readdirSync(gitDir).some((entry) => entry.startsWith("index.lock.stale-"))).toBe(true);
@@ -108,7 +116,7 @@ describe("runGit", () => {
     expect(result.stderr).not.toContain("git executable not found");
   });
 
-  it("removes a stale index.lock and retries once", async () => {
+  it("retries after an old index.lock only when the host can verify the lock is unused", async () => {
     const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-git-lock-"));
     git(repoRoot, ["init", "-b", "main"]);
     git(repoRoot, ["config", "user.email", "ade@test.local"]);
@@ -126,6 +134,12 @@ describe("runGit", () => {
 
     const result = await runGit(["add", "-A", "--", "."], { cwd: repoRoot, timeoutMs: 8_000 });
 
+    if (process.platform === "win32") {
+      expect(result.exitCode).not.toBe(0);
+      expect(result.stderr).toContain("index.lock");
+      expect(fs.existsSync(lockPath)).toBe(true);
+      return;
+    }
     expect(result.exitCode).toBe(0);
     expect(fs.existsSync(lockPath)).toBe(false);
   });
@@ -323,8 +337,10 @@ describe("gitWorktreeListIdentity", () => {
   // its reconcile adopts worktrees and drops lanes whose worktree is gone.
   // Every change below is made outside ADE.
   it("changes whenever the worktree listing can, and not on a status", async () => {
-    const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-git-worktree-identity-"));
-    const linked = `${repoRoot}-linked`;
+    const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-git-worktree-identity-"));
+    const repoRoot = path.join(fixtureRoot, "repo");
+    const linked = path.join(fixtureRoot, "linked");
+    fs.mkdirSync(repoRoot);
     git(repoRoot, ["init", "-b", "main"]);
     git(repoRoot, ["-c", "user.email=ade@test.local", "-c", "user.name=ADE", "commit", "--allow-empty", "-m", "one"]);
     let last = await gitWorktreeListIdentity(repoRoot);
@@ -351,7 +367,7 @@ describe("gitWorktreeListIdentity", () => {
     const missed = [];
     for (const [label, change] of changes) if (!(await changedAfter(change))) missed.push(label);
     expect(missed).toEqual([]);
-    fs.rmSync(repoRoot, { recursive: true, force: true });
+    fs.rmSync(fixtureRoot, { recursive: true, force: true });
   });
 });
 
@@ -571,6 +587,16 @@ describe("describeUnsavedWorktreeWork", () => {
     // So is a scaffold file a person edited.
     fs.appendFileSync(path.join(repo, ".ade", ".gitignore"), "!notes/\n", "utf8");
     expect(await describeUnsavedWorktreeWork(repo)).toBe(UNCOMMITTED_CHANGES_REASON);
+    fs.writeFileSync(path.join(repo, ".ade", ".gitignore"), adeScaffoldFileContents().get(".gitignore")!, "utf8");
+
+    // An ignore rule taken out is DAEX's own change only where an older build opened the folder as a project.
+    fs.writeFileSync(path.join(repo, ".gitignore"), "dist/\n.ade/\n", "utf8");
+    git(repo, ["add", ".gitignore"]);
+    git(repo, ["commit", "-q", "-m", "ignore rules"]);
+    fs.writeFileSync(path.join(repo, ".gitignore"), "dist/\n", "utf8");
+    expect(await describeUnsavedWorktreeWork(repo)).toBe(UNCOMMITTED_CHANGES_REASON);
+    fs.writeFileSync(path.join(repo, ".ade", "ade.db"), "", "utf8");
+    expect(await describeUnsavedWorktreeWork(repo)).toBeNull();
   });
 
   it("checks every submodule for commits no remote has, past an empty uninitialized one", async () => {

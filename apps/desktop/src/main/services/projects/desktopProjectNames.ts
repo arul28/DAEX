@@ -1,4 +1,6 @@
 import path from "node:path";
+import type { ProjectMetadataClient } from "./accountProjectMetadata";
+import type { AccountProjectView } from "../../../shared/accountProject";
 import { ProjectRegistry } from "../../../../../ade-cli/src/services/projects/projectRegistry";
 import { accountRepoScopeKey } from "../../../shared/accountSettingsScope";
 import {
@@ -12,6 +14,7 @@ import type { RepositoryKeys } from "../../../shared/repositoryAliases";
 import type { AccountSettingsResult } from "../../../shared/types/accountSettings";
 import type { ProjectDisplayNames, ProjectDisplayNameSetArgs, ProjectDisplayNameSetResult } from "../../../shared/types/projectDisplayName";
 import { BRAND } from "../../../shared/brand";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 /**
  * A project's display name, as this computer's windows read and set it.
@@ -66,6 +69,8 @@ export function projectNamesOnThisComputer(): LocalNames {
 }
 
 export function createDesktopProjectNames(args: {
+  metadata?: ProjectMetadataClient;
+  linked?(root: string): AccountProjectView | null;
   accountSettings: AccountSettingsPort;
   /** The folder's canonical origin URL (a cached git config read). */
   readOriginUrl: (projectRoot: string) => string | null;
@@ -75,8 +80,6 @@ export function createDesktopProjectNames(args: {
   localNames: LocalNames;
   logger: { warn(event: string, data?: Record<string, unknown>): void };
 }) {
-  const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
-
   /** What the account says about the name; throws when a row it needs couldn't be read, so the window keeps what it shows. */
   const sharedName = async (keys: RepositoryKeys): Promise<ProjectRecordNameDecision> => {
     // Every proved address at once: usually one or two.
@@ -109,7 +112,7 @@ export function createDesktopProjectNames(args: {
       try {
         return await write(scope);
       } catch (error) {
-        return { ok: false as const, unavailable: true as const, message: errorText(error) };
+        return { ok: false as const, unavailable: true as const, message: errorMessage(error) };
       }
     }));
     const failed = results.find((result) => !result.ok);
@@ -131,12 +134,17 @@ export function createDesktopProjectNames(args: {
       const scopes = [...new Set(request.scopes)].filter((scope) => scope.startsWith("repo:"));
       await Promise.all(scopes.map(async (scope) => {
         try {
+          const row = args.metadata?.byScope(scope);
+          if (row) {
+            byScope[scope] = row.displayName ?? row.name;
+            return;
+          }
           const decision = await sharedName(args.repositoryKeys(scope, accountUserId));
           if (decision.state === "name") byScope[scope] = decision.name;
           else if (decision.state === "none") clearedScopes.push(scope);
         } catch (error) {
           unreadScopes.push(scope);
-          args.logger.warn("project.display_name_read_failed", { error: errorText(error) });
+          args.logger.warn("project.display_name_read_failed", { error: errorMessage(error) });
         }
       }));
       const roots = [...new Set(request.roots)];
@@ -148,7 +156,7 @@ export function createDesktopProjectNames(args: {
             if (name && name !== path.basename(root)) byRoot[root] = name;
           }
         } catch (error) {
-          args.logger.warn("project.display_name_local_read_failed", { error: errorText(error) });
+          args.logger.warn("project.display_name_local_read_failed", { error: errorMessage(error) });
         }
       }
       return {
@@ -182,6 +190,13 @@ export function createDesktopProjectNames(args: {
       }
       const value = request.name.trim() ? projectRecordNameValue(request.name) : null;
       if (request.name.trim() && !value) throw new Error("Type a name with at least one letter or number.");
+      const row = rootPath
+        ? args.linked ? args.linked(rootPath) : args.metadata?.linked(new ProjectRegistry().findAtRootPath(rootPath))
+        : args.metadata?.byScope(own);
+      if (row && args.metadata) {
+        const project = await args.metadata.update(row, { displayName: value?.name ?? null });
+        return { saved: "account", name: project.displayName ?? null, project };
+      }
       let accountProblem: string | null = null;
       if (own) {
         const accountUserId = args.accountUserId();

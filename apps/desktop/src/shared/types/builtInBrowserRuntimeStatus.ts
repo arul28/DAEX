@@ -22,6 +22,9 @@ export type BuiltInBrowserRuntimeTabStatus = {
   recording: boolean;
   handoff: {
     reason: string | null;
+    /** Who asked and when: what a hand back names. Absent on an older desktop. */
+    requestedByChatSessionId?: string | null;
+    startedAt?: string;
     previousOwner: {
       laneId: string | null;
       chatSessionId: string | null;

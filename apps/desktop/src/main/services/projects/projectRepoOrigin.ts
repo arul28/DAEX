@@ -1,5 +1,5 @@
 import { runGit } from "../git/git";
-import { canonicalGitOriginUrl } from "../github/githubSshAlias";
+import { canonicalGitOriginUrl, resolveCanonicalGitOrigin } from "../github/githubSshAlias";
 import type { Logger } from "../logging/logger";
 import { readGitOriginUrlWithoutGit } from "./recentProjectSummary";
 
@@ -18,8 +18,8 @@ import { readGitOriginUrlWithoutGit } from "./recentProjectSummary";
  *    worktrees, so a strict file read alone refuses ADE's own repository;
  * 3. the machine that holds the copy, from the project list its brain sends.
  *
- * Null means none of them knows an origin: the project has none, or its
- * machine is offline. The result is the canonical form (an SSH alias of
+ * A null `url` with `unknown` is no answer (its machine is offline, Git
+ * failed); without it, the project has none. The result is the canonical form (an SSH alias of
  * GitHub becomes its `github.com` form).
  */
 export type ProjectRepoOriginSource = {
@@ -48,21 +48,27 @@ function cleanOrigin(value: string | null | undefined): string | null {
  * This computer's copy: the config file when it alone settles the value (no
  * process), else git. An `[include]` or per-worktree config can override the
  * origin of the main file, so only git answers then: a wrong origin would
- * clone another repository.
+ * clone another repository. `unknown`: Git, or ssh for an alias, gave no answer.
  */
-export async function readLocalProjectOrigin(rootPath: string, logger?: Pick<Logger, "warn">): Promise<string | null> {
-  const fromFile = cleanOrigin(readGitOriginUrlWithoutGit(rootPath));
-  if (fromFile) return fromFile;
+export async function inspectLocalProjectOrigin(
+  rootPath: string,
+  logger?: Pick<Logger, "warn">,
+): Promise<{ url: string | null; unknown: boolean }> {
+  const answer = (value: string) => {
+    const { url, lookupFailed } = resolveCanonicalGitOrigin(value);
+    return { url, unknown: lookupFailed };
+  };
+  const fromFile = readGitOriginUrlWithoutGit(rootPath)?.trim();
+  if (fromFile) return answer(fromFile);
   try {
-    const result = await runGit(["config", "--get", "remote.origin.url"], { cwd: rootPath, timeoutMs: GIT_CONFIG_TIMEOUT_MS });
-    // Exit 1 means "no such key": a project with no origin, not a failure.
-    if (result.exitCode !== 0) return null;
-    return cleanOrigin(result.stdout);
+    // With a default, a missing key is an empty answer with exit 0. Every other exit is no answer.
+    const result = await runGit(["config", "--default", "", "--get", "remote.origin.url"], { cwd: rootPath, timeoutMs: GIT_CONFIG_TIMEOUT_MS });
+    return result.exitCode === 0 ? answer(result.stdout) : { url: null, unknown: true };
   } catch (error) {
     logger?.warn("project_repo_origin.local_git_failed", {
       error: error instanceof Error ? error.message : String(error),
     });
-    return null;
+    return { url: null, unknown: true };
   }
 }
 
@@ -78,30 +84,34 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   });
 }
 
+/** `unknown`: nobody could answer now, so a null `url` does not mean the project has no origin. */
+export type ProjectRepoOrigin = { url: string | null; unknown: boolean };
+
 export async function resolveProjectRepoOrigin(
   source: ProjectRepoOriginSource | null | undefined,
   deps: ProjectRepoOriginDeps = {},
-): Promise<string | null> {
-  if (!source) return null;
+): Promise<ProjectRepoOrigin> {
+  if (!source) return { url: null, unknown: false };
   const stamped = cleanOrigin(source.gitOriginUrl);
-  if (stamped) return stamped;
+  if (stamped) return { url: stamped, unknown: false };
 
   const localRootPath = typeof source.localRootPath === "string" ? source.localRootPath.trim() : "";
-  if (localRootPath) return await readLocalProjectOrigin(localRootPath, deps.logger);
+  if (localRootPath) return await inspectLocalProjectOrigin(localRootPath, deps.logger);
 
   const remote = source.remote;
   if (remote?.targetId && remote.projectId && deps.remoteProjects) {
     try {
       const projects = await withTimeout(deps.remoteProjects(remote.targetId), REMOTE_PROJECTS_TIMEOUT_MS);
-      return cleanOrigin(projects.find((project) => project.projectId === remote.projectId)?.gitOriginUrl ?? null);
+      const url = cleanOrigin(projects.find((project) => project.projectId === remote.projectId)?.gitOriginUrl ?? null);
+      return { url, unknown: false };
     } catch (error) {
       // Offline or too old to answer: the project still is the repository,
       // this process just cannot learn which one right now.
       deps.logger?.warn("project_repo_origin.remote_unavailable", {
         error: error instanceof Error ? error.message : String(error),
       });
-      return null;
+      return { url: null, unknown: true };
     }
   }
-  return null;
+  return { url: null, unknown: false };
 }

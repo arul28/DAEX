@@ -128,6 +128,8 @@ enum LaneSharePreviews {
       return AnyView(LaneShareHeaderFixture())
     case "lane-share-role-picker", "duo-lane-share-role-picker":
       return AnyView(LaneShareRolePickerFixture())
+    case "duo-lane-share-guest-comments":
+      return AnyView(LaneShareGuestCommentsFixture())
     default:
       return nil
     }
@@ -198,6 +200,44 @@ private struct LaneShareRolePickerFixture: View {
       }
       .navigationTitle("Role control")
     }
+  }
+}
+
+/// A guest's comments on one reply. Swipe one for Edit and Delete.
+private struct LaneShareGuestCommentsFixture: View {
+  private static let sessionId = "preview-guest-chat"
+
+  var body: some View {
+    Color.clear
+      .onAppear {
+        LaneShareGuestStore.shared.setHostComments([
+          ("1", "Can the total stay visible while I type?", true),
+          ("2", "Keep the old button colour for now.", false),
+        ].map { id, body, included in
+          ChatThreadComment(
+            id: id,
+            sessionId: Self.sessionId,
+            messageKey: "item:turn-1:a1",
+            messageExcerpt: "The checkout now",
+            anchor: .text(quote: "The checkout now", prefix: "", suffix: ""),
+            body: body,
+            includeInNextSend: included,
+            createdAt: "2026-12-01T10:00:00Z",
+            updatedAt: "2026-12-01T10:00:00Z"
+          )
+        }, sessionId: Self.sessionId)
+      }
+      .sheet(isPresented: .constant(true)) {
+        LaneShareGuestCommentsSheet(
+          sessionId: Self.sessionId,
+          message: LaneShareGuestTranscriptItem(
+            id: "a1",
+            kind: .assistant,
+            text: "The checkout now shows the total next to the pay button, and the address form saves as you type.",
+            commentKey: "item:turn-1:a1"
+          )
+        )
+      }
   }
 }
 

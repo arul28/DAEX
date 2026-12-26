@@ -1,8 +1,8 @@
 import { connectGithubForCloud } from "../../../lib/githubConnect";
 import { githubConnectInProgress, subscribeGithubAccountApp } from "../../../lib/useGithubAccountApp";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
-import { AppleLogo, ArrowsOutLineVertical, Cpu, Desktop, MagnifyingGlass, Stop, Trash } from "@phosphor-icons/react";
-import { CLOUD_COMPUTER_UNAVAILABLE_LABEL, cloudMacIdlePriceText, cloudMachineAllows, type CloudComputerAction } from "../../../../shared/cloudMac";
+import { AppleLogo, ArrowsOutLineVertical, Cpu, Desktop, MagnifyingGlass, SignIn, Stop, Trash } from "@phosphor-icons/react";
+import { CLOUD_COMPUTER_SIGN_IN_LABEL, CLOUD_COMPUTER_SIGNED_OUT_LABEL, CLOUD_COMPUTER_SIGNED_OUT_SENTENCE, CLOUD_COMPUTER_UNAVAILABLE_LABEL, cloudMacIdlePriceText, cloudMachineAllows, type CloudComputerAction } from "../../../../shared/cloudMac";
 import { laneDisplayName } from "../../../../shared/laneDisplayName";
 import {
   CLOUD_FREE_GITHUB_BANNER_ID,
@@ -33,7 +33,7 @@ import {
 import type { CloudLaneMachine } from "../../../../shared/cloudLaneLaunch";
 import { cloudUnitWords } from "../../../../shared/cloudUnitWords";
 import { cloudAdsViewOf, cloudPricingOf } from "../../../../shared/cloudAdPriceWords";
-import { cloudTiers } from "../../../../shared/cloudTiers";
+import { cloudSizeShortLabel, cloudTiers } from "../../../../shared/cloudTiers";
 import { resolveSettingsHash } from "../../../../shared/settingsManifest";
 import { useLocation } from "react-router-dom";
 import { ipcErrorMessage } from "../../../lib/format";
@@ -46,7 +46,7 @@ import { Banner, type NoticeAction } from "../../ui/notice";
 import { cloudFreeGithubHeroLine } from "./CloudFreeGithubNotice";
 import { FreeModelsDayBar, freeModelsUsageInCards } from "../../usage/FreeModelsDayBar";
 import { usageLeftLevel } from "../../usage/usageDesign";
-import { CloudAgentLimitsCard } from "../CloudAgentLimitsCard";
+import { CloudAlwaysAllowCard } from "../CloudAlwaysAllowCard";
 import { isWebClientMode } from "../../../lib/webClientMode";
 import { ADE_CLOUD_FREE_SPACE_ANCHOR, ADE_CLOUD_PLAN_ANCHOR, decodeSettingsHash } from "../settingsHash";
 import { CloudLookInside } from "./CloudLookInside";
@@ -92,8 +92,10 @@ import { CloudTierChangeDialog, type CloudSizeDialogMode } from "../../cloudLane
 import { sleepLaneComputer } from "../../cloudLane/CloudLaneHeaderButton";
 import { laneRunningChatCountNow } from "../../cloudLane/CloudLaneComputerPanel";
 import { cloudLanePendingPower, useCloudLanePendingVersion } from "../../cloudLane/cloudLanePendingPower";
+import { signInCloudComputerAgain } from "../../cloudLane/cloudSignInAgain";
+import { borrowedComputerName } from "../../../../shared/cloudRunnerDeleteWords";
 import { BRAND } from "../../../../shared/brand";
-import { keepCardInViewWhileSettling } from "../../../lib/settingsAnchorLanding";
+import { SETTINGS_FLASH_MS, keepCardInViewWhileSettling } from "../../../lib/settingsAnchorLanding";
 
 /** The dashboard's element id; also looked up by `PendingInviteRedeemer`, which must not load this page. */
 export const CLOUD_DASHBOARD_ID = "ade-cloud-dashboard";
@@ -138,8 +140,8 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
   // sign-ins; with all of them offline the account's cards show instead.
   const ownComputerOn = useOwnWebComputers().some((machine) => machine.status === "live");
   const ownComputer = useHasOwnComputer() && (!isWebClientMode() || ownComputerOn);
-  // ADE Web with no computer of its own still reads and sets the agent limits
-  // through a connected ADE Cloud computer, when one is connected.
+  // ADE Web with no computer of its own still reads and changes the
+  // always-allowed list through a connected ADE Cloud computer, when one is connected.
   const connectedMachine = useWebMachines().some((machine) => machine.status === "live");
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [insideKey, setInsideKey] = useState<string | null>(null);
@@ -155,7 +157,7 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
     if (!element) return;
     element.scrollIntoView({ block: "start", behavior: prefersReducedMotion() ? "auto" : "smooth" });
     element.classList.add("ade-settings-flash");
-    const timer = window.setTimeout(() => element.classList.remove("ade-settings-flash"), 1_200);
+    const timer = window.setTimeout(() => element.classList.remove("ade-settings-flash"), SETTINGS_FLASH_MS);
     // A link to one lane (`?lane=`) ends on its row (`selectRow`), not the card's top.
     const stopSettling = new URLSearchParams(search).has("lane")
       ? () => undefined
@@ -188,21 +190,21 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
   const deletes = useCloudLaneDeletes();
 
   // A lane whose delete went through leaves at once, before the next read of the list.
-  const lanes = useMemo(
-    () => dashLanes({ machines: list, account, without, now }).filter((lane) => !lane.instanceId || deletes.get(lane.instanceId) !== "deleted"),
-    [list, account, without, now, deletes],
-  );
+  const lanes = useMemo(() => {
+    return dashLanes({ machines: list, account, without, now }).filter((lane) => !lane.instanceId || deletes.get(lane.instanceId) !== "deleted");
+  }, [list, account, without, now, deletes]);
   // A Stop now or Start asked for here or in a lane's header reads from the click.
   const pendingVersion = useCloudLanePendingVersion();
   /** A lane's row says where its size change, its delete, or a stop or start just asked for is, in place. */
   const rowStatus = useCallback((lane: DashLane): RowStatus | null => {
     const deleting = lane.instanceId ? deletes.get(lane.instanceId) : undefined;
-    if (deleting) return deleteRowStatus(deleting);
+    // Nothing is checked on a borrowed computer: its question is open.
+    if (deleting && !(deleting === "checking" && lane.machine?.runnerChatId)) return deleteRowStatus(deleting);
     if (!lane.instanceId) return null;
     const job = cloudLaneJobFor(jobs, { instanceId: lane.instanceId, laneId: lane.machine?.lane?.laneId ?? null });
     if (job) return jobRowStatus(job, account);
     const pending = cloudLanePendingPower(lane.instanceId);
-    return pending ? { state: "starting", label: pending === "stopping" ? "Stopping" : "Starting", title: null } : null;
+    return pending ? { state: "starting", label: pending === "stopping" ? "Stopping" : lane.machine?.signedOut ? "Signing in" : "Starting", title: null } : null;
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `pendingVersion` re-reads the pending marks.
   }, [account, deletes, jobs, pendingVersion]);
   const selected = lanes.find((lane) => lane.key === selectedKey) ?? null;
@@ -358,6 +360,9 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
           Lanes and computers
           <span className="kit-card-head-count">{lanes.length}</span>
           <span className="adecd-head-note">{`${computers.total} of ${computers.limit} computers`} · {account.computers.awake} awake</span>
+          {lanes.length > 0 ? (
+            <button type="button" className="ade-modern-btn" data-size="sm" style={{ marginLeft: "auto" }} onClick={() => setFreeing(true)}>Free up space</button>
+          ) : null}
         </header>
         <div className="kit-card-body" data-flush="true" ref={tableRef}>
           {computersUnread ? <ComputersUnreadNotice onRetry={refresh} /> : null}
@@ -382,6 +387,9 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
               renderActions={(lane) => (
                 <LaneActions lane={lane} account={account} job={lane.key === selected?.key ? selectedJob : null} />
               )}
+              onSignIn={(lane) => {
+                if (lane.instanceId) void signInCloudComputerAgain(lane.instanceId, `${laneDisplayName(lane)}'s ${lane.isMac ? "Mac" : "computer"}`);
+              }}
               menuActions={(lane) => {
                 return laneMenuActions(lane, {
                   jobRunning: laneJobRunning(lane),
@@ -408,11 +416,11 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
       <CloudPlans account={account} onChanged={refresh} newPlanId={moment?.planId ?? null} />
 
       {/* Two columns of about the same height: sign-ins with the invite card
-          under them, then agent limits with DAEX Free Models (B14-2). */}
+          under them, then the always-allowed list with DAEX Free Models (B14-2). */}
       {/* With no computer of the person's own (ADE Web), the sign-ins show as
           "Providers on ADE Cloud" below this page instead. The web app reads
-          the agent limits from the account; on a server without that route
-          they need a connected computer (an ADE Cloud one will do). */}
+          the always-allowed list from the account; on a server without that
+          route it needs a connected computer (an ADE Cloud one will do). */}
       <CloudSavedLaneWorkCard shownLaneIds={shownLaneIds} liveMachineKeys={liveMachineKeys} />
       {ownComputer ? (
         <div className="adecd-pair">
@@ -421,13 +429,13 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
             <CloudInviteCard account={account} onChanged={refresh} />
           </div>
           <div className="adecd-stack">
-            <CloudAgentLimitsCard />
+            <CloudAlwaysAllowCard />
             <CloudFreeModelsCard account={account} onChanged={refresh} />
           </div>
         </div>
       ) : (
         <div className="adecd-stack">
-          {connectedMachine || isWebClientMode() ? <CloudAgentLimitsCard /> : null}
+          {connectedMachine || isWebClientMode() ? <CloudAlwaysAllowCard /> : null}
           <CloudFreeModelsCard account={account} onChanged={refresh} />
           <CloudInviteCard account={account} onChanged={refresh} />
         </div>
@@ -511,7 +519,8 @@ function CloudHero({
   // No GitHub yet: the plan's free credits waiting for it (never "0 of 500"), and the one click that turns them on.
   // Bonus credits (invites, promo codes) keep their own line below (they run computers now).
   const waitingForGithub = cloudCreditsWaitingForGithub(account);
-  const noGithub = waitingForGithub.totalMilli > 0;
+  const gateOpen = (account as CloudAccountState & { freeGithubGate?: "on" | "open" }).freeGithubGate === "open";
+  const noGithub = !gateOpen && waitingForGithub.totalMilli > 0;
   const scrollTo = (id: string) => {
     const element = document.getElementById(id);
     element?.scrollIntoView({ block: "start", behavior: prefersReducedMotion() ? "auto" : "smooth" });
@@ -696,6 +705,7 @@ function LaneTable({
   rowStatus,
   renderActions,
   menuActions,
+  onSignIn,
 }: {
   lanes: readonly DashLane[];
   /** The server's computer list failed (the web app): the notice above says so, not "nothing here". */
@@ -710,6 +720,8 @@ function LaneTable({
   renderActions: (lane: DashLane) => ReactNode;
   /** The row's actions, behind its ⋯ button at the right end (B14-22). */
   menuActions: (lane: DashLane) => MachineAction[];
+  /** "Sign in again" on a computer that lost its DAEX sign-in. */
+  onSignIn: (lane: DashLane) => void;
 }) {
   // A stopped Mac's first stop says once more what a stop keeps (synced, account-wide).
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -771,6 +783,7 @@ function LaneTable({
                 <span className="adecd-name-text">{laneDisplayName(lane)}</span>
                 {/* One mark at most, so the name keeps its room: the idle cleanup's warning, no lane, then unused, then safe to delete. */}
                 {lane.idle ? <IdleTag lane={lane} now={now} />
+                  : lane.machine?.runnerChatId ? (laneDisplayName(lane) === borrowedComputerName(null, lane.machine.os) ? null : <span className="kit-tag">Borrowed</span>)
                   : lane.noLane ? <span className="kit-tag">No lane</span>
                   : lane.old ? <span className="kit-tag" data-tone="warn" title={lane.safe ? "Not used for a long time. Its pull request is merged and nothing is unpushed." : "Not used for a long time"}>Unused</span>
                   : lane.safe ? <span className="kit-tag" data-tone="ok" title="Its pull request is merged and nothing is unpushed">Safe to delete</span>
@@ -778,13 +791,15 @@ function LaneTable({
               </span>
               <span className="adecd-tsize">
                 {lane.isMac ? <>Mac{lane.rateLabel ? <em className="kit-num">{lane.rateLabel}</em> : null}</>
-                  : lane.tier ? <>{lane.tier.label}<em className="kit-num">{lane.rateLabel}</em></> : "—"}
+                  : lane.tier ? <>{cloudSizeShortLabel(lane.tier)}<em className="kit-num">{lane.rateLabel}</em></> : "—"}
               </span>
               {status ? (
                 <span className="adecd-state" data-state={status.state} title={status.title ?? undefined}><i />{status.label}</span>
               ) : (
-                <span className="adecd-state" data-state={lane.unavailable ? "failed" : lane.state} title={lane.mac?.label}>
-                  <i />{lane.unavailable ? CLOUD_COMPUTER_UNAVAILABLE_LABEL : lane.mac?.label ?? STATE_LABEL[lane.state]}
+                <span className="adecd-state" data-state={lane.unavailable || lane.machine?.signedOut ? "failed" : lane.state} title={lane.mac?.label}>
+                  <i />{lane.unavailable ? CLOUD_COMPUTER_UNAVAILABLE_LABEL
+                    : lane.machine?.signedOut ? CLOUD_COMPUTER_SIGNED_OUT_LABEL
+                    : lane.mac?.label ?? STATE_LABEL[lane.state]}
                 </span>
               )}
               {priced ? <PriceCell lane={lane} /> : null}
@@ -793,6 +808,12 @@ function LaneTable({
               <span aria-hidden="true" />
             </div>
             {lane.unavailable && !status ? <div className="adecd-row-note" data-tone="warn" role="presentation">{lane.unavailable}</div> : null}
+            {lane.instanceId && lane.machine?.signedOut && !lane.unavailable && !status ? (
+              <div className="adecd-row-note" data-tone="warn" role="presentation">
+                {CLOUD_COMPUTER_SIGNED_OUT_SENTENCE}
+                <button type="button" className="kit-btn" data-size="sm" style={{ marginLeft: 8 }} onClick={() => onSignIn(lane)}><SignIn size={12} />{CLOUD_COMPUTER_SIGN_IN_LABEL}</button>
+              </div>
+            ) : null}
             {lane.mac && !status ? <CloudMacRowNote mac={lane.mac} now={now} /> : null}
             {actions.length ? (
               <span className="adecd-row-menu">
@@ -844,7 +865,11 @@ function LaneActions({
     <>
       {job ? <CloudLaneJobCard job={job} account={account} variant="panel" /> : null}
       {lane.without ? <CloudLaneWithoutComputerNotice lane={lane.without} account={account} /> : null}
-      {lane.noLane ? <span className="adecd-actions-note">Made before each lane had its own computer. It still counts as one of your plan's computers.</span> : null}
+      {lane.noLane ? (
+        <span className="adecd-actions-note">
+          {lane.machine?.runnerChatId ? "A chat borrowed it. Deleting that chat deletes it too." : "Made before each lane had its own computer."} It still counts as one of your plan&apos;s computers.
+        </span>
+      ) : null}
     </>
   );
 }
@@ -912,7 +937,7 @@ type RowStatus = { state: "starting" | "failed" | "awake"; label: string; title:
 
 function deleteRowStatus(phase: CloudLaneDeletePhase): RowStatus {
   return phase === "checking"
-    ? { state: "starting", label: "Checking work", title: `${BRAND.NAME} checks that its work is on GitHub before it deletes the lane.` }
+    ? { state: "starting", label: "Checking work", title: `${BRAND.NAME} checks first that its work is on GitHub.` }
     : { state: "starting", label: "Deleting", title: null };
 }
 

@@ -1,6 +1,7 @@
 import type { PendingInputRequest } from "./types/chat";
 import { BRAND } from "./brand";
 import { APP_STORE_CONNECT_KEYS_URL } from "./appStoreConnect";
+import { hashEffectString } from "./agentObservation";
 
 /**
  * The connect card: an agent that needs an integration which is not set up
@@ -35,7 +36,7 @@ export const INTEGRATION_CONNECT_METADATA_KEY = "integrationConnectRequest" as c
 /** Which way of connecting the person used. Always asked, so any client can answer. */
 export const CONNECT_METHOD_QUESTION_ID = "connect_method" as const;
 
-export type ConnectMethodId = "oauth" | "api_key" | "token" | "site_token" | "app" | "apple_id" | "p8_key";
+export type ConnectMethodId = "oauth" | "api_key" | "token" | "site_token" | "app" | "apple_id" | "p8_key" | "local_asc";
 
 export type ConnectFieldKind = "secret" | "text" | "url" | "email";
 
@@ -68,14 +69,19 @@ export type ConnectMethod = {
   help?: { label: string; url: string };
   /**
    * A sign-in the card runs itself; no fields.
-   * - `browser` returns to a port on the chat's machine, so the card offers it
-   *   only when that is this computer.
+   * - `browser` returns to a port on the computer whose browser opened it, and
+   *   the desktop app passes the callback on to the chat's machine. In DAEX Web
+   *   it returns to the page's own address.
    * - `device` is a code the person enters on the provider's site; it works
-   *   from any computer.
+   *   from any computer. DAEX Web has no command to start one, so the card
+   *   leaves it out there.
    * - `apple_id` runs 1-click Apple ID sign-in strictly on this local computer's
-   *   brain, mints a team API key, verifies it, and saves it to the vault.
+   *   brain, mints a team API key, verifies it, and saves it to the vault. For a
+   *   chat on another computer it needs `signInAccount` to match (below).
+   * - `local_asc` opts this local computer into reusing its local `asc` login,
+   *   Keychain, and Apple web session via the user-only, this-desktop-only IPC action.
    */
-  signIn?: "browser" | "device" | "apple_id";
+  signIn?: "browser" | "device" | "apple_id" | "local_asc";
 };
 
 /** Whether the card runs this method itself and answers with the method alone. */
@@ -113,7 +119,7 @@ const PROVIDERS: Record<ConnectProviderId, ConnectProviderSpec> = {
     id: "linear",
     label: "Linear",
     savedScope: "project",
-    savedWhere: "Saved for this project, on all your machines.",
+    savedWhere: "Saved for this project, on all your computers.",
     settingsSection: "integrations.linear",
     methods: [
       {
@@ -136,7 +142,7 @@ const PROVIDERS: Record<ConnectProviderId, ConnectProviderSpec> = {
     id: "jira",
     label: "Jira",
     savedScope: "project",
-    savedWhere: "Saved for this project, on all your machines.",
+    savedWhere: "Saved for this project, on all your computers.",
     settingsSection: "integrations.jira",
     methods: [
       {
@@ -184,13 +190,20 @@ const PROVIDERS: Record<ConnectProviderId, ConnectProviderSpec> = {
         ],
         help: { label: "Get a key", url: APP_STORE_CONNECT_KEYS_URL },
       },
+      {
+        id: "local_asc",
+        label: "Use local asc login",
+        hint: "Opt in on this computer so daex asc can use your local asc login, Keychain, and Apple web session (off by default).",
+        fields: [],
+        signIn: "local_asc",
+      },
     ],
   },
   github: {
     id: "github",
     label: "GitHub",
     savedScope: "account",
-    savedWhere: "Saved to your account, on all your machines.",
+    savedWhere: "Saved to your account, on all your computers.",
     settingsSection: "integrations.github",
     methods: [
       {
@@ -245,7 +258,20 @@ export type IntegrationConnectRequestCard = {
   methods?: ConnectMethodId[];
   /** What already works, in a few words (GitHub: "arul · reads only"). */
   current?: string;
+  /**
+   * The account the chat's machine is signed in to, as a mark
+   * (`connectAccountMark`). Set only when that machine reads the account again
+   * before it checks a sign-in, so one that saves to the account can run on any
+   * computer signed in to the same account.
+   */
+  signInAccount?: string;
 };
+
+/** Says whether two computers have the same account, without its id in the chat. */
+export function connectAccountMark(accountUserId: string | null | undefined): string | null {
+  const id = accountUserId?.trim();
+  return id ? hashEffectString(`connect-card:${id}`) : null;
+}
 
 /** What `integration_connect.request` returns. Never a credential. */
 export type IntegrationConnectRequestResult =
@@ -285,6 +311,7 @@ export function readIntegrationConnectRequestCard(
   const provider = record.provider;
   const savedNote = typeof record.savedNote === "string" ? record.savedNote.trim() : "";
   const current = typeof record.current === "string" ? record.current.trim() : "";
+  const signInAccount = typeof record.signInAccount === "string" ? record.signInAccount.trim() : "";
   const methods = Array.isArray(record.methods)
     ? PROVIDERS[provider].methods.map((method) => method.id).filter((id) => (record.methods as unknown[]).includes(id))
     : [];
@@ -294,6 +321,7 @@ export function readIntegrationConnectRequestCard(
     ...(savedNote ? { savedNote } : {}),
     ...(methods.length ? { methods } : {}),
     ...(current ? { current } : {}),
+    ...(signInAccount ? { signInAccount } : {}),
   };
 }
 

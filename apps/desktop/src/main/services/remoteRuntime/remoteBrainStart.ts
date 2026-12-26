@@ -5,6 +5,7 @@ import { sleep } from "../shared/utils";
 import type { SshExecResult } from "./sshTransport";
 import { findInErrorCauses } from "./pairedRuntimeRoutes";
 import { BRAND } from "../../../shared/brand";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 /**
  * Starting a remote machine's ADE brain during a connect.
@@ -55,11 +56,7 @@ const SSH_COMMAND_REFUSED_PATTERN = /\bUnable to (?:exec|start subsystem)\b|\(SS
 
 /** The SSH server refused to run a command (see SSH_COMMAND_REFUSED_PATTERN), here or in a cause. */
 export function isSshCommandRefusedError(error: unknown): boolean {
-  return causeMatches(error, (candidate) => SSH_COMMAND_REFUSED_PATTERN.test(errorText(candidate)));
-}
-
-function errorText(value: unknown): string {
-  return value instanceof Error ? value.message : String(value);
+  return causeMatches(error, (candidate) => SSH_COMMAND_REFUSED_PATTERN.test(errorMessage(candidate)));
 }
 
 /** `test` holds for the error or one of the errors that caused it (`findInErrorCauses`). */
@@ -161,25 +158,15 @@ export async function openRuntimeStartingBrain<T>(args: {
   }
 }
 
-/** Not-running errors from a dial that did not start the brain but a person's connect would have. */
-const brainStartableByUserErrors = new WeakSet<object>();
-
-/** Whether dialing again as `"user"` would start the brain this error says is not running. */
-export function isBrainStartableByUserError(error: unknown): boolean {
-  return typeof error === "object" && error !== null && brainStartableByUserErrors.has(error);
-}
-
 /**
  * The connect error for a machine whose brain is not running, with what a
- * start did. `startableByUser`: this machine's layout lets a person's connect
- * start the brain (and none was tried here).
+ * start did.
  */
 export function remoteBrainNotRunningConnectError(
   display: string,
   detail: string,
   cause: unknown,
   start: RemoteBrainStartOutcome | null,
-  startableByUser: boolean,
 ): RemoteRuntimeConnectError {
   const message = start?.started
     ? `${BRAND.NAME} started its background service (the ${BRAND.NAME} brain) on this machine, but the brain did not accept `
@@ -189,11 +176,9 @@ export function remoteBrainNotRunningConnectError(
         + `${start.output ? `: ${start.output}` : "."} Start it there with \`${display}\`, then press Try again.`
       : `${BRAND.NAME} is installed on this machine, but its background service (the ${BRAND.NAME} brain) is not running. `
         + `Start it there with \`${display}\` (or open the ${BRAND.NAME} app on that machine), then press Try again.`;
-  const error = markExpected(new RemoteRuntimeConnectError({
+  return markExpected(new RemoteRuntimeConnectError({
     kind: "generic",
     message,
     detail: start?.output ? `${detail}\nbrain start: ${start.output}` : detail,
   }, cause), "environment");
-  if (startableByUser && !start) brainStartableByUserErrors.add(error);
-  return error;
 }

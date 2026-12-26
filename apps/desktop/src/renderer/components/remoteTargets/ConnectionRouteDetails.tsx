@@ -23,6 +23,7 @@ const FAILURE_LABELS: Record<
   authentication: "not signed in",
   pairing: "pairing rejected",
   identity: "wrong machine answered",
+  clock_skew: "clocks out of sync",
   superseded: "another route won",
   capability: "unsupported",
   protocol: "version mismatch",

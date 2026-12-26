@@ -100,6 +100,10 @@ class FakeSyncClient {
     projects: ReturnType<FakeSyncClient["project"]>[];
   }) => void>();
 
+  hostUpdating: { targetVersion: string; startedAt: string; phase: "downloading" | "installing" | "restarting" } | null = null;
+  hostGoingAway: { reason: "restart" | "shutdown" | "sleep" | "cloud_rest" | "update" | "unknown"; at: string } | null = null;
+  descriptors: Array<{ action: string; scope: "runtime" | "project"; policy: { viewerAllowed: boolean } }> = [];
+
   getStatus() {
     return this.status;
   }
@@ -108,12 +112,20 @@ class FakeSyncClient {
     return null;
   }
 
-  getHostUpdating(): null {
-    return null;
+  getHostUpdating() {
+    return this.hostUpdating;
   }
 
-  getCommandDescriptors(): [] {
-    return [];
+  getHostGoingAway() {
+    return this.hostGoingAway;
+  }
+
+  getCommandDescriptors() {
+    return this.descriptors;
+  }
+
+  emitStatus(): void {
+    this.statusListeners.forEach((listener) => listener(this.status));
   }
 
   getProjectCatalog = vi.fn(async () => ({
@@ -568,5 +580,121 @@ describe("WebMachineSessionManager", () => {
       expect(client.removeEnvironment).toHaveBeenCalledWith("machine-1");
       expect(manager.getSession("machine-1")).toBeNull();
     });
+  });
+
+  it("reads a cloud computer that announced its rest as asleep at once, and finds it again when the sleep was refused", async () => {
+    vi.useFakeTimers();
+    try {
+      const client = new FakeSyncClient();
+      const manager = new WebMachineSessionManager(client.asClient(), accountClient);
+      manager.replaceEnvironments([environment(1)]);
+      const state = () => manager.getConnectionSnapshot().connections[0]?.state;
+      const rest = () => {
+        client.hostGoingAway = { reason: "cloud_rest", at: new Date().toISOString() };
+        client.status = { ...client.status, state: "disconnected", readiness: "disconnected" };
+        client.emitStatus();
+        client.hostGoingAway = null;
+      };
+      const answer = client.connect.getMockImplementation()!;
+      const dialing = async () => {
+        client.status = { ...client.status, state: "connecting" };
+        client.emitStatus();
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      };
+      await manager.connectEnvironment("machine-1");
+
+      // Refused: the link is open again at the first look.
+      rest();
+      expect(state()).toBe("idle");
+      expect(manager.getClient("machine-1")).toBeNull();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(state()).toBe("connected");
+      expect(client.connect).toHaveBeenCalledTimes(2);
+
+      // Asleep: a few looks that never read as "connecting", no dial for a
+      // read, and none at all after the last look.
+      client.connect.mockImplementation(async () => {
+        await dialing();
+        throw new Error("Host offline");
+      });
+      rest();
+      const seen = new Set<string | undefined>();
+      const stop = manager.subscribe(() => seen.add(state()));
+      await expect(manager.connectEnvironment("machine-1", { activate: false, background: true }))
+        .rejects.toMatchObject({ reason: "asleep" });
+      await vi.advanceTimersByTimeAsync(60 * 60_000);
+      stop();
+      expect([...seen]).toEqual(["idle"]);
+      await expect(manager.connectEnvironment("machine-1", { activate: false, background: true }))
+        .rejects.toMatchObject({ reason: "asleep" });
+      expect(client.connect).toHaveBeenCalledTimes(5);
+
+      // A person's connect during the rest reads as one, and ends the looks.
+      client.connect.mockImplementation(answer);
+      await manager.connectEnvironment("machine-1");
+      rest();
+      client.connect.mockImplementation(async (envId: string) => {
+        await dialing();
+        await answer(envId);
+      });
+      const connecting = manager.connectEnvironment("machine-1");
+      await vi.advanceTimersByTimeAsync(100);
+      expect(state()).toBe("connecting");
+      await vi.advanceTimersByTimeAsync(60 * 60_000);
+      await connecting;
+      expect(state()).toBe("connected");
+      expect(client.connect).toHaveBeenCalledTimes(7);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("propagates host health and capability updates while skipping heartbeat-only lastSeenAt pings", async () => {
+    const client = new FakeSyncClient();
+    const manager = new WebMachineSessionManager(client.asClient(), accountClient);
+    manager.replaceEnvironments([environment(1)]);
+    await manager.connectEnvironment("machine-1");
+    await Promise.resolve();
+
+    let emits = 0;
+    const unsubscribe = manager.subscribe(() => {
+      emits += 1;
+    });
+    // Initial synchronous subscribe callback counts as 1.
+    expect(emits).toBe(1);
+
+    // Heartbeat-only lastSeenAt change must not re-emit.
+    client.status = { ...client.status, lastSeenAt: new Date(Date.now() + 5_000).toISOString() };
+    client.emitStatus();
+    await Promise.resolve();
+    expect(emits).toBe(1);
+
+    // Host update notice mutated on client before emitStatus() MUST emit and surface in connection snapshot.
+    client.hostUpdating = { targetVersion: "1.2.3", startedAt: "2026-07-20T00:00:00.000Z", phase: "installing" };
+    client.emitStatus();
+    await Promise.resolve();
+    expect(emits).toBe(2);
+    expect(manager.getConnectionSnapshot().connections[0]?.hostUpdating).toMatchObject({ targetVersion: "1.2.3" });
+
+    // Same-length descriptor swap adding `machine.updateAndRestart` MUST emit.
+    client.descriptors = [{ action: "lanes.list", scope: "project", policy: { viewerAllowed: true } }];
+    client.emitStatus();
+    await Promise.resolve();
+    expect(emits).toBe(3);
+    expect(manager.getConnectionSnapshot().connections[0]?.capabilities?.remoteUpdate).toBe(false);
+
+    client.descriptors = [{ action: "machine.updateAndRestart", scope: "runtime", policy: { viewerAllowed: false } }];
+    client.emitStatus();
+    await Promise.resolve();
+    expect(emits).toBe(4);
+    expect(manager.getConnectionSnapshot().connections[0]?.capabilities?.remoteUpdate).toBe(true);
+
+    // Non-sleep hostGoingAway MUST emit.
+    client.hostGoingAway = { reason: "restart", at: "2026-07-20T00:00:05.000Z" };
+    client.emitStatus();
+    await Promise.resolve();
+    expect(emits).toBe(5);
+
+    unsubscribe();
   });
 });

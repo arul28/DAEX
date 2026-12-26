@@ -27,7 +27,6 @@ Detail docs:
 | `apps/desktop/src/main/services/lanes/laneCompareBase.ts`, `apps/desktop/src/shared/laneBaseResolution.ts` | The compare base. |
 | `apps/desktop/src/shared/types/conflicts.ts` | Status, overlap, matrix, proposal and simulation types. |
 | `apps/desktop/src/renderer/components/lanes/laneRebaseNeeds.ts` | Per-machine rebase-need scans for Lanes. |
-| `apps/desktop/src/renderer/components/prs/ConflictFilePreview.tsx` | Conflict marker preview. |
 
 ## Gotchas
 

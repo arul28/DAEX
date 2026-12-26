@@ -156,6 +156,8 @@ export const BETA_PENDING_WAIT_MS = 60 * 60 * 1000;
  * wait hours for its beta. beta.yml runs again when that CI finishes. Such a
  * commit comes back as `waitingFor` with `sha: null`; past
  * BETA_PENDING_WAIT_MS (or with no known time) it no longer holds anything.
+ * Nor does one older than a commit whose CI finished: main runs one CI at a
+ * time and skips to the newest merge (ci.yml), so its own run never comes.
  * With `force`, nothing holds and the older green commit comes back as `sha`:
  * the run after that CI finishes would not carry the force, so waiting would
  * drop the person's request. `waitingFor` still names the newer commit then,
@@ -164,13 +166,15 @@ export const BETA_PENDING_WAIT_MS = 60 * 60 * 1000;
 export async function pickCandidate({ commits, stopAt, ciPassOf, now = Date.now(), force = false }) {
   const checked = [];
   let waitingFor = null;
+  let newerFinished = false;
   for (const { sha, time } of commits) {
     // The last beta's commit: nothing older can be new, but a newer commit may still wait for CI.
     if (stopAt && sha === stopAt) return { sha: null, waitingFor, checked };
     const conclusion = await ciPassOf(sha);
     checked.push({ sha, conclusion: conclusion ?? "pending" });
     if (conclusion === "success") return waitingFor && !force ? { sha: null, waitingFor, checked } : { sha, waitingFor, checked };
-    if (!conclusion && !waitingFor && Number.isFinite(time) && now - time < BETA_PENDING_WAIT_MS) waitingFor = sha;
+    if (conclusion) newerFinished = true;
+    if (!conclusion && !newerFinished && !waitingFor && Number.isFinite(time) && now - time < BETA_PENDING_WAIT_MS) waitingFor = sha;
   }
   return { sha: null, waitingFor: null, checked };
 }

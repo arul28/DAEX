@@ -146,9 +146,3 @@ export function getPowerStateService(): PowerStateService {
   }
   return sharedPowerStateService;
 }
-
-/** Test seam: drop the shared instance so a suite can build its own. */
-export function resetPowerStateServiceForTests(): void {
-  sharedPowerStateService?.dispose();
-  sharedPowerStateService = null;
-}

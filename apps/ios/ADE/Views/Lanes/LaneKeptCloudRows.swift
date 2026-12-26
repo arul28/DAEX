@@ -98,14 +98,13 @@ extension LanesTabView {
       laneType: "worktree",
       branchRef: lane.branchName
     ).asLaneSummary()
-    let isDuoSelected = duoLayout.isWide && duoSelectedLaneId == lane.laneId
+    let isDuoSelected = duoLayout.isWide && openLaneId == lane.laneId
     return LaneTreeRow(
       snapshot: LaneListSnapshot(lane: summary, runtime: syncRemoteLaneEmptyRuntime),
       pullRequest: nil,
       isPinned: false,
       isOpen: false,
       transitionNamespace: nil,
-      isSelectedTransitionSource: false,
       computerDeleted: true,
       onContextMenu: { _ in
         AnyView(
@@ -116,7 +115,6 @@ extension LanesTabView {
           }
         )
       },
-      onSelectLane: { _ in },
       onOpen: { openKeptCloudLane(lane) }
     )
     .background {

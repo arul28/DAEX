@@ -8,18 +8,21 @@
 import type { ProjectDetail, ProjectIcon } from "../../../shared/types";
 
 /**
- * The palette's default list is four sections whose ORDER varies (see
+ * The palette's default list is sections whose ORDER varies (see
  * `commandsLeadPaletteResults`). Both the rendered nodes and the flat keyboard
  * index are derived from a single ordered array of these, so there is exactly
  * one place that knows what comes first.
  */
-export type PaletteSectionKey = "suggested" | "chatFind" | "threads" | "commands" | "entities";
+export type PaletteSectionKey = "tabs" | "suggested" | "chatFind" | "threads" | "commands" | "entities";
 
 export type PaletteSection = { key: PaletteSectionKey; count: number };
 
 export type PaletteSectionsInput = {
   /** Rows the optional Jev suggestion group will render above normal results. */
   suggestedCount?: number;
+  tabCount: number;
+  entitiesLead: boolean;
+  searching: boolean;
   /**
    * True when the query looks like a command title, which puts commands ahead
    * of threads. See `commandsLeadPaletteResults`.
@@ -35,38 +38,28 @@ export type PaletteSectionsInput = {
   chatFindOffered: boolean;
 };
 
-/**
- * The ONE statement of palette order.
- *
- * Threads lead by default because the palette is the Work sidebar's search now
- * — with an empty query the thing you most likely came here for is a chat you
- * were just in, not a command. "Find "…" in this chat" leads with them when it
- * is offered: with a chat on screen, the words typed are most likely words in
- * that chat.
- *
- * Typing a command's full title flips the order: the commands lead, and the
- * find row sits directly under them, so Enter on the command you typed runs
- * that command, not find.
- *
- * A section with `count === 0` renders nothing and claims no flat indices, so
- * it is kept in the array rather than dropped: presence never shifts an index,
- * and callers can key off a section without checking whether it exists.
- */
+/** Both the visible rows and keyboard navigation walk this order. */
 export function buildPaletteSections({
   suggestedCount = 0,
+  tabCount, entitiesLead, searching,
   commandsLead,
   threadCount,
   commandCount,
   entityCount,
   chatFindOffered,
 }: PaletteSectionsInput): PaletteSection[] {
+  const tabs: PaletteSection = { key: "tabs", count: tabCount };
   const chatFind: PaletteSection = { key: "chatFind", count: chatFindOffered ? 1 : 0 };
   const threads: PaletteSection = { key: "threads", count: threadCount };
   const commands: PaletteSection = { key: "commands", count: commandCount };
   const entities: PaletteSection = { key: "entities", count: entityCount };
   const ordered = commandsLead
-    ? [commands, chatFind, threads, entities]
-    : [chatFind, threads, commands, entities];
+    ? [commands, tabs, chatFind, threads, entities]
+    : entitiesLead
+      ? [tabs, entities, threads, chatFind, commands]
+      : searching
+        ? [tabs, chatFind, threads, entities, commands]
+        : [tabs, threads, commands];
   return suggestedCount > 0
     ? [{ key: "suggested", count: suggestedCount }, ...ordered]
     : ordered;
@@ -268,35 +261,4 @@ export function rememberProjectIcon(rootPath: string, icon: ProjectIcon): void {
     if (typeof oldestKey !== "string") break;
     PROJECT_ICON_CACHE.delete(oldestKey);
   }
-}
-
-/**
- * Where the keyboard index lands when the Jev "Suggested" rows above the
- * normal results change. The index is flat, so rows added or removed above
- * the cursor shift it to keep the same normal row selected.
- */
-export function shiftSelectedIndexForSuggestions({
-  current,
-  previous,
-  query,
-  context,
-  nextCount,
-  normalCount,
-}: {
-  current: number;
-  previous: { query: string; context: string; commandIds: readonly string[] } | null;
-  query: string;
-  context: string;
-  nextCount: number;
-  /** Rows of normal results, which the suggested rows sit in front of. */
-  normalCount: number;
-}): number {
-  const previousCount = previous?.commandIds.length ?? 0;
-  const baseIndex =
-    previous &&
-    (previous.query !== query || previous.context !== context) &&
-    current >= previousCount
-      ? current - previousCount
-      : current;
-  return baseIndex < normalCount ? baseIndex + nextCount : baseIndex;
 }

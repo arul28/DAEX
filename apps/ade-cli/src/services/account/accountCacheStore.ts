@@ -128,6 +128,8 @@ export type AccountCacheUploadResult<TRemote> = {
    * (an older relay), absent when no batch landed to tell.
    */
   checkedConflicts?: boolean;
+  /** The store changed cached rows itself: a write joined with another machine's. */
+  rowsChanged?: boolean;
   /** A request failed partway, for a reason not one item's. The rest stays queued. */
   error?: unknown;
 };
@@ -273,6 +275,8 @@ export type AccountCacheStoreConfig<
   hasRelay(): boolean;
   /** Which relay this is (its address), so what was learned about one is not applied to another. */
   relayId?: () => string | null;
+  /** This write joins a newer row in `upload` instead of losing to it, so the stale check leaves it alone. */
+  joinsNewerRow?: (entry: TPending) => boolean;
   /** One queue entry per key: which existing entries a new write supersedes. */
   pendingMatches(existing: TPending, write: Omit<TPending, "seq">): boolean;
   /**
@@ -295,7 +299,7 @@ export type AccountCacheStoreConfig<
   /** Cache key for a pulled row. */
   remoteKey(row: TRemote): string;
   /** Decode one persisted row; invalid entries are ignored instead of cast. */
-  decodeRow(value: unknown): TRow | null;
+  decodeRow(value: unknown, key: string): TRow | null;
   /** Decode one persisted pending write; invalid entries are ignored instead of cast. */
   decodePending(value: unknown): TPending | null;
   /**
@@ -311,7 +315,7 @@ export type AccountCacheStoreConfig<
    * replays them with a fresh Worker timestamp and last-writer-wins over a
    * newer remote edit.
    */
-  upload(pending: TPending[]): Promise<AccountCacheUploadResult<TRemote> | null>;
+  upload(pending: TPending[], abandoned: () => boolean): Promise<AccountCacheUploadResult<TRemote> | null>;
   pull(cursor: string | null): Promise<
     { rows: TRemote[]; cursor: string | null; truncated: boolean } | null
   >;
@@ -345,6 +349,8 @@ export type AccountCacheStore<
   TPending extends AccountCachePending,
 > = {
   readCache(): AccountCacheFile<TRow, TPending>;
+  /** Writes what `readCache()` holds to disk, after a change in place. */
+  persist(): boolean;
   /** Apply a local mutation only while its owner and cache generation remain current. */
   mutate(
     mutator: (
@@ -590,7 +596,7 @@ export function createAccountCacheStore<
     const rows: Record<string, TRow> = {};
     if (isRecord(loadedRows)) {
       for (const [key, value] of Object.entries(loadedRows)) {
-        const decoded = config.decodeRow(value);
+        const decoded = config.decodeRow(value, key);
         if (decoded) rows[key] = decoded;
         else logCorruptEntry("row");
       }
@@ -895,10 +901,11 @@ export function createAccountCacheStore<
     // A write that waited (offline, a backoff, a stuck queue) may be older
     // than rows other machines wrote meanwhile. Until the relay is known to
     // refuse those itself, read what changed since and drop what is replaced.
-    if (!relayChecksConflicts(current) && due.some((entry) => isOldWrite(entry, nowMs))) {
+    const checkable = due.filter((entry) => !config.joinsNewerRow?.(entry));
+    if (!relayChecksConflicts(current) && checkable.some((entry) => isOldWrite(entry, nowMs))) {
       let checked: { superseded: Array<{ seq: number; current: TRemote }> } | "unavailable" | "abandoned";
       try {
-        checked = await findSupersededWrites(due, abandoned);
+        checked = await findSupersededWrites(checkable, abandoned);
       } catch (error) {
         noteError(error);
         lastError = describeSyncFailure(error, "pull");
@@ -921,7 +928,7 @@ export function createAccountCacheStore<
     if (due.length) {
       let result: AccountCacheUploadResult<TRemote> | null = null;
       try {
-        result = await config.upload(due);
+        result = await config.upload(due, abandoned);
         // `null` means there was no token to ask with. The queue stays.
         if (result === null) return "unavailable";
       } catch (error) {
@@ -931,7 +938,7 @@ export function createAccountCacheStore<
       }
       if (abandoned()) return "unavailable";
       if (result) {
-        appliedRemoteRows = applyUploadResult(due, result) || appliedRemoteRows;
+        appliedRemoteRows = applyUploadResult(due, result) || result.rowsChanged === true || appliedRemoteRows;
         // Persist immediately so a later pull failure cannot resurrect a PUT
         // the Worker already accepted.
         if (!persist()) return "failed";
@@ -966,7 +973,10 @@ export function createAccountCacheStore<
         // receiving everything else (a stuck queue once cost a machine eight
         // days of the account's changes). A pull skips keys still queued, so
         // it cannot revert them.
-        if (relayUnhealthy(uploadFailure)) return "failed";
+        if (relayUnhealthy(uploadFailure)) {
+          if (appliedRemoteRows) notifyRemoteRowsApplied();
+          return "failed";
+        }
       }
     }
     if (appliedRemoteRows) notifyRemoteRowsApplied();
@@ -1273,6 +1283,7 @@ export function createAccountCacheStore<
 
   const store: AccountCacheStore<TRow, TPending> = {
     readCache,
+    persist,
     mutate,
     cachePath,
 

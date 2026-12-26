@@ -1,7 +1,12 @@
 import { accountRepoScopeKey } from "./accountSettingsScope";
 import type { AccountProjectCopy, AccountProjectId, AccountProjectView } from "./accountProject";
+import { isDaexHostedRemote } from "./codeHost";
 import { normalizeGitRemoteIdentity, pickLiveCheckout } from "./crossMachineHandoff";
-import { THIS_MACHINE_ID, THIS_MACHINE_NAME } from "./machineIdentity";
+import { isLinkedWorktree, type LinkedWorktreeFlags } from "./linkedWorktree";
+import { folderMayBeThere, folderPresenceOf, type FolderPresence } from "./projectFolderState";
+import { THIS_MACHINE_ID, THIS_MACHINE_NAME, UNNAMED_MACHINE_NAME } from "./machineIdentity";
+import type { ContainmentPlatform } from "./pathCase";
+import { normalizePathForComparison } from "./pathNormalize";
 import { remoteProjectBindingKey } from "./projectIdentity";
 import type { OpenProjectBinding, RecentProjectSummary } from "./types/core";
 import type { RemoteRuntimeConnectionStatus, RemoteRuntimeProjectRecord } from "./types/remoteRuntime";
@@ -25,13 +30,13 @@ export type RepositoryTabId = AccountProjectId | ThisComputerOnlyTabId;
 
 export type RepositoryTab =
   | {
-      /** A GitHub repository on the account (`AccountProject`). */
+      /** A repository on the account (`AccountProjectView`): on GitHub, or hosted by DAEX. */
       kind: "account";
       id: AccountProjectId;
       /** The repository's name on the account, never a machine name. */
       displayName: string;
       iconDataUrl: string | null;
-      /** Lowercase GitHub host: `github.com` or a GitHub Enterprise host. */
+      /** Lowercase: `github.com`, a GitHub Enterprise host, or `daex` (its Git host before the account list is read). */
       host: string;
       /** Every address of the project (`repo:<host>/<owner>/<name>`), the current one first. */
       repoKeys: readonly string[];
@@ -52,8 +57,12 @@ export type RepositoryTab =
  */
 export type MachineAddress = OpenProjectBinding;
 
-/** One copy of the tab's repository, joined from the account copy list and the live connections. */
-export type RepositoryCopy = {
+/**
+ * One copy of the tab's repository, joined from the account copy list and the
+ * live connections. Its `FolderPresence` is what the folder's own computer last
+ * said of it; absent when nothing did.
+ */
+export type RepositoryCopy = FolderPresence & {
   /** The tab this copy belongs to. */
   projectId: RepositoryTabId;
   /** The account machine key. Null for this computer until its identity is read, and for an SSH target with no key. */
@@ -97,7 +106,7 @@ export type StartOnChoice =
       kind: "copy";
       copy: RepositoryCopy;
       why: "this-computer" | "last-used" | "other" | "unavailable";
-      /** False for a copy that cannot take work now (offline, or its machine does not list the folder): the picker shows it disabled. */
+      /** False for a copy that cannot take work now (offline, its drive is not plugged in, or its machine does not list the folder): the picker shows it disabled. */
       available: boolean;
     }
   | { kind: "clone"; machineKey: string | null; machineId: string; machineName: string; available: true }
@@ -132,9 +141,13 @@ export function thisComputerOnlyTab(folder: { rootPath: string; displayName: str
   };
 }
 
-/** ADE Cloud sets up github.com repositories only (`cloudLaneLaunchStartRefusal`). */
+/**
+ * ADE Cloud sets up github.com repositories and the ones DAEX hosts
+ * (`cloudLaneLaunchStartRefusal`). The current address decides: a project that
+ * moved to another host keeps its DAEX address only as an old one.
+ */
 export function repositoryTabCanUseAdeCloud(tab: RepositoryTab): boolean {
-  return tab.kind === "account" && tab.host === "github.com";
+  return tab.kind === "account" && (tab.host === "github.com" || isDaexHostedRemote(tab.repoKeys[0]));
 }
 
 // ── Addresses ───────────────────────────────────────────────────────────────
@@ -144,9 +157,18 @@ type AddressableCopy = Pick<
   "projectId" | "isThisMachine" | "rootPath" | "displayName" | "checkoutId" | "gitOriginUrl"
 >;
 
+/**
+ * One folder as two writers spelled it: a registry, the account's copy list,
+ * a recents row. `platform` is that computer's, when it is this one; another
+ * computer's folders fold case only in a Windows shape.
+ */
+function samePath(left: string, right: string, platform?: ContainmentPlatform): boolean {
+  return left === right || normalizePathForComparison(left, platform) === normalizePathForComparison(right, platform);
+}
+
 /** A row at the copy's folder whose origin does not name another repository. */
 function isSameRepositoryAtPath(project: RemoteRuntimeProjectRecord, copy: AddressableCopy): boolean {
-  if (project.rootPath !== copy.rootPath) return false;
+  if (!samePath(project.rootPath, copy.rootPath)) return false;
   const rowOrigin = normalizeGitRemoteIdentity(project.gitOriginUrl);
   const copyOrigin = normalizeGitRemoteIdentity(copy.gitOriginUrl);
   return !rowOrigin || !copyOrigin || rowOrigin === copyOrigin;
@@ -178,7 +200,7 @@ export function copyAddress(
     ?? pickLiveCheckout(projects.filter((project) =>
       project.accountProjectId != null
       && project.accountProjectId === copy.projectId
-      && project.rootPath === copy.rootPath))
+      && samePath(project.rootPath, copy.rootPath)))
     ?? pickLiveCheckout(projects.filter((project) => isSameRepositoryAtPath(project, copy)));
   // A folder the machine reports as gone has nothing to work in.
   if (!row || row.exists === false) return null;
@@ -206,15 +228,28 @@ export type RepositoryCopyInputs = {
   connections: readonly RemoteRuntimeConnectionStatus[];
   /**
    * This computer, or null in the hosted web client (it has no computer of its
-   * own). `localProjects` are this computer's recents.
+   * own). `localProjects` are this computer's recents; `pathPlatform` says how
+   * its folders compare.
    */
-  thisMachine: { machineKey: string | null; localProjects: readonly RecentProjectSummary[] } | null;
+  thisMachine: {
+    machineKey: string | null;
+    localProjects: readonly RecentProjectSummary[];
+    pathPlatform?: ContainmentPlatform;
+  } | null;
   /** Machine names by account machine key, for machines with no saved connection. */
   machineNames?: Readonly<Record<string, string>>;
   /** A lane's own ADE Cloud computer (`adeCloudLaneComputerForMachine`). */
   isAdeCloudMachine?: (machine: { hostname: string | null; machineKey: string | null }) => boolean;
   /** What an ADE Cloud computer shows ("ADE Cloud"), never its instance id; null for any other machine. */
   adeCloudMachineLabel?: (machine: { hostname: string | null; machineKey: string | null }) => string | null;
+};
+
+export type RepositoryCopyOptions = {
+  /**
+   * Keep the Git worktree a project's CTO lives in. It is no copy, so only a
+   * caller that looks for the CTO's folder (`pickCtoCheckout`) asks for it.
+   */
+  withCtoWorktree?: boolean;
 };
 
 /** A connection's account machine key: the paired machine's key, or the target id for an SSH target. */
@@ -226,7 +261,8 @@ function machineName(connection: RemoteRuntimeConnectionStatus): string {
   return connection.target.name?.trim() || connection.target.hostname || connection.target.id;
 }
 
-function lastOpenedMs(value: string | number | null | undefined): number | null {
+/** A folder's `lastOpenedAt` as a number: this computer's recents hold an ISO time, another's registry epoch ms. */
+export function lastOpenedMs(value: string | number | null | undefined): number | null {
   if (typeof value === "number") return Number.isFinite(value) && value > 0 ? value : null;
   if (typeof value !== "string" || !value) return null;
   const parsed = Date.parse(value);
@@ -253,6 +289,13 @@ function isUsableRemoteRow(row: RemoteRuntimeProjectRecord): boolean {
   return row.exists !== false && row.registrationSource !== "test";
 }
 
+/** What the folder's own computer says of a copy: whether it is there, and whether it holds the CTO. */
+function addFolderFacts(copy: RepositoryCopy, row: (FolderPresence & { holdsCto?: boolean }) | null | undefined): void {
+  if (!row) return;
+  Object.assign(copy, folderPresenceOf(row));
+  if (row.holdsCto) copy.holdsCto = true;
+}
+
 /**
  * Every copy of the tab's repository. Account copies (with their main flag)
  * come first; copies the live sources know but the account does not (no
@@ -263,11 +306,15 @@ function isUsableRemoteRow(row: RemoteRuntimeProjectRecord): boolean {
 export function buildRepositoryCopies(
   tab: RepositoryTab | null,
   inputs: RepositoryCopyInputs,
+  options: RepositoryCopyOptions = {},
 ): RepositoryCopy[] {
   if (!tab) return [];
   const thisMachine = inputs.thisMachine;
   const thisKey = thisMachine?.machineKey?.trim() || null;
+  const thisPlatform = thisMachine?.pathPlatform;
   const isCloud = inputs.isAdeCloudMachine ?? (() => false);
+  const isNoCopy = (row: LinkedWorktreeFlags & { holdsCto?: boolean }): boolean =>
+    isLinkedWorktree(row) && !(options.withCtoWorktree && row.holdsCto === true);
   const connectionByKey = new Map<string, RemoteRuntimeConnectionStatus>();
   for (const connection of inputs.connections) {
     connectionByKey.set(connectionMachineKey(connection), connection);
@@ -277,7 +324,7 @@ export function buildRepositoryCopies(
   const copies: RepositoryCopy[] = [];
   const has = (machineId: string, rootPath: string, checkoutId: string | null) =>
     copies.find((copy) => copy.machineId === machineId
-      && (copy.rootPath === rootPath || (checkoutId != null && copy.checkoutId === checkoutId)));
+      && (samePath(copy.rootPath, rootPath, copy.isThisMachine ? thisPlatform : undefined) || (checkoutId != null && copy.checkoutId === checkoutId)));
 
   const localCopy = (fields: {
     rootPath: string;
@@ -328,7 +375,7 @@ export function buildRepositoryCopies(
         : inputs.adeCloudMachineLabel?.({ hostname: null, machineKey: fields.machineKey }))
         ?? (connection
           ? machineName(connection)
-          : inputs.machineNames?.[fields.machineKey]?.trim() || "Another computer"),
+          : inputs.machineNames?.[fields.machineKey]?.trim() || UNNAMED_MACHINE_NAME),
       isThisMachine: false,
       isMain: fields.isMain,
       online: connection?.state === "connected",
@@ -347,12 +394,15 @@ export function buildRepositoryCopies(
   };
 
   // 1. The account's copies. A copy whose machine is this computer is local;
-  //    on the web there is no this computer, so it is "another computer".
+  //    on the web there is no this computer, so it is "another computer". A
+  //    computer with an older DAEX still publishes its Git worktrees: a folder
+  //    a live source knows as one is no copy.
   if (tab.kind === "account") {
     for (const entry of inputs.accountCopies ?? []) {
       if (entry.projectId !== tab.id) continue;
       if (thisMachine && thisKey && entry.machineKey === thisKey) {
-        const recent = thisMachine.localProjects.find((project) => project.kind !== "remote" && project.rootPath === entry.rootPath);
+        const recent = thisMachine.localProjects.find((project) => project.kind !== "remote" && samePath(project.rootPath, entry.rootPath, thisPlatform));
+        if (recent && isNoCopy(recent)) continue;
         if (has(THIS_MACHINE_ID, entry.rootPath, entry.checkoutId)) continue;
         const copy = localCopy({
           rootPath: entry.rootPath,
@@ -365,13 +415,14 @@ export function buildRepositoryCopies(
         // The account still lists a folder this computer reports as gone: the
         // copy stays in the list, but nothing can start or read there.
         if (recent?.exists === false) copy.address = null;
-        if (recent?.holdsCto) copy.holdsCto = true;
+        addFolderFacts(copy, recent);
         copies.push(copy);
         continue;
       }
       const connection = connectionByKey.get(entry.machineKey) ?? null;
       const row = connection?.projects?.find((project) => project.projectId === entry.checkoutId)
-        ?? connection?.projects?.find((project) => project.rootPath === entry.rootPath);
+        ?? connection?.projects?.find((project) => samePath(project.rootPath, entry.rootPath));
+      if (row && isNoCopy(row)) continue;
       const copy = remoteCopy(connection, {
         machineKey: entry.machineKey,
         rootPath: entry.rootPath,
@@ -382,7 +433,7 @@ export function buildRepositoryCopies(
         lastSeenAt: entry.lastSeenAt,
       });
       if (has(copy.machineId, copy.rootPath, copy.checkoutId)) continue;
-      if (row?.holdsCto) copy.holdsCto = true;
+      addFolderFacts(copy, row);
       copies.push(copy);
     }
   }
@@ -392,8 +443,8 @@ export function buildRepositoryCopies(
     const live = thisMachine.localProjects.filter((project) =>
       project.kind !== "remote"
       && project.exists !== false
-      && !project.worktreeOf
-      && (tab.kind === "this_computer_only" ? project.rootPath === tab.rootPath : rowBelongsToTab(tab, project)));
+      && !isNoCopy(project)
+      && (tab.kind === "this_computer_only" ? samePath(project.rootPath, tab.rootPath, thisPlatform) : rowBelongsToTab(tab, project)));
     for (const project of live) {
       if (has(THIS_MACHINE_ID, project.rootPath, null)) continue;
       copies.push(localCopy({
@@ -404,7 +455,7 @@ export function buildRepositoryCopies(
         isMain: project.isMain === true,
         lastSeenAt: lastOpenedMs(project.lastOpenedAt),
       }));
-      if (project.holdsCto) copies[copies.length - 1]!.holdsCto = true;
+      addFolderFacts(copies[copies.length - 1]!, project);
     }
   }
 
@@ -416,7 +467,7 @@ export function buildRepositoryCopies(
     for (const connection of inputs.connections) {
       if (connection.state !== "connected" && inputs.accountCopies != null) continue;
       for (const row of connection.projects ?? []) {
-        if (!isUsableRemoteRow(row) || !rowBelongsToTab(tab, row)) continue;
+        if (!isUsableRemoteRow(row) || isNoCopy(row) || !rowBelongsToTab(tab, row)) continue;
         if (has(connection.target.id, row.rootPath, row.projectId)) continue;
         copies.push(remoteCopy(connection, {
           machineKey: connectionMachineKey(connection),
@@ -427,7 +478,7 @@ export function buildRepositoryCopies(
           isMain: row.isMain === true,
           lastSeenAt: lastOpenedMs(row.lastOpenedAt),
         }));
-        if (row.holdsCto) copies[copies.length - 1]!.holdsCto = true;
+        addFolderFacts(copies[copies.length - 1]!, row);
       }
     }
   }
@@ -448,7 +499,7 @@ export function buildRepositoryCopies(
       }
       continue;
     }
-    const best = pickLiveCheckout(list.map((copy) => ({ copy, lastOpenedAt: copy.lastSeenAt })));
+    const best = pickLiveCheckout(list.map((copy) => ({ copy, lastOpenedAt: copy.lastSeenAt, ...folderPresenceOf(copy) })));
     if (best) best.copy.isMain = true;
   }
   return copies;
@@ -488,19 +539,6 @@ export function computerCountLabel(count: number): string {
   return `${count} ${count === 1 ? "computer" : "computers"}`;
 }
 
-/**
- * The chip's spoken label: "On 3 computers, reachable now" only when every one
- * is, else how many are ("On 3 computers, 2 reachable now"), or "none".
- */
-export function computerReachLabel(computers: Pick<CopyComputers, "count" | "reachableCount">): string {
-  const reach = computers.reachableCount >= computers.count
-    ? "reachable now"
-    : computers.reachableCount > 0
-      ? `${computers.reachableCount} reachable now`
-      : "none reachable now";
-  return `On ${computerCountLabel(computers.count)}, ${reach}`;
-}
-
 function folderName(rootPath: string): string {
   const trimmed = rootPath.replace(/[\\/]+$/, "");
   const index = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
@@ -536,8 +574,13 @@ export function startOnMachines(inputs: Pick<RepositoryCopyInputs, "connections"
 
 // ── Ordering helpers ────────────────────────────────────────────────────────
 
-/** Main copies first, then the newest, then by machine name, so ties never flip between renders. */
+/**
+ * Copies whose folder may be there first (as `pickLiveCheckout`), then main
+ * copies, then the newest, then by machine name, so ties never flip between renders.
+ */
 function compareCopies(a: RepositoryCopy, b: RepositoryCopy): number {
+  const aMayBeThere = folderMayBeThere(a);
+  if (aMayBeThere !== folderMayBeThere(b)) return aMayBeThere ? -1 : 1;
   if (a.isMain !== b.isMain) return a.isMain ? -1 : 1;
   const seen = (b.lastSeenAt ?? 0) - (a.lastSeenAt ?? 0);
   if (seen !== 0) return seen;
@@ -612,9 +655,9 @@ export type StartOnInputs = {
  * 2. this computer's online copy (desktop only; its main copy);
  * 3. other online copies (main copies first);
  * 4. online computers with no copy ("clone first"); not for a this-computer-only project;
- * 5. ADE Cloud, for a github.com project;
- * 6. offline copies (and copies whose machine does not list the folder),
- *    listed but not available.
+ * 5. ADE Cloud, for a github.com or DAEX-hosted project;
+ * 6. offline copies (and copies whose drive is not plugged in, or whose
+ *    machine does not list the folder), listed but not available.
  *
  * A lane's own ADE Cloud computer is never offered, with or without a copy:
  * it is not a place for new work, and it never counts as a machine that lacks
@@ -630,7 +673,7 @@ export function resolveStartOn(tab: RepositoryTab | null, inputs: StartOnInputs)
     listed.add(copy);
     choices.push({ kind: "copy", copy, why, available: true });
   };
-  const online = copies.filter(isRoutable).sort(compareCopies);
+  const online = copies.filter((copy): copy is RepositoryCopy & { address: MachineAddress } => isRoutable(copy) && folderMayBeThere(copy)).sort(compareCopies);
 
   const lastUsed = inputs.lastUsedMachineKey?.trim();
   if (lastUsed) {

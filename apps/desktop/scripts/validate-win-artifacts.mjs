@@ -48,6 +48,7 @@ const isLocalWindowsTestBuild =
 // assertions keep this file's "[validate-win-artifacts]" prefix.
 const {
   assertAsarEmbedsNoRuntimeFetchedToolPayload,
+  assertAsarHasNoDevHarnessCode,
   assertBundledAgentSkills,
   assertNoRuntimeFetchedToolPackages,
   assertPackagedTreeSizeBudget,
@@ -222,6 +223,7 @@ function validatePreflight() {
   requireFile("build/icon.ico", "Windows app icon");
   requireFile("scripts/ade-cli-windows-wrapper.cmd", "Windows ADE CLI wrapper");
   requireFile("scripts/ade-cli-install-path.cmd", "Windows ADE CLI PATH installer");
+  requireFile("scripts/windows-cli-launcher-install.ps1", "Windows CLI launcher install script");
   requireFile("scripts/windows-install-setup.ps1", "Windows install setup script");
   requireFile("scripts/windows-uninstall-cleanup.ps1", "Windows uninstall cleanup script");
   requireFile("scripts/windows-firewall-rules.ps1", "Windows firewall rule script");
@@ -541,6 +543,7 @@ async function validatePackageHygiene(resourcesPath) {
     labelSuffix: " package",
   });
   await assertAsarEmbedsNoRuntimeFetchedToolPayload(appAsarPath);
+  await assertAsarHasNoDevHarnessCode([appAsarPath]);
   await assertPathMissing(path.join(unpackedPath, "vendor", "crsqlite", "darwin-arm64"), "macOS arm64 cr-sqlite payload in Windows package");
   await assertPathMissing(path.join(unpackedPath, "vendor", "crsqlite", "darwin-x64"), "macOS x64 cr-sqlite payload in Windows package");
   await assertPathMissing(path.join(unpackedPath, "vendor", "crsqlite", "linux-arm64"), "Linux arm64 cr-sqlite payload in Windows package");
@@ -572,6 +575,7 @@ async function validatePackagedRuntime(appDir) {
   const unpackedPath = path.join(resourcesPath, "app.asar.unpacked");
   const adeCliBinPath = path.join(resourcesPath, "ade-cli", "bin", "ade.cmd");
   const adeCliInstallerPath = path.join(resourcesPath, "ade-cli", "install-path.cmd");
+  const cliLauncherInstallerPath = path.join(resourcesPath, "ade-cli", "windows-cli-launcher-install.ps1");
   const uninstallCleanupPath = path.join(resourcesPath, "ade-cli", "windows-uninstall-cleanup.ps1");
   const bundledAgentSkillsRoot = path.join(resourcesPath, "agent-skills");
   // `ade triage` hands this file to a coding agent as its instructions, and
@@ -595,6 +599,7 @@ async function validatePackagedRuntime(appDir) {
   await assertPathExists(appExe, "packaged Windows app executable");
   await assertPathExists(appAsarPath, "app.asar payload");
   await assertPathExists(unpackedPath, "app.asar.unpacked runtime payload");
+  await assertPathExists(cliLauncherInstallerPath, "packaged Windows CLI launcher install script");
   await assertPathExists(uninstallCleanupPath, "packaged Windows uninstall cleanup script");
   for (const resource of bundledAdeCliFiles) {
     await assertPathExists(
@@ -644,11 +649,8 @@ async function validatePackagedRuntime(appDir) {
     console.warn("[validate-win-artifacts] Local test build without the music player host (ADE_SKIP_MUSIC_HOST_BUILD=1).");
   } else {
     await assertPathExists(musicHostExePath, "packaged Windows music player host");
-    // Apple Music's page and Spotify's, which the host loads with --page.
-    for (const page of ["page", "page-spotify"]) {
-      for (const pageFile of ["index.html", "player.js"]) {
-        await assertPathExists(path.join(path.dirname(musicHostExePath), page, pageFile), `packaged Windows music player ${page}/${pageFile}`);
-      }
+    for (const pageFile of ["index.html", "player.js"]) {
+      await assertPathExists(path.join(path.dirname(musicHostExePath), "page", pageFile), `packaged Windows music player page/${pageFile}`);
     }
   }
   await assertNoBundledRemoteRuntime(resourcesPath);
@@ -831,6 +833,26 @@ async function validatePackagedRuntime(appDir) {
     await assertPathExists(path.join(installRoot, "bin", "daex"), "installed Git Bash daex command");
     if (await cliVersion(installedDaexPath) !== bundledAdeVersion) {
       fail("Installed daex.cmd does not run the same CLI as the bundled ade.cmd");
+    }
+
+    // When the build ships `ade-cli-launcher.exe`, install-path.cmd puts the
+    // native `ade.exe` / `daex.exe` + `.launch` beside the `.cmd` fallbacks so
+    // PATHEXT resolves `.EXE` first in PowerShell and cmd.
+    if (fs.existsSync(cliLauncherExePath)) {
+      const installedAdeExe = path.join(installRoot, "bin", "ade.exe");
+      const installedDaexExe = path.join(installRoot, "bin", "daex.exe");
+      await assertPathExists(installedAdeExe, "installed native ade.exe launcher");
+      await assertPathExists(path.join(installRoot, "bin", "ade.launch"), "installed ade.launch sidecar");
+      await assertPathExists(installedDaexExe, "installed native daex.exe launcher");
+      await assertPathExists(path.join(installRoot, "bin", "daex.launch"), "installed daex.launch sidecar");
+      if (await cliVersion(installedDaexExe) !== bundledAdeVersion) {
+        fail("Installed daex.exe does not run the same CLI as the bundled ade.cmd");
+      }
+      const installedExeHelp = await runCommand(installedAdeExe, ["--help"], {
+        cwd: resourcesPath,
+        env: { ...process.env },
+      });
+      assertAdeCliHelp(installedExeHelp.stdout, "Installed native ade.exe launcher");
     }
 
     // Git Bash runs only an extensionless `ade`, and only with LF line ends;

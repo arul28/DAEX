@@ -29,9 +29,9 @@ const SELF_UPDATE_ENV: Readonly<Record<string, Readonly<Record<string, string>>>
   // sets `general.enableAutoUpdate: false` (qwenSkillDefaults.ts).
   qwen: { QWEN_CODE_SKIP_UPDATE_CHECK_ONCE: "true" },
   pi: { PI_SKIP_VERSION_CHECK: "1" },
-  // The agy TUI's background updater stops on exactly "true" ("1" is ignored,
-  // 1.5.6 and 1.5.19); left running, it replaces the running binary in its own
-  // folder. `agy acp` never starts the updater.
+  // The agy TUI's background updater stops on "true". Before 1.6.2 any other
+  // value ("1") is ignored, so keep "true" for the previous pin. Left running,
+  // it replaces the running binary in its own folder. `agy acp` never starts it.
   antigravity: { AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
 };
 
@@ -94,10 +94,11 @@ export const CODEX_NO_UPDATE_CHECK_ARGS: readonly string[] = ["-c", "check_for_u
  * builds ignore the key). ADE only reads the installed inventory through
  * `plugin/list`, which this leaves unchanged.
  *
- * `codex features list` reports `plugin_discovery_prefetch` as removed in
- * both 0.169.0 and 0.172.0: they accept the key (even with `--strict-config`)
- * and ignore it, so on those builds the flag does nothing. It stays because
- * it is harmless there and still applies to an older Codex.
+ * `codex features list` reports `plugin_discovery_prefetch` as removed since
+ * 0.169.0: Codex, up to 0.180.0, accepts the key (even with `--strict-config`)
+ * and ignores it, so there the flag does nothing. It stays because it still
+ * applies to an older Codex. Since 0.178.0 an app-server exits on a `-c` key it
+ * does not know, so the flag must go once Codex drops the key: check on a bump.
  */
 export const CODEX_APP_SERVER_STARTUP_ARGS: readonly string[] = [
   ...CODEX_NO_UPDATE_CHECK_ARGS,

@@ -9,7 +9,7 @@
 import { Buffer } from "node:buffer";
 import { Worker } from "node:worker_threads";
 import { codedError } from "../../../shared/codedError";
-import { CRSQL_EXPORT_VERSION_GROUP_TOO_LARGE_CODE } from "../../../shared/types/sync";
+import { CRSQL_EXPORT_VERSION_GROUP_TOO_LARGE_CODE, type SyncScalar } from "../../../shared/types/sync";
 import type { Logger } from "../logging/logger";
 
 export const LOCAL_CRR_CHANGE_SUPPRESSIONS_TABLE = "local_crr_change_suppressions";
@@ -19,6 +19,23 @@ export type ExportChangesOptions = {
   throughDbVersion?: number;
   excludeTables?: readonly string[];
   rejectOversizedVersionGroup?: boolean;
+  versionGroupPage?: VersionGroupPage;
+};
+
+/**
+ * Read one db_version group a page at a time instead of a range of whole
+ * groups: about `maxRows` changes of the first group in the range that has any
+ * to export, or with `after`, the changes of that group after that row. An
+ * empty result means the range, or the group, holds no more.
+ *
+ * The group is read in (table, primary key) order and a page never ends inside
+ * a row: a receiver that has only a row's delete marker removes the row. The
+ * position is a row, not a count: between two reads a newer write can move
+ * changes to a later version, and a count would then skip others.
+ */
+export type VersionGroupPage = {
+  maxRows: number;
+  after?: { dbVersion: number; table: string; pk: SyncScalar };
 };
 
 export type ExportedChangeRow = {
@@ -33,7 +50,7 @@ export type ExportedChangeRow = {
   seq: number;
 };
 
-export type ExportPlanQuery = { sql: string; params: Array<string | number> };
+export type ExportPlanQuery = { sql: string; params: Array<string | number | Uint8Array> };
 /** Yielded once, after the suppression read: the driver opens its read snapshot here. */
 export const EXPORT_PLAN_BEGIN_SNAPSHOT = Symbol("export-plan-begin-snapshot");
 
@@ -79,7 +96,7 @@ export function* exportChangesPlan(
   const rangeParams = throughDbVersion != null
     ? [version, throughDbVersion, ...excludedTables]
     : [version, ...excludedTables];
-  const selectSql = `select [table] as table_name,
+  const selectFromSql = `select [table] as table_name,
                 pk,
                 cid,
                 val,
@@ -88,7 +105,8 @@ export function* exportChangesPlan(
                 site_id,
                 cl,
                 seq
-           from crsql_changes
+           from crsql_changes`;
+  const selectSql = `${selectFromSql}
           ${rangeSql}
           order by db_version asc, cl asc, seq asc`;
   const maxRows = options?.maxRows != null && Number.isFinite(options.maxRows)
@@ -101,6 +119,14 @@ export function* exportChangesPlan(
     }
     return Buffer.from(row.site_id).toString("hex") !== desiredSiteId;
   };
+  if (options?.versionGroupPage) {
+    return yield* versionGroupPagePlan(version, throughDbVersion, options.versionGroupPage, {
+      selectFromSql,
+      tableFilterSql,
+      excludedTables,
+      survivesExportFilters,
+    });
+  }
   if (maxRows == null) {
     return ((yield { sql: selectSql, params: rangeParams }) as ExportedChangeRow[]).filter(survivesExportFilters);
   }
@@ -137,16 +163,7 @@ export function* exportChangesPlan(
         // A single transaction touched more rows than maxRows. Fetch that
         // one version group in full — bounded by the group itself.
         fetched = (yield {
-          sql: `select [table] as table_name,
-                pk,
-                cid,
-                val,
-                col_version,
-                db_version,
-                site_id,
-                cl,
-                seq
-           from crsql_changes
+          sql: `${selectFromSql}
           where db_version > ? and db_version <= ?${tableFilterSql}
           order by db_version asc, cl asc, seq asc`,
           params: [scanFromVersion, tailVersion, ...excludedTables],
@@ -159,6 +176,76 @@ export function* exportChangesPlan(
     // the range end — continue from the last scanned version group.
     scanFromVersion = Number(fetched[fetched.length - 1].db_version);
   }
+}
+
+function* versionGroupPagePlan(
+  version: number,
+  throughDbVersion: number | null,
+  page: VersionGroupPage,
+  query: {
+    selectFromSql: string;
+    tableFilterSql: string;
+    excludedTables: string[];
+    survivesExportFilters: (row: ExportedChangeRow) => boolean;
+  },
+): Generator<ExportPlanQuery, ExportedChangeRow[], unknown[]> {
+  const rangeEnd = throughDbVersion ?? Number.MAX_SAFE_INTEGER;
+  let limit = Math.max(1, Math.floor(page.maxRows));
+  let from = version;
+  let groupVersion = page.after?.dbVersion ?? null;
+  let after = page.after ? { table: page.after.table, pk: decodePk(page.after.pk) } : null;
+  for (;;) {
+    if (groupVersion == null) {
+      const first = (yield {
+        sql: `select db_version from crsql_changes
+          where db_version > ? and db_version <= ?${query.tableFilterSql}
+          order by db_version asc limit 1`,
+        params: [from, rangeEnd, ...query.excludedTables],
+      }) as Array<{ db_version: number }>;
+      if (first.length === 0) return [];
+      groupVersion = Number(first[0].db_version);
+    }
+    const fetched = (yield {
+      sql: `${query.selectFromSql}
+          where db_version = ?${query.tableFilterSql}${after ? " and ([table], pk) > (?, ?)" : ""}
+          order by [table] asc, pk asc, cid asc limit ?`,
+      params: [groupVersion, ...query.excludedTables, ...(after ? [after.table, after.pk] : []), limit + 1],
+    }) as ExportedChangeRow[];
+    if (fetched.length === 0) {
+      if (page.after) return [];
+      // None of this group is for export: the next one.
+      from = groupVersion;
+      groupVersion = null;
+      after = null;
+      continue;
+    }
+    const last = fetched[fetched.length - 1];
+    let end = fetched.length;
+    if (fetched.length > limit) {
+      // More follows. The last row may go on there, so it is left for the next page.
+      while (end > 0 && fetched[end - 1].table_name === last.table_name && isSamePk(fetched[end - 1].pk, last.pk)) end -= 1;
+      if (end === 0) {
+        // That row alone is larger than the page: read it whole.
+        limit *= 2;
+        continue;
+      }
+    }
+    const rows = fetched.slice(0, end);
+    const surviving = rows.filter(query.survivesExportFilters);
+    if (surviving.length > 0) return surviving;
+    after = { table: rows[end - 1].table_name, pk: rows[end - 1].pk as string | Uint8Array };
+  }
+}
+
+function decodePk(pk: SyncScalar): string | number | Uint8Array {
+  if (pk === null) return "";
+  return typeof pk === "object" ? Buffer.from(pk.base64, "base64") : pk;
+}
+
+function isSamePk(left: unknown, right: unknown): boolean {
+  return left instanceof Uint8Array && right instanceof Uint8Array
+    ? Buffer.compare(left, right) === 0
+    : left === right;
 }
 
 export type ExportHelper = {
@@ -278,7 +365,7 @@ export function createExportHelper(dbPath: string, extensionPath: string, busyTi
     markReleased();
     failAll(new Error(`export helper exited (${code})`));
   });
-  const send = (message: { type: "begin" | "end" } | { type: "all"; sql: string; params: Array<string | number> }): Promise<unknown[]> => {
+  const send = (message: { type: "begin" | "end" } | { type: "all"; sql: string; params: ExportPlanQuery["params"] }): Promise<unknown[]> => {
     if (failure) return Promise.reject(failure);
     const id = ++nextId;
     return new Promise((resolve, reject) => {

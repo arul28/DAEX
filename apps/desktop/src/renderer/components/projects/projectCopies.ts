@@ -1,4 +1,7 @@
+import { CopyDestinationChangedError } from "./copyDestination";
 import { pickLiveCheckout } from "../../../shared/crossMachineHandoff";
+import { isLinkedWorktree } from "../../../shared/linkedWorktree";
+import { preferFoldersThatMayBeThere } from "../../../shared/projectFolderState";
 import { sameRepositoryNow } from "../../state/accountProjectListStore";
 import { parseGithubRemoteUrl } from "../../../shared/githubRemote";
 import { THIS_MACHINE_ID, THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
@@ -13,9 +16,11 @@ import { accountMachineForTarget, unconnectedAwakeAccountMachines } from "../rem
 import { accountMachineDisplayName } from "../../../shared/accountDirectory";
 import type { AdeCloudIndexState } from "../../state/adeCloudLaneIndex";
 import { cachedGitRemoteIdentity } from "../lanes/laneMachines";
+import { localPathKey } from "../../lib/pathUtils";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
 import { BRAND } from "../../../shared/brand";
 import { pathFlavorOf } from "../../../shared/pathCase";
+import type { RepositoryTab } from "../../../shared/repositoryTab";
 
 /**
  * The pieces every "copy of a repository on a machine" surface shares: the Add
@@ -154,6 +159,11 @@ export function repoKeyForOriginIdentity(origin: string | null | undefined): str
   return trimmed;
 }
 
+/** The repo key of the project of a tab, or null for a folder that has no repository on the account. */
+export function repoKeyForTab(tab: RepositoryTab | null): string | null {
+  return tab?.kind === "account" ? repoKeyForOriginIdentity(tab.repoKeys[0]?.slice("repo:".length)) : null;
+}
+
 /** The repository's name, used as the folder name on every machine. */
 export function repoNameForUrl(url: string): string {
   const trimmed = url.trim();
@@ -240,9 +250,9 @@ export function existingCopiesForRepo(
 ): Map<string, ExistingCopy> {
   const copies = new Map<string, ExistingCopy>();
   if (!repoKey) return copies;
-  const here = sources.recents.filter((recent) =>
-    recent.kind !== "remote" && recent.exists !== false && !recent.worktreeOf
-    && sameRepositoryNow(repoKeyForUrl(recent.gitOriginUrl), repoKey));
+  const here = preferFoldersThatMayBeThere(sources.recents.filter((recent) =>
+    recent.kind !== "remote" && recent.exists !== false && !isLinkedWorktree(recent)
+    && sameRepositoryNow(repoKeyForUrl(recent.gitOriginUrl), repoKey)));
   const recent = here.find((entry) => entry.isMain) ?? here[0];
   if (recent) {
     copies.set(THIS_MACHINE_ID, {
@@ -266,7 +276,7 @@ export function existingCopyInProjects(
   projects: readonly RemoteRuntimeProjectRecord[],
 ): ExistingCopy | null {
   const project = pickLiveCheckout(projects.filter(
-    (entry) => entry.exists !== false && sameRepositoryNow(repoKeyForUrl(entry.gitOriginUrl), repoKey),
+    (entry) => entry.exists !== false && !isLinkedWorktree(entry) && sameRepositoryNow(repoKeyForUrl(entry.gitOriginUrl), repoKey),
   ));
   if (!project) return null;
   return {
@@ -327,20 +337,23 @@ type CopySources = {
  * are removed, of any repository. Every copy counts, not one per machine: a
  * second copy on the same machine, a copy whose folder is missing, a copy on a
  * machine that is offline or runs an older ADE. `unknown`: a machine that is
- * not connected and whose project list ADE does not know may hold more.
+ * not connected and whose project list ADE does not know may hold more. A Git
+ * worktree is no copy: it goes with its main checkout.
  */
 export function remainingCopyOrigins(sources: CopySources, gone: ReadonlySet<string>): { origins: string[]; unknown: boolean } {
   const origins: string[] = [];
   let unknown = false;
+  // The removal and the list can spell one folder here in two ways.
+  const goneHere = new Set([...gone].map(localPathKey));
   for (const recent of sources.recents) {
-    if (recent.kind === "remote" || recent.worktreeOf) continue;
-    if (recent.gitOriginUrl && !gone.has(recent.rootPath)) origins.push(recent.gitOriginUrl);
+    if (recent.kind === "remote" || isLinkedWorktree(recent)) continue;
+    if (recent.gitOriginUrl && !goneHere.has(localPathKey(recent.rootPath))) origins.push(recent.gitOriginUrl);
   }
   for (const connection of sources.snapshot?.connections ?? []) {
     const projects = connection.projects ?? [];
     if (connection.state !== "connected" && projects.length === 0) unknown = true;
     for (const project of projects) {
-      if (project.gitOriginUrl && !gone.has(`remote:${connection.target.id}:${project.projectId}`)) origins.push(project.gitOriginUrl);
+      if (project.gitOriginUrl && !isLinkedWorktree(project) && !gone.has(`remote:${connection.target.id}:${project.projectId}`)) origins.push(project.gitOriginUrl);
     }
   }
   return { origins, unknown };
@@ -362,6 +375,8 @@ export type CopyFailureKind =
   | "unsupported"
   | "git_missing"
   | "web"
+  /** Another folder than the one the person agreed to. */
+  | "destination_changed"
   | "unknown";
 
 export type CopyFailure = {
@@ -384,6 +399,7 @@ function errorText(error: unknown): string {
  */
 export function describeCopyFailure(error: unknown, online: boolean): CopyFailure {
   const detail = errorText(error);
+  if (error instanceof CopyDestinationChangedError) return { kind: "destination_changed", reason: detail, detail };
   const text = detail.toLowerCase();
   const failure = (kind: CopyFailureKind, reason: string): CopyFailure => ({ kind, reason, detail });
   if (text.startsWith("copy_web_unsupported")) return failure("web", "Needs the desktop app");
@@ -447,9 +463,9 @@ export function isUserFixableCopyFailure(kind: CopyFailureKind): boolean {
  */
 export async function readMachineDefaultParentDir(targetId: string | null): Promise<string | null> {
   try {
-    const value = targetId
-      ? await window.ade?.remoteRuntime?.getDefaultParentDir?.(targetId)
-      : await window.ade?.project?.getDefaultParentDir?.();
+    const getDefaultFolder = window.ade?.projects?.getDefaultFolder;
+    if (!getDefaultFolder) return null;
+    const value = await getDefaultFolder(targetId);
     return typeof value === "string" && value.trim() ? value.trim() : null;
   } catch (error) {
     forwardSignalToSentry("renderer.default_parent_dir_failed", { remote: targetId != null, message: error instanceof Error ? error.message : String(error) }, "default_parent_dir_failed", "info");

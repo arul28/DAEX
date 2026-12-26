@@ -19,6 +19,8 @@ node scripts/lane-context.mjs [keywords...]
 
 This folds in `git diff main --name-only`, `git status --short` (untracked files), and `git log main..HEAD --oneline`, and resolves matching docs + perf skills from `references/doc-map.md`.
 
+Before testing, run `node scripts/check-test-temp.mjs` from the repository root. A temporary project inside a DAEX lane can resolve to the real repository. Keep test directories outside all checkouts. If the lane only permits writes inside the checkout, use isolated CI for test execution.
+
 ## Step 2 — Read only what the task actually needs
 
 - **Do not** bulk-read `docs/README.md`, `docs/PRD.md`, or `docs/ARCHITECTURE.md` up front.

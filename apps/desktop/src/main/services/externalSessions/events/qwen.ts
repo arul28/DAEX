@@ -1,5 +1,13 @@
+import { inflateRawSync } from "node:zlib";
 import { EnvelopeSink, isRecord, str, toIso, type JsonRecord, type JsonlConverter } from "./common";
+import type { SessionRecordTree } from "../../chat/sessionEntryChain";
 import { isQwenPromptRecord } from "../discoverQwen";
+
+/** A rewind goes on from an older record; the turns it replaced stay in the file. */
+export const qwenSessionTree: SessionRecordTree = {
+  idOf: (record) => str(record.uuid),
+  parentOf: (record) => str(record.parentUuid),
+};
 
 /**
  * Qwen Code chat JSONL (`~/.qwen/projects/<slug>/chats/<id>.jsonl`), a Gemini
@@ -57,6 +65,24 @@ export const qwenRecordsToEvents: JsonlConverter = (records, ctx) => {
   return sink.out;
 };
 
+/** The largest display Qwen compresses. */
+const MAX_RESULT_DISPLAY_BYTES = 4 * 1024 * 1024;
+
+/**
+ * Qwen 0.30.2+ stores a large `resultDisplay` as raw DEFLATE in base64
+ * (`$qwenDisplayEnvelope`). One that cannot be read counts as no display.
+ */
+function readResultDisplay(display: unknown): unknown {
+  if (!isRecord(display) || display.$qwenDisplayEnvelope === undefined) return display;
+  if (display.$qwenDisplayEnvelope !== 1 || display.enc !== "deflate" || typeof display.data !== "string") return undefined;
+  try {
+    const json = inflateRawSync(Buffer.from(display.data, "base64"), { maxOutputLength: MAX_RESULT_DISPLAY_BYTES });
+    return JSON.parse(json.toString("utf8"));
+  } catch {
+    return undefined;
+  }
+}
+
 function emitResult(
   sink: EnvelopeSink,
   response: JsonRecord,
@@ -75,7 +101,7 @@ function emitResult(
   }
   const body = isRecord(response.response) ? response.response : null;
   const error = body?.error ?? callResult?.error ?? null;
-  const result = error ?? body?.output ?? body?.content ?? callResult?.resultDisplay ?? response.response ?? "";
+  const result = error ?? body?.output ?? body?.content ?? readResultDisplay(callResult?.resultDisplay) ?? response.response ?? "";
   const failed = error != null || str(callResult?.status) === "error";
   sink.toolResult(name, result, timestamp, itemId, failed);
 }

@@ -8,8 +8,13 @@
  *
  * Absent facts are named rather than omitted: a missing line reads as "not
  * checked", which is a different claim from "not found".
+ *
+ * The facts, the messages and the doctor's output come from the provider's CLI,
+ * so the finished text is scrubbed (`scrubSupportText`) here, where it is made
+ * to be pasted: a computer on an older version answers with raw output.
  */
 
+import { scrubSupportText } from "../../../../shared/supportText";
 import type { AcpProviderDiagnostics } from "../../../../shared/types/config";
 import type { ProviderFact, ProviderStatusView } from "./types";
 
@@ -43,7 +48,7 @@ export function formatProviderDiagnosticsReport(args: {
       args.acp.doctor.output,
     );
   }
-  return lines.join("\n");
+  return scrubSupportText(lines.join("\n"));
 }
 
 /** Text that may hold a token: an `sk-…` key, a JWT, a bearer header, or any long unbroken run. */
@@ -51,13 +56,13 @@ const SECRET_RUN = /\b(?:sk|pk|rk|ghp|gho|ghu|ghs|xai|fk)[-_][A-Za-z0-9_-]{8,}|\
 const BEARER = /\b(bearer)(\s+)()[^\s"',;&]+/gi;
 const KEY_VALUE = /\b(token|code|key|secret|password|state|api[_-]?key|access[_-]?token|refresh[_-]?token)(\s*[:=]\s*)("?)[^\s"',;&]+/gi;
 const URL_TAIL = /(https?:\/\/[^\s?#"'<>]+)[?#][^\s"'<>]*/g;
-const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 
 /**
  * A sign-in's words with everything that could sign someone in taken out: a
  * link keeps its address but loses its query (it carries the one-time state
  * and code), the one-time code itself goes, and so does anything shaped like
- * a key or a token. Email addresses go too: a support paste names no person.
+ * a key or a token. Email addresses and the home folder go too
+ * (`scrubSupportText`): a support paste names no person.
  */
 function redactSignInText(text: string, knownSecrets: ReadonlyArray<string | null | undefined> = []): string {
   let out = text;
@@ -65,12 +70,12 @@ function redactSignInText(text: string, knownSecrets: ReadonlyArray<string | nul
     const value = secret?.trim();
     if (value && value.length >= 4) out = out.split(value).join("[removed]");
   }
-  return out
+  out = out
     .replace(URL_TAIL, "$1?[removed]")
     .replace(BEARER, (_match, word: string, sep: string, quote: string) => `${word}${sep}${quote}[removed]`)
     .replace(KEY_VALUE, (_match, word: string, sep: string, quote: string) => `${word}${sep}${quote}[removed]`)
-    .replace(SECRET_RUN, "[removed]")
-    .replace(EMAIL, "[email]");
+    .replace(SECRET_RUN, "[removed]");
+  return scrubSupportText(out);
 }
 
 /**

@@ -741,8 +741,9 @@ describe("buildSshConfig", () => {
   // handshake ("no passphrase given"), so a new machine could not even be scanned.
   it("scans the host key and connects past a default key that has a passphrase", async () => {
     const { Server, utils } = await import("ssh2");
-    const hostKey = utils.generateKeyPairSync("ed25519");
-    const locked = utils.generateKeyPairSync("ed25519", { passphrase: "secret", cipher: "aes256-ctr", rounds: 2 });
+    // Not ed25519: ssh2 writes about 1 in 270 of those keys in a form it cannot read back.
+    const hostKey = utils.generateKeyPairSync("ecdsa", { bits: 256 });
+    const locked = utils.generateKeyPairSync("ecdsa", { bits: 256, passphrase: "secret", cipher: "aes256-ctr", rounds: 2 });
     const unlocked = utils.generateKeyPairSync("rsa", { bits: 2048 });
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-ssh-home-"));
     const sshDir = path.join(homeDir, ".ssh");
@@ -757,8 +758,10 @@ describe("buildSshConfig", () => {
     fs.writeFileSync(path.join(sshDir, "id_rsa"), unlocked.private, "utf8");
     expect(buildSshConfig(target, { env: {}, homeDir, sshConfigPath: null }).privateKey?.toString()).toBe(unlocked.private);
     // A locked key the person chose, with no agent: an answer, not an ssh2 crash.
+    // (A Windows computer whose agent service runs always has one.)
     const chosen = { ...target, sshKeyPath: path.join(sshDir, "id_ed25519") };
-    expect(() => buildSshConfig(chosen, { env: {}, homeDir, sshConfigPath: null })).toThrow(/has a passphrase.*ssh-agent/);
+    const windowsAgentRuns = process.platform === "win32" && fs.existsSync("\\\\.\\pipe\\openssh-ssh-agent");
+    if (!windowsAgentRuns) expect(() => buildSshConfig(chosen, { env: {}, homeDir, sshConfigPath: null })).toThrow(/has a passphrase.*(?:ssh-agent|OpenSSH Authentication Agent)/);
 
     const server = new Server({ hostKeys: [hostKey.private] }, (client) => {
       client.on("authentication", (ctx) => ctx.reject());
@@ -774,7 +777,7 @@ describe("buildSshConfig", () => {
         sshConfigPath: null,
       });
       expect(scan.key.length).toBeGreaterThan(0);
-      expect(scan.keyType).toBe("ssh-ed25519");
+      expect(scan.keyType).toBe("ecdsa-sha2-nistp256");
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
@@ -850,6 +853,50 @@ describe("openSshRuntimeTransport", () => {
       signal: "TERM",
       stderr: "beta socket missing",
     });
+  });
+
+  // Ended input alone reads as a caller that still waits for its answer
+  // (`watchRelayCaller` in the CLI), so the relay there stayed behind.
+  it("closes the whole channel, so the relay on the other machine loses its output too", async () => {
+    const { Client: SshClient, Server, utils } = await import("ssh2");
+    const hostKey = utils.generateKeyPairSync("ecdsa", { bits: 256 });
+    let relayClosed: () => void = () => {};
+    const relayLostItsCaller = new Promise<void>((resolve) => { relayClosed = resolve; });
+    let received = "";
+    const server = new Server({ hostKeys: [hostKey.private] }, (connection) => {
+      connection.on("error", () => {});
+      connection.on("authentication", (ctx) => ctx.accept());
+      connection.on("session", (acceptSession) => {
+        acceptSession().on("exec", (acceptExec) => {
+          const channel = acceptExec();
+          channel.on("data", (chunk: Buffer) => { received += chunk.toString("utf8"); });
+          channel.on("close", relayClosed);
+        });
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const client = new SshClient();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        client.once("ready", resolve).once("error", reject).connect({
+          host: "127.0.0.1",
+          port: (server.address() as net.AddressInfo).port,
+          username: "test",
+          password: "test",
+        });
+      });
+      const transport = await openSshRuntimeTransport(client, "ade rpc --stdio");
+      transport.onData(() => {});
+      const closedHere = new Promise<void>((resolve) => transport.onClose?.(() => resolve()));
+      transport.write("{\"id\":1}\n");
+      transport.close();
+
+      await Promise.all([relayLostItsCaller, closedHere]);
+      expect(received).toBe("{\"id\":1}\n");
+    } finally {
+      client.end();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });
 

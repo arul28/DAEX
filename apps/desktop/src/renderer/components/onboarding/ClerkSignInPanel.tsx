@@ -1,3 +1,4 @@
+import { useStreamerMode } from "../../lib/streamerMode";
 import { lazy, Suspense, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { AppleLogo, ArrowRight, CircleNotch, GithubLogo } from "@phosphor-icons/react";
 import { CLERK_CAPTCHA_ELEMENT_ID } from "../../webclient/account/clerkCaptcha";
@@ -8,7 +9,7 @@ import {
   isEmbeddedInAppBrowser,
 } from "../../webclient/account/inAppBrowser";
 import { useClerkSignIn, type ClerkSignInSetup } from "../../webclient/account/useClerkSignIn";
-import { noteWebClientHumanInteraction } from "../../webclient/preConnectAnalytics";
+import { noteWebClientHumanInteraction, webBrowserHandoffHref } from "../../webclient/preConnectAnalytics";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -73,10 +74,14 @@ function useCountdown(seconds: number, key: string | null): number {
 export function ClerkSignInPanel({
   setup,
   onUnavailable,
+  onAttempt,
 }: {
   setup: ClerkSignInSetup;
   onUnavailable: () => void;
+  /** The person started a sign-in here. */
+  onAttempt?: () => void;
 }) {
+  const streamerMode = useStreamerMode();
   const flow = useClerkSignIn(setup);
   const { step, environment, error, busy, lastUsedProvider, showDirectGithubFallback } = flow;
   const [email, setEmail] = useState("");
@@ -101,6 +106,11 @@ export function ClerkSignInPanel({
     if (step.kind === "unavailable") onUnavailable();
   }, [onUnavailable, step.kind]);
 
+  const attempting = busy !== null || step.kind === "finishing";
+  useEffect(() => {
+    if (attempting) onAttempt?.();
+  }, [attempting, onAttempt]);
+
   useEffect(() => {
     if (codeKey) {
       setCode("");
@@ -113,13 +123,13 @@ export function ClerkSignInPanel({
   const inAppBrowser = isEmbeddedInAppBrowser();
   const showInAppGoogleHint = inAppBrowser && providers.includes("oauth_google");
   const chromeIntentUrl = showInAppGoogleHint && isAndroidUserAgent() && typeof window !== "undefined"
-    ? androidChromeIntentUrl(window.location.href)
+    ? androidChromeIntentUrl(webBrowserHandoffHref())
     : null;
 
   const onCopyLink = () => {
     if (typeof window === "undefined") return;
     noteWebClientHumanInteraction();
-    const href = window.location.href;
+    const href = webBrowserHandoffHref();
     const markCopied = () => {
       setCopiedLink(true);
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
@@ -182,21 +192,23 @@ export function ClerkSignInPanel({
     body = (
       <div className="ade-clerk-stack">
         <div className="ade-clerk-account">
-          {step.session.imageUrl ? (
+          {streamerMode ? <span>Signed in</span> : step.session.imageUrl ? (
             <img src={step.session.imageUrl} alt="" className="ade-clerk-avatar" referrerPolicy="no-referrer" />
           ) : (
             <span className="ade-clerk-avatar ade-clerk-avatar-initial" aria-hidden="true">
               {(who.trim()[0] ?? "A").toUpperCase()}
             </span>
           )}
-          <span className="ade-clerk-account-text">
-            {step.session.name ? <strong>{step.session.name}</strong> : null}
-            {step.session.email ? <span>{step.session.email}</span> : null}
-          </span>
+          {!streamerMode ? (
+            <span className="ade-clerk-account-text">
+              {step.session.name ? <strong>{step.session.name}</strong> : null}
+              {step.session.email ? <span>{step.session.email}</span> : null}
+            </span>
+          ) : null}
         </div>
         <button type="button" className="ade-glass-primary" disabled={anyBusy} onClick={() => { noteWebClientHumanInteraction(); flow.continueAsCurrent(); }}>
           {/* The row above names the account; a long email would wrap the button. */}
-          {step.session.name ? `Continue as ${step.session.name.split(" ")[0]}` : "Continue"}
+          {!streamerMode && step.session.name ? `Continue as ${step.session.name.split(" ")[0]}` : "Continue"}
           <ArrowRight size={16} weight="bold" className="ade-glass-primary-arrow" />
         </button>
         <button type="button" className="ade-glass-link ade-clerk-centered" disabled={anyBusy} onClick={() => void flow.switchAccount()}>
@@ -209,7 +221,7 @@ export function ClerkSignInPanel({
     body = (
       <form className="ade-clerk-stack" onSubmit={onSubmitCode} noValidate>
         <p className="ade-clerk-hint">
-          Enter the code we sent to <strong>{step.email}</strong>.
+          {streamerMode ? "Enter the code from your email." : <>Enter the code we sent to <strong>{step.email}</strong>.</>}
         </p>
         <label className="ade-clerk-sr" htmlFor="ade-clerk-code">Code from the email</label>
         <input
@@ -294,7 +306,14 @@ export function ClerkSignInPanel({
                 {copiedLink ? "Link copied" : "Copy link"}
               </button>
               {chromeIntentUrl ? (
-                <a className="ade-glass-link" href={chromeIntentUrl}>
+                <a
+                  className="ade-glass-link"
+                  href={chromeIntentUrl}
+                  // Made again at the tap: the kept ad click can settle after the card drew.
+                  onClick={(event) => {
+                    event.currentTarget.href = androidChromeIntentUrl(webBrowserHandoffHref()) ?? chromeIntentUrl;
+                  }}
+                >
                   Open in Chrome
                 </a>
               ) : null}

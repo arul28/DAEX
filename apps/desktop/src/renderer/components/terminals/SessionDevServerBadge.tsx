@@ -4,12 +4,15 @@ import type { DevServerRecord, OpenProjectBinding } from "../../../shared/types"
 import { useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
 import { refreshDevServersForMachine, useSessionDevServers } from "../../lib/laneDevServers";
 import { openUrlInAdeBrowser } from "../../lib/openExternal";
+import { focusWorkSession } from "../../lib/workSessionRequests";
+import { useAppStoreApi } from "../../state/appStore";
 import { showToast } from "../app/toast/toastStore";
 import { AnchoredMenu } from "../ui/AnchoredMenu";
 import { MENU_LABEL_CLASS, MENU_SURFACE_CLASS } from "../ui/paneMenuTokens";
 import { cn } from "../ui/cn";
 import { workToolDefinition } from "./workTools";
-import { usePinTargetsTab } from "../../state/crossMachineLanes";
+import { readMachineRowsForPin, usePinTargetsTab } from "../../state/crossMachineLanes";
+import { visitingPrHostOnScreen } from "../chat/chatVisitingPrs";
 import { requireChatPin } from "../chat/chatMachinePin";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
@@ -61,11 +64,23 @@ export function SessionDevServerBadge({
   const pinRef = React.useRef(runtimePin);
   pinRef.current = runtimePin;
 
+  const appStore = useAppStoreApi();
   const machine = useMachineLabelForBinding(runtimePin);
 
   React.useEffect(() => {
     if (servers.length === 0) setOpen(false);
   }, [servers.length]);
+
+  const openServer = (server: DevServerRecord) => {
+    setOpen(false);
+    const pin = pinRef.current;
+    // The Browser pane shows the `localhost` of the machine of the session in
+    // front. A server on another machine needs its own session in front.
+    const front = visitingPrHostOnScreen();
+    const sameMachine = readMachineRowsForPin(appStore.getState(), pin).sessions?.some((row) => row.id === front);
+    if (front !== sessionId && !sameMachine) focusWorkSession(sessionId, server.source.laneId, pin);
+    openUrlInAdeBrowser(server.url, { runtimePin: pin });
+  };
 
   const stop = React.useCallback(async (server: DevServerRecord) => {
     const stopDevServer = window.ade?.workTools?.stopDevServer;
@@ -167,10 +182,7 @@ export function SessionDevServerBadge({
                 data-testid="session-dev-server-open"
                 title={`Open ${label} in the Browser`}
                 className="flex min-w-0 flex-1 items-center gap-1.5 rounded-[var(--radius-sm)] px-2 py-1 text-left transition-colors hover:bg-fg/[0.07] hover:text-fg"
-                onClick={() => {
-                  setOpen(false);
-                  openUrlInAdeBrowser(server.url, { runtimePin: pinRef.current });
-                }}
+                onClick={() => openServer(server)}
               >
                 <span className="min-w-0 flex-1 truncate font-mono text-[11px]">{label}</span>
                 <ArrowSquareOut size={11} className="shrink-0 text-muted-fg/55 opacity-0 transition-opacity group-hover/server:opacity-100" aria-hidden />

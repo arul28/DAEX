@@ -203,6 +203,8 @@ export type CuaObserveFact = CuaFact & {
   cached?: boolean;
   /** A read of the whole tree, so no elements means the read failed quietly. */
   wholeTree?: boolean;
+  /** Windows on the screen that was read; null when the surface doesn't say. */
+  windowCount?: number | null;
 };
 
 export type CuaActionFact = CuaFact & {
@@ -229,7 +231,8 @@ function noteCall(fact: CuaFact, waits = false): string | undefined {
 
 export function recordCuaObserve(fact: CuaObserveFact): void {
   const errorCode = noteCall(fact);
-  if (fact.wholeTree && !errorCode && fact.elementCount === 0) noteStorm(fact.surface, "empty_tree", fact.backend, undefined);
+  // A screen with no windows has no elements to miss.
+  if (fact.wholeTree && !errorCode && fact.elementCount === 0 && fact.windowCount !== 0) noteStorm(fact.surface, "empty_tree", fact.backend, undefined);
   add("cua_observe", {
     cua_surface: fact.surface,
     backend: fact.backend,
@@ -441,6 +444,7 @@ export function trackCuaCall(
           wholeTree,
           // A diff lists only what changed, so its length is not the screen's.
           elementCount: wholeTree && !isDiff ? elementCountOf(result) : null,
+          windowCount: Array.isArray(result?.windows) ? result.windows.length : null,
           payloadBytes: result ? payloadBytes(result) : null,
           diff: isDiff,
           unchanged: result?.unchanged === true,

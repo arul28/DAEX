@@ -70,17 +70,14 @@ const NETWORK_INTERFACES_CACHE_MS = 5_000;
 let networkInterfacesCache: { expiresAt: number; value: ReturnType<typeof os.networkInterfaces> } | null = null;
 
 /** One machine identity shared by every project registry and sync ingress. */
-export function readOrCreateLocalDeviceId(deviceIdPath: string, legacyPath?: string): string {
+export function readOrCreateLocalDeviceId(deviceIdPath: string): string {
   fs.mkdirSync(path.dirname(deviceIdPath), { recursive: true });
   const shared = fs.existsSync(deviceIdPath) ? fs.readFileSync(deviceIdPath, "utf8").trim() : "";
   if (shared) {
     rememberMachineIdFile(deviceIdPath, shared);
     return shared;
   }
-  const legacy = legacyPath && legacyPath !== deviceIdPath && fs.existsSync(legacyPath)
-    ? fs.readFileSync(legacyPath, "utf8").trim()
-    : "";
-  const candidate = legacy || randomUUID();
+  const candidate = randomUUID();
   try {
     fs.writeFileSync(deviceIdPath, `${candidate}\n`, { flag: "wx" });
     rememberMachineIdFile(deviceIdPath, candidate);
@@ -358,8 +355,7 @@ export function localSyncDeviceDefaults(): LocalSyncDeviceDefaults {
 export function createDeviceRegistryService(args: DeviceRegistryServiceArgs) {
   const layout = resolveAdeLayout(args.projectRoot);
   const deviceIdPath = args.localDeviceIdPath ?? path.join(layout.secretsDir, DEVICE_ID_FILE);
-  const legacyProjectDeviceIdPath = path.join(layout.secretsDir, DEVICE_ID_FILE);
-  const localDeviceId = readOrCreateLocalDeviceId(deviceIdPath, legacyProjectDeviceIdPath);
+  const localDeviceId = readOrCreateLocalDeviceId(deviceIdPath);
   const localSiteId = args.db.sync.getSiteId();
 
   const upsertDeviceRecord = (record: {

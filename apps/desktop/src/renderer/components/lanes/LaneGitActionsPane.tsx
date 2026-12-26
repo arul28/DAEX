@@ -15,6 +15,7 @@ import { arePathsEqual } from "../../lib/pathUtils";
 import {
   requestCrossMachineLanesForMachine,
   selectOtherMachineBranchStates,
+  unionSlotIdForBinding,
   useLanesForPin,
   usePinTargetsTab,
 } from "../../state/crossMachineLanes";
@@ -67,7 +68,6 @@ import {
   __resetLaneGitListCacheForTests,
   EMPTY_CHANGES,
   invalidateLaneGitCaches,
-  isSameListResult,
   laneGitListEpoch,
   laneGitListScope,
   patchLaneGitActionsCachedState,
@@ -77,7 +77,10 @@ import {
   writeLaneGitListCache,
 } from "./laneGitListCache";
 import { LaneDiffPane } from "./LaneDiffPane";
+import { FinishLaneReview } from "./FinishLaneReview";
+import { useGithubProjectRemote } from "../../lib/useGithubProjectRemote";
 import { useGatedReadEffect } from "../app/pageReadGate";
+import { reuseStructurallyEqualValue } from "../../lib/stableIdentity";
 import { LaneGitStashSection } from "./LaneGitStashSection";
 import { PushDivergenceDialog } from "./PushDivergenceDialog";
 import {
@@ -131,16 +134,11 @@ export function formatLaneGitError(err: unknown, pin?: OpenProjectBinding | null
 // cross-machine lane list, it fills the prop.
 
 // Identity for the machine the renderer is running on, so the guard never
-// warns about this machine. The id matches `laneMachines.ts` (THIS_MACHINE_ID)
-// so a caller sourcing `others` from that module lines up without a
-// translation step; display names come from `machineNameForBinding`. Machines
-// are named absolutely — never "remote". Imported, not re-typed: the guard
-// compares machine ids, so a drift here makes it warn that This computer
-// diverged from itself.
-import {
-  THIS_MACHINE_ID as THIS_MACHINE_GUARD_ID,
-  machineNameForBinding,
-} from "../../../shared/machineIdentity";
+// warns about this machine. The id is the checkout's union slot
+// (`unionSlotIdForBinding`), the id `selectOtherMachineBranchStates` gives each
+// of `others`, so two clones on one computer are compared and none is compared
+// with itself. Machines are named absolutely — never "remote".
+import { machineNameForBinding } from "../../../shared/machineIdentity";
 import {
   beginLaneGitActionRuntime,
   clearLaneGitActionRuntimeState,
@@ -356,14 +354,20 @@ function LaneGitActionsPaneOnMachine({
   const lanes = useAppStore((s) => s.lanes);
   const projectBinding = useAppStore((s) => s.projectBinding);
   const projectRoot = useAppStore((s) => s.project?.rootPath ?? null);
+  const { hasGitHubRemote } = useGithubProjectRemote(projectRoot);
   // This tab's key for the "Creating…" row; the global store can name another tab by then.
   const tabScopeKey = useAppStore(selectActiveProjectStateKey);
-  // Cross-machine lane union, produced by `crossMachineLanes`. Feeds the push
-  // divergence guard below; the slice is reference-stable while unchanged.
-  const crossMachineLanesByMachineId = useAppStore((s) => s.crossMachineLanesByMachineId ?? EMPTY_CROSS_MACHINE_LANES);
+  // Read lazily at click time inside the push-divergence guard instead of
+  // subscribing LaneGitActionsPane to every cross-machine session tick.
   const refreshLanes = useAppStore((s) => s.refreshLanes);
   const selectLane = useAppStore((s) => s.selectLane);
   const pin = runtimePin;
+  const pinKey = pin?.key ?? null;
+  // A rebuilt pin of the same machine restarts nothing: effects depend on
+  // `pinKey`, and a callback reads this ref once, before its first await, so a
+  // machine switch never moves an action that already runs.
+  const pinRef = useRef(pin);
+  pinRef.current = pin;
   // Lane ids are only unique per machine, so a pinned panel gets its own cache
   // namespace. Always key through `projectStateKeyForBinding` of the effective
   // session machine: local stays on the checkout path across a bound→pinned
@@ -384,6 +388,7 @@ function LaneGitActionsPaneOnMachine({
   const pinnedLanes: LaneSummary[] = pinnedMachineLanes ?? lanes;
 
   const lane = useMemo(() => pinnedLanes.find((entry) => entry.id === laneId) ?? null, [pinnedLanes, laneId]);
+  const showNonGithubFinish = hasGitHubRemote === false && Boolean(laneId) && lane != null && lane.laneType !== "primary";
 
   const rootRef = useRef<HTMLDivElement>(null);
   const currentLaneIdRef = useRef<string | null>(laneId);
@@ -641,7 +646,7 @@ function LaneGitActionsPaneOnMachine({
         patchLaneGitActionsCachedState(projectStateKey, targetLaneId, { changes: next });
       }
       if (isViewingLane(targetLaneId)) {
-        setChanges((prev) => (isSameListResult(prev, next) ? prev : next));
+        setChanges((prev) => reuseStructurallyEqualValue(next, prev));
       }
     } finally {
       // A failed read still ends the wait: the committed list reads on its own
@@ -688,6 +693,7 @@ function LaneGitActionsPaneOnMachine({
   };
 
   const refreshLaneGitState = useCallback(async (targetLaneId: string | null) => {
+    const startPin = pinRef.current;
     await Promise.all([
       refreshChanges(targetLaneId),
       // The global lane store belongs to the tab's bound machine. A foreign
@@ -697,8 +703,8 @@ function LaneGitActionsPaneOnMachine({
       pinTargetsTab ? refreshLanes({ includeStatus: true, includeSnapshots: false }) : Promise.resolve(),
       refreshGitMeta(targetLaneId),
     ]);
-    if (!pinTargetsTab && pin) requestCrossMachineLanesForMachine(machineIdForBinding(pin));
-  }, [pin, pinTargetsTab, refreshChanges, refreshGitMeta, refreshLanes]);
+    if (!pinTargetsTab && startPin) requestCrossMachineLanesForMachine(machineIdForBinding(startPin));
+  }, [pinTargetsTab, refreshChanges, refreshGitMeta, refreshLanes]);
 
   const refreshAll = async (options?: { fetchRemote?: boolean }, targetLaneId: string | null = laneId) => {
     if (targetLaneId && options?.fetchRemote) {
@@ -801,7 +807,7 @@ function LaneGitActionsPaneOnMachine({
         }
         writeLaneGitListCache(scope, epochAtStart, branchRef, { branchChanges: result });
         branchFromCacheRef.current = false;
-        setBranchChanges((prev) => (isSameListResult(prev, result) ? prev : result));
+        setBranchChanges((prev) => reuseStructurallyEqualValue(result, prev));
         setBranchError(null);
         setBranchFreshForActivation(true);
       })
@@ -829,13 +835,13 @@ function LaneGitActionsPaneOnMachine({
     return /non-fast-forward|\(fetch first\)/i.test(rawMessage);
   }, []);
 
-  const formatActionError = useCallback((actionName: string, rawMessage: string): string => {
+  const formatActionError = useCallback((actionName: string, rawMessage: string, actionPin: OpenProjectBinding | null): string => {
     const message = stripElectronErrorWrapper(rawMessage);
     if ((actionName === "push" || actionName === "force push") && isNonFastForwardError(message)) {
       return "Push rejected because remote history changed. Use Force Push (lease) after a rebase, amend, or other rewritten history.";
     }
-    return formatLaneGitError(message, pin);
-  }, [isNonFastForwardError, pin]);
+    return formatLaneGitError(message, actionPin);
+  }, [isNonFastForwardError]);
 
   const runAction = async (actionName: string, fn: () => Promise<void>) => {
     const actionLaneId = laneId;
@@ -911,7 +917,7 @@ function LaneGitActionsPaneOnMachine({
       patchLaneGitActionRuntimeStateIfCurrent(actionScopeKey, actionVersion, {
         busyAction: null,
         notice: null,
-        error: formatActionError(actionName, message),
+        error: formatActionError(actionName, message, pin),
       });
     }
   };
@@ -973,24 +979,20 @@ function LaneGitActionsPaneOnMachine({
     setConflictState(cached?.conflictState ?? null);
     setStuckRebase(cached?.stuckRebase ?? null);
     // A lane switch only: a show after a park keeps the view (folds, amend) as it was.
-  }, [laneGitActionScopeKey, laneId, listBranchRef, listScope, pin, projectStateKey]);
+  }, [laneGitActionScopeKey, laneId, listBranchRef, listScope, pinKey, projectStateKey]);
 
   // The lane's reads: on open and lane switch, and after a park only when the
   // page's read gate says the data may have moved (`pageReadGate.tsx`). In
   // Work's tools pane there is no page gate: the pane's own `active` decides.
   useGatedReadEffect(() => {
     if (!laneId) return;
-    const syncPin = pin;
-    const syncPinRef = { current: syncPin };
-    const syncPinKey = pin?.key ?? null;
-    void syncPinKey;
     setChangesFreshForActivation(false);
     setBranchFreshForActivation(false);
     setBranchReadNonce((value) => value + 1);
     Promise.all([refreshChanges(laneId), refreshGitMeta(laneId)]).catch((err) => {
       patchLaneGitActionRuntimeState(laneGitActionScopeKey, {
         notice: null,
-        error: formatLaneGitError(err, syncPinRef.current),
+        error: formatLaneGitError(err, pin),
       });
     });
     // `refreshChanges` and `refreshGitMeta` are rebuilt each render and read the lane they are given.
@@ -1077,16 +1079,24 @@ function LaneGitActionsPaneOnMachine({
     if (!laneId) return;
     invalidateLaneGitCaches(projectStateKey, laneId);
     try {
-      if (isStaged) {
-        await window.ade.git.unstageFile({ laneId, path }, pin);
-      } else {
-        await window.ade.git.stageFile({ laneId, path }, pin);
+      try {
+        if (isStaged) {
+          await window.ade.git.unstageFile({ laneId, path }, pin);
+        } else {
+          await window.ade.git.stageFile({ laneId, path }, pin);
+        }
+      } finally {
+        // A read that started while the mutation ran may have seen the pre-mutation index.
+        invalidateLaneGitCaches(projectStateKey, laneId);
       }
-    } finally {
-      // A read that started while the mutation ran may have seen the pre-mutation index.
-      invalidateLaneGitCaches(projectStateKey, laneId);
+      await refreshChanges();
+      patchLaneGitActionRuntimeState(laneGitActionScopeKey, { error: null });
+    } catch (err) {
+      patchLaneGitActionRuntimeState(laneGitActionScopeKey, {
+        notice: null,
+        error: formatLaneGitError(err, pin),
+      });
     }
-    await refreshChanges();
   };
 
   const discardFile = async (path: string) => {
@@ -1166,6 +1176,7 @@ function LaneGitActionsPaneOnMachine({
   };
 
   const newLaneWithChanges = useCallback(async () => {
+    const startPin = pinRef.current;
     if (!laneId || busyAction != null) return;
     if (!hasStaged && !hasUnstaged) {
       patchLaneGitActionRuntimeState(laneGitActionScopeKey, {
@@ -1188,12 +1199,12 @@ function LaneGitActionsPaneOnMachine({
       // its own machine.
       let machineLanes: LaneSummary[];
       try {
-        machineLanes = await window.ade.lanes.list({ includeStatus: false }, pin);
+        machineLanes = await window.ade.lanes.list({ includeStatus: false }, startPin);
       } catch (err) {
-        console.warn("lane_git_actions.branch_lookup_failed", { laneId, pinned: Boolean(pin), error: err });
+        console.warn("lane_git_actions.branch_lookup_failed", { laneId, pinned: Boolean(startPin), error: err });
         patchLaneGitActionRuntimeState(laneGitActionScopeKey, {
           notice: null,
-          error: `${BRAND.NAME} couldn't read which branch this lane is on: ${formatLaneGitError(err, pin)}`,
+          error: `${BRAND.NAME} couldn't read which branch this lane is on: ${formatLaneGitError(err, startPin)}`,
         });
         return;
       }
@@ -1230,7 +1241,7 @@ function LaneGitActionsPaneOnMachine({
         { name: name.trim(), scopeKey: tabScopeKey },
         () => window.ade.lanes.create(
           { name: name.trim(), start: { from: "branch", branch, on: "uncommitted" } },
-          pin,
+          startPin,
         ),
       );
       // The lane is made even when the copy did not apply (or a fallback was
@@ -1269,7 +1280,7 @@ function LaneGitActionsPaneOnMachine({
       patchLaneGitActionRuntimeStateIfCurrent(actionScopeKey, actionVersion, {
         busyAction: null,
         notice: null,
-        error: formatLaneGitError(err, pin),
+        error: formatLaneGitError(err, startPin),
       });
     }
   }, [
@@ -1280,7 +1291,6 @@ function LaneGitActionsPaneOnMachine({
     laneGitActionScopeKey,
     laneId,
     navigate,
-    pin,
     pinTargetsTab,
     tabScopeKey,
     lane?.branchRef,
@@ -1306,9 +1316,8 @@ function LaneGitActionsPaneOnMachine({
     if (!lane) return null;
     // When pinned, "current" is the chat's machine, not the tab's binding —
     // otherwise the guard warns that a machine diverged from itself.
-    const guardBinding = pin ?? projectBinding;
-    const activeMachineId = currentMachineId
-      ?? (guardBinding?.kind === "remote" ? guardBinding.targetId : THIS_MACHINE_GUARD_ID);
+    const guardBinding = pinRef.current ?? projectBinding;
+    const activeMachineId = currentMachineId ?? unionSlotIdForBinding(guardBinding);
     const activeMachineName = currentMachineName ?? machineNameForBinding(guardBinding);
     // The union slice keeps a stable reference while unchanged, so subscribing
     // costs one identity check per store tick and re-renders nothing. The
@@ -1318,9 +1327,9 @@ function LaneGitActionsPaneOnMachine({
       ? otherMachineBranchStates
       : selectOtherMachineBranchStates({
           lanes,
-          crossMachineLanesByMachineId,
+          crossMachineLanesByMachineId: useAppStore.getState().crossMachineLanesByMachineId ?? EMPTY_CROSS_MACHINE_LANES,
           projectBinding,
-        }, lane.id);
+        }, lane.id, guardBinding);
     if (others.length === 0) return null;
     return detectPushDivergence({
       current: {
@@ -1337,11 +1346,9 @@ function LaneGitActionsPaneOnMachine({
     currentMachineHeadSha,
     currentMachineId,
     currentMachineName,
-    crossMachineLanesByMachineId,
     lane,
     lanes,
     otherMachineBranchStates,
-    pin,
     projectBinding,
     syncStatus,
   ]);
@@ -1412,7 +1419,6 @@ function LaneGitActionsPaneOnMachine({
   // The remote branch went away. If the lane's PR merged, that was the normal
   // end of the lane and there is nothing to push. Asked of the lane's machine.
   const [mergedPrNumber, setMergedPrNumber] = useState<number | null>(null);
-  const pinKey = pin?.key ?? null;
   useEffect(() => {
     setMergedPrNumber(null);
   }, [laneId, pinKey, upstreamMissing]);
@@ -1979,6 +1985,23 @@ function LaneGitActionsPaneOnMachine({
           ) : null}
         </span>
       </header>
+      {showNonGithubFinish && laneId ? (
+        <div className="mb-2">
+          <FinishLaneReview
+            laneId={laneId}
+            laneName={lane?.name ?? null}
+            targetBranch={committedBase && committedBase !== "base" ? committedBase : "main"}
+            fileCount={committedFileCount}
+            additions={branchChanges?.additions}
+            deletions={branchChanges?.deletions}
+            runtimePin={pin}
+            onSeeChanges={branchChanges?.files[0] ? () => onSelectFile(branchChanges.files[0]!.path, "branch") : undefined}
+            onCompleted={() => {
+              void refreshAll({ fetchRemote: false });
+            }}
+          />
+        </div>
+      ) : null}
       {branchError ? (
         <Banner
           layout="inline"
@@ -2167,7 +2190,16 @@ function LaneGitActionsPaneOnMachine({
           label="Refresh"
           onClick={() => {
             setShowAdvanced(false);
-            refreshAll({ fetchRemote: true }).catch(() => {});
+            refreshAll({ fetchRemote: true })
+              .then(() => {
+                patchLaneGitActionRuntimeState(laneGitActionScopeKey, { error: null });
+              })
+              .catch((err) => {
+                patchLaneGitActionRuntimeState(laneGitActionScopeKey, {
+                  notice: null,
+                  error: formatLaneGitError(err, pin),
+                });
+              });
           }}
           testId="git-pane-refresh"
         >

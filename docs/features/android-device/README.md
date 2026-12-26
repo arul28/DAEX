@@ -30,6 +30,7 @@ All paths under `apps/desktop/src/main/services/android/` unless noted.
 | `androidMachinePreferences.ts` | `<ADE home>/android/settings.json` (`sdkPath`, `preferences`). |
 | `androidMemoryGuard.ts`, `apps/desktop/src/main/services/machineStats/hostMemorySignals.ts` | The pre-start memory decision; per-OS memory signals. |
 | `androidStream.ts`, `androidStreamServer.ts`, `androidLaneStreams.ts`, `scrcpyServer.ts`, `scrcpyVideo.ts`, `scrcpyControl.ts` | Streams, the loopback server, the lane's stream holders, scrcpy session/video/control. |
+| `androidLiveInput.ts` | Touches and hinge angles that arrive on a viewer's stream socket. |
 | `androidActionDomain.ts` | The `android_emulator` action domain. |
 | `androidAgentSuite.ts`, `androidUiSnapshot.ts`, `androidUiTree.ts`, `androidInspect.ts`, `androidAppState.ts` | Agent verbs, UI tree and element queries, Inspect's source search, app state. |
 | `androidRecordingSession.ts`, `androidRecording.ts`, `androidDemoRecording.ts`, `androidAutoRecord.ts`, `androidProof.ts` | Recording, MP4 writer, demo video, auto-record, proof filing. |
@@ -40,12 +41,12 @@ All paths under `apps/desktop/src/main/services/android/` unless noted.
 | `apps/ade-cli/src/services/runtime/unmanagedBrainIdleExit.ts` | Idle exit of a marked dev/test brain. |
 | `apps/desktop/src/renderer/components/android/` | Pane (`AndroidDevicePane.tsx`), stage, rail, status, picker, setup card, licence dialog, system images, catalog grid, 3D body, fold dock, render sheet, inspect, recording, drawer (`drawer/`), mini player, chips, crash pin, tool card. |
 | `apps/desktop/src/renderer/components/device/` | Pieces shared with Apple (flat view, rail, status strip, render, inspect overlay, stream recovery and lease, fold body, hinge slider, drawer shell). |
-| `apps/desktop/src/renderer/components/settings/AndroidDevicesSection.tsx` | Settings › Android devices. |
+| `apps/desktop/src/renderer/components/settings/AndroidDevicesSection.tsx` | Settings › Simulators › Android emulators. |
 | `apps/desktop/src/renderer/components/terminals/workToolPanels.tsx`, `useRemoteDeviceTabs.ts` | Tool targets (This lane, Android · `<machine>`); auto-added remote device tabs. |
 | `apps/desktop/src/renderer/webclient/adapter/androidDevice.ts` | The hosted web client's `androidEmulator` namespace. |
 | `apps/ade-cli/src/cliAndroid.ts`, `cliAndroidSuite.ts`, `cliAndroidDevice.ts`, `cliAndroidFormat.ts` | `daex android` plans, hints and text output. Help is in `cli.ts`. |
 | `apps/ade-cli/src/services/sync/androidRemoteCommands.ts` | `android.*` remote commands. |
-| `apps/ios/ADE/Views/Work/AndroidDeviceViewer*.swift`, `apps/ios/ADE/Services/SyncService+AndroidDevice.swift` | Phone viewer; it shares `AppleStreamSession.swift` and `LiveStageChrome.swift` with the simulator viewer. |
+| `apps/ios/ADE/Views/Work/AndroidDeviceViewer*.swift`, `apps/ios/ADE/Services/SyncService+AndroidDevice.swift` | Phone viewer; it shares `AppleStreamSession.swift`, `LiveStageChrome.swift` and `DeviceLiveInput.swift` with the simulator viewer. |
 | `apps/desktop/resources/android/` | The scrcpy server jar, licence and version-change README. |
 
 ## Gotchas / fragile areas
@@ -92,13 +93,20 @@ The emulator runs on the lane's brain machine. It needs:
   none; a VM needs nested virtualization. The answer is cached per binary for
   10 minutes (30 s for a check that never answered).
 
+A look at the SDK never blocks the brain (`androidSdk.ts` uses async reads), and
+only the open tool, Settings and an agent start one. Everything that shows with a
+chat (cards, pills, the tool's place in a menu, the phone) asks
+`getStatus({ known: true })`: the lane's device and whether its emulator runs,
+from DAEX's own records and the emulator's own running files. While the lane's
+emulator runs, that read also finds `adb`, to ask it about a crash.
+
 `daex android status` and the pane report each part. A missing SDK shows the
 setup card; a non-supported OS reports `platformSupported: false`. Windows on
 Arm and Linux arm64 have no Google emulator.
 
 ### The setup card
 
-When a needed part is missing, the pane (and Settings › Android devices, for the
+When a needed part is missing, the pane (and Settings › Simulators › Android emulators, for the
 machine picked there) shows **Set up Android on this machine**: a checklist of
 acceleration, SDK, platform tools, command-line tools, emulator, a phone image,
 and the optional Android CLI, with sizes, install folder and free space. Every
@@ -325,8 +333,10 @@ One idle policy and one orphan policy (`androidEmulatorOwners.ts`,
 **Start-up cleanup** releases lanes that ended while no brain ran and stops
 DAEX's emulators no lane holds. **The cleanup pass** (`androidLaneMaintenance.ts`)
 runs 60 s after start and every 15 minutes: releases ended lanes, stops orphans,
-forgets rows whose AVD is gone, and lists unheld DAEX AVDs (never deletes them:
-the marker does not name the project). `daex android device-cleanup
+forgets rows whose AVD is gone, finishes deletes, and lists unheld DAEX AVDs
+(never deletes them: the marker does not name the project). A delete renames the
+AVD's folder and removes it in the background; when a held file keeps gigabytes
+on disk (Windows), the pass removes the rest (`sweepAndroidAvdTrash`). `daex android device-cleanup
 [--dry-run] [--power-off-idle]` runs it now; an agent's power-off reaches only
 its own lane.
 
@@ -460,7 +470,7 @@ a chat-bound agent is pinned to its chat's lane.
 `android.streamTicket` never boots (`ANDROID_NOT_RUNNING`); it uses the Apple
 relay on the same `/apple/stream/<ticket>` path. `android.input` `touch` takes
 up to 64 events per call. `android.status` carries `liveView`, `appCrash`,
-`recording` and the lease `owner`.
+`recording` and the lease `owner`; only a call with `full` looks at the SDK.
 
 The hosted web client uses these commands (status read every 3 s while the pane
 listens and the tab is visible; SDK writes refused). The phone viewer
@@ -511,6 +521,32 @@ the relay's pacing (`appleStreamPacing.ts`) lowers it to 60% on stalls (floor
 400 kbit/s) and raises it back. A second encode for remote viewers was rejected:
 it doubles encoder CPU, too much on a 4 vCPU DAEX Cloud host.
 `getStreamStatus` reports `bitrateKbps` and `capKbps`.
+
+scrcpy cannot change a running encoder's bitrate, so a new cap restarts the
+session (`recap`). The relay therefore changes an Android cap at most once every
+10 s. A keyframe request is not a restart: it is scrcpy's `TYPE_RESET_VIDEO`,
+and the picture stays up.
+
+**No touch before the new session's first config packet.** Until its capture
+runs, a new scrcpy server has no map from video to display. It reads a video
+position as display pixels, so a tap lands at 0.43 of the way (1024 / 2400).
+`androidStream.ts` holds a touch until that packet arrives (`touchReady`, 5 s),
+then `adb shell input` takes it. A live finger cannot wait and is refused.
+
+Android stays **H.264 only**. The emulator has software encoders, one encoder
+feeds every viewer and the recording, and web viewers play H.264, so HEVC would
+cost a second encode. The 1024 px longest side already is the downscale. An
+`android.streamTicket` that asks for `"hevc"` still gets H.264.
+
+**Live input.** A viewer ticket only watches. `android.controlGrant`
+(controller-only, never queued) lets that viewer's socket carry `{t:"touch"}`
+and `{t:"hinge"}` for 30 s at a time, with the same packets, limits and lift
+rules as `apple.controlGrant`
+([Apple device](../apple-device/README.md#remote-viewers-and-pacing)). It names
+the emulator by AVD. The grant is refused when the emulator is not the lane's own
+or another chat holds its lease, and both are checked again on every packet. A
+held finger lifts on hide, disconnect, revoke, expiry, a lease change, a device
+change, or a restart of the stream (each new bit rate is one). A host without the grant gets `android.input` as before.
 
 ## Product analytics
 

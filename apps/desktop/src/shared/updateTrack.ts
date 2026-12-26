@@ -81,7 +81,7 @@ export function resolveAppVersionFromArgv(argv: readonly string[] | undefined): 
  * copies and compatibility records.
  */
 export function shippedVersionOrNull(version: string | null | undefined): string | null {
-  const trimmed = version?.trim() || "";
+  const trimmed = typeof version === "string" ? version.trim() : "";
   if (!trimmed || trimmed === "0.0.0" || trimmed === DEV_PLACEHOLDER_VERSION) return null;
   return trimmed;
 }

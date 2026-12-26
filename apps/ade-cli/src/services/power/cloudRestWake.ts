@@ -1,55 +1,12 @@
 /**
  * The PR watches a resting DAEX Cloud computer still has: the list it hands
- * to the account server (which wakes it on news), and the wake it sets for
- * itself when the server can't watch them.
+ * to the account server, which wakes it on news. A computer at rest never
+ * wakes itself on a timer to poll.
  */
 
 import type { CloudPrWatchInput } from "../../../../account-directory/src/cloud/contract";
 import { CLOUD_PR_WAKE_MAX_PER_COMPUTER } from "../../../../account-directory/src/cloud/contract";
 import type { PrWatchRestSnapshot } from "../../../../desktop/src/main/services/prs/prWatchService";
-
-/** A resting computer whose PR watches the server can't watch wakes this long after the rest while CI still runs on one. */
-export const CLOUD_PR_WATCH_REST_WAKE_PENDING_MS = 3 * 60_000;
-/** The same with no CI running (a review, a comment, a merge can still come). */
-export const CLOUD_PR_WATCH_REST_WAKE_MS = 10 * 60_000;
-/**
- * The same on a DAEX Cloud Mac, whatever CI does: each wake starts a new Mac
- * session, so a shorter wait would keep it running most of the time.
- */
-export const CLOUD_MAC_PR_WATCH_REST_WAKE_MS = 30 * 60_000;
-
-/** A resting Linux computer with undelivered remote outbox entries that couldn't be handed to the cloud queue wakes after this wait to retry. */
-export const CLOUD_OUTBOX_REST_WAKE_MS = 5 * 60_000;
-/** The same on a DAEX Cloud Mac, matching its PR-watch cadence so short wakes don't churn Mac sessions. */
-export const CLOUD_MAC_OUTBOX_REST_WAKE_MS = 30 * 60_000;
-
-/**
- * Undelivered remote child/scout wakes to an offline laptop never schedule a
- * polling self-wake on a resting DAEX Cloud computer: they retry naturally the
- * next time the computer is awake for real work.
- */
-export function outboxRestWakeAfterMs(_args: {
-  nextRetryAt: number | null;
-  onMac: boolean;
-  now?: number;
-}): number | null {
-  return null;
-}
-
-/**
- * Resting PR watches rely on server-side ETag polling (`prWakes.ts`, which
- * wakes only when GitHub actually changes). Blind self-wake polling is disabled
- * so a resting cloud computer never wakes repeatedly when no GitHub App token
- * is available or a watch cannot be read.
- */
-export function prWatchRestWakeAfterMs(_args: {
-  watches: ReadonlyArray<{ checksPending: boolean }>;
-  serverWatched: boolean;
-  onMac: boolean;
-  readFailed?: boolean;
-}): number | null {
-  return null;
-}
 
 /** GitHub's rules for an owner login: letters, digits, `-` and `_`, 39 at most. */
 const REPO_OWNER = /^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,38})$/;
@@ -71,8 +28,8 @@ const timeOf = (at: string | null | undefined): number => {
  * that is no commit id goes as none. At most
  * {@link CLOUD_PR_WAKE_MAX_PER_COMPUTER}: PRs waiting on CI first, then the
  * most recently changed. `capped` when a valid PR was left out by that limit:
- * the server then watches only part of the list, so the computer keeps its
- * own wake for the rest.
+ * the server then watches only part of the list, and nothing watches the rest
+ * until the computer is awake again.
  */
 export function restPrWakeWatches(snapshots: readonly PrWatchRestSnapshot[]): {
   watches: CloudPrWatchInput[];

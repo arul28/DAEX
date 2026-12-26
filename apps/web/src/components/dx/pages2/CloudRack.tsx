@@ -1,6 +1,6 @@
 import { useRef, type CSSProperties } from "react";
 import { cn } from "../../../lib/cn";
-import { FREE_PLAN, PRICING_PLANS, SMALL_SIZE, formatCount } from "../../../lib/cloudPricing";
+import { FREE_PLAN, NAMED_SIZES, PRICING_PLANS, SMALL_SIZE, formatCount } from "../../../lib/cloudPricing";
 import { MARKETING_SCREENS } from "../../../lib/marketingAnalytics";
 import { StepCounter, useTrackStep } from "../../../app/pages/product/kit";
 import { AppleMark, LinuxMark } from "../../home/marks";
@@ -80,7 +80,7 @@ export function CloudRack({ className }: { className?: string }) {
     per: "hour",
   };
   const rest = view.machines
-    .filter((machine) => machine.kind !== "iphone")
+    .filter((machine) => machine.kind === "mac" || NAMED_SIZES.some((size) => size.id === machine.id))
     .map((machine, i): Machine => {
       const fullMatch = pricing.full.machines.find((m) => m.id === machine.id);
       return {

@@ -1,4 +1,5 @@
 import { CLOUD_WAKE_WAIT_MS } from "../../../shared/adeCloud";
+import { CLOUD_COMPUTER_SIGNED_OUT_CONNECT } from "../../../shared/cloudMac";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { remoteProjectBindingKey } from "../../../shared/projectIdentity";
 import type { OpenProjectBinding } from "../../../shared/types/core";
@@ -7,6 +8,8 @@ import { ipcErrorMessage } from "../../lib/format";
 import type { AdeCloudLaneComputer } from "../../state/adeCloudLaneIndex";
 import { connectWithRetry } from "./connectWithRetry";
 import { connectMachine } from "../../lib/machineConnect";
+import { connectionOnline } from "../../state/laneMachineRouting";
+import { refreshCloudMachines } from "../remoteTargets/useCloudMachines";
 import { MachineConnectError, sameMachineKey } from "../../../shared/machineAddress";
 import { BRAND } from "../../../shared/brand";
 
@@ -81,6 +84,12 @@ export async function resolveAdeCloudLaneBinding(args: {
     if (project) return bindingFor(connection.target, project);
     const known = args.knownBindingFor(connection.target.id);
     if (known?.kind === "remote" && known.targetId === connection.target.id) return known;
+  }
+  // No wait can reach it: the reason now, not after minutes of tries.
+  if (lane.signedOut && !connectionOnline(connection ?? undefined)) {
+    // It can be signed in from another device since the last read: the next send knows.
+    refreshCloudMachines();
+    throw new Error(CLOUD_COMPUTER_SIGNED_OUT_CONNECT);
   }
 
   let target: { id: string; name: string; hostname?: string | null } | null = connection?.target ?? null;

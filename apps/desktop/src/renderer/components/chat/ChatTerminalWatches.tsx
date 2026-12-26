@@ -6,7 +6,7 @@ import { isUnsupportedAdeActionError } from "../../../shared/codedError";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { keepEmptyArray, reuseStructurallyEqualArray } from "../../lib/stableIdentity";
 import { showToast } from "../app/toast/toastStore";
-import { chatComputerAwayFailure, chatReadFailure, requireChatPin, withChatPin, type ChatReadFailure } from "./chatMachinePin";
+import { chatComputerAwayFailure, chatReadFailure, requireChatPin, withChatPin, type ChatComputerAway, type ChatReadFailure } from "./chatMachinePin";
 import { useReadRetryOnReconnect } from "../../state/projectMachines";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
@@ -24,8 +24,8 @@ export function useChatTerminalWatches(
   sessionId: string | null | undefined,
   pin: OpenProjectBinding | null,
   pinKey: string | null,
-  /** The chat's ADE Cloud computer is asleep or deleted: nothing is read (a read never wakes it). */
-  away: "asleep" | "gone" | null = null,
+  /** The chat's ADE Cloud computer is asleep, restarting or deleted: nothing is read (a read never wakes it). */
+  away: ChatComputerAway | null = null,
 ): {
   watches: TerminalWatchSummary[];
   /** The read failed: the pane says so instead of showing no watches. */
@@ -148,6 +148,7 @@ export function TerminalWatchRow({
   onStop?: (watch: TerminalWatchSummary) => void;
 }) {
   const parts = [
+    watch.machine ? `on ${watch.machine}` : null,
     watch.match ? `on ${watch.match}` : "any output",
     wakeStatusLabel(watch),
     remainingLabel(watch.expiresAt, Date.now()),
@@ -156,7 +157,7 @@ export function TerminalWatchRow({
     <div
       className="group grid min-h-[34px] grid-cols-[minmax(0,1fr)_auto] items-center gap-1 rounded-md px-2 py-1 transition-colors hover:bg-fg/[0.035]"
       data-terminal-watch={watch.watchId}
-      title={`Wakes this chat when "${watch.terminalTitle}" prints new output`}
+      title={`Wakes this chat when "${watch.terminalTitle}"${watch.machine ? ` on ${watch.machine}` : ""} prints new output`}
     >
       <div className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-center gap-x-1.5">
         <Eye aria-hidden size={11} weight="bold" className="shrink-0 text-cyan-300/55" />

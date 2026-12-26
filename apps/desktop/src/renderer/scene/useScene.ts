@@ -11,10 +11,10 @@
  * `reshuffleScene()` picks again on demand.
  */
 
-import { useCallback, useEffect, useSyncExternalStore } from "react";
+import { createContext, useCallback, useContext, useEffect, useSyncExternalStore } from "react";
 import { getAppearanceState, useAppearanceStore } from "../state/appearanceStore";
 import { DEFAULT_SCENE_PREFERENCES, type ScenePreferences, type SceneTexture } from "./scenePreferences";
-import { BUNDLED_SCENES, findBundledScene, isUserSceneId, readScreenPixels, sceneFitsScreen, sceneSrcForScreen, type ScreenPixels } from "./sceneLibrary";
+import { BUNDLED_SCENES, findBundledScene, isUserSceneId, readScreenPixels, sceneFitsScreen, sceneSrcForScreen, type BundledScene, type ScreenPixels } from "./sceneLibrary";
 import { extractScenePalette, type ScenePalette } from "./scenePalette";
 import { listUserScenes, subscribeUserScenes, userSceneUrl, type UserSceneSummary } from "./userScenes";
 
@@ -316,6 +316,13 @@ export function sceneWillShowPicture(prefs: ScenePreferences): boolean | null {
 }
 
 /**
+ * A page with a picture of its own (DAEX Upstream): every surface inside draws
+ * this one, whatever the person chose for the rest of the app. Their choice,
+ * and the colours it gives the theme, stay as they are.
+ */
+export const PagePictureContext = createContext<BundledScene | null>(null);
+
+/**
  * `untouched` replaces the shipped default for a person who never picked a
  * scene (ADE Web's signed-out page opens on a picture, not the flat
  * background). A scene they chose always wins.
@@ -329,15 +336,16 @@ export function useActiveScene(options: { untouched?: ScenePreferences } = {}): 
   // pick against the pictures that fit there and a bundled picture loads the
   // file sized for it.
   const screen = useScreenPixels();
-  const usesUserLibrary = prefs.mode === "shuffle" || isUserSceneId(prefs.imageId);
+  const own = useContext(PagePictureContext);
+  const usesUserLibrary = !own && (prefs.mode === "shuffle" || isUserSceneId(prefs.imageId));
 
   useEffect(() => {
     if (usesUserLibrary) ensureUserScenes();
   }, [usesUserLibrary]);
 
   // Shuffle waits for the user library so a user picture can win the draw.
-  const waitingForLibrary = prefs.mode === "shuffle" && !userScenesLoaded && !shufflePick;
-  const id = waitingForLibrary ? null : sceneIdFor(prefs);
+  const waitingForLibrary = !own && prefs.mode === "shuffle" && !userScenesLoaded && !shufflePick;
+  const id = own || waitingForLibrary ? null : sceneIdFor(prefs);
 
   const key = id ? entryKey(id, screen) : null;
   useEffect(() => {
@@ -346,6 +354,20 @@ export function useActiveScene(options: { untouched?: ScenePreferences } = {}): 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
 
+  if (own) {
+    return {
+      kind: "image",
+      id: own.id,
+      name: own.name,
+      url: sceneSrcForScreen(own, screen),
+      position: own.position,
+      showImage: true,
+      texture: "none",
+      dim: 0,
+      matchTheme: false,
+      palette: null,
+    };
+  }
   if (!id) {
     if (prefs.mode === "plain") return { kind: "plain" };
     return waitingForLibrary ? { kind: "gradient", pending: true } : { kind: "gradient" };

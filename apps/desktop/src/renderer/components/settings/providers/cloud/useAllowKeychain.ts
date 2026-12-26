@@ -12,7 +12,9 @@ import type { OpenProjectBinding } from "../../../../../shared/types";
 import type { RunWrite } from "./signInWrites";
 import { BRAND } from "../../../../../shared/brand";
 import { showToast } from "../../../app/toast/toastStore";
-import { keyringAllowWords } from "./adeCloudSignInModel";
+import { keyringWords } from "./adeCloudSignInModel";
+import { confirmKeyringPrompt } from "./keychainPrompt";
+import type { ProviderLoginKeyringStore } from "../../../../../shared/types/providerLogins";
 
 /** One call in flight for each slot (the keyring allow, the GitHub CLI read), outside any view. */
 const inFlight = new Map<string, Promise<unknown>>();
@@ -60,9 +62,13 @@ export function useAllowKeychain(
  * macOS often does not ask (agy saved the item through `security`), so
  * without the toast a click looked like it did nothing.
  */
-export function useAllowAntigravityKeychain(runWrite: RunWrite, accountPin: OpenProjectBinding | null): { allowing: boolean; allow: () => void } {
+export function useAllowAntigravityKeychain(runWrite: RunWrite, accountPin: OpenProjectBinding | null): {
+  allowing: boolean;
+  /** `store`: this computer's, from its status. Where it can prompt, "Are you at this Mac?" comes first. */
+  allow: (store: ProviderLoginKeyringStore | null | undefined) => void;
+} {
   const run = useCallback(async () => {
-    let store: Parameters<typeof keyringAllowWords>[0] = null;
+    let store: Parameters<typeof keyringWords>[0] = null;
     const done = await runWrite(
       "allow:antigravity",
       async () => {
@@ -76,10 +82,17 @@ export function useAllowAntigravityKeychain(runWrite: RunWrite, accountPin: Open
       showToast({
         tone: "success",
         title: `Your ${BRAND.NAME} account has this computer's Antigravity sign-in`,
-        message: `${BRAND.NAME} read it from ${keyringAllowWords(store).where} and saved it in your account, so ${BRAND.CLOUD_NAME} can use it.`,
+        message: `${BRAND.NAME} read it from ${keyringWords(store).where} and saved it in your account, so ${BRAND.CLOUD_NAME} can use it.`,
       });
     }
     return done;
   }, [accountPin, runWrite]);
-  return useAllowKeychain(run);
+  const { allowing, allow } = useAllowKeychain(run);
+  const ask = useCallback((store: ProviderLoginKeyringStore | null | undefined) => {
+    void confirmKeyringPrompt(store, `${BRAND.NAME} reads Antigravity's sign-in from ${keyringWords(store).where} and saves it to your ${BRAND.NAME} account.`)
+      .then((ok) => {
+        if (ok) allow();
+      });
+  }, [allow]);
+  return { allowing, allow: ask };
 }

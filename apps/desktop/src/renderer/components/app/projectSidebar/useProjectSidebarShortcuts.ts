@@ -40,8 +40,9 @@ export function useProjectSidebarShortcuts(args: {
   keybindings: KeybindingsSnapshot | null;
   navigate: (path: string) => void;
   sidebarLocked?: boolean;
+  hidePrs?: boolean;
 }): void {
-  const { enabled, projectRoot, keybindings, navigate, sidebarLocked = false } = args;
+  const { enabled, projectRoot, keybindings, navigate, sidebarLocked = false, hidePrs = false } = args;
 
   const shortcutIndex = useMemo(() => {
     type SidebarAction = { kind: "toggle" } | { kind: "tab"; to: string };
@@ -54,7 +55,7 @@ export function useProjectSidebarShortcuts(args: {
         ),
         value: { kind: "toggle" },
       },
-      ...visibleProjectSidebarTabs(PROJECT_SIDEBAR_TABS).flatMap((tab) =>
+      ...visibleProjectSidebarTabs(PROJECT_SIDEBAR_TABS, { hidePrs }).flatMap((tab) =>
         tab.keybinding
           ? [{
             binding: getEffectiveBinding(keybindings, tab.keybinding.id, tab.keybinding.fallback),
@@ -64,7 +65,7 @@ export function useProjectSidebarShortcuts(args: {
       ),
     ];
     return createKeybindingIndex(entries);
-  }, [keybindings]);
+  }, [hidePrs, keybindings]);
 
   useEffect(() => {
     if (!enabled) return;

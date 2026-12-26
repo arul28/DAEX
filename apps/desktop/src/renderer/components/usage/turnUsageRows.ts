@@ -126,14 +126,17 @@ export function useTurnUsageRowTargets(): (row: AdeTurnUsageSummaryRow) => TurnU
       ? buildDeeplink({ kind: "bot", botId })
       : null;
     const link = scoutLink ?? row.link ?? null;
+    // The project's own CTO has no scout id: its chat is on the CTO page, never in Work.
+    const opensCto = !scoutLink && row.inProject === true && role === "scout";
     let open: (() => void) | null = null;
     if (scoutLink) open = () => openAdeDeeplink(scoutLink);
+    else if (opensCto) open = () => navigateToAppTarget({ kind: "route", route: "/cto" });
     else if (row.inProject && row.sessionId) open = () => openTurnUsageSession(row);
     else if (row.link) {
       const owned = row.link;
       open = () => openAdeDeeplink(owned);
     }
-    return { label, subtitle, kind: turnUsageSessionKind(row), scoutName, opensScout: scoutLink != null, open, link };
+    return { label, subtitle, kind: turnUsageSessionKind(row), scoutName, opensScout: scoutLink != null || opensCto, open, link };
   }, [bots]);
 }
 

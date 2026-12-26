@@ -28,8 +28,8 @@ const COMMAND_EXISTS_PROBE_TIMEOUT_MS = 10_000;
  * creates one, so the next synchronous read still probes the command.
  */
 const commandExistsCache = new Map<string, { available: boolean; checkedAt: number }>();
-/** The commands with a background probe in flight. A request for one joins it. */
-const commandExistsRefreshing = new Set<string>();
+/** The background probes in flight. A request for one of those commands joins it. */
+const commandExistsRefreshing = new Map<string, Promise<void>>();
 
 /**
  * `commandExists`, run off the event loop. Resolves `null` when the probe could
@@ -57,11 +57,11 @@ async function commandExistsOffThread(command: string): Promise<boolean | null> 
  * answer checked after this probe started (a synchronous first probe that ran
  * while it was in flight) is newer, so this probe does not replace it.
  */
-function refreshCommandExists(command: string): void {
-  if (commandExistsRefreshing.has(command)) return;
-  commandExistsRefreshing.add(command);
+function refreshCommandExists(command: string): Promise<void> {
+  const running = commandExistsRefreshing.get(command);
+  if (running) return running;
   const startedAt = Date.now();
-  void commandExistsOffThread(command)
+  const probe = commandExistsOffThread(command)
     .catch(() => null)
     .then((available) => {
       if (available === null) return;
@@ -72,6 +72,8 @@ function refreshCommandExists(command: string): void {
     .finally(() => {
       commandExistsRefreshing.delete(command);
     });
+  commandExistsRefreshing.set(command, probe);
+  return probe;
 }
 
 /**
@@ -89,7 +91,7 @@ function refreshCommandExists(command: string): void {
 export function commandExistsCached(command: string): boolean {
   const cached = commandExistsCache.get(command);
   if (cached) {
-    if (Date.now() - cached.checkedAt >= COMMAND_EXISTS_CACHE_MS) refreshCommandExists(command);
+    if (Date.now() - cached.checkedAt >= COMMAND_EXISTS_CACHE_MS) void refreshCommandExists(command);
     return cached.available;
   }
   const available = commandExists(command);
@@ -100,11 +102,10 @@ export function commandExistsCached(command: string): boolean {
 /**
  * Starts the first probe of each command in the background, so the first
  * `commandExistsCached` call for it usually finds an answer and does not probe.
+ * A caller that can wait for the answers does, and then never probes.
  */
-export function prewarmCommandExists(commands: readonly string[]): void {
-  for (const command of commands) {
-    if (!commandExistsCache.has(command)) refreshCommandExists(command);
-  }
+export async function prewarmCommandExists(commands: readonly string[]): Promise<void> {
+  await Promise.all(commands.filter((command) => !commandExistsCache.has(command)).map(refreshCommandExists));
 }
 
 export function isCursorAdminApiKey(value: string | null | undefined): boolean {

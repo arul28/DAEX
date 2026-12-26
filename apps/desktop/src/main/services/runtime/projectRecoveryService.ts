@@ -44,7 +44,7 @@ import {
 import { readVolumeSpace } from "../storage/volume";
 import { pathsEqual } from "../shared/pathCompare";
 import { findTrashedProjectData, forgetTrashLookup, restoreTrashedProjectData } from "./projectDataTrash";
-import { isLocalReleaseBuildOutputError } from "../../../shared/runtimeErrors";
+import { isLocalReleaseBuildOutputError, errorMessage } from "../../../shared/runtimeErrors";
 import { DESKTOP_CLIENT_NAMES } from "../../../shared/runtimeClientNames";
 import { clearLastFailure, readLastFailure } from "./lastFailureStore";
 import { BRAND } from "../../../shared/brand";
@@ -160,10 +160,6 @@ export type ProjectRecoveryServiceDeps = {
   /** Closes this window's open copy of the project, so a fresh start reopens it clean. */
   closeProject?: (projectRoot: string) => Promise<void>;
 };
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function toSafeBytes(value: number | bigint): number {
   const numberValue = typeof value === "bigint" ? Number(value) : value;

@@ -15,6 +15,7 @@ import type {
   CloudSavedChatPage,
   CloudSavedChatReadArgs,
   CloudSavedChatsListArgs,
+  CloudSavedLaneDeleteArgs,
 } from "../../../shared/cloudSavedChats";
 import type {
   CloudCheckoutResult,
@@ -44,13 +45,18 @@ import type {
   CloudPlanCleanupPick,
   CloudPlanId,
   CloudReferralSummary,
+  CloudRunnerChatMoveRequest,
+  CloudRunnerChatMoveResponse,
   CloudSponsoredIndexAnswer,
   CloudSponsoredIndexRequest,
   CloudSurveyRewardRequest,
   CloudSurveyRewardResult,
   CloudUpdateChannel,
   CloudUpdateCheck,
+  CloudComputerSignInAnswer,
 } from "../../../../../account-directory/src/cloud/contract";
+
+import type { CloudResizeResources, CloudSignInAsk } from "../../../shared/cloudMachineActions";
 
 export type { CloudExecResult, CloudInstance, CloudLaneWithoutComputer, CloudUpdateChannel, CloudUpdateCheck };
 
@@ -104,7 +110,19 @@ export type CloudProvider = {
   accessAnswer?(): Promise<CloudAccessAnswer>;
   /** Plan, hours, disk and billing state (`/cloud/account`). */
   getAccount(): Promise<CloudAccountState>;
-  listInstances(): Promise<CloudInstance[]>;
+  /**
+   * Lists the account's cloud computers. Defaults to a fresh conditional GET
+   * (`maxAgeMs = 0`); callers that tolerate a short in-memory TTL across bursts
+   * (e.g. parallel remote-work target checks) opt in explicitly via `maxAgeMs`.
+   * Parallel reads share one request. Once `overdue` aborts, later reads don't
+   * join that request, so a retry sends its own.
+   */
+  listInstances(options?: { maxAgeMs?: number; overdue?: AbortSignal }): Promise<CloudInstance[]>;
+  /**
+   * Authoritative lowercased machine keys of the account's live DAEX Cloud computers
+   * from `/cloud/bootstrap?instances=0` (allowed even for blocked/read-only accounts).
+   */
+  listCloudMachineKeys?(options?: { overdue?: AbortSignal }): Promise<Set<string>>;
   getInstance(id: string): Promise<CloudInstance>;
   /** Resolves once the machine is running. `signal` stops waiting; the caller finds the machine by its `ade_request_id` tag and deletes it. */
   createInstance(input: CloudCreateInstanceInput, signal?: AbortSignal): Promise<CloudInstance>;
@@ -113,6 +131,8 @@ export type CloudProvider = {
    * lane the computer was made for as a lane without a computer.
    */
   deleteInstance(id: string, context?: { who?: string | null; reason?: string; keepLane?: { branchRef: string | null } | null; keepChats?: boolean; onlyIfRestedAt?: number }): Promise<void>;
+  /** What a chat borrowed follows it to its new chat id. A server from before it answers 404. */
+  moveRunnerChat(ask: CloudRunnerChatMoveRequest): Promise<CloudRunnerChatMoveResponse>;
   /** The account's lanes whose computer is gone while the lane stays. Needs no wake. */
   listLanesWithoutComputer(): Promise<CloudLaneWithoutComputer[]>;
   /** Ends a lane without a computer (the person deleted the lane). True when there was one. */
@@ -145,6 +165,8 @@ export type CloudProvider = {
    * server logs that start as the call's, not as the person's own Start.
    */
   startInstance(id: string, options?: CloudStartOptions): Promise<string>;
+  /** One step of signing a computer that lost its DAEX sign-in in again: ask again until `done`. The first ask wakes a resting one. */
+  signInInstance(id: string, ask: CloudSignInAsk): Promise<CloudComputerSignInAnswer>;
   /** Stops the machine (no memory kept). Only an explicit start brings it back. */
   stopInstance(id: string): Promise<string>;
   /**
@@ -166,7 +188,7 @@ export type CloudProvider = {
   reportDiskUsage?(id: string, report: CloudDiskUsageReport): Promise<void>;
   /** The computer's own report of hours near full CPU with no chat turn or agent working (the owner's daily report). */
   reportSustainedCpu?(id: string, report: CloudSustainedCpuReport): Promise<void>;
-  /** The computer's own brain is busy (\`POST /cloud/instances/:id/use\`): on a DAEX Cloud Mac this keeps NoMac's idle stop away. */
+  /** The computer's own brain is busy (\`POST /cloud/instances/:id/use\`): on a DAEX Cloud Mac this keeps NoMac's idle stop away. Nobody's use of it: that has its own report. */
   reportComputerUse?(id: string): Promise<void>;
   /** Changes the size in place: the machine restarts, files stay, the disk only grows. */
   /** `origin: "auto"` marks the computer's own disk grower, for the server's analytics. */
@@ -174,11 +196,11 @@ export type CloudProvider = {
    * `origin: "auto"`: the computer's own grow or move, not a person's. With
    * `launchId` it is that server launch's setup moving its own computer up a
    * size (`CLOUD_AUTO_SIZE`); the server refuses it with 409 `size_kept` when
-   * the launch's size was picked, the agent limits keep it, or it moved once.
+   * the launch's size was picked, or it moved once.
    * `origin: "mcp"`: an outside agent asked, refused on the free plan
    * (`outside_agent_free_plan`).
    */
-  resizeInstance(id: string, resources: { cpu?: number; memory?: number; disk?: number }, options?: { computerIdle?: boolean; origin?: "auto" | "mcp"; launchId?: string }): Promise<string>;
+  resizeInstance(id: string, resources: CloudResizeResources, options?: { computerIdle?: boolean; origin?: "auto" | "mcp"; launchId?: string }): Promise<string>;
   createBackup(id: string): Promise<{ id: string | null; created: number | null; sizeBytes: number | null }>;
   setAutoSleep(id: string, policy: { autoSleep: boolean; idleTimeoutSeconds?: number }): Promise<void>;
   addPublicPort(id: string, input: { port: number; label: string }): Promise<{ port: number; url: string }>;
@@ -264,7 +286,7 @@ export type CloudProvider = {
   readSavedChat(args: CloudSavedChatReadArgs): Promise<CloudSavedChatPage | null>;
   deleteSavedChat(args: CloudSavedChatDeleteArgs): Promise<void>;
   /** Deletes a lane's saved chats, CLI/shell copies, capsules, Git summary and `@` menu under one machine key. */
-  deleteSavedChatsForLane(args: { machineKey: string; laneId: string }): Promise<void>;
+  deleteSavedChatsForLane(args: CloudSavedLaneDeleteArgs): Promise<void>;
   settleSavedChats(args: { machineKey: string; chatIds: string[]; settled: boolean }): Promise<{ ok: true; chatIds: string[]; settledAt: string | null }>;
   /** The ADE Cloud iPhone (`/cloud/phone`): who may use it, the plan's minutes, the live phone. */
   /** `chat`: also what that chat's phones used this period (`CloudPhoneState.chatUse`, from a server that keeps it). */

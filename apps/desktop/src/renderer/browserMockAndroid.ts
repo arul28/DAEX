@@ -361,7 +361,7 @@ export function createMockAndroidEmulator(): AndroidEmulatorPreloadApi {
     ...setup,
     ...tools,
     ...systemImages.api,
-    // Settings › Android devices: each machine's preferences, in memory.
+    // Settings › Simulators › Android emulators: each machine's preferences, in memory.
     ...createMockAndroidPreferences({ emit }),
     getStatus: async (args, pin) => delay(status(args?.laneId ?? null, pin?.kind === "remote"), 60),
     listDevices: async (args) => {

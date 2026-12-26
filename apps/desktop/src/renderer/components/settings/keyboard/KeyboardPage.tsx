@@ -1,30 +1,22 @@
-import { useMemo, type CSSProperties } from "react";
+import { useMemo } from "react";
 import type { KeybindingsSnapshot } from "../../../../shared/types";
 import { readKeybindingsSnapshot } from "../../../lib/keybindingStore";
 import { isWebClientMode } from "../../../lib/webClientMode";
 import { useAppStore } from "../../../state/appStore";
 import { useQuickSlotsStore } from "../../../quickSlots/quickSlotsStore";
-import { SettingsColumn } from "../primitives";
+import { ModernRows, ModernSection } from "../primitives";
 import { CaptureGestureSection } from "../CaptureGestureSection";
 import { currentKeyboardPlatform, useShortcutNotes } from "./keyboardParts";
 import { QuickSlotsCards } from "./QuickSlotsCards";
 import { ShortcutsCard } from "./ShortcutsCard";
 import { QuickPromptSection } from "./QuickPromptSection";
-import "../integrations/integrationPage.css";
 import "./keyboardPage.css";
 
-/** The cards are shared with the integration pages, which tint them; here they are plain. */
-const PAGE_VARS = {
-  "--ig-accent": "var(--color-fg)",
-  "--provider-accent": "var(--color-fg)",
-  "--provider-brand": "var(--color-fg)",
-} as CSSProperties;
-
 /**
- * Settings › Keyboard: the shortcuts, then Quick slots and the model profiles
- * they can run. One page, because a chord can only mean one thing: the shortcut
- * list flags a chord a Quick slot would take first, and the Quick slots card
- * names the shortcuts its leader hides.
+ * Settings › Keyboard: keys that work across the whole computer, then app
+ * shortcuts, Quick slots, and the rest under More. One page, because a chord
+ * can only mean one thing: the shortcut list flags a chord a Quick slot would
+ * take first, and Quick slot options name the shortcuts its leader hides.
  */
 export function KeyboardPage() {
   const platform = useMemo(currentKeyboardPlatform, []);
@@ -34,18 +26,19 @@ export function KeyboardPage() {
   const notes = useShortcutNotes(snapshot, leader, platform, web);
 
   return (
-    <SettingsColumn wide>
-      <div
-        id="keyboard"
-        data-settings-anchor="keyboard"
-        className="ade-pv-provider ade-ig-page ade-kbp-page"
-        style={PAGE_VARS}
-      >
-        <QuickPromptSection snapshot={snapshot} platform={platform} web={web} leader={leader} />
-        <ShortcutsCard snapshot={snapshot} notes={notes} platform={platform} web={web} leader={leader} />
-        <QuickSlotsCards snapshot={snapshot} platform={platform} />
-        {web ? null : <CaptureGestureSection />}
-      </div>
-    </SettingsColumn>
+    <div
+      id="keyboard"
+      data-settings-anchor="keyboard"
+      className="ade-settings-stack ade-kbp-page"
+    >
+      <ModernSection group="Keys that work everywhere" title="Keys that work everywhere">
+        <ModernRows>
+          <QuickPromptSection snapshot={snapshot} platform={platform} web={web} leader={leader} />
+          <CaptureGestureSection web={web} />
+        </ModernRows>
+      </ModernSection>
+      <ShortcutsCard snapshot={snapshot} notes={notes} platform={platform} web={web} leader={leader} />
+      <QuickSlotsCards snapshot={snapshot} platform={platform} />
+    </div>
   );
 }

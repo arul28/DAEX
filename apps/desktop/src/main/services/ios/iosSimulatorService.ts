@@ -31,7 +31,6 @@ import type {
   AppleDeviceCreateArgs,
   AppleDeviceListArgs,
   AppleRunTestsArgs,
-  AppleRunTestsResult,
   AppleLocalReleaseArgs,
   AppleLocalReleaseResult,
   AppleExpoPreviewArgs,
@@ -48,6 +47,7 @@ import type {
   AppleWindowLayoutResult,
   AppleDeviceListResult,
   AppleDeviceOrientation,
+  AppleDevicePose,
   AppleFrameArgs,
   AppleFrameResult,
   AppleSettleArgs,
@@ -94,6 +94,7 @@ import type {
   IosSimulatorDrawerMode,
   IosSimulatorEventPayload,
   IosSimulatorDragArgs,
+  IosSimulatorTouchArgs,
   IosSimulatorInspectPointArgs,
   IosSimulatorInspectResult,
   IosSimulatorLaunchProgress,
@@ -181,15 +182,20 @@ import {
   type IosWebDiagnostics,
 } from "../../../shared/types/iosSimulator";
 import { abbreviatePathTail } from "../../../shared/pathDisplay";
-import { APPLE_AUTO_RECORD_SETTING_KEY } from "../../../shared/appleDeviceSettings";
+import {
+  APPLE_AUTO_RECORD_SETTING_KEY,
+  clampAppleMaxLongEdge,
+  parseApplePreferredCodec,
+} from "../../../shared/appleDeviceSettings";
+import type { AppleLiveTouchSample } from "./appleStreamLiveInput";
 import { createAppleWindowControl } from "./appleWindowControl";
-import { commandExistsCached } from "../ai/utils";
+import { commandExistsCached, prewarmCommandExists } from "../ai/utils";
 import type { Logger } from "../logging/logger";
 import { pngDimensions } from "../shared/imageDimensions";
 import { isPathInside } from "../shared/pathCompare";
-import { terminateProcessTree } from "../shared/processExecution";
 import { getErrorMessage, isPathEscapeError, isRecord, resolvePathWithinRoot, signalChildProcessTree } from "../shared/utils";
 import { createIosDeviceHub, isSecureField, type IosDeviceHub } from "./iosDeviceHub";
+import { isLaunchedAppInFront } from "./iosDeviceTools";
 import { buildElementRef, describeElement } from "./iosSemanticActions";
 import { AppleDeviceExistsError, AppleDeviceNotLaneOwnedError, AppleLaneDeviceReleasedError } from "./appleDeviceErrors";
 import { createLaneDeviceRegistry, type AppleLaneDeviceRelease } from "./laneDeviceRegistry";
@@ -227,6 +233,7 @@ import {
   runOnPhysicalDevice as runPhysicalDeviceFastPath,
 } from "../apple/applePhysicalDevice";
 import { APPLE_GIT_ENV, appleNetworkPathRefusal, appleWorkspacePath, entersDaexData, isNetworkPath, isNotAGitRepository, resolveAppleNamedFolder } from "../apple/appleWorkspace";
+import { iphoneApplicationTargets, readXcodeProject } from "../apple/xcodeProjectFile";
 import type { CloudUnsignedIpaFn } from "../apple/unsignedIpaBuilder";
 import type { AppDropVaultStore } from "../apple/appDropShareProvider";
 import { createAppDropShareService } from "../apple/appDropShareService";
@@ -242,8 +249,10 @@ import {
 } from "./laneDeviceMaintenance";
 import type { SimulatorReclaimFacts, SimulatorReclaimLaneDevice } from "./simulatorMemoryReclaim";
 import {
+  acquireSharedSimHelperClient,
   createSimHelperClient,
   resolveSimHelperExecutablePath,
+  sharedSimHelperPoolKey,
   simHelperProtocolMessage,
   simHelperSearchSummary,
   SIM_HELPER_EXITED_EVENT,
@@ -251,6 +260,17 @@ import {
   type SimHelperClient,
   type SimHelperTransport,
 } from "./simHelperClient";
+import {
+  abortErrorFromSignal,
+  isAbortError,
+  linkAbortSignal,
+  makeAbortError,
+  raceWithAbort,
+  sharedXcodeBuildGate,
+  type XcodeBuildGateOwner,
+} from "./xcodeBuildGate";
+import { runStreamedCommand, StalledCommandError, XCODEBUILD_STALL_MS } from "./xcodebuildProcess";
+import { requestSignal } from "../runtime/callerScope";
 import {
   appleTypingPace,
   createSimRecordingService,
@@ -261,10 +281,12 @@ import {
   type SimRecordingServiceDeps,
 } from "./recording/simRecordingService";
 import { createLaneDeviceLifecycle } from "./laneDeviceLifecycle";
+import { laneBusyReasons } from "./laneBusyReasons";
+import type { AppleLaneBusyReason, AppleShutdownResult, AppleTestRunOutcome } from "../../../shared/types/appleDeviceStatus";
 import { createAppleDuoService, parseHelperPosture } from "./appleDuoService";
 import { createDeviceLeases } from "../device/deviceLease";
 import { normalizeBuildConfiguration, normalizeLaunchArguments } from "./iosLaunchArgs";
-import { appleDeviceTypeSupportsDuo, appleOrientationFamily, isAppleDeviceOrientation } from "../../../shared/appleOrientation";
+import { APPLE_HELPER_ORIENTATION_VALUE, appleDeviceTypeSupportsDuo, appleOrientationFamily, isAppleDeviceOrientation } from "../../../shared/appleOrientation";
 import { createSimulatorPower } from "./simulatorPower";
 import type { AppleRemoteViewerProbe } from "./appleStreamRelayForService";
 import { SIMCTL_MISSING } from "../../../shared/xcodeToolchain";
@@ -278,7 +300,6 @@ const ADE_IOS_BUNDLE_ID = "com.ade.ios";
 const ADE_IOS_PROJECT = path.join("apps", "ios", "ADE.xcodeproj");
 const ADE_IOS_SCHEME = "ADE";
 const ADE_IOS_INSPECTOR_SNAPSHOT_PATH = path.join("Documents", "ade-inspector-elements.json");
-const IOS_APPLICATION_PRODUCT_TYPE = "com.apple.product-type.application";
 const XCODE_MCP_DOCS_URL = "https://developer.apple.com/documentation/xcode/giving-external-agents-access-to-xcode";
 const TOOL_STATUS_CACHE_MS = 10_000;
 const SIMCTL_MISSING_RECHECK_MS = 60_000;
@@ -286,6 +307,10 @@ const STATUS_THROTTLE_MS = 500;
 const DEVICE_LIST_THROTTLE_MS = 500;
 const SIMCTL_BOOTSTATUS_TIMEOUT_MS = 90_000;
 const SIMCTL_INSTALL_TIMEOUT_MS = 180_000;
+/** Bounded best-effort terminate before `simctl install` so a wedged app does not stall install for 180s. */
+const SIMCTL_PRE_INSTALL_TERMINATE_TIMEOUT_MS = 10_000;
+/** Bounded process-health probe when a screen snapshot returns 0 elements. */
+const EMPTY_SNAPSHOT_HEALTH_PROBE_TIMEOUT_MS = 2_000;
 // A swipe with no duration reads as a flick and does not scroll or drag.
 const DEFAULT_SWIPE_DURATION_MS = 180;
 /**
@@ -305,18 +330,6 @@ const MACOS_ONLY_MESSAGE = "iOS Simulator control is only available on macOS.";
 // Relative to the build root's data folder (`resolveLaneAdeDir`).
 const SCREENSHOT_CACHE_SEGMENTS = ["cache", "ios-simulator", "screenshots"] as const;
 const SCREENSHOT_KEEP_COUNT = 20;
-
-/**
- * Helper `orientation` values. These match `HIDInjector`'s
- * UIInterfaceOrientation constants (landscape-right=3, landscape-left=4),
- * not UIDeviceOrientation, which swaps the two landscapes.
- */
-const HELPER_ORIENTATION_VALUE: Record<AppleDeviceOrientation, number> = {
-  portrait: 1,
-  "portrait-upside-down": 2,
-  "landscape-right": 3,
-  "landscape-left": 4,
-};
 
 function isAppleHardwareButtonName(value: string): value is AppleHardwareButtonName {
   return (APPLE_HARDWARE_BUTTONS as readonly string[]).includes(value);
@@ -384,6 +397,8 @@ function isAppleScrollDirection(value: string): value is AppleScrollDirection {
 const APPLE_SCROLL_DEFAULT_AMOUNT = 600;
 
 const INPUT_EFFECT_BUDGET_MS = 400;
+/** A tap is watched longer: a slow app answers it late (`defaultTapBudgetMs` in the helper). */
+const TAP_EFFECT_BUDGET_MS = 800;
 const SWIPE_EFFECT_SETTLE_MS = 120;
 const WEBKIT_WARNING_SETTLE_WINDOW_MS = 10_000;
 
@@ -578,6 +593,12 @@ type RunCommand = (command: string, args: string[], options?: {
   stallTimeoutMs?: number;
   /** Every line the command prints is written here too, for the person or the agent to read in full. */
   logPath?: string;
+  /** Aborting terminates the detached process group (SIGTERM -> SIGKILL) and rejects immediately. */
+  signal?: AbortSignal;
+  /** Invoked on mid-run abort with a promise resolving once the child group finishes tearing down. */
+  onTeardownPending?: (done: Promise<void>) => void;
+  /** Called if bounded `SIGKILL` teardown cannot confirm the process group exited. */
+  onUnconfirmedTeardown?: (detail: { pid: number | null; ownGroup: boolean }) => void;
 }) => Promise<{ stdout: string; stderr: string }>;
 type SpawnProcess = typeof spawn;
 type CommandExistsProbe = (command: string) => boolean;
@@ -770,6 +791,8 @@ type CreateIosSimulatorServiceArgs = {
    * refusing to create one.
    */
   laneDeviceStore?: LaneDeviceStore | null;
+  /** The simulator model the person chose for this project (`sim_model`), read when a lane device is made. */
+  readPreferredDeviceType?: (() => string | null) | null;
   /** Unit 2C's recording service. Defaults to the inert stub. */
   recordingService?: SimRecordingService | null;
   /**
@@ -845,11 +868,16 @@ type RootScope = {
   laneId?: string | null;
 };
 
-/** A planner can send a peer an app directory relative to its work copy.
- * Keep ordinary --project Xcode paths on the existing container path. */
+/**
+ * The app folder `--project <folder>` names, or null for an Xcode container
+ * (`App.xcodeproj`) and for a path that isn't there. A planner sends another
+ * Mac `mobile/`; an agent's call arrives with the slash already resolved away,
+ * so a folder that exists is one with or without it.
+ */
 function nativeAppFolder(root: string, projectPath?: string | null): string | null {
   const folder = projectPath?.trim();
-  if (!folder?.endsWith("/") || /\.(?:xcodeproj|xcworkspace)\/+$/i.test(folder)) return null;
+  if (!folder || /\.(?:xcodeproj|xcworkspace)[\\/]*$/i.test(folder) || isNetworkPath(folder)) return null;
+  if (!folder.endsWith("/") && !fs.statSync(path.resolve(root, folder), { throwIfNoEntry: false })?.isDirectory()) return null;
   return appleWorkspacePath(root, folder);
 }
 
@@ -973,6 +1001,13 @@ function isTerminatedByTimeout(error: unknown): boolean {
   return record.killed === true && record.signal === "SIGTERM";
 }
 
+/** The last thing a stopped `simctl` printed ("Waiting on Data Migration: …"): it names what the Mac waits for. */
+function lastSimctlLine(error: unknown): string | null {
+  const { stdout, stderr } = error as { stdout?: unknown; stderr?: unknown };
+  const lines = [stdout, stderr].flatMap((text) => (typeof text === "string" ? text.split(/\r?\n/) : []));
+  return lines.map((line) => line.trim()).filter(Boolean).at(-1)?.slice(0, 300) ?? null;
+}
+
 /**
  * A failed `simctl io … screenshot`. It often exits with nothing on stderr but
  * its "Note: No display specified" line, so the error says how it ended (a
@@ -1082,12 +1117,6 @@ async function firstCompilerErrors(output: string, logPath: string | null, logge
   return errors;
 }
 
-/**
- * A simulator build runs as long as it keeps printing, and is stopped only
- * after this long with no output (a hang): a fixed total cut off healthy
- * cold Release builds, which take over 10 minutes (10.4 on a Mac Studio, 2026-12-08).
- */
-const XCODEBUILD_STALL_MS = 10 * 60_000;
 /** How many full build logs a project keeps, newest first (`.ade/cache/ios-simulator/build-logs`). */
 const XCODEBUILD_LOGS_KEPT = 5;
 
@@ -1111,7 +1140,7 @@ async function formatXcodeBuildFailure(error: unknown, context: { projectPath: s
   const logPath = typeof failure?.logPath === "string" ? failure.logPath : null;
   if (error instanceof StalledCommandError) {
     return new Error([
-      `Building ${context.scheme} for ${context.deviceName} printed nothing for ${Math.round(XCODEBUILD_STALL_MS / 60_000)} minutes, so ${BRAND.NAME} stopped it as stuck.`,
+      `Building ${context.scheme} for ${context.deviceName} ${error.reason}, so ${BRAND.NAME} stopped it as stuck.`,
       `Project: ${context.projectPath}`,
       `Scheme: ${context.scheme}`,
       logPath ? `Full build log: ${logPath}` : null,
@@ -1160,110 +1189,16 @@ function namedSimctlFailure(error: unknown, what: string): unknown {
   ));
 }
 
-/** What a streamed command keeps in memory of each stream for its error summary; the log file has all of it. */
-const STREAMED_OUTPUT_KEEP_CHARS = 2_000_000;
-const STALL_CHECK_MS = 15_000;
-
-/** A streamed command stopped because it printed nothing for its stall limit. */
-class StalledCommandError extends Error {
-  readonly stalled = true;
-}
-
-/**
- * Runs a long command, streaming its output to `logPath`, and stops it only
- * when it printed nothing for `stallTimeoutMs`. Fails like `execFile` does
- * (`code`, `stdout`, `stderr`); a stop fails with a `StalledCommandError`.
- */
-function runStreamedCommand(command: string, args: string[], options: { cwd?: string; env?: NodeJS.ProcessEnv; stallTimeoutMs?: number; logPath?: string }): Promise<{ stdout: string; stderr: string }> {
-  return new Promise((resolve, reject) => {
-    let log: fs.WriteStream | null = null;
-    // A log that could not be written is never named in the error: its output tail is shown instead.
-    let logFailed = false;
-    if (options.logPath) {
-      try {
-        fs.mkdirSync(path.dirname(options.logPath), { recursive: true });
-        log = fs.createWriteStream(options.logPath, { flags: "w" });
-        log.on("error", () => { log = null; logFailed = true; });
-      } catch {
-        log = null;
-        logFailed = true;
-      }
-    }
-    // Its own process group on macOS/Linux, so a stop reaches every tool the
-    // build started (a compiler or script can outlive xcodebuild). Not
-    // detached in effect: nothing here unrefs it, and the brain still waits on it.
-    const ownGroup = process.platform !== "win32";
-    const child = spawn(command, args, { cwd: options.cwd, env: options.env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, detached: ownGroup });
-    const stopAll = (signal: NodeJS.Signals): void => {
-      if (ownGroup && typeof child.pid === "number") {
-        try {
-          process.kill(-child.pid, signal);
-          return;
-        } catch {
-          // The group is gone already, or the platform refused: the child alone.
-        }
-      }
-      terminateProcessTree(child, signal);
-    };
-    // UTF-8 decoded across chunks: a character split between two reads stays whole.
-    child.stdout?.setEncoding("utf8");
-    child.stderr?.setEncoding("utf8");
-    let stdout = "";
-    let stderr = "";
-    let lastOutputAt = Date.now();
-    let stalled = false;
-    // Trimmed only past twice the keep size, so a verbose build does not re-copy 2 MB per chunk.
-    const keep = (text: string, chunk: string) => {
-      const next = text + chunk;
-      return next.length > STREAMED_OUTPUT_KEEP_CHARS * 2 ? next.slice(-STREAMED_OUTPUT_KEEP_CHARS) : next;
-    };
-    child.stdout?.on("data", (chunk: string) => { lastOutputAt = Date.now(); stdout = keep(stdout, chunk); log?.write(chunk); });
-    child.stderr?.on("data", (chunk: string) => { lastOutputAt = Date.now(); stderr = keep(stderr, chunk); log?.write(chunk); });
-    const stallTimer = options.stallTimeoutMs
-      ? setInterval(() => {
-        if (Date.now() - lastOutputAt < options.stallTimeoutMs!) return;
-        if (stalled) return;
-        stalled = true;
-        stopAll("SIGTERM");
-        // The whole group again, even when xcodebuild itself is gone: a leftover tool must not keep running.
-        setTimeout(() => stopAll("SIGKILL"), 10_000).unref?.();
-        // A tool xcodebuild left behind can hold its output pipes open, so
-        // `close` never comes: end the command anyway, or its launch lock and
-        // DerivedData claim stay held.
-        setTimeout(() => {
-          child.stdout?.destroy();
-          child.stderr?.destroy();
-          finish(Object.assign(new StalledCommandError(`Command failed: ${command} ${args.join(" ")}`), { code: child.exitCode, signal: child.signalCode, killed: true }));
-        }, 20_000).unref?.();
-      }, STALL_CHECK_MS)
-      : null;
-    stallTimer?.unref?.();
-    let finished = false;
-    const finish = (error: Error | null) => {
-      if (finished) return;
-      finished = true;
-      if (stallTimer) clearInterval(stallTimer);
-      log?.end();
-      const logPath = options.logPath && !logFailed ? { logPath: options.logPath } : {};
-      if (error) reject(Object.assign(error, { stdout: stdout.slice(-STREAMED_OUTPUT_KEEP_CHARS), stderr: stderr.slice(-STREAMED_OUTPUT_KEEP_CHARS), ...logPath }));
-      else resolve({ stdout, stderr });
-    };
-    child.on("error", (error) => finish(error));
-    child.on("close", (code, signal) => {
-      if (code === 0 && !stalled) return finish(null);
-      const message = `Command failed: ${command} ${args.join(" ")}`;
-      finish(Object.assign(stalled ? new StalledCommandError(message) : new Error(message), { code, signal, killed: stalled || signal !== null }));
-    });
-  });
-}
-
 const defaultRunCommand: RunCommand = async (command, args, options = {}) => {
-  if (options.stallTimeoutMs || options.logPath) return runStreamedCommand(command, args, options);
+  if (options.stallTimeoutMs || options.logPath) {
+    return runStreamedCommand(command, args, { ...options, spawnProcess });
+  }
   const result = await execFile(command, args, {
     cwd: options.cwd,
     env: options.env,
     timeout: options.timeoutMs ?? 30_000,
     maxBuffer: 50 * 1024 * 1024,
+    ...(options.signal ? { signal: options.signal } : {}),
   });
   return {
     stdout: result.stdout?.toString() ?? "",
@@ -1289,6 +1224,8 @@ let spawnProcess: SpawnProcess = spawn;
 // asked again every 10 s with a synchronous login shell (about 35 ms each for
 // xcrun and xcodebuild), on the brain's loop, on a project's first status read.
 let commandExistsProbe: CommandExistsProbe = commandExistsCached;
+/** The first look for Xcode's tools is a login shell. This runs it off the event loop, so the probe above finds its answer. */
+let prewarmXcodeTools = (): Promise<void> => prewarmCommandExists(["xcrun", "xcodebuild"]);
 
 /**
  * The helper-client factory, swappable for tests.
@@ -1299,6 +1236,11 @@ let commandExistsProbe: CommandExistsProbe = commandExistsCached;
  * forking a Swift binary that needs a real simulator.
  */
 let simHelperFactory: typeof createSimHelperClient = createSimHelperClient;
+/** Active project simulator services in this brain, used to coordinate shared native capture ownership across projects. */
+const activeIosSimulatorStreamTrackers = new Set<{
+  scopeKey: () => string | null;
+  isStreaming: (udid: string, profile: "local" | "remote") => boolean;
+}>();
 
 export function __testSetIosSimulatorHelperFactory(factory: typeof createSimHelperClient): () => void {
   const previous = simHelperFactory;
@@ -1313,14 +1255,18 @@ export function __testSetIosSimulatorProcessHooks(hooks: {
   spawn?: SpawnProcess;
   commandExists?: CommandExistsProbe;
 }): () => void {
-  const previous = { run, spawnProcess, commandExistsProbe };
+  const previous = { run, spawnProcess, commandExistsProbe, prewarmXcodeTools };
   if (hooks.run) run = hooks.run;
   if (hooks.spawn) spawnProcess = hooks.spawn;
-  if (hooks.commandExists) commandExistsProbe = hooks.commandExists;
+  if (hooks.commandExists) {
+    commandExistsProbe = hooks.commandExists;
+    prewarmXcodeTools = async () => {};
+  }
   return () => {
     run = previous.run;
     spawnProcess = previous.spawnProcess;
     commandExistsProbe = previous.commandExistsProbe;
+    prewarmXcodeTools = previous.prewarmXcodeTools;
   };
 }
 
@@ -2034,6 +1980,9 @@ function findSourceMatchesForElement(projectRoot: string | null | undefined, ele
     for (const term of terms) {
       for (let index = 0; index < lines.length; index += 1) {
         const line = lines[index] ?? "";
+        // Both ways `swiftUiTermReason` can match need a quoted literal on the
+        // line, so a quote-free line cannot produce one.
+        if (!line.includes("\"")) continue;
         const trimmed = line.trim();
         const match = swiftUiTermReason(trimmed, term);
         if (!match) continue;
@@ -2043,7 +1992,7 @@ function findSourceMatchesForElement(projectRoot: string | null | undefined, ele
           sourceLine: index + 1,
           confidence: match.confidence,
           reason: match.reason,
-          snippet: readSourceSnippet(root, relativeFile, index + 1),
+          snippet: null,
         });
       }
     }
@@ -2063,9 +2012,11 @@ function findSourceMatchesForElement(projectRoot: string | null | undefined, ele
     const key = `${match.sourceFile}:${match.sourceLine}:${match.reason}`;
     if (!deduped.has(key)) deduped.set(key, match);
   }
+  // Snippets re-read the file, so only the matches we return get one.
   return Array.from(deduped.values())
     .sort((a, b) => score(b) - score(a) || a.sourceFile.localeCompare(b.sourceFile) || a.sourceLine - b.sourceLine)
-    .slice(0, 5);
+    .slice(0, 5)
+    .map((match) => ({ ...match, snippet: readSourceSnippet(root, match.sourceFile, match.sourceLine) }));
 }
 
 function rounded(value: number): number {
@@ -2352,27 +2303,32 @@ function accessibilityValueOf(record: Record<string, unknown>): string | null {
 
 function collectAccessibilityElements(raw: unknown): IosScreenElement[] {
   const elements: IosScreenElement[] = [];
+  const webViewPaths: string[] = [];
   const visit = (value: unknown, indexPath: number[]) => {
     if (Array.isArray(value)) {
       value.forEach((child, index) => visit(child, [...indexPath, index]));
       return;
     }
     if (!isRecord(value)) return;
+    const pathId = `accessibility:${indexPath.join(".")}`;
+    const role = readString(value, ["role", "traits", "class", "type", "role_description"]);
+    const elementType = readString(value, ["type", "className", "class"]);
+    const isWebView = /webview|webarea|axwebarea/iu.test(`${role ?? ""} ${elementType ?? ""}`);
+    if (isWebView) webViewPaths.push(pathId);
     const frame = normalizeAnyFrame(value.frame)
       ?? normalizeAnyFrame(value.rect)
       ?? normalizeAnyFrame(value.bounds);
     if (frame && frame.width > 0 && frame.height > 0) {
       const label = readString(value, ["label", "name", "title", "text", "accessibilityLabel", "AXLabel", "AXTitle"]);
       const identifier = readString(value, ["identifier", "accessibilityIdentifier", "id", "AXIdentifier", "AXUniqueId"]);
-      const role = readString(value, ["role", "traits", "class", "type", "role_description"]);
       elements.push({
-        id: `accessibility:${indexPath.join(".")}`,
+        id: pathId,
         source: "accessibility",
         layer: "accessibility",
         label,
         value: accessibilityValueOf(value),
         role,
-        elementType: readString(value, ["type", "className", "class"]),
+        elementType,
         identifier,
         frame,
         pixelFrame: frame,
@@ -2388,6 +2344,37 @@ function collectAccessibilityElements(raw: unknown): IosScreenElement[] {
     }
   };
   visit(raw, []);
+  // iOS WebKit frequently reports `focused`/`AXFocused: true` on every element
+  // inside a WKWebView simultaneously (e2e #2331). When multiple elements
+  // report focused inside a WebView, keep focus only on the deepest editable
+  // leaf (or drop spurious focus flags when none is an input).
+  const isFocusedMeta = (el: IosScreenElement): boolean => {
+    const m = el.metadata;
+    return Boolean(m && (m.focused === true || m.AXFocused === true));
+  };
+  const focusedElements = elements.filter(isFocusedMeta);
+  if (focusedElements.length > 1) {
+    const inWeb = (el: IosScreenElement): boolean =>
+      webViewPaths.length === 0
+      || webViewPaths.some((prefix) => el.id === prefix || el.id.startsWith(`${prefix}.`));
+    const webFocused = focusedElements.filter(inWeb);
+    if (webFocused.length > 1) {
+      const isEditable = (el: IosScreenElement): boolean =>
+        /textfield|securetextfield|textarea|searchfield|textbox|textinput/iu.test(`${el.role ?? ""} ${el.elementType ?? ""}`);
+      const editableCandidates = webFocused.filter(isEditable);
+      const winner = editableCandidates.length > 0
+        ? editableCandidates.reduce((best, cur) => (cur.id.length >= best.id.length ? cur : best))
+        : null;
+      for (const el of webFocused) {
+        if (el === winner || !el.metadata) continue;
+        el.metadata = {
+          ...el.metadata,
+          ...(el.metadata.focused === true ? { focused: false } : {}),
+          ...(el.metadata.AXFocused === true ? { AXFocused: false } : {}),
+        };
+      }
+    }
+  }
   return elements;
 }
 
@@ -2726,43 +2713,10 @@ async function findAppBundle(
   return criteria.matchOnly ? null : appBundles[0] ?? null;
 }
 
-function unquotePbxValue(raw: string | null | undefined): string | null {
-  const value = raw?.trim();
-  if (!value) return null;
-  return value.replace(/^"|"$/g, "").trim();
-}
-
-function readPbxAssignment(block: string, key: string): string | null {
-  return unquotePbxValue(new RegExp(`\\n\\s*${escapeRegExp(key)} = ([^;]+);`).exec(block)?.[1]);
-}
-
-function normalizePbxName(value: string | null, fallback: string): string {
-  if (!value || value.includes("$(")) return fallback;
-  return value;
-}
-
-function parseApplicationTargetsFromPbxproj(projectPath: string): PbxApplicationTarget[] {
-  const pbxPath = path.join(projectPath, "project.pbxproj");
-  let text = "";
-  try {
-    text = fs.readFileSync(pbxPath, "utf8");
-  } catch {
-    return [];
-  }
-  const nativeTargetSection = /\/\* Begin PBXNativeTarget section \*\/([\s\S]*?)\/\* End PBXNativeTarget section \*\//.exec(text)?.[1] ?? "";
-  const targets: PbxApplicationTarget[] = [];
-  const targetBlocks = nativeTargetSection.matchAll(/^\s*([A-Za-z0-9]+) \/\* ([^*]+) \*\/ = \{([\s\S]*?)^\s*\};/gm);
-  for (const match of targetBlocks) {
-    const id = match[1]?.trim();
-    const block = match[3] ?? "";
-    if (!id) continue;
-    if (!block.includes(`productType = "${IOS_APPLICATION_PRODUCT_TYPE}"`)) continue;
-    const fallbackName = match[2]?.trim() ?? id;
-    const targetName = normalizePbxName(readPbxAssignment(block, "name"), fallbackName);
-    const productName = normalizePbxName(readPbxAssignment(block, "productName"), targetName);
-    if (targetName) targets.push({ id, targetName, productName });
-  }
-  return targets;
+function readApplicationTargets(projectPath: string): PbxApplicationTarget[] {
+  const project = readXcodeProject(projectPath);
+  return (project ? iphoneApplicationTargets(project) : [])
+    .map((target) => ({ id: target.id, targetName: target.name, productName: target.productName }));
 }
 
 function parseXmlAttributes(raw: string): Record<string, string> {
@@ -3109,17 +3063,23 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   const claimBuildDataPath = (derivedDataPath: string): (() => void) => {
     const key = path.resolve(derivedDataPath);
     activeBuildDataPaths.set(key, (activeBuildDataPaths.get(key) ?? 0) + 1);
+    let released = false;
     return () => {
-      const remaining = (activeBuildDataPaths.get(key) ?? 1) - 1;
+      if (released) return;
+      released = true;
+      const current = activeBuildDataPaths.get(key);
+      if (current === undefined) return;
+      const remaining = current - 1;
       if (remaining > 0) activeBuildDataPaths.set(key, remaining);
       else activeBuildDataPaths.delete(key);
     };
   };
   /** Devices an `xcodebuild test` from this service is running on. */
-  const activeTestUdids = new Set<string>();
+  const activeTestUdids = new Map<string, number>();
   /** Set once the registry and power path exist; see `laneDeviceMaintenance.ts`. */
   let maintenance: LaneDeviceMaintenance | null = null;
   let disposed = false;
+  const disposeController = new AbortController();
   let xcodeMcpBridge: XcodeMcpBridge | null = null;
   const toolAvailabilityCache = new Map<string, { available: boolean; checkedAt: number }>();
   let simulatorAppCache: { path: string | null; checkedAt: number } | null = null;
@@ -3169,7 +3129,36 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     laneId: string | null;
     activeSession: IosSimulatorSession | null;
     activeLaunchId: string | null;
+    activeLaunchController: AbortController | null;
+    activeLaunchDeviceUdid: string | null;
     streamStatus: IosSimulatorStreamStatus;
+    /**
+     * Isolated remote stream endpoint (`profile: "remote"`) when the helper
+     * supports multi-profile capture. Kept separate from `streamStatus` so remote
+     * HEVC/downscale/bitrate adaptations never degrade or interrupt local Mac views.
+     */
+    remoteStream: {
+      deviceUdid: string;
+      url: string;
+      port: number;
+      token: string;
+      bitrateKbps: number | null;
+      preferredCodec: "h264" | "hevc" | null;
+      maxLongEdge: number | null;
+      width: number | null;
+      height: number | null;
+      pointWidth: number | null;
+      pointHeight: number | null;
+      helperPid: number | null;
+    } | null;
+    remoteStreamStartGeneration: number;
+    remoteStreamStopGeneration: number;
+    remoteStreamPendingStarts: number;
+    remoteStreamTargetUdid: string | null;
+    localStreamStartGeneration: number;
+    localStreamStopGeneration: number;
+    localStreamPendingStarts: number;
+    localStreamTargetUdid: string | null;
     streamRequestContext: Pick<IosSimulatorStreamStatus, "requestedBackend" | "fallbackReason" | "degradationReason">;
     hub: IosDeviceHub | null;
     cachedStatus: { value: IosSimulatorStatus; computedAt: number; inflight: Promise<IosSimulatorStatus> | null };
@@ -3196,7 +3185,18 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     laneId: key || null,
     activeSession: null,
     activeLaunchId: null,
+    activeLaunchController: null,
+    activeLaunchDeviceUdid: null,
     streamStatus: emptyStreamStatus(),
+    remoteStream: null,
+    remoteStreamStartGeneration: 0,
+    remoteStreamStopGeneration: 0,
+    remoteStreamPendingStarts: 0,
+    remoteStreamTargetUdid: null,
+    localStreamStartGeneration: 0,
+    localStreamStopGeneration: 0,
+    localStreamPendingStarts: 0,
+    localStreamTargetUdid: null,
     streamRequestContext: { requestedBackend: null, fallbackReason: null, degradationReason: null },
     hub: null,
     deviceLifecycleQueue: Promise.resolve(),
@@ -3344,6 +3344,22 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   const resolveLaneIdForPath = args.resolveLaneIdForPath ?? null;
   const deviceLeases = createDeviceLeases();
 
+  /** A symbol, so no caller outside this service can send it. */
+  const CHOSEN_RUNTIME = Symbol("chosen runtime");
+  type LaneScope = {
+    laneId?: string | null;
+    chatSessionId?: string | null;
+    projectRoot?: string | null;
+    [CHOSEN_RUNTIME]?: LaneRuntime;
+  };
+
+  /**
+   * The scope for a call this service makes to itself for `runtime`. A lane id
+   * alone is not enough: the un-laned bucket has none, and a scope that says
+   * nothing means the one busy lane, which is another lane's simulator.
+   */
+  const stayIn = (runtime: LaneRuntime): LaneScope => ({ laneId: runtime.laneId, [CHOSEN_RUNTIME]: runtime });
+
   /**
    * The lane a call is about, and a note that its device was used.
    *
@@ -3351,9 +3367,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    * poll while it is on screen, so this is where "someone is using this lane's
    * device" is recorded for idle power-off.
    */
-  const resolveRuntime = (
-    scope: { laneId?: string | null; chatSessionId?: string | null; projectRoot?: string | null } = {},
-  ): LaneRuntime => {
+  const resolveRuntime = (scope: LaneScope = {}): LaneRuntime => {
     const runtime = resolveRuntimeUntracked(scope);
     if (runtime.key && maintenance) {
       const device = laneDevices.get(runtime.key);
@@ -3368,16 +3382,22 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    * An explicit lane always wins. Failing that the CALLING CHAT decides: a chat
    * that launched on lane B and then ran a bare `tap` means lane B, and the old
    * project-wide state made that accidentally true. Next the caller's PATH: a
-   * `projectRoot` inside a lane worktree names that lane. Only when none of
-   * those says anything does the one busy lane, or else the un-laned bucket,
-   * answer — the bucket is also what a fresh process with no sessions returns.
+   * `projectRoot` inside a lane worktree names that lane. Only a caller that
+   * says none of those gets the one busy lane, or else the un-laned bucket —
+   * the bucket is also what a fresh process with no sessions returns. A chat or
+   * a folder that names no lane is somebody else: driving the busy lane's
+   * simulator for it would tap, or install over, another lane's app.
    */
-  const resolveRuntimeUntracked = (
-    scope: { laneId?: string | null; chatSessionId?: string | null; projectRoot?: string | null } = {},
-  ): LaneRuntime => {
+  const resolveRuntimeUntracked = (scope: LaneScope = {}): LaneRuntime => {
     const identified = identifyRuntime(scope);
     if (identified) return identified;
-    // Neither said anything, and exactly one lane is running something: that is
+    if (scope.chatSessionId?.trim() || scope.projectRoot?.trim()) return runtimeForKey("");
+    return oneBusyRuntime() ?? runtimeForKey("");
+  };
+
+  /** The one lane that is running something, or null when none or several are. */
+  const oneBusyRuntime = (): LaneRuntime | null => {
+    // Nobody was named, and exactly one lane is running something: that is
     // what the caller means. This is what keeps the cooperative ownership rule
     // intact across the move to per-lane state — an anonymous `shutdown` still
     // reaches the one running session and is still REFUSED by its owner guard,
@@ -3386,8 +3406,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const occupied = [...runtimes.values()].filter((runtime) => (
       runtime.activeSession || runtime.streamStatus.running || runtime.hub?.getDeviceSession()
     ));
-    if (occupied.length === 1) return occupied[0];
-    return runtimeForKey("");
+    return occupied.length === 1 ? occupied[0]! : null;
   };
 
   /**
@@ -3396,9 +3415,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    * one-busy-lane guess above (a folder preview must not take a guessed lane's
    * simulator).
    */
-  const identifyRuntime = (
-    scope: { laneId?: string | null; chatSessionId?: string | null; projectRoot?: string | null },
-  ): LaneRuntime | null => {
+  const identifyRuntime = (scope: LaneScope): LaneRuntime | null => {
+    if (scope[CHOSEN_RUNTIME]) return scope[CHOSEN_RUNTIME];
     const explicit = laneKey(scope.laneId);
     if (explicit) return runtimeForKey(explicit);
     const chatSessionId = scope.chatSessionId?.trim();
@@ -3482,21 +3500,22 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         },
         resolveDevice: (deviceUdid) => resolveDevice(deviceUdid, runtime),
         resolveControlDeviceUdid: (deviceUdid) => resolveControlDeviceUdid(deviceUdid, runtime),
-        getScreenSnapshot: (snapshotArgs, query) => getScreenSnapshot({ ...snapshotArgs, laneId: snapshotArgs.laneId ?? runtime.laneId }, query),
+        getScreenSnapshot: (snapshotArgs, query) => getScreenSnapshot({ ...snapshotArgs, ...stayIn(runtime) }, query),
         tapWithEffect: async (tapArgs) => {
-          const result = await tap({ ...tapArgs, laneId: runtime.laneId }, true);
+          const result = await tap({ ...tapArgs, ...stayIn(runtime) }, true);
           return result.effect ?? notCheckedEffect("no live simulator frame was available");
         },
         // `proof: false`: this dep serves `captureProofBundle`, whose `screen.png`
         // is already the artifact. Filing it again would put two rows in the
         // drawer for one capture.
-        screenshot: (shotArgs) => screenshot({ ...shotArgs, laneId: shotArgs.laneId ?? runtime.laneId, proof: false }),
-        tap: (tapArgs) => tap({ ...tapArgs, laneId: runtime.laneId }),
-        longPress: (pressArgs) => longPress({ ...pressArgs, laneId: runtime.laneId }),
-        scroll: (scrollArgs) => scroll({ ...scrollArgs, laneId: runtime.laneId }),
+        screenshot: (shotArgs) => screenshot({ ...shotArgs, ...stayIn(runtime), proof: false }),
+        tap: (tapArgs) => tap({ ...tapArgs, ...stayIn(runtime) }),
+        longPress: (pressArgs) => longPress({ ...pressArgs, ...stayIn(runtime) }),
+        scroll: (scrollArgs) => scroll({ ...scrollArgs, ...stayIn(runtime) }),
         // `fill-element` reads its field back itself, a better check than focus.
-        typeText: ({ secure, ...textArgs }) => typeText({ ...textArgs, laneId: runtime.laneId }, { checkFocus: false, secure }),
+        typeText: ({ secure, clear, ...textArgs }) => typeText({ ...textArgs, ...stayIn(runtime) }, { checkFocus: false, secure, clear }),
         readElementAt: (deviceUdid, x, y) => readAccessibilityElementAt(deviceUdid, x, y),
+        waitForForeground: (deviceUdid, bundleId, pids) => waitForLaunchForeground(deviceUdid, bundleId, { ...pids, timeoutMs: 1_000 }),
         bootDevice: (device) => ensureDeviceBooted(device, runtime.laneId),
         powerOffDevice: (deviceUdid) => power.powerOffDevice(deviceUdid, "hub-power"),
         resolveBuildRoot: (scope) => resolveScopedRootForSession(scope, runtime),
@@ -3516,25 +3535,179 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   // this service is built every time a project opens.
   let resolvedHelperBinaryPath: string | null = null;
   const helperBinaryPath = (): string => (resolvedHelperBinaryPath ??= resolveSimHelperExecutablePath());
+  const sharedHelperScopeKey = (): string | null => (
+    simHelperFactory === createSimHelperClient
+      ? sharedSimHelperPoolKey({ binaryPath: helperBinaryPath() })
+      : null
+  );
   let helperClient: SimHelperClient | null = null;
+  let releaseHelperClient: (() => void) | null = null;
+  let helperLeaseHolderCount: (() => number) | null = null;
+  let unsubscribeHelperEvents: (() => void) | null = null;
+  let pendingHelperCleanups = 0;
+  let pendingReleaseOnDispose = false;
   const helperEventListeners = new Set<(event: { type: string } & Record<string, unknown>) => void>();
+  const runtimeOwnsStream = (runtime: LaneRuntime, udid: string, profile: "local" | "remote"): boolean => {
+    if (profile === "remote") {
+      return runtime.remoteStream?.deviceUdid === udid
+        || (runtime.remoteStreamPendingStarts > 0 && runtime.remoteStreamTargetUdid === udid);
+    }
+    return (runtime.streamStatus.running && runtime.streamStatus.deviceUdid === udid)
+      || (runtime.localStreamPendingStarts > 0 && runtime.localStreamTargetUdid === udid);
+  };
+  const streamTracker = {
+    scopeKey: sharedHelperScopeKey,
+    isStreaming: (udid: string, profile: "local" | "remote"): boolean => {
+      for (const runtime of runtimes.values()) {
+        if (runtimeOwnsStream(runtime, udid, profile)) return true;
+      }
+      return false;
+    },
+  };
+  activeIosSimulatorStreamTrackers.add(streamTracker);
+
+  const finalizeHelperRelease = (): void => {
+    unsubscribeHelperEvents?.();
+    unsubscribeHelperEvents = null;
+    helperEventListeners.clear();
+    postureListeners.clear();
+    releaseHelperClient?.();
+    releaseHelperClient = null;
+    helperLeaseHolderCount = null;
+    helperClient = null;
+  };
 
   /**
-   * The one helper process, lazily started.
+   * Hold this service's shared helper lease across an in-flight capture-start
+   * or record-start RPC so a late completion after `dispose()` can still send
+   * a compensating stop before releasing the lease.
+   */
+  const acquirePendingHelperOp = (): (() => void) => {
+    pendingHelperCleanups += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      pendingHelperCleanups = Math.max(0, pendingHelperCleanups - 1);
+      if (disposed && pendingReleaseOnDispose && pendingHelperCleanups === 0) {
+        pendingReleaseOnDispose = false;
+        finalizeHelperRelease();
+      }
+    };
+  };
+
+  const isCaptureOwnedElsewhere = (
+    udid: string,
+    excludeRuntime?: LaneRuntime,
+  ): { localOwned: boolean; remoteOwned: boolean } => {
+    let localOwned = false;
+    let remoteOwned = false;
+    for (const runtime of runtimes.values()) {
+      if (runtime === excludeRuntime) continue;
+      if (!localOwned && runtimeOwnsStream(runtime, udid, "local")) localOwned = true;
+      if (!remoteOwned && runtimeOwnsStream(runtime, udid, "remote")) remoteOwned = true;
+      if (localOwned && remoteOwned) return { localOwned, remoteOwned };
+    }
+    const scope = sharedHelperScopeKey();
+    if (scope) {
+      for (const other of activeIosSimulatorStreamTrackers) {
+        if (other === streamTracker || other.scopeKey() !== scope) continue;
+        if (!localOwned && other.isStreaming(udid, "local")) localOwned = true;
+        if (!remoteOwned && other.isStreaming(udid, "remote")) remoteOwned = true;
+        if (localOwned && remoteOwned) return { localOwned, remoteOwned };
+      }
+    }
+    return { localOwned, remoteOwned };
+  };
+
+  /**
+   * Send `capture-stop` only for profiles that no other lane or project
+   * sharing this helper still streams.
+   */
+  const sendCaptureStopIfUnowned = async (
+    client: SimHelperClient | null,
+    udid: string,
+    profile?: "local" | "remote",
+    excludeRuntime?: LaneRuntime,
+    logEvent = "apple.capture_stop_failed",
+  ): Promise<void> => {
+    if (!client) return;
+    const supportsProfiles = Boolean(client.hasCapability?.("streamProfiles"));
+    // A helper without profiles has one capture, the local one: it would read
+    // a remote-only stop as a stop of that.
+    if (profile === "remote" && !supportsProfiles) return;
+    const { localOwned, remoteOwned } = isCaptureOwnedElsewhere(udid, excludeRuntime);
+    let command: Record<string, unknown> & { type: string; udid?: string };
+    if (supportsProfiles) {
+      if (profile === "local") {
+        if (localOwned) return;
+        command = { type: "capture-stop", udid, profile: "local" };
+      } else if (profile === "remote") {
+        if (remoteOwned) return;
+        command = { type: "capture-stop", udid, profile: "remote" };
+      } else if (!localOwned && !remoteOwned) {
+        command = { type: "capture-stop", udid };
+      } else if (!localOwned) {
+        if (excludeRuntime && !runtimeOwnsStream(excludeRuntime, udid, "local")) return;
+        command = { type: "capture-stop", udid, profile: "local" };
+      } else if (!remoteOwned) {
+        if (excludeRuntime && !runtimeOwnsStream(excludeRuntime, udid, "remote")) return;
+        command = { type: "capture-stop", udid, profile: "remote" };
+      } else {
+        return;
+      }
+    } else {
+      if (localOwned || remoteOwned) return;
+      command = { type: "capture-stop", udid };
+    }
+    await client.send(command).catch((error: unknown) => {
+      args.logger.debug(logEvent, {
+        udid,
+        profile: typeof command.profile === "string" ? command.profile : "all",
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  };
+
+  /**
+   * The one helper process, lazily started and shared brain-wide across open
+   * projects by resolved `binaryPath`.
    *
    * ONE process drives every simulator on this Mac — that is the whole reason
    * the protocol carries a `udid` on each command and echoes an `id` on each
-   * reply. Starting one per lane would multiply the CoreSimulator handles for
-   * no benefit and make a crash in one lane take out none of the others'
-   * capture sessions anyway, because they are already separate sockets.
+   * reply. Starting one per lane or per open project would multiply the
+   * CoreSimulator handles for no benefit and make a crash in one lane take out
+   * none of the others' capture sessions anyway, because they are already
+   * separate sockets.
    */
   const helper = (): SimHelperClient => {
+    if (disposed) {
+      const closed = simHelperFactory({ binaryPath: helperBinaryPath(), logger: args.logger });
+      closed.dispose();
+      return closed;
+    }
     if (!helperClient) {
-      helperClient = simHelperFactory({
-        binaryPath: helperBinaryPath(),
-        logger: args.logger,
-      });
-      helperClient.onEvent((event) => {
+      const binaryPath = helperBinaryPath();
+      if (simHelperFactory === createSimHelperClient) {
+        const lease = acquireSharedSimHelperClient({
+          binaryPath,
+          logger: args.logger,
+        });
+        helperClient = lease.client;
+        releaseHelperClient = lease.release;
+        helperLeaseHolderCount = lease.holderCount;
+      } else {
+        const client = simHelperFactory({
+          binaryPath,
+          logger: args.logger,
+        });
+        helperClient = client;
+        releaseHelperClient = () => {
+          client.dispose();
+        };
+        helperLeaseHolderCount = () => 1;
+      }
+      unsubscribeHelperEvents = helperClient.onEvent((event) => {
         for (const listener of [...helperEventListeners]) {
           try {
             listener(event);
@@ -3572,6 +3745,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   const runtimeStreamingUdid = (udid: string): LaneRuntime | null => {
     for (const runtime of runtimes.values()) {
       if (runtime.streamStatus.running && runtime.streamStatus.deviceUdid === udid) return runtime;
+      if (runtime.remoteStream?.deviceUdid === udid) return runtime;
     }
     return null;
   };
@@ -3583,6 +3757,9 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    */
   const markStreamGone = (runtime: LaneRuntime): void => {
     if (runtime.laneId) localViewerLanes.delete(runtime.laneId);
+    runtime.localStreamStopGeneration += 1;
+    runtime.remoteStreamStopGeneration += 1;
+    runtime.remoteStream = null;
     const status = setStreamStopped(runtime, null);
     emit({ type: "stream-stopped", status });
   };
@@ -3603,10 +3780,11 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const deadPid = typeof event.pid === "number" ? event.pid : null;
     let stopped = 0;
     for (const runtime of runtimes.values()) {
-      if (!runtime.streamStatus.running) continue;
+      if (!runtime.streamStatus.running && !runtime.remoteStream) continue;
       markStreamGone(runtime);
       stopped += 1;
     }
+    forgetSocketTouches();
     // A lane that was not streaming can still carry a viewer mark from a
     // renderer; with no capture behind it the mark describes nothing.
     localViewerLanes.clear();
@@ -3658,9 +3836,26 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   const handlePostureChanged = (event: { type: string } & Record<string, unknown>): void => {
     const udid = typeof event.udid === "string" ? event.udid : null;
     if (!udid) return;
+    const runtime = runtimeStreamingUdid(udid);
+    const laneId = runtime?.key ?? laneIdHoldingUdid(udid);
+    let hasActiveSession = false;
+    for (const candidate of runtimes.values()) {
+      if (candidate.activeSession?.deviceUdid === udid) {
+        hasActiveSession = true;
+        break;
+      }
+    }
+    // The helper process is shared across open projects; ignore posture events
+    // for devices owned by other projects so state and IPC events never bleed.
+    if (!runtime && !laneId && !hasActiveSession) return;
     const posture = parseHelperPosture(event);
     duo.notePosture(udid, posture);
-    const runtime = runtimeStreamingUdid(udid);
+    if (runtime?.remoteStream && runtime.remoteStream.deviceUdid === udid) {
+      if (typeof event.pixelWidth === "number") runtime.remoteStream.width = event.pixelWidth;
+      if (typeof event.pixelHeight === "number") runtime.remoteStream.height = event.pixelHeight;
+      if (typeof event.pointWidth === "number") runtime.remoteStream.pointWidth = event.pointWidth;
+      if (typeof event.pointHeight === "number") runtime.remoteStream.pointHeight = event.pointHeight;
+    }
     const transport = runtime?.streamStatus.transport;
     if (runtime && transport) {
       const width = typeof event.pixelWidth === "number" ? event.pixelWidth : transport.width;
@@ -3673,7 +3868,6 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         emit({ type: "stream-status", status: runtime.streamStatus });
       }
     }
-    const laneId = runtime?.key ?? laneIdHoldingUdid(udid);
     emit({ type: "apple.device.posture", laneId, udid, posture });
     for (const listener of postureListeners) {
       try {
@@ -3712,6 +3906,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const client = helperClient;
     if (!client || client.pid() == null) return;
     lastScreenshotByUdid.delete(udid);
+    forgetSocketTouches(udid);
     await client.send({ type: "device-reset", udid }).catch((error: unknown) => {
       args.logger.debug("apple.helper_device_reset_failed", {
         udid,
@@ -3729,7 +3924,9 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   // minute so an Xcode install is noticed without a spawn on every poll.
   let simctlMissingAt = 0;
   const listInstalledSimulators = async (): Promise<AppleInstalledSimulator[]> => {
-    if (process.platform !== "darwin" || !cachedCommandExists("xcrun")) return [];
+    if (process.platform !== "darwin") return [];
+    await prewarmXcodeTools();
+    if (!cachedCommandExists("xcrun")) return [];
     if (simctlMissingAt && Date.now() - simctlMissingAt < SIMCTL_MISSING_RECHECK_MS) return [];
     try {
       const { stdout } = await run("xcrun", ["simctl", "list", "devices", "available", "--json"], { timeoutMs: 30_000 });
@@ -3822,6 +4019,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       }
     },
     resolveLaneName: args.resolveLaneName ?? null,
+    readPreferredDeviceType: args.readPreferredDeviceType ?? null,
     store: args.laneDeviceStore ?? null,
     projectRoot: args.projectRoot,
     onDevicesChanged: () => {
@@ -3900,12 +4098,40 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     return result;
   };
 
-  /** Who holds a device's lease, unless it is the asking chat (under any --holder name). */
-  const otherLeaseHolder = (leaseKey: string, chatSessionId: string | null): string | null => {
+  /** A device's lease, unless the asking chat holds it (under any --holder name). */
+  const othersLease = (leaseKey: string, chatSessionId: string | null) => {
     const lease = deviceLeases.status(leaseKey);
     if (!lease.held || !lease.current) return null;
     if (chatSessionId && deviceLeases.heldByChat(leaseKey, chatSessionId)) return null;
-    return lease.current.holder;
+    return lease.current;
+  };
+
+  /** Whether a window here, a phone or a web tab shows the lane's live view. */
+  const laneIsWatched = (runtime: LaneRuntime): boolean => (
+    hasLocalViewer(runtime.laneId) || Boolean(runtime.laneId && remoteViewers?.watching(runtime.laneId))
+  );
+
+  /** Everything that uses the lane's device now. `shutdown` passes who watched before it stopped the stream. */
+  const busyReasonsFor = (
+    runtime: LaneRuntime,
+    udid: string | null,
+    chatSessionId: string | null,
+    watchedBeforeStop = false,
+  ): AppleLaneBusyReason[] => {
+    // One recording for each lane, which can be on one of its extra devices.
+    const recording = recordings.active({ laneId: runtime.key });
+    const leaseKey = appleDeviceLeaseKey(runtime.key, null);
+    const lease = deviceLeases.status(leaseKey).current;
+    return laneBusyReasons({
+      streaming: runtime.streamStatus.running && (!udid || runtime.streamStatus.deviceUdid === udid),
+      watched: watchedBeforeStop || (runtime.streamStatus.running && laneIsWatched(runtime)),
+      recording: recording && (!udid || recording.udid === udid) ? recording : null,
+      // The claim comes before the device boot, and the udid only after it.
+      testing: testRunInFlight?.laneKey === runtime.key || Boolean(udid && activeTestUdids.has(udid)),
+      launching: Boolean(runtime.activeLaunchId),
+      installing: laneInstallControllers.has(runtime.key),
+      lease: lease && { ...lease, ofThisChat: !othersLease(leaseKey, chatSessionId) },
+    }, chatSessionId);
   };
 
   /** Detach, delete, takeover and the picker's delete, over the registry above. */
@@ -3923,17 +4149,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     stopDeviceRecording: (udid, reason) => stopDeviceRecording(udid, reason),
     invalidateStatus: (runtime) => invalidateStatus(runtime),
     invalidateDeviceList: () => invalidateDeviceList(),
-    laneDeviceBusyReason: (runtime, device, chatSessionId) => {
-      if (runtime.streamStatus.running && runtime.streamStatus.deviceUdid === device.udid) {
-        return "streaming its live view";
-      }
-      if (recordings.active({ laneId: runtime.key })) return "recording";
-      if (activeTestUdids.has(device.udid)) return "running tests";
-      if (runtime.activeLaunchId) return "launching a build";
-      const holder = otherLeaseHolder(appleDeviceLeaseKey(runtime.key, null), chatSessionId);
-      return holder ? `leased to ${holder}` : null;
-    },
-    extraLeaseHolder: (runtime, extra, chatSessionId) => otherLeaseHolder(appleDeviceLeaseKey(runtime.key, extra.udid), chatSessionId),
+    laneDeviceBusyReasons: (runtime, device, chatSessionId) => busyReasonsFor(runtime, device.udid, chatSessionId),
+    extraLeaseHolder: (runtime, extra, chatSessionId) => (
+      othersLease(appleDeviceLeaseKey(runtime.key, extra.udid), chatSessionId)?.holder ?? null
+    ),
     emit: (payload) => emit(payload),
     logger: args.logger,
   });
@@ -3948,6 +4167,12 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     transport: helperTransport,
     projectRoot: args.projectRoot,
     logger: args.logger,
+    sharedRecordingScope: sharedHelperScopeKey,
+    acquirePendingHelperOp: () => {
+      const client = helper();
+      const release = acquirePendingHelperOp();
+      return { transport: client, release };
+    },
     onRecordingChange: ({ laneId, phase, recording }) => {
       emit({
         type: "apple.recording.state",
@@ -4170,7 +4395,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     } catch (error) {
       // CoreSimulator did not answer in time: the Mac's simulator service is
       // stuck or the Mac is too busy. ADE only waited.
-      if (isTerminatedByTimeout(error)) throw markExpected(new Error(timeoutMessage, { cause: error }), "environment");
+      if (isTerminatedByTimeout(error)) {
+        const said = lastSimctlLine(error);
+        throw markExpected(new Error(said ? `${timeoutMessage} Its last message: ${said}` : timeoutMessage, { cause: error }), "environment");
+      }
       throw error;
     }
   };
@@ -4209,6 +4437,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       // A shutdown leaves it: the shutdown can fail, and the record goes once
       // the device is seen off.
       if (reason === "boot") laneMaintenance().recordBootedBy(udid, agentCallChat.getStore() ?? null);
+      if (reason !== "boot") abortBuildsForDevice(udid, `Simulator ${udid} was powered off.`);
       return resetHelperDevice(udid, reason);
     },
     stopDeviceRecording: (udid, reason) => stopDeviceRecording(udid, reason),
@@ -4242,12 +4471,33 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     cachedDevices = { ...cachedDevices, computedAt: 0 };
   };
 
-  const installAppOnSimulator = (device: IosSimulatorDevice, appBundle: string) =>
-    runSimctlWithTimeout(
+  const terminateAppBeforeInstall = async (device: IosSimulatorDevice, bundleId?: string | null): Promise<void> => {
+    const target = bundleId?.trim();
+    if (!target) return;
+    try {
+      await run("xcrun", ["simctl", "terminate", device.udid, target], {
+        timeoutMs: SIMCTL_PRE_INSTALL_TERMINATE_TIMEOUT_MS,
+      });
+    } catch (error) {
+      if (isTerminatedByTimeout(error)) {
+        args.logger.warn("ios_simulator.pre_install_terminate_timeout", {
+          udid: device.udid,
+          bundleId: target,
+          timeoutMs: SIMCTL_PRE_INSTALL_TERMINATE_TIMEOUT_MS,
+        });
+      }
+    }
+  };
+
+  const installAppOnSimulator = async (device: IosSimulatorDevice, appBundle: string, bundleId?: string | null) => {
+    await terminateAppBeforeInstall(device, bundleId);
+    const targetFlag = bundleId?.trim() ? `--bundle-id ${bundleId.trim()}` : "--bundle-id <id>";
+    await runSimctlWithTimeout(
       ["install", device.udid, appBundle],
       SIMCTL_INSTALL_TIMEOUT_MS,
-      `Timed out installing the app on ${device.name} after ${Math.round(SIMCTL_INSTALL_TIMEOUT_MS / 1000)}s. CoreSimulator did not respond; shut down that simulator and launch again.`,
+      `Timed out installing the app on ${device.name} after ${Math.round(SIMCTL_INSTALL_TIMEOUT_MS / 1000)}s. CoreSimulator did not respond; try \`${BRAND.CLI} apple terminate ${targetFlag}\` and \`${BRAND.CLI} apple relaunch ${targetFlag}\` first, or shut down that simulator and launch again.`,
     );
+  };
 
   const onXcodeMcpBridgeTerminated = (bridge: XcodeMcpBridge, reason: Error): void => {
     if (xcodeMcpBridge === bridge) xcodeMcpBridge = null;
@@ -4650,7 +4900,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
 
     const targets: IosSimulatorLaunchTarget[] = [];
     for (const projectPath of projectPaths) {
-      const appTargets = parseApplicationTargetsFromPbxproj(projectPath);
+      const appTargets = readApplicationTargets(projectPath);
       for (const appTarget of appTargets) {
         const relativeProject = relativeToRoot(projectRoot, projectPath);
         for (const scheme of schemesForApplicationTarget(projectPath, appTarget)) {
@@ -4912,11 +5162,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     return found;
   };
 
-  const buildToolStatuses = (): IosSimulatorToolStatus[] => {
+  const buildToolStatuses = (helperInfo: AppleHelperToolInfo): IosSimulatorToolStatus[] => {
     const isDarwin = process.platform === "darwin";
     const xcrunAvailable = isDarwin && cachedCommandExists("xcrun");
     const xcodebuildAvailable = isDarwin && cachedCommandExists("xcodebuild");
-    const helperInfo = helperToolInfo();
     const simulatorAppPath = findSimulatorApp();
     return [
       {
@@ -4966,9 +5215,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
 
   /** What `status.tools` and `status.helper` say about the vendored helper. */
   const helperToolInfo = (): AppleHelperToolInfo => {
-    if (process.platform !== "darwin") {
-      return { present: false, path: helperBinaryPath(), version: null };
-    }
+    // Looking for the binary is about a hundred file checks, for a helper only a Mac can run.
+    if (process.platform !== "darwin") return { present: false, path: "", version: null };
     // `helperClient` is read rather than created: `getStatus` runs every ~500ms
     // while the column is open, and a status poll must not be what starts a
     // subprocess.
@@ -5018,12 +5266,21 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     };
   };
 
-  const computeStatus = async (runtime: LaneRuntime): Promise<IosSimulatorStatus> => {
+  /** The lane has a simulator of its own, or a session on one: only then does its status need the device list. */
+  const usesSimulator = (runtime: LaneRuntime): boolean => Boolean(
+    runtime.activeSession
+      || hub(runtime).getDeviceSession()
+      || (runtime.key && laneDevices.list().some((device) => device.laneId === runtime.key)),
+  );
+
+  const computeStatus = async (runtime: LaneRuntime, options: { listDevices: boolean } = { listDevices: true }): Promise<IosSimulatorStatus> => {
     const isDarwin = process.platform === "darwin";
-    const tools = buildToolStatuses();
+    if (isDarwin) await prewarmXcodeTools();
+    const helperInfo = helperToolInfo();
+    const tools = buildToolStatuses(helperInfo);
     // A listing that failed says nothing about the devices, so the last good
     // one stands and no device is reported as powered off.
-    const listed = isDarwin
+    const listed = isDarwin && options.listDevices
       ? await listDevices().catch((error: unknown) => {
         // Once per outage: this read sits on a polled status.
         if (!runtime.deviceListingFailed) {
@@ -5036,7 +5293,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         return null;
       })
       : [];
-    if (listed) {
+    if (listed && options.listDevices) {
       runtime.lastListedDevices = listed;
       runtime.deviceListingFailed = false;
     }
@@ -5060,7 +5317,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // pane that polls the status must not pay a second `simctl list` for it.
     // A notice that cannot be built must not fail the status read; it is
     // logged so the failing read is not invisible.
-    const powerOffNotices = isDarwin && listed
+    const powerOffNotices = isDarwin && listed && options.listDevices
       ? await devicePowerOffNotices(runtime.key, listed).catch((error: unknown) => {
         args.logger.warn("apple.device_power_off_notices_failed", {
           laneId: runtime.key,
@@ -5079,7 +5336,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       deviceSession,
       laneDevice: laneDevice ?? null,
       laneId: runtime.laneId,
-      helper: helperToolInfo(),
+      helper: helperInfo,
       ...(powerOffNotices.length ? { deviceNotices: powerOffNotices } : {}),
       // The same redaction rule as `getStreamStatus`: the shape, never the
       // address or the token.
@@ -5098,6 +5355,11 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     ? "Safari reported a WebKit page failure. Reload the page or reopen the URL." : null;
   const getStatus = async (statusArgs: IosSimulatorStatusArgs = {}): Promise<IosSimulatorStatus> => {
     const runtime = resolveRuntime(statusArgs);
+    // A chat that names no lane gets the one busy lane's session, not a device
+    // list. Not kept for the next caller: it says nothing about the devices.
+    if (statusArgs.known === true && !(identifyRuntime(statusArgs) && usesSimulator(runtime))) {
+      return computeStatus(runtime, { listDevices: false });
+    }
     const status = await readStatus(runtime);
     const report = webKitWarnings.get(runtime);
     if (!report || report.udid !== status.activeDevice?.udid) return status;
@@ -5679,7 +5941,20 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    * `project.yml` that has none (or refreshed its own earlier one). Not for a
    * prebuilt `.app` or a call that does not build.
    */
-  const resolveLaunchTarget = async (launchArgs: IosSimulatorLaunchArgs, deviceUdid: string, projectRoot: string): Promise<ResolvedLaunchTarget> => {
+  const resolveLaunchTarget = async (
+    launchArgs: IosSimulatorLaunchArgs, deviceUdid: string, projectRoot: string, operation: "launch" | "install" = "launch",
+  ): Promise<ResolvedLaunchTarget> => {
+    // The picker collapses equal bundle ids in favor of projects. A bare
+    // --no-build launch can use the device copy even with no DerivedData.
+    const bundleId = launchArgs.bundleId?.trim();
+    if (operation === "launch" && bundleId && launchArgs.build === false && !launchArgs.targetId
+      && !launchArgs.appBundlePath && !launchArgs.projectPath && !launchArgs.scheme && !launchArgs.configuration?.trim()) {
+      const installed = await listInstalledLaunchTargets(deviceUdid, { systemBundleId: bundleId });
+      const target = installed.find((candidate) => candidate.bundleId === bundleId);
+      if (target) {
+        return { target, bundleId, projectPath: null, scheme: null, appBundlePath: null, shouldBuild: false, shouldInstall: false };
+      }
+    }
     // An installed or prebuilt app never builds, so nothing is generated for it.
     const targetKind = decodeTargetId(launchArgs.targetId)[0];
     const generatedXcodeProjects = launchArgs.appBundlePath || launchArgs.build === false || targetKind === "installed" || targetKind === "built"
@@ -5717,7 +5992,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         throw new IosSimulatorTargetRootMismatchError(`launch target ${target.name} resolves outside the build root ${projectRoot}.`);
       }
     }
-    if (!target && launchArgs.bundleId) {
+    if (!target && !explicitAppBundle && launchArgs.bundleId) {
       target = targets.find((candidate) => candidate.bundleId === launchArgs.bundleId) ?? null;
       if (!target && launchArgs.bundleId.startsWith("com.apple.")) {
         const system = await listInstalledLaunchTargets(deviceUdid, { systemBundleId: launchArgs.bundleId });
@@ -5842,6 +6117,11 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     };
   };
 
+  /** A build that has no progress steps says in the log that it waits behind another `xcodebuild`. */
+  const logXcodeBuildWaiting = (build: string, laneId: string | null) => (active: XcodeBuildGateOwner): void => {
+    args.logger.info("apple.xcode_build_waiting", { build, laneId, behind: active.label });
+  };
+
   const buildProjectApp = async (
     target: ResolvedLaunchTarget,
     device: IosSimulatorDevice,
@@ -5850,6 +6130,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     /** The caller asked for this configuration, rather than taking Debug. */
     configurationNamed: boolean,
     derivedDataPath: string,
+    buildOptions: {
+      signal?: AbortSignal;
+      onWaiting?: (active: XcodeBuildGateOwner) => void;
+    } = {},
   ): Promise<string | null> => {
     if (!target.projectPath || !target.scheme) {
       return target.appBundlePath;
@@ -5886,31 +6170,84 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
           derivedDataPath,
           "build",
         ];
+        const pendingTeardowns: Promise<void>[] = [];
+        const notePendingTeardown = (done: Promise<void>): void => {
+          pendingTeardowns.push(done);
+        };
+        const runBuild = () => raceWithAbort(
+          run("xcodebuild", xcodebuildArgs, {
+            cwd: projectRoot,
+            stallTimeoutMs: XCODEBUILD_STALL_MS,
+            logPath: buildLogPath,
+            signal: buildOptions.signal,
+            onTeardownPending: notePendingTeardown,
+            onUnconfirmedTeardown: ({ pid }) => {
+              args.logger.warn("ios_simulator.build.teardown_unconfirmed", {
+                projectPath: relativeProjectPath,
+                scheme: target.scheme,
+                deviceUdid: device.udid,
+                pid,
+              });
+            },
+          }),
+          buildOptions.signal,
+          `Building ${target.scheme} was aborted.`,
+        );
+        let releaseGate: (() => void) | null = null;
         try {
+          releaseGate = await sharedXcodeBuildGate.acquire({
+            kind: "build",
+            label: `${target.scheme} (${relativeProjectPath})`,
+            signal: buildOptions.signal,
+            onWaiting: buildOptions.onWaiting,
+            onWaitingError: (error) => {
+              args.logger.warn("ios_simulator.build_gate_waiting_callback_failed", {
+                projectPath: relativeProjectPath,
+                scheme: target.scheme,
+                error: error instanceof Error ? error.message : String(error),
+              });
+            },
+          });
           try {
-            await run("xcodebuild", xcodebuildArgs, { cwd: projectRoot, stallTimeoutMs: XCODEBUILD_STALL_MS, logPath: buildLogPath });
+            await runBuild();
           } catch (firstError) {
-            if (firstError instanceof StalledCommandError || !isCodesignDetritusError(commandFailureOutput(firstError))) {
+            if (
+              firstError instanceof StalledCommandError
+              || isAbortError(firstError)
+              || buildOptions.signal?.aborted
+              || !isCodesignDetritusError(commandFailureOutput(firstError))
+            ) {
               throw firstError;
             }
             const stripped = await stripSimulatorDerivedDataDetritus(derivedDataPath, {
               runXattr: async (xattrTarget) => {
-                await run("xattr", ["-cr", xattrTarget], { cwd: projectRoot, timeoutMs: 30_000 });
+                await run("xattr", ["-cr", xattrTarget], { cwd: projectRoot, timeoutMs: 30_000, signal: buildOptions.signal });
               },
             });
-            if (!stripped) throw firstError;
+            if (!stripped || buildOptions.signal?.aborted) throw firstError;
             args.logger.warn("ios_simulator.build.detritus_retry", {
               projectPath: relativeProjectPath,
               scheme: target.scheme,
               deviceUdid: device.udid,
               derivedDataPath,
             });
-            await run("xcodebuild", xcodebuildArgs, { cwd: projectRoot, stallTimeoutMs: XCODEBUILD_STALL_MS, logPath: buildLogPath });
+            await runBuild();
           }
         } finally {
-          releaseBuildPath();
+          const releaseAll = (): void => {
+            releaseGate?.();
+            releaseBuildPath();
+          };
+          if (pendingTeardowns.length > 0) {
+            void Promise.all(pendingTeardowns).finally(releaseAll);
+          } else {
+            releaseAll();
+          }
         }
       } catch (error) {
+        if (isAbortError(error) || buildOptions.signal?.aborted) {
+          throw isAbortError(error) ? error : abortErrorFromSignal(buildOptions.signal, `Building ${target.scheme} was aborted.`);
+        }
         const formatted = await formatXcodeBuildFailure(error, {
           projectPath: relativeProjectPath,
           scheme: target.scheme,
@@ -5960,10 +6297,11 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     callerChatSessionId: string | null = chatSessionId,
     options: { takeOver?: boolean; laneId?: string | null } = {},
   ): IosSimulatorSession | null => {
-    const runtime = resolveRuntime({
-      laneId: options.laneId,
-      chatSessionId: callerChatSessionId ?? chatSessionId,
-    });
+    const scope = { laneId: options.laneId, chatSessionId: callerChatSessionId ?? chatSessionId };
+    // The desktop's attach names no lane, and a chat that holds nothing yet
+    // names none either: it means the one running session. The owner guard
+    // below still refuses another chat's.
+    const runtime = resolveRuntime({ ...scope, laneId: (identifyRuntime(scope) ?? oneBusyRuntime())?.laneId });
     if (!runtime.activeSession) return null;
     // The caller's own chat id arrives as callerChatSessionId: for attach calls
     // it is the same as the new chatSessionId, for detach calls (chatSessionId
@@ -6071,13 +6409,17 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
 
   // simctl returns before AX stops reporting SpringBoard or the previous app.
   // Readiness is advisory, including when the helper has not started yet.
-  const waitForLaunchForeground = async (udid: string, bundleId: string) => {
+  // `expectedPid` and `previousPid` tell a restarted app from the process it replaced.
+  const waitForLaunchForeground = async (
+    udid: string,
+    bundleId: string,
+    { timeoutMs, ...pids }: { expectedPid?: number | null; previousPid?: number | null; timeoutMs: number },
+  ) => {
     if (!helperToolInfo().present || helperClient?.refusedProtocol() != null) return;
-    const deadline = Date.now() + 1_000;
+    const deadline = Date.now() + timeoutMs;
     while (!disposed && Date.now() < deadline) {
       try {
-        const app = await withDeadline(readFrontmost(udid), deadline - Date.now());
-        if (app?.bundleId === bundleId) break;
+        if (isLaunchedAppInFront(await withDeadline(readFrontmost(udid), deadline - Date.now()), bundleId, pids)) break;
       } catch (error) {
         args.logger.warn("ios_simulator.launch_foreground_unavailable", { udid, error: getErrorMessage(error) });
         break;
@@ -6103,7 +6445,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // other launch installed. Reject the second launch instead.
     // A second launch while one runs is refused to the caller, who waits or cancels.
     if (runtime.activeLaunchId) throw markExpected(new IosSimulatorLaunchInProgressError(runtime.activeLaunchId), "user");
-    if (laneAppInstalls.has(runtime.key)) {
+    if (laneInstallControllers.has(runtime.key)) {
       throw new AdeExpectedError(
         `${APPLE_BUILD_BUSY_CODE}: an \`daex apple install\` is building in this lane's DerivedData. Wait for it, then launch again.`,
         "user",
@@ -6130,7 +6472,12 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       && (!incomingChatSessionId || runtime.activeSession.chatSessionId !== incomingChatSessionId),
     );
     const launchId = randomUUID();
+    abortRuntimeLaunch(runtime, "This iOS simulator launch was superseded by a newer launch.");
+    const launchController = new AbortController();
+    const unlinkLaunchDispose = linkAbortSignal(disposeController.signal, launchController);
     runtime.activeLaunchId = launchId;
+    runtime.activeLaunchController = launchController;
+    runtime.activeLaunchDeviceUdid = null;
     // Stamped before the first step emits, so every event this launch produces
     // carries its owner and other drawers can drop it.
     launchOwners.set(launchId, {
@@ -6168,7 +6515,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
             error: error instanceof Error ? error.message : String(error),
           });
         }
-        await shutdown({ force: true }).catch((error) => {
+        await shutdownInternal({ ...stayIn(runtime), force: true }, { preserveLaunchId: launchId }).catch((error) => {
           args.logger.warn("ios_simulator.shutdown_during_force_launch_failed", {
             error: error instanceof Error ? error.message : String(error),
           });
@@ -6184,13 +6531,18 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         if (disposed) {
           throw new Error("iOS simulator service has been disposed.");
         }
+        if (launchController.signal.aborted) {
+          throw abortErrorFromSignal(launchController.signal, "This iOS simulator launch was aborted.");
+        }
         if (runtime.activeLaunchId !== null && runtime.activeLaunchId !== launchId) {
           throw new Error("This iOS simulator launch was superseded before it finished.");
         }
         runtime.activeLaunchId = launchId;
+        runtime.activeLaunchController = launchController;
       }
       emitLaunchProgress(launchId, "resolve-device", "running", "Finding installed simulator device...");
       const device = preflightDevice ?? await resolveDevice(launchArgs.deviceUdid, deviceRuntime);
+      if (runtime.activeLaunchId === launchId) runtime.activeLaunchDeviceUdid = device.udid;
       /*
        * Ownership belongs to the DEVICE, not to a lane's bucket.
        *
@@ -6220,6 +6572,12 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         emitLaunchProgress(launchId, "boot-simulator", "running", "Booting simulator...", device.name, { deviceUdid: device.udid });
       }
       await ensureDeviceBooted(device, runtime.laneId);
+      if (disposed) {
+        throw new Error("iOS simulator service has been disposed.");
+      }
+      if (launchController.signal.aborted) {
+        throw abortErrorFromSignal(launchController.signal, "This iOS simulator launch was aborted.");
+      }
       emitLaunchProgress(launchId, "boot-simulator", "complete", "Simulator services are ready.", device.name, { deviceUdid: device.udid });
 
       currentStep = "open-simulator";
@@ -6257,9 +6615,31 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         emitLaunchProgress(launchId, "build-app", "skipped", "Build skipped.", buildSkippedDetail, buildStepExtra);
       }
       const appBundle = target.shouldBuild || target.shouldInstall
-        ? await buildProjectApp(target, device, projectRoot, buildConfiguration, Boolean(launchArgs.configuration?.trim()),
-          await prepareBuildCache(projectRoot, launchArgs.laneId, scopeRoot))
+        ? await buildProjectApp(
+          target,
+          device,
+          projectRoot,
+          buildConfiguration,
+          Boolean(launchArgs.configuration?.trim()),
+          await prepareBuildCache(projectRoot, launchArgs.laneId, scopeRoot),
+          {
+            signal: launchController.signal,
+            onWaiting: target.shouldBuild
+              ? () => emitLaunchProgress(
+                launchId,
+                "build-app",
+                "running",
+                "Waiting for another Xcode build to finish...",
+                target.target.detail,
+                buildStepExtra,
+              )
+              : undefined,
+          },
+        )
         : target.appBundlePath;
+      if (disposed || launchController.signal.aborted || runtime.activeLaunchId !== launchId) {
+        throw new Error("This iOS simulator launch was superseded before it finished.");
+      }
       emitLaunchProgress(
         launchId,
         "build-app",
@@ -6288,6 +6668,9 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       const sameBuildInstalled = target.shouldInstall && launchArgs.reuseInstalledBuild === true && appBundle
         ? await installedAppMatchesBundle(device.udid, bundleId, appBundle, args.logger)
         : false;
+      if (disposed || launchController.signal.aborted || runtime.activeLaunchId !== launchId) {
+        throw new Error("This iOS simulator launch was superseded before it finished.");
+      }
       if (target.shouldInstall && !sameBuildInstalled) {
         emitLaunchProgress(launchId, "install-app", "running", "Installing app on simulator...", bundleId, { deviceUdid: device.udid, targetId: target.target.id });
         if (!appBundle) {
@@ -6295,7 +6678,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         }
         // On an attached device this app is ADE's to remove when the lane ends,
         // unless the user already had it.
-        await installTracked(device.udid, bundleId, () => installAppOnSimulator(device, appBundle));
+        await installTracked(device.udid, bundleId, () => installAppOnSimulator(device, appBundle, bundleId));
         emitLaunchProgress(launchId, "install-app", "complete", "App installed.", bundleId, { deviceUdid: device.udid, targetId: target.target.id });
       } else {
         emitLaunchProgress(launchId, "install-app", "skipped", sameBuildInstalled ? "This build is already installed." : "App already installed.", bundleId, { deviceUdid: device.udid, targetId: target.target.id });
@@ -6329,7 +6712,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       };
       // A launch that was superseded (force takeover, dispose) must not publish
       // its session over the newer one.
-      if (runtime.activeLaunchId !== launchId) {
+      if (disposed || launchController.signal.aborted || runtime.activeLaunchId !== launchId) {
         throw new Error("This iOS simulator launch was superseded before it finished.");
       }
       runtime.activeSession = session;
@@ -6356,8 +6739,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         env: childEnv,
         timeoutMs: 60_000,
       });
-      await waitForLaunchForeground(device.udid, bundleId);
-      if (disposed || runtime.activeLaunchId !== launchId || runtime.activeSession?.id !== session.id) {
+      await waitForLaunchForeground(device.udid, bundleId, { timeoutMs: 1_000 });
+      if (disposed || launchController.signal.aborted || runtime.activeLaunchId !== launchId || runtime.activeSession?.id !== session.id) {
         throw new Error("This iOS simulator launch was superseded before it finished.");
       }
       emitLaunchProgress(launchId, "launch-app", "complete", "App launched.", bundleId, { deviceUdid: device.udid, targetId: target.target.id });
@@ -6394,7 +6777,14 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       }
       throw error;
     } finally {
-      if (runtime.activeLaunchId === launchId) runtime.activeLaunchId = null;
+      unlinkLaunchDispose();
+      if (runtime.activeLaunchId === launchId) {
+        runtime.activeLaunchId = null;
+        runtime.activeLaunchDeviceUdid = null;
+      }
+      if (runtime.activeLaunchController === launchController) {
+        runtime.activeLaunchController = null;
+      }
       // After the catch above has emitted this launch's last (failed) step.
       launchOwners.delete(launchId);
     }
@@ -6956,7 +7346,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     let inspectorElements: IosScreenElement[] = [];
     if (runtime.activeSession) {
       try {
-        inspectorSnapshot = await readInspectorSnapshot({ deviceUdid, laneId: runtime.laneId });
+        inspectorSnapshot = await readInspectorSnapshot({ deviceUdid, ...stayIn(runtime) });
         inspectorElements = (inspectorSnapshot?.elements ?? []).map(inspectorElementToScreenElement);
         providers.push({
           source: "ade-inspector",
@@ -7085,6 +7475,54 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const hitElement = hitX == null || hitY == null
       ? null
       : findSmallestScreenElementAt(elements, hitX, hitY);
+    let appHealth: IosScreenSnapshot["appHealth"] = null;
+    if (elements.length === 0 && !tapQuery && !disposed) {
+      const frontmost = await withDeadline(readFrontmost(deviceUdid), EMPTY_SNAPSHOT_HEALTH_PROBE_TIMEOUT_MS).catch((error: unknown) => {
+        args.logger.warn("ios_simulator.empty_snapshot_frontmost_probe_failed", {
+          deviceUdid,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return null;
+      });
+      const targetBundleId = frontmost?.bundleId ?? runtime.activeSession?.bundleId ?? null;
+      if (targetBundleId) {
+        const appState = await withDeadline(
+          hub(runtime).getAppState({ deviceUdid, bundleId: targetBundleId }),
+          EMPTY_SNAPSHOT_HEALTH_PROBE_TIMEOUT_MS,
+        ).catch((error: unknown) => {
+          args.logger.warn("ios_simulator.empty_snapshot_app_state_probe_failed", {
+            deviceUdid,
+            bundleId: targetBundleId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return null;
+        });
+        const state: NonNullable<IosScreenSnapshot["appHealth"]>["state"] = appState
+          ? (appState.running ? "running" : "stopped")
+          : frontmost?.bundleId === targetBundleId ? "running" : "unknown";
+        const pid = appState?.pid ?? (frontmost?.bundleId === targetBundleId ? frontmost.pid : null);
+        const hint = state === "running"
+          ? `App ${targetBundleId}${pid ? ` (pid ${pid})` : ""} is running but returned 0 accessibility elements (it may be hung or wedged). Recover it with \`${BRAND.CLI} apple terminate --bundle-id ${targetBundleId}\` and \`${BRAND.CLI} apple relaunch --bundle-id ${targetBundleId}\`.`
+          : state === "stopped"
+            ? `App ${targetBundleId} is not running. Relaunch it with \`${BRAND.CLI} apple relaunch --bundle-id ${targetBundleId}\`.`
+            : `Snapshot returned 0 elements and app health could not be confirmed for ${targetBundleId}. If the app is wedged, run \`${BRAND.CLI} apple terminate --bundle-id ${targetBundleId}\` and \`${BRAND.CLI} apple relaunch --bundle-id ${targetBundleId}\`.`;
+        appHealth = {
+          bundleId: targetBundleId,
+          state,
+          pid,
+          frontmostBundleId: frontmost?.bundleId ?? null,
+          hint,
+        };
+      } else {
+        appHealth = {
+          bundleId: null,
+          state: "unknown",
+          pid: null,
+          frontmostBundleId: null,
+          hint: `Snapshot returned 0 elements and no foreground app responded (the simulator may be on Home Screen or an app may be wedged). Check \`${BRAND.CLI} apple foreground --text\` or recover a hung app with \`${BRAND.CLI} apple terminate --bundle-id <id>\`.`,
+        };
+      }
+    }
     const frameSeq = shot?.frameSeq ?? accessibilityRead?.frameSeq;
     const frameHash = shot?.frameHash ?? accessibilityRead?.frameHash;
     return {
@@ -7096,6 +7534,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       hitElement,
       providers,
       inspectorSnapshot,
+      ...(appHealth ? { appHealth } : {}),
       ...(frameSeq != null ? { frameSeq } : {}),
       ...(frameHash ? { frameHash } : {}),
     };
@@ -7304,8 +7743,55 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    * returns into a durable agent transcript. The shape is useful there; the
    * secret is not. Only `startStream` — the call that mints it — hands it out.
    */
-  const getStreamStatus = (streamArgs: { laneId?: string | null; chatSessionId?: string | null } = {}): IosSimulatorStreamStatus => {
+  const remoteStreamStatus = (
+    runtime: LaneRuntime,
+    remote: NonNullable<LaneRuntime["remoteStream"]>,
+    redact = false,
+  ): IosSimulatorStreamStatus => ({
+    ...runtime.streamStatus,
+    deviceUdid: remote.deviceUdid,
+    running: true,
+    profile: "remote",
+    backend: IOS_SIMULATOR_STREAM_BACKEND,
+    requestedBackend: IOS_SIMULATOR_STREAM_BACKEND,
+    bitrateKbps: remote.bitrateKbps,
+    streamUrl: redact ? null : remote.url,
+    helperPid: remote.helperPid,
+    inputBackend: "helper",
+    pointWidth: remote.pointWidth,
+    pointHeight: remote.pointHeight,
+    transport: {
+      url: redact ? null : remote.url,
+      port: remote.port,
+      token: redact ? null : remote.token,
+      codec: null,
+      width: remote.width,
+      height: remote.height,
+      pointWidth: remote.pointWidth,
+      pointHeight: remote.pointHeight,
+    },
+  });
+
+  const getStreamStatus = (
+    streamArgs: { laneId?: string | null; chatSessionId?: string | null; profile?: "local" | "remote" } = {},
+  ): IosSimulatorStreamStatus => {
     const runtime = resolveRuntime(streamArgs);
+    if (streamArgs.profile === "remote") {
+      const remote = runtime.remoteStream;
+      if (remote && remote.helperPid === (helperClient?.pid() ?? null)) {
+        return remoteStreamStatus(runtime, remote, true);
+      }
+      return {
+        ...runtime.streamStatus,
+        running: false,
+        profile: "remote",
+        bitrateKbps: null,
+        streamUrl: null,
+        transport: null,
+        pointWidth: null,
+        pointHeight: null,
+      };
+    }
     const status = runtime.streamStatus;
     if (!status.transport) return { ...status, streamUrl: null, pointWidth: null, pointHeight: null };
     return {
@@ -7320,23 +7806,50 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     };
   };
 
-  /** Ask the helper to stop capturing, tolerating a helper that is already gone. */
-  const stopCapture = async (runtime: LaneRuntime): Promise<void> => {
-    const udid = runtime.streamStatus.deviceUdid;
+  /** Ask the helper to stop capturing, tolerating a helper that is already gone and preserving captures owned by other lanes or projects. */
+  const stopCapture = async (runtime: LaneRuntime, profile?: "local" | "remote"): Promise<void> => {
+    const udid = profile === "remote"
+      ? (runtime.remoteStream?.deviceUdid ?? runtime.streamStatus.deviceUdid)
+      : (runtime.streamStatus.deviceUdid ?? runtime.remoteStream?.deviceUdid);
     if (!udid || !helperClient) return;
-    await helperClient.send({ type: "capture-stop", udid }).catch((error: unknown) => {
-      args.logger.debug("apple.capture_stop_failed", {
-        udid,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return {};
-    });
+    await sendCaptureStopIfUnowned(helperClient, udid, profile, runtime);
+  };
+
+  /** Stop only the isolated remote encoder. The Mac's own view keeps running. */
+  const stopRemoteProfile = async (runtime: LaneRuntime): Promise<void> => {
+    runtime.remoteStreamStopGeneration += 1;
+    if (!runtime.remoteStream) return;
+    // Forgotten as the stop goes out, not when it is answered: a start in
+    // between would get the address of the encoder that is ending.
+    const stopping = stopCapture(runtime, "remote");
+    runtime.remoteStream = null;
+    await stopping;
+  };
+
+  /** Stop only the local encoder and publish it stopped. A remote viewer keeps its own. */
+  const stopLocalProfile = async (runtime: LaneRuntime): Promise<IosSimulatorStreamStatus> => {
+    runtime.localStreamStopGeneration += 1;
+    if (runtime.laneId) localViewerLanes.delete(runtime.laneId);
+    const stopping = stopCapture(runtime, "local");
+    const next = setStreamStopped(runtime, null);
+    emit({ type: "stream-stopped", status: next });
+    await stopping;
+    return next;
   };
 
   const stopStream = async (
-    streamArgs: { laneId?: string | null; chatSessionId?: string | null; localViewer?: boolean } = {},
+    streamArgs: { laneId?: string | null; chatSessionId?: string | null; localViewer?: boolean; profile?: "local" | "remote" | null } = {},
   ): Promise<IosSimulatorStreamStatus> => {
     const runtime = resolveRuntime(streamArgs);
+    const hasIsolatedProfiles = helperClient?.hasCapability?.("streamProfiles") === true;
+    // Stopping only the isolated remote profile leaves any local Mac viewer untouched.
+    if (streamArgs.profile === "remote") {
+      await stopRemoteProfile(runtime);
+      return runtime.streamStatus;
+    }
+    if (streamArgs.profile === "local" && hasIsolatedProfiles && (runtime.remoteStream || runtime.remoteStreamPendingStarts > 0)) {
+      return stopLocalProfile(runtime);
+    }
     /*
      * The last viewer on THIS machine left, and a phone or web tab is still
      * reading the same capture through the relay. Stopping it would cut them
@@ -7347,6 +7860,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     if (streamArgs.localViewer && runtime.laneId && runtime.streamStatus.running
       && remoteViewers?.watching(runtime.laneId)) {
       localViewerLanes.delete(runtime.laneId);
+      if (hasIsolatedProfiles && (runtime.remoteStream || runtime.remoteStreamPendingStarts > 0)) {
+        // With isolated profiles, drop only the local encoder while remote keeps running.
+        return stopLocalProfile(runtime);
+      }
       remoteViewers.adopt(runtime.laneId);
       args.logger.info("apple.stream_kept_for_remote_viewer", { laneId: runtime.laneId });
       return runtime.streamStatus;
@@ -7363,10 +7880,22 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // Marked stopped as the stop goes out, not when it is answered: a start in
     // between joined the capture that was ending and got its dead address. The
     // helper takes commands in order, so that start opens a new capture.
+    // Invalidate any pending local or remote start BEFORE clearing stream state.
+    runtime.localStreamStopGeneration += 1;
+    runtime.remoteStreamStopGeneration += 1;
+    // Start the stop before clearing `remoteStream` so remote-only lanes still
+    // resolve the active device UDID for `capture-stop`.
     const stopping = stopCapture(runtime);
+    const extraRemoteStop = runtime.remoteStream?.deviceUdid
+      && runtime.streamStatus.deviceUdid
+      && runtime.remoteStream.deviceUdid !== runtime.streamStatus.deviceUdid
+      ? stopCapture(runtime, "remote")
+      : null;
+    runtime.remoteStream = null;
     const next = setStreamStopped(runtime, null);
     emit({ type: "stream-stopped", status: next });
     await stopping;
+    if (extraRemoteStop) await extraRemoteStop;
     return next;
   };
 
@@ -7384,8 +7913,17 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     }
   };
 
-  const shutdown = async (shutdownArgs: IosSimulatorShutdownArgs = {}): Promise<IosSimulatorShutdownResult> => {
-    const runtime = resolveRuntime(shutdownArgs);
+  const shutdownInternal = async (
+    shutdownArgs: IosSimulatorShutdownArgs = {},
+    options: { preserveLaunchId?: string } = {},
+  ): Promise<AppleShutdownResult> => {
+    // A chat or folder that names no lane reaches the one busy lane only when
+    // another chat holds it: the owner guard below then refuses, and says who
+    // does. A simulator nobody holds is still another lane's, so without
+    // `force` or `ignoreOwnership` it is left alone.
+    const busy = oneBusyRuntime();
+    const mayReachBusy = busy?.activeSession?.chatSessionId || shutdownArgs.force || shutdownArgs.ignoreOwnership;
+    const runtime = identifyRuntime(shutdownArgs) ?? (busy && mayReachBusy ? busy : resolveRuntimeUntracked(shutdownArgs));
     // Same single-owner rule as `launch` above, checked before any teardown so
     // a refused shutdown leaves the stream of the owning chat untouched.
     // Without it, `daex apple shutdown` — a step in every chat's own
@@ -7407,8 +7945,19 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       return { released: false, previousSession: runtime.activeSession };
     }
     const previousSession = runtime.activeSession;
+    const isOwnPreservedLaunch = Boolean(options.preserveLaunchId && runtime.activeLaunchId === options.preserveLaunchId);
+    if (!isOwnPreservedLaunch) {
+      abortRuntimeLaunch(
+        runtime,
+        shutdownArgs.force
+          ? "This iOS simulator launch was superseded by shutdown."
+          : "This iOS simulator launch was cancelled by shutdown.",
+      );
+    }
+    // Read before the stop, which clears it: a viewer dials again within a second.
+    const watchedBeforeStop = runtime.streamStatus.running && laneIsWatched(runtime);
     try {
-      await stopStream({ laneId: runtime.laneId });
+      await stopStream(stayIn(runtime));
     } catch (error) {
       args.logger.debug("ios_simulator.stop_stream_during_shutdown_failed", {
         error: error instanceof Error ? error.message : String(error),
@@ -7422,6 +7971,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       // user was told force would clear. The supersede guard inside `launch`
       // stops the abandoned launch from publishing its session afterwards.
       runtime.activeLaunchId = null;
+      runtime.activeLaunchDeviceUdid = null;
     }
     const released = runtime.activeSession !== null;
     runtime.activeSession = null;
@@ -7430,8 +7980,21 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       emit({ type: "session-updated", session: null });
       emit({ type: "session-released", previousSession });
     }
-    return { released, previousSession };
+    return {
+      released,
+      previousSession,
+      stillBusy: busyReasonsFor(
+        runtime,
+        laneDevices.get(runtime.key)?.udid ?? null,
+        shutdownArgs.chatSessionId?.trim() || null,
+        watchedBeforeStop,
+      ),
+    };
   };
+
+  const shutdown = (shutdownArgs: IosSimulatorShutdownArgs = {}): Promise<AppleShutdownResult> => (
+    shutdownInternal(shutdownArgs)
+  );
 
   /**
    * Called when the owning chat ends or is deleted. Without it the simulator
@@ -7502,7 +8065,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       }
       args.logger.info("ios_simulator.released_with_chat_session", { chatSessionId: trimmed, laneId: runtime.laneId });
       // Identify as the owner: shutdown now refuses an anonymous non-force call.
-      const released = await shutdown({ chatSessionId: trimmed, laneId: runtime.laneId, force: false });
+      const released = await shutdown({ chatSessionId: trimmed, ...stayIn(runtime), force: false });
       if (released.released) result = released;
     }
     if (options.keepRunning) await recordingsEnded;
@@ -7561,6 +8124,9 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const requestedFps = clampStreamFps(streamArgs.fps);
     const scale = clampStreamRatio(streamArgs.scaleFactor) ?? 1;
     const bitrateKbps = clampStreamBitrateKbps(streamArgs.bitrateKbps);
+    const wantsRemoteProfile = streamArgs.profile === "remote";
+    const preferredCodec = parseApplePreferredCodec(streamArgs.preferredCodec);
+    const maxLongEdge = clampAppleMaxLongEdge(streamArgs.maxLongEdge);
     const wantsBoot = streamArgs.boot === true;
     if (isDeviceOff(device)) {
       // A capture "running" on a device that is off is left over from before
@@ -7569,11 +8135,124 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       if (runtime.streamStatus.running && runtime.streamStatus.deviceUdid === device.udid) {
         markStreamGone(runtime);
       }
+      if (runtime.remoteStream?.deviceUdid === device.udid) {
+        runtime.remoteStreamStopGeneration += 1;
+        runtime.remoteStream = null;
+      }
       // Watching never boots. The owner's 2026-09-23 report: reopening the
       // tools pane after a restart booted the simulator instead of showing
       // "{name} is off." Checked before any other lane stream is stopped, so
       // a refused viewer changes nothing.
       if (!wantsBoot) throw new AppleDeviceOffError(device);
+    }
+
+    // Isolated remote stream profile: runs its own hardware-scaled HEVC/H.264
+    // encoder on the same zero-copy CaptureEngine so remote bitrate pacing and
+    // keyframe recovery never interrupt or degrade a local Mac desktop viewer.
+    //
+    // The capabilities come with the helper's `ready` line. Read before it, they
+    // are all missing, and the first viewer after a helper restart got the full
+    // size local capture instead.
+    if (wantsRemoteProfile) await helper().waitUntilReady();
+    if (wantsRemoteProfile && helper().hasCapability?.("streamProfiles")) {
+      if (wantsBoot) await ensureDeviceBooted(device, runtime.laneId);
+      else if (device.state === "Booting") await waitForSimulatorBootStatus(device);
+      const effectiveCodec: "h264" | "hevc" = preferredCodec === "hevc" && helper().hasCapability?.("hevc") ? "hevc" : "h264";
+      const existingRemote = runtime.remoteStream;
+      if (
+        existingRemote
+        && existingRemote.deviceUdid === device.udid
+        && existingRemote.helperPid === (helperClient?.pid() ?? null)
+        && existingRemote.preferredCodec === effectiveCodec
+        && (maxLongEdge == null || existingRemote.maxLongEdge === maxLongEdge)
+        && (bitrateKbps == null || existingRemote.bitrateKbps === bitrateKbps)
+      ) {
+        return remoteStreamStatus(runtime, existingRemote);
+      }
+      if (existingRemote && existingRemote.deviceUdid !== device.udid) await stopRemoteProfile(runtime);
+      if (disposed) throw new Error("iOS simulator service has been disposed.");
+      const helperForStart = helper();
+      const releasePending = acquirePendingHelperOp();
+      runtime.remoteStreamStartGeneration += 1;
+      const startGeneration = runtime.remoteStreamStartGeneration;
+      const stopGeneration = runtime.remoteStreamStopGeneration;
+      runtime.remoteStreamTargetUdid = device.udid;
+      runtime.remoteStreamPendingStarts += 1;
+      try {
+        let payload: Record<string, unknown>;
+        try {
+          payload = await helperForStart.send({
+            type: "capture-start",
+            udid: device.udid,
+            fps: requestedFps,
+            scale,
+            profile: "remote",
+            codec: effectiveCodec,
+            ...(maxLongEdge != null ? { maxLongEdge } : {}),
+            ...(bitrateKbps != null ? { bitrateKbps } : {}),
+          });
+        } finally {
+          runtime.remoteStreamPendingStarts = Math.max(0, runtime.remoteStreamPendingStarts - 1);
+        }
+        const stopOrphanedRemote = (): Promise<void> => (
+          // `remoteStreamPendingStarts` was already decremented in the inner
+          // `finally`, so passing no `excludeRuntime` stops `device.udid` iff
+          // neither this runtime's newer state nor any other lane/project owns it.
+          sendCaptureStopIfUnowned(helperForStart, device.udid, "remote")
+        );
+        if (disposed || runtime.remoteStreamStopGeneration !== stopGeneration) {
+          // A stop or disposal ran while `capture-start` was in flight: tear
+          // down the orphaned remote capture unless this runtime restarted it
+          // or another lane/project owns it, and never store its address.
+          await stopOrphanedRemote();
+          throw new Error(disposed ? "iOS simulator service has been disposed." : "The remote simulator stream was stopped before it finished starting.");
+        }
+        const url = typeof payload.url === "string" ? payload.url : null;
+        const token = typeof payload.token === "string" ? payload.token : null;
+        if (!url || !token) {
+          throw new Error("The simulator helper started a remote capture but reported no stream address.");
+        }
+        const port = Number(new URL(url).port) || 0;
+        const pixelWidth = typeof payload.pixelWidth === "number" ? payload.pixelWidth : null;
+        const pixelHeight = typeof payload.pixelHeight === "number" ? payload.pixelHeight : null;
+        const pointWidth = typeof payload.pointWidth === "number" ? payload.pointWidth : null;
+        const pointHeight = typeof payload.pointHeight === "number" ? payload.pointHeight : null;
+        const startedRemote = {
+          deviceUdid: device.udid,
+          url,
+          port,
+          token,
+          bitrateKbps,
+          preferredCodec: effectiveCodec,
+          maxLongEdge,
+          width: pixelWidth,
+          height: pixelHeight,
+          pointWidth,
+          pointHeight,
+          helperPid: helperForStart.pid() ?? null,
+        };
+        if (runtime.remoteStreamStartGeneration !== startGeneration) {
+          // Check synchronously BEFORE any await: if this runtime still owns
+          // `device.udid` (a newer same-device start is pending/active),
+          // provisionally record the live capture without yielding so a
+          // concurrent stop/dispose cannot race across an await, and so a
+          // later timeout/failure on the replacement cannot orphan it.
+          if (runtimeOwnsStream(runtime, device.udid, "remote")) {
+            if (!runtime.remoteStream) {
+              runtime.remoteStream = startedRemote;
+            }
+            return remoteStreamStatus(runtime, runtime.remoteStream);
+          }
+          await stopOrphanedRemote();
+          return runtime.remoteStream
+            ? remoteStreamStatus(runtime, runtime.remoteStream)
+            : remoteStreamStatus(runtime, startedRemote);
+        }
+        runtime.remoteStream = startedRemote;
+        return remoteStreamStatus(runtime, startedRemote);
+      } finally {
+        releasePending();
+      }
     }
     if (
       runtime.streamStatus.running
@@ -7610,79 +8289,120 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // A capture already running on this lane for another device has to go
     // first: the helper keys captures by udid and would leave the old one
     // streaming to a reader nobody is holding.
-    if (runtime.streamStatus.running) await stopStream({ laneId: runtime.laneId });
+    if (runtime.streamStatus.running) await stopStream(stayIn(runtime));
     // The helper reads the framebuffer of a BOOTED device and refuses one that
     // is off. An explicit start boots it here; a viewer never gets this far
     // with a device that is off (see the check above). A device that is still
     // booting is waited for, not booted again.
     if (wantsBoot) await ensureDeviceBooted(device, runtime.laneId);
     else if (device.state === "Booting") await waitForSimulatorBootStatus(device);
+    if (disposed) throw new Error("iOS simulator service has been disposed.");
     if (streamArgs.localViewer) markLocalViewer(runtime.laneId);
-    const payload = await helper().send({
-      type: "capture-start",
-      udid: device.udid,
-      fps: requestedFps,
-      scale,
-      // Only when a caller asked for one: omitting it keeps the helper's own
-      // default, which is what a local viewer wants.
-      ...(bitrateKbps != null ? { bitrateKbps } : {}),
-    });
-    const url = typeof payload.url === "string" ? payload.url : null;
-    const token = typeof payload.token === "string" ? payload.token : null;
-    if (!url || !token) {
-      throw new Error("The simulator helper started a capture but reported no stream address.");
+    const helperForStart = helper();
+    const releasePending = acquirePendingHelperOp();
+    runtime.localStreamStartGeneration += 1;
+    const startGeneration = runtime.localStreamStartGeneration;
+    const stopGeneration = runtime.localStreamStopGeneration;
+    runtime.localStreamTargetUdid = device.udid;
+    runtime.localStreamPendingStarts += 1;
+    try {
+      let payload: Record<string, unknown>;
+      try {
+        payload = await helperForStart.send({
+          type: "capture-start",
+          udid: device.udid,
+          fps: requestedFps,
+          scale,
+          // Only when a caller asked for one: omitting it keeps the helper's own
+          // default, which is what a local viewer wants.
+          ...(bitrateKbps != null ? { bitrateKbps } : {}),
+        });
+      } finally {
+        runtime.localStreamPendingStarts = Math.max(0, runtime.localStreamPendingStarts - 1);
+      }
+      if (disposed || runtime.localStreamStopGeneration !== stopGeneration) {
+        // `localStreamPendingStarts` was already decremented above, so omit
+        // `excludeRuntime` to stop `device.udid` iff neither a newer start on
+        // this runtime nor another lane/project owns it.
+        await sendCaptureStopIfUnowned(helperForStart, device.udid, "local");
+        throw new Error(disposed ? "iOS simulator service has been disposed." : "The simulator stream was stopped before it finished starting.");
+      }
+      const url = typeof payload.url === "string" ? payload.url : null;
+      const token = typeof payload.token === "string" ? payload.token : null;
+      if (!url || !token) {
+        throw new Error("The simulator helper started a capture but reported no stream address.");
+      }
+      const port = Number(new URL(url).port) || 0;
+      const pixelWidth = typeof payload.pixelWidth === "number" ? payload.pixelWidth : null;
+      const pixelHeight = typeof payload.pixelHeight === "number" ? payload.pixelHeight : null;
+      // The helper answers with both, and both matter: pixels size the decoded
+      // frame, points are the unit every input call takes.
+      const pointWidth = typeof payload.pointWidth === "number" ? payload.pointWidth : null;
+      const pointHeight = typeof payload.pointHeight === "number" ? payload.pointHeight : null;
+      const startedStatus: IosSimulatorStreamStatus = {
+        deviceUdid: device.udid,
+        running: true,
+        backend: IOS_SIMULATOR_STREAM_BACKEND,
+        requestedBackend: IOS_SIMULATOR_STREAM_BACKEND,
+        fallbackReason: null,
+        degradationReason: null,
+        fps: null,
+        targetFps: requestedFps,
+        // The requested cap, remembered so a later `startStream` can tell whether
+        // the running capture already honors it.
+        bitrateKbps,
+        frameCount: null,
+        startedAt: nowIso(),
+        lastFrameAt: null,
+        lastError: null,
+        error: null,
+        streamUrl: url,
+        averageLatencyMs: null,
+        latencyP50Ms: null,
+        latencyP95Ms: null,
+        helperPid: helperForStart.pid() ?? null,
+        inputBackend: "helper",
+        transport: {
+          url,
+          port,
+          token,
+          // The helper announces the codec inside the stream's own config record
+          // rather than on the control channel, so the reader learns it from the
+          // first record — the same place it always did.
+          codec: null,
+          width: pixelWidth,
+          height: pixelHeight,
+          pointWidth,
+          pointHeight,
+        },
+      };
+      if (runtime.localStreamStartGeneration !== startGeneration) {
+        // Check synchronously BEFORE any await: if this runtime still owns
+        // `device.udid` (a newer same-device start is pending/active),
+        // provisionally record the live capture without yielding so a
+        // concurrent stop/dispose cannot race across an await, and so a
+        // later timeout/failure on the replacement cannot orphan it.
+        if (runtimeOwnsStream(runtime, device.udid, "local")) {
+          if (!runtime.streamStatus.running) {
+            runtime.streamStatus = startedStatus;
+            emit({ type: "stream-started", status: runtime.streamStatus });
+          }
+          return runtime.streamStatus;
+        }
+        await sendCaptureStopIfUnowned(helperForStart, device.udid, "local");
+        return runtime.streamStatus;
+      }
+      runtime.streamRequestContext = {
+        requestedBackend: IOS_SIMULATOR_STREAM_BACKEND,
+        fallbackReason: null,
+        degradationReason: null,
+      };
+      runtime.streamStatus = startedStatus;
+      emit({ type: "stream-started", status: runtime.streamStatus });
+      return runtime.streamStatus;
+    } finally {
+      releasePending();
     }
-    const port = Number(new URL(url).port) || 0;
-    const pixelWidth = typeof payload.pixelWidth === "number" ? payload.pixelWidth : null;
-    const pixelHeight = typeof payload.pixelHeight === "number" ? payload.pixelHeight : null;
-    // The helper answers with both, and both matter: pixels size the decoded
-    // frame, points are the unit every input call takes.
-    const pointWidth = typeof payload.pointWidth === "number" ? payload.pointWidth : null;
-    const pointHeight = typeof payload.pointHeight === "number" ? payload.pointHeight : null;
-    runtime.streamRequestContext = {
-      requestedBackend: IOS_SIMULATOR_STREAM_BACKEND,
-      fallbackReason: null,
-      degradationReason: null,
-    };
-    runtime.streamStatus = {
-      deviceUdid: device.udid,
-      running: true,
-      backend: IOS_SIMULATOR_STREAM_BACKEND,
-      requestedBackend: IOS_SIMULATOR_STREAM_BACKEND,
-      fallbackReason: null,
-      degradationReason: null,
-      fps: null,
-      targetFps: requestedFps,
-      // The requested cap, remembered so a later `startStream` can tell whether
-      // the running capture already honors it.
-      bitrateKbps,
-      frameCount: null,
-      startedAt: nowIso(),
-      lastFrameAt: null,
-      lastError: null,
-      error: null,
-      streamUrl: url,
-      averageLatencyMs: null,
-      latencyP50Ms: null,
-      latencyP95Ms: null,
-      helperPid: helperClient?.pid() ?? null,
-      inputBackend: "helper",
-      transport: {
-        url,
-        port,
-        token,
-        // The helper announces the codec inside the stream's own config record
-        // rather than on the control channel, so the reader learns it from the
-        // first record — the same place it always did.
-        codec: null,
-        width: pixelWidth,
-        height: pixelHeight,
-        pointWidth,
-        pointHeight,
-      },
-    };
-    emit({ type: "stream-started", status: runtime.streamStatus });
-    return runtime.streamStatus;
   };
 
   /** Counts caps sent to each lane's live encoder, so only the newest answer writes the status. */
@@ -7708,36 +8428,49 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     cap: { udid: string; fps: number; scale: number; bitrateKbps: number },
     generation: number,
   ): Promise<IosSimulatorStreamStatus> => {
-    const payload = await helper().send({
-      type: "capture-start",
-      udid: cap.udid,
-      fps: cap.fps,
-      scale: cap.scale,
-      bitrateKbps: cap.bitrateKbps,
-    });
-    // A newer cap went to the helper while this one was in flight. The helper
-    // applies them in order, so the newer answer is the one to record.
-    if (capGenerations.get(runtime) !== generation) return runtime.streamStatus;
-    const bitrateKbps = cap.bitrateKbps > 0 ? cap.bitrateKbps : null;
-    const url = typeof payload.url === "string" ? payload.url : null;
-    const token = typeof payload.token === "string" ? payload.token : null;
-    const transport = runtime.streamStatus.transport;
-    if (url && token && transport && (url !== transport.url || token !== transport.token)) {
-      // The helper must answer with the address it already had. If it did
-      // not, the old readers are gone anyway: record the new address and
-      // announce it as a new stream so viewers attach to it.
-      args.logger.warn("apple.stream_cap_changed_address", { laneId: runtime.laneId, deviceUdid: cap.udid });
-      runtime.streamStatus = {
-        ...runtime.streamStatus,
-        bitrateKbps,
-        streamUrl: url,
-        transport: { ...transport, url, token, port: Number(new URL(url).port) || 0 },
-      };
-      emit({ type: "stream-started", status: runtime.streamStatus });
+    const stopGeneration = runtime.localStreamStopGeneration;
+    const capHelper = helper();
+    const releasePending = acquirePendingHelperOp();
+    try {
+      const payload = await capHelper.send({
+        type: "capture-start",
+        udid: cap.udid,
+        fps: cap.fps,
+        scale: cap.scale,
+        bitrateKbps: cap.bitrateKbps,
+      });
+      if (disposed || runtime.localStreamStopGeneration !== stopGeneration || !runtime.streamStatus.running) {
+        // Omit `excludeRuntime`: if this runtime restarted `cap.udid` (active or
+        // pending), keep its capture alive; otherwise stop the orphaned capture.
+        await sendCaptureStopIfUnowned(capHelper, cap.udid, "local");
+        return runtime.streamStatus;
+      }
+      // A newer cap went to the helper while this one was in flight. The helper
+      // applies them in order, so the newer answer is the one to record.
+      if (capGenerations.get(runtime) !== generation) return runtime.streamStatus;
+      const bitrateKbps = cap.bitrateKbps > 0 ? cap.bitrateKbps : null;
+      const url = typeof payload.url === "string" ? payload.url : null;
+      const token = typeof payload.token === "string" ? payload.token : null;
+      const transport = runtime.streamStatus.transport;
+      if (url && token && transport && (url !== transport.url || token !== transport.token)) {
+        // The helper must answer with the address it already had. If it did
+        // not, the old readers are gone anyway: record the new address and
+        // announce it as a new stream so viewers attach to it.
+        args.logger.warn("apple.stream_cap_changed_address", { laneId: runtime.laneId, deviceUdid: cap.udid });
+        runtime.streamStatus = {
+          ...runtime.streamStatus,
+          bitrateKbps,
+          streamUrl: url,
+          transport: { ...transport, url, token, port: Number(new URL(url).port) || 0 },
+        };
+        emit({ type: "stream-started", status: runtime.streamStatus });
+        return runtime.streamStatus;
+      }
+      runtime.streamStatus = { ...runtime.streamStatus, bitrateKbps };
       return runtime.streamStatus;
+    } finally {
+      releasePending();
     }
-    runtime.streamStatus = { ...runtime.streamStatus, bitrateKbps };
-    return runtime.streamStatus;
   };
 
   /**
@@ -7752,14 +8485,61 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   const capLiveStream = async (capArgs: {
     laneId: string;
     bitrateKbps: number;
+    profile?: "local" | "remote";
   }): Promise<IosSimulatorStreamStatus | null> => {
     const lane = laneKey(capArgs.laneId);
     const runtime = lane ? runtimes.get(lane) : null;
     if (!runtime) return null;
+    const bitrateKbps = clampStreamBitrateKbps(capArgs.bitrateKbps);
+    if (capArgs.profile === "remote" && helperClient?.hasCapability?.("streamProfiles")) {
+      const stoppedRemote: IosSimulatorStreamStatus = {
+        ...runtime.streamStatus,
+        running: false,
+        profile: "remote",
+        bitrateKbps: null,
+        streamUrl: null,
+        transport: null,
+      };
+      const remote = runtime.remoteStream;
+      if (!remote) return stoppedRemote;
+      if (remote.helperPid !== (helperClient.pid() ?? null)) {
+        runtime.remoteStream = null;
+        return stoppedRemote;
+      }
+      if (bitrateKbps == null || remote.bitrateKbps === bitrateKbps) {
+        return remoteStreamStatus(runtime, remote, true);
+      }
+      const capHelper = helper();
+      const releasePending = acquirePendingHelperOp();
+      try {
+        await capHelper.send({
+          type: "capture-start",
+          udid: remote.deviceUdid,
+          fps: 60,
+          scale: 1,
+          profile: "remote",
+          codec: remote.preferredCodec,
+          ...(remote.maxLongEdge != null ? { maxLongEdge: remote.maxLongEdge } : {}),
+          bitrateKbps,
+        });
+        if (disposed || runtime.remoteStream !== remote) {
+          // Omit `excludeRuntime`: stops `remote.deviceUdid` on stop, disposal,
+          // or switch to another device while preserving any active/pending
+          // restart on the same device (or another lane/project).
+          await sendCaptureStopIfUnowned(capHelper, remote.deviceUdid, "remote");
+          return disposed || !runtime.remoteStream
+            ? stoppedRemote
+            : remoteStreamStatus(runtime, runtime.remoteStream, true);
+        }
+        remote.bitrateKbps = bitrateKbps;
+        return remoteStreamStatus(runtime, remote, true);
+      } finally {
+        releasePending();
+      }
+    }
     const status = runtime.streamStatus;
     if (!status.running || !status.deviceUdid) return status;
     if (status.helperPid !== (helperClient?.pid() ?? null)) return status;
-    const bitrateKbps = clampStreamBitrateKbps(capArgs.bitrateKbps);
     if (bitrateKbps == null || (status.bitrateKbps ?? null) === bitrateKbps) return status;
     return applyLiveBitrateCap(runtime, {
       udid: status.deviceUdid,
@@ -7767,6 +8547,26 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       scale: 1,
       bitrateKbps,
     }, nextCapGeneration(runtime));
+  };
+
+  /** Ask the helper's active encoder for an immediate IDR without tearing down VTCompressionSession. */
+  const requestStreamKeyframe = async (reqArgs: {
+    laneId: string;
+    profile?: "local" | "remote";
+  }): Promise<{ applied: boolean }> => {
+    const lane = laneKey(reqArgs.laneId);
+    const runtime = lane ? runtimes.get(lane) : null;
+    if (!runtime || !helperClient?.hasCapability?.("forceKeyframe")) return { applied: false };
+    const useRemote = reqArgs.profile === "remote" && runtime.remoteStream != null;
+    const udid = useRemote ? runtime.remoteStream?.deviceUdid : runtime.streamStatus.deviceUdid;
+    const pid = useRemote ? runtime.remoteStream?.helperPid : runtime.streamStatus.helperPid;
+    if (!udid || pid !== (helperClient.pid() ?? null)) return { applied: false };
+    const payload = await helperClient.send({
+      type: "force-keyframe",
+      udid,
+      ...(useRemote ? { profile: "remote" } : reqArgs.profile ? { profile: reqArgs.profile } : {}),
+    });
+    return { applied: payload.applied === true };
   };
 
   /**
@@ -7782,10 +8582,14 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const lane = laneKey(liftArgs.laneId);
     const runtime = lane ? runtimes.get(lane) : null;
     if (!runtime) return null;
+    if (remoteViewers?.watching(lane)) return runtime.streamStatus;
+    if (runtime.remoteStream && helperClient?.hasCapability?.("streamProfiles")) {
+      await stopRemoteProfile(runtime);
+      return runtime.streamStatus;
+    }
     const status = runtime.streamStatus;
     if (!status.running || !status.deviceUdid || (status.bitrateKbps ?? null) === null) return status;
     if (status.helperPid !== (helperClient?.pid() ?? null)) return status;
-    if (remoteViewers?.watching(lane)) return status;
     // Cleared before the helper call: a remote viewer that rejoins meanwhile
     // then sees no cap and sends its own, which the helper applies after this.
     runtime.streamStatus = { ...status, bitrateKbps: null };
@@ -7981,26 +8785,47 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    * the same unit idb's `ui tap` took — so no call site had to change its
    * coordinates when the engine did.
    */
-  const helperTap = async (deviceUdid: string, x: number, y: number, space: HelperPointSpace, compare = false, measure = false) =>
+  const helperTap = async (deviceUdid: string, x: number, y: number, space: HelperPointSpace, compare = false, measure = false, count = 1) =>
     helperGesture(async (send) => {
+      const tapCount = Math.max(1, Math.min(3, Math.round(count) || 1));
+      const client = helper();
+      const helperSupportsMultiTap = client.hasCapability ? client.hasCapability("multiTap") : true;
       // Single-IPC native `tap` with adaptive early-exit settle (saves 3 IPC
       // round trips vs input-frame + touch begin + touch end + input-frame).
-      // Falls back safely on older helpers (`unknown-command`) or test mocks
-      // that do not reply `tapped: true`.
-      if (compare || measure) {
+      // For `tapCount > 1`, require a helper that advertises `multiTap` (and
+      // reports `tapsPerformed === tapCount`) so an older v1 binary never
+      // silently drops extra taps.
+      if ((compare || measure || tapCount > 1) && (tapCount === 1 || helperSupportsMultiTap)) {
         try {
-          const reply = await send({ type: "tap", udid: deviceUdid, x, y, space, checkEffect: true });
-          if (reply.tapped === true) {
+          const reply = await send({
+            type: "tap",
+            udid: deviceUdid,
+            x,
+            y,
+            space,
+            checkEffect: compare || measure,
+            ...(tapCount > 1 ? { count: tapCount } : {}),
+          });
+          const countSatisfied = tapCount === 1 || reply.tapsPerformed === tapCount;
+          if (reply.tapped === true && countSatisfied) {
             if (typeof reply.changed !== "boolean") return undefined;
             return reply.changed
               ? { status: "observed" as const, changed: true, reason: "the screen image changed" }
               : { status: "unconfirmed" as const, changed: false, reason: "no screen change during the tap check" };
           }
+          if (reply.tapped === true && !countSatisfied) {
+            // An older helper ignored `count` and performed 1 tap; complete the remaining taps.
+            for (let i = 1; i < tapCount; i += 1) {
+              await send({ type: "touch", udid: deviceUdid, phase: "begin", x, y, space });
+              await send({ type: "touch", udid: deviceUdid, phase: "end", x, y, space });
+            }
+            return undefined;
+          }
         } catch (error) {
           if (!(error instanceof SimHelperError && error.code === "unknown-command")) throw error;
         }
       }
-      if (compare) {
+      if (compare && tapCount === 1) {
         try {
           const { changed } = await send({ type: "checked-tap", udid: deviceUdid, x, y, space });
           if (typeof changed !== "boolean") return undefined;
@@ -8013,9 +8838,11 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         }
       }
       return measureInput(send, deviceUdid, measure, async () => {
-        await send({ type: "touch", udid: deviceUdid, phase: "begin", x, y, space });
-        await send({ type: "touch", udid: deviceUdid, phase: "end", x, y, space });
-      });
+        for (let i = 0; i < tapCount; i += 1) {
+          await send({ type: "touch", udid: deviceUdid, phase: "begin", x, y, space });
+          await send({ type: "touch", udid: deviceUdid, phase: "end", x, y, space });
+        }
+      }, { timeoutMs: TAP_EFFECT_BUDGET_MS });
     });
 
   /** `paceMs`: the pause between keys while a recording runs, so the video shows typing. */
@@ -8024,8 +8851,27 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     deviceUdid: string,
     text: string,
     paceMs?: number,
+    clear?: boolean,
   ): Promise<void> => {
-    await send({ type: "type", udid: deviceUdid, text, ...(paceMs ? { paceMs } : {}) });
+    const client = helper();
+    const helperSupportsClear = client.hasCapability ? client.hasCapability("clearType") : true;
+    if (clear && !helperSupportsClear) {
+      // Older v1 helper does not honor `clear: true` inside `type`; send Cmd+A
+      // then Backspace explicitly over the v1 `key` verb before typing.
+      await send({ type: "key", udid: deviceUdid, phase: "down", usage: 0xe3 });
+      await send({ type: "key", udid: deviceUdid, phase: "down", usage: 0x04 });
+      await send({ type: "key", udid: deviceUdid, phase: "up", usage: 0x04 });
+      await send({ type: "key", udid: deviceUdid, phase: "up", usage: 0xe3 });
+      await send({ type: "key", udid: deviceUdid, phase: "down", usage: 0x2a });
+      await send({ type: "key", udid: deviceUdid, phase: "up", usage: 0x2a });
+    }
+    await send({
+      type: "type",
+      udid: deviceUdid,
+      text,
+      ...(paceMs ? { paceMs } : {}),
+      ...(clear && helperSupportsClear ? { clear: true } : {}),
+    });
   };
 
   /**
@@ -8135,6 +8981,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     deviceUdid?: string | null;
     x: number;
     y: number;
+    count?: number | null;
     laneId?: string | null;
     chatSessionId?: string | null;
     source?: AppleInputSource;
@@ -8145,10 +8992,11 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const deviceUdid = await resolveControlDeviceUdid(point.deviceUdid, runtime);
     const x = normalizeCoordinate(point.x, "x");
     const y = normalizeCoordinate(point.y, "y");
+    const count = point.count == null ? 1 : Math.max(1, Math.min(3, Math.round(Number(point.count)) || 1));
     return enqueueControl("tap", async () => {
       // Whoever taps now, a live finger still held on this lane comes up first.
       await liftLiveTouch(runtime.key, "tap", runtime.laneId);
-      const effect = await helperTap(deviceUdid, x, y, inputPointSpace(point.source), compare, point.source !== "user");
+      const effect = await helperTap(deviceUdid, x, y, inputPointSpace(point.source), compare, point.source !== "user", count);
       runtime.streamStatus = { ...runtime.streamStatus, inputBackend: "helper" };
       noteInput(runtime, { udid: deviceUdid, kind: "tap", x, y, source: point.source, noRecord: point.noRecord, chatSessionId: point.chatSessionId });
       return { ok: true as const, ...(effect ? { effect } : {}) };
@@ -8298,7 +9146,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     }
     const runtime = resolveRuntime(rotateArgs);
     const deviceUdid = await resolveControlDeviceUdid(rotateArgs.deviceUdid, runtime);
-    const value = HELPER_ORIENTATION_VALUE[rawOrientation];
+    const value = APPLE_HELPER_ORIENTATION_VALUE[rawOrientation];
     const wantedAxis = appleOrientationFamily(rawOrientation);
     return enqueueControl("rotate", async () => {
       lastScreenshotByUdid.delete(deviceUdid);
@@ -8457,7 +9305,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   const typeText = async (
     input: { deviceUdid?: string | null; text: string; laneId?: string | null; chatSessionId?: string | null; source?: AppleInputSource; noRecord?: boolean | null },
     /** `secure`: the caller already knows the field (fill-element); it decides whether the text shows. */
-    options: { checkFocus?: boolean; secure?: boolean } = {},
+    options: { checkFocus?: boolean; secure?: boolean; clear?: boolean } = {},
   ): Promise<{
     ok: true;
     focus?: "field" | "none" | "unsupported";
@@ -8470,15 +9318,17 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const runtime = resolveRuntime(input);
     const deviceUdid = await resolveControlDeviceUdid(input.deviceUdid, runtime);
     const checkFocus = options.checkFocus !== false && input.source !== "user";
+    const pace = appleTypingPace(runtime.key, input.text);
+    const perCharBudgetMs = Math.max(45, (pace?.paceMs ?? 0) + 25);
+    const typeTimeoutMs = Math.max(CONTROL_TIMEOUT_MS, Math.min(60_000, 4_000 + input.text.length * perCharBudgetMs));
     return enqueueControl("text", async () => {
       const focused = checkFocus ? await readFocusedElement(deviceUdid).catch(() => undefined) : undefined;
       if (focused === null || (focused && !isEditableIosElement(focused))) {
         throw new AdeExpectedError("No text field has keyboard focus. Tap a field first or use fill-element.", "user");
       }
-      const pace = appleTypingPace(runtime.key, input.text);
       const startedAtMs = Date.now();
       const effect = await helperGesture((send) => measureInput(send, deviceUdid, input.source !== "user", async () => {
-        await helperType(send, deviceUdid, input.text, pace?.paceMs);
+        await helperType(send, deviceUdid, input.text, pace?.paceMs, options.clear);
       }));
       runtime.streamStatus = { ...runtime.streamStatus, inputBackend: "helper" };
       // A secure field's text never shows on a recording ("Never for password fields").
@@ -8503,7 +9353,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         return { ok: true, ...(effect ? { effect } : {}) };
       }
       return { ok: true, focus: "field", focused: describeElement(focused), ...(effect ? { effect } : {}) };
-    });
+    }, typeTimeoutMs);
   };
 
   /**
@@ -8765,13 +9615,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    * the gesture once it lifts. Automatic idle lift guarantees a touch never
    * sticks down.
    */
-  const touch = async (input: {
-    laneId?: string | null;
-    chatSessionId?: string | null;
-    deviceUdid?: string | null;
-    phase: "begin" | "move" | "end";
-    x: number;
-    y: number;
+  const touch = async (input: IosSimulatorTouchArgs & {
     second?: { x: number; y: number };
     space?: HelperPointSpace;
     source?: AppleInputSource;
@@ -8827,6 +9671,139 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       noteInput(runtime, { udid: held.udid, kind: moved ? "drag" : "tap", x, y, source: input.source, noRecord: input.noRecord, chatSessionId: input.chatSessionId });
       return { ok: true, dispatchMs: Math.max(0, Math.round(performance.now() - startedAt)), droppedMoves: 0 };
     });
+  };
+
+  /* Live input from a stream socket. The relay has checked the viewer's grant
+   * and the device; this only passes it on, past the control queue, so a slow
+   * command (a screenshot, a launch) never holds a finger back. */
+
+  /** The gesture each device holds from a stream socket, and the timer that lifts it. */
+  type SocketTouch = {
+    g: number;
+    scr: number | null;
+    start: AppleLiveTouchSample;
+    last: AppleLiveTouchSample;
+    release: ReturnType<typeof setTimeout>;
+  };
+  const socketTouches = new Map<string, SocketTouch>();
+
+  /** The helper or the device that held the fingers is gone: nothing is left to lift. */
+  const forgetSocketTouches = (deviceUdid?: string): void => {
+    for (const [udid, held] of socketTouches) {
+      if (deviceUdid !== undefined && udid !== deviceUdid) continue;
+      clearTimeout(held.release);
+      socketTouches.delete(udid);
+    }
+  };
+
+  const liveInputHelper = (...capabilities: string[]): SimHelperClient | null =>
+    !disposed && helperClient && capabilities.some((name) => helperClient?.hasCapability?.(name)) ? helperClient : null;
+
+  /** Whether the running helper takes live input. False before its `ready` line. */
+  const supportsLiveInput = (): boolean => liveInputHelper("liveTouch", "liveHinge") != null;
+
+  /**
+   * Move a foldable's hinge, or turn it, now. The helper keeps only the newest
+   * target. False when the helper cannot, and the caller uses `setPosture`.
+   */
+  const sendLiveHinge = (
+    deviceUdid: string,
+    input: { angle?: number | null; pose?: AppleDevicePose | null; orientation?: AppleDeviceOrientation | null },
+  ): boolean => {
+    const client = liveInputHelper("liveHinge");
+    if (!client) return false;
+    lastScreenshotByUdid.delete(deviceUdid);
+    return client.post({
+      type: "hinge-live",
+      udid: deviceUdid,
+      ...(input.angle != null ? { angle: input.angle } : {}),
+      ...(input.pose != null ? { pose: input.pose } : {}),
+      ...(input.orientation != null ? { orientationValue: APPLE_HELPER_ORIENTATION_VALUE[input.orientation] } : {}),
+    });
+  };
+
+  const postSocketTouch = (
+    udid: string,
+    touchArgs: { g: number; p: "begin" | "move" | "end" | "cancel"; scr: number | null; s: AppleLiveTouchSample[] },
+    client: SimHelperClient | null = helperClient,
+  ): boolean => {
+    const { g, p, scr, s } = touchArgs;
+    return client?.post({ type: "touch-live", udid, g, p, ...(scr != null ? { scr } : {}), s }) === true;
+  };
+
+  /** Lift the finger a stream socket holds on this device. With `g`, only that gesture's. */
+  const releaseLiveTouch = (deviceUdid: string, g?: number): boolean => {
+    const held = socketTouches.get(deviceUdid);
+    if (!held || (g !== undefined && held.g !== g)) return false;
+    clearTimeout(held.release);
+    socketTouches.delete(deviceUdid);
+    // No sample: the helper lifts the finger where it is.
+    return postSocketTouch(deviceUdid, { g: held.g, p: "end", scr: held.scr, s: [] });
+  };
+
+  const armSocketTouchRelease = (udid: string, g: number): ReturnType<typeof setTimeout> => {
+    const timer = setTimeout(() => {
+      if (disposed || socketTouches.get(udid)?.release !== timer) return;
+      args.logger.warn("apple.live_touch_released", { laneId: laneIdHoldingUdid(udid), reason: "idle" });
+      releaseLiveTouch(udid, g);
+    }, LIVE_TOUCH_IDLE_RELEASE_MS);
+    timer.unref?.();
+    return timer;
+  };
+
+  /** Put a person's finished gesture on a recording that runs. It never starts one. */
+  const noteSocketTouch = (udid: string, held: SocketTouch): void => {
+    const laneId = laneIdHoldingUdid(udid);
+    const runtime = laneId ? runtimes.get(laneId) : null;
+    const size = runtime?.remoteStream?.deviceUdid === udid ? runtime.remoteStream : runtime?.streamStatus.transport;
+    if (!runtime || !size?.pointWidth || !size.pointHeight) return;
+    const x = held.last[1] * size.pointWidth;
+    const y = held.last[2] * size.pointHeight;
+    const moved = held.last.length > 3
+      || Math.hypot(x - held.start[1] * size.pointWidth, y - held.start[2] * size.pointHeight) > 10;
+    noteInput(runtime, { udid, kind: moved ? "drag" : "tap", x, y, source: "user" });
+  };
+
+  /**
+   * One part of a live gesture. `s` rows are `[ms, x, y]` or
+   * `[ms, x, y, x2, y2]`: the time since the gesture's begin, and the points as
+   * fractions of the raw frame.
+   */
+  const sendLiveTouch = (
+    deviceUdid: string,
+    input: { g: number; p: "begin" | "move" | "end" | "cancel"; scr?: number | null; s: AppleLiveTouchSample[] },
+  ): boolean => {
+    const client = liveInputHelper("liveTouch");
+    if (!client) return false;
+    const { g, p, s } = input;
+    const first = s[0];
+    const last = s.at(-1);
+    if (p === "begin") {
+      if (!first || !last) return false;
+      // One finger set per device: a second viewer's gesture ends the first.
+      releaseLiveTouch(deviceUdid);
+      const scr = input.scr ?? null;
+      if (!postSocketTouch(deviceUdid, { g, p, scr, s }, client)) return false;
+      socketTouches.set(deviceUdid, {
+        g,
+        scr,
+        start: first,
+        last,
+        release: armSocketTouchRelease(deviceUdid, g),
+      });
+      return true;
+    }
+    const held = socketTouches.get(deviceUdid);
+    if (!held || held.g !== g) return false;
+    clearTimeout(held.release);
+    if (last) held.last = last;
+    if (p === "move") {
+      held.release = armSocketTouchRelease(deviceUdid, g);
+      return postSocketTouch(deviceUdid, { g, p, scr: held.scr, s }, client);
+    }
+    socketTouches.delete(deviceUdid);
+    if (p === "end") noteSocketTouch(deviceUdid, held);
+    return postSocketTouch(deviceUdid, { g, p, scr: held.scr, s }, client);
   };
 
   const selectPoint = async (point: IosSimulatorPoint & { agentCaller?: boolean }): Promise<IosSimulatorSelectResult> => {
@@ -9048,7 +10025,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const agentCaller = deviceArgs.agentCaller === true;
     let laneDevice = laneDevices.get(laneId);
     // Said in the answer: an agent once reported that ADE "created" a
-    // simulator it had attached (a remote chat borrows an installed one).
+    // simulator it had attached.
     let laneDeviceAction: AppleDeviceStartDeviceAction = "reused";
     if (!laneDevice) {
       if (wantsCreate) {
@@ -9068,8 +10045,6 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         // An agent gets its lane's own device rather than an error it has to
         // translate into a second command: a new, empty one, the same one
         // `device-create` makes, so nobody else's device is booted or used.
-        // A chat on another machine's work copy borrows a free simulator of
-        // the user's first (`ensure`), as `launch` does.
         laneDevice = await laneDevices.ensure({ laneId });
       } else {
         throw new AdeExpectedError(
@@ -9164,7 +10139,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const sessionOnDevice = laneDevice?.udid === udid || claimedDeviceUdid(runtime) === udid;
     const released = sessionOnDevice
       ? await shutdown({
-        laneId: runtime.laneId,
+        ...stayIn(runtime),
         chatSessionId: stopArgs.chatSessionId ?? null,
         force: stopArgs.force ?? null,
         ignoreOwnership: stopArgs.ignoreOwnership ?? null,
@@ -9221,7 +10196,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const runtime = resolveRuntime(deviceArgs);
     const notices = process.platform === "darwin" ? await devicePowerOffNotices(runtime.key) : [];
     const result = await laneDevices.deviceList({
-      installed: deviceArgs.installed,
+      // The same rule as `getStatus`: a guessed lane's simulator is no reason to list.
+      installed: deviceArgs.known === true && !(identifyRuntime(deviceArgs) && usesSimulator(runtime)) ? false : deviceArgs.installed,
       laneId: runtime.key || null,
       // Opt-in: the picker paints its list from the cheap call and asks for the
       // numbers afterwards, so a `du` over a 20 GB device store never sits in
@@ -9318,6 +10294,12 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   const stopForLane = async (laneId: string): Promise<void> => {
     const key = laneKey(laneId);
     if (!key) return;
+    const runtime = runtimes.get(key);
+    if (runtime) abortRuntimeLaunch(runtime, `Lane ${key} was stopped.`);
+    abortLaneInstall(key, `Lane ${key} was stopped.`);
+    if (testRunInFlight?.laneKey === key) {
+      testRunInFlight.controller.abort(makeAbortError(`Lane ${key} was stopped.`));
+    }
     // Invalidate any in-flight `expoTunnelStart` / `expoPreview` tunnel opens AND
     // mark lane cleanup so a pending `startMetroOnly` cannot leave Metro or a tunnel
     // running after archive/delete completes.
@@ -9342,8 +10324,38 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
 
   /* ───────────────────────── tests ───────────────────────── */
 
-  /** Lanes with an `installApp` build in their DerivedData right now. */
-  const laneAppInstalls = new Set<string>();
+  /** Lanes with an `installApp` in flight right now (tracks its AbortController and target device). */
+  const laneInstallControllers = new Map<string, { controller: AbortController; deviceUdid: string }>();
+
+  const abortRuntimeLaunch = (runtime: LaneRuntime, reason: string): void => {
+    const controller = runtime.activeLaunchController;
+    if (!controller) return;
+    runtime.activeLaunchController = null;
+    controller.abort(makeAbortError(reason));
+  };
+
+  const abortLaneInstall = (key: string, reason: string): void => {
+    const active = laneInstallControllers.get(key);
+    if (!active || active.controller.signal.aborted) return;
+    active.controller.abort(makeAbortError(reason));
+  };
+
+  const abortBuildsForDevice = (udid: string, reason: string): void => {
+    for (const runtime of runtimes.values()) {
+      const launchTargetUdid = runtime.activeLaunchDeviceUdid ?? laneDevices.get(runtime.key)?.udid ?? null;
+      if (launchTargetUdid === udid) {
+        abortRuntimeLaunch(runtime, reason);
+      }
+    }
+    for (const [key, entry] of [...laneInstallControllers.entries()]) {
+      if (entry.deviceUdid === udid) {
+        abortLaneInstall(key, reason);
+      }
+    }
+    if (testRunInFlight && (activeTestUdids.has(udid) || laneDevices.get(testRunInFlight.laneKey)?.udid === udid)) {
+      testRunInFlight.controller.abort(makeAbortError(reason));
+    }
+  };
 
   /**
    * Put the lane's app on one of its devices (usually an extra) and, with
@@ -9376,7 +10388,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     if (!targetUdid) throw new AdeExpectedError(AGENT_NO_LANE_DEVICE_MESSAGE, "user");
     const projectRoot = await resolveScopedRoot(installArgs);
     const derivedDataPath = await prepareBuildCache(projectRoot, installArgs.laneId);
-    const busy = laneAppInstalls.has(runtime.key)
+    const busy = laneInstallControllers.has(runtime.key)
       ? "another install"
       : runtime.activeLaunchId
         ? "a launch"
@@ -9393,11 +10405,22 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     }
     const configuration = normalizeBuildConfiguration(installArgs.configuration);
     const launchArguments = normalizeLaunchArguments(installArgs.arguments);
-    laneAppInstalls.add(runtime.key);
+    const installController = new AbortController();
+    const unlinkInstallDispose = linkAbortSignal(disposeController.signal, installController);
+    const assertInstallActive = (): void => {
+      if (disposed) throw new Error("iOS simulator service has been disposed.");
+      if (installController.signal.aborted) {
+        throw abortErrorFromSignal(installController.signal, "Installing app was aborted.");
+      }
+    };
+    laneInstallControllers.set(runtime.key, { controller: installController, deviceUdid: targetUdid });
     try {
       if (extra) await bootExtraDevice(extra);
+      assertInstallActive();
       const device = await resolveDevice(targetUdid, runtime);
+      assertInstallActive();
       if (!extra) await ensureDeviceBooted(device, runtime.laneId);
+      assertInstallActive();
       invalidateDeviceList();
       const target = await resolveLaunchTarget({
         projectRoot,
@@ -9406,7 +10429,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         bundleId: installArgs.bundleId ?? null,
         appBundlePath: installArgs.appBundlePath ?? null,
         ...(installArgs.build === false ? { build: false } : {}),
-      }, device.udid, projectRoot);
+      }, device.udid, projectRoot, "install");
+      assertInstallActive();
       if (target.target.kind === "installed") {
         throw new AdeExpectedError(
           `${target.target.name} is an installed app, not one this lane builds, so there is nothing to install. Name the lane's app with --target (daex apple apps lists them).`,
@@ -9414,7 +10438,16 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         );
       }
       const configurationNamed = Boolean(installArgs.configuration?.trim());
-      const appBundle = await buildProjectApp(target, device, projectRoot, configuration, configurationNamed || installArgs.build === false, derivedDataPath);
+      const appBundle = await buildProjectApp(
+        target,
+        device,
+        projectRoot,
+        configuration,
+        configurationNamed || installArgs.build === false,
+        derivedDataPath,
+        { signal: installController.signal, onWaiting: logXcodeBuildWaiting("install", runtime.key) },
+      );
+      assertInstallActive();
       if (!appBundle) {
         throw new AdeExpectedError(
           installArgs.build === false
@@ -9426,11 +10459,13 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       // The built app's own id first: a configuration can change it (see launch).
       const bundleId = await readPlistValue(path.join(appBundle, "Info.plist"), "CFBundleIdentifier") ?? target.bundleId;
       if (!bundleId) throw new Error(`Could not read the bundle identifier of ${appBundle}.`);
-      await installTracked(device.udid, bundleId, () => installAppOnSimulator(device, appBundle));
+      assertInstallActive();
+      await installTracked(device.udid, bundleId, () => installAppOnSimulator(device, appBundle, bundleId));
       maintenance?.touch(device.udid);
       markFeatureFound("ios-simulator");
       let pid: number | null = null;
       if (installArgs.launch) {
+        assertInstallActive();
         const state = await hub(runtime).relaunchApp({
           deviceUdid: device.udid,
           bundleId,
@@ -9461,43 +10496,64 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         ...(target.generatedXcodeProjects ? { generatedXcodeProjects: target.generatedXcodeProjects } : {}),
       };
     } finally {
-      laneAppInstalls.delete(runtime.key);
+      unlinkInstallDispose();
+      if (laneInstallControllers.get(runtime.key)?.controller === installController) {
+        laneInstallControllers.delete(runtime.key);
+      }
     }
   };
 
-  /** The one test run this service allows at a time: its lane, and the lane and scheme for the busy message. */
-  let testRunInFlight: { laneKey: string; label: string } | null = null;
+  /** The one test run this service allows at a time: its lane and abort controller. */
+  let testRunInFlight: { laneKey: string; controller: AbortController } | null = null;
 
   /**
    * `xcodebuild test` on the lane's own device (`appleTestRun.ts` runs it).
    *
-   * One run at a time in this ADE runtime (`APPLE_TEST_RUN_BUSY`): agents'
-   * `daex apple` calls all reach the brain, so that is one queue per Mac in
-   * practice.
+   * One run at a time across the entire brain process (`APPLE_TEST_RUN_BUSY`),
+   * and serialized behind any active `xcodebuild` build via `sharedXcodeBuildGate`.
    */
-  const runTests = async (testArgs: AppleRunTestsArgs = {}): Promise<AppleRunTestsResult> => {
+  const runTests = async (testArgs: AppleRunTestsArgs = {}): Promise<AppleTestRunOutcome> => {
     assertDarwin();
     const runtime = requireLaneScope(testArgs);
-    if (testRunInFlight) {
+    const initialLabel = `lane ${runtime.key}`;
+    const testClaim = sharedXcodeBuildGate.claimTestRun(initialLabel);
+    if (!testClaim) {
+      const busyLabel = sharedXcodeBuildGate.activeTestRun()?.label ?? initialLabel;
       throw new Error(
-        `${APPLE_TEST_RUN_BUSY_CODE}: a test run is already going in this ${BRAND.NAME} runtime (${testRunInFlight.label}). `
+        `${APPLE_TEST_RUN_BUSY_CODE}: a test run is already going in this ${BRAND.NAME} runtime (${busyLabel}). `
           + "xcodebuild test runs one at a time; wait for it to finish, then run again.",
       );
     }
     // Claimed before the first await. A device boot takes tens of seconds, and
     // a second run that slipped in behind it ran a second xcodebuild into the
     // same DerivedData, which broke package resolution for both.
-    if (laneAppInstalls.has(runtime.key)) {
+    if (laneInstallControllers.has(runtime.key)) {
+      testClaim.release();
       throw new AdeExpectedError(
         `${APPLE_BUILD_BUSY_CODE}: an \`daex apple install\` is building in this lane's DerivedData. Wait for it, then run the tests again.`,
         "user",
       );
     }
-    testRunInFlight = { laneKey: runtime.key, label: `lane ${runtime.key}` };
+    const testController = new AbortController();
+    const unlinkTestDispose = linkAbortSignal(disposeController.signal, testController);
+    // A stopped `daex apple test` leaves nobody to read the result, and its
+    // xcodebuild held the one test slot and this lane's device until the limit.
+    const request = requestSignal();
+    const stopForCaller = (): void => testController.abort(makeAbortError(
+      `The command that started these tests stopped waiting, so ${BRAND.NAME} stopped xcodebuild.`,
+    ));
+    if (request?.aborted) stopForCaller();
+    else request?.addEventListener("abort", stopForCaller, { once: true });
+    testRunInFlight = { laneKey: runtime.key, controller: testController };
     try {
-      return await runTestsClaimed(testArgs, runtime);
+      return await runTestsClaimed(testArgs, runtime, testController.signal, testClaim.updateLabel);
     } finally {
-      testRunInFlight = null;
+      unlinkTestDispose();
+      request?.removeEventListener("abort", stopForCaller);
+      if (testRunInFlight?.controller === testController) {
+        testRunInFlight = null;
+      }
+      testClaim.release();
     }
   };
 
@@ -9564,41 +10620,97 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     return { projectPath, scheme, bundleId };
   };
 
-  const runTestsClaimed = async (testArgs: AppleRunTestsArgs, runtime: LaneRuntime): Promise<AppleRunTestsResult> => {
+  const runTestsClaimed = async (
+    testArgs: AppleRunTestsArgs,
+    runtime: LaneRuntime,
+    testSignal: AbortSignal,
+    updateTestLabel: (label: string) => void,
+  ): Promise<AppleTestRunOutcome> => {
+    const assertTestActive = (): void => {
+      if (disposed) throw new Error("iOS simulator service has been disposed.");
+      if (testSignal.aborted) {
+        throw abortErrorFromSignal(testSignal, "xcodebuild test was aborted.");
+      }
+    };
+    assertTestActive();
     const scopeRoot = await resolveScopedRootForSession(testArgs, runtime);
+    assertTestActive();
     const folder = nativeAppFolder(scopeRoot, testArgs.projectPath);
     const projectRoot = folder ?? scopeRoot;
     if (folder) testArgs = { ...testArgs, projectRoot, projectPath: null };
     // A `project.yml` with no project gets one from XcodeGen first, as for a launch.
     const generatedXcodeProjects = await generateXcodeGenProjects(projectRoot, xcodeGenOptions(testArgs));
+    assertTestActive();
     const { projectPath, scheme, bundleId } = await resolveTestTarget(testArgs, projectRoot);
+    assertTestActive();
     const derivedDataPath = await prepareBuildCache(projectRoot, testArgs.laneId, scopeRoot);
-    testRunInFlight = { laneKey: runtime.key, label: `lane ${runtime.key}, scheme ${scheme}` };
+    assertTestActive();
+    const label = `lane ${runtime.key}, scheme ${scheme}`;
+    updateTestLabel(label);
     // The DerivedData is the run's from here, before the device boot, which
     // takes tens of seconds: an install or a cleaner during the boot sees it.
     const releaseBuildPath = claimBuildDataPath(derivedDataPath);
     let device: IosSimulatorDevice | null = null;
-    let result: AppleRunTestsResult;
+    let markedActiveTest = false;
+    let releaseGate: (() => void) | null = null;
+    const pendingTeardowns: Promise<void>[] = [];
+    const notePendingTeardown = (done: Promise<void>): void => {
+      pendingTeardowns.push(done);
+    };
+    let result: AppleTestRunOutcome;
     try {
       const laneDevice = await ensureLaneDevice(runtime);
+      assertTestActive();
       if (!laneDevice) throw new AdeExpectedError(AGENT_NO_LANE_DEVICE_MESSAGE, "user");
       const target = await resolveDevice(laneDevice.udid, runtime);
+      assertTestActive();
       device = target;
       await ensureDeviceBooted(target, runtime.laneId);
-      activeTestUdids.add(target.udid);
+      assertTestActive();
+      activeTestUdids.set(target.udid, (activeTestUdids.get(target.udid) ?? 0) + 1);
+      markedActiveTest = true;
       args.logger.info("apple.tests.start", { laneId: runtime.key, udid: target.udid, projectPath, scheme, derivedDataPath });
       // Same guard as a launch build: package state that names another folder goes first.
       healMovedDerivedData(derivedDataPath, projectRoot, args.logger);
+      releaseGate = await sharedXcodeBuildGate.acquire({
+        kind: "test",
+        label,
+        signal: testSignal,
+        onWaiting: logXcodeBuildWaiting("test", runtime.key),
+      });
       // xcodebuild installs the app under test; on an attached device it is
       // ADE's to remove later only when it was not there before.
       result = await installTracked(target.udid, bundleId, () => (
-        runXcodebuildTests({ projectRoot, projectPath, scheme, device: target, derivedDataPath, testArgs, spawnProcess })
+        runXcodebuildTests({
+          projectRoot,
+          projectPath,
+          scheme,
+          device: target,
+          derivedDataPath,
+          testArgs,
+          spawnProcess,
+          logger: args.logger,
+          signal: testSignal,
+          onTeardownPending: notePendingTeardown,
+        })
       ));
     } finally {
-      releaseBuildPath();
-      if (device) {
-        activeTestUdids.delete(device.udid);
-        maintenance?.touch(device.udid);
+      const releaseAll = (): void => {
+        releaseGate?.();
+        releaseBuildPath();
+        if (device) {
+          if (markedActiveTest) {
+            const remaining = (activeTestUdids.get(device.udid) ?? 1) - 1;
+            if (remaining > 0) activeTestUdids.set(device.udid, remaining);
+            else activeTestUdids.delete(device.udid);
+          }
+          maintenance?.touch(device.udid);
+        }
+      };
+      if (pendingTeardowns.length > 0) {
+        void Promise.all(pendingTeardowns).finally(releaseAll);
+      } else {
+        releaseAll();
       }
     }
     args.logger.info("apple.tests.complete", {
@@ -9609,6 +10721,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       timedOut: result.timedOut,
       testsExecuted: result.testsExecuted,
       testsFailed: result.testsFailed,
+      testsCrashed: result.testsCrashed,
       durationMs: result.durationMs,
     });
     return generatedXcodeProjects.length ? { ...result, generatedXcodeProjects } : result;
@@ -9722,10 +10835,21 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
 
   const isBusyHere = (udid: string, options: { onlyWatchedStreams?: boolean } = {}): boolean => {
     if (activeTestUdids.has(udid)) return true;
+    // An install boots its device first, then builds or waits for the Xcode gate, maybe for longer than the idle limit.
+    for (const install of laneInstallControllers.values()) {
+      if (install.deviceUdid === udid) return true;
+    }
+    const activeHelperPid = helperClient?.pid() ?? null;
     for (const runtime of runtimes.values()) {
-      if (runtime.streamStatus.running && runtime.streamStatus.deviceUdid === udid) {
-        const watched = hasLocalViewer(runtime.laneId) || Boolean(runtime.laneId && remoteViewers?.watching(runtime.laneId));
-        if (!options.onlyWatchedStreams || watched) return true;
+      const localStreaming = runtime.streamStatus.running && runtime.streamStatus.deviceUdid === udid;
+      const remoteStreaming = Boolean(
+        runtime.remoteStream
+        && runtime.remoteStream.deviceUdid === udid
+        && activeHelperPid != null
+        && runtime.remoteStream.helperPid === activeHelperPid,
+      );
+      if (localStreaming || remoteStreaming) {
+        if (!options.onlyWatchedStreams || laneIsWatched(runtime)) return true;
       }
       const laneUdid = runtime.key ? laneDevices.get(runtime.key)?.udid ?? null : null;
       if (laneUdid !== udid) continue;
@@ -9888,6 +11012,33 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
             : typeof rawCallArgs.projectRoot === "string" && rawCallArgs.projectRoot.trim()
               ? { ...rawCallArgs, projectRoot: await agentCheckedRoot(rawCallArgs, runtime.key) }
               : rawCallArgs;
+        // The agent marker is stripped before the device call. Resolve explicit
+        // build inputs here, while the trusted lane (or work copy) is known,
+        // before even an extra device can boot or a cache can be prepared.
+        if (action === "installApp" || action === "launch" || action === "runTests") {
+          const root = typeof callArgs.projectRoot === "string" && callArgs.projectRoot.trim()
+            ? callArgs.projectRoot : await resolveScopedRoot({ laneId: runtime.key });
+          for (const key of ["appBundlePath", "projectPath"] as const) {
+            const requested = callArgs[key];
+            if (requested == null) continue;
+            if (typeof requested !== "string" || isNetworkPath(requested)) {
+              throw new AdeExpectedError(`${key} must name a path inside the workspace.`, "user");
+            }
+            // XcodeGen can create a missing project beside project.yml. Check
+            // its real parent first. Existing entries, including dangling
+            // symlinks, always go through the full workspace check.
+            if (key === "projectPath" && requested.endsWith(".xcodeproj")) {
+              const folder = appleWorkspacePath(root, path.dirname(requested));
+              const project = path.join(folder, path.basename(requested));
+              if (!fs.lstatSync(project, { throwIfNoEntry: false })) {
+                callArgs[key] = project;
+                continue;
+              }
+            }
+            callArgs[key] = appleWorkspacePath(root, requested);
+          }
+          if (typeof callArgs.targetId === "string") assertTargetIdWithinRoot(callArgs.targetId, root);
+        }
         const explicit = [callArgs.deviceUdid, callArgs.udid]
           .map((value) => (typeof value === "string" ? value.trim() : ""))
           .find(Boolean) ?? null;
@@ -10085,6 +11236,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   const appDrop = createAppDropShareService({
     projectRoot: args.projectRoot,
     logger: args.logger,
+    signal: disposeController.signal,
     // An agent's folder: inside its lane's worktree, or (an agent on this
     // computer) the person's own app folder, by the same rule as `launch`.
     // A person's as given.
@@ -10171,6 +11323,12 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     /** The relay's last remote viewer left; a local one still watches. */
     liftStreamBitrateCap,
     capLiveStream,
+    requestStreamKeyframe,
+    /** Live input for the stream relay only: no action, IPC or CLI name reaches these. */
+    supportsLiveInput,
+    sendLiveHinge,
+    sendLiveTouch,
+    releaseLiveTouch,
     frame,
     settle,
     watchFrame,
@@ -10564,7 +11722,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         teamId: runArgs?.teamId ?? null,
         installOnly: runArgs?.installOnly ?? false,
         rememberDevice: runArgs?.rememberDevice,
-      });
+      }, { signal: disposeController.signal, onBuildWaiting: logXcodeBuildWaiting("iphone", runArgs?.laneId ?? null) });
     },
 
     /* AppDrop share: unsigned ARM64 .ipa (local Mac or DAEX Cloud) + native AppDrop client (`appDropShareService.ts`). */
@@ -10649,7 +11807,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         derivedDataPath: (buildRoot) => path.join(path.dirname(appleLaneDerivedDataPath(buildRoot)), "ReleaseDerivedData"),
         run: (command, commandArgs, options) => run(command, commandArgs, options),
         readCredential: args.readAppStoreConnectCredential ?? (() => ({ state: "missing" })),
-        lookupAppRecord: (credential, bundleId, signal) => lookupAscAppRecord(credential, bundleId, signal ? { signal } : {}),
+        lookupAppRecord: lookupAscAppRecord,
       });
     },
 
@@ -10900,6 +12058,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     isBuildPathActive: (candidatePath: string) => activeBuildDataPaths.has(path.resolve(candidatePath)),
     dispose: () => {
       disposed = true;
+      activeIosSimulatorStreamTrackers.delete(streamTracker);
+      disposeController.abort(makeAbortError("iOS simulator service has been disposed."));
       offWorkCopyDeviceCheck();
       offWorkCopyReleased();
       deviceLeases.dispose();
@@ -10907,19 +12067,55 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       runtimeManagerInstance?.dispose();
       for (const held of liveTouches.values()) clearTimeout(held.release);
       liveTouches.clear();
+      for (const udid of [...socketTouches.keys()]) releaseLiveTouch(udid);
+      const cleanupClient = helperClient;
+      const helperStaysAlive = Boolean(cleanupClient && helperLeaseHolderCount && helperLeaseHolderCount() > 1);
+      const capturesToStop: Array<{ udid: string; profile: "local" | "remote" }> = [];
       for (const runtime of runtimes.values()) {
+        abortRuntimeLaunch(runtime, "iOS simulator service has been disposed.");
+        runtime.localStreamStopGeneration += 1;
+        runtime.remoteStreamStopGeneration += 1;
+        if (helperStaysAlive) {
+          if (runtime.streamStatus.running && runtime.streamStatus.deviceUdid) {
+            capturesToStop.push({ udid: runtime.streamStatus.deviceUdid, profile: "local" });
+          }
+          if (runtime.remoteStream?.deviceUdid) {
+            capturesToStop.push({ udid: runtime.remoteStream.deviceUdid, profile: "remote" });
+          }
+        }
         runtime.hub?.dispose();
         runtime.hub = null;
+        runtime.remoteStream = null;
         setStreamStopped(runtime, null);
         runtime.activeSession = null;
         runtime.activeLaunchId = null;
+        runtime.activeLaunchDeviceUdid = null;
       }
+      for (const key of [...laneInstallControllers.keys()]) {
+        abortLaneInstall(key, "iOS simulator service has been disposed.");
+      }
+      laneInstallControllers.clear();
       runtimes.clear();
-      recordings.dispose();
+      recordings.dispose({ stopRemote: helperStaysAlive, cleanupTransport: cleanupClient });
+      if (helperStaysAlive && cleanupClient && capturesToStop.length > 0) {
+        const supportsProfiles = Boolean(cleanupClient.hasCapability?.("streamProfiles"));
+        const sent = new Set<string>();
+        for (const { udid, profile } of capturesToStop) {
+          const dedupeKey = supportsProfiles ? `${udid}:${profile}` : udid;
+          if (sent.has(dedupeKey)) continue;
+          sent.add(dedupeKey);
+          void sendCaptureStopIfUnowned(cleanupClient, udid, profile, undefined, "apple.dispose_capture_stop_failed");
+        }
+      }
+      unsubscribeHelperEvents?.();
+      unsubscribeHelperEvents = null;
       helperEventListeners.clear();
       postureListeners.clear();
-      helperClient?.dispose();
-      helperClient = null;
+      if (helperStaysAlive && pendingHelperCleanups > 0) {
+        pendingReleaseOnDispose = true;
+      } else {
+        finalizeHelperRelease();
+      }
       launchOwners.clear();
       activeBuildDataPaths.clear();
       toolAvailabilityCache.clear();

@@ -2888,6 +2888,17 @@ export type ToolIdentity = {
 };
 ````
 
+### `ToolMcpSource`
+
+Structured MCP identity attached directly to an event, when available.
+
+````ts
+export type ToolMcpSource = {
+  server?: string | null;
+  tool?: string | null;
+};
+````
+
 ### `Unsubscribe`
 
 ````ts

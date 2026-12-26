@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { OpenCodeCloudReadiness } from "../../../shared/types/config";
+import { claudeCredentialsFileHasLogin } from "../ai/providerCredentialSources";
 import { claudeConfigHome } from "../shared/providerConfigHomes";
 import { claudeAccountCandidatePaths } from "../usage/providerAccountIdentity";
 
@@ -103,7 +104,7 @@ function claudeLoginReadiness(): OpenCodeCloudReadiness {
   if (process.env.ANTHROPIC_API_KEY?.trim() || process.env.CLAUDE_CODE_OAUTH_TOKEN?.trim()) {
     return { state: "ready", detail: "Using the Claude key in this computer's environment." };
   }
-  if (fileExists(path.join(claudeConfigHome(), ".credentials.json"))) {
+  if (claudeCredentialsFileHasLogin(path.join(claudeConfigHome(), ".credentials.json"))) {
     return { state: "ready", detail: "Signed in with claude auth login on this computer." };
   }
   for (const candidate of claudeAccountCandidatePaths()) {

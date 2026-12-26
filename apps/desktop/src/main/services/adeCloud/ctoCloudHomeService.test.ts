@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { CTO_CLOUD_HOME_METADATA } from "../../../shared/ctoCloudHome";
 import { CLOUD_PROJECT_ORIGIN_METADATA } from "../../../shared/cloudLaneLaunch";
 import { createCtoCloudHomeService } from "./ctoCloudHomeService";
@@ -23,7 +23,7 @@ afterEach(() => {
 });
 
 /** The service with an account server whose list reads answer `reads`, one per call. */
-function serviceWith(reads: Array<CloudInstance[] | Error>) {
+function serviceWith(reads: Array<CloudInstance[] | Error>, creator: { client?: Partial<CloudProvider>; [key: string]: unknown } = {}) {
   const recordsDir = fs.mkdtempSync(path.join(os.tmpdir(), "cto-home-"));
   dirs.push(recordsDir);
   const made: unknown[] = [];
@@ -38,10 +38,11 @@ function serviceWith(reads: Array<CloudInstance[] | Error>) {
       made.push(input);
       throw new Error("not in this test");
     },
+    ...creator.client,
   } as unknown as CloudProvider;
   const noop = async () => { throw new Error("not in this test"); };
   const service = createCtoCloudHomeService({
-    creator: { client: async () => client, getAccountToken: async () => null, directoryBaseUrl: () => null, listAccountMachines: noop, renameMachine: noop } as never,
+    creator: { getAccountToken: async () => null, directoryBaseUrl: () => null, listAccountMachines: noop, renameMachine: noop, ...creator, client: async () => client } as never,
     removeAccountMachine: noop,
     pairMachine: noop,
     connect: noop,
@@ -78,4 +79,33 @@ describe("a CTO home start makes a new computer only when good reads agree none 
     expect(made).toEqual([]);
     service.dispose();
   });
+});
+
+it.each([
+  { title: "is signed out and nobody approves it", auth: { signedIn: false } },
+  { title: "never answers", auth: null },
+])("an earlier CTO computer that $title stays: it holds the CTO's work", async ({ auth }) => {
+  const deleted: string[] = [];
+  const { service } = serviceWith([[earlierHome]], {
+    directoryBaseUrl: () => "https://directory.test",
+    sleep: async () => { vi.setSystemTime(Date.now() + 60_000); },
+    client: {
+      getInstance: async () => earlierHome,
+      exec: async () => {
+        if (!auth) throw new Error("not awake");
+        return { stdout: JSON.stringify(auth), stderr: "", exitCode: 0 };
+      },
+      deleteInstance: async (id: string) => { deleted.push(id); },
+    } as never,
+  });
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    await service.start({ originUrl: ORIGIN });
+    await vi.waitFor(() => expect(service.get({ originUrl: ORIGIN })?.phase).toBe("failed"));
+    expect(service.get({ originUrl: ORIGIN })?.instanceId).toBe("home-1");
+  } finally {
+    vi.useRealTimers();
+    service.dispose();
+  }
+  expect(deleted).toEqual([]);
 });

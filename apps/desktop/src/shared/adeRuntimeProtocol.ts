@@ -4,6 +4,7 @@ import {
   type SyncAccountDirectoryLegDurations,
   type SyncAccountDirectoryState,
 } from "./types/sync";
+import { isRecord } from "./guards";
 
 /**
  * Monotonically bumpable compatibility level for the local ADE runtime RPC.
@@ -38,10 +39,6 @@ export type RuntimeLastWedge = {
   blockedMs: number;
   ts: string;
 };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
 
 function finiteDuration(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0

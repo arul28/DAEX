@@ -36,9 +36,9 @@ let workImportSurfaces = ["chat", "cli"]
 /// The provider table. Host capabilities can only narrow it
 /// (see `workEffectiveImportRules`).
 ///
-/// Chat continue for Droid, OpenCode, Pi and Copilot seeds the provider's own
-/// session pointer. Cursor, Qwen, Kimi and Grok stay `none` until a live run
-/// proves their CLI session can be loaded by ADE's chat runtime.
+/// Chat continue seeds the provider's own session pointer. Cursor stays `none`
+/// because its chats run on the Cursor SDK, which cannot open a `cursor-agent`
+/// chat.
 let workProviderImportRules: [String: WorkProviderImportRules] = [
   "claude": WorkProviderImportRules(chatContinue: .root, chatCopy: .any, cliContinue: .home, cliCopy: .any),
   "codex": WorkProviderImportRules(chatContinue: .any, chatCopy: .any, cliContinue: .any, cliCopy: .any),
@@ -48,12 +48,12 @@ let workProviderImportRules: [String: WorkProviderImportRules] = [
   "pi": WorkProviderImportRules(chatContinue: .root, chatCopy: .any, cliContinue: .home, cliCopy: .home),
   // Chat continue resumes the same Muse session over MSP.
   "muse": WorkProviderImportRules(chatContinue: .root, chatCopy: .any, cliContinue: .home, cliCopy: .none),
-  "qwen": WorkProviderImportRules(chatContinue: .none, chatCopy: .any, cliContinue: .home, cliCopy: .home),
-  "kimi": WorkProviderImportRules(chatContinue: .none, chatCopy: .any, cliContinue: .home, cliCopy: .none),
-  "grok": WorkProviderImportRules(chatContinue: .none, chatCopy: .any, cliContinue: .home, cliCopy: .home),
+  "qwen": WorkProviderImportRules(chatContinue: .root, chatCopy: .any, cliContinue: .home, cliCopy: .home),
+  "kimi": WorkProviderImportRules(chatContinue: .root, chatCopy: .any, cliContinue: .home, cliCopy: .none),
+  "grok": WorkProviderImportRules(chatContinue: .root, chatCopy: .any, cliContinue: .home, cliCopy: .home),
   "copilot": WorkProviderImportRules(chatContinue: .root, chatCopy: .any, cliContinue: .home, cliCopy: .none),
   // `agy --conversation <id>` reopens a conversation in its folder; agy has no fork.
-  "antigravity": WorkProviderImportRules(chatContinue: .none, chatCopy: .any, cliContinue: .home, cliCopy: .none),
+  "antigravity": WorkProviderImportRules(chatContinue: .root, chatCopy: .any, cliContinue: .home, cliCopy: .none),
 ]
 
 private let workNoImportRules = WorkProviderImportRules(chatContinue: .none, chatCopy: .none, cliContinue: .none, cliCopy: .none)

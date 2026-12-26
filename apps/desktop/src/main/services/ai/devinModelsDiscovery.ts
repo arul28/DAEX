@@ -11,8 +11,8 @@
  * family's aliases ride the row, and a preferred variant carries the real
  * `model_uid` and limits. The registry's own cap still applies downstream.
  *
- * Discovery is lazy and cached: a status read serves the last catalog and warms
- * in the background only when cold, so the picker never blocks on a subprocess.
+ * This module runs one discovery and keeps nothing: `acpHost/acpModelDiscovery.ts`
+ * decides when to run it and stores the result.
  */
 
 import { execFile } from "node:child_process";
@@ -27,7 +27,6 @@ import {
 
 const execFileAsync = promisify(execFile);
 const DEFAULT_TIMEOUT_MS = 20_000;
-const CACHE_TTL_MS = 10 * 60_000;
 const MAX_BUFFER_BYTES = 8 * 1024 * 1024;
 
 type Json = Record<string, unknown>;
@@ -118,18 +117,6 @@ export function parseDevinModels(stdout: string): ModelDescriptor[] {
   return out;
 }
 
-/** Don't re-spawn a failing discovery on every status read. */
-const MIN_RETRY_MS = 30_000;
-
-let cache: { at: number; models: ModelDescriptor[] } | null = null;
-let inflight: Promise<ModelDescriptor[]> | null = null;
-let lastAttemptAt = 0;
-
-/** Last catalog if still fresh, else null — never spawns. */
-export function getCachedDevinModels(): ModelDescriptor[] | null {
-  return cache && Date.now() - cache.at < CACHE_TTL_MS ? cache.models : null;
-}
-
 /**
  * Run `devin models list --format json` on ADE's pinned Devin and parse it.
  * Throws on spawn failure, and when ADE has no Devin on this machine yet:
@@ -161,25 +148,5 @@ export async function discoverDevinModels(options?: {
     });
     stdout = executed.stdout;
   }
-  const models = parseDevinModels(stdout);
-  cache = { at: Date.now(), models };
-  return models;
-}
-
-/**
- * Discovery for a status read: returns the cache when warm and otherwise kicks
- * one background refresh (deduped), resolving to [] while it is in flight.
- */
-export function warmDevinModels(): Promise<ModelDescriptor[]> {
-  const cached = getCachedDevinModels();
-  if (cached) return Promise.resolve(cached);
-  if (inflight) return inflight;
-  // A failed attempt (a CLI that errors while authenticated) must not spawn on
-  // every status read; back off before trying again.
-  if (Date.now() - lastAttemptAt < MIN_RETRY_MS) return Promise.resolve([]);
-  lastAttemptAt = Date.now();
-  inflight = discoverDevinModels()
-    .catch(() => [] as ModelDescriptor[])
-    .finally(() => { inflight = null; });
-  return inflight;
+  return parseDevinModels(stdout);
 }

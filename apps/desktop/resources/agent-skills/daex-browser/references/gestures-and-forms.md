@@ -11,7 +11,7 @@ daex browser fill --tab <id> --selector "input[type=date]" "2026-12-20" --text
 daex browser fill --tab <id> --selector "[contenteditable=true]" "Hello world" --text
 daex browser fill --tab <id> --selector "#notes" --value "" --text       # intentional empty value
 daex browser clear --tab <id> --selector "#notes" --text
-daex browser select-option --tab <id> --selector "select#plan" "pro" --text
+daex browser select-option --tab <id> --selector "select#plan" "pro" --text   # or --option-label "Pro" / --option-index 2
 daex browser type --tab <id> "into focused field" --text
 daex browser key --tab <id> Enter --text                                 # alias: press
 daex browser hover --tab <id> --handle obs-...:e:4 --text
@@ -59,5 +59,5 @@ daex browser drag --tab <id> --path '[{"x":120,"y":240},{"x":260,"y":180},{"x":4
   ```bash
   daex browser downloads wait --tab <id> --timeout-ms 30000 --text
   ```
-- **JavaScript dialogs:** auto-handled during agent actions so tabs never hang (`alert` and `beforeunload` are accepted; `confirm` and `prompt` are dismissed; dialog text is logged).
+- **JavaScript dialogs:** auto-handled during agent actions so tabs never hang (`alert` and `beforeunload` are accepted; `confirm` and `prompt` are dismissed; dialog text is logged). Pass `--dialog-accept`, `--dialog-dismiss`, or `--dialog-prompt <text>` on `click` or `key` to override the next dialog for that action.
 - **Chat context chips:** use `inspect-start`, `select`, `select-current`, and `clear-selection` when attaching DOM context to chat rather than proof.

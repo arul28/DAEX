@@ -1,3 +1,4 @@
+import { samePhasedTextItem } from "../../../shared/chatSnapshotBoundary";
 import { isRestartResumeScheduleId } from "../../../shared/chatAutoResume";
 import { isQuietAgentLedgerCommand, isQuietAgentLedgerToolCall } from "../../../shared/agentLedger";
 import {
@@ -22,6 +23,9 @@ import {
   subagentAgentKey,
   SUBAGENT_PLACEHOLDER_SUMMARY,
   isSubagentPlaceholderSummary,
+  isSubagentStandbyProgress,
+  isSweepStop,
+  isUntrueSubagentEvent,
   type NormalizedSubagentLifecycleEvent,
 } from "../../../shared/chatSubagents";
 import { backgroundCommandLabel } from "../../../shared/chatScheduledWork";
@@ -52,7 +56,7 @@ import {
   type HostSleepNoticeShape,
 } from "../../../shared/hostSleepNotice";
 import { isLegacyProviderRetryNotice } from "../../../shared/providerRetryPresentation";
-import { isDroppedSteerDeliveryState, isSettledSteerDeliveryState, isSteerDeliveringNotice } from "../../../shared/chatTranscript";
+import { recoveryHealthKey, turnHealthKey, isParentVisibleTranscriptEnvelope, isDroppedSteerDeliveryState, isSettledSteerDeliveryState, isSteerDeliveringNotice } from "../../../shared/chatTranscript";
 import {
   dropRedundantSpawnWakeDividers,
   foldSpawnWakeDividers,
@@ -114,6 +118,8 @@ export type ChatWorkLogEntry = {
   mcp?: NonNullable<Extract<AgentChatEvent, { type: "tool_call" }>["mcp"]>;
   args?: unknown;
   result?: unknown;
+  /** What a tool last said about how far it is. Shown only while it runs. */
+  progress?: string;
   output?: string;
   /** Characters cut from the front of a long live `output` (`LIVE_WORK_LOG_OUTPUT_MAX_CHARS`). */
   outputOmittedChars?: number;
@@ -242,11 +248,15 @@ export type SubagentSpawnAnchorRenderEvent = {
   label?: string | null;
   background: boolean;
   status: "running";
+  /** True when a persistent swarm/team worker is parked idle waiting for messages. */
+  standby?: boolean;
   /** Last meaningful progress summary (placeholder summaries never displace a real one). */
   statusLine: string | null;
   lastToolName: string | null;
   toolCount: number | null;
   startedAt: string;
+  /** Timestamp of the latest lifecycle event on this anchor (used to freeze elapsed clocks when paused/standby). */
+  updatedAt?: string;
   /** A reopened card has no settled end or prior result. */
   endedAt?: null;
   resultSummary?: null;
@@ -647,7 +657,7 @@ export type TurnHealthRecoveryEvent = Extract<AgentChatEvent, { type: "turn_reco
  * then becomes its own receipt. `supportedActions` on `health` are the only
  * source of its buttons.
  *
- * Row keys: `turn-health:<turnId>:<detectedAt>` (a later silence in the same
+ * Row keys: `turn-health:<owner,provider,turn>:<detectedAt>` (a later silence in the same
  * turn, after the card was answered, gets a row of its own) and
  * `turn-resumable:<turnId>`. A chat has at most one Resume offer: a newer one
  * replaces it, and a withdrawn one goes unless an action already left a
@@ -916,6 +926,8 @@ type SubagentAnchorState = {
   status: SubagentCardStatus;
   childMachineName: string | null;
   resultSummary: string | null;
+  /** `resultSummary` is a sweep's sentence (`isSweepStop`), not the helper's. */
+  sweepStopped?: boolean;
   error: string | null;
   /** Child session id for a spawned ADE chat (`chat:<id>` taskId); null otherwise. */
   childSessionId: string | null;
@@ -947,6 +959,8 @@ type SubagentAnchorState = {
    */
   workflowProgress: AgentChatWorkflowProgress | null;
   workflowName: string | null;
+  standby: boolean;
+  updatedAt: string;
 };
 
 type CollapseTranscriptContext = {
@@ -1043,8 +1057,8 @@ type CollapseTranscriptContext = {
   workLogRowIndexByCollapseKey: Map<string, number>;
   /**
    * Text rows that a later fragment of the same message joined across a tool
-   * (or other) row because the row stopped inside open code (see
-   * `unclosedCodeTextRowIndex`), keyed by row key, with the row count at that
+   * (or other) row because the row stopped inside open code or a provider item (see
+   * `continuedTextRowIndex`), keyed by row key, with the row count at that
    * join. Once the code closed, the rest of the message keeps joining the row
    * only while no row was added after it; a new tool row ends that.
    */
@@ -1746,10 +1760,6 @@ function appendLocalhostUrls(
   }
 }
 
-export function deriveLocalhostUrlsForWorkLogEntry(entry: ChatWorkLogEntry): ChatLocalhostUrl[] {
-  return deriveLocalhostUrls(entry, extractLocalhostUrlsFromText(entry.output ?? ""));
-}
-
 function deriveLocalhostUrls(entry: ChatWorkLogEntry, outputUrls: ReadonlyArray<ChatLocalhostUrl>): ChatLocalhostUrl[] {
   const hasCommandUrl = Boolean(entry.command && entry.command.includes("://"));
   const hasDetailUrl = Boolean(entry.detail && entry.detail.includes("://"));
@@ -2135,10 +2145,16 @@ function shouldMergeTextRows(
   if (previous.phase && next.phase && previous.phase !== next.phase) return false;
   const previousIdentity = getTextIdentity(previous);
   const nextIdentity = getTextIdentity(next);
+  // What a Lead tells the person (`update_user`) is a message of its own. Joined
+  // to the background words before it, it would be hidden with them.
+  if (previous.metadata?.leadUserUpdate || next.metadata?.leadUserUpdate) {
+    return previous.metadata?.leadUserUpdate === next.metadata?.leadUserUpdate
+      && previousIdentity != null && previousIdentity === nextIdentity;
+  }
 
   if (previousIdentity || nextIdentity) {
     if (previousIdentity && nextIdentity) {
-      return previousIdentity === nextIdentity;
+      return previousIdentity === nextIdentity || samePhasedTextItem(previous, next);
     }
     return turnAndItemMatch(previous, next);
   }
@@ -2151,6 +2167,89 @@ function shouldMergeTextRows(
 /** How far back a late fragment looks: the turn end's receipts, then the reply's own rows. */
 const ENDED_TURN_RECEIPT_ROWS = 6;
 const ENDED_TURN_REPLY_SCAN_ROWS = 40;
+/** Hard cap when skipping leaked child/async rows so historical swarm transcripts still self-heal in O(1) bounded work. */
+const CONTINUED_TEXT_MAX_SCAN_ROWS = 2_000;
+const ANTIGRAVITY_CHILD_WORK_LOG_ITEM_ID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:.+$/i;
+
+function isLeakedChildWorkLogRow(row: ChatTranscriptRenderEnvelope): boolean {
+  if (row.event.type === "work_log_entry") {
+    return typeof row.event.entry.itemId === "string"
+      && ANTIGRAVITY_CHILD_WORK_LOG_ITEM_ID_RE.test(row.event.entry.itemId);
+  }
+  return false;
+}
+
+/**
+ * Out-of-band / async / leaked-child rows that can land in the timeline while
+ * the parent assistant is mid-stream under one `messageId` (subagent cards,
+ * background shell updates, approval prompts, notices, or historical leaked
+ * Antigravity `<uuid>:<callId>` child tool rows). Real parent tool calls
+ * (`work_log_entry` without a child UUID, `reasoning`) are NOT in this set so
+ * providers that reuse one `messageId` across real parent server tools (such
+ * as Claude `web_search`) keep their pre- and post-tool text rows distinct.
+ */
+function isNonBlockingInterveningRow(row: ChatTranscriptRenderEnvelope): boolean {
+  const type = row.event.type;
+  if (
+    type === "subagent_spawn_anchor"
+    || type === "subagent_result_card"
+    || type === "background_job_line"
+    || type === "approval_request"
+    || type === "system_notice"
+    || type === "team_start"
+    || type === "workflow_script"
+  ) {
+    return true;
+  }
+  return isLeakedChildWorkLogRow(row);
+}
+
+/** True when two fragments under one `messageId` broke straight mid-word (e.g. `**ro` + `uted**`). */
+function isMidWordContinuation(previousText: string, nextText: string): boolean {
+  return /\p{L}$/u.test(previousText) && /^(?:\n\n)?\p{Ll}/u.test(nextText);
+}
+
+/** Key of the newest blocking (non-async) row at or before the end of `rows`, for continuation watermarks. */
+function lastBlockingRowKey(rows: readonly ChatTranscriptRenderEnvelope[]): string {
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const row = rows[i]!;
+    if (!isNonBlockingInterveningRow(row)) return row.key;
+  }
+  return "";
+}
+
+function stitchContinuedText(
+  previousText: string,
+  nextText: string,
+  interveningRows: readonly ChatTranscriptRenderEnvelope[],
+): string {
+  const hasLeakedChild = interveningRows.some(isLeakedChildWorkLogRow);
+  // Self-heal historical transcripts where the old ACP translator spliced `\n\n`
+  // straight into the middle of a word across a leaked `<childUuid>:<callId>` row
+  // (e.g. `**ro` + `\n\nuted/delegated**`).
+  if (
+    hasLeakedChild
+    && /\p{L}$/u.test(previousText)
+    && /^\n\n\p{Ll}/u.test(nextText)
+  ) {
+    return `${previousText}${nextText.slice(2)}`;
+  }
+  // When leaked child rows split two finished sentences/blocks under one
+  // `messageId` with no separating whitespace, restore a paragraph break so
+  // they never glue together (`Done.Next.`), while leaving open code spans/
+  // fences and dotted identifiers (`obj.` + `method()`) intact.
+  if (
+    hasLeakedChild
+    && !markdownEndsInsideCode(previousText)
+    && /[.!?…:。！？：][)"'”’\]}*~_`]*$/u.test(previousText)
+    && !/^\s/u.test(nextText)
+    && !(/\.$/.test(previousText) && /^\p{Ll}/u.test(nextText))
+  ) {
+    return `${previousText}\n\n${nextText}`;
+  }
+  return `${previousText}${nextText}`;
+}
 
 /**
  * The text row a fragment continues when it arrives after its own turn's
@@ -2188,27 +2287,70 @@ function endedTurnTextRowIndex(
 /**
  * The text row a fragment continues across the non-text rows after it (a
  * tool row that opened mid-reply, a reasoning row): the nearest earlier text
- * row of the same turn, when it is the same message and it stopped inside an
+ * row of the same turn, when it continues the same phased provider item,
+ * or the same message stopped inside an
  * open code span or fence, or a fragment continued it and no row was added
  * since. Splitting there leaves `` `0 `` in one bubble and `` 640` `` in the
  * next, and every code span after it inverted. A reply that ended cleanly
  * before the tool, or that goes on after a later tool row, starts a new row
  * after it. -1 otherwise.
  */
-function unclosedCodeTextRowIndex(
+function continuedTextRowIndex(
   rows: readonly ChatTranscriptRenderEnvelope[],
   event: Extract<AgentChatEvent, { type: "text" }>,
   context: CollapseTranscriptContext | undefined,
 ): number {
   if (!getTextIdentity(event)) return -1;
-  for (let index = rows.length - 1; index >= 0 && index >= rows.length - ENDED_TURN_REPLY_SCAN_ROWS; index -= 1) {
+  let allInterveningNonBlocking = true;
+  let hasLeakedChildIntervening = false;
+  let interveningCount = 0;
+  let blockingRowsScanned = 0;
+  let totalScanned = 0;
+  for (let index = rows.length - 1; index >= 0 && totalScanned < CONTINUED_TEXT_MAX_SCAN_ROWS; index -= 1) {
+    totalScanned += 1;
     const row = rows[index]!;
     const candidate = row.event;
     if (candidate.type === "user_message" || candidate.type === "done") return -1;
-    if (candidate.type !== "text") continue;
+    if (candidate.type !== "text") {
+      interveningCount += 1;
+      if (isLeakedChildWorkLogRow(row)) {
+        hasLeakedChildIntervening = true;
+      }
+      if (!isNonBlockingInterveningRow(row)) {
+        allInterveningNonBlocking = false;
+        blockingRowsScanned += 1;
+        if (blockingRowsScanned > ENDED_TURN_REPLY_SCAN_ROWS) return -1;
+      }
+      continue;
+    }
     if ((candidate.turnId ?? null) !== (event.turnId ?? null) || !shouldMergeTextRows(candidate, event)) return -1;
-    if (markdownEndsInsideCode(candidate.text)) return index;
-    return context?.continuedTextRowWatermarks.get(row.key) === (rows.at(-1)?.key ?? "") ? index : -1;
+    // OpenCode multi-part messages share a `messageId` with distinct `itemId`s
+    // (`msg:0`, `msg:2`) across real parent tool calls; keep those distinct.
+    if (candidate.itemId && event.itemId && candidate.itemId !== event.itemId && !samePhasedTextItem(candidate, event)) {
+      return -1;
+    }
+    // Never cross a real parent tool row except for phased items, open code
+    // spans, or an already-watermarked continuation. Across non-blocking rows:
+    // - Leaked Antigravity `<uuid>:<callId>` child rows always stitch their
+    //   interrupted `step-N` fragments back together.
+    // - Other async rows (e.g. `subagent_spawn_anchor`, `approval_request`)
+    //   only stitch genuine mid-word continuations without a leading `\n\n`,
+    //   so post-anchor/post-approval paragraphs stay below those rows.
+    const stitchedAcrossLeakedChild = interveningCount > 0 && allInterveningNonBlocking && hasLeakedChildIntervening;
+    const midWordAcrossAsync =
+      interveningCount > 0
+      && allInterveningNonBlocking
+      && !/^\n\n/.test(event.text)
+      && isMidWordContinuation(candidate.text, event.text);
+    if (
+      samePhasedTextItem(candidate, event)
+      || markdownEndsInsideCode(candidate.text)
+      || stitchedAcrossLeakedChild
+      || midWordAcrossAsync
+    ) {
+      return index;
+    }
+    return context?.continuedTextRowWatermarks.get(row.key) === lastBlockingRowKey(rows) ? index : -1;
   }
   return -1;
 }
@@ -2289,7 +2431,9 @@ function buildToolWorkLogEvent(
         ? { detail: connectorAction }
         : titleFallback && titleFallback !== resolvedToolName ? { detail: titleFallback } : {}),
       ...(event.type === "tool_call" ? { args: event.args } : {}),
-      ...(event.type === "tool_result" ? { result: event.result } : {}),
+      ...(event.type === "tool_result"
+        ? event.progress ? { progress: String(event.result ?? "") } : { result: event.result }
+        : {}),
       // Provider web tools (Cursor, OpenCode, Claude WebSearch, …) carry their
       // hits as `sources`; the row lists them like a native web search.
       ...toolResultWebResults(event),
@@ -2509,6 +2653,8 @@ function mergeFileChanges(
 }
 
 function mergeWorkLogEntries(previous: ChatWorkLogEntry, next: ChatWorkLogEntry): ChatWorkLogEntry {
+  // Progress that comes after the end must not make the row run again.
+  if (next.progress !== undefined && previous.status !== "running") return previous;
   const merged = typeof previous.output !== "string" && typeof next.output !== "string"
     ? undefined
     : mergeWorkLogOutput(previous, next.output ?? "", next.outputMode);
@@ -2909,7 +3055,8 @@ function dropUnansweredQuietCard(
   turnId: string,
 ): void {
   const index = findTurnHealthCardIndex(rows, context, `health:${turnId}`, (card) =>
-    card.turnId === turnId && card.health.type === "turn_health" && (!card.recovery || card.recovery.state === "failed"));
+    card.turnId === turnId && card.health.type === "turn_health"
+    && (card.health.sourceSessionId?.trim() || envelope.sessionId) === envelope.sessionId && (!card.recovery || card.recovery.state === "failed"));
   if (index == null) return;
   const removed = rows[index]?.event;
   removeTurnHealthCardRow(rows, context, index);
@@ -3109,10 +3256,12 @@ function spawnAnchorEvent(
     label: state.label,
     background: state.background,
     status: "running",
+    ...(state.standby ? { standby: true } : {}),
     statusLine: state.statusLine,
     lastToolName: state.lastToolName,
     toolCount: state.toolCount,
     startedAt: state.startedAt,
+    updatedAt: state.updatedAt,
     endedAt: null,
     resultSummary: null,
     childSessionId: state.childSessionId,
@@ -3291,12 +3440,17 @@ function handleSubagentLifecycleEvent(
       parentToolUseId: null,
       workflowProgress: null,
       workflowName: null,
+      standby: false,
+      updatedAt: timestamp,
     };
     anchors.set(agentKey, state);
     if (taskId) anchors.set(taskId, state);
     if (agentId) anchors.set(agentId, state);
     if (bareChatKey) anchors.set(bareChatKey, state);
   }
+
+  const settled = state.endedAt != null && state.status !== "running";
+  if (isUntrueSubagentEvent(event, { settled, agentType: state.agentType, childMachineName: state.childMachineName })) return true;
 
   enrichSubagentStateFromEvent(state, event);
   const backgroundShell = state.backgroundLineOpened
@@ -3349,12 +3503,14 @@ function handleSubagentLifecycleEvent(
       }
       return true;
     }
-    if (event.type === "subagent_started" && event.resumed === true) {
-      // A tracked CLI child can be resumed after its earlier result settled
-      // the card. Reuse the same anchor and row key, but clear run-specific
-      // state so the new invocation reads as running on every client.
+    if (event.type === "subagent_started" && (event.resumed === true || settled)) {
+      // A helper can be given more work after its earlier result settled the
+      // card. Reuse the same anchor and row key, but clear run-specific state
+      // so the new run reads as running on every client.
       state.status = "running";
+      state.standby = false;
       state.startedAt = timestamp;
+      state.updatedAt = timestamp;
       state.endedAt = null;
       state.progressSummary = null;
       state.statusLine = null;
@@ -3366,11 +3522,6 @@ function handleSubagentLifecycleEvent(
       state.toolUseCount = null;
       state.worktreeBranch = null;
       state.worktreePath = null;
-    }
-    // A settled agent keeps its result card only. A late progress tick must not
-    // turn the settled card back into a running one, nor mint a second card.
-    if (state.status !== "running" || state.endedAt != null) {
-      return true;
     }
     if (state.cardKey == null) {
       // First lifecycle → push the spawn anchor and record its index.
@@ -3391,7 +3542,12 @@ function handleSubagentLifecycleEvent(
       const lastToolName = subagentText(event.lastToolName);
       if (lastToolName) state.lastToolName = lastToolName;
       if (typeof event.usage?.toolUses === "number") state.toolCount = event.usage.toolUses;
+      state.standby = isSubagentStandbyProgress(event);
+      state.updatedAt = timestamp;
       if (state.status === "running") state.status = "running";
+    } else {
+      state.standby = false;
+      state.updatedAt = timestamp;
     }
     state.statusLine = computeStatusLine(state);
 
@@ -3427,16 +3583,6 @@ function handleSubagentLifecycleEvent(
     return true;
   }
 
-  // A restart or takeover sweep ("system" / "foreign-brain") only ever closes
-  // rows it believes are still open. When the agent already settled — its
-  // completed, failed, or stopped card is in the stream — that stop is a stale
-  // verdict: it must not turn a finished card into "stopped · the ADE brain
-  // restarted", nor stretch the card's duration to the sweep's clock.
-  const sweepStop = terminalStatus === "stopped"
-    && event.type === "subagent_result"
-    && (event.stopSource === "system" || event.stopSource === "foreign-brain");
-  if (sweepStop && state.endedAt != null && state.status !== "running") return true;
-
   // Real subagent terminal: the agent's card settles in place.
   const previousStatus = state.status;
   state.status = terminalStatus;
@@ -3457,6 +3603,12 @@ function handleSubagentLifecycleEvent(
     && previousStatus !== "stopped"
     && state.resultSummary !== state.error
     && !isSubagentPlaceholderSummary(state.resultSummary);
+  // The helper's own result replaces a sweep's sentence, however short it is.
+  if (state.sweepStopped) {
+    state.resultSummary = null;
+    state.error = null;
+  }
+  state.sweepStopped = event.type === "subagent_result" && isSweepStop(event);
   state.resultSummary = preferSubagentSummary(state.resultSummary, incomingSummary);
   if (terminalStatus === "failed") {
     state.error = state.resultSummary ?? state.error;
@@ -3620,6 +3772,7 @@ export function appendCollapsedChatTranscriptEvent(
 ): void {
   const { event } = envelope;
 
+  if (!isParentVisibleTranscriptEnvelope(envelope)) return;
   // `api_retry` is a live provider-health signal, not durable transcript
   // content. Its compact replacement is emitted on the activity stream.
   if (event.type === "api_retry") return;
@@ -3878,23 +4031,35 @@ export function appendCollapsedChatTranscriptEvent(
     const turnKey = event.turnId.trim();
     // The card the action was taken on shows its progress and becomes its
     // receipt; the Codex alias of a neutral receipt adds nothing to it.
-    const cardIndex = event.type === "turn_recovery"
-      ? findTurnHealthCardIndex(rows, context, event.action === "resume_turn" ? "resumable" : `health:${turnKey}`, (card) =>
-          card.turnId === turnKey && (event.action === "resume_turn") === (card.health.type === "turn_resumable"))
-      : findTurnHealthCardIndex(rows, context, `health:${turnKey}`, (card) => card.turnId === turnKey && card.health.type === "turn_health");
+    const resume = event.action === "resume_turn";
+    const identity = event.sourceSessionId?.trim()
+      ? turnHealthKey(event, envelope.sessionId)
+      : recoveryHealthKey(event, envelope.sessionId, rows.flatMap(({ event: row }) =>
+          row.type === "turn_health_card" && (row.health.type === "turn_resumable") === resume ? [row.health] : []));
+    const cardIndex = identity == null ? null : findTurnHealthCardIndex(
+      rows, context, resume ? "resumable" : `health:${identity}`,
+      (card) => (card.health.type === "turn_resumable") === resume && turnHealthKey(card.health, envelope.sessionId) === identity,
+    );
     if (cardIndex != null) {
       const card = rows[cardIndex]!;
-      if (event.type === "turn_recovery" && card.event.type === "turn_health_card") {
-        rows[cardIndex] = { ...card, timestamp: envelope.timestamp, event: { ...card.event, recovery: event } };
+      if (card.event.type === "turn_health_card") {
+        if (event.type === "codex_turn_recovery" && card.event.recovery) return;
+        const recovery: TurnHealthRecoveryEvent = event.type === "turn_recovery" ? event : {
+          ...event, type: "turn_recovery", provider: "codex", action: "restart_resume", recoveryCount: 1,
+        };
+        rows[cardIndex] = { ...card, timestamp: envelope.timestamp, event: { ...card.event, recovery } };
         // A restart that failed while a question waits in its turn: the card
         // would offer Restart on a turn that only waits on the person. It
         // goes; the failure stays in the turn's details.
-        if (event.state === "failed" && card.event.health.type === "turn_health" && context?.openInputItemsByTurn.get(turnKey)?.size) {
+        if (event.state === "failed" && card.event.health.type === "turn_health"
+          && (card.event.health.sourceSessionId?.trim() || envelope.sessionId) === envelope.sessionId && context?.openInputItemsByTurn.get(turnKey)?.size) {
           dropUnansweredQuietCard(rows, envelope, rowKey, context, turnKey);
         }
       }
       return;
     }
+    // A mirrored receipt outside its card window is not part of the parent turn.
+    if (event.sourceSessionId?.trim() && event.sourceSessionId.trim() !== envelope.sessionId) return;
     upsertTurnDetailsRow(rows, envelope, rowKey, context, turnKey || null, (details) => (
       // Provider-neutral receipts are canonical when a legacy alias arrives too.
       event.type === "codex_turn_recovery" && details.recovery?.type === "turn_recovery"
@@ -3913,16 +4078,19 @@ export function appendCollapsedChatTranscriptEvent(
     // recover): the open card already says it waits and the chat row says
     // Needs you, so it is not drawn again.
     if (event.reason === "waiting_on_input" && event.supportedActions.length === 0) {
-      dropUnansweredQuietCard(rows, envelope, rowKey, context, event.turnId.trim());
+      if ((event.sourceSessionId?.trim() || envelope.sessionId) === envelope.sessionId) {
+        dropUnansweredQuietCard(rows, envelope, rowKey, context, event.turnId.trim());
+      }
       return;
     }
     const turnKey = event.turnId.trim();
-    const lookup = `health:${turnKey}`;
+    const identity = turnHealthKey(event, envelope.sessionId);
+    const lookup = `health:${identity}`;
     // A card not yet acted on (or whose action failed) takes the newer
     // reading in place; one already settled stays as its receipt, and the
     // new silence gets a card of its own.
     const openIndex = findTurnHealthCardIndex(rows, context, lookup, (card) =>
-      card.turnId === turnKey && card.health.type === "turn_health" && card.recovery?.state !== "recovered");
+      card.health.type === "turn_health" && turnHealthKey(card.health, envelope.sessionId) === identity && card.recovery?.state !== "recovered");
     if (openIndex != null) {
       const card = rows[openIndex]!;
       if (card.event.type === "turn_health_card") {
@@ -3936,7 +4104,7 @@ export function appendCollapsedChatTranscriptEvent(
     }
     context?.stalledRowIndexByTurn.set(lookup, rows.length);
     rows.push({
-      key: `turn-health:${turnKey}:${event.detectedAt}`,
+      key: `turn-health:${identity}:${event.detectedAt}`,
       timestamp: envelope.timestamp,
       event: { type: "turn_health_card", turnId: turnKey, health: event, recovery: null },
     });
@@ -4113,7 +4281,7 @@ export function appendCollapsedChatTranscriptEvent(
   }
 
   if (event.type === "text") {
-    if (!event.text.trim().length) return;
+    if (!event.text.length) return;
     const previous = rows[rows.length - 1];
     if (previous?.event.type === "text" && shouldMergeTextRows(previous.event, event)) {
       const nextTurn = event.turnId ?? null;
@@ -4142,16 +4310,22 @@ export function appendCollapsedChatTranscriptEvent(
       };
       return;
     }
-    // Text that goes on inside open code after a tool row opened mid-reply
+    // A provider item or open code span interrupted by a tool row
     // joins its row in place, so no index moves.
-    const continuedIndex = previous ? unclosedCodeTextRowIndex(rows, event, context) : -1;
+    const continuedIndex = previous ? continuedTextRowIndex(rows, event, context) : -1;
     if (continuedIndex >= 0) {
       const target = rows[continuedIndex]!;
       if (target.event.type === "text") {
-        context?.continuedTextRowWatermarks.set(target.key, rows.at(-1)?.key ?? "");
+        context?.continuedTextRowWatermarks.set(target.key, lastBlockingRowKey(rows));
+        const interveningRows = rows.slice(continuedIndex + 1);
         rows[continuedIndex] = {
           ...target,
-          event: { ...target.event, text: `${target.event.text}${event.text}` },
+          event: {
+            ...target.event,
+            text: stitchContinuedText(target.event.text, event.text, interveningRows),
+            ...(event.phase && !target.event.phase ? { phase: event.phase } : {}),
+            ...(event.replyTo && !target.event.replyTo ? { replyTo: event.replyTo } : {}),
+          },
         };
         return;
       }
@@ -4171,6 +4345,9 @@ export function appendCollapsedChatTranscriptEvent(
         return;
       }
     }
+    // A fragment can be the only space between words, or the newline
+    // between Markdown rows. Drop it only if it would start an empty row.
+    if (!event.text.trim().length) return;
   }
 
   if (event.type === "system_notice") {
@@ -4855,24 +5032,6 @@ export function collapseChatTranscriptEventsIncrementalWithContext(
   return { rows, context: previousContext };
 }
 
-export function collapseChatTranscriptEventsIncremental(
-  events: AgentChatEventEnvelope[],
-  previousEvents: AgentChatEventEnvelope[],
-  previousRows: ChatTranscriptRenderEnvelope[],
-): ChatTranscriptRenderEnvelope[] {
-  // Legacy signature (no carried context): recompute a context from the previous
-  // events so appended subagent lifecycle rows still resolve their anchors.
-  const previousContext = previousEvents.length
-    ? collapseChatTranscriptEventsWithContext(previousEvents).context
-    : null;
-  return collapseChatTranscriptEventsIncrementalWithContext(
-    events,
-    previousEvents,
-    previousRows,
-    previousContext,
-  ).rows;
-}
-
 export function groupConsecutiveWorkLogRows(
   rows: ChatTranscriptRenderEnvelope[],
 ): ChatTranscriptGroupedEnvelope[] {
@@ -5433,71 +5592,6 @@ function consolidateInterruptedTerminus(
   }
 
   return result;
-}
-
-export type TurnDividerDataEntry = {
-  turnId: string;
-  startTimestamp: string;
-  endTimestamp?: string;
-  model?: string;
-  modelId?: string;
-  filesChanged: number;
-  insertions: number;
-  deletions: number;
-  inputTokens?: number;
-  outputTokens?: number;
-  cacheReadTokens?: number;
-  costUsd?: number;
-  status?: "completed" | "interrupted" | "failed";
-};
-
-export function deriveTurnDividerData(events: AgentChatEventEnvelope[]): Map<string, TurnDividerDataEntry> {
-  const turns = new Map<string, TurnDividerDataEntry>();
-
-  for (const envelope of events) {
-    const event = envelope.event;
-    const turnId = ("turnId" in event && typeof event.turnId === "string") ? event.turnId.trim() : "";
-    if (!turnId) continue;
-
-    if (!turns.has(turnId)) {
-      turns.set(turnId, {
-        turnId,
-        startTimestamp: envelope.timestamp,
-        filesChanged: 0,
-        insertions: 0,
-        deletions: 0,
-      });
-    }
-    const entry = turns.get(turnId)!;
-
-    if (event.type === "file_change" && event.status !== "running") {
-      entry.filesChanged++;
-      const stats = summarizeDiffStats(event.diff);
-      entry.insertions += stats.additions;
-      entry.deletions += stats.deletions;
-    }
-
-    if (event.type === "done") {
-      entry.endTimestamp = envelope.timestamp;
-      entry.status = event.status;
-      entry.model = event.model;
-      entry.modelId = event.modelId;
-      if (event.usage) {
-        entry.inputTokens = event.usage.inputTokens ?? undefined;
-        entry.outputTokens = event.usage.outputTokens ?? undefined;
-        entry.cacheReadTokens = event.usage.cacheReadTokens ?? undefined;
-      }
-      if (event.costUsd != null) entry.costUsd = event.costUsd;
-    }
-
-    if (event.type === "tokens") {
-      if (event.inputTokens != null) entry.inputTokens = event.inputTokens;
-      if (event.outputTokens != null) entry.outputTokens = event.outputTokens;
-      if (event.cacheReadTokens != null) entry.cacheReadTokens = event.cacheReadTokens;
-    }
-  }
-
-  return turns;
 }
 
 export type TurnTokenUsage = {

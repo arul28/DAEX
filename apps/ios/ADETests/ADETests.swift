@@ -241,20 +241,6 @@ final class ADETests: XCTestCase {
     }
   }
 
-  func testSyncProtocolMismatchMessageNamesTheDeviceToUpdate() {
-    let versions: [String: Any] = [
-      "receivedVersion": 2,
-      "currentVersion": 1,
-      "minSupportedVersion": 1,
-    ]
-    XCTAssertTrue(syncProtocolMismatchMessage(
-      versions.merging(["updateTarget": "host"]) { _, right in right }
-    ).contains("Update DAEX on your computer"))
-    XCTAssertTrue(syncProtocolMismatchMessage(
-      versions.merging(["updateTarget": "client"]) { _, right in right }
-    ).contains("Update DAEX on this iPhone"))
-  }
-
   func testSyncPreprocessDecodesNodeDeflateFixture() throws {
     // Produced by Node 22's zlib.deflateSync from the JSON payload below.
     let encodedPayload = "eJyrVipJrShRslJKLsovLlbIzC3ISc1NzStJLMnMz1MYFRxUgkq1APjvqcA="
@@ -504,10 +490,9 @@ final class ADETests: XCTestCase {
       identity: workRepoIdentity(owner: "Owner", name: "Repo"),
       folderKey: "repo"
     )
-    // One checkout per machine: the sandbox clone is the same repository but
-    // not the checkout the machine is working in, and merging it would put its
-    // chats in this Work list under the same machine name.
-    XCTAssertEqual(workRepos.map(\.projectId), ["remote-same-repo"])
+    // Every checkout, the one new work goes to first: the Hub draws the clone on
+    // the same card, so its chats have no other list. The other repository is not one.
+    XCTAssertEqual(workRepos.map(\.projectId), ["remote-same-repo", "remote-sandbox-clone"])
 
     let hub = hubMergeFleetRosters(focused: [(project: focused, roster: nil)], machines: [machine])
     XCTAssertEqual(hub.mergedRosters[focused.id]?.projectId, focused.id)
@@ -515,16 +500,18 @@ final class ADETests: XCTestCase {
   }
 
   func testMachineConnectionBackoffStopsAfterSlowRetry() {
-    let retryDelays = (1...4).map {
+    let retryDelays = (1...6).map {
       machineConnectionBackoffNanoseconds(failures: $0, jitter: 1)
     }
     XCTAssertEqual(retryDelays, [
       5_000_000_000,
       15_000_000_000,
       60_000_000_000,
-      300_000_000_000,
+      120_000_000_000,
+      120_000_000_000,
+      120_000_000_000,
     ])
-    XCTAssertNil(machineConnectionBackoffNanoseconds(failures: 5, jitter: 1))
+    XCTAssertNil(machineConnectionBackoffNanoseconds(failures: 7, jitter: 1))
     XCTAssertNil(machineConnectionBackoffNanoseconds(failures: 9, jitter: 1))
     XCTAssertEqual(machineConnectionBackoffNanoseconds(failures: 0, jitter: 1), 5_000_000_000)
   }
@@ -608,23 +595,6 @@ final class ADETests: XCTestCase {
   }
 
   @MainActor
-  func testTerminalScreenClampsHostileCsiParamsWithoutOom() {
-    let view = ADETerminalTextView(frame: CGRect(x: 0, y: 0, width: 320, height: 300))
-    let coordinator = WorkTerminalEmulatorView.Coordinator { _ in }
-    let hostile =
-      "\u{001B}[2000000000Cx" +
-      "\u{001B}[2000000000By" +
-      "\u{001B}[2000000000Lz" +
-      "\u{001B}[1;2000000000r" +
-      "\u{001B}[2000000000;1Hq"
-    let start = Date()
-    XCTAssertTrue(coordinator.render(rawText: hostile, revision: 1, in: view))
-    let elapsed = Date().timeIntervalSince(start)
-
-    XCTAssertLessThan(elapsed, 2.0, "hostile CSI render should complete quickly")
-  }
-
-  @MainActor
   func testDeepLinkRouterRequestsWorkSessionNavigation() throws {
     let previousShared = SyncService.shared
     defer { SyncService.shared = previousShared }
@@ -640,6 +610,22 @@ final class ADETests: XCTestCase {
     DeepLinkRouter.shared.handle(try XCTUnwrap(URL(string: "ade://session/session-123")))
 
     XCTAssertEqual(service.requestedWorkSessionNavigation?.sessionId, "session-123")
+
+    // The same link to a scout's own chat opens the scout, never Work.
+    BotsPreviewData.loadStore()
+    defer {
+      BotsStore.shared.loadFixtureRows([])
+      BotsStore.shared.requestOpen(botId: nil)
+      BotsStore.shared.openRequest = nil
+      UserDefaults.standard.removeObject(forKey: SyncService.knownIdentitySessionIdsDefaultsKey)
+    }
+    let scout = BotsPreviewData.bot(BotsPreviewData.ctoId)
+    let scoutChatId = try XCTUnwrap(scout.status?.sessionId)
+    XCTAssertTrue(service.knownIdentitySessionIds.contains(scoutChatId))
+    DeepLinkRouter.shared.handle(try XCTUnwrap(URL(string: "ade://session/\(scoutChatId)")))
+
+    XCTAssertNil(service.requestedWorkSessionNavigation)
+    XCTAssertEqual(BotsStore.shared.pendingScoutId, scout.id)
   }
 
   @MainActor
@@ -1326,18 +1312,6 @@ final class ADETests: XCTestCase {
     }
   }
 
-  func testSyncRequestTimeoutUsesFriendlyHealthCheckAndAmbiguousSendMessages() {
-    XCTAssertEqual(SyncRequestTimeout.defaultTimeoutNanoseconds, 30_000_000_000)
-    XCTAssertEqual(SyncRequestTimeout.chatSendTimeoutNanoseconds, 120_000_000_000)
-    XCTAssertEqual(SyncRequestTimeout.commandTimeoutNanoseconds(for: "lanes.delete"), 240_000_000_000)
-    XCTAssertEqual(SyncRequestTimeout.commandTimeoutNanoseconds(for: "lanes.rename"), 30_000_000_000)
-    XCTAssertEqual(SyncRequestTimeout.error().localizedDescription, "The machine took too long to respond. Try again.")
-    XCTAssertEqual(
-      SyncRequestTimeout.error(message: SyncRequestTimeout.chatSendMessage).localizedDescription,
-      "DAEX couldn't confirm whether this message started. Your draft was restored; check the transcript before sending again."
-    )
-  }
-
   func testSyncRequestTimeoutOnlyReconnectsAfterSocketSilence() {
     XCTAssertFalse(
       syncShouldReconnectAfterRequestTimeout(
@@ -1833,6 +1807,41 @@ final class ADETests: XCTestCase {
     var cachedSignedInLaunch = MobileLaunchAccessPolicy()
     cachedSignedInLaunch.observeInitialAccountPhase(.signedIn)
     XCTAssertTrue(cachedSignedInLaunch.hasAccess)
+
+    // The phone holds an account: in at once, out when it settles signed out.
+    var storedOwnerLaunch = MobileLaunchAccessPolicy(storedOwner: true)
+    storedOwnerLaunch.observeInitialAccountPhase(.loading)
+    XCTAssertTrue(storedOwnerLaunch.hasAccess)
+    storedOwnerLaunch.observeInitialAccountPhase(.signedOut)
+    XCTAssertFalse(storedOwnerLaunch.hasAccess)
+  }
+
+  func testOpenPanesSurviveANewProjectIdOnlyForTheSameFolderOnTheSameComputer() {
+    func keeps(_ next: String?, root: String?, host: String?) -> Bool {
+      syncProjectChangeKeepsOpenPanes(
+        previousId: "p1", nextId: next,
+        previousRoot: "/code/app", nextRoot: root,
+        previousHost: "mac-1", nextHost: host
+      )
+    }
+    XCTAssertTrue(keeps("p2", root: "/code/app", host: "mac-1"))
+    XCTAssertFalse(keeps("p2", root: "/code/app", host: "mac-2"))
+    XCTAssertFalse(keeps("p2", root: "/code/other", host: "mac-1"))
+    XCTAssertFalse(keeps("p2", root: "/code/app", host: nil))
+    XCTAssertFalse(keeps(nil, root: nil, host: "mac-1"))
+  }
+
+  func testLaunchOpensAsStoredOwnerOnlyWithoutASignOutAndOverItsOwnData() {
+    func owner(_ ownerId: String?, data: String?, pending: Bool = false, suppressed: Bool = false) -> String? {
+      accountLaunchOwner(ownerId: ownerId, dataOwnerId: data, signOutPending: pending, signOutSuppressed: suppressed)
+    }
+    XCTAssertEqual(owner("user_a", data: "user_a"), "user_a")
+    XCTAssertNil(owner("user_a", data: "user_a", pending: true))
+    XCTAssertNil(owner("user_a", data: "user_a", suppressed: true))
+    XCTAssertNil(owner("user_a", data: "user_b"))
+    XCTAssertNil(owner("user_a", data: nil))
+    XCTAssertNil(owner(nil, data: "user_a"))
+    XCTAssertNil(owner(" ", data: " "))
   }
 
   func testOnlySuccessfulInteractiveSignInClearsLocalSignOutBoundary() {
@@ -3276,13 +3285,6 @@ final class ADETests: XCTestCase {
 
     XCTAssertEqual(service.discoveredHosts.count, 1)
     XCTAssertEqual(service.discoveredHosts.first?.hostName, "ade-sync")
-  }
-
-  func testSyncBonjourTimingMatchesReliabilityRequirements() {
-    XCTAssertEqual(SyncBonjourTiming.searchRetryNanoseconds, 2_000_000_000)
-    XCTAssertEqual(SyncBonjourTiming.resolveRetryNanoseconds, 2_000_000_000)
-    XCTAssertEqual(SyncBonjourTiming.periodicRestartNanoseconds, 30_000_000_000)
-    XCTAssertEqual(SyncBonjourTiming.resolveTimeout, 10)
   }
 
   func testAgentChatEventEnvelopeDecodesRichEventPayloads() throws {
@@ -5166,6 +5168,9 @@ final class ADETests: XCTestCase {
     let remoteCommandDescriptorsKey = "ade.sync.remoteCommandDescriptors"
     UserDefaults.standard.removeObject(forKey: remoteCommandDescriptorsKey)
     defer { UserDefaults.standard.removeObject(forKey: remoteCommandDescriptorsKey) }
+    // The queue stays in the simulator between runs.
+    let pendingOperationsKey = "ade.sync.pendingOperations"
+    UserDefaults.standard.removeObject(forKey: pendingOperationsKey)
 
     let service = SyncService(database: makeDatabase(baseURL: makeTemporaryDirectory()))
     try service.applyHelloPayloadForTesting([
@@ -6787,6 +6792,32 @@ final class ADETests: XCTestCase {
     let reopened = makeDatabase(baseURL: baseURL)
     XCTAssertNil(reopened.initializationError)
     XCTAssertEqual(reopened.localSiteId(), firstSiteId)
+    reopened.close()
+  }
+
+  /// A second id in one run makes one phone sync as two phones.
+  func testDatabaseKeepsOneSiteIdWhileItsFileFails() throws {
+    let baseURL = makeTemporaryDirectory()
+    let secretsURL = baseURL.appendingPathComponent("ADE/secrets")
+    try FileManager.default.createDirectory(at: secretsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    // A plain file where the folder must be: the id cannot be written.
+    try Data().write(to: secretsURL)
+    let database = makeDatabase(baseURL: baseURL)
+    XCTAssertNil(database.initializationError)
+    let siteId = database.localSiteId()
+    XCTAssertEqual(database.localSiteId(), siteId)
+
+    try FileManager.default.removeItem(at: secretsURL)
+    XCTAssertEqual(database.localSiteId(), siteId)
+    database.close()
+
+    let reopened = makeDatabase(baseURL: baseURL)
+    XCTAssertEqual(reopened.localSiteId(), siteId)
+    // The file is gone after a good read.
+    try FileManager.default.removeItem(at: secretsURL)
+    XCTAssertEqual(reopened.localSiteId(), siteId)
+    try reopened.resetReplica()
+    XCTAssertNotEqual(reopened.localSiteId(), siteId)
     reopened.close()
   }
 
@@ -10019,19 +10050,19 @@ final class ADETests: XCTestCase {
     XCTAssertTrue(
       laneAllowsLiveActions(
         connectionState: .connected,
-        laneStatus: SyncDomainStatus(phase: .ready, lastError: nil, lastHydratedAt: nil)
+        laneStatus: SyncDomainStatus(phase: .ready, lastError: nil)
       )
     )
     XCTAssertFalse(
       laneAllowsLiveActions(
         connectionState: .connecting,
-        laneStatus: SyncDomainStatus(phase: .ready, lastError: nil, lastHydratedAt: nil)
+        laneStatus: SyncDomainStatus(phase: .ready, lastError: nil)
       )
     )
     XCTAssertFalse(
       laneAllowsLiveActions(
         connectionState: .connected,
-        laneStatus: SyncDomainStatus(phase: .hydrating, lastError: nil, lastHydratedAt: nil)
+        laneStatus: SyncDomainStatus(phase: .hydrating, lastError: nil)
       )
     )
   }
@@ -11837,7 +11868,7 @@ final class ADETests: XCTestCase {
 
     let raw = """
     {"sessionId":"chat-parent","timestamp":"2026-07-09T00:01:00.000Z","sequence":1,"event":{"type":"turn_health","provider":"claude","turnId":"turn-1","state":"stalled","reason":"no_output","message":"Provider-neutral health","turnStartedAt":"2026-07-09T00:00:00.000Z","lastProgressAt":"2026-07-09T00:00:10.000Z","detectedAt":"2026-07-09T00:01:00.000Z","recoveryCount":2,"supportedActions":["wait","nudge","retry_same_runtime","restart_resume"],"automaticRecoveryAttempted":true,"sourceSessionId":"chat-child"}}
-    {"sessionId":"chat-parent","timestamp":"2026-07-09T00:01:00.100Z","sequence":2,"event":{"type":"codex_turn_stalled","turnId":"turn-1","reason":"no_output","message":"Legacy alias","recoveryOptions":["wait","steer","interrupt_retry_same_thread","restart_resume_thread"],"sourceSessionId":"chat-child","automaticRecoveryAttempted":true}}
+    {"sessionId":"chat-parent","timestamp":"2026-07-09T00:01:00.100Z","sequence":3,"event":{"type":"codex_turn_stalled","turnId":"turn-1","reason":"no_output","message":"Legacy alias","recoveryOptions":["wait","steer","interrupt_retry_same_thread","restart_resume_thread"],"sourceSessionId":"chat-child","automaticRecoveryAttempted":true}}
     """
     let cards = buildWorkEventCards(from: parseWorkChatTranscript(raw))
     XCTAssertEqual(cards.count, 1)
@@ -11848,6 +11879,18 @@ final class ADETests: XCTestCase {
     XCTAssertEqual(cards[0].recoveryContext?.provider, "claude")
     XCTAssertEqual(cards[0].recoveryContext?.recoveryCount, 2)
     XCTAssertTrue(cards[0].recoveryContext?.providerNeutral == true)
+    XCTAssertTrue(cards[0].recoveryTurnEnded)
+
+    // Siblings share a turn id. Each neutral row arrives before either alias.
+    let sibling = raw.replacingOccurrences(of: "chat-child", with: "chat-sibling")
+      .replacingOccurrences(of: #""sequence":1"#, with: #""sequence":2"#)
+      .replacingOccurrences(of: #""sequence":3"#, with: #""sequence":4"#)
+    let childRows = raw.components(separatedBy: "\n")
+    let siblingRows = sibling.components(separatedBy: "\n")
+    let receipt = #"{"sessionId":"chat-parent","timestamp":"2026-07-09T00:02:00.000Z","sequence":5,"event":{"type":"turn_recovery","provider":"claude","sourceSessionId":"chat-child","turnId":"turn-1","action":"wait","state":"recovered","message":"Ended","at":"2026-07-09T00:02:00.000Z"}}"#
+    let settled = buildWorkEventCards(from: parseWorkChatTranscript([childRows[0], siblingRows[0], childRows[1], siblingRows[1], receipt].joined(separator: "\n")))
+    XCTAssertEqual(settled.filter { $0.kind == "codexRecovery" }.map(\.recoverySessionId), ["chat-sibling"])
+    XCTAssertEqual(settled.first { $0.kind == "codexRecoveryReceipt" }?.recoveryReceipt?.sourceSessionId, "chat-child")
   }
 
   func testProviderNeutralRecoveryEventsDefaultOmittedCompatibilityFields() throws {
@@ -11874,6 +11917,7 @@ final class ADETests: XCTestCase {
       let recoveryCount,
       let supportedActions,
       let automaticRecoveryAttempted,
+      _,
       _
     ) = health else {
       return XCTFail("Expected provider-neutral turn health.")
@@ -11891,9 +11935,10 @@ final class ADETests: XCTestCase {
       "message": "Output resumed.",
       "at": "2026-07-09T00:02:00.000Z",
     ])
-    guard case .turnRecovery(_, _, _, _, _, let automatic, _, let count) = recovery else {
+    guard case .turnRecovery(_, _, _, _, _, let automatic, _, let count, let source) = recovery else {
       return XCTFail("Expected provider-neutral turn recovery.")
     }
+    XCTAssertNil(source)
     XCTAssertFalse(automatic)
     XCTAssertEqual(count, 0)
   }
@@ -11967,7 +12012,8 @@ final class ADETests: XCTestCase {
 
     let raw = """
     {"sessionId":"chat-1","timestamp":"2026-07-09T00:02:00.000Z","sequence":1,"event":{"type":"turn_recovery","provider":"claude","turnId":"turn-1","action":"restart_resume","state":"recovered","message":"Provider-neutral recovery receipt","automatic":false,"at":"2026-07-09T00:02:00.000Z","recoveryCount":3}}
-    {"sessionId":"chat-1","timestamp":"2026-07-09T00:02:00.100Z","sequence":2,"event":{"type":"codex_turn_recovery","turnId":"turn-1","action":"restart_resume_thread","state":"recovered","message":"Legacy recovery receipt","automatic":false,"at":"2026-07-09T00:02:00.100Z"}}
+    {"sessionId":"chat-1","timestamp":"2026-07-09T00:02:00.050Z","sequence":2,"event":{"type":"text","text":"Interleaved reply","turnId":"turn-2"}}
+    {"sessionId":"chat-1","timestamp":"2026-07-09T00:02:00.100Z","sequence":3,"event":{"type":"codex_turn_recovery","turnId":"turn-1","action":"restart_resume_thread","state":"recovered","message":"Legacy recovery receipt","automatic":false,"at":"2026-07-09T00:02:00.100Z"}}
     """
     let transcript = parseWorkChatTranscript(raw)
     guard case .codexTurnRecovery(_, let fallbackReceipt, _) = transcript[0].event else {

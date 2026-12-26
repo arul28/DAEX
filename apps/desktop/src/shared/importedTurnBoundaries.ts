@@ -8,6 +8,39 @@ const TURN_WORK_EVENT_TYPES = new Set<AgentChatEvent["type"]>([
   "web_search",
 ]);
 
+function importedTurnEnd(last: AgentChatEventEnvelope, turnId: string): AgentChatEventEnvelope {
+  return {
+    sessionId: last.sessionId,
+    timestamp: last.timestamp,
+    event: { type: "done", turnId, status: "completed" },
+    ...(last.provenance ? { provenance: { ...last.provenance, messageId: undefined, role: null } } : {}),
+  };
+}
+
+const RECOVERED_HISTORY_END = "recovered-history-end:";
+
+/**
+ * A recovered chat's history: the boundaries below, and always one at the end.
+ * Such a chat can get a parent, now or later. Without a `done`, its old last
+ * turn reads as unfinished, and a delete would report it to that parent as stopped.
+ */
+export function withRecoveredHistoryEnd(envelopes: AgentChatEventEnvelope[]): AgentChatEventEnvelope[] {
+  const out = withImportedTurnBoundaries(envelopes);
+  const body = out.at(-1)?.event.type === "done" ? out.slice(0, -1) : out;
+  const last = body.at(-1);
+  return last ? [...body, importedTurnEnd(last, `${RECOVERED_HISTORY_END}${last.timestamp}`)] : out;
+}
+
+/** True while a recovered chat has done nothing since: its history still ends where the recovery ended it. */
+export function restsOnRecoveredHistory(history: readonly AgentChatEventEnvelope[]): boolean {
+  for (let index = history.length - 1; index >= 0; index -= 1) {
+    const event = history[index]!.event;
+    if (event.type === "user_message") return false;
+    if (event.type === "done") return event.turnId?.startsWith(RECOVERED_HISTORY_END) === true;
+  }
+  return false;
+}
+
 /**
  * Closes each imported turn that did tool work with a `done` event.
  *
@@ -27,18 +60,7 @@ export function withImportedTurnBoundaries(
   let turnHasWork = false;
   const closeTurn = () => {
     if (lastContent && turnHasWork) {
-      out.push({
-        sessionId: lastContent.sessionId,
-        timestamp: lastContent.timestamp,
-        event: {
-          type: "done",
-          turnId: `imported-turn:${lastContent.timestamp}:${out.length}`,
-          status: "completed",
-        },
-        ...(lastContent.provenance
-          ? { provenance: { ...lastContent.provenance, messageId: undefined, role: null } }
-          : {}),
-      });
+      out.push(importedTurnEnd(lastContent, `imported-turn:${lastContent.timestamp}:${out.length}`));
     }
     lastContent = null;
     turnHasWork = false;

@@ -25,10 +25,11 @@
  *   are put back (`antigravityCredentialEnv`).
  *
  * ## Verified (2026-11-11, agy 1.5.6; re-checked 1.5.19/1.5.20; 1.5.27 on 2026-12-09;
- * 1.5.32 on 2026-12-16)
+ * 1.5.32 on 2026-12-16; 1.6.4 on 2026-12-26)
  *
  * `fixtures/antigravity.initialize.json` holds the captured `initialize`
- * (1.5.32, 2026-12-16, Windows x64; the same as 1.5.30 but for the version).
+ * (1.6.4, 2026-12-26, Linux x64, signed in; the same as 1.5.32 but for the
+ * version).
  * Since 1.5.20 it has gained `promptCapabilities.audio: true` (1.5.27), `sessionCapabilities.fork` (1.5.23), `mcpCapabilities.http: true`
  * in default single-process mode (1.5.26), and `_meta.antigravity.autoReview`
  * (1.5.25).
@@ -70,8 +71,10 @@
  *    mode, with per-session header isolation; SSE still bridges over stdio via
  *    `daex mcp stdio-bridge`). Client MCP servers load tools lazily through
  *    `call_mcp_tool` by default; DAEX passes `_meta.antigravity.eagerMcpServers`
- *    for its own internal lease servers (`daex-cto`). Terminals still use
- *    `.agents/mcp_config.json` (`mcp/antigravityWorkspaceMcp.ts`).
+ *    only for compact servers (`daex-apps`), while `daex-cto` marks its hot
+ *    core with per-tool `_meta["antigravity/alwaysLoad"]: true` so its 155
+ *    tools never overflow agy's 20k-token customization budget. Terminals
+ *    still use `.agents/mcp_config.json` (`mcp/antigravityWorkspaceMcp.ts`).
  * 4. Session modes `default`, `accept-edits`, `plan`, and `auto` (1.5.4+,
  *    not for Gemini Enterprise accounts). There is no full-access mode: a
  *    Full access chat runs in `default` and ADE answers each request. A new
@@ -113,6 +116,7 @@
  *     the logs (`antigravityChildWork.ts`, `antigravitySubagentTranscript.ts`).
  */
 
+import path from "node:path";
 import {
   capability,
   capabilityAbsent,
@@ -136,12 +140,15 @@ import {
   transportGatedMcpInjection,
 } from "./shared";
 import { allocateAcpScratchDir } from "../acpScratchDirs";
+import { ANTIGRAVITY_PROMPT_MAX_BYTES } from "../../crossProviderReplayFork";
 import { watchAntigravityTurnOutcome } from "./antigravityTurnOutcome";
 import { normalizeAntigravitySessionUpdate } from "./antigravitySessionUpdates";
 import { createAntigravityBackgroundWork } from "./antigravityChildWork";
 import { antigravityStoredSubagentTranscript } from "./antigravitySubagentTranscript";
 import { antigravityCredentialEnv, readAntigravitySettings } from "../../../ai/antigravityAuth";
 import type { AntigravityAuthMethod } from "../../../../../shared/types/config";
+import { gitCommonDirOf } from "../../../projects/worktreeParent";
+import { pathsEqual } from "../../../shared/pathCompare";
 
 /** Config option ids the agent implements (`set_config_option`). */
 export const ANTIGRAVITY_CONFIG_OPTION_IDS = ["mode", "model", "thought_level"] as const;
@@ -266,6 +273,38 @@ export function takeAntigravityGoalMarkers(
  * answers with `<!-- GOAL_CANCELLED -->`.
  */
 export const ANTIGRAVITY_GOAL_STOP_MESSAGE = "Stop the current goal. I'll take it from here.";
+
+/**
+ * How git runs in a lane that is a linked worktree. In Auto, agy runs commands
+ * in its terminal sandbox, which opens only the workspace folders; the lane's
+ * Git data is in the main checkout, so git there fails with "not a git
+ * repository" and agy runs it again outside, through Auto's own review. With
+ * this it goes outside on the first try. agy gives `run_command` the
+ * `BypassSandbox` option in Auto only (all four checked live, 1.5.32), so the
+ * text names that condition and stays true when the chat changes its mode or
+ * the account refuses Auto.
+ *
+ * Keep the part about settings and hooks. Auto's review lets `git config` run
+ * outside the sandbox without a question, and the lane shares its config with
+ * the main checkout: a `core.hooksPath` or `core.fsmonitor` set there makes the
+ * next git command in any lane run a file that a sandboxed command can write.
+ * Without that part (or this note) agy set it; with it, agy asked first in
+ * all of 6 live runs.
+ *
+ * Never pass the shared `.git` as an `additionalDirectories` folder instead.
+ * agy keeps `hooks`, `config` and `info` read-only only in a workspace folder's
+ * own `.git`: with the shared one added, a sandboxed command could write all
+ * three, and the next git command runs what they name outside the sandbox. agy
+ * also loads the main checkout's `AGENTS.md` and skills for that folder.
+ *
+ * Null for a main checkout, whose `.git` is in the workspace, and outside a
+ * repository.
+ */
+export function antigravityWorktreeGitGuidance(laneWorktreePath: string): string | null {
+  const commonGitDir = gitCommonDirOf(laneWorktreePath);
+  if (!commonGitDir || pathsEqual(commonGitDir, path.join(laneWorktreePath, ".git"))) return null;
+  return "This folder is a linked Git worktree: its Git data is outside the folders the terminal sandbox can open, so git in the sandbox fails with `not a git repository`. If your `run_command` tool has a `BypassSandbox` option now, run everyday git commands (status, diff, log, add, commit, fetch, push) with it set to true on the first try, in a command of their own, and keep every other command in the sandbox. Never do that for a git command that changes Git settings or hooks (`git config`, `git -c`): the change applies to the main checkout and every other lane, so ask the person first and wait for the answer. If the tool has no such option, there is no sandbox: ignore this and run commands as usual.";
+}
 
 /** The flags every `agy acp` launch takes. */
 export const ANTIGRAVITY_ACP_ARGS: readonly string[] = ["acp", "--disable-telemetry"];
@@ -459,9 +498,9 @@ export const antigravityDialect = defineAcpDialect({
   // `_meta.antigravity.systemPrompt.append` (advertised in `initialize`).
   systemPromptMeta: (append) => ({ antigravity: { systemPrompt: { append } } }),
   // 1.5.26+ loads client MCP servers lazily via `call_mcp_tool` by default.
-  // Keep DAEX's own internal lease servers (such as `daex-cto` for scouts)
-  // eager so their tools are immediately visible while user/registry MCP
-  // servers benefit from lazy loading.
+  // Keep compact DAEX servers (such as `daex-apps`) eager while `daex-cto`
+  // uses per-tool `_meta["antigravity/alwaysLoad"]: true` and user/registry
+  // MCP servers benefit from lazy loading.
   eagerMcpServersMeta: (serverNames) => ({ antigravity: { eagerMcpServers: [...serverNames] } }),
   // 1.5.25+ attaches `_meta.antigravity.autoReview` on `session/request_permission`
   // when `auto` or `accept-edits` mode escalates a tool call to the user.
@@ -477,6 +516,12 @@ export const antigravityDialect = defineAcpDialect({
   // A session agy cannot read fails every `session/load` with -32603, and one
   // that takes agy down does so on every try: either opens a new session.
   loadFailureOpensNewSession: true,
+  // Before it opens a session agy asks Google for its flags, with no time
+  // limit. While Google's service has trouble (503s, calls left without an
+  // answer; seen 2026-12-23 on 1.5.32), one lost call hangs that process for
+  // good, and the next process gets its answer. A healthy open takes about
+  // 3 s, the first one on a small cloud computer 8 s.
+  sessionOpenTriesMs: [20_000, 20_000, 20_000, 60_000],
   // agy saves every session as a conversation, and has no ACP delete (1.5.32).
   probeReusesSession: true,
   // `ask_question` ends the turn; the answer is the next message.
@@ -503,12 +548,12 @@ export const antigravityDialect = defineAcpDialect({
   // `<folder>/.agents/skills` in "the folder where you start `agy`, plus any
   // folder that you add with `--add-dir` or `/add-dir`", walking up to the
   // folder's repository root (antigravity.google/docs/customization-discovery);
-  // `agy acp` takes such folders as `session/new` `additionalDirectories`
-  // (advertised in `sessionCapabilities`). The folder is the lane's skill
+  // `agy acp` takes such folders as `additionalDirectories` on `session/new`,
+  // `session/resume`, and `session/load` (`handleSessionLoad` ->
+  // `applySessionEnvironment`). The folder is the lane's skill
   // shim (`cursorAgentSkillShim.ts`), and agy lists its skills in the ACP `/`
-  // menu, so `/daex-*` runs as agy's own skill. Sent on `session/new` only,
-  // as for Kimi; whether a resumed conversation keeps the folder is not
-  // checked. 1.5.20 also logs "Backend already running with other MCP servers
+  // menu, so `/daex-*` runs as agy's own skill. 1.5.20 also logs "Backend
+  // already running with other MCP servers
   // or project directories; this session's are not added to its
   // configuration", so a chat that joins a lane process started without the
   // folder (a personal chat first) may not get it. Not yet checked live.
@@ -573,6 +618,7 @@ export const antigravityDialect = defineAcpDialect({
   modelSelection: capabilityAbsent,
   mcpInjection: capability(transportGatedMcpInjection),
   imagePrompts: capability(inlineImagePrompt),
+  promptTextMaxBytes: ANTIGRAVITY_PROMPT_MAX_BYTES,
   configOptionIds: ANTIGRAVITY_CONFIG_OPTION_IDS,
   // `thought_level` lists the model's levels (1.5.19: low, medium, high, xhigh); only a level the session
   // offers is sent, and ADE's `none` has no equivalent.

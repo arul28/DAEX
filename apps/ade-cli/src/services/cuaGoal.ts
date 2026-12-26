@@ -184,7 +184,7 @@ export async function runCuaGoal(call: GoalCall) {
       ...(rawOptions && rawOptions.length > 0 ? { options: rawOptions } : {}),
       checked,
       bounds: rectangle(node.frame ?? node.bounds),
-      disabled: node.mixed === true || isDisabled(node) || node.password === true || !!unplaced ||
+      disabled: node.mixed === true || isDisabled(node) || node.covered === true || node.fadingOut === true || node.password === true || !!unplaced ||
         node.hidden === true || node.visible === false || (/^tab$/i.test(role) && node.selected === true) ||
         (toggle && checked == null) || !text(mobile ? node.ref : node.handle),
     };

@@ -14,6 +14,7 @@ import { access, readFile } from "node:fs/promises";
 import type {
   UsageProvider,
   UsageProviderErrorKind,
+  UsageSnapshot,
   UsageWindow,
 } from "../../../shared/types";
 import { boundedAgentReason } from "../../../shared/chatErrorPresentation";
@@ -27,7 +28,6 @@ import { resolveKimiCodeLogin } from "../shared/kimiCodeLogin";
 import { COPILOT_TOKEN_ENV_KEYS, copilotConfigHome, grokConfigHome, openCodeDataDirs } from "../shared/providerConfigHomes";
 import { withCopilotCarriedEnv } from "../providerLogins/providerLoginCopilotEnv";
 import { asRecord, finiteNumberOrNull, sha256Hex, toOptionalString } from "../shared/utils";
-import { resolveExecutableFromKnownLocations } from "../ai/cliExecutableResolver";
 import { runGhAuthTokenCommand } from "../github/ghCliAuth";
 import {
   parseCopilotIdentity,
@@ -937,8 +937,24 @@ export async function pollCopilotQuota(
   return freshResult("copilot", parsed.windows, { email: identity.email, plan: parsed.plan }, "usage response had no premium quota");
 }
 
+/**
+ * Whether the last snapshot still has a current reading of this same login. A
+ * failed reading, one past its reset or with no reset time, or one whose
+ * account is not proved to be this login's is not kept while nothing asks xAI:
+ * it could only get older or name the wrong person.
+ */
+function holdsGrokReading(snapshot: UsageSnapshot | undefined, email: string | null, nowMs: number): boolean {
+  const status = snapshot?.providerStatus?.grok;
+  if (!snapshot || status?.state !== "ok") return false;
+  const previousEmail = status.accountEmail?.trim().toLowerCase();
+  const currentEmail = email?.trim().toLowerCase();
+  if (!currentEmail || previousEmail !== currentEmail) return false;
+  const windows = snapshot.windows.filter((window) => window.provider === "grok");
+  return windows.length > 0 && windows.every((window) => Date.parse(window.resetsAt) > nowMs);
+}
+
 export async function pollGrokQuota(
-  _context: UsageProviderPollContext = { reason: "automatic" },
+  context: UsageProviderPollContext = { reason: "automatic" },
   io: ExtraQuotaIo = {},
 ): Promise<UsageProviderPollResult> {
   const resolved = resolveIo(io);
@@ -954,6 +970,11 @@ export async function pollGrokQuota(
   }
   const bearer = readGrokBearer(parsed, resolved.nowMs, resolved.env.GROK_OAUTH_TOKEN);
   if (!bearer) return notSignedIn();
+  if (context.localOnly) {
+    return holdsGrokReading(context.previousSnapshot, bearer.email, resolved.nowMs)
+      ? { disposition: "preserve_previous", windows: [], errors: [] }
+      : notSignedIn();
+  }
   const response = await fetchJson(resolved.fetchImpl, GROK_BILLING_URL, {
     Authorization: `Bearer ${bearer.token}`,
     "x-xai-token-auth": "xai-grok-cli",
@@ -1337,9 +1358,7 @@ async function spawnGhAuthToken(): Promise<{ token: string | null; expiresAtMs: 
   // lock wait ensures `gh` v2.108+ is never SIGKILL'd mid-refresh.
   // Always github.com: without --hostname, gh picks GH_HOST, so a person
   // signed in to a GitHub Enterprise host would hand ADE that host's token.
-  const resolved = resolveExecutableFromKnownLocations("gh");
   const outcome = await runGhAuthTokenCommand({
-    resolvedPath: resolved?.path ?? null,
     maxBuffer: 64 * 1024,
   });
   if (!outcome.token) return { token: null, expiresAtMs: null };

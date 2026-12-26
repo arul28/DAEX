@@ -3,18 +3,9 @@ import UIKit
 
 /// The live view of the lane's Android emulator, with an opt-in Control mode.
 ///
-/// Mirrors `AppleDeviceViewer`:
-/// - Beside chat on a wide Duo / iPad: fills the full window height at the
-///   emulator's exact aspect width with zero bars and no separate vertical rail
-///   at rest. A compact glass opener reveals a floating popover (including
-///   Expand) without shrinking or disturbing the live stream.
-/// - Expanded on a wide or folded Duo (flat landscape, Book, Laptop): portrait
-///   emulators sit full-height on the leading side (or top half on a laptop
-///   fold) with a grouped, labeled Control Center on the trailing side (or
-///   bottom half), keeping the physical fold completely clear.
-/// - Watching never boots the emulator. When it is off, the viewer shows a
-///   phone-shaped placeholder with a real Start button (and Start anyway after
-///   a memory guard refusal), then connects automatically once booted.
+/// Mirrors `AppleDeviceViewer`: always edge-to-edge (zero competing bars, side
+/// rails, or Control Center) with one draggable, tuckable Liquid Glass Floating
+/// Orb (`LiveStageMenuButton`) opening the unified 6-slot `LiveStageOrbMenu`.
 struct AndroidDeviceViewer: View {
   let laneId: String
   /// The chat the viewer was opened from.
@@ -37,14 +28,11 @@ struct AndroidDeviceViewer: View {
   @Environment(\.dismiss) private var dismiss
   @Environment(\.scenePhase) private var scenePhase
   @Environment(\.liveStageClose) private var stageClose
-  @Environment(\.liveStageCanDock) private var canDock
   @Environment(\.liveStageTransparentBackdrop) private var transparentBackdrop
   @Environment(\.liveCompareAction) private var compare
   @Environment(\.liveComparing) private var comparing
   @Environment(\.livePaneFocused) private var focusedPane
   @Environment(\.liveSecondary) private var secondary
-  @Environment(\.liveStageSessionId) private var stageSessionId
-  @Environment(\.liveStageHasExternalPaneControlsOpener) private var hasExternalPaneControlsOpener
   @Environment(\.liveStageContext) private var stageContext
   @Environment(\.duoLayout) private var duo
   @Environment(\.liveStageHidesStatusBar) private var hidesStatusBar
@@ -54,11 +42,7 @@ struct AndroidDeviceViewer: View {
   @StateObject private var actions = DeviceActions(platform: .android)
   @ObservedObject private var holds = WorkChatToolHoldsStore.shared
   @State private var hint: String?
-  @ObservedObject private var turns = LiveStageTurns.shared
-  /// Pane mode hides controls at rest (no second rail beside the Duo edge bar).
-  @State private var paneControlsOpen = false
-  /// Expanded mode shows the Control Center / bar immediately.
-  @State private var fullScreenControlsShown = true
+  @State private var menuOpen = false
   @State private var showsLog = false
   /// A finger held on the picture while watching, filling toward Control.
   @State private var holdLocation: CGPoint?
@@ -70,7 +54,7 @@ struct AndroidDeviceViewer: View {
   @FocusState private var keyboardFocused: Bool
   /// One switch for both viewers: the person asked for the readout, not for
   /// one kind of device.
-  @AppStorage("ade.appleViewer.showsSpeed") private var showsSpeed = false
+  @SavedSetting("ade.appleViewer.showsSpeed") private var showsSpeed = false
   /// The frozen inspect view, over everything, until its Close resumes the
   /// stream. The simulator viewer's Live Inspect, on the emulator's UI tree.
   @State private var inspect: LiveInspectMarkupModel?
@@ -80,22 +64,17 @@ struct AndroidDeviceViewer: View {
   }
 
   private var controlling: Bool { model.mode == .controlling }
-  private var controlsShown: Bool { presentation.isPane ? paneControlsOpen : fullScreenControlsShown }
-  private var turnKey: String { LiveStageTurns.key("android", context: stageContext, layout: duo) }
-  /// The person's own quarter turn, remembered per place. The video arrives
-  /// the right way up, so there is no turn of the device's own.
-  private var rotation: AppleDisplayRotation { turns.isTurned(turnKey) ? .clockwise : .upright }
   private var showsKeyboardBar: Bool { showsKeyboard && controlling }
   private var deviceName: String { androidDeviceDisplayName(model.status) }
   private var isRecording: Bool { model.status?.recording?.active == true }
-  private var hasAttentionBadge: Bool { isRecording || model.status?.appCrash?.id != nil }
+  private var hasAttentionBadge: Bool { isRecording || hold.isWaiting || model.status?.appCrash?.id != nil }
   private var deviceBusyBooting: Bool { model.starting || androidDeviceState(model.status) == "starting" }
 
   private var hold: DeviceToolHold {
     DeviceToolHold(platform: .android, sessionId: chatSessionId, laneId: laneId, store: holds, syncService: syncService)
   }
 
-  /// The hold-to-control, tap-for-controls rules and the passing hint, shared
+  /// The hold-to-control, tap-for-orb-menu rules and the passing hint, shared
   /// with the simulator's viewer.
   private var stageTouch: LiveStageTouch {
     LiveStageTouch(
@@ -103,49 +82,62 @@ struct AndroidDeviceViewer: View {
       holdLocation: $holdLocation,
       holdProgress: $holdProgress,
       touchMarks: $touchMarks,
-      menuOpen: Binding(
-        get: { controlsShown },
-        set: { next in
-          if presentation.isPane {
-            setPaneControlsOpen(next)
-          } else if next || !controlling {
-            fullScreenControlsShown = next
-          }
-        }
-      ),
+      menuOpen: $menuOpen,
       tracker: tracker,
       model: model
     )
   }
 
-  /// The picture's shape as drawn, turned included.
+  /// The picture's shape as drawn.
   private var drawnAspect: CGFloat? {
     let size = model.contentPixelSize
     guard size.width > 0, size.height > 0 else { return nil }
-    return rotation.isSideways ? size.height / size.width : size.width / size.height
+    return size.width / size.height
   }
 
   private var viewerBody: some View {
     GeometryReader { proxy in
-      // The system has already reduced the stage by the keyboard height.
-      // A second subtraction can move the entire picture above the window.
       let insets = DeviceControlLayout.stageInsets(chromeInsets ?? proxy.safeAreaInsets, typing: showsKeyboardBar)
-      let layout = DeviceControlLayout.resolve(
+      let layout = LiveStageOrbStageLayout.resolve(
         container: proxy.size,
         insets: insets,
-        fold: DuoFoldReading.fold(in: proxy),
-        aspect: drawnAspect,
-        showsControls: controlsShown,
-        typing: showsKeyboardBar,
-        isPane: presentation.isPane,
-        prefersControlCenter: presentation.isFullScreen && !comparing
+        pictureGap: presentation.pictureGap,
+        showsKeyboardBar: showsKeyboardBar
       )
+      let stageRect = layout.stage
+      let keyboardRect = layout.keyboard
       ZStack(alignment: .topLeading) {
         (transparentBackdrop ? Color.clear : Color.black)
           .ignoresSafeArea(.keyboard)
-        stageView(size: proxy.size, layout: layout)
-        overlays(layout: layout, insets: insets)
-        controlsLayer(layout: layout, insets: insets, size: proxy.size)
+        stageView(size: proxy.size, stageRect: stageRect)
+        overlays(stageRect: stageRect, insets: insets)
+        if showsKeyboardBar {
+          LiveStageKeyboardBar(
+            placeholder: "Type on the emulator",
+            text: $typed,
+            shown: $showsKeyboard,
+            focused: $keyboardFocused,
+            onType: { model.type($0) }
+          )
+          .frame(width: keyboardRect.width, height: keyboardRect.height)
+          .position(x: keyboardRect.midX, y: keyboardRect.midY)
+          .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+        }
+        LiveStageMenuButton(
+          container: proxy.size,
+          insets: insets,
+          storageKey: LiveStageButtonSpot.storageKey(presentation: presentation, size: proxy.size),
+          symbolName: controlling ? "hand.point.up.left.fill" : "ellipsis",
+          alert: controlling,
+          badge: hasAttentionBadge,
+          defaultY: presentation.isPane ? 0.88 : 0.14,
+          pictureAspect: hasRenderedPicture ? drawnAspect : nil,
+          pictureGap: presentation.pictureGap,
+          isOpen: $menuOpen
+        ) {
+          orbMenuPanel
+        }
+        .frame(width: proxy.size.width, height: proxy.size.height)
       }
       .frame(width: proxy.size.width, height: proxy.size.height)
       .animation(.easeOut(duration: 0.18), value: hint)
@@ -159,7 +151,7 @@ struct AndroidDeviceViewer: View {
     // While controlling, a swipe up from the bottom edge reaches the
     // emulator (its own gesture navigation), not this app.
     .defersSystemGestures(on: controlling ? .all : [])
-    .persistentSystemOverlays(presentation.isFullScreen && (controlling || !fullScreenControlsShown) ? .hidden : .automatic)
+    .persistentSystemOverlays(presentation.isFullScreen && (controlling || !menuOpen) ? .hidden : .automatic)
     .deviceActionDialogs(actions, showsLog: $showsLog)
     .animation(.easeOut(duration: 0.18), value: inspect != nil)
     .fullScreenCover(isPresented: Binding(
@@ -172,96 +164,32 @@ struct AndroidDeviceViewer: View {
     }
   }
 
-  @ViewBuilder
-  private func controlsLayer(layout: DeviceControlLayout, insets: EdgeInsets, size: CGSize) -> some View {
-    if showsKeyboardBar, layout.placement != .controlCenter {
-      LiveStageKeyboardBar(
-        placeholder: "Type on the emulator",
-        text: $typed,
-        shown: $showsKeyboard,
-        focused: $keyboardFocused,
-        onType: { model.type($0) }
-      )
-      .frame(width: layout.field.width, height: layout.field.height)
-      .position(x: layout.field.midX, y: layout.field.midY)
-      .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
-    } else if presentation == .pane(.beside), hasExternalPaneControlsOpener {
-      // Beside chat with Duo's chat rail active: the rail owns the opener button
-      // (zero floating dot over the phone at rest). Tapping the rail button or
-      // the phone while watching opens this trailing-anchored popover cleanly.
-      DevicePanePopoverOverlay(
-        isOpen: paneControlsOpen,
-        container: size,
-        insets: insets,
-        onDismiss: { setPaneControlsOpen(false) }
-      ) {
-        paneControlsPopover
+  /// The phone in the hand folds: its hinge goes to a foldable emulator at the
+  /// sensor's own rate, while controlling in full screen. A host that does not
+  /// take live input gets the folds as commands.
+  private func phoneModifiers<Content: View>(_ content: Content) -> some View {
+    content
+      .phoneLeads(model.live, PhoneLead(inner: duo.hasFold, mirrors: mirrorsPhone), roundedAngle: duo.hingeAngle)
+      .onChange(of: commandedFold) { _, angle in
+        if let angle { model.mirrorFold(angle: angle) }
       }
-    } else if presentation.isPane {
-      DeviceControlsHandle(
-        layout: layout,
-        insets: insets,
-        presentation: presentation,
-        size: size,
-        controlling: controlling,
-        badge: hasAttentionBadge,
-        defaultY: 0.90,
-        aspect: hasRenderedPicture ? drawnAspect : nil,
-        isOpen: Binding(get: { paneControlsOpen }, set: { setPaneControlsOpen($0) })
-      ) {
-        paneControlsPopover
-      }
-    } else if fullScreenControlsShown {
-      DeviceControls(
-        items: controlItems,
-        layout: layout,
-        onBlack: true,
-        recording: isRecording,
-        centerMeta: controlCenterMeta,
-        focusInlineKeyboard: $showsKeyboard,
-        onHide: { handleHideOrCollapse(layout: layout) },
-        onClose: close,
-        closeID: "AndroidViewer.Close",
-        more: { moreMenu }
-      )
-      .frame(width: layout.controls.width, height: layout.controls.height)
-      .position(x: layout.controls.midX, y: layout.controls.midY)
-      .transition(layout.controlsTransition(reduceMotion: reduceMotion))
-    } else {
-      DeviceControlsHandle(
-        layout: layout,
-        insets: insets,
-        presentation: presentation,
-        size: size,
-        controlling: controlling,
-        badge: hasAttentionBadge,
-        aspect: hasRenderedPicture ? drawnAspect : nil
-      ) {
-        showControls(true)
-      }
-    }
   }
 
-  private var paneControlsPopover: some View {
-    DevicePaneControlsPopover(
-      title: deviceName,
-      subtitle: statusSubtitle,
-      items: controlItems,
-      recording: isRecording,
-      hasBadge: hasAttentionBadge,
-      statusHint: hint,
-      canExpand: stageClose != nil && !comparing,
-      onExpand: expandToFullScreen,
-      onDismiss: { setPaneControlsOpen(false) },
-      onClose: close,
-      closeID: "AndroidViewer.Close",
-      more: { moreMenu }
-    )
+  private var phoneFolds: Bool { PhoneInHand.folds || duo.hasFold || duo.hingeAngle != nil }
+
+  /// The phone in the hand drives a foldable emulator.
+  private var mirrorsPhone: Bool {
+    controlling && presentation.isFullScreen && phoneFolds && model.deviceFolds
+  }
+
+  /// The angle to fold the emulator to by command, or nil when none is wanted.
+  private var commandedFold: Double? {
+    mirrorsPhone && model.liveInput == .unavailable ? foldAngle : nil
   }
 
   /// The stream's lifetime.
   private func lifecycleModifiers<Content: View>(_ content: Content) -> some View {
-    content
+    phoneModifiers(content)
       .task(id: laneId) {
         #if DEBUG
         if let preview {
@@ -315,36 +243,22 @@ struct AndroidDeviceViewer: View {
       }
       .onAppear {
         updateIdleTimer()
-        reportStageDeviceState()
       }
-      .onReceive(LiveStage.shared.$paneControlsOpen) { next in
-        guard !secondary, let stageSessionId, stageSessionId == LiveStage.shared.session?.id else { return }
-        if next && showsKeyboardBar {
-          keyboardFocused = false
-          showsKeyboard = false
-        }
-        if paneControlsOpen != next {
-          withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.84)) {
-            paneControlsOpen = next
-          }
-        }
-      }
-      .onChange(of: hasAttentionBadge) { _, _ in reportStageDeviceState() }
       .onChange(of: scenePhase) { _, phase in
         guard inspect == nil else { return }
         switch phase {
+        // A finger on the emulator is the touch surface's, which lifts it itself.
         case .background:
-          cancelActiveTouchState()
+          stageTouch.resetHold()
           model.setVisible(false)
         case .inactive:
           // Keep the stream and control mode alive across brief `.inactive`
-          // transitions (Duo fold/unfold, Control Center, system sheets), but
-          // lift any held finger and cancel pending hold timers immediately.
-          cancelActiveTouchState()
+          // transitions (Duo fold/unfold, Control Center, system sheets).
+          stageTouch.resetHold()
         case .active:
           model.setVisible(true)
         @unknown default:
-          cancelActiveTouchState()
+          stageTouch.resetHold()
         }
       }
       .onChange(of: focusedPane) { _, focused in
@@ -357,48 +271,20 @@ struct AndroidDeviceViewer: View {
       .onChange(of: comparing) { _, _ in updateIdleTimer() }
       .onChange(of: model.mode) { _, mode in
         updateIdleTimer()
-        reportStageDeviceState()
         if mode == .watching {
-          tracker.resetHold()
-          holdLocation = nil
-          holdProgress = 0
+          stageTouch.resetHold()
           showsKeyboard = false
           keyboardFocused = false
-          // Control ended under a held finger: lift it, never leave it down.
-          if let held = tracker.gesture, held.isLive {
-            model.touch(.end, at: held.last)
-          }
-          tracker.gesture = nil
         } else {
-          if presentation.isPane {
-            setPaneControlsOpen(false)
-          } else {
-            showControls(true)
-          }
-          if let angle = foldAngle { model.mirrorFold(angle: angle) }
+          menuOpen = false
         }
       }
-      // The phone in the hand folds: mirror it into a foldable emulator while
-      // controlling, as the simulator viewer does for a Duo.
       .onChange(of: duo.hasFold || duo.hingeAngle != nil, initial: true) { _, folds in
         if folds { PhoneInHand.folds = true }
       }
-      .onChange(of: foldAngle) { _, angle in
-        if let angle { model.mirrorFold(angle: angle) }
-      }
-      .onChange(of: model.deviceFolds) { _, folds in
-        if folds, let angle = foldAngle { model.mirrorFold(angle: angle) }
-      }
-      .onChange(of: presentation) { _, next in
+      .onChange(of: presentation) { _, _ in
         updateIdleTimer()
-        adeWithoutAnimation {
-          if next.isPane {
-            setPaneControlsOpen(false)
-          } else if next.isFullScreen {
-            setPaneControlsOpen(false)
-            fullScreenControlsShown = true
-          }
-        }
+        menuOpen = false
       }
       .onChange(of: model.notice) { _, notice in
         if let notice { stageTouch.flashHint(notice, haptic: .warning) }
@@ -412,34 +298,16 @@ struct AndroidDeviceViewer: View {
       }
       .notesLaneWatching(laneId: laneId, tool: "android", using: syncService)
       .onDisappear {
-        cancelActiveTouchState()
+        stageTouch.resetHold()
         model.stop()
         if !secondary { UIApplication.shared.isIdleTimerDisabled = false }
       }
   }
 
-  /// Cancels pending hold timers and lifts any active live touch so a brief
-  /// `.inactive` transition or view teardown never leaves a finger stuck down.
-  private func cancelActiveTouchState() {
-    tracker.cancelTasks()
-    tracker.resetHold()
-    holdLocation = nil
-    holdProgress = 0
-    if let held = tracker.gesture, held.isLive {
-      model.touch(.end, at: held.last)
-    }
-    tracker.gesture = nil
-    tracker.gestureIgnored = false
-  }
-
   /// The hinge angle the phone in the hand asks for, or nil on a phone that
   /// does not fold.
   private var foldAngle: Double? {
-    androidFoldAngle(
-      isInnerDisplay: duo.hasFold,
-      hingeAngle: duo.hingeAngle,
-      phoneFolds: PhoneInHand.folds || duo.hasFold || duo.hingeAngle != nil
-    )
+    androidFoldAngle(isInnerDisplay: duo.hasFold, hingeAngle: duo.hingeAngle, phoneFolds: phoneFolds)
   }
 
   /// The actions read the model at each call: the claim, the device and the
@@ -467,51 +335,6 @@ struct AndroidDeviceViewer: View {
     return "\(laneId)|\(model.status?.device?.avdName ?? "")"
   }
 
-  private func showControls(_ shown: Bool) {
-    if presentation.isPane {
-      setPaneControlsOpen(shown)
-      return
-    }
-    withAnimation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.86)) {
-      fullScreenControlsShown = shown
-    }
-  }
-
-  private func setPaneControlsOpen(_ open: Bool) {
-    if !secondary, let stageSessionId, stageSessionId == LiveStage.shared.session?.id {
-      LiveStage.shared.setPaneControlsOpen(open)
-    }
-    withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.84)) {
-      paneControlsOpen = open
-    }
-  }
-
-  private func reportStageDeviceState() {
-    guard !secondary, let stageSessionId else { return }
-    LiveStage.shared.reportActiveDeviceState(
-      session: stageSessionId,
-      controlling: controlling,
-      needsAttention: hasAttentionBadge
-    )
-  }
-
-  private func expandToFullScreen() {
-    withAnimation(DuoWorkMetrics.paneMotion(reduceMotion: reduceMotion)) {
-      LiveStage.shared.setPlacement(.fullScreen, for: stageContext)
-    }
-  }
-
-  private func handleHideOrCollapse(layout: DeviceControlLayout) {
-    if layout.placement == .controlCenter, canDock, !comparing {
-      let target = stageContext.defaultArrangement == .fullScreen ? .beside : stageContext.defaultArrangement
-      withAnimation(DuoWorkMetrics.paneMotion(reduceMotion: reduceMotion)) {
-        LiveStage.shared.setPlacement(target, for: stageContext)
-      }
-      return
-    }
-    showControls(false)
-  }
-
   /// The screen stays awake while the emulator has it: full screen, or while
   /// controlling.
   private func updateIdleTimer() {
@@ -527,23 +350,23 @@ struct AndroidDeviceViewer: View {
     #if DEBUG
     if preview != nil { return true }
     #endif
-    return model.health.sawFrame && !model.deviceOff
+    return model.hasRenderedPicture
   }
 
   /// The whole view takes the finger (a tap beside the picture counts as one
-  /// on it); the picture is fitted flush inside `layout.stage` with zero crop.
-  private func stageView(size: CGSize, layout: DeviceControlLayout) -> some View {
-    let turn = rotation
+  /// on it); the picture fills `stageRect` edge-to-edge with zero crop.
+  private func stageView(size: CGSize, stageRect: CGRect) -> some View {
     let rect = hasRenderedPicture ? AppleDeviceTouchMapping.pictureRect(
-      container: layout.stage.size,
+      container: stageRect.size,
       content: model.contentPixelSize,
-      rotation: turn
-    )?.offsetBy(dx: layout.stage.minX, dy: layout.stage.minY) : nil
+      rotation: .upright
+    )?.offsetBy(dx: stageRect.minX, dy: stageRect.minY) : nil
     return ZStack(alignment: .topLeading) {
       if let rect {
-        picture(in: rect, rotation: turn, corners: layout.corners(for: rect.size, in: presentation))
+        let corners = presentation.cornerRadius(for: rect.size)
+        picture(in: rect, corners: corners)
         if controlling, presentation.isPane {
-          RoundedRectangle(cornerRadius: layout.corners(for: rect.size, in: presentation), style: .continuous)
+          RoundedRectangle(cornerRadius: corners, style: .continuous)
             .strokeBorder(ADEColor.warning.opacity(0.85), lineWidth: 2)
             .frame(width: rect.width, height: rect.height)
             .position(x: rect.midX, y: rect.midY)
@@ -567,31 +390,44 @@ struct AndroidDeviceViewer: View {
     }
     .frame(width: size.width, height: size.height)
     .contentShape(Rectangle())
-    .gesture(stageGesture(picture: rect, rotation: turn))
+    .gesture(watchingGesture, isEnabled: !controlling)
+    .overlay {
+      if controlling, let rect {
+        let size = model.contentPixelSize
+        DeviceTouchSurface(
+          model: model,
+          rect: rect,
+          rotation: .upright,
+          // A fold or a turn makes the same place another one.
+          panel: "\(Int(size.width))x\(Int(size.height))",
+          mark: { stageTouch.addTouchMark(at: $0) }
+        )
+      }
+    }
     .accessibilityElement()
     .accessibilityLabel(
       controlling
         ? "The Android emulator's screen. Your touches drive it."
         : "The Android emulator's screen. View only."
     )
-    .accessibilityHint(controlling ? "" : (controlsShown ? "Double-tap to hide the controls." : "Double-tap to show the controls."))
+    .accessibilityHint(controlling ? "" : (menuOpen ? "Double-tap to close stream controls." : "Double-tap to open stream controls."))
     .accessibilityAddTraits(controlling ? .allowsDirectInteraction : .isButton)
-    .accessibilityAction { if !controlling { showControls(!controlsShown) } }
+    .accessibilityAction { if !controlling { menuOpen.toggle() } }
     .accessibilityAction(named: "Take over") { takeOver() }
   }
 
-  /// The layer, laid out at the picture's own (unturned) size and turned
-  /// about its centre.
-  private func picture(in rect: CGRect, rotation: AppleDisplayRotation, corners: CGFloat) -> some View {
-    let size = rotation.isSideways ? CGSize(width: rect.height, height: rect.width) : rect.size
-    return pictureContent
-      .frame(width: size.width, height: size.height)
+  /// Android video arrives upright, so the layer sits directly inside `rect`.
+  private func picture(in rect: CGRect, corners: CGFloat) -> some View {
+    pictureContent
+      .frame(width: rect.width, height: rect.height)
       .clipShape(RoundedRectangle(cornerRadius: corners, style: .continuous))
-      .rotationEffect(.degrees(rotation.degrees))
       .position(x: rect.midX, y: rect.midY)
-      .opacity(model.health.phase == .streaming ? 1 : 0.4)
+      .opacity(model.health.phase == .streaming || waitsForNewPicture ? 1 : 0.45)
       .allowsHitTesting(false)
   }
+
+  /// The last picture is up while a new dial is on its way.
+  private var waitsForNewPicture: Bool { hasRenderedPicture && model.health.isDialing }
 
   @ViewBuilder
   private var pictureContent: some View {
@@ -608,61 +444,23 @@ struct AndroidDeviceViewer: View {
     #endif
   }
 
-  private func stageGesture(picture rect: CGRect?, rotation: AppleDisplayRotation) -> some Gesture {
+  /// While watching: a tap opens the menu, a hold takes control.
+  private var watchingGesture: some Gesture {
     DragGesture(minimumDistance: 0, coordinateSpace: .local)
       .onChanged { value in
-        guard !tracker.holdFired else { return }
-        guard model.mode == .controlling else {
-          stageTouch.watchingChanged(value)
-          return
-        }
-        guard let rect, !tracker.gestureIgnored else { return }
-        if tracker.gesture == nil {
-          guard rect.contains(value.startLocation),
-                let start = model.devicePoint(for: value.startLocation, in: rect, rotation: rotation)
-          else {
-            tracker.gestureIgnored = true
-            return
-          }
-          var next = AppleDeviceGesture(start: start, at: Date())
-          next.isLive = true
-          tracker.gesture = next
-          stageTouch.addTouchMark(at: value.startLocation)
-          model.touch(.begin, at: start)
-        }
-        if let point = model.devicePoint(for: value.location, in: rect, rotation: rotation),
-           point != tracker.gesture?.last {
-          tracker.gesture?.move(to: point)
-          model.touch(.move, at: point)
-        }
+        if !tracker.holdFired { stageTouch.watchingChanged(value) }
       }
       .onEnded { value in
-        defer {
-          tracker.gesture = nil
-          tracker.gestureIgnored = false
-        }
-        if stageTouch.liftAfterHold() { return }
-        guard model.mode == .controlling else {
-          stageTouch.watchingEnded(value)
-          return
-        }
-        guard let started = tracker.gesture else { return }
-        let end = rect.flatMap { model.devicePoint(for: value.location, in: $0, rotation: rotation) }
-        model.touch(.end, at: end ?? started.last)
+        if !stageTouch.liftAfterHold() { stageTouch.watchingEnded(value) }
       }
   }
 
   // MARK: - Overlays & Placeholders
 
   /// Speed readout when asked for, phone-shaped Off/Booting/Error placeholder,
-  /// and compact passing hints (moved out of the picture in Control Center and
-  /// open pane popovers).
-  private func overlays(layout: DeviceControlLayout, insets: EdgeInsets) -> some View {
-    let margins = layout.insetsPicture ? EdgeInsets() : insets
+  /// and compact passing hints.
+  private func overlays(stageRect: CGRect, insets: EdgeInsets) -> some View {
     let showsPlaceholder = model.deviceOff || model.starting || (!hasRenderedPicture && model.overlayMessage != nil)
-    let showsHintOnStage = hint != nil
-      && layout.placement != .controlCenter
-      && !(presentation.isPane && paneControlsOpen)
     return ZStack {
       if showsPlaceholder {
         stagePlaceholder
@@ -670,22 +468,26 @@ struct AndroidDeviceViewer: View {
       VStack(spacing: 0) {
         if showsSpeed, hasRenderedPicture {
           LiveStageSpeedOverlay(store: model.speedStore)
-            .padding(.top, margins.top + 10)
+            .padding(.top, insets.top + 10)
             .transition(.opacity)
         }
         Spacer(minLength: 0)
-        if !showsPlaceholder, let message = model.overlayMessage {
-          statusOverlay(message)
+        if !showsPlaceholder {
+          if waitsForNewPicture {
+            LiveHeldPictureTag()
+          } else if let message = model.overlayMessage {
+            statusOverlay(message)
+          }
         }
         Spacer(minLength: 0)
-        if showsHintOnStage, let hint {
+        if !menuOpen, let hint {
           LiveStageHintChip(text: hint)
-            .padding(.bottom, max(margins.bottom, 10) + 8)
+            .padding(.bottom, max(insets.bottom, 10) + 12)
         }
       }
     }
-    .frame(width: layout.stage.width, height: layout.stage.height)
-    .position(x: layout.stage.midX, y: layout.stage.midY)
+    .frame(width: stageRect.width, height: stageRect.height)
+    .position(x: stageRect.midX, y: stageRect.midY)
     .allowsHitTesting(showsPlaceholder || (model.overlayMessage != nil && model.health.offersReconnect))
   }
 
@@ -759,180 +561,145 @@ struct AndroidDeviceViewer: View {
     }
   }
 
-  // MARK: - Controls
+  // MARK: - Unified Floating Orb Menu
 
-  private var statusSubtitle: String? {
-    if deviceBusyBooting { return "Starting…" }
-    if model.deviceOff { return "Off" }
-    if actions.isRunning(.build) { return "Building…" }
-    if controlling { return "Controlling" }
-    if let owner = androidDeviceOwnerLabel(androidDeviceForeignOwner(model.status?.owner, viewerChatSessionId: chatSessionId)) {
-      return "Used by \(owner)"
-    }
-    return "Android"
-  }
-
-  private var controlCenterMeta: DeviceControlCenterMeta {
-    DeviceControlCenterMeta(
-      title: deviceName,
-      subtitle: statusSubtitle,
-      hostLabel: model.machineName ?? "Computer",
-      speedStore: model.speedStore,
-      isStreaming: model.health.phase == .streaming,
-      isBuilding: actions.isRunning(.build),
-      isControlling: controlling,
-      isOff: model.deviceOff,
-      isBooting: deviceBusyBooting,
-      canCollapseToPane: canDock && !comparing,
-      hasBadge: hasAttentionBadge,
-      statusHint: hint,
-      typePlaceholder: "Type on the emulator…",
-      onType: { model.type($0) }
+  private var orbStatusTone: LiveStageOrbStatusTone {
+    LiveStageDeviceOrbBuilder.statusTone(
+      deviceOff: model.deviceOff,
+      starting: deviceBusyBooting,
+      hasAttention: hasAttentionBadge,
+      controlling: controlling,
+      streaming: model.health.phase == .streaming
     )
   }
 
-  /// Primary CTA in header/bar/popover: Start when off, Reconnect when dropped,
-  /// Take over / Return to agent when live.
-  private var leadItem: DeviceControlItem {
-    if deviceBusyBooting {
-      return DeviceControlItem(
-        id: "lead", title: "Starting…", symbol: "power",
-        busy: true, showsTitle: true,
-        identifier: "AndroidViewer.Start",
-        action: {}
-      )
-    }
-    if model.deviceOff {
-      let state = androidDeviceState(model.status)
-      let canStart = model.canStart && model.status?.device != nil && model.status?.unavailable == nil && state != "stopping"
-      let startsAnyway = canStart && model.lowMemorySentence != nil
-      let reason = model.status?.unavailable
-        ?? (model.status?.device == nil ? "No emulator in this lane." : (state == "stopping" ? "\(deviceName) is stopping." : "Start the emulator on your computer."))
-      return DeviceControlItem(
-        id: "lead", title: canStart ? (startsAnyway ? "Start anyway" : "Start") : "Device off",
-        symbol: canStart ? "play.fill" : "power",
-        dimmed: !canStart, showsTitle: true,
-        hint: canStart ? "Boots the emulator and opens its screen." : reason,
-        identifier: "AndroidViewer.Start",
-        action: {
-          if canStart {
-            Task { await model.startDevice(force: startsAnyway) }
-          } else {
-            stageTouch.flashHint(reason, haptic: .warning)
-          }
-        }
-      )
-    }
-    if model.health.offersReconnect {
-      return DeviceControlItem(
-        id: "lead", title: "Reconnect", symbol: "arrow.clockwise",
-        showsTitle: true,
-        hint: "Reconnects to the emulator stream.",
-        identifier: "AndroidViewer.Reconnect",
-        action: { Task { await model.reconnect() } }
-      )
-    }
-    if controlling {
-      let heldByAgent = hold.isHeld
-      return DeviceControlItem(
-        id: "lead",
-        title: heldByAgent ? "Return to agent" : "Stop control",
-        symbol: heldByAgent ? "arrow.uturn.backward" : "hand.raised.slash",
-        tint: ADEColor.warning,
-        isControlling: true,
-        hint: "Your touches stop going to the emulator.",
-        identifier: "AndroidViewer.StopControl",
-        action: returnToAgent
-      )
-    }
-    let blocker = model.controlBlocker
-    let waiting = hold.isWaiting
-    return DeviceControlItem(
-      id: "lead", title: "Take over",
-      symbol: waiting ? "hand.wave.fill" : "hand.point.up.left",
-      tint: waiting ? ADEColor.warning : .white,
-      dimmed: blocker != nil && !waiting,
-      showsTitle: true,
-      hint: (waiting ? hold.reason : blocker) ?? "Your touches go to the emulator.",
-      identifier: "AndroidViewer.TakeControl",
-      action: takeOver
+  private var orbSubtitle: String {
+    LiveStageDeviceOrbBuilder.subtitle(
+      starting: deviceBusyBooting,
+      deviceOff: model.deviceOff,
+      building: actions.isRunning(.build),
+      controlling: controlling,
+      agentWaiting: hold.isWaiting,
+      foreignOwner: androidDeviceOwnerLabel(androidDeviceForeignOwner(model.status?.owner, viewerChatSessionId: chatSessionId)),
+      machineName: model.machineName
     )
   }
 
-  private var controlItems: [DeviceControlItem] {
-    var items = [leadItem]
+  private var orbHero: LiveStageOrbHero {
+    let state = androidDeviceState(model.status)
+    let canStart = model.canStart && model.status?.device != nil && model.status?.unavailable == nil && state != "stopping"
+    let startsAnyway = canStart && model.lowMemorySentence != nil
+    let offReason = model.status?.unavailable
+      ?? (model.status?.device == nil ? "No emulator in this lane." : (state == "stopping" ? "\(deviceName) is stopping." : "Start the emulator on your computer."))
+    return LiveStageDeviceOrbBuilder.hero(
+      deviceNoun: "emulator",
+      idPrefix: "AndroidViewer",
+      starting: deviceBusyBooting,
+      deviceOff: model.deviceOff,
+      canStart: canStart,
+      startTitle: startsAnyway ? "Start anyway" : "Start emulator",
+      offReason: offReason,
+      offersReconnect: model.health.offersReconnect,
+      controlling: controlling,
+      heldByAgent: hold.isHeld,
+      agentWaiting: hold.isWaiting,
+      holdReason: hold.reason,
+      controlBlocker: model.controlBlocker,
+      onStart: { Task { await model.startDevice(force: startsAnyway) } },
+      onReconnect: { Task { await model.reconnect() } },
+      onStopControl: returnToAgent,
+      onTakeOver: takeOver
+    )
+  }
+
+  private var orbTiles: [LiveStageOrbTile] {
     let unavailable = model.deviceOff || deviceBusyBooting
     if controlling, !unavailable {
-      items += [
-        DeviceControlItem(id: "back", title: "Back", symbol: "chevron.backward", priority: 2, group: .navigation) { model.press(.back) },
-        DeviceControlItem(id: "home", title: "Home", symbol: "circle", priority: 1, group: .navigation) { model.press(.home) },
-        DeviceControlItem(id: "recents", title: "Recents", symbol: "square.on.square", priority: 4, group: .navigation) { model.press(.recents) },
-        DeviceControlItem(id: "keyboard", title: "Keyboard", symbol: "keyboard", priority: 3, group: .navigation) {
+      return [
+        LiveStageOrbTile(id: "back", title: "Back", systemImage: "chevron.backward", dismissesMenu: false) { model.press(.back) },
+        LiveStageOrbTile(id: "home", title: "Home", systemImage: "circle") { model.press(.home) },
+        LiveStageOrbTile(id: "recents", title: "Recents", systemImage: "square.on.square") { model.press(.recents) },
+        LiveStageOrbTile(id: "keyboard", title: "Keyboard", systemImage: "keyboard", isOn: showsKeyboard) {
           showsKeyboard = true
           keyboardFocused = true
         },
       ]
     }
-    items += [
-      action("rotate", "Rotate", "rectangle.landscape.rotate", busy: actions.isRunning(.rotate), extraDisabled: unavailable, priority: 5, group: .device) {
-        actions.rotate(pictureIsWide: model.contentPixelSize.width > model.contentPixelSize.height)
-      },
-      action("build", "Build", "hammer", busy: actions.isRunning(.build), extraDisabled: deviceBusyBooting, priority: 2, inBar: !controlling, group: .device, hint: "Builds the lane's app and opens it.") {
-        actions.buildAndRun()
-      },
-      action("relaunch", "Relaunch", "arrow.clockwise", busy: actions.isRunning(.relaunch), extraDisabled: unavailable, priority: 3, inBar: !controlling, group: .device, hint: "Closes the app in front and opens it again.") {
-        actions.relaunch()
-      },
-    ]
-    let inspectReason = inspectBlocker
-    items.append(DeviceControlItem(
-      id: "inspect", title: "Inspect", symbol: "viewfinder",
-      dimmed: inspectReason != nil, priority: 4, inBar: !controlling, group: .inspect,
-      hint: inspectReason ?? "Freezes the picture so you can pick an element and add it to the chat",
-      identifier: "AndroidViewer.Inspect"
-    ) {
-      if canInspect {
-        beginInspect()
-      } else {
-        stageTouch.flashHint(inspectReason ?? "Inspect needs the live picture.", haptic: .warning)
-      }
-    })
-    items.append(action("log", "App log", "text.alignleft", extraDisabled: unavailable, priority: 6, inBar: false, group: .inspect) { showsLog = true })
-    return items
+    let blocked = model.actionBlocker ?? (unavailable ? "\(deviceName) is off." : nil)
+    let rotateTile = LiveStageDeviceOrbBuilder.rotateTile(
+      deviceNoun: "emulator",
+      busy: actions.isRunning(.rotate),
+      blocked: blocked,
+      onBlocked: { stageTouch.flashHint($0, haptic: .warning) },
+      onRotate: { actions.rotate(pictureIsWide: model.contentPixelSize.width > model.contentPixelSize.height) }
+    )
+    return LiveStageDeviceOrbBuilder.watchingTiles(
+      deviceNoun: "emulator",
+      idPrefix: "AndroidViewer",
+      canInspect: canInspect,
+      inspectBlocker: inspectBlocker,
+      rotateTile: rotateTile,
+      logBlocked: blocked,
+      onBlocked: { stageTouch.flashHint($0, haptic: .warning) },
+      onInspect: beginInspect,
+      onShowLog: { showsLog = true }
+    )
   }
 
-  /// An action on the device that needs no control, only the right to drive
-  /// it. When that is missing, the tap says why.
-  private func action(
-    _ id: String, _ title: String, _ symbol: String,
-    busy: Bool = false, extraDisabled: Bool = false, priority: Int, inBar: Bool = true,
-    group: DeviceControlGroup = .device, hint: String = "",
-    run: @escaping () -> Void
-  ) -> DeviceControlItem {
-    let blocker = model.actionBlocker ?? (extraDisabled ? "\(deviceName) is off." : nil)
-    return DeviceControlItem(
-      id: id, title: title, symbol: symbol,
-      dimmed: blocker != nil, busy: busy, priority: priority, inBar: inBar, group: group, hint: blocker ?? hint
+  private var foldPoseDetail: String {
+    if controlling, presentation.isFullScreen, foldAngle != nil {
+      return "Follows this phone"
+    }
+    if hingeIs(.closed) { return "Closed" }
+    if hingeIs(.half) { return "Half open" }
+    return "Open"
+  }
+
+  private var orbMenuPanel: some View {
+    LiveStageOrbMenu(
+      title: deviceName,
+      subtitle: orbSubtitle,
+      statusTone: orbStatusTone,
+      recording: isRecording,
+      speedStore: model.speedStore,
+      isStreaming: controlling && model.health.phase == .streaming,
+      hero: orbHero,
+      statusHint: hint,
+      placementContext: stageContext,
+      tiles: orbTiles,
+      hasMoreBadge: hasAttentionBadge,
+      closeID: "AndroidViewer.Close",
+      onDismiss: { menuOpen = false },
+      onClose: close
     ) {
-      if let blocker { stageTouch.flashHint(blocker, haptic: .warning) } else { run() }
+      if controlling, model.deviceFolds {
+        ADEMenu {
+          choice("Open", on: hingeIs(.open)) { model.setHinge(.open) }
+          choice("Half open", on: hingeIs(.half)) { model.setHinge(.half) }
+          choice("Closed", on: hingeIs(.closed)) { model.setHinge(.closed) }
+        } label: {
+          LiveStageOrbRowLabel(title: "Fold pose", systemImage: "book", detail: foldPoseDetail)
+        }
+        .menuOrder(.fixed)
+      }
+      if !comparing {
+        LiveStageSourceSwitcherRow(
+          kind: .android,
+          sessionId: chatSessionId,
+          laneId: laneId,
+          currentLabel: model.machineName,
+          isAgentActive: model.status?.owner != nil,
+          orbStyle: true,
+          onMenuDismiss: { menuOpen = false }
+        )
+      }
+    } more: {
+      moreMenu
     }
   }
 
   private func takeOver() {
-    let hold = hold
-    guard hold.isWaiting else {
-      stageTouch.takeControl()
-      return
-    }
-    // The agent waits for this: its claim ends first, then control can begin.
-    Task {
-      guard await hold.takeOver() else {
-        stageTouch.flashHint(holds.lastError ?? "The agent still has the emulator. Try again.", haptic: .warning)
-        return
-      }
-      await model.refreshStatus()
-      stageTouch.takeControl()
-    }
+    stageTouch.takeOver(hold, noun: "emulator") { await model.refreshStatus() }
   }
 
   private func returnToAgent() {
@@ -940,21 +707,58 @@ struct AndroidDeviceViewer: View {
     hold.handBack()
   }
 
-  /// Everything that is not one tap away: who has the emulator, its
-  /// settings, how the picture is shown, and Close.
+  /// Secondary actions tucked cleanly inside iOS's native stacked `More` menu.
   @ViewBuilder
   private var moreMenu: some View {
     let blocked = model.actionBlocker != nil || model.deviceOff || deviceBusyBooting
-    Section(menuTitle) {
-      if let line = model.actionBlocker ?? androidDeviceOwnerLabel(model.status?.owner).map({ "Used by \($0)" }) {
-        Text(line)
+    Section("App") {
+      Button("Build & run", systemImage: "hammer") {
+        menuOpen = false
+        actions.buildAndRun()
       }
+      .disabled(model.actionBlocker != nil || deviceBusyBooting || actions.appIsBusy)
+      Button("Relaunch app", systemImage: "arrow.clockwise") {
+        menuOpen = false
+        actions.relaunch()
+      }
+      .disabled(blocked || actions.appIsBusy)
+      if controlling {
+        Button("Rotate", systemImage: "rectangle.landscape.rotate") {
+          actions.rotate(pictureIsWide: model.contentPixelSize.width > model.contentPixelSize.height)
+        }
+        .disabled(blocked || actions.isRunning(.rotate))
+        if canInspect {
+          Button("Inspect", systemImage: "viewfinder") {
+            menuOpen = false
+            beginInspect()
+          }
+        }
+        Button("App log", systemImage: "text.alignleft") {
+          menuOpen = false
+          showsLog = true
+        }
+        .disabled(blocked)
+      }
+    }
+    Section(menuTitle) {
       if let crash = model.status?.appCrash, crash.id != nil {
         Text(crashLine(crash))
       }
       if !controlling, hold.isHeld {
-        Button("Return to agent", systemImage: "arrow.uturn.backward", action: returnToAgent)
-          .accessibilityIdentifier("LiveStage.HoldReturnToAgent")
+        Button("Return to agent", systemImage: "arrow.uturn.backward") {
+          menuOpen = false
+          returnToAgent()
+        }
+        .accessibilityIdentifier("LiveStage.HoldReturnToAgent")
+      }
+      if controlling {
+        ADEMenu {
+          Button("Power", systemImage: "power") { model.press(.power) }
+          Button("Volume up", systemImage: "speaker.wave.2") { model.press(.volumeUp) }
+          Button("Volume down", systemImage: "speaker.wave.1") { model.press(.volumeDown) }
+        } label: {
+          Label("Hardware buttons", systemImage: "smartphone")
+        }
       }
       ADEMenu {
         choice("Light", on: actions.appearance == "light") { actions.setAppearance("light") }
@@ -963,63 +767,35 @@ struct AndroidDeviceViewer: View {
         Label("Appearance", systemImage: "circle.lefthalf.filled")
       }
       .disabled(blocked)
-      if controlling, model.deviceFolds {
-        ADEMenu {
-          choice("Open", on: hingeIs(.open)) { model.setHinge(.open) }
-          choice("Half open", on: hingeIs(.half)) { model.setHinge(.half) }
-          choice("Closed", on: hingeIs(.closed)) { model.setHinge(.closed) }
-        } label: {
-          Label("Fold", systemImage: "book")
-        }
-      }
-      if controlling {
-        ADEMenu {
-          // Back, Home and Recents have their own controls.
-          Button("Power", systemImage: "power") { model.press(.power) }
-          Button("Volume up", systemImage: "speaker.wave.2") { model.press(.volumeUp) }
-          Button("Volume down", systemImage: "speaker.wave.1") { model.press(.volumeDown) }
-        } label: {
-          Label("Hardware buttons", systemImage: "smartphone")
-        }
-      }
       if syncService.supportsDeviceRecording(.android, laneId: laneId) {
         let recording = isRecording
         Button(recording ? "Stop recording" : "Record screen", systemImage: recording ? "stop.circle" : "record.circle") {
+          menuOpen = false
           actions.setRecording(!recording)
         }
         .disabled(blocked || actions.isRunning(.recording))
       }
     }
     Section {
-      choice("Turn picture", systemImage: "rotate.right", on: rotation != .upright) {
-        withAnimation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.82)) { turns.toggle(turnKey) }
-      }
       choice("Stream speed", systemImage: "speedometer", on: showsSpeed) { showsSpeed.toggle() }
       if let compare, syncService.supportsAppleDeviceStream(laneId: laneId) {
-        Button("Compare with iOS", systemImage: "rectangle.split.2x1") { compare() }
-      }
-      if !comparing {
-        LiveStageSourceSwitcherRow(
-          kind: .android,
-          sessionId: chatSessionId,
-          laneId: laneId,
-          currentLabel: model.machineName,
-          isAgentActive: model.status?.owner != nil
-        )
-        if stageClose != nil, stageContext.choices.count > 1 {
-          LiveStagePlacementMenu(context: stageContext) {}
+        Button("Compare with iOS", systemImage: "rectangle.split.2x1") {
+          menuOpen = false
+          compare()
         }
       }
-    }
-    Section {
       if model.deviceOff, model.canStart, !deviceBusyBooting {
         let startsAnyway = model.lowMemorySentence != nil
         Button(startsAnyway ? "Start anyway" : "Start emulator", systemImage: "play.fill") {
+          menuOpen = false
           Task { await model.startDevice(force: startsAnyway) }
         }
       }
       if model.health.offersReconnect {
-        Button("Reconnect", systemImage: "arrow.clockwise") { Task { await model.reconnect() } }
+        Button("Reconnect", systemImage: "arrow.clockwise") {
+          menuOpen = false
+          Task { await model.reconnect() }
+        }
       }
     }
   }
@@ -1126,7 +902,6 @@ struct AndroidDeviceViewerPreview {
     status: AndroidDeviceStatus(
       laneId: "lane-preview",
       unavailable: nil,
-      sdkFound: true,
       device: AndroidDeviceStatusDevice(
         avdName: "Pixel_9_API_36",
         origin: "created",

@@ -29,10 +29,11 @@ import path from "node:path";
 import {
   AGENT_LEDGER_COMMAND_MAX,
   AGENT_LEDGER_MAX_BATCH,
-  AGENT_LEDGER_MAX_ENTRIES_PER_SESSION,
+  AGENT_LEDGER_MAX_NEW_PER_SESSION_DAY,
   AGENT_LEDGER_META_MAX,
   AGENT_LEDGER_SENTIMENT_MAX,
   AGENT_LEDGER_SESSION_ID_PATTERN,
+  AGENT_LEDGER_SESSION_WINDOW_MS,
   AGENT_LEDGER_SUMMARY_MAX,
   AGENT_LEDGER_SURFACE_MAX,
   AGENT_LEDGER_WISH_MAX,
@@ -561,12 +562,14 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
     const compositeKey = `${sessionId}\0${key}`;
     const existing = state.entries[compositeKey];
     if (!existing) {
-      const sessionCount = Object.values(state.entries).filter((entry) => entry.sessionId === sessionId).length;
-      if (sessionCount >= AGENT_LEDGER_MAX_ENTRIES_PER_SESSION) {
+      const since = now() - AGENT_LEDGER_SESSION_WINDOW_MS;
+      const addedToday = Object.values(state.entries)
+        .filter((entry) => entry.sessionId === sessionId && entry.firstSeenAt > since).length;
+      if (addedToday >= AGENT_LEDGER_MAX_NEW_PER_SESSION_DAY) {
         return {
           ok: false,
           code: "session_cap",
-          message: `This chat already has ${AGENT_LEDGER_MAX_ENTRIES_PER_SESSION} ledger entries. Update an existing --key instead.`,
+          message: `This chat already added ${AGENT_LEDGER_MAX_NEW_PER_SESSION_DAY} ledger entries in the last 24 hours. Update an existing --key instead.`,
         };
       }
     }

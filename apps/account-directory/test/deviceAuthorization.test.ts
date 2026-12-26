@@ -98,7 +98,7 @@ describe("device authorization bridge", () => {
     );
     expect(callback.status).toBe(200);
     const callbackBody = await callback.text();
-    expect(callbackBody).toMatch(/You(?:'|&#39;)re signed in/);
+    expect(callbackBody).toMatch(/<title>Almost signed in/);
     expect(callbackBody).toContain("Go back to DAEX.");
 
     const wrongSecret = await handleRequest(
@@ -253,7 +253,7 @@ describe("device authorization bridge", () => {
         { now: () => now },
       );
       expect(receivers).toHaveLength(1);
-      expect(await callback.text()).toMatch(/You(?:'|&#39;)re signed in/);
+      expect(await callback.text()).toMatch(/<title>Almost signed in/);
       expect(env.DB.deviceRows[0]?.status).toBe("approved");
     } finally {
       vi.unstubAllGlobals();
@@ -278,7 +278,7 @@ describe("device authorization bridge", () => {
     );
     const state = (await signInUrlFrom(approval)).searchParams.get("state")!;
     const callbackUrl = `https://directory.test/device/callback?code=one-time-code&state=${encodeURIComponent(state)}`;
-    env.DB.synchronizeOAuthStateReads(2);
+    void env.DB.holdReads(/from device_authorizations\s+where oauth_state_hash/, 2);
 
     let resolveSuccessfulExchange: ((response: Response) => void) | null = null;
     const successfulExchange = new Promise<Response>((resolve) => {
@@ -461,7 +461,7 @@ describe("device authorization bridge", () => {
     expect(env.DB.deviceRows[3]?.machine_name).toBe("Mac orp kooBcaM");
 
     // A code that can no longer be confirmed shows no client-chosen name.
-    env.DB.deviceRows[0]!.status = "consumed";
+    env.DB.write("update device_authorizations set status = 'consumed' where device_code = ?", device.device_code);
     const deadPreview = await handleRequest(new Request(String(device.verification_uri_complete)), env, { now: () => now });
     const deadHtml = await deadPreview.text();
     expect(deadHtml).not.toContain("A computer named");
@@ -624,13 +624,11 @@ describe("device authorization bridge", () => {
       env,
       { now: () => startedAt },
     );
-    Object.assign(env.DB.deviceRows[0]!, {
-      status: "approved",
-      code_verifier: "temporary-pkce-verifier",
-      oauth_state_hash: "temporary-state-hash",
-      access_token: "abandoned-access-token",
-      refresh_token: "abandoned-refresh-token",
-    });
+    env.DB.write(`
+      update device_authorizations
+      set status = 'approved', code_verifier = 'temporary-pkce-verifier', oauth_state_hash = 'temporary-state-hash',
+          access_token = 'abandoned-access-token', refresh_token = 'abandoned-refresh-token'
+    `);
     vi.spyOn(Date, "now").mockReturnValue(startedAt + 601_000);
     let cleanup: Promise<unknown> | undefined;
 
@@ -707,7 +705,8 @@ describe("device authorization bridge", () => {
   it("atomically admits at most ten concurrent device-code issuances per client", async () => {
     const env = makeEnv();
     let now = Date.parse("2026-07-14T12:00:00.000Z");
-    env.DB.synchronizeRateLimitReads(25);
+    // The limit is one atomic upsert today. If it becomes a read and then a write, this makes all 25 read first.
+    void env.DB.holdReads(/from device_approval_rate_limits/, 25);
     const responses = await Promise.all(Array.from({ length: 25 }, () => handleRequest(
       new Request("https://directory.test/device/code", {
         method: "POST",

@@ -39,10 +39,10 @@ export const LANE_SETUP_PLATFORM_FIELDS: readonly LaneSetupPlatformField[] = [
  */
 const MACOS_ONLY_TOOL = /(^|[\s;&|(`$"'])(cp\s+-[a-zA-Z]*c[a-zA-Z]*\b|clonefile\b|xcode-select\b|xcrun\b|ditto\b|defaults\s+(read|write)\b|launchctl\b|pbcopy\b|pbpaste\b)/;
 
-/** The first macOS-only tool a command list calls, or null. */
-function macosOnlyToolIn(commands: readonly string[]): string | null {
-  for (const command of commands) {
-    const match = MACOS_ONLY_TOOL.exec(command);
+/** The first macOS-only tool a command list calls, or null. An old template can hold any form here: only text is a command. */
+function macosOnlyToolIn(commands: unknown): string | null {
+  for (const command of [commands].flat()) {
+    const match = typeof command === "string" ? MACOS_ONLY_TOOL.exec(command) : null;
     if (match) return match[2]!.trim();
   }
   return null;
@@ -58,13 +58,12 @@ export function macosOnlyToolOnLinux(cfg: LaneSetupScriptConfig): string | null 
   if (Array.isArray(cfg.steps) && cfg.steps.length > 0) {
     for (const step of cfg.steps) {
       if (!step || step.linuxCommands) continue;
-      const tool = macosOnlyToolIn((step.unixCommands ?? step.commands ?? []).map((command) => command.trim()).filter(Boolean));
+      const tool = macosOnlyToolIn(step.unixCommands ?? step.commands);
       if (tool) return tool;
     }
     return null;
   }
   // Any list of its own (even an empty one) is what Linux runs, as in `setupScriptConfig.ts`.
   if (cfg.linuxCommands) return null;
-  const commands = cfg.unixCommands ?? cfg.commands ?? [];
-  return macosOnlyToolIn(commands.map((command) => command.trim()).filter((command) => command.length > 0));
+  return macosOnlyToolIn(cfg.unixCommands ?? cfg.commands);
 }

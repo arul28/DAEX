@@ -1,13 +1,14 @@
 import fs from "node:fs";
 import { spawn } from "node:child_process";
+import { CLOUD_MEMORY_HEADROOM_FILES, CLOUD_MEMORY_HEADROOM_SH } from "../adeCloud/cloudMemoryHeadroom";
 
 /**
  * Stops a lane setup command on an ADE Cloud computer before it takes the
  * computer's last memory.
  *
- * A cloud computer has no swap, and when its memory runs out the provider
- * restarts the whole computer, brain included; the setup then runs again and
- * fills it again. `npm ci` from a warm cache does exactly that on a 4 GB
+ * When a standard computer's memory runs out the provider restarts the whole
+ * computer, brain included; the setup then runs again and fills it again (it
+ * has no swap; a full computer's zram counts, `cloudMemoryHeadroom.ts`). `npm ci` from a warm cache does exactly that on a 4 GB
  * computer (it holds the unpacked packages in memory, 3.6 GB+ for ADE's own
  * desktop app, where a Mac peaks at 0.7 GB). The guard is a separate `sh`
  * process, not a brain timer: the brain's event loop lags seconds while a
@@ -26,16 +27,17 @@ export type SetupMemoryGuard = {
 
 const MB = 1024;
 
-/** Free memory below which setup is stopped: a tenth of the computer's memory, between 256 MB and 1 GB. */
+/** Memory left below which setup is stopped: a tenth of the computer's memory, between 256 MB and 1 GB. */
 export function setupMemoryFloorKb(totalKb: number): number {
   return Math.round(Math.min(1024 * MB, Math.max(256 * MB, totalKb / 10)));
 }
 
-// $1 the process group, $2 the floor in KB. Prints what was free, then kills the group.
+// $1 the process group, $2 the floor in KB. Prints what was left, then kills the group.
 const GUARD_SCRIPT = [
+  CLOUD_MEMORY_HEADROOM_SH,
   'pg=$1; floor=$2',
   'while kill -0 -"$pg" 2>/dev/null; do',
-  '  a=$(awk \'/^MemAvailable:/{print $2; exit}\' /proc/meminfo)',
+  `  a=$(headroom ${CLOUD_MEMORY_HEADROOM_FILES})`,
   '  if [ -n "$a" ] && [ "$a" -lt "$floor" ]; then echo "$a"; kill -KILL -"$pg" 2>/dev/null; exit 0; fi',
   '  sleep 0.5',
   'done',
@@ -52,7 +54,7 @@ function readMemTotalKb(): number | null {
 
 /**
  * Watches the process group `pgid` (a setup command spawned detached) on an
- * ADE Cloud computer; null anywhere else, where the OS has swap and a memory
+ * ADE Cloud computer; null anywhere else, where the OS has disk swap and a memory
  * spike slows the machine instead of restarting it.
  */
 export function watchSetupMemory(

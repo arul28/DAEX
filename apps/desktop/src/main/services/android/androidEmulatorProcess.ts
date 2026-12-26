@@ -124,7 +124,7 @@ export function isProcessAlive(pid: number): boolean {
  * files.
  */
 export function readAndroidDiscoveryFiles(dirs: readonly string[] = androidDiscoveryDirs()): AndroidDiscoveredEmulator[] {
-  const byPid = new Map<number, AndroidDiscoveredEmulator>();
+  const files: Array<[name: string, text: string]> = [];
   for (const dir of dirs) {
     let names: string[];
     try {
@@ -133,18 +133,39 @@ export function readAndroidDiscoveryFiles(dirs: readonly string[] = androidDisco
       continue;
     }
     for (const name of names) {
-      if (!/^pid_\d+\.ini$/u.test(name)) continue;
-      let text: string;
+      if (!DISCOVERY_FILE.test(name)) continue;
       try {
-        text = fs.readFileSync(path.join(dir, name), "utf8");
+        files.push([name, fs.readFileSync(path.join(dir, name), "utf8")]);
       } catch {
-        continue;
+        // Gone since the listing: its emulator ended.
       }
-      const found = parseAndroidDiscoveryFile(name, text);
-      if (found && !byPid.has(found.pid) && isProcessAlive(found.pid)) byPid.set(found.pid, found);
     }
   }
+  return runningEmulators(files);
+}
+
+const DISCOVERY_FILE = /^pid_\d+\.ini$/u;
+
+function runningEmulators(files: ReadonlyArray<readonly [name: string, text: string]>): AndroidDiscoveredEmulator[] {
+  const byPid = new Map<number, AndroidDiscoveredEmulator>();
+  for (const [name, text] of files) {
+    const found = parseAndroidDiscoveryFile(name, text);
+    if (found && !byPid.has(found.pid) && isProcessAlive(found.pid)) byPid.set(found.pid, found);
+  }
   return [...byPid.values()].sort((a, b) => a.consolePort - b.consolePort);
+}
+
+/** `readAndroidDiscoveryFiles` without blocking, for a status read. */
+export async function loadAndroidDiscoveryFiles(dirs: readonly string[] = androidDiscoveryDirs()): Promise<AndroidDiscoveredEmulator[]> {
+  const files: Array<[name: string, text: string]> = [];
+  for (const dir of dirs) {
+    for (const name of await fs.promises.readdir(dir).catch((): string[] => [])) {
+      if (!DISCOVERY_FILE.test(name)) continue;
+      const text = await fs.promises.readFile(path.join(dir, name), "utf8").catch(() => null);
+      if (text !== null) files.push([name, text]);
+    }
+  }
+  return runningEmulators(files);
 }
 
 /* ---------- what ADE started ---------- */

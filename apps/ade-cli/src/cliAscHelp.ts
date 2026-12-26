@@ -3,7 +3,7 @@ import { BRAND } from "../../desktop/src/shared/brand";
 /** `daex help asc`. Kept apart from `cliAsc.ts` so help loads no account store. */
 export const ASC_HELP = `  ${BRAND.NAME} App Store Connect (asc)
 
-  Runs ${BRAND.NAME}'s own copy of asc (App Store Connect CLI 7.17.0) with your
+  Runs ${BRAND.NAME}'s own copy of asc (App Store Connect CLI) with your
   account's App Store Connect key. Everything after "asc" goes to asc as is;
   its output and exit code are asc's own. The key is never printed.
 
@@ -23,6 +23,7 @@ export const ASC_HELP = `  ${BRAND.NAME} App Store Connect (asc)
     Runs on this computer only. The key reaches only the computers chosen in
     Settings › Integrations › App Store Connect; on any other, this command
     says so and does not download asc.
-    The first run on a computer downloads asc (about 50 MB).
+    The first run downloads asc (about 50 MB). If an update fails, the
+    previous copy stays available. Check the version with daex asc --version.
     asc's own help: daex asc --help, daex asc <command> --help.
 `;

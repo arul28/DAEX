@@ -1,18 +1,16 @@
-import { BRAND } from "../brand";
 /**
  * The Music feature's contract between the main process and the renderer.
  *
- * Two providers sit behind one bridge; the main process routes every call to
- * the selected one (`selectProvider`) and pushes only its state.
+ * Two providers sit behind one bridge. The state and the player's buttons are
+ * the selected one's (`selectProvider`); search, the library, the queue, ratings
+ * and the sign-in are always Apple Music's.
  * - Apple Music plays in a separate player host (WebView2 on Windows,
  *   WKWebView on macOS) that the main process starts on demand and unloads
  *   when idle. Catalog and library reads go straight from the main process to
  *   the Apple Music API, so browsing never needs the host.
- * - Spotify plays inside ADE too: its Web Playback SDK runs in the same player
- *   host on its own page, and ADE shows up in Spotify as a Connect device. It
- *   can also drive another device (the Spotify app, a phone, a speaker)
- *   through the Web API. Spotify Premium is required. Item ids are Spotify
- *   URIs (`spotify:track:…`).
+ * - Spotify is the person's own Spotify app on this computer. The main process
+ *   shows what it plays and passes Play, Pause and the like on to it. Songs are
+ *   chosen in that app.
  * See docs/features/music/README.md.
  */
 
@@ -25,8 +23,11 @@ export const MUSIC_IPC = {
   queue: "ade.music.queue",
   search: "ade.music.search",
   library: "ade.music.library",
+  home: "ade.music.home",
   recent: "ade.music.recent",
   tracks: "ade.music.tracks",
+  artist: "ade.music.artist",
+  artistShelf: "ade.music.artistShelf",
   rating: "ade.music.rating",
   setRating: "ade.music.setRating",
   charts: "ade.music.charts",
@@ -35,68 +36,31 @@ export const MUSIC_IPC = {
   showSignIn: "ade.music.showSignIn",
   cancelSignIn: "ade.music.cancelSignIn",
   selectProvider: "ade.music.selectProvider",
-  configureSpotify: "ade.music.configureSpotify",
-  devices: "ade.music.devices",
-  transfer: "ade.music.transfer",
+  openSpotify: "ade.music.openSpotify",
+  allowSpotify: "ade.music.allowSpotify",
+  spotifyIcon: "ade.music.spotifyIcon",
+  hold: "ade.music.hold",
+  setMakeWay: "ade.music.setMakeWay",
   stateEvent: "ade.music.state",
 } as const;
 
 export type MusicProvider = "apple" | "spotify";
 
-/** A Spotify Connect device, as `GET /me/player/devices` lists it. */
-export type MusicDevice = {
-  id: string;
-  name: string;
-  /** Spotify's type: "Computer", "Smartphone", "Speaker", "TV", … */
-  type: string;
-  isActive: boolean;
-  /** Spotify refuses commands to this device (some restricted devices). */
-  isRestricted: boolean;
-  /** 0..1, or null when the device does not report or allow volume. */
-  volume: number | null;
-  supportsVolume: boolean;
-};
-
-/** Spotify's own part of `MusicState` (present whenever the state carries `provider`). */
-export type MusicSpotifyState = {
-  /** A Spotify app Client ID is set (the user's own app from developer.spotify.com). */
-  configured: boolean;
-  clientId: string | null;
+/** The Spotify app on this computer, as far as DAEX can reach it. */
+export type MusicAppState = {
   /**
-   * The redirect URI to register in that Spotify app, exactly, port included.
-   * ADE's sign-in always listens on `MUSIC_SPOTIFY_CALLBACK_PORT`: Spotify's
-   * dashboard rejects a portless loopback URI as "not secure".
+   * - `missing`: it is not installed.
+   * - `ask`: macOS has to ask the person first whether DAEX may control it.
+   * - `refused`: the answer was no; only System Settings changes that.
+   * - `idle`: it is closed, or has no song loaded.
+   * - `ready`: it has a song.
    */
-  redirectUri: string;
-  /** The device playback runs on, when Spotify reports one. */
-  device: MusicDevice | null;
+  status: "missing" | "ask" | "refused" | "idle" | "ready";
+  /** What the app lets others do right now. */
+  can: { next: boolean; previous: boolean; seek: boolean; shuffle: boolean; repeat: boolean; repeatOne: boolean; volume: boolean };
+  /** This person used Spotify through a DAEX sign-in, which is gone. */
+  moved?: boolean;
 };
-
-/** The `transfer` device id for ADE's own Spotify player, which has no Spotify id until it runs. */
-export const MUSIC_SPOTIFY_ADE_DEVICE = "ade";
-
-/** The name ADE's own Spotify player has in Spotify's device list. */
-export const MUSIC_SPOTIFY_ADE_DEVICE_NAME = `${BRAND.NAME}`;
-
-/** The volume ADE's own Spotify player starts at until the slider has ever been set. */
-export const MUSIC_SPOTIFY_DEFAULT_VOLUME = 0.8;
-
-/** Whether a Spotify device is ADE's own player. Older copies still name theirs "ADE". */
-export function isAdeSpotifyDevice(device: Pick<MusicDevice, "name" | "type"> | null | undefined): boolean {
-  return (device?.name === MUSIC_SPOTIFY_ADE_DEVICE_NAME || device?.name === BRAND.FORMER_NAME) && device.type === "Computer";
-}
-
-/**
- * The loopback port ADE's Spotify sign-in listens on. Spotify's dashboard
- * refuses a portless `http://127.0.0.1/...` redirect as "not secure", so the
- * port is fixed and part of the URI the user registers.
- */
-export const MUSIC_SPOTIFY_CALLBACK_PORT = 43219;
-
-/** The redirect URI to register in the Spotify app. */
-export const MUSIC_SPOTIFY_REDIRECT_URI = `http://127.0.0.1:${MUSIC_SPOTIFY_CALLBACK_PORT}/spotify/callback`;
-
-export type MusicConfigureSpotifyResult = { ok: true } | { ok: false; error: string };
 
 /**
  * Where the feature stands, in the order a user meets it.
@@ -106,9 +70,6 @@ export type MusicConfigureSpotifyResult = { ok: true } | { ok: false; error: str
  * - `ready`: catalog works. `authorized` says whether the library and playback do.
  */
 export type MusicAvailability = "unsupported" | "unavailable" | "ready";
-
-/** The state's `message` when Spotify needs a Client ID before Connect. */
-export const MUSIC_SPOTIFY_NOT_CONFIGURED = "Add your Spotify app's Client ID to connect Spotify.";
 
 /** The player host's own lifecycle. `suspended` = unloaded with a track kept to resume. */
 export type MusicHostStatus = "stopped" | "starting" | "running" | "suspended" | "failed";
@@ -128,13 +89,11 @@ export type MusicPlaybackState =
 export type MusicItemKind = "song" | "album" | "playlist" | "artist" | "station";
 
 export type MusicArtwork = {
-  /** Apple's template, with `{w}` and `{h}` placeholders; for Spotify the largest image. Use `musicArtworkUrl()`. */
+  /** Apple's template, with `{w}` and `{h}` placeholders, or one picture. Use `musicArtworkUrl()`. */
   url: string;
   width: number | null;
   height: number | null;
   bgColor: string | null;
-  /** Fixed-size images (Spotify), any order. `musicArtworkUrl()` picks the smallest that covers the size. */
-  sizes?: Array<{ url: string; width: number | null }>;
 };
 
 export type MusicItem = {
@@ -154,11 +113,16 @@ export type MusicItem = {
   trackCount: number | null;
   releaseYear: number | null;
   explicit: boolean;
-  /**
-   * The item's page on the provider's site (Spotify: open.spotify.com). Spotify
-   * requires its metadata and artwork to link back there; show "Open in Spotify".
-   */
-  externalUrl?: string | null;
+  /** What a list can be sorted by, where the service says it. */
+  genre?: string;
+  releaseDate?: string;
+  disc?: number;
+  track?: number;
+  addedAt?: string;
+  /** The playlist of the listener's favorites: Apple lists it before all others. */
+  favorites?: boolean;
+  /** A music video in a list of songs. It is shown in its place, but does not play here. */
+  video?: boolean;
 };
 
 export type MusicNowPlaying = {
@@ -170,7 +134,8 @@ export type MusicNowPlaying = {
   durationMs: number | null;
   library: boolean;
   catalogId: string | null;
-  externalUrl?: string | null;
+  /** The artist's catalog id, when the player knows it. */
+  artistId?: string | null;
 };
 
 export type MusicRepeatMode = 0 | 1 | 2; // none, one, all
@@ -178,8 +143,8 @@ export type MusicRepeatMode = 0 | 1 | 2; // none, one, all
 export type MusicState = {
   /** The provider this state describes (the selected one). Absent means Apple Music. */
   provider?: MusicProvider;
-  /** Spotify's setup and device; present when the state carries `provider`. */
-  spotify?: MusicSpotifyState;
+  /** The Spotify app; present while it is the selected provider. */
+  app?: MusicAppState;
   availability: MusicAvailability;
   /** Why the feature is unavailable or what last failed, in plain words. */
   message: string | null;
@@ -207,6 +172,8 @@ export type MusicState = {
     repeat: MusicRepeatMode;
     volume: number;
   };
+  /** Music pauses for dictation, voice calls and browser tabs with sound. Present whenever `provider` is. */
+  makeWay?: boolean;
   /** Bumps whenever the queue's items or position change, so views refetch. */
   queueRevision: number;
 };
@@ -222,16 +189,35 @@ export type MusicCommand =
   | { type: "shuffle"; on: boolean }
   | { type: "repeat"; mode: MusicRepeatMode }
   | { type: "playAt"; index: number }
-  /** Play these songs as the new queue, starting at `index`. */
-  | { type: "playItems"; ids: string[]; index?: number; shuffle?: boolean }
-  /** Play an album, playlist or station by id, starting at track `index`. */
-  | { type: "playCollection"; kind: "album" | "playlist" | "station"; id: string; index?: number; shuffle?: boolean }
+  /**
+   * Play these songs as the new queue: the whole list, in its order. Without
+   * `index` it starts with the first song, or with any song when shuffle is on.
+   * `artists` go with `ids` (shuffle keeps them apart). `source` is where the
+   * list comes from when that is one of Apple's lists in Apple's order, and
+   * `more` where the songs that are not in `ids` yet start in it.
+   */
+  | { type: "playItems"; ids: string[]; artists?: string[]; index?: number; shuffle?: boolean; source?: MusicSongList; more?: number }
+  /** Play an album, a playlist, a station or the library's songs. */
+  | { type: "playCollection"; kind: MusicSongList["kind"] | "station"; id: string; shuffle?: boolean }
   | { type: "playNext"; ids: string[] }
-  | { type: "playLater"; ids: string[] };
+  | { type: "playLater"; ids: string[] }
+  /** Change what comes after the song that plays. */
+  | { type: "editQueue"; edit: MusicQueueEdit };
+
+/**
+ * One change to Up Next. `index` counts in `MusicQueue.items`; `id` is the song
+ * that was there when the list was drawn, because the queue may have moved on.
+ * `to` is where the song ends up.
+ */
+export type MusicQueueEdit =
+  | { op: "remove"; index: number; id: string }
+  | { op: "move"; index: number; id: string; to: number }
+  | { op: "clear" };
 
 export type MusicCommandResult = { ok: true } | { ok: false; error: string };
 
-export type MusicQueue = { position: number; items: MusicItem[] };
+/** `editable`: `editQueue` works on it (not for a station, or while the player is unloaded). */
+export type MusicQueue = { position: number; items: MusicItem[]; editable: boolean };
 
 export type MusicSearchScope = "catalog" | "library";
 
@@ -244,8 +230,24 @@ export type MusicSearchResult = {
 
 export type MusicLibraryKind = "playlists" | "albums" | "songs";
 
-/** A collection (album or playlist) is read up to this many songs, 100 per page. */
-export const MUSIC_MAX_COLLECTION_TRACKS = 2_000;
+/**
+ * The orders Apple can read library songs and albums in, next to its own (by
+ * title). Apple's website uses them; Apple's documentation does not name them.
+ */
+export const MUSIC_LIBRARY_SORTS = ["-name", "dateAdded", "-dateAdded"] as const;
+export type MusicLibrarySort = (typeof MUSIC_LIBRARY_SORTS)[number];
+
+/** A list of songs at Apple: an album, a playlist, or all songs of the library (`id` is empty then). */
+export type MusicSongList = { kind: "album" | "playlist" | "songs"; id: string; library: boolean; sort?: MusicLibrarySort };
+
+/** The id Apple's player can queue for this song, or null (a library song that is not in the catalog, a video). */
+export function queueableId(item: MusicItem): string | null {
+  if (item.video) return null;
+  return item.library ? item.catalogId : item.id;
+}
+
+/** An album or playlist is read up to this many songs, 100 per page. */
+export const MUSIC_MAX_COLLECTION_TRACKS = 10_000;
 
 export type MusicPage = {
   items: MusicItem[];
@@ -254,7 +256,29 @@ export type MusicPage = {
   total: number | null;
 };
 
+/** A titled row of albums, playlists and stations on the Home page. */
+export type MusicShelf = { id: string; title: string; items: MusicItem[] };
+
 export type MusicRecent = { containers: MusicItem[]; tracks: MusicItem[] };
+
+/** An artist, by its own catalog id or by the catalog id of a song or album it made. */
+export type MusicArtistRef = { by: "artist" | "song" | "album"; id: string };
+
+/** The artist's shelves that can be too long for one answer. */
+export type MusicArtistShelf = "albums" | "singles";
+
+/** Everything the artist page shows, read from Apple in one request. */
+export type MusicArtistPage = {
+  artist: MusicItem;
+  topSongs: MusicItem[];
+  latestRelease: MusicItem | null;
+  albums: MusicPage;
+  singles: MusicPage;
+  playlists: MusicItem[];
+  similar: MusicItem[];
+  /** The artist's own station, when Apple has one. */
+  station: MusicItem | null;
+};
 
 /** Popular catalog items for the storefront; needs only the developer token. */
 export type MusicCharts = { songs: MusicItem[]; albums: MusicItem[]; playlists: MusicItem[] };
@@ -274,10 +298,17 @@ export type MusicBridge = {
   command: (command: MusicCommand) => Promise<MusicCommandResult>;
   queue: () => Promise<MusicQueue>;
   search: (args: { term: string; scope: MusicSearchScope; limit?: number }) => Promise<MusicSearchResult>;
-  library: (args: { kind: MusicLibraryKind; offset?: number; limit?: number }) => Promise<MusicPage>;
+  /** One page of the library. `sort`: songs and albums only. */
+  library: (args: { kind: MusicLibraryKind; offset?: number; limit?: number; sort?: MusicLibrarySort }) => Promise<MusicPage>;
+  /** What Apple recommends to this listener, row by row. */
+  home: () => Promise<MusicShelf[]>;
   recent: () => Promise<MusicRecent>;
   /** One page of an album's or playlist's songs (`limit` up to 100); read on with `nextOffset`. */
   tracks: (args: { kind: "album" | "playlist"; id: string; library: boolean; offset?: number; limit?: number }) => Promise<MusicPage>;
+  /** An artist's page; null when Apple has none for it. */
+  artist: (ref: MusicArtistRef) => Promise<MusicArtistPage | null>;
+  /** The next part of one shelf of that page (`offset` from its `nextOffset`). */
+  artistShelf: (args: { id: string; shelf: MusicArtistShelf; offset: number }) => Promise<MusicPage>;
   /** The like state of a song: true liked, false disliked, null neither. */
   rating: (args: { id: string; library: boolean }) => Promise<boolean | null>;
   setRating: (args: { id: string; library: boolean; liked: boolean | null }) => Promise<void>;
@@ -293,29 +324,31 @@ export type MusicBridge = {
   cancelSignIn: () => Promise<void>;
   /** Switch provider: pauses the one playing, remembers the choice, resolves with the new state. */
   selectProvider: (provider: MusicProvider) => Promise<MusicState>;
-  /** Set (or clear with null) the Spotify app Client ID. Changing it signs Spotify out. */
-  configureSpotify: (args: { clientId: string | null }) => Promise<MusicConfigureSpotifyResult>;
-  /** Spotify Connect devices; empty for Apple Music. */
-  devices: () => Promise<MusicDevice[]>;
-  /** Move Spotify playback to a device (`play` keeps it playing there, default true). */
-  transfer: (args: { deviceId: string; play?: boolean }) => Promise<MusicCommandResult>;
+  /** Bring the Spotify app on this computer to the front, or start it. */
+  openSpotify: () => Promise<void>;
+  /** macOS: ask the person now whether DAEX may control Spotify. */
+  allowSpotify: () => Promise<MusicCommandResult>;
+  /** The icon of the Spotify app on this computer, as a data URL, or null. */
+  spotifyIcon: () => Promise<string | null>;
+  /** This window is in a voice call (or no longer): music pauses that long. */
+  hold: (on: boolean) => Promise<void>;
+  setMakeWay: (on: boolean) => Promise<void>;
   onState: (cb: (state: MusicState) => void) => () => void;
 };
 
-/** An Apple artwork template at a pixel size (use 2x the CSS size). */
+/** The cover at a pixel size (use 2x the CSS size). */
 export function musicArtworkUrl(artwork: MusicArtwork | null | undefined, size: number): string | null {
   if (!artwork?.url) return null;
-  if (artwork.sizes?.length) {
-    const sized = [...artwork.sizes].sort((a, b) => (a.width ?? Infinity) - (b.width ?? Infinity));
-    return (sized.find((image) => (image.width ?? Infinity) >= size) ?? sized[sized.length - 1]!).url;
-  }
   const px = String(Math.max(16, Math.round(size)));
   return artwork.url.replace("{w}", px).replace("{h}", px).replace("{f}", "jpg").replace("{c}", "bb");
 }
 
+/** Playing was asked for, but the sound stopped to load more of the song. */
+const HELD_STATES: ReadonlySet<MusicPlaybackState> = new Set(["waiting", "stalled", "seeking"]);
+
 /** The playback position now, interpolated from the last report while playing. */
 export function musicPositionNow(playback: MusicState["playback"], now = Date.now()): number {
-  if (!playback.isPlaying) return playback.position;
+  if (!playback.isPlaying || HELD_STATES.has(playback.state)) return playback.position;
   const advanced = playback.position + Math.max(0, now - playback.positionAt) / 1000;
   return playback.duration > 0 ? Math.min(playback.duration, advanced) : advanced;
 }

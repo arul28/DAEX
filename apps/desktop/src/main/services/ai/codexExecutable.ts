@@ -80,6 +80,20 @@ function findVendorCodexBinary(packageRoot: string, platform: NodeJS.Platform): 
   return null;
 }
 
+const MAX_CODEX_ANCESTOR_WALK_DEPTH = 10;
+const MAX_BUNDLED_CODEX_CACHE_ENTRIES = 32;
+const bundledCodexExecutableCache = new Map<string, string | null>();
+
+function rememberBundledCodexExecutable(key: string, value: string | null): string | null {
+  bundledCodexExecutableCache.delete(key);
+  bundledCodexExecutableCache.set(key, value);
+  if (bundledCodexExecutableCache.size > MAX_BUNDLED_CODEX_CACHE_ENTRIES) {
+    const oldest = bundledCodexExecutableCache.keys().next().value;
+    if (oldest !== undefined) bundledCodexExecutableCache.delete(oldest);
+  }
+  return value;
+}
+
 function collectBundledCodexRoots(env: NodeJS.ProcessEnv): string[] {
   const roots: string[] = [];
   const explicitRoot = env.ADE_CODEX_BUNDLE_ROOT?.trim();
@@ -96,7 +110,7 @@ function collectBundledCodexRoots(env: NodeJS.ProcessEnv): string[] {
   // ADE's own `node_modules`, found from this module. Never the working
   // directory: that can be any project, with a Codex of its own.
   let current = moduleDir;
-  for (;;) {
+  for (let depth = 0; depth < MAX_CODEX_ANCESTOR_WALK_DEPTH; depth += 1) {
     roots.push(path.join(current, "node_modules", "@openai"));
     const next = path.dirname(current);
     if (next === current) break;
@@ -117,13 +131,26 @@ function findBundledCodexExecutable(args: {
   const packageName = CODEX_PLATFORM_PACKAGES[platform]?.[arch];
   if (!packageName) return null;
 
+  const explicitRoot = args.env.ADE_CODEX_BUNDLE_ROOT?.trim() || "";
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath ?? "";
+  // Skip memoization when callers pass explicit test/dev overrides (`bundledRoots`
+  // or `ADE_CODEX_BUNDLE_ROOT`), so tests can mutate temp roots freely.
+  const cacheKey = args.bundledRoots || explicitRoot ? null : `${platform}:${arch}:${resourcesPath}`;
+  if (cacheKey && bundledCodexExecutableCache.has(cacheKey)) {
+    const cached = bundledCodexExecutableCache.get(cacheKey) ?? null;
+    if (cached === null || pathExists(cached, platform)) return cached;
+    bundledCodexExecutableCache.delete(cacheKey);
+  }
+
   const roots = args.bundledRoots ?? collectBundledCodexRoots(args.env);
   for (const root of roots) {
     const packageRoot = path.join(root, packageName);
     const executable = findVendorCodexBinary(packageRoot, platform);
-    if (executable) return executable;
+    if (executable) {
+      return cacheKey ? rememberBundledCodexExecutable(cacheKey, executable) : executable;
+    }
   }
-  return null;
+  return cacheKey ? rememberBundledCodexExecutable(cacheKey, null) : null;
 }
 
 /**

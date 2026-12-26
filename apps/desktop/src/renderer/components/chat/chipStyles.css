@@ -101,9 +101,12 @@
     --chip-hue: #7c85f2;
   }
 
-  /* DAEX's own things: a chat, a machine, an MCP server. */
+  /* DAEX's own things: a chat, a machine, an MCP server, DAEX Cloud. */
   .ade-chip:is([data-chip-kind="chat"], [data-chip-kind="machine"], [data-chip-kind="mcp"]) {
     --chip-hue: #2dd4bf;
+  }
+  .ade-chip[data-chip-kind="cloud"] {
+    --chip-hue: #38bdf8;
   }
 
   /* A model's maker logo carries its colour; the name stays neutral. */

@@ -264,6 +264,7 @@ create table if not exists terminal_sessions (
       woke_reason text,
       chat_session_id text,
       work_group_json text,
+      lead_json text,
       activity_status_json text,
       activity_status_changed_at text,
       owner_process_started_at text,
@@ -285,6 +286,8 @@ alter table terminal_sessions add column resume_metadata_json text;
 alter table terminal_sessions add column manually_named integer not null default 0;
 
 alter table terminal_sessions add column archived_at text;
+
+create index if not exists idx_terminal_sessions_lane_archived_started on terminal_sessions(lane_id, archived_at, started_at desc);
 
 alter table terminal_sessions add column attention_source text;
 

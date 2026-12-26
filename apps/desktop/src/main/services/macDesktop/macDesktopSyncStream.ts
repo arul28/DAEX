@@ -47,6 +47,7 @@ import type { Logger } from "../logging/logger";
 import { createVideoRecordSplitter, VideoRecordFramingError } from "../media/videoRecords";
 import { MAC_DESKTOP_STREAM_OWNER_PARAM } from "./macDesktopStreamServer";
 import {
+  MAC_DESKTOP_SYNC_STREAM_ACK_RESUME_LAG_MS,
   createMacDesktopSyncStreamPacer,
   estimateMacDesktopRecordWireBytes,
   MAC_DESKTOP_SYNC_STREAM_DEFERRED_KEYFRAME_MAX_AGE_MS,
@@ -71,13 +72,16 @@ export {
   MAC_DESKTOP_SYNC_STREAM_RESUME_PENDING_BYTES,
   MAC_DESKTOP_SYNC_STREAM_TARGET_QUEUE_MS,
   openLoopbackReader,
+  type MacDesktopSyncStreamDeliveryMetrics,
   type MacDesktopSyncStreamReader,
 } from "./macDesktopSyncStreamPacing";
 
 /** Poll interval while a deferred keyframe or recovery probe waits for the socket to drain. */
 const DEFERRED_KEYFRAME_POLL_MS = 50;
-/** Minimum interval between on-demand keyframe requests per subscription. */
+/** Minimum interval before retrying an unanswered keyframe request per subscription. */
 const KEYFRAME_REQUEST_MIN_INTERVAL_MS = 1_000;
+/** Minimum cooldown after a previously fulfilled keyframe request before requesting another. */
+const KEYFRAME_REQUEST_FULFILLED_COOLDOWN_MS = 500;
 /** Timeout before abandoning a fallback loopback keyframe probe. */
 const KEYFRAME_PROBE_TIMEOUT_MS = 3_000;
 
@@ -150,6 +154,7 @@ export type MacDesktopSyncStreamSubscribeArgs = {
   viewerLabel?: string | null;
   /** Opt in to per-record `ackId` tagging and end-to-end `macDesktop.streamAck` pacing. */
   acknowledgements?: boolean;
+  highRefresh?: boolean;
   sink?: MacDesktopSyncStreamSink;
 };
 
@@ -184,6 +189,8 @@ export type MacDesktopSyncStreamDeps = {
    * back to a short-lived loopback probe reader when omitted.
    */
   requestKeyframe?: (laneId: string) => void;
+  /** Same process clock as the physical driver RPC completion. */
+  inputClock?: () => number;
   now?: () => number;
   /** Test seam for deferred keyframe drain checks. Defaults to unref'd `setTimeout`. */
   setTimer?: (callback: () => void, ms: number) => unknown;
@@ -225,11 +232,15 @@ type Subscription = {
   deliveredFrames: number;
   droppedFrames: number;
   deferredKeyframe: DeferredKeyframe | null;
+  pendingConfig: Buffer | null;
   deferredTimer: unknown;
   lastKeyframeRequestAtMs: number;
+  keyframeRequestPending: boolean;
   keyframeProbe: MacDesktopSyncStreamReader | null;
   keyframeProbeTimer: unknown;
   acknowledgements: boolean;
+  highRefresh: boolean;
+  lagSinceMs: number | null;
   unregisterAckHandler: (() => void) | null;
   pacer: MacDesktopSyncStreamPacer;
   ended: boolean;
@@ -241,7 +252,7 @@ type Subscription = {
  * never end, replace or release another viewer's stream by reusing its id.
  * The key is also the stream owner id, so two connections' owners never merge.
  */
-function subscriptionKey(connectionId: string, subscriptionId: string): string {
+export function macDesktopSubscriptionKey(connectionId: string, subscriptionId: string): string {
   return `${connectionId}\u0000${subscriptionId}`;
 }
 
@@ -270,8 +281,13 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
   const openReader = deps.openReader ?? openLoopbackReader;
   const subscriptions = new Map<string, Subscription>();
   /** Subscribe calls still inside `startStream`, keyed by subscription key. */
-  const pending = new Map<string, { connectionId: string; laneId: string }>();
-  const cancelled = new Set<string>();
+  type StartingSubscription = {
+    connectionId: string;
+    laneId: string;
+    cancelled: boolean;
+    result: Promise<SyncMacDesktopStreamSubscribeResult> | null;
+  };
+  const pending = new Map<string, StartingSubscription>();
   /** laneId → `now()` of the last activity note, for the 1s throttle. */
   const lastActivityNotedAtMs = new Map<string, number>();
   /** Monotonic positive id for opt-in `ackId` values (never reused across resubscribes). */
@@ -309,8 +325,13 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
 
   function requestKeyframe(subscription: Subscription, nowMs: number): void {
     if (subscription.ended || disposed) return;
-    if (nowMs - subscription.lastKeyframeRequestAtMs < KEYFRAME_REQUEST_MIN_INTERVAL_MS) return;
+    const minIntervalMs = subscription.keyframeRequestPending
+      ? KEYFRAME_REQUEST_MIN_INTERVAL_MS
+      : KEYFRAME_REQUEST_FULFILLED_COOLDOWN_MS;
+    if (nowMs - subscription.lastKeyframeRequestAtMs < minIntervalMs) return;
     subscription.lastKeyframeRequestAtMs = nowMs;
+    subscription.keyframeRequestPending = true;
+    subscription.pacer.noteKeyframeRequested(nowMs);
     if (deps.requestKeyframe) {
       try {
         deps.requestKeyframe(subscription.laneId);
@@ -366,7 +387,22 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
     const nowMs = now();
     const socketPending = subscription.sink.pendingBytes();
     if (!subscription.pacer.acknowledge(ackId, socketPending, nowMs)) return false;
-    if (subscription.deferredKeyframe || subscription.droppingFrames) {
+    // On an interactive stream, reduce encoder load before the hard
+    // drop threshold breaks the frame chain. Measure only excess delay
+    // still queued *after* an ACK, so neither distance nor one late frame
+    // is enough to lower quality. The pacer limits rate changes.
+    const recovering = subscription.deferredKeyframe || subscription.droppingFrames;
+    if (subscription.highRefresh && !recovering
+        && !subscription.pacer.isWithinKeyframeDrain(nowMs)
+        && subscription.pacer.ackLagMs(nowMs) > MAC_DESKTOP_SYNC_STREAM_ACK_RESUME_LAG_MS) {
+      subscription.lagSinceMs ??= nowMs;
+      if (nowMs - subscription.lagSinceMs >= MAC_DESKTOP_SYNC_STREAM_ACK_RESUME_LAG_MS) {
+        subscription.pacer.onCongestion(nowMs);
+      }
+      return true;
+    }
+    subscription.lagSinceMs = null;
+    if (recovering) {
       pollRecovery(subscription, nowMs);
     } else {
       subscription.pacer.maybeRaise(socketPending, false, false, nowMs);
@@ -382,12 +418,13 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
     }, DEFERRED_KEYFRAME_POLL_MS);
   }
 
-  function discardDeferredKeyframe(subscription: Subscription): void {
+  function discardDeferredKeyframe(subscription: Subscription, nowMs: number): void {
     if (!subscription.deferredKeyframe) return;
     subscription.deferredKeyframe = null;
     if (!subscription.droppingFrames) cancelDeferredTimer(subscription);
     subscription.droppedFrames += 1;
     subscription.seq += 1;
+    subscription.pacer.noteFrameDropped(nowMs);
   }
 
   function holdDeferredKeyframe(subscription: Subscription, payload: Buffer, nowMs: number): void {
@@ -396,6 +433,7 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
     if (subscription.deferredKeyframe) {
       subscription.droppedFrames += 1;
       subscription.seq += 1;
+      subscription.pacer.noteFrameDropped(nowMs);
     }
     subscription.droppingFrames = true;
     // Copy out of the splitter's buffer so a deferred keyframe never pins a
@@ -405,6 +443,7 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
       receivedAtMs: nowMs,
       chainBroken: false,
     };
+    subscription.pacer.noteKeyframeDeferred(nowMs);
     scheduleDeferredPoll(subscription);
   }
 
@@ -417,7 +456,7 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
       subscription.deliveredFrames > 0
       && nowMs - deferred.receivedAtMs > MAC_DESKTOP_SYNC_STREAM_DEFERRED_KEYFRAME_MAX_AGE_MS
     ) {
-      discardDeferredKeyframe(subscription);
+      discardDeferredKeyframe(subscription, nowMs);
       // After discarding a stale IDR while still dropping, request a fresh IDR
       // as soon as the socket has drained instead of waiting out a long GOP.
       if (subscription.droppingFrames) scheduleDeferredPoll(subscription);
@@ -435,12 +474,17 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
     subscription.deferredKeyframe = null;
     cancelDeferredTimer(subscription);
     const delivered = pushRecord(subscription, "frame", true, deferred.payload);
-    if (!delivered || subscription.ended) return;
+    if (!delivered) {
+      if (!subscription.ended) scheduleDeferredPoll(subscription);
+      return;
+    }
+    if (subscription.ended) return;
     // Only clear `droppingFrames` if no delta following this keyframe was
     // dropped while it waited; otherwise the IDR refreshes the picture while
     // orphaned deltas from this GOP continue to be dropped until the next IDR.
     if (!deferred.chainBroken) {
       subscription.droppingFrames = false;
+      subscription.keyframeRequestPending = false;
       closeKeyframeProbe(subscription);
     } else {
       scheduleDeferredPoll(subscription);
@@ -565,6 +609,18 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
     });
   }
 
+  function resetReader(subscription: Subscription): void {
+    if (subscription.ended) return;
+    discardDeferredKeyframe(subscription, now());
+    cancelDeferredTimer(subscription);
+    closeKeyframeProbe(subscription);
+    subscription.pendingConfig = null;
+    subscription.droppingFrames = false;
+    subscription.keyframeRequestPending = false;
+    subscription.lagSinceMs = null;
+    subscription.splitter = createVideoRecordSplitter();
+  }
+
   function handleChunk(subscription: Subscription, chunk: Buffer): void {
     if (subscription.ended) return;
     let records;
@@ -583,10 +639,11 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
       if (subscription.ended) return;
       if (record.type === VIDEO_RECORD_TYPE_CONFIG) {
         // Any deferred keyframe belongs to the prior decoder config.
-        discardDeferredKeyframe(subscription);
+        discardDeferredKeyframe(subscription, now());
         // A config always goes: it is small, and it is what lets a client that
         // joined mid-stream configure a decoder at all.
-        pushRecord(subscription, "config", false, record.payload);
+        subscription.pendingConfig = pushRecord(subscription, "config", false, record.payload)
+          ? null : Buffer.from(record.payload);
         continue;
       }
       const keyframe = (record.flags & VIDEO_RECORD_FLAG_KEYFRAME) !== 0;
@@ -594,7 +651,7 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
       if (subscription.deferredKeyframe) {
         if (keyframe) {
           // A newer keyframe supersedes any deferred one.
-          discardDeferredKeyframe(subscription);
+          discardDeferredKeyframe(subscription, nowMs);
         } else {
           flushDeferredKeyframe(subscription, nowMs);
           if (subscription.ended) return;
@@ -607,7 +664,8 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
       const sharedWithSibling = connectionSubscriptionCount(subscription.connectionId) > 1;
 
       if (!keyframe) {
-        const admitted = !subscription.droppingFrames
+        const alreadyDropping = subscription.droppingFrames;
+        const admitted = !alreadyDropping
           && subscription.pacer.canAdmitDelta(socketPending, wireBytes, nowMs);
         if (!admitted) {
           subscription.droppingFrames = true;
@@ -618,16 +676,22 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
           // `seq` counts source records, sent or not: a gap tells the client
           // frames were dropped, so it can hold P-frames until the keyframe.
           subscription.seq += 1;
-          subscription.pacer.onCongestion(nowMs);
+          subscription.pacer.noteFrameDropped(nowMs);
+          const drained = subscription.pacer.isDrainedForRecovery(socketPending, sharedWithSibling, nowMs);
+          // Only penalize the encoder on fresh drops or active backlog — never
+          // while already drained and simply waiting for a requested IDR.
+          if (!alreadyDropping || !drained) {
+            subscription.pacer.onCongestion(nowMs);
+          }
           if (!subscription.deferredKeyframe) {
-            if (subscription.pacer.isDrainedForRecovery(socketPending, sharedWithSibling, nowMs)) {
+            if (drained) {
               requestKeyframe(subscription, nowMs);
             }
             scheduleDeferredPoll(subscription);
           }
           continue;
         }
-        if (subscription.pacer.drain.isStalled) {
+        if (subscription.pacer.isSocketStalled(socketPending)) {
           subscription.pacer.onCongestion(nowMs);
         } else {
           subscription.pacer.maybeRaise(
@@ -657,6 +721,7 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
       const delivered = pushRecord(subscription, "frame", true, record.payload);
       if (delivered) {
         subscription.droppingFrames = false;
+        subscription.keyframeRequestPending = false;
         cancelDeferredTimer(subscription);
         closeKeyframeProbe(subscription);
         if (subscription.pacer.shouldAdaptAfterKeyframe(wireBytes, nowMs)) {
@@ -682,6 +747,12 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
     keyframe: boolean,
     payload: Buffer,
   ): boolean {
+    // A refused config cannot be recovered by an IDR alone. Retry it first
+    // even when a deferred keyframe is flushed by an acknowledgement.
+    if (kind === "frame" && keyframe && subscription.pendingConfig) {
+      if (!pushRecord(subscription, "config", false, subscription.pendingConfig) || subscription.ended) return false;
+      subscription.pendingConfig = null;
+    }
     const sentAtMs = now();
     const ackId = subscription.acknowledgements ? nextAckId++ : undefined;
     const record: SyncMacDesktopStreamRecordPayload = {
@@ -691,6 +762,7 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
       kind,
       keyframe,
       timestampUs: Math.max(0, Math.round((sentAtMs - subscription.startedAtMs) * 1000)),
+      ...(kind === "frame" && deps.inputClock ? { hostSentMs: deps.inputClock() } : {}),
       data: payload.toString("base64"),
     };
     subscription.seq += 1;
@@ -709,6 +781,8 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
     if (!delivered) {
       subscription.droppingFrames = true;
       subscription.droppedFrames += 1;
+      subscription.pacer.noteFrameDropped(sentAtMs);
+      scheduleDeferredPoll(subscription);
       return false;
     }
     const wireBytes = estimateMacDesktopRecordWireBytes(payload.byteLength);
@@ -717,6 +791,7 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
     }
     if (kind === "frame") {
       subscription.deliveredFrames += 1;
+      subscription.pacer.noteFrameSent(keyframe, sentAtMs);
       if (keyframe) {
         subscription.pacer.noteKeyframeSent(wireBytes, sentAtMs, ackId);
       }
@@ -724,6 +799,113 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
     subscription.pacer.notePostSend(subscription.sink.pendingBytes(), sentAtMs);
     noteActivity(subscription.laneId);
     return true;
+  }
+
+  async function openSubscription(
+    key: string,
+    args: MacDesktopSyncStreamSubscribeArgs & { sink: MacDesktopSyncStreamSink },
+    opening: StartingSubscription,
+  ): Promise<SyncMacDesktopStreamSubscribeResult> {
+    const { laneId, subscriptionId, sink } = args;
+    let started: MacDesktopSyncStreamStarted;
+    try {
+      started = await deps.startStream({ laneId, ownerId: key });
+    } finally {
+      pending.delete(key);
+    }
+    const result: SyncMacDesktopStreamSubscribeResult = {
+      ok: true,
+      width: started.width,
+      height: started.height,
+      codec: started.codec,
+    };
+    // `startStream` is async; an unsubscribe or a socket close can land while
+    // it was in flight. The owner was registered either way, so it still has
+    // to be released.
+    if (disposed || opening.cancelled) {
+      releaseOwner(key);
+      return result;
+    }
+    noteActivity(laneId, true);
+    const acknowledgements = args.acknowledgements === true;
+    const readerUrl = appendStreamReaderOwner(started.url, key);
+    const subscription: Subscription = {
+      key,
+      subscriptionId,
+      laneId,
+      connectionId: args.connectionId,
+      viewerLabel: args.viewerLabel?.trim() || null,
+      sink,
+      url: readerUrl,
+      result,
+      reader: null,
+      splitter: createVideoRecordSplitter(),
+      seq: 0,
+      startedAtMs: now(),
+      droppingFrames: false,
+      deliveredFrames: 0,
+      droppedFrames: 0,
+      deferredKeyframe: null,
+      pendingConfig: null,
+      deferredTimer: null,
+      lastKeyframeRequestAtMs: -KEYFRAME_REQUEST_MIN_INTERVAL_MS,
+      keyframeRequestPending: false,
+      keyframeProbe: null,
+      keyframeProbeTimer: null,
+      acknowledgements,
+      highRefresh: args.highRefresh === true,
+      lagSinceMs: null,
+      unregisterAckHandler: null,
+      pacer: createMacDesktopSyncStreamPacer({
+        pendingLimitBytes,
+        minPendingLimitBytes,
+        resumePendingBytes,
+        targetQueueMs: MAC_DESKTOP_SYNC_STREAM_TARGET_QUEUE_MS,
+        acknowledgements,
+        highRefresh: args.highRefresh,
+        onTiming: (metrics) => deps.logger.info("mac_desktop.stream_delivery", metrics),
+        siblingCount: () => connectionSubscriptionCount(args.connectionId),
+        ...(deps.setStreamRateCap
+          ? {
+              onRateCap: ({ fps, bitrateKbps }) => {
+                try {
+                  deps.setStreamRateCap!({ laneId, ownerId: key, fps, bitrateKbps });
+                } catch (error) {
+                  deps.logger.debug("mac_desktop.sync_stream_rate_cap_failed", {
+                    subscriptionId,
+                    laneId,
+                    error: error instanceof Error ? error.message : String(error),
+                  });
+                }
+              },
+            }
+          : {}),
+      }),
+      ended: false,
+    };
+    subscriptions.set(key, subscription);
+    try {
+      if (acknowledgements && sink.registerAckHandler) {
+        subscription.unregisterAckHandler = sink.registerAckHandler(subscriptionId, (ackId) => acknowledgeSubscription(subscription, ackId));
+      }
+      const reader = openReader(readerUrl);
+      subscription.reader = reader;
+      reader.onReset?.(() => resetReader(subscription));
+      reader.onChunk((chunk) => handleChunk(subscription, chunk));
+      reader.onEnd(() => endSubscription(subscription, "stopped", undefined, { notify: true }));
+      reader.onError((message) => endSubscription(subscription, "error", message, { notify: true }));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      endSubscription(subscription, "error", message, { notify: false });
+      throw error instanceof Error ? error : new Error(message);
+    }
+    deps.logger.debug("mac_desktop.sync_stream_subscribed", {
+      subscriptionId,
+      laneId,
+      connectionId: args.connectionId,
+      viewerLabel: subscription.viewerLabel,
+    });
+    return result;
   }
 
   return {
@@ -745,9 +927,17 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
             + `${MAC_DESKTOP_SYNC_STREAM_MAX_SUBSCRIPTION_ID_LENGTH} characters.`,
         );
       }
-      const key = subscriptionKey(args.connectionId, subscriptionId);
-      const existing = subscriptions.get(key);
-      if (existing) return existing.result;
+      const key = macDesktopSubscriptionKey(args.connectionId, subscriptionId);
+      // A retry can arrive before the first reader even opens. Share the
+      // entire start (including reader errors) so only one owner is created.
+      const inProgress = pending.get(key);
+      const existing = subscriptions.get(key) ?? inProgress;
+      if (existing) {
+        if (existing.laneId !== laneId || inProgress?.cancelled || !existing.result) {
+          throw new Error("This desktop subscription ID is already in use.");
+        }
+        return existing.result;
+      }
       if (
         connectionLaneSubscriptionCount(args.connectionId, laneId)
         >= MAC_DESKTOP_SYNC_STREAM_MAX_SUBSCRIPTIONS_PER_CONNECTION_LANE
@@ -761,104 +951,10 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
       }
       const sink = args.sink;
       if (!sink) throw new Error("macDesktop.streamSubscribe requires a live sync connection.");
-      pending.set(key, { connectionId: args.connectionId, laneId });
-      let started: MacDesktopSyncStreamStarted;
-      try {
-        started = await deps.startStream({ laneId, ownerId: key });
-      } catch (error) {
-        pending.delete(key);
-        cancelled.delete(key);
-        throw error;
-      }
-      pending.delete(key);
-      const result: SyncMacDesktopStreamSubscribeResult = {
-        ok: true,
-        width: started.width,
-        height: started.height,
-        codec: started.codec,
-      };
-      // `startStream` is async; an unsubscribe or a socket close can land while
-      // it was in flight. The owner was registered either way, so it still has
-      // to be released.
-      const wasCancelled = cancelled.delete(key);
-      if (disposed || wasCancelled) {
-        releaseOwner(key);
-        return result;
-      }
-      noteActivity(laneId, true);
-      const acknowledgements = args.acknowledgements === true;
-      const readerUrl = appendStreamReaderOwner(started.url, key);
-      const subscription: Subscription = {
-        key,
-        subscriptionId,
-        laneId,
-        connectionId: args.connectionId,
-        viewerLabel: args.viewerLabel?.trim() || null,
-        sink,
-        url: readerUrl,
-        result,
-        reader: null,
-        splitter: createVideoRecordSplitter(),
-        seq: 0,
-        startedAtMs: now(),
-        droppingFrames: false,
-        deliveredFrames: 0,
-        droppedFrames: 0,
-        deferredKeyframe: null,
-        deferredTimer: null,
-        lastKeyframeRequestAtMs: -KEYFRAME_REQUEST_MIN_INTERVAL_MS,
-        keyframeProbe: null,
-        keyframeProbeTimer: null,
-        acknowledgements,
-        unregisterAckHandler: null,
-        pacer: createMacDesktopSyncStreamPacer({
-          pendingLimitBytes,
-          minPendingLimitBytes,
-          resumePendingBytes,
-          targetQueueMs: MAC_DESKTOP_SYNC_STREAM_TARGET_QUEUE_MS,
-          acknowledgements,
-          siblingCount: () => connectionSubscriptionCount(args.connectionId),
-          ...(deps.setStreamRateCap
-            ? {
-                onRateCap: ({ fps, bitrateKbps }) => {
-                  try {
-                    deps.setStreamRateCap!({ laneId, ownerId: key, fps, bitrateKbps });
-                  } catch (error) {
-                    deps.logger.debug("mac_desktop.sync_stream_rate_cap_failed", {
-                      subscriptionId,
-                      laneId,
-                      error: error instanceof Error ? error.message : String(error),
-                    });
-                  }
-                },
-              }
-            : {}),
-        }),
-        ended: false,
-      };
-      subscriptions.set(key, subscription);
-      if (acknowledgements && sink.registerAckHandler) {
-        subscription.unregisterAckHandler = sink.registerAckHandler(subscriptionId, (ackId) => acknowledgeSubscription(subscription, ackId));
-      }
-      let reader: MacDesktopSyncStreamReader;
-      try {
-        reader = openReader(readerUrl);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        endSubscription(subscription, "error", message, { notify: false });
-        throw error instanceof Error ? error : new Error(message);
-      }
-      subscription.reader = reader;
-      reader.onChunk((chunk) => handleChunk(subscription, chunk));
-      reader.onEnd(() => endSubscription(subscription, "stopped", undefined, { notify: true }));
-      reader.onError((message) => endSubscription(subscription, "error", message, { notify: true }));
-      deps.logger.debug("mac_desktop.sync_stream_subscribed", {
-        subscriptionId,
-        laneId,
-        connectionId: args.connectionId,
-        viewerLabel: subscription.viewerLabel,
-      });
-      return result;
+      const opening: StartingSubscription = { connectionId: args.connectionId, laneId, cancelled: false, result: null };
+      pending.set(key, opening);
+      opening.result = openSubscription(key, { ...args, laneId, subscriptionId, sink }, opening);
+      return opening.result;
     },
 
     /**
@@ -870,7 +966,7 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
     unsubscribe(subscriptionId: string, connectionId?: string | null): { ok: boolean } {
       const id = subscriptionId?.trim();
       if (!id || !connectionId) return { ok: true };
-      const key = subscriptionKey(connectionId, id);
+      const key = macDesktopSubscriptionKey(connectionId, id);
       const subscription = subscriptions.get(key);
       if (subscription) {
         endSubscription(subscription, "unsubscribed", undefined, { notify: true });
@@ -878,7 +974,8 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
       }
       // Still inside `startStream`: mark it so the owner is released when the
       // transport comes back.
-      if (pending.has(key)) cancelled.add(key);
+      const opening = pending.get(key);
+      if (opening) opening.cancelled = true;
       return { ok: true };
     },
 
@@ -889,16 +986,16 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
     acknowledge(args: { connectionId: string; subscriptionId: string; ackId: number }): boolean {
       const id = args.subscriptionId?.trim();
       if (!id || !args.connectionId) return false;
-      const subscription = subscriptions.get(subscriptionKey(args.connectionId, id));
+      const subscription = subscriptions.get(macDesktopSubscriptionKey(args.connectionId, id));
       if (!subscription) return false;
       return acknowledgeSubscription(subscription, args.ackId);
     },
 
     /** Every subscription this sync connection owns is gone. */
     releaseConnection(connectionId: string): void {
-      for (const [id, owner] of [...pending]) {
+      for (const owner of pending.values()) {
         if (owner.connectionId !== connectionId) continue;
-        cancelled.add(id);
+        owner.cancelled = true;
       }
       for (const subscription of [...subscriptions.values()]) {
         if (subscription.connectionId !== connectionId) continue;
@@ -926,7 +1023,6 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
         endSubscription(subscription, "stopped", undefined, { notify: false });
       }
       pending.clear();
-      cancelled.clear();
       lastActivityNotedAtMs.clear();
       eventUnsubscribe?.();
     },

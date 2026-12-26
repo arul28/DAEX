@@ -7,7 +7,9 @@ import {
   type ReleaseManifest,
   type UpdateTrack,
 } from "./updateTrack";
+import type { UpdateInstallTiming } from "./types/core";
 import type { UpdateFailureReason, UpdateHealthOutcome, UpdateKind } from "./updateHealth";
+import { normalizeUpdateInstallTiming } from "./updateInstallTiming";
 import { compareUpdateVersions } from "./updateVersions";
 
 /**
@@ -47,6 +49,8 @@ export type TrafficCopUpdatePolicy = {
   track: UpdateTrack;
   trackSource: "account" | "heartbeat_fallback" | "default";
   trackUpdatedAt: number | null;
+  /** Null: the account has none yet, or the server is older. Each computer then keeps its own. */
+  installTiming: UpdateInstallTiming | null;
   ring: string;
   halted: boolean;
   haltReason: string | null;
@@ -174,6 +178,7 @@ export function parseTrafficCopPolicy(raw: unknown): TrafficCopUpdatePolicy | nu
     track,
     trackSource,
     trackUpdatedAt: numberOrNull(root.trackUpdatedAt),
+    installTiming: normalizeUpdateInstallTiming(root.installTiming),
     ring: stringOrNull(root.ring) ?? "default",
     halted: root.halted === true,
     haltReason: stringOrNull(root.haltReason),
@@ -309,23 +314,29 @@ export async function fetchTrafficCopPolicy(args: {
   return parsed;
 }
 
-export async function setTrafficCopAccountTrack(args: {
+type AccountWriteArgs = {
   baseUrl: string;
   accessToken: string;
   machineKey?: string | null;
-  track: UpdateTrack;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
-}): Promise<{ ok: true; track: UpdateTrack; updatedAt: number }> {
+};
+
+/** A refused write throws an Error with the answer's `status`. */
+async function putAccountChoice(
+  args: AccountWriteArgs,
+  route: string,
+  body: Record<string, unknown>,
+): Promise<Record<string, unknown> | null> {
   const base = normalizeTrafficCopBaseUrl(args.baseUrl);
   if (!base) throw new Error("traffic_cop_no_base_url");
-  const response = await (args.fetchImpl ?? fetch)(`${base}/updates/track`, {
+  const response = await (args.fetchImpl ?? fetch)(`${base}/updates/${route}`, {
     method: "PUT",
     headers: buildTrafficCopHeaders(
       { accessToken: args.accessToken, machineKey: args.machineKey },
       { accept: "application/json", "content-type": "application/json" },
     ),
-    body: JSON.stringify({ track: args.track }),
+    body: JSON.stringify(body),
     cache: "no-store",
     redirect: "error",
     signal: AbortSignal.timeout(args.timeoutMs ?? TRAFFIC_COP_TIMEOUT_MS),
@@ -341,10 +352,31 @@ export async function setTrafficCopAccountTrack(args: {
     }
     throw Object.assign(new Error(detail), { status: response.status });
   }
-  const body = asRecord(await response.json());
-  const savedTrack = normalizeUpdateTrack(body?.track) ?? args.track;
-  const updatedAt = numberOrNull(body?.updatedAt) ?? Date.now();
-  return { ok: true, track: savedTrack, updatedAt };
+  return asRecord(await response.json());
+}
+
+export async function setTrafficCopAccountTrack(
+  args: AccountWriteArgs & { track: UpdateTrack },
+): Promise<{ ok: true; track: UpdateTrack; updatedAt: number }> {
+  const body = await putAccountChoice(args, "track", { track: args.track });
+  return {
+    ok: true,
+    track: normalizeUpdateTrack(body?.track) ?? args.track,
+    updatedAt: numberOrNull(body?.updatedAt) ?? Date.now(),
+  };
+}
+
+/** False when the server is too old to keep an install timing: the choice is then this computer's own. */
+export async function setTrafficCopInstallTiming(
+  args: AccountWriteArgs & { installTiming: UpdateInstallTiming },
+): Promise<boolean> {
+  try {
+    await putAccountChoice(args, "install-timing", { installTiming: args.installTiming });
+    return true;
+  } catch (error) {
+    if ((error as { status?: number }).status === 404) return false;
+    throw error;
+  }
 }
 
 export type TrafficCopUpdateHealthReport = {

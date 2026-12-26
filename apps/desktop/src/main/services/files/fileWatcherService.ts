@@ -3,7 +3,7 @@ import path from "node:path";
 import type { FileChangeEvent } from "../../../shared/types";
 import { watchTree, type TreeWatcher, type TreeWatcherEvent, type TreeWatcherOptions } from "../shared/treeWatcher";
 import { pathKey } from "../shared/pathCompare";
-import { normalizeRelative } from "../shared/utils";
+import { normalizeNativeRelative } from "../shared/utils";
 import { ADE_DIR_NAME_PATTERN, isUnderAdeDirRelative, withCurrentAdeDirName } from "../../../shared/adeDirNames";
 import { isVolatileAdeRuntimePath } from "../../../shared/adeLayout";
 
@@ -182,7 +182,7 @@ export function createFileWatcherService() {
   const ignoredPatternsFor = (rootPath: string, includeIgnored: boolean): TreeWatcherOptions["ignored"] => [
     ...(includeIgnored ? ALWAYS_IGNORED_PATTERNS : DEFAULT_IGNORED_PATTERNS),
     (candidatePath: string) => {
-      const relPath = normalizeRelative(path.relative(rootPath, candidatePath));
+      const relPath = normalizeNativeRelative(path.relative(rootPath, candidatePath));
       if (!relPath || relPath.startsWith("../") || path.isAbsolute(relPath)) return false;
       // Match build-artifact folders on the workspace-relative path so a repo
       // cloned under an ancestor named `target` or `coverage` is never blinded.
@@ -239,7 +239,7 @@ export function createFileWatcherService() {
     const forward = (kind: TreeWatcherEvent, absPath: string) => {
       if (!currentManaged.active || currentManaged.subscribers.size === 0) return;
       const relRaw = path.relative(currentManaged.rootPath, absPath);
-      const relPath = normalizeRelative(relRaw);
+      const relPath = normalizeNativeRelative(relRaw);
       if (!relPath || relPath.startsWith(".git/") || relPath === ".git") return;
       if (BUILD_ARTIFACT_DIR_PATTERN.test(relPath)) return;
       if (!currentManaged.includeIgnored && isUnderAdeDirRelative(relPath)) return;

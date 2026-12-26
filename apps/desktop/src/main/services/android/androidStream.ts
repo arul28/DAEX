@@ -31,7 +31,7 @@ import type {
   AndroidStreamTransport,
   AndroidTouchEvent,
 } from "../../../shared/types/androidEmulator";
-import { runAdbText } from "./adb";
+import { runAdb, runAdbText } from "./adb";
 import { parseWmSize } from "./androidDeviceShell";
 import { AndroidEmulatorFailure } from "./androidEmulatorErrors";
 import { createAndroidStreamServer, type AndroidStreamServer } from "./androidStreamServer";
@@ -68,6 +68,8 @@ const FIRST_CONFIG_TIMEOUT_MS = 20_000;
 const MAX_RESTARTS = 3;
 const RESTART_WINDOW_MS = 60_000;
 const RESTART_BACKOFF_MS = 500;
+/** How long a touch waits for a new session's first config; adb input takes it after that. */
+const TOUCH_READY_TIMEOUT_MS = 5_000;
 
 class AndroidStreamError extends Error {
   constructor(
@@ -106,6 +108,15 @@ export type AndroidStreamStartArgs = {
   videoEncoder?: string | null;
   logger?: Logger | null;
 };
+
+/** One finger of a live gesture. The point is a fraction of the video frame. */
+export type AndroidLiveFinger = { action: "down" | "move" | "up"; slot: 0 | 1; x: number; y: number };
+
+/**
+ * The live fingers' pointer ids. The server takes any id, so these stay clear
+ * of a browser's or a phone's own (0 and up) and of scrcpy's special ones.
+ */
+const LIVE_POINTER_IDS = [-101n, -102n] as const;
 
 const DECODER_IDLE_TIMEOUT_MS = 60_000;
 const HASH_FRAME_WIDTH = 160;
@@ -377,6 +388,12 @@ type DeviceStream = {
   failure: AndroidStreamError | null;
   firstConfig: { promise: Promise<void>; resolve: () => void };
   lastEnd: ScrcpySessionEnd | null;
+  /** The session has not sent its first config yet. */
+  awaitingConfig: boolean;
+  /** Settles when this session sends its first config, or ends without one. */
+  sessionConfig: { promise: Promise<void>; resolve: () => void };
+  /** Where each live finger of this session is down, by slot, as fractions of the frame. */
+  liveFingers: Map<0 | 1, { x: number; y: number }>;
   /** The last config packet, so a tap that joins mid-stream knows the SPS and PPS. */
   lastConfigPacket: ScrcpyVideoPacket | null;
   /** Readers of the raw packets (a recording). Kept across a session restart. */
@@ -414,8 +431,10 @@ export function createAndroidStreamHub() {
     streamServer ??= createAndroidStreamServer({
       logger: serverLogger,
       requestKeyframe: (serial) => {
-        const control = devices.get(serial)?.session?.control;
-        if (!control?.isOpen()) return;
+        const device = devices.get(serial);
+        const control = device?.session?.control;
+        // A new session opens with a keyframe: a reset before it is a second restart.
+        if (!device || device.awaitingConfig || !control?.isOpen()) return;
         void control.send([encodeResetVideo()]).catch(() => undefined);
       },
     });
@@ -463,11 +482,31 @@ export function createAndroidStreamHub() {
     return device.displayRead;
   };
 
+  /**
+   * The video size a touch may name now. A new scrcpy server has no map from
+   * video to display until its capture starts, and it injects a touch that
+   * comes earlier at its raw video pixels (0.43 of the way down a 1080x2400
+   * phone). The first config packet proves the capture runs, so the size kept
+   * from the session before it does not count until then.
+   */
+  const touchVideo = (device: DeviceStream) =>
+    device.session && !device.awaitingConfig ? device.builder.currentConfig() : null;
+
+  const waitForTouchVideo = async (device: DeviceStream): Promise<void> => {
+    if (!device.session || !device.awaitingConfig) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      device.sessionConfig.promise,
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, TOUCH_READY_TIMEOUT_MS); }),
+    ]);
+    clearTimeout(timer);
+  };
+
   // Frames and touches must agree on the same device-to-video transform.
   // wm can switch screens before scrcpy. Allow encoder block rounding only.
   const geometry = (device: DeviceStream) => {
     const display = device.displaySize;
-    const video = device.builder.currentConfig();
+    const video = touchVideo(device);
     if (!display || !video || !(display.width > 0 && display.height > 0)) return null;
     const long = Math.max(display.width, display.height);
     const short = Math.min(display.width, display.height);
@@ -479,9 +518,40 @@ export function createAndroidStreamHub() {
       : { video, width: short, height: long };
   };
 
+  const sendFingers = (
+    control: ScrcpySession["control"],
+    video: { width: number; height: number },
+    fingers: readonly AndroidLiveFinger[],
+  ): Promise<void> => control.send(fingers.map((finger) => encodeInjectTouch({
+    action: finger.action,
+    pointerId: LIVE_POINTER_IDS[finger.slot],
+    x: Math.min(video.width - 1, finger.x * video.width),
+    y: Math.min(video.height - 1, finger.y * video.height),
+    videoWidth: video.width,
+    videoHeight: video.height,
+  })));
+
+  /**
+   * Ends the session on purpose. A live finger comes up first: Android keeps an
+   * injected finger down after the server that put it there is gone.
+   */
+  const endSession = async (device: DeviceStream): Promise<void> => {
+    const { session } = device;
+    device.session = null;
+    device.sessionConfig.resolve();
+    const video = device.builder.currentConfig();
+    const fingers = [...device.liveFingers].map(([slot, at]) => ({ action: "up" as const, slot, ...at }));
+    device.liveFingers.clear();
+    if (!session) return;
+    if (video && fingers.length > 0) await sendFingers(session.control, video, fingers).catch(() => undefined);
+    await session.stop();
+  };
+
   const openSession = async (device: DeviceStream): Promise<void> => {
     const { args } = device;
     const server = ensureStreamServer(args.logger ?? null);
+    device.awaitingConfig = true;
+    device.sessionConfig = deferred();
     const session = await startScrcpySession(
       {
         adbPath: args.adbPath,
@@ -516,6 +586,12 @@ export function createAndroidStreamHub() {
             server.recordError(args.serial, getErrorMessage(error));
             return;
           }
+          // The builder answers a config that did not change with nothing, so
+          // the packet itself says the session is up.
+          if (packet.config) {
+            device.awaitingConfig = false;
+            device.sessionConfig.resolve();
+          }
           for (const output of outputs) {
             server.publish(args.serial, output);
             if (output.kind === "config") {
@@ -541,6 +617,15 @@ export function createAndroidStreamHub() {
     device.hasher?.stop();
     device.lastEnd = end;
     device.session = null;
+    device.sessionConfig.resolve();
+    if (device.liveFingers.size > 0) {
+      // The server died with a finger down, and Android keeps it there. The
+      // next server cannot lift it, because it did not put it there.
+      device.liveFingers.clear();
+      const { adbPath, serial, logger } = device.args;
+      runAdb(adbPath, ["shell", "input", "motionevent", "CANCEL", "0", "0"], { serial, timeoutMs: 5_000 })
+        .catch((error) => logger?.warn("android.live_finger_left_down", { serial, error: getErrorMessage(error) }));
+    }
     if (end.reason === "stopped" || device.stopped || devices.get(device.args.serial) !== device) return;
     const server = streamServer;
     server?.recordError(device.args.serial, end.message ?? end.reason);
@@ -585,9 +670,7 @@ export function createAndroidStreamHub() {
     if (device.restartTimer) clearTimeout(device.restartTimer);
     device.restartTimer = null;
     streamServer?.stop(serial);
-    const session = device.session;
-    device.session = null;
-    await session?.stop();
+    await endSession(device);
   };
 
   /** Stops every stream and the loopback server. */
@@ -612,6 +695,41 @@ export function createAndroidStreamHub() {
       );
     }
     return { device, session };
+  };
+
+  /** The running session and the transform its touches use, once both are known. */
+  const touchTarget = async (serial: string) => {
+    const { device, session } = runningDevice(serial);
+    const assertSame = (same: boolean) => {
+      if (same && devices.get(serial) === device && device.session === session) return;
+      throw new AndroidStreamError("ANDROID_STREAM_FAILED", "The display changed while preparing the touch.");
+    };
+    await waitForTouchVideo(device);
+    assertSame(true);
+    if (device.displayRead) {
+      const revision = device.displayRevision;
+      await device.displayRead;
+      assertSame(revision === device.displayRevision);
+    }
+    const screen = geometry(device);
+    if (!screen) throw new AndroidStreamError("ANDROID_STREAM_FAILED", "Touch needs matching display and video dimensions.");
+    markStreamInput(device);
+    return { device, session, screen };
+  };
+
+  /** One touch message: device pixels in, video pixels with the video size out. */
+  const touchMessage = (screen: NonNullable<ReturnType<typeof geometry>>, event: AndroidTouchEvent): Buffer => {
+    const { video, width, height } = screen;
+    return encodeInjectTouch({
+      action: event.action,
+      pointerId: typeof event.pointerId === "number" && event.pointerId >= 0
+        ? BigInt(Math.trunc(event.pointerId))
+        : SCRCPY_POINTER_ID_GENERIC_FINGER,
+      x: Math.min(video.width - 1, Math.max(0, event.x * video.width / width)),
+      y: Math.min(video.height - 1, Math.max(0, event.y * video.height / height)),
+      videoWidth: video.width,
+      videoHeight: video.height,
+    });
   };
 
   return {
@@ -659,6 +777,9 @@ export function createAndroidStreamHub() {
         failure: null,
         firstConfig: deferred(),
         lastEnd: null,
+        awaitingConfig: true,
+        sessionConfig: deferred(),
+        liveFingers: new Map(),
         lastConfigPacket: null,
         // A stream that failed and starts again keeps its taps: a recording
         // on it goes on with the new stream's packets.
@@ -723,10 +844,8 @@ export function createAndroidStreamHub() {
         device.preview?.stop();
         device.hasher?.stop();
         device.args = { ...device.args, bitRate: wanted };
-        const session = device.session;
-        device.session = null;
         // A planned stop: `handleSessionEnd` sees "stopped" and does not restart it.
-        await session?.stop();
+        await endSession(device);
         if (device.stopped || devices.get(serial) !== device) return false;
         await openSession(device);
         device.args.logger?.info("android.stream_recapped", { serial, bitRate: wanted ?? ANDROID_STREAM_DEFAULTS.bitRate });
@@ -881,9 +1000,16 @@ export function createAndroidStreamHub() {
       return screen ? { width: screen.width, height: screen.height } : null;
     },
 
-    hasDisplaySize(serial: string): boolean {
+    /**
+     * Whether a touch can go through the stream now. Waits for a session that
+     * just opened (a bit rate change, a restart). When this is false, adb
+     * input takes the touch.
+     */
+    async touchReady(serial: string): Promise<boolean> {
       const device = devices.get(serial);
-      return !!device && geometry(device) !== null;
+      if (!device) return false;
+      await waitForTouchVideo(device);
+      return devices.get(serial) === device && geometry(device) !== null && Boolean(device.session?.control.isOpen());
     },
 
     /**
@@ -895,37 +1021,13 @@ export function createAndroidStreamHub() {
       send(event: AndroidTouchEvent): Promise<void>;
       finish(): void;
     }> {
-      const { device, session } = runningDevice(serial);
-      if (device.displayRead) {
-        const revision = device.displayRevision;
-        await device.displayRead;
-        if (devices.get(serial) !== device || device.session !== session || revision !== device.displayRevision) {
-          throw new AndroidStreamError("ANDROID_STREAM_FAILED", "The display changed while preparing the touch.");
-        }
-      }
-      const screen = geometry(device);
-      if (!screen) throw new AndroidStreamError("ANDROID_STREAM_FAILED", "Touch needs matching display and video dimensions.");
-      const { video, width, height } = screen;
-      markStreamInput(device);
+      const { device, session, screen } = await touchTarget(serial);
       return {
         async send(event: AndroidTouchEvent): Promise<void> {
           if (devices.get(serial) !== device || device.session !== session || !session.control.isOpen()) {
             throw new AndroidStreamError("ANDROID_NOT_RUNNING", `The stream for ${serial} closed during the gesture.`);
           }
-          const x = Math.min(video.width - 1, Math.max(0, event.x * video.width / width));
-          const y = Math.min(video.height - 1, Math.max(0, event.y * video.height / height));
-          await session.control.send([
-            encodeInjectTouch({
-              action: event.action,
-              pointerId: typeof event.pointerId === "number" && event.pointerId >= 0
-                ? BigInt(Math.trunc(event.pointerId))
-                : SCRCPY_POINTER_ID_GENERIC_FINGER,
-              x,
-              y,
-              videoWidth: video.width,
-              videoHeight: video.height,
-            }),
-          ]);
+          await session.control.send([touchMessage(screen, event)]);
         },
         finish(): void {
           markStreamInput(device);
@@ -939,32 +1041,48 @@ export function createAndroidStreamHub() {
      * scaled here. Use one `pointerId` for the whole gesture (down, moves, up).
      */
     async sendTouch(serial: string, event: AndroidTouchEvent): Promise<void> {
-      const { device, session } = runningDevice(serial);
-      if (device.displayRead) {
-        const revision = device.displayRevision;
-        await device.displayRead;
-        if (devices.get(serial) !== device || device.session !== session || revision !== device.displayRevision) {
-          throw new AndroidStreamError("ANDROID_STREAM_FAILED", "The display changed while preparing the touch.");
-        }
+      const { session, screen } = await touchTarget(serial);
+      await session.control.send([touchMessage(screen, event)]);
+    },
+
+    /** The size of the picture a live finger touches, in video pixels; null while a new session opens. */
+    videoSize(serial: string): { width: number; height: number } | null {
+      const device = devices.get(serial);
+      const config = device && !device.stopped ? touchVideo(device) : null;
+      return config ? { width: config.width, height: config.height } : null;
+    },
+
+    /**
+     * Fingers of a live gesture, in one write. Fractions of the frame need no
+     * display size, so this never waits for one. False when the stream cannot
+     * take them now, or restarted since the finger went down.
+     */
+    sendLiveFingers(serial: string, fingers: readonly AndroidLiveFinger[]): boolean {
+      const device = devices.get(serial);
+      const video = device ? touchVideo(device) : null;
+      const control = device?.session?.control;
+      if (!device || device.stopped || !video || !control?.isOpen()) return false;
+      // In order: one write can put a finger down and move it.
+      const down = new Map(device.liveFingers);
+      for (const { action, slot, x, y } of fingers) {
+        if (action !== "down" && !down.has(slot)) return false;
+        if (action === "up") down.delete(slot);
+        else down.set(slot, { x, y });
       }
-      const screen = geometry(device);
-      if (!screen) throw new AndroidStreamError("ANDROID_STREAM_FAILED", "Touch needs matching display and video dimensions.");
-      const { video, width, height } = screen;
-      const x = Math.min(video.width - 1, Math.max(0, event.x * video.width / width));
-      const y = Math.min(video.height - 1, Math.max(0, event.y * video.height / height));
-      markStreamInput(device);
-      await session.control.send([
-        encodeInjectTouch({
-          action: event.action,
-          pointerId: typeof event.pointerId === "number" && event.pointerId >= 0
-            ? BigInt(Math.trunc(event.pointerId))
-            : SCRCPY_POINTER_ID_GENERIC_FINGER,
-          x,
-          y,
-          videoWidth: video.width,
-          videoHeight: video.height,
-        }),
-      ]);
+      device.liveFingers = down;
+      if (fingers.some((finger) => finger.action !== "move")) markStreamInput(device);
+      void sendFingers(control, video, fingers).catch(() => undefined);
+      return true;
+    },
+
+    /**
+     * Asks for a keyframe now. scrcpy has no lighter way than restarting its
+     * encoder on the same session, so the stream server lets one run at a
+     * time. False when no stream runs.
+     */
+    requestKeyframe(serial: string): boolean {
+      const device = devices.get(serial);
+      return Boolean(device && !device.stopped && !device.failure && streamServer?.requestKeyframe(serial));
     },
 
     /** Presses and releases one hardware key. Back also wakes a dark screen. */

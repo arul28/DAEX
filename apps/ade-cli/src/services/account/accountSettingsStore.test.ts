@@ -6,6 +6,9 @@ import {
   createAccountSettingsStore,
   type AccountSettingsRelay,
 } from "./accountSettingsStore";
+import type { ProjectConfigSnapshot } from "../../../../desktop/src/shared/types";
+import { createProjectNewLaneSettings } from "../../../../desktop/src/main/services/lanes/projectNewLaneSettings";
+import { takeLaneTemplateTimes } from "../../../../desktop/src/main/services/lanes/laneTemplateRow";
 import { PushRelayRequestError, type AccountSettingRecord } from "../push/pushRelayClient";
 import { recordAccountChangeMarks } from "./accountChangeMarks";
 
@@ -16,6 +19,9 @@ import { recordAccountChangeMarks } from "./accountChangeMarks";
  */
 
 const USER = "user_ada";
+vi.mock("./sharedAccountAuthService", () => ({
+  getSharedAccountAuthService: () => ({ getStatus: () => ({ signedIn: true, userId: "user_ada" }) }),
+}));
 
 function record(
   scope: string,
@@ -81,6 +87,173 @@ describe("account settings store", () => {
     await store.sync();
     const resent = relay.putAccountSettings.mock.calls.slice(1).flatMap((call) => (call[0] as Array<{ key: string }>).map((entry) => entry.key));
     expect(resent).not.toContain(scout);
+  });
+
+  // Data contract: two computers that change one repository's lane templates at the same time lose none of them.
+  describe("lane templates of two computers", () => {
+    const REPO = "repo:github.com/acme/app";
+    const KEY = "lanes.templates";
+    const template = (id: string, name = id) => ({ id, name });
+    let clock: number;
+    let row: AccountSettingRecord | null;
+    /** What the account holds, without the time of each template. */
+    const onAccount = () => takeLaneTemplateTimes(row!.value).value;
+    /** The relay's own rule (`staleWriteThreshold`): a row is replaced by its own device, or when no newer one is there. */
+    const accountRelay = (duringPut?: () => void): AccountSettingsRelay => ({
+      async getAccountSettings({ since } = {}) {
+        const settings = row && (!since || row.updatedAt > since) ? [structuredClone(row)] : [];
+        return { settings, cursor: row?.updatedAt ?? since ?? null, truncated: false };
+      },
+      async putAccountSettings([write], deviceId, options) {
+        duringPut?.();
+        clock += 1_000;
+        const stamp = new Date(clock).toISOString();
+        const limit = options?.relayTimes ? Math.min(clock, Date.parse(write!.writtenAt!)) + 5_000 : clock;
+        if (row && Date.parse(row.updatedAt) > limit && !(deviceId && row.writerDeviceId === deviceId)) {
+          return { updatedAt: null, results: [{ status: "stale", current: structuredClone(row) }] };
+        }
+        row = { scope: write!.scope, key: write!.key, value: structuredClone(write!.value), updatedAt: stamp, changedAt: write!.changedAt ?? null, writerDeviceId: deviceId };
+        return { updatedAt: stamp, results: [{ status: "written" }] };
+      },
+      deleteAccountSetting: async () => true,
+    });
+    const computer = (name: string, accountRelayHere = accountRelay()) => {
+      const store = makeStore({ adeDir: path.join(adeDir, name), getDeviceId: () => name, relay: accountRelayHere, now: () => clock });
+      const save = (...templates: unknown[]) => {
+        clock += 1_000;
+        store.set(REPO, KEY, templates);
+      };
+      return { sync: () => store.sync(), save, store, templates: () => store.get(REPO, KEY) };
+    };
+    beforeEach(() => {
+      clock = Date.parse("2026-09-16T00:00:00.000Z");
+      row = null;
+    });
+
+    it("joins what each changed while the other was offline, and brings no deleted template back", async () => {
+      const laptop = computer("laptop");
+      const desk = computer("desk");
+      laptop.save(template("a"), template("b"), template("c"), template("d"));
+      await laptop.sync();
+      await desk.sync();
+      clock += 3_600_000;
+
+      // Offline, for longer than the store's own stale check allows.
+      laptop.save(template("a"), template("c", "c laptop"), template("d", "d laptop"), template("laptop"));
+      clock += 3_600_000;
+      desk.save(template("a"), template("b", "b desk"), template("c", "c desk"), template("d"), template("desk"));
+      await desk.sync();
+      // The laptop's list is the newest now, but its "c" is still the older one.
+      laptop.save(template("a"), template("c", "c laptop"), template("d", "d laptop"), template("laptop"), template("late"));
+      // A restart keeps what the laptop started from.
+      const restarted = computer("laptop");
+      await restarted.sync();
+      await desk.sync();
+
+      expect(restarted.templates()).toEqual([
+        template("a"), template("c", "c desk"), template("d", "d laptop"), template("desk"), template("laptop"), template("late"),
+      ]);
+      expect(desk.templates()).toEqual(restarted.templates());
+      expect(onAccount()).toEqual(restarted.templates());
+      // The next change here starts from the joined list.
+      restarted.save(template("a"));
+      await restarted.sync();
+      expect(onAccount()).toEqual([template("a")]);
+    });
+
+    it("keeps both computers' templates when one is saved during the upload that joins them", async () => {
+      const desk = computer("desk");
+      desk.save(template("a"));
+      await desk.sync();
+      let saveDuringPut: (() => void) | null = null;
+      const laptop = computer("laptop", accountRelay(() => {
+        saveDuringPut?.();
+        saveDuringPut = null;
+      }));
+      await laptop.sync();
+      desk.save(template("a"), template("desk"));
+      await desk.sync();
+      laptop.save(template("a"), template("one"));
+      saveDuringPut = () => laptop.save(template("one"), template("two"));
+      await laptop.sync();
+      expect(laptop.templates()).toEqual([template("desk"), template("one"), template("two")]);
+      await laptop.sync();
+      await desk.sync();
+      expect(desk.templates()).toEqual(laptop.templates());
+    });
+
+    it("sends nothing more once another account signed in during the upload", async () => {
+      const desk = computer("desk");
+      desk.save(template("a"));
+      await desk.sync();
+      let puts = 0;
+      const laptop = computer("laptop", accountRelay(() => {
+        puts += 1;
+        accountUserId = "user_bob";
+      }));
+      laptop.save(template("laptop"));
+      // The relay answers that the desk's list is newer: joined, it would be sent again.
+      await laptop.sync();
+      expect(puts).toBe(1);
+      expect(onAccount()).toEqual([template("a")]);
+      expect(laptop.templates()).toBeUndefined();
+    });
+
+    it("a joined list is not replaced by the list from before when DAEX stops ahead of the answer", async () => {
+      const desk = computer("desk");
+      desk.save(template("a"));
+      await desk.sync();
+      const real = accountRelay();
+      let stop: (() => void) | null = null;
+      const stopping = new Promise<void>((resolve) => { stop = resolve; });
+      const laptop = computer("laptop", {
+        ...real,
+        async putAccountSettings(...args) {
+          const answer = await real.putAccountSettings(...args);
+          if (answer?.results?.[0]?.status !== "written") return answer;
+          stop!();
+          return new Promise(() => {});
+        },
+      });
+      await laptop.sync();
+      desk.save(template("a"), template("desk"));
+      await desk.sync();
+      laptop.save(template("a"), template("laptop"));
+      void laptop.sync();
+      await stopping;
+      const restarted = computer("laptop");
+      await restarted.sync();
+      expect(onAccount()).toEqual([template("a"), template("desk"), template("laptop")]);
+      expect(restarted.templates()).toEqual(onAccount());
+    });
+
+    it("keeps a joined list that is over the cap on this computer, and nothing of the account is lost", async () => {
+      const laptop = computer("laptop");
+      const desk = computer("desk");
+      desk.save(template("desk", "x".repeat(9_000)));
+      await desk.sync();
+      laptop.save(template("laptop", "y".repeat(9_000)));
+      await laptop.sync();
+      expect((laptop.templates() as Array<{ id: string }>).map(({ id }) => id)).toEqual(["desk", "laptop"]);
+      expect(laptop.store.lastOnAccount(REPO, KEY)).toEqual(onAccount());
+      // The account refuses that list, so its sync is not a clean one. The project splits it all the same.
+      expect(laptop.store.health()).toMatchObject({ state: "failing", parked: 1 });
+      const project = createProjectNewLaneSettings({
+        projectRoot: path.join(adeDir, "app"),
+        settingsDir: path.join(adeDir, "app-home"),
+        accountStore: laptop.store,
+        projectConfigService: { get: () => ({ effective: {}, local: {} }) as unknown as ProjectConfigSnapshot },
+        logger: { info: () => {}, warn: () => {} },
+        readOriginUrl: () => "https://github.com/acme/app.git",
+      });
+      expect(project.splitTemplates()).toBe(true);
+      await laptop.sync();
+      expect(laptop.store.health()).toMatchObject({ state: "ok", parked: 0, pendingChanges: 0 });
+      expect((onAccount() as Array<{ id: string }>).map(({ id }) => id)).toEqual(["desk"]);
+      expect(project.getTemplates().map(({ id }) => id)).toEqual(["desk", "laptop"]);
+      expect(project.notices().map(({ kind }) => kind)).toEqual(["kept_here"]);
+      expect(project.splitTemplates()).toBe(false);
+    });
   });
 
   it("answers a read from the cache without touching the network", () => {

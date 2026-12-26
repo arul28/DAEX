@@ -11,6 +11,7 @@ import {
   MAX_THREAD_COMMENT_EXCERPT_CHARS,
   THREAD_COMMENT_GONE_MESSAGE,
   THREAD_COMMENT_MISSING_MESSAGE,
+  THREAD_COMMENT_REVISION_CHANGED_MESSAGE,
   cleanThreadCommentBody,
   collapseWhitespace,
   formatThreadReviewBlock,
@@ -18,6 +19,7 @@ import {
   normalizeThreadCommentClientId,
   parseGuestCommentSelections,
   parseThreadCommentClientIds,
+  threadCommentMovedOn,
   threadCommentRevision,
   type ChatThreadComment,
   type ChatThreadCommentCreateArgs,
@@ -37,11 +39,26 @@ import {
 export type ThreadCommentService = ReturnType<typeof createThreadCommentService>;
 
 /**
- * `goneClientIds`: client ids of comments that left the list (sent or
+ * `goneClientIds`: `goneClientKey`s of comments that left the list (sent or
  * deleted), oldest first, so a retry after a restart cannot bring one back.
- * An older build reads only `comments`.
+ * An older build reads the owner's and skips a guest's.
  */
 type ThreadCommentFile = { version: 1; comments: ChatThreadComment[]; goneClientIds?: string[] };
+
+/** The author's part of a gone key: empty for the owner. No client id has a `\0`. */
+function goneAuthorPrefix(author: AdeMessageAuthor | null | undefined): string {
+  return author ? `${author.kind}\0${author.userId}\0` : "";
+}
+
+/** A gone comment's client id, scoped by author: a guest's id never meets the owner's or another guest's. */
+function goneClientKey(clientId: string, author: AdeMessageAuthor | null | undefined): string {
+  return `${goneAuthorPrefix(author)}${clientId}`;
+}
+
+function isGoneClientKey(value: unknown): value is string {
+  return typeof value === "string"
+    && normalizeThreadCommentClientId(value.slice(value.lastIndexOf("\0") + 1)) !== undefined;
+}
 
 /** The one rule for a chat id that may name a comment file. */
 export function isThreadCommentSessionId(sessionId: string): boolean {
@@ -86,7 +103,7 @@ function sameAuthor(a: AdeMessageAuthor | null | undefined, b: AdeMessageAuthor 
 }
 
 /** Client ids of comments a send took or a delete removed, remembered per chat so a late retry cannot bring one back. */
-const MAX_GONE_CLIENT_IDS_PER_SESSION = 200;
+const MAX_GONE_CLIENT_IDS_PER_AUTHOR = 200;
 
 /**
  * Old comments have no author and read as the host's own user. The stored
@@ -121,7 +138,8 @@ export function createThreadCommentService({
   const pendingPersist = new Set<string>();
   /**
    * Client ids of comments that left the list (sent or deleted), the last
-   * `MAX_GONE_CLIENT_IDS_PER_SESSION` per chat. A create that repeats one is a
+   * `MAX_GONE_CLIENT_IDS_PER_AUTHOR` of each author per chat, so a guest never
+   * pushes out the owner's. A create that repeats one is a
    * retry whose first attempt landed and is already gone, so it must not make
    * the comment again. Saved in the chat's comment file with the removal, and
    * read back with it, so a host restart keeps them.
@@ -135,12 +153,12 @@ export function createThreadCommentService({
         gone = new Set();
         goneClientIds.set(sessionId, gone);
       }
-      gone.delete(comment.clientId);
-      gone.add(comment.clientId);
-      for (const oldest of gone) {
-        if (gone.size <= MAX_GONE_CLIENT_IDS_PER_SESSION) break;
-        gone.delete(oldest);
-      }
+      const key = goneClientKey(comment.clientId, comment.author);
+      gone.delete(key);
+      gone.add(key);
+      const prefix = goneAuthorPrefix(comment.author);
+      const ofAuthor = [...gone].filter((entry) => entry.slice(0, entry.lastIndexOf("\0") + 1) === prefix);
+      for (const oldest of ofAuthor.slice(0, -MAX_GONE_CLIENT_IDS_PER_AUTHOR)) gone.delete(oldest);
     }
   };
 
@@ -194,11 +212,7 @@ export function createThreadCommentService({
       }
       const storedGone = parsed && typeof parsed === "object" ? (parsed as { goneClientIds?: unknown }).goneClientIds : null;
       if (Array.isArray(storedGone)) {
-        const gone = new Set<string>();
-        for (const entry of storedGone.slice(-MAX_GONE_CLIENT_IDS_PER_SESSION)) {
-          const clientId = normalizeThreadCommentClientId(entry);
-          if (clientId) gone.add(clientId);
-        }
+        const gone = new Set(storedGone.filter(isGoneClientKey));
         if (gone.size) goneClientIds.set(sessionId, gone);
       }
     } catch (error) {
@@ -292,7 +306,7 @@ export function createThreadCommentService({
     if (clientId) {
       const existing = current.find((comment) => comment.clientId === clientId && sameAuthor(comment.author, options.author));
       if (existing) return existing;
-      if (goneClientIds.get(args.sessionId)?.has(clientId)) {
+      if (goneClientIds.get(args.sessionId)?.has(goneClientKey(clientId, options.author))) {
         throw new Error(THREAD_COMMENT_GONE_MESSAGE);
       }
     }
@@ -324,18 +338,25 @@ export function createThreadCommentService({
     const index = current.findIndex((comment) => comment.id === args.commentId);
     if (index < 0) throw new Error(THREAD_COMMENT_MISSING_MESSAGE);
     const previous = current[index]!;
+    if (threadCommentMovedOn(previous, args.expectedRevision)) throw new Error(THREAD_COMMENT_REVISION_CHANGED_MESSAGE);
     const body = args.body === undefined ? previous.body : cleanThreadCommentBody(args.body);
     if (!body) throw new Error("A comment cannot be empty. Delete it instead.");
     // The owner ticked a guest's comment for the text it had: new text waits for a new tick.
     const bodyChanged = body !== previous.body;
     const guestTextChanged = previous.author?.kind === "guest" && bodyChanged;
+    const nextIncludeInNextSend = typeof args.includeInNextSend === "boolean"
+      ? args.includeInNextSend
+      : guestTextChanged ? false : previous.includeInNextSend;
+    // Idempotent retry: skip rewriting disk and fanning out a redundant meta
+    // event. Not while the list is unsaved: that write must run, and may fail.
+    if (!bodyChanged && nextIncludeInNextSend === previous.includeInNextSend && !pendingPersist.has(args.sessionId)) {
+      return previous;
+    }
     const next: ChatThreadComment = {
       ...previous,
       body,
       ...(bodyChanged ? { revision: threadCommentRevision(previous) + 1 } : {}),
-      includeInNextSend: typeof args.includeInNextSend === "boolean"
-        ? args.includeInNextSend
-        : guestTextChanged ? false : previous.includeInNextSend,
+      includeInNextSend: nextIncludeInNextSend,
       updatedAt: now(),
     };
     const comments = [...current];
@@ -384,7 +405,7 @@ export function createThreadCommentService({
           const merged = [...taken.filter((comment) => !present.has(comment.id)), ...latest];
           // Back in the list: a retry finds them again instead of being refused.
           const goneIds = goneClientIds.get(sessionId);
-          for (const comment of taken) if (comment.clientId) goneIds?.delete(comment.clientId);
+          for (const comment of taken) if (comment.clientId) goneIds?.delete(goneClientKey(comment.clientId, comment.author));
           try {
             write(sessionId, merged);
           } catch (error) {

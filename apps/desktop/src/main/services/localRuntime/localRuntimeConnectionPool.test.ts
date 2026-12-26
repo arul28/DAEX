@@ -6,6 +6,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { build } from "esbuild";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { signalChildProcessTree } from "../shared/utils";
 import { isAdeRuntimeNamedPipePath } from "../../../shared/adeRuntimeIpc";
@@ -22,11 +23,9 @@ vi.mock("electron", () => ({
 
 // The one `ps` probe the pool uses to bind a pid to a process. Mocked at the
 // module so the tests state a start time instead of depending on this machine.
-vi.mock("../processes/processStartTime", () => ({
+vi.mock("../processes/processStartTime", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../processes/processStartTime")>(),
   readProcessStartTimeMs: vi.fn((): number | null => null),
-  // The CLI's exclusive lock imports these through the pool's module graph.
-  processStartTimeReader: () => () => null,
-  computerBootedAtMs: () => Date.now() - 60_000,
 }));
 
 import {
@@ -52,7 +51,6 @@ import {
   LOCAL_RUNTIME_ACTION_REGISTRY_TIMEOUT_MS,
   LOCAL_RUNTIME_EVENT_POLL_TIMEOUT_MS,
   LOCAL_RUNTIME_SYNC_TIMEOUT_MS,
-  localRuntimeSourceCliStartupConnectMaxMs,
 } from "./localRuntimeTimeoutPolicy";
 import { LANE_GIT_WRITE_ACTION_TIMEOUT_MS } from "../git/gitTimeouts";
 
@@ -191,28 +189,31 @@ function withTsxNodeOptions(value: string | undefined, loaderPath: string): stri
   return existing ? `${existing} --import ${loaderUrl}` : `--import ${loaderUrl}`;
 }
 
-// The brain this suite spawns runs from source, like the pool's own spawn, so
-// it gets the source-CLI allowance. A ceiling, not a sleep: a healthy brain is
-// reachable in a few seconds; a loaded CI runner on Node 24 can need 15.
-const RUNTIME_SOCKET_READY_TIMEOUT_MS = localRuntimeSourceCliStartupConnectMaxMs(process.platform);
-
-async function waitForRuntimeSocket(
-  socketPath: string,
-  timeoutMs = RUNTIME_SOCKET_READY_TIMEOUT_MS,
-): Promise<void> {
-  await vi.waitFor(async () => {
-    let client: RawRuntimeSocketClient | null = null;
-    try {
-      client = await RawRuntimeSocketClient.connect(socketPath);
-      await client.request("ade/initialize", {
-        protocolVersion: "2025-06-18",
-        clientName: "local-runtime-test-readiness",
-        identity: { role: "external", callerId: "local-runtime-test-readiness" },
-      });
-    } finally {
-      client?.close();
-    }
-  }, { timeout: timeoutMs, interval: 100 });
+/**
+ * Resolves when the daemon prints that it listens, and rejects with its stderr
+ * when it ends first. It has no limit of its own: the first start from source
+ * compiles the CLI, and only the test's budget says how long that may take.
+ * When that budget ends, teardown stops the daemon, and vitest shows only a
+ * timeout. So the reason also goes to the console.
+ */
+function waitForRuntimeListening(daemon: ChildProcess): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let stderr = "";
+    let listening = false;
+    daemon.stderr!.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+      if (listening || !stderr.includes(" brain listening on ")) return;
+      listening = true;
+      resolve();
+    });
+    daemon.once("error", reject);
+    daemon.once("close", (code, signal) => {
+      if (listening) return;
+      const reason = `The test brain ended before it listened (code ${code}, signal ${signal}):\n${stderr}`;
+      console.error(reason);
+      reject(new Error(reason));
+    });
+  });
 }
 
 /**
@@ -250,7 +251,7 @@ function startServeProcess(args: {
   const child = spawn(process.execPath, [args.cliPath, "serve", "--socket", args.socketPath, "--no-sync"], {
     cwd: args.cwd,
     env: args.env,
-    stdio: ["ignore", "ignore", "ignore"],
+    stdio: ["ignore", "ignore", "pipe"],
     detached: process.platform !== "win32",
   });
   spawnedDaemons.add(child);
@@ -935,7 +936,7 @@ describe("local runtime connection pool", () => {
     });
 
     try {
-      await waitForRuntimeSocket(socketPath);
+      await waitForRuntimeListening(daemon);
       process.env.ADE_CLI_JS = cliPath;
       process.env.ADE_HOME = adeHome;
       process.env.ADE_RUNTIME_SOCKET_PATH = socketPath;
@@ -3249,6 +3250,9 @@ setInterval(() => {}, 1000);
       ADE_RUNTIME_SOCKET_PATH: socketPath,
       ADE_CLI_VERSION: "1.2.3",
       ADE_RUNTIME_BUILD_HASH: expectedBuildHash!,
+      // Without it the brain serves as an agent, and the pool starts a second
+      // brain that ends with its first client.
+      ADE_DEFAULT_ROLE: "cto",
       NODE_OPTIONS: withTsxNodeOptions(originalEnv.NODE_OPTIONS, tsxLoaderPath),
     };
     const daemon = startServeProcess({
@@ -3261,7 +3265,7 @@ setInterval(() => {}, 1000);
     let secondPool: LocalRuntimeConnectionPool | null = null;
 
     try {
-      await waitForRuntimeSocket(socketPath);
+      await waitForRuntimeListening(daemon);
       process.env.ADE_CLI_JS = cliPath;
       process.env.ADE_HOME = adeHome;
       process.env.ADE_RUNTIME_SOCKET_PATH = socketPath;
@@ -3301,12 +3305,41 @@ setInterval(() => {}, 1000);
     }
   }, 45_000);
 
+  // Each isolation case starts two real daemons. Loading the CLI through tsx
+  // again during the second spawn can consume the pool's entire 30 s Windows
+  // deadline. Bundle this checkout once, keeping the packaged runtime's native
+  // dependencies external. The attach and dev-version tests still boot cli.ts.
+  let bundleDir: string | undefined;
+  afterAll(() => {
+    if (bundleDir) removeTempDir(bundleDir);
+  });
+
+  async function isolationCli(adeCliRoot: string): Promise<string> {
+    if (bundleDir) return path.join(bundleDir, "cli.cjs");
+    const modules = path.join(adeCliRoot, "node_modules");
+    const dir = fs.mkdtempSync(path.join(modules, ".ade-test-runtime-"));
+    const cliPath = path.join(dir, "cli.cjs");
+    try {
+      await build({
+        entryPoints: [path.join(adeCliRoot, "src", "cli.ts")],
+        platform: "node", format: "cjs", target: "node22", bundle: true,
+        external: ["@anthropic-ai/claude-agent-sdk", "@cursor/sdk", "chokidar", "node-pty", "sqlite3", "zod"],
+        nodePaths: [modules],
+        alias: { electron: path.join(adeCliRoot, "src", "electronUnavailableStub.cjs") },
+        define: { "import.meta.url": JSON.stringify(pathToFileURL(cliPath).href) },
+        outfile: cliPath,
+      });
+    } catch (error) {
+      removeTempDir(dir);
+      throw error;
+    }
+    bundleDir = dir;
+    return cliPath;
+  }
+
   it("preserves an incompatible local daemon and starts an isolated runtime when versions diverge", async () => {
     const adeCliRoot = path.resolve(process.cwd(), "../ade-cli");
-    const cliPath = path.join(adeCliRoot, "src", "cli.ts");
-    const tsxLoaderPath = path.join(adeCliRoot, "node_modules", "tsx", "dist", "loader.mjs");
-    expect(fs.existsSync(cliPath)).toBe(true);
-    expect(fs.existsSync(tsxLoaderPath)).toBe(true);
+    const cliPath = await isolationCli(adeCliRoot);
 
     const adeHome = makeTempDir("ade-local-runtime-version-");
     const projectRoot = makeTempDir("ade-local-runtime-version-project-");
@@ -3316,13 +3349,13 @@ setInterval(() => {}, 1000);
       ADE_CLI_JS: process.env.ADE_CLI_JS,
       ADE_HOME: process.env.ADE_HOME,
       ADE_RUNTIME_SOCKET_PATH: process.env.ADE_RUNTIME_SOCKET_PATH,
-      NODE_OPTIONS: process.env.NODE_OPTIONS,
+      ADE_DISABLE_TOOLS_FETCH: process.env.ADE_DISABLE_TOOLS_FETCH,
     };
     const baseEnv = {
       ...process.env,
       ADE_HOME: adeHome,
       ADE_RUNTIME_SOCKET_PATH: socketPath,
-      NODE_OPTIONS: withTsxNodeOptions(originalEnv.NODE_OPTIONS, tsxLoaderPath),
+      ADE_DISABLE_TOOLS_FETCH: "1",
     };
     const oldDaemon = startServeProcess({
       cliPath,
@@ -3345,11 +3378,11 @@ setInterval(() => {}, 1000);
     let secondPool: LocalRuntimeConnectionPool | null = null;
 
     try {
-      await waitForRuntimeSocket(socketPath);
+      await waitForRuntimeListening(oldDaemon);
       process.env.ADE_CLI_JS = cliPath;
       process.env.ADE_HOME = adeHome;
       process.env.ADE_RUNTIME_SOCKET_PATH = socketPath;
-      process.env.NODE_OPTIONS = baseEnv.NODE_OPTIONS;
+      process.env.ADE_DISABLE_TOOLS_FETCH = "1";
 
       pool = new LocalRuntimeConnectionPool("2.0.0", logger as never, { disableSync: true });
       const registered = await pool.ensureProject(projectRoot);
@@ -3420,14 +3453,7 @@ setInterval(() => {}, 1000);
       pool?.dispose();
       await shutdownRuntime(socketPath);
       reapDaemonTree(oldDaemon);
-      if (originalEnv.ADE_CLI_JS === undefined) delete process.env.ADE_CLI_JS;
-      else process.env.ADE_CLI_JS = originalEnv.ADE_CLI_JS;
-      if (originalEnv.ADE_HOME === undefined) delete process.env.ADE_HOME;
-      else process.env.ADE_HOME = originalEnv.ADE_HOME;
-      if (originalEnv.ADE_RUNTIME_SOCKET_PATH === undefined) delete process.env.ADE_RUNTIME_SOCKET_PATH;
-      else process.env.ADE_RUNTIME_SOCKET_PATH = originalEnv.ADE_RUNTIME_SOCKET_PATH;
-      if (originalEnv.NODE_OPTIONS === undefined) delete process.env.NODE_OPTIONS;
-      else process.env.NODE_OPTIONS = originalEnv.NODE_OPTIONS;
+      for (const [key, value] of Object.entries(originalEnv)) restoreEnvVar(key, value);
       removeTempDir(projectRoot);
       removeTempDir(secondProjectRoot);
       removeTempDir(adeHome);
@@ -3475,7 +3501,7 @@ setInterval(() => {}, 1000);
     let pool: LocalRuntimeConnectionPool | null = null;
 
     try {
-      await waitForRuntimeSocket(socketPath);
+      await waitForRuntimeListening(daemon);
       process.env.ADE_CLI_JS = cliPath;
       process.env.ADE_HOME = adeHome;
       process.env.ADE_RUNTIME_SOCKET_PATH = socketPath;
@@ -3527,10 +3553,7 @@ setInterval(() => {}, 1000);
 
   it("marks semver-equal exact-version mismatches as unknown skew", async () => {
     const adeCliRoot = path.resolve(process.cwd(), "../ade-cli");
-    const cliPath = path.join(adeCliRoot, "src", "cli.ts");
-    const tsxLoaderPath = path.join(adeCliRoot, "node_modules", "tsx", "dist", "loader.mjs");
-    expect(fs.existsSync(cliPath)).toBe(true);
-    expect(fs.existsSync(tsxLoaderPath)).toBe(true);
+    const cliPath = await isolationCli(adeCliRoot);
 
     const adeHome = makeTempDir("ade-eq-");
     const socketPath = machineRuntimeSocketPath(adeHome);
@@ -3538,14 +3561,14 @@ setInterval(() => {}, 1000);
       ADE_CLI_JS: process.env.ADE_CLI_JS,
       ADE_HOME: process.env.ADE_HOME,
       ADE_RUNTIME_SOCKET_PATH: process.env.ADE_RUNTIME_SOCKET_PATH,
-      NODE_OPTIONS: process.env.NODE_OPTIONS,
+      ADE_DISABLE_TOOLS_FETCH: process.env.ADE_DISABLE_TOOLS_FETCH,
     };
     const daemonEnv = {
       ...process.env,
       ADE_HOME: adeHome,
       ADE_RUNTIME_SOCKET_PATH: socketPath,
       ADE_CLI_VERSION: "2.0.0+runtime.1",
-      NODE_OPTIONS: withTsxNodeOptions(originalEnv.NODE_OPTIONS, tsxLoaderPath),
+      ADE_DISABLE_TOOLS_FETCH: "1",
     };
     const daemon = startServeProcess({
       cliPath,
@@ -3565,11 +3588,11 @@ setInterval(() => {}, 1000);
     let pool: LocalRuntimeConnectionPool | null = null;
 
     try {
-      await waitForRuntimeSocket(socketPath);
+      await waitForRuntimeListening(daemon);
       process.env.ADE_CLI_JS = cliPath;
       process.env.ADE_HOME = adeHome;
       process.env.ADE_RUNTIME_SOCKET_PATH = socketPath;
-      process.env.NODE_OPTIONS = daemonEnv.NODE_OPTIONS;
+      process.env.ADE_DISABLE_TOOLS_FETCH = "1";
 
       pool = new LocalRuntimeConnectionPool("2.0.0", logger as never, { disableSync: true });
       const internals = pool as unknown as {
@@ -3592,14 +3615,7 @@ setInterval(() => {}, 1000);
       pool?.dispose();
       await shutdownRuntime(socketPath);
       reapDaemonTree(daemon);
-      if (originalEnv.ADE_CLI_JS === undefined) delete process.env.ADE_CLI_JS;
-      else process.env.ADE_CLI_JS = originalEnv.ADE_CLI_JS;
-      if (originalEnv.ADE_HOME === undefined) delete process.env.ADE_HOME;
-      else process.env.ADE_HOME = originalEnv.ADE_HOME;
-      if (originalEnv.ADE_RUNTIME_SOCKET_PATH === undefined) delete process.env.ADE_RUNTIME_SOCKET_PATH;
-      else process.env.ADE_RUNTIME_SOCKET_PATH = originalEnv.ADE_RUNTIME_SOCKET_PATH;
-      if (originalEnv.NODE_OPTIONS === undefined) delete process.env.NODE_OPTIONS;
-      else process.env.NODE_OPTIONS = originalEnv.NODE_OPTIONS;
+      for (const [key, value] of Object.entries(originalEnv)) restoreEnvVar(key, value);
       removeTempDir(adeHome);
     }
   }, 45_000);
@@ -3648,7 +3664,7 @@ setInterval(() => {}, 1000);
     let pool: LocalRuntimeConnectionPool | null = null;
 
     try {
-      await waitForRuntimeSocket(socketPath);
+      await waitForRuntimeListening(devDaemon);
       process.env.ADE_CLI_JS = cliPath;
       process.env.ADE_HOME = adeHome;
       process.env.ADE_RUNTIME_SOCKET_PATH = socketPath;
@@ -3685,10 +3701,7 @@ setInterval(() => {}, 1000);
 
   it("preserves a same-version local daemon and starts an isolated runtime when the packaged runtime build changed", async () => {
     const adeCliRoot = path.resolve(process.cwd(), "../ade-cli");
-    const cliPath = path.join(adeCliRoot, "src", "cli.ts");
-    const tsxLoaderPath = path.join(adeCliRoot, "node_modules", "tsx", "dist", "loader.mjs");
-    expect(fs.existsSync(cliPath)).toBe(true);
-    expect(fs.existsSync(tsxLoaderPath)).toBe(true);
+    const cliPath = await isolationCli(adeCliRoot);
 
     const adeHome = makeTempDir("ade-local-runtime-build-");
     const projectRoot = makeTempDir("ade-local-runtime-build-project-");
@@ -3697,13 +3710,13 @@ setInterval(() => {}, 1000);
       ADE_CLI_JS: process.env.ADE_CLI_JS,
       ADE_HOME: process.env.ADE_HOME,
       ADE_RUNTIME_SOCKET_PATH: process.env.ADE_RUNTIME_SOCKET_PATH,
-      NODE_OPTIONS: process.env.NODE_OPTIONS,
+      ADE_DISABLE_TOOLS_FETCH: process.env.ADE_DISABLE_TOOLS_FETCH,
     };
     const baseEnv = {
       ...process.env,
       ADE_HOME: adeHome,
       ADE_RUNTIME_SOCKET_PATH: socketPath,
-      NODE_OPTIONS: withTsxNodeOptions(originalEnv.NODE_OPTIONS, tsxLoaderPath),
+      ADE_DISABLE_TOOLS_FETCH: "1",
     };
     const oldDaemon = startServeProcess({
       cliPath,
@@ -3726,11 +3739,11 @@ setInterval(() => {}, 1000);
     let pool: LocalRuntimeConnectionPool | null = null;
 
     try {
-      await waitForRuntimeSocket(socketPath);
+      await waitForRuntimeListening(oldDaemon);
       process.env.ADE_CLI_JS = cliPath;
       process.env.ADE_HOME = adeHome;
       process.env.ADE_RUNTIME_SOCKET_PATH = socketPath;
-      process.env.NODE_OPTIONS = baseEnv.NODE_OPTIONS;
+      process.env.ADE_DISABLE_TOOLS_FETCH = "1";
 
       const expectedBuildHash = computeLocalRuntimeBuildHash(cliPath);
       expect(expectedBuildHash).toBeTruthy();
@@ -3789,14 +3802,7 @@ setInterval(() => {}, 1000);
       pool?.dispose();
       await shutdownRuntime(socketPath);
       reapDaemonTree(oldDaemon);
-      if (originalEnv.ADE_CLI_JS === undefined) delete process.env.ADE_CLI_JS;
-      else process.env.ADE_CLI_JS = originalEnv.ADE_CLI_JS;
-      if (originalEnv.ADE_HOME === undefined) delete process.env.ADE_HOME;
-      else process.env.ADE_HOME = originalEnv.ADE_HOME;
-      if (originalEnv.ADE_RUNTIME_SOCKET_PATH === undefined) delete process.env.ADE_RUNTIME_SOCKET_PATH;
-      else process.env.ADE_RUNTIME_SOCKET_PATH = originalEnv.ADE_RUNTIME_SOCKET_PATH;
-      if (originalEnv.NODE_OPTIONS === undefined) delete process.env.NODE_OPTIONS;
-      else process.env.NODE_OPTIONS = originalEnv.NODE_OPTIONS;
+      for (const [key, value] of Object.entries(originalEnv)) restoreEnvVar(key, value);
       removeTempDir(projectRoot);
       removeTempDir(adeHome);
     }
@@ -3804,10 +3810,7 @@ setInterval(() => {}, 1000);
 
   it("preserves a same-version local daemon and starts an isolated runtime when its default role is not CTO", async () => {
     const adeCliRoot = path.resolve(process.cwd(), "../ade-cli");
-    const cliPath = path.join(adeCliRoot, "src", "cli.ts");
-    const tsxLoaderPath = path.join(adeCliRoot, "node_modules", "tsx", "dist", "loader.mjs");
-    expect(fs.existsSync(cliPath)).toBe(true);
-    expect(fs.existsSync(tsxLoaderPath)).toBe(true);
+    const cliPath = await isolationCli(adeCliRoot);
 
     const adeHome = makeTempDir("ade-local-runtime-role-");
     const projectRoot = makeTempDir("ade-local-runtime-role-project-");
@@ -3818,13 +3821,13 @@ setInterval(() => {}, 1000);
       ADE_CLI_JS: process.env.ADE_CLI_JS,
       ADE_HOME: process.env.ADE_HOME,
       ADE_RUNTIME_SOCKET_PATH: process.env.ADE_RUNTIME_SOCKET_PATH,
-      NODE_OPTIONS: process.env.NODE_OPTIONS,
+      ADE_DISABLE_TOOLS_FETCH: process.env.ADE_DISABLE_TOOLS_FETCH,
     };
     const baseEnv = {
       ...process.env,
       ADE_HOME: adeHome,
       ADE_RUNTIME_SOCKET_PATH: socketPath,
-      NODE_OPTIONS: withTsxNodeOptions(originalEnv.NODE_OPTIONS, tsxLoaderPath),
+      ADE_DISABLE_TOOLS_FETCH: "1",
     };
     const oldDaemon = startServeProcess({
       cliPath,
@@ -3848,11 +3851,11 @@ setInterval(() => {}, 1000);
     let pool: LocalRuntimeConnectionPool | null = null;
 
     try {
-      await waitForRuntimeSocket(socketPath);
+      await waitForRuntimeListening(oldDaemon);
       process.env.ADE_CLI_JS = cliPath;
       process.env.ADE_HOME = adeHome;
       process.env.ADE_RUNTIME_SOCKET_PATH = socketPath;
-      process.env.NODE_OPTIONS = baseEnv.NODE_OPTIONS;
+      process.env.ADE_DISABLE_TOOLS_FETCH = "1";
 
       pool = new LocalRuntimeConnectionPool("1.0.0", logger as never, { disableSync: true });
       const registered = await pool.ensureProject(projectRoot);
@@ -3911,14 +3914,7 @@ setInterval(() => {}, 1000);
       pool?.dispose();
       await shutdownRuntime(socketPath);
       reapDaemonTree(oldDaemon);
-      if (originalEnv.ADE_CLI_JS === undefined) delete process.env.ADE_CLI_JS;
-      else process.env.ADE_CLI_JS = originalEnv.ADE_CLI_JS;
-      if (originalEnv.ADE_HOME === undefined) delete process.env.ADE_HOME;
-      else process.env.ADE_HOME = originalEnv.ADE_HOME;
-      if (originalEnv.ADE_RUNTIME_SOCKET_PATH === undefined) delete process.env.ADE_RUNTIME_SOCKET_PATH;
-      else process.env.ADE_RUNTIME_SOCKET_PATH = originalEnv.ADE_RUNTIME_SOCKET_PATH;
-      if (originalEnv.NODE_OPTIONS === undefined) delete process.env.NODE_OPTIONS;
-      else process.env.NODE_OPTIONS = originalEnv.NODE_OPTIONS;
+      for (const [key, value] of Object.entries(originalEnv)) restoreEnvVar(key, value);
       removeTempDir(projectRoot);
       removeTempDir(adeHome);
     }

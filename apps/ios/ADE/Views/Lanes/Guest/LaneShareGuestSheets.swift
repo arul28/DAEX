@@ -42,17 +42,20 @@ struct LaneShareGuestCommentsSheet: View {
                 }
               }
               .swipeActions {
-                Button(role: .destructive) {
-                  Task { await delete(comment) }
-                } label: {
-                  Label("Delete", systemImage: "trash")
-                }
-                Button {
-                  editing = comment
-                  note = comment.body
-                  noteFocused = true
-                } label: {
-                  Label("Edit", systemImage: "pencil")
+                // The host has no such comment until its create answers.
+                if !comment.isLocalPending {
+                  Button(role: .destructive) {
+                    Task { await delete(comment) }
+                  } label: {
+                    Label("Delete", systemImage: "trash")
+                  }
+                  Button {
+                    editing = comment
+                    note = comment.body
+                    noteFocused = true
+                  } label: {
+                    Label("Edit", systemImage: "pencil")
+                  }
                 }
               }
             }
@@ -100,6 +103,10 @@ struct LaneShareGuestCommentsSheet: View {
     let targetEditing = editing
     saving = true
     errorText = nil
+    // Optimistically clear input right away so commenting feels instant on slow links.
+    note = ""
+    editing = nil
+    ADEHaptics.success()
     defer { saving = false }
     do {
       if let targetEditing {
@@ -113,15 +120,15 @@ struct LaneShareGuestCommentsSheet: View {
           body: body
         )
       }
-      ADEHaptics.success()
-      if note == submittedNote {
-        note = ""
-        if editing?.id == targetEditing?.id {
-          editing = nil
-        }
-      }
     } catch {
       ADEHaptics.error()
+      if note.isEmpty {
+        note = submittedNote
+        editing = targetEditing
+      } else {
+        // Another note is being typed: the failed one goes ahead of it.
+        note = submittedNote + "\n\n" + note
+      }
       errorText = laneShareGuestProblemFromError(error).message
     }
   }
@@ -153,7 +160,7 @@ struct LaneShareGuestDraftsSheet: View {
     NavigationStack {
       List {
         Section {
-          Text("\(store.activeOwnerName) can edit, send, or dismiss your drafts.")
+          Text("\(store.visibleOwnerName) can edit, send, or dismiss your drafts.")
             .font(.system(size: 13))
             .foregroundStyle(ADEColor.textSecondary)
         }
@@ -204,7 +211,7 @@ struct LaneShareGuestDraftsSheet: View {
         }
       }
       .adeSettingsList()
-      .navigationTitle("Drafts for \(store.activeOwnerName)")
+      .navigationTitle("Drafts for \(store.visibleOwnerName)")
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
@@ -358,7 +365,7 @@ struct LaneShareGuestInfoSheet: View {
                   .font(.system(size: 13, weight: .semibold))
                   .foregroundStyle(ADEColor.textMuted)
                   .accessibilityHidden(true)
-                Text("Requested \(LaneShareRole(preset: pending.wantedPreset)?.title ?? "more access"). Waiting for \(store.activeOwnerName).")
+                Text("Requested \(LaneShareRole(preset: pending.wantedPreset)?.title ?? "more access"). Waiting for \(store.visibleOwnerName).")
                   .font(.system(size: 13.5))
                   .foregroundStyle(ADEColor.textSecondary)
                   .fixedSize(horizontal: false, vertical: true)
@@ -415,7 +422,7 @@ struct LaneShareGuestInfoSheet: View {
         }
 
         if let message {
-          Text(message)
+          Text(StreamerMode.notice(message))
             .font(.footnote)
             .foregroundStyle(ADEColor.textSecondary)
             .listRowBackground(Color.clear)
@@ -535,8 +542,8 @@ struct LaneShareGuestInfoSheet: View {
 
   private func personName(_ person: LaneShareGuestPresence) -> String {
     if person.isSelf { return "You" }
-    if let name = person.name, !name.isEmpty { return name }
-    return person.kind == "owner" ? store.activeOwnerName : "Guest"
+    if let name = person.name, !name.isEmpty { return StreamerMode.participant(name) }
+    return person.kind == "owner" ? store.visibleOwnerName : "Guest"
   }
 
   private var rightsLines: [String] {
@@ -545,7 +552,7 @@ struct LaneShareGuestInfoSheet: View {
     if rights.see.chats { lines.append("View chats") }
     if rights.see.cliSessions || rights.see.shells { lines.append("View terminals") }
     if rights.speak.comment { lines.append("Comment on replies") }
-    if rights.speak.drafts && !rights.speak.send { lines.append("Draft messages for \(store.activeOwnerName)") }
+    if rights.speak.drafts && !rights.speak.send { lines.append("Draft messages for \(store.visibleOwnerName)") }
     if rights.speak.send { lines.append("Send messages") }
     if rights.speak.steer { lines.append("Steer running turns") }
     if rights.run.startChats { lines.append("Start new chats") }
@@ -569,7 +576,7 @@ struct LaneShareGuestInfoSheet: View {
       if askNote == submittedNote {
         askNote = ""
       }
-      message = "Request sent to \(store.activeOwnerName)."
+      message = "Request sent to \(store.visibleOwnerName)."
     } catch {
       ADEHaptics.error()
       message = laneShareGuestProblemFromError(error).message

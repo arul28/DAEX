@@ -6,6 +6,7 @@ import { ProjectRegistry } from "./services/projects/projectRegistry";
 import { asString, resolveCliPathArg } from "./lib/cliRequest";
 import { nearestFlag } from "./cliStrictFlags";
 import {
+  APPLE_PLAN_SEVERAL_APPS,
   APPLE_PLAN_WAITING_LINE,
   ASC_WEB_SESSION_NOTE,
   isMobilePlanIntent,
@@ -14,7 +15,7 @@ import {
   type MobilePlanIntent,
 } from "../../desktop/src/shared/applePlan";
 import { BRAND } from "../../desktop/src/shared/brand";
-import { quoteShellArg } from "../../desktop/src/shared/shell";
+import { quotePrintedWord } from "../../desktop/src/shared/shell";
 
 /**
  * Dedicated CLI module for `daex apple plan <preview|my-iphone|share|ship|test> [--ask]`
@@ -31,8 +32,13 @@ export type ApplePlanParsedArgs = {
   laneId: string | null;
   planId: string | null;
   timeoutMs: number | null;
+  /** `ship`: the Xcode scheme and build configuration to archive. */
+  scheme?: string;
+  configuration?: string;
   /** The person asked to change a remembered choice: show the card again. */
   change: boolean;
+  /** What the agent wants the device for, shown on the card. */
+  why: string | null;
   help: boolean;
 };
 
@@ -49,10 +55,13 @@ const PLAN_LEADING_VALUE_FLAGS = new Set([
   "-m",
   "--machine-project",
   "--timeout-ms",
+  "--why",
+  "--scheme",
+  "--configuration",
 ]);
 
 /** Every flag `apple plan` takes, for the did-you-mean on a typo. */
-const PLAN_FLAGS = ["--ask", "--change", "--here", "--target", "--machine", "--path", "--project-root", "--root", "--workspace-root", "--lane", "--lane-id", "--plan", "--timeout-ms", "--help", "--json", "--text"];
+const PLAN_FLAGS = ["--ask", "--change", "--why", "--here", "--target", "--machine", "--path", "--project-root", "--root", "--workspace-root", "--lane", "--lane-id", "--plan", "--timeout-ms", "--scheme", "--configuration", "--help", "--json", "--text"];
 
 export function applePlanHelpText(): string {
   return [
@@ -66,18 +75,22 @@ export function applePlanHelpText(): string {
     "  --ask             If a real choice or credit cost is involved, post a clean question card and wait for the pick.",
     "                    A remembered choice (\"Use this next time\") runs without a card; the chat shows a receipt",
     "  --change          With --ask: the person wants to change a remembered choice, so show the card again",
+    '  --why "<text>"    What you need it for, in a few plain words. The person reads it on the card',
     "  --target <machine|here>  Preview or test on a named Mac or here (alias --machine).",
-    "                    Only a free, ready Mac skips the card. Other targets require a pick.",
+    "                    The person's pick wins over it. Without one, another computer or credits ask first.",
+    "  --scheme <name>, --configuration <name>",
+    "                    ship: what to archive, when it is not the default scheme with Release.",
+    "                    The card names it and the release command carries it",
     "  --here            Accepted: a plan always runs on this computer",
-    "  --path <dir>      Target a specific app subfolder in a monorepo",
+    "  --path <dir>      The app folder. With several apps in the repository, choose the one your task is about",
     "  --project-root <dir>  Plan this app folder: in the lane, or your own folder outside the project",
     "                    (an agent on this computer; never another lane's worktree or another DAEX project).",
     "                    Run from an app folder outside the lane, the plan uses that folder.",
     "  --lane <id>       Lane ID (defaults to current chat/worktree lane)",
     "  --plan <planId>   Check whether a previous plan is still fresh (`plan_stale` + fresh plan if facts changed)",
-    "  --timeout-ms <ms> How long `--ask` waits for a pick (default 90000 = 90 seconds). The card stays",
-    "                    open either way. With no answer by then: pick nothing and end your turn with",
-    "                    one short line; the person's pick arrives in the chat as a message",
+    "  --timeout-ms <ms> How long `--ask` waits for a pick (default 25 seconds for preview and test, 90 for",
+    "                    the others). The card stays open either way. With no answer by then: pick nothing,",
+    "                    carry on with other work, and the person's pick arrives in the chat by itself",
     "  --json | --text   Machine-readable MobilePlan JSON or compact human summary (one, not both)",
     "",
     "Exit codes:",
@@ -158,6 +171,9 @@ export function parseApplePlanArgs(
   let planId: string | null = null;
   let timeoutMs: number | null = null;
   let change = false;
+  let why: string | null = null;
+  let scheme: string | undefined;
+  let configuration: string | undefined;
   let help = false;
 
   const takeValue = (args: readonly string[], idx: number, flag: string): { value: string; nextIdx: number } => {
@@ -186,6 +202,12 @@ export function parseApplePlanArgs(
     }
     if (token === "--change") {
       change = true;
+      continue;
+    }
+    if (token === "--why" || token.startsWith("--why=")) {
+      const taken = takeValue(rawArgs, i, token);
+      why = taken.value.trim();
+      i = taken.nextIdx;
       continue;
     }
     // Output flags belong to the CLI, which reads them itself: never "unknown" here.
@@ -246,8 +268,12 @@ export function parseApplePlanArgs(
       i = taken.nextIdx;
       continue;
     }
-    if (/^--configuration(?:=|$)/.test(token)) {
-      throw new Error("Apple plans do not select a build configuration. Use daex apple launch --configuration <Debug|Release>.");
+    if (/^--(?:scheme|configuration)(?:=|$)/.test(token)) {
+      const taken = takeValue(rawArgs, i, token);
+      if (token.startsWith("--scheme")) scheme = taken.value.trim();
+      else configuration = taken.value.trim();
+      i = taken.nextIdx;
+      continue;
     }
     if (token.startsWith("-")) {
       const name = token.split("=")[0]!;
@@ -279,36 +305,52 @@ export function parseApplePlanArgs(
   if (targetPreference && intent && intent !== "preview" && intent !== "test") {
     throw new Error("--target and --machine select a simulator for preview or test only.");
   }
+  if ((scheme || configuration) && intent !== "ship" && !help) {
+    throw new Error(`--scheme and --configuration choose what \`${BRAND.CLI} apple plan ship\` archives. For a simulator, pass them to ${BRAND.CLI} apple launch.`);
+  }
   return {
     intent: intent ?? "preview",
     ask: ask || Boolean(targetPreference),
     ...(targetPreference ? { targetPreference } : {}),
+    ...(scheme ? { scheme } : {}),
+    ...(configuration ? { configuration } : {}),
     path: appPath,
     ...(projectRoot ? { projectRoot } : {}),
     laneId,
     planId,
     timeoutMs,
     change,
+    why,
     help,
   };
 }
 
 function formatArgv(argv: readonly string[]): string {
-  return argv
-    .map((part) => (/^[\w@%+=:,./\\-]+$/.test(part) ? part : quoteShellArg(part, { platform: process.platform })))
-    .join(" ");
+  return argv.map((part) => quotePrintedWord(part)).join(" ");
 }
 
 const CHOSEN_SOURCE_NOTES: Partial<Record<string, string>> = {
   "user-card": " (the person picked this on the card)",
-  "saved-pref": " (the person's remembered choice; the chat shows it)",
+  "saved-pref": " (the person's saved pick; the chat shows it)",
   auto: " (the free, ready choice; the chat shows it with Change)",
 };
+
+/** Preview and test ask where iPhone work runs (`services/devicePicks`), not which route to take. */
+const isDeviceIntent = (intent: MobilePlanIntent | undefined): boolean => intent === "preview" || intent === "test";
 
 export function formatApplePlanText(raw: unknown): string {
   if (!raw || typeof raw !== "object") return String(raw ?? "");
   const plan = raw as Partial<MobilePlan>;
   const lines: string[] = [];
+
+  // Several apps, none named: a choice for the agent, not a failure and not a question for the person.
+  if (plan.block?.code === APPLE_PLAN_SEVERAL_APPS) {
+    lines.push(`[CHOOSE APP] ${plan.intent ?? "preview"}`, plan.why ?? plan.block.message, ...plan.block.nextSteps, "");
+    for (const option of plan.options ?? []) {
+      lines.push(`  ${option.subtitle}`, ...option.steps.map((step) => `  $ ${formatArgv(step.argv)}`));
+    }
+    return lines.join("\n");
+  }
 
   if (plan.stale?.code === "plan_stale") {
     lines.push(`Plan stale (${plan.stale.requestedPlanId}): ${plan.stale.message}`);
@@ -339,7 +381,10 @@ export function formatApplePlanText(raw: unknown): string {
 
   if (plan.answerWait) {
     lines.push("");
-    if (plan.answerWait.state === "waiting") {
+    if (isDeviceIntent(plan.intent) && plan.answerWait.message) {
+      // The card holds device work only: its own words say what to do meanwhile.
+      lines.push(plan.answerWait.message);
+    } else if (plan.answerWait.state === "waiting") {
       // The choice is the person's: nothing is taken for them, free or paid.
       lines.push("Waiting for the person's answer. The card stays open in the chat; nothing ran.");
       lines.push("Pick nothing and open no other card. End your turn now with one short line:");
@@ -353,7 +398,7 @@ export function formatApplePlanText(raw: unknown): string {
 
   if (plan.chosen?.declined) {
     lines.push("");
-    lines.push("The person chose Not now. Nothing ran.");
+    lines.push(isDeviceIntent(plan.intent) && plan.why ? plan.why : "The person chose Not now. Nothing ran.");
     return lines.join("\n");
   }
 
@@ -424,6 +469,12 @@ export function applePlanExitCode(this: { steps: readonly { params?: unknown }[]
   if (requested && (!isActionRecord(inner) || inner.targetPreference !== requested)) {
     throw new CliToolError("The Apple planner did not confirm this target. Update the planning machine before using --target or --machine.", {});
   }
+  // The same older brain would print a release of the default scheme.
+  const args = isActionRecord(call) && isActionRecord(call.args) ? call.args : {};
+  const build = isActionRecord(inner) && isActionRecord(inner.build) ? inner.build : {};
+  if ((args.scheme && build.scheme !== args.scheme) || (args.configuration && build.configuration !== args.configuration)) {
+    throw new CliToolError("The Apple planner did not confirm this scheme or configuration. Update the planning machine before using --scheme or --configuration.", {});
+  }
   return inner && typeof inner === "object" && (inner as Partial<MobilePlan>).answerWait ? 3 : 0;
 }
 
@@ -446,6 +497,8 @@ export function applePlanActionArgs(parsedPlan: ApplePlanParsedArgs, globalProje
     intent: parsedPlan.intent,
     ask: parsedPlan.ask,
     ...(parsedPlan.targetPreference ? { targetPreference: parsedPlan.targetPreference } : {}),
+    ...(parsedPlan.scheme ? { scheme: parsedPlan.scheme } : {}),
+    ...(parsedPlan.configuration ? { configuration: parsedPlan.configuration } : {}),
     ...(appPath ? { path: appPath } : {}),
     ...(projectRoot ? { projectRoot: resolveCliPathArg(projectRoot) } : useCwd ? { cwd: process.cwd() } : {}),
     ...(effectiveLaneId ? { laneId: effectiveLaneId } : {}),
@@ -453,5 +506,6 @@ export function applePlanActionArgs(parsedPlan: ApplePlanParsedArgs, globalProje
     ...(parsedPlan.planId ? { planId: parsedPlan.planId } : {}),
     ...(parsedPlan.timeoutMs ? { timeoutMs: parsedPlan.timeoutMs } : {}),
     ...(parsedPlan.change ? { change: true } : {}),
+    ...(parsedPlan.why ? { why: parsedPlan.why } : {}),
   };
 }

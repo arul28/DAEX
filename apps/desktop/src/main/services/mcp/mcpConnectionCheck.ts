@@ -26,6 +26,7 @@ import { captureError } from "../../../shared/sentry/capture";
 import type { McpConnectionCheck, McpRemoteTransport } from "../../../shared/types/mcpRegistry";
 import { esmWithCjsFallback } from "../shared/esmWithCjsFallback";
 import { publishedSignIn, type McpFetch } from "./mcpOAuth";
+import { isRecord } from "../../../shared/guards";
 
 const DEFAULT_TIMEOUT_MS = 12_000;
 /** A server with more tools than this many pages is still "connected"; the count is then a floor. */
@@ -50,10 +51,6 @@ const loadClientSdk = esmWithCjsFallback(
 );
 type ClientSdk = Awaited<ReturnType<typeof loadClientSdk>>;
 const reportedLoadFailures = new WeakSet<object>();
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
 
 /** The HTTP status an SDK transport error carries (`StreamableHTTPError.code`, `SseError.code`), if any. */
 function httpStatusOf(error: unknown): number | null {

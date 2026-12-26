@@ -4,7 +4,6 @@
  */
 export { SettingsCard, SettingsGroup, SavedFlash, useSavedFlash } from "./SettingsCard";
 export { SettingsDisclosure } from "./SettingsDisclosure";
-export { SettingsSectionRail, type SettingsRailEntry } from "./SettingsSectionRail";
 export {
   SettingsColumn,
   SettingsPanel,
@@ -47,5 +46,7 @@ export {
 } from "../settingsSectionUi";
 
 export { ModernPage, ModernRow, ModernRows, ModernSection } from "./SettingsModern";
+export { SettingsLead, SettingsMore, SettingsMoreRow } from "./SettingsLead";
+export { SettingsHeaderActions } from "./SettingsHeaderActions";
 export { roveButtons } from "./roveButtons";
 

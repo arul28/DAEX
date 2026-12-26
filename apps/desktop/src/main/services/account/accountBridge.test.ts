@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EncryptedFileCredentialStore } from "../../../../../ade-cli/src/services/credentials/credentialStore";
 import {
   createAccountBridge,
@@ -21,6 +21,7 @@ const startLogin = vi.fn();
 const session = vi.hoisted(() => ({
   readState: "available" as "available" | "missing" | "unreadable",
   signedIn: true,
+  userId: "user_1",
 }));
 vi.mock(
   "../../../../../ade-cli/src/services/account/sharedAccountAuthService",
@@ -28,20 +29,20 @@ vi.mock(
     getSharedAccountAuthService: () => ({
       getStatus: () => ({
         signedIn: session.signedIn,
-        userId: "user_1",
+        userId: session.userId,
         email: "ada@example.com",
         name: "Ada",
         expiresAt: null,
       }),
       getSessionReadState: () => session.readState,
+      getAccessToken: async () => `token-of-${session.userId}`,
       startLogin,
       pollLogin: vi.fn(),
       cancelLogin: vi.fn(),
       signOut: vi.fn(),
     }),
-    registerAccountConfigProjectRoot: vi.fn(),
     resolveAccountOAuthConfig: () => ({ issuer: "https://clerk.test", clientId: "id" }),
-    resolveOfficialAccountDirectoryBaseUrl: () => "https://directory.test",
+    getSharedAccountDirectoryBaseUrl: () => "https://directory.test",
   }),
 );
 
@@ -95,15 +96,12 @@ describe("accountBridge device sign-in", () => {
   it("runs the flow inside the brain, where the grant's only consumer lives", async () => {
     const callBrainAccountAction = vi.fn(async () => DEVICE_START);
     const bridge = createAccountBridge({
-      getProjectRoot: () => "/repos/ade",
       callBrainAccountAction,
     });
 
     const start = await bridge.startDeviceLogin();
 
-    expect(callBrainAccountAction).toHaveBeenCalledWith("startDeviceLogin", {
-      projectRoot: "/repos/ade",
-    });
+    expect(callBrainAccountAction).toHaveBeenCalledWith("startDeviceLogin", {});
     // The loopback flow is untouched: it is still the normal sign-in path.
     expect(startLogin).not.toHaveBeenCalled();
     expect(start.verificationUriComplete).toBe(
@@ -113,7 +111,6 @@ describe("accountBridge device sign-in", () => {
 
   it("re-derives the account status locally instead of trusting the RPC record", async () => {
     const bridge = createAccountBridge({
-      getProjectRoot: () => null,
       // A poll payload with no authStatus at all — the brain persisted the
       // session to the machine credential store this process also reads.
       callBrainAccountAction: async () => ({ result: { status: "signed_in", message: null } }),
@@ -138,7 +135,6 @@ describe("accountBridge device sign-in", () => {
       removedCredentials: [],
     }));
     const bridge = createAccountBridge({
-      getProjectRoot: () => null,
       reconcileAccountOwnership,
       callBrainAccountAction: async () => ({ result: { status: "signed_in" } }),
     });
@@ -151,7 +147,6 @@ describe("accountBridge device sign-in", () => {
   it("does not reconcile while the sign-in is still pending", async () => {
     const reconcileAccountOwnership = vi.fn();
     const bridge = createAccountBridge({
-      getProjectRoot: () => null,
       reconcileAccountOwnership,
       callBrainAccountAction: async () => ({ result: { status: "pending", intervalSec: 7 } }),
     });
@@ -164,7 +159,7 @@ describe("accountBridge device sign-in", () => {
   });
 
   it("explains a missing brain instead of starting a flow that cannot help", async () => {
-    const bridge = createAccountBridge({ getProjectRoot: () => null });
+    const bridge = createAccountBridge({});
 
     await expect(bridge.startDeviceLogin()).rejects.toThrow(
       /background service isn't running/i,
@@ -174,7 +169,6 @@ describe("accountBridge device sign-in", () => {
   it("keeps the raw RPC string out of the copy and on the cause", async () => {
     const raw = new Error("method account.call failed: connect ECONNREFUSED /tmp/ade.sock");
     const bridge = createAccountBridge({
-      getProjectRoot: () => null,
       callBrainAccountAction: async () => {
         throw raw;
       },
@@ -188,7 +182,7 @@ describe("accountBridge device sign-in", () => {
     const callBrainAccountAction = vi.fn(async () => {
       throw new Error("session already gone");
     });
-    const bridge = createAccountBridge({ getProjectRoot: () => null, callBrainAccountAction });
+    const bridge = createAccountBridge({ callBrainAccountAction });
 
     await expect(bridge.cancelDeviceLogin("sess_1")).resolves.toBeUndefined();
     expect(callBrainAccountAction).toHaveBeenCalledWith("cancelLogin", { sessionId: "sess_1" });
@@ -256,7 +250,7 @@ describe("accountBridge.removeMachine", () => {
   it("reports the removal the directory accepted, with no outcome but the pair", async () => {
     deleteMachine.mockResolvedValue({ removed: true });
     const recordMachineRemoved = vi.fn();
-    const bridge = createAccountBridge({ getProjectRoot: () => null, recordMachineRemoved });
+    const bridge = createAccountBridge({ recordMachineRemoved });
 
     await bridge.removeMachine("machine_1");
 
@@ -269,7 +263,7 @@ describe("accountBridge.removeMachine", () => {
   it("reports a refused removal as failed", async () => {
     deleteMachine.mockRejectedValue(new Error("The account directory returned HTTP 403."));
     const recordMachineRemoved = vi.fn();
-    const bridge = createAccountBridge({ getProjectRoot: () => null, recordMachineRemoved });
+    const bridge = createAccountBridge({ recordMachineRemoved });
 
     await expect(bridge.removeMachine("machine_1")).rejects.toThrow(/403/);
 
@@ -291,7 +285,7 @@ describe("accountBridge.removeMachine", () => {
       .mockRejectedValueOnce(new AccountMachineActivityPurgeError("machine_1", "relay 502"))
       .mockResolvedValueOnce({ removed: true });
     const onMachinesDropped = vi.fn();
-    const bridge = createAccountBridge({ getProjectRoot: () => null, onMachinesDropped });
+    const bridge = createAccountBridge({ onMachinesDropped });
 
     await expect(bridge.removeMachine("machine_1")).rejects.toThrow(/Activity couldn't be cleared/);
     // Off the roster either way: local targets go now, not after the retry.
@@ -304,7 +298,6 @@ describe("accountBridge.removeMachine", () => {
   it("never lets the telemetry sink break the removal", async () => {
     deleteMachine.mockResolvedValue({ removed: true });
     const bridge = createAccountBridge({
-      getProjectRoot: () => null,
       recordMachineRemoved: () => {
         throw new Error("analytics state file is unwritable");
       },
@@ -318,7 +311,6 @@ describe("accountBridge.repairMachinePairing", () => {
   it("forwards to the brain, because only that process owns the live push gate", async () => {
     const callBrainAccountAction = vi.fn(async () => BRAIN_SUCCESS);
     const bridge = createAccountBridge({
-      getProjectRoot: () => null,
       callBrainAccountAction,
     });
 
@@ -331,7 +323,6 @@ describe("accountBridge.repairMachinePairing", () => {
 
   it("reports the brain's refusal as a result, not a throw", async () => {
     const bridge = createAccountBridge({
-      getProjectRoot: () => null,
       callBrainAccountAction: async () => ({
         result: {
           repaired: false,
@@ -353,7 +344,6 @@ describe("accountBridge.repairMachinePairing", () => {
   it("surfaces a rejected brain call as legible copy and keeps the cause", async () => {
     const raw = new Error("method account.call failed: connect ECONNREFUSED /tmp/ade.sock");
     const bridge = createAccountBridge({
-      getProjectRoot: () => null,
       callBrainAccountAction: async () => {
         throw raw;
       },
@@ -367,7 +357,7 @@ describe("accountBridge.repairMachinePairing", () => {
   });
 
   it("explains a missing brain instead of pretending the machine was repaired", async () => {
-    const bridge = createAccountBridge({ getProjectRoot: () => null });
+    const bridge = createAccountBridge({});
 
     await expect(bridge.repairMachinePairing()).rejects.toThrow(
       /background service isn't running/i,
@@ -395,7 +385,6 @@ describe("accountBridge.startSyncHost", () => {
     vi.useFakeTimers();
     const logger = { info: vi.fn(), warn: vi.fn() };
     const bridge = createAccountBridge({
-      getProjectRoot: () => null,
       callBrainAccountAction,
       logger,
     });
@@ -532,7 +521,7 @@ describe("accountBridge.repairCredentialStore", () => {
       EncryptedFileCredentialStore.prototype,
       "repairSync",
     ).mockImplementation(repairSync as never);
-    return createAccountBridge({ getProjectRoot: () => "/tmp/project" });
+    return createAccountBridge({});
   };
 
   afterEach(() => {
@@ -597,7 +586,7 @@ describe("accountBridge.status auto-repair", () => {
       EncryptedFileCredentialStore.prototype,
       "repairSync",
     ).mockImplementation(repairSync as never);
-    return { bridge: createAccountBridge({ getProjectRoot: () => "/tmp/project" }), repairSync };
+    return { bridge: createAccountBridge({}), repairSync };
   };
 
   afterEach(() => {
@@ -664,8 +653,59 @@ describe("accountBridge.status auto-repair", () => {
     ).mockImplementation((() => {
       throw new Error("ENOSPC: no space left on device");
     }) as never);
-    const bridge = createAccountBridge({ getProjectRoot: () => "/tmp/project" });
+    const bridge = createAccountBridge({});
 
     expect(bridge.status()).toMatchObject({ sessionState: "unreadable" });
+  });
+});
+
+describe("accountBridge.publishAccountProject", () => {
+  const id = `ap_${"a".repeat(32)}`;
+  const row = (over: Record<string, unknown>) => ({
+    id, stableId: null, host: "daex", repoId: null, repoKey: "repo:git.ade-app.dev/p/recipe", owner: "p", name: "recipe-box",
+    defaultBranch: "main", addedAt: 1, removedAt: null, mergedInto: null, aliases: [], copies: [], storageKind: "daex", ...over,
+  });
+  const onGithub = row({ host: "github.com", storageKind: "github", owner: "octo", repoKey: "repo:github.com/octo/recipe-box" });
+  const form = { name: "recipe-box", isPrivate: true };
+  const answer = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
+  const fetchMock = vi.fn<[string, RequestInit?], Promise<Response>>();
+  const sent = (part: string) => fetchMock.mock.calls.filter(([url]) => url.includes(part));
+
+  beforeEach(() => {
+    vi.stubGlobal("fetch", fetchMock);
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    fetchMock.mockReset();
+    session.userId = "user_1";
+  });
+
+  // GitHub may have the repository although the answer was lost. A second
+  // request would make a second one, or fail on the name it just took.
+  it("looks before it publishes again when the answer to a publish was lost", async () => {
+    let listed: unknown = row({});
+    fetchMock.mockImplementation(async (url) => {
+      if (url.endsWith("/publish-direct")) throw new TypeError("fetch failed");
+      return answer(200, { cursor: 1, projects: [listed] });
+    });
+    const bridge = createAccountBridge({});
+
+    expect(await bridge.publishAccountProject(id, form)).toMatchObject({ ok: false, code: "publish_unconfirmed" });
+    listed = onGithub;
+    expect(await bridge.publishAccountProject(id, form)).toMatchObject({
+      ok: true, result: { state: "pushed", fullName: "octo/recipe-box" }, project: { id, storageKind: "github" },
+    });
+    expect(sent("/publish-direct")).toHaveLength(1);
+  });
+
+  it("stops when another account signs in while a publish runs", async () => {
+    fetchMock.mockImplementation(async (url, init) => {
+      if (!url.endsWith("/publish-direct")) return answer(200, { cursor: 1, projects: [onGithub] });
+      session.userId = "user_2";
+      return answer(init?.headers && JSON.stringify(init.headers).includes("user_1") ? 401 : 200, {});
+    });
+
+    expect(await createAccountBridge({}).publishAccountProject(id, form)).toMatchObject({ ok: false, code: "account_changed", project: null });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

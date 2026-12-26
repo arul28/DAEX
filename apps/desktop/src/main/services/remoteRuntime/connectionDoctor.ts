@@ -29,6 +29,7 @@ import {
   scanSshHostKeyForTarget,
 } from "./sshTransport";
 import { BRAND } from "../../../shared/brand";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 const DEFAULT_DOCTOR_TIMEOUT_MS = 5_000;
 /**
@@ -94,10 +95,6 @@ export type RemoteRuntimeDoctorDependencies = {
     timeoutMs: number,
   ) => Promise<void>;
 };
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function sshEndpoint(route: RemoteRuntimeTargetRoute, fallbackPort: number | null): string {
   const host = route.hostname.includes(":") && !route.hostname.startsWith("[")
@@ -274,6 +271,7 @@ const FAILURE_LABEL_ORDER: readonly RemoteRuntimeDoctorFailure[] = [
   "pairing",
   "authentication",
   "identity",
+  "clock_skew",
   "capability",
   "protocol",
   "host_offline",
@@ -323,6 +321,12 @@ export function diagnoseDoctorChecks(
         tone: "warning",
         title: `A different computer answered at ${machine}'s saved address.`,
         fix: "Test again. If it keeps happening, pair the machine again.",
+      };
+    case "clock_skew":
+      return {
+        tone: "warning",
+        title: `This computer and ${machine} disagree on the time.`,
+        fix: "Check the date and time on both computers, then try again.",
       };
     case "capability":
     case "protocol":

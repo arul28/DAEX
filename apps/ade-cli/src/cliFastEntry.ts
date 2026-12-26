@@ -2,6 +2,7 @@
 // common local device commands. Keep the full runtime off this import graph.
 import "./lib/nodeWarnings";
 import "../../desktop/src/shared/envAliasesInit";
+import "../../desktop/src/main/services/git/inheritedGitEnvInit";
 import { pendingCliDelegation } from "./lib/cliDelegationEntry";
 import "./lib/packagedRuntimeFlag";
 import { isCliMainArgv } from "./lib/cliDelegation";

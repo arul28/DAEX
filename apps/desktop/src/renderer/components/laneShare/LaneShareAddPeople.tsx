@@ -1,3 +1,4 @@
+import { useStreamerMode } from "../../lib/streamerMode";
 import React from "react";
 import { GithubLogo } from "@phosphor-icons/react";
 import { cn } from "../ui/cn";
@@ -9,7 +10,7 @@ export function LaneShareAddPeople({
   onQuery,
   roleLabel,
   valid,
-  suggestions,
+  suggestions: allSuggestions,
   disabled,
   busy,
   atLimit,
@@ -39,7 +40,10 @@ export function LaneShareAddPeople({
     }
   }, []);
   React.useEffect(() => clearBlurTimer, [clearBlurTimer]);
-  const blocked = disabled || busy;
+  const streamerMode = useStreamerMode();
+  const hidden = streamerMode && query.length > 0 && !/^@[a-z0-9-]*$/i.test(query);
+  const suggestions = streamerMode ? allSuggestions.filter((item) => item.kind === "github") : allSuggestions;
+  const blocked = disabled || busy || hidden;
   const open = focused && !blocked && suggestions.length > 0;
   React.useEffect(() => setActive(0), [query]);
   const activeIndex = open ? Math.min(active, suggestions.length - 1) : -1;
@@ -52,6 +56,7 @@ export function LaneShareAddPeople({
           className="ade-ls-add-input"
           type="text"
           inputMode="email"
+          data-streamer-private={hidden ? "" : undefined}
           autoComplete="off"
           spellCheck={false}
           placeholder={atLimit ? "Guest limit reached" : "Email or @github"}
@@ -99,6 +104,9 @@ export function LaneShareAddPeople({
           {busy ? "Inviting…" : "Invite"}
         </button>
       </div>
+      {hidden ? (
+        <div className="ade-ls-line" role="status">Use @github, or stop sharing your screen and turn off Streamer mode to verify an email.</div>
+      ) : null}
       {open ? (
         <ul className="ade-ls-suggest" id="lane-share-suggestions" role="listbox" aria-label="Suggestions">
           {suggestions.map((item, index) => (

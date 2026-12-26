@@ -17,7 +17,7 @@ import { streamFileBytes } from "../streamBytes";
 import { CONVERTED_IMAGE_EXTS, extensionOf } from "../viewerRegistry";
 import type { FileContent } from "../../../../../shared/types";
 import type { ViewerProps } from "./types";
-import { CodeViewer } from "./CodeViewer";
+import { SourceCodeViewer } from "./CodeViewer";
 import { DocumentSurface } from "./DocumentSurface";
 import { usePanZoom } from "./usePanZoom";
 import { ViewerModeToggleButton } from "./ViewerModeToggle";
@@ -471,7 +471,7 @@ export function ImageViewer(props: ViewerProps) {
         onCopy={() => void copy()}
       />
       {mode === "source" && isSvg && svgContent ? (
-        <CodeViewer {...props} content={svgContent} readOnly />
+        <SourceCodeViewer {...props} content={svgContent} readOnly />
       ) : (
         <ImageCanvas
           src={src}

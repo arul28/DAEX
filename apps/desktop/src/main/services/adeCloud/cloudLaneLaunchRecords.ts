@@ -5,6 +5,7 @@ import type { CloudTier } from "../../../shared/cloudTiers";
 import type { CloudAgentMaker } from "../../../shared/adeCloud";
 import type { CloudLaunchAttachment } from "../../../../../account-directory/src/cloud/contract";
 import { isChatLaunchTerminal } from "../../../shared/chatLaunch";
+import { ensurePrivateDirectory, writePrivateFile } from "../shared/trustedWindowsTools";
 import { getErrorMessage } from "../shared/utils";
 
 /**
@@ -68,7 +69,7 @@ export type CloudLaneLaunchRecord = {
   cleanupDone: boolean;
   /** The agent's chat that started it, or null for a person's launch. Older records lack it. */
   madeByChat?: string | null;
-  /** The kind of agent that started it (written on the computer for the daily limit); null for a person's. */
+  /** The kind of agent that started it (written on the computer); null for a person's. */
   madeByAgent?: CloudAgentMaker | null;
   /** Files from this computer already sent to the new one (queued messages): local path to the path there. */
   carriedFiles?: Record<string, string>;
@@ -92,8 +93,10 @@ export function createCloudLaneLaunchRecordStore(args: {
     const target = recordPath(record.snapshot.launchId);
     const tmp = `${target}.${process.pid}.tmp`;
     try {
-      fs.mkdirSync(recordsDir, { recursive: true });
-      fs.writeFileSync(tmp, JSON.stringify(record));
+      // Owner only, on Windows too (an ACL on the folder, which its files
+      // inherit): the launch can hold the token its chat reports back with.
+      ensurePrivateDirectory(recordsDir);
+      writePrivateFile(tmp, JSON.stringify(record));
       fs.renameSync(tmp, target);
     } catch (error) {
       try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }

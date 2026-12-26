@@ -15,10 +15,12 @@ import {
   installClaudeResponseFixture,
   loadExternalSessionEvents,
   makeDefaultClaudeSession,
+  mapPermissionToClaude,
   mapPermissionToCodex,
   mockState,
   os,
   path,
+  parseAgentChatTranscript,
   readPersistedChatState,
   replaceDynamicPiModelDescriptors,
   tmpHomeRoot,
@@ -31,9 +33,12 @@ import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projec
 import { createAccountSettingsStore } from "../../../../../ade-cli/src/services/account/accountSettingsStore";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import { parseAgentChatCreateFields } from "./chatLaunchArgs";
+import { loadNodeSqlite } from "../projects/readOnlySqlite";
+import { readT3Source } from "../onboarding/t3Source";
 import { createSessionService } from "../sessions/sessionService";
 import { createPrChatLinkStore } from "../prs/prChatLinkStore";
 import type { HarnessPreset } from "../../../shared/harnessPresets";
+import { resolveClaudeCliModelAlias } from "../../../shared/claudeCliModels";
 import {
 } from "../../../shared/modelRegistry";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -90,6 +95,133 @@ function saveClaudePresets(): { savedPreset: HarnessPreset; foreignModelPreset: 
 }
 
 describe("createAgentChatService", () => {
+  it("recovers a T3 copy once and sends history only through a separate user-requested fork", async () => {
+    const actual = await vi.importActual<typeof import("../../../shared/chatTranscript")>("../../../shared/chatTranscript");
+    vi.mocked(parseAgentChatTranscript).mockImplementation(actual.parseAgentChatTranscript);
+    const db = await openFreshKvDb(path.join(tmpRoot, "target.db"), { debug() {}, info() {}, warn() {}, error() {} });
+    const { DatabaseSync } = loadNodeSqlite();
+    const source = new DatabaseSync(path.join(tmpRoot, "statev2.sqlite"));
+    const now = "2026-03-01T00:00:00.000Z";
+    let service: ReturnType<typeof createAgentChatService> | undefined;
+    try {
+      fs.mkdirSync(path.join(tmpRoot, ".git"), { recursive: true });
+      source.exec(`
+        pragma journal_mode=wal;
+        create table projection_projects(project_id, workspace_root, deleted_at);
+        create table orchestration_v2_projection_threads(thread_id, project_id, title, created_at, updated_at, deleted_at, archived_at, payload_json);
+        create table orchestration_v2_projection_runs(run_id, status, payload_json);
+        create table orchestration_v2_projection_messages(thread_id, message_id, role, created_at, streaming, payload_json, run_id);
+        insert into orchestration_v2_projection_threads values
+          ('../unsafe','proj','Release','${now}','${now}',null,null,'{"historyOrigin":"v1_import","modelSelection":{"instanceId":"claudeAgent","model":"claude-fable-5-2","options":[{"id":"effort","value":"high"},{"id":"permissionMode","value":"excluded"}]},"settledAt":"${now}"}'),
+          ('hidden','proj','Hidden','${now}','${now}',null,'${now}','{}');
+        insert into orchestration_v2_projection_messages values
+          ('../unsafe','1','user','${now}',0,'{"text":"Question","attachments":["excluded"]}',null),
+          ('../unsafe','2','assistant','${now}',0,'{"text":"Answer"}',null),
+          ('../unsafe','3','tool','${now}',0,'{"text":"excluded"}',null);
+      `);
+      source.prepare("insert into projection_projects values ('proj',?,null)").run(tmpRoot);
+      const plan = readT3Source({ mode: "preview", knownRoots: [] }, tmpRoot);
+      if (!("projects" in plan)) throw new Error("Expected a preview");
+      const { tickets, root } = plan.projects[0];
+      expect(tickets).toHaveLength(1);
+      const page = readT3Source({ mode: "page", tickets, root, source: plan.source }, tmpRoot);
+      if (!("histories" in page)) throw new Error("Expected a page");
+      expect(JSON.stringify(page)).not.toContain("excluded");
+      db.run("insert into projects(id, root_path, display_name, default_base_ref, created_at, last_opened_at) values ('proj', ?, 'Test', 'main', ?, ?)", [tmpRoot, now, now]);
+      db.run("insert into lanes(id, project_id, name, base_ref, branch_ref, worktree_path, status, created_at) values ('lane-1', 'proj', 'lane', 'main', 'main', ?, 'active', ?)", [tmpRoot, now]);
+      const sessions = createSessionService({ db });
+      service = createService({ sessionService: sessions }).service;
+      db.run("create trigger fail_import before insert on terminal_sessions begin select raise(abort, 'interrupted'); end");
+      const interrupted = expect.stringContaining("interrupted");
+      expect(await service.importT3History(page.histories)).toEqual({ copied: 0, existing: 0, skipped: 0, failed: interrupted });
+      expect(sessions.list()).toHaveLength(0);
+      db.run("drop trigger fail_import");
+      // Only the first bytes got written, as on a disk without links.
+      fs.truncateSync(path.join(tmpRoot, ".ade", "transcripts", "chat", `${page.histories[0].id}.jsonl`), 5);
+      // The stopped copy is rewritten when T3 has added messages since, and a
+      // batch that fails later still reports the chats it already saved.
+      const [first] = page.histories;
+      const blocked = "t3-" + "b".repeat(64);
+      db.run(`create trigger fail_import before insert on terminal_sessions when new.id='${blocked}' begin select raise(abort, 'interrupted'); end`);
+      expect(await service.importT3History([
+        { ...first, messages: [...first.messages, { role: "assistant", text: "```scene\nrun()\n```", at: now }] },
+        { ...first, id: blocked },
+      ])).toEqual({ copied: 1, existing: 0, skipped: 0, failed: interrupted });
+      db.run("drop trigger fail_import");
+      expect(await service.importT3History(page.histories)).toEqual({ copied: 0, existing: 1, skipped: 0 });
+      const [row] = sessions.list();
+      expect(row).toMatchObject({ startedAt: now, settledAt: now, toolType: "t3-chat", resumeCommand: null, status: "completed" });
+      const history = await service.getChatEventHistoryPage(row.id, { beforeOffset: 0, afterOffset: 0 });
+      expect(history.events.map(event => event.event.type)).toEqual(["user_message", "text", "text"]);
+      expect(history.events[2].event).toMatchObject({ text: "```text\nrun()\n```" });
+      await expect(service.sendMessage({ sessionId: row.id, text: "hello" })).rejects.toThrow("copy from T3 Code");
+      await expect(service.handoffSession({ sourceSessionId: row.id, targetModelId: "openai/gpt-5.4", mode: "fork" })).rejects.toThrow("read-only");
+      expect(history.events[0].provenance?.t3Model).toEqual({ provider: "claude", model: "claude-fable-5-2", effort: "high" });
+      const send = vi.fn().mockResolvedValue(undefined);
+      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({ ...makeDefaultClaudeSession(), send } as any);
+      const fork = { sourceId: row.id, requestId: crypto.randomUUID(), modelId: "anthropic/claude-fable-5-2", effort: "high" };
+      await expect(service.forkT3History({ ...fork, modelId: "custom/invalid" })).rejects.toThrow("available model");
+      await expect(service.forkT3History({ ...fork, effort: "ultracode" })).rejects.toThrow("reasoning effort");
+      const result = await service.forkT3History(fork);
+      if (result.kind !== "ready") throw new Error("Expected replay to fit");
+      const { id } = result.session;
+      expect(result.session).toMatchObject({ modelId: fork.modelId, provider: "claude", reasoningEffort: "high", permissionMode: "default" });
+      expect(readPersistedChatState(id).pendingTranscriptReplay).toContain("Answer");
+      expect(send).not.toHaveBeenCalled();
+      // A retry whose first answer got lost finds the same chat, whole again
+      // when the app stopped before every turn was written.
+      expect(await service.forkT3History(fork)).toMatchObject({ kind: "ready", session: { id } });
+      const written = path.join(tmpRoot, ".ade", "transcripts", "chat", `${id}.jsonl`);
+      const lines = fs.readFileSync(written, "utf8").split("\n");
+      fs.writeFileSync(written, lines[0] + "\n");
+      expect(await service.forkT3History(fork)).toMatchObject({ kind: "ready", session: { id } });
+      expect(fs.readFileSync(written, "utf8").match(/t3-history:/g)?.length).toBe(lines.join("").match(/t3-history:/g)?.length);
+      expect(readPersistedChatState(id).pendingTranscriptReplay).toContain("Answer");
+      expect(send).not.toHaveBeenCalled();
+      await service.sendMessage({ sessionId: id, text: "A follow up" }, { awaitDispatch: true });
+      const sent = JSON.stringify(send.mock.calls);
+      expect(sent).toContain("Question");
+      expect(sent).toContain("Answer");
+      expect(sent).toContain("A follow up");
+      expect(sent).not.toContain("excluded");
+      // Once a person wrote in it, a late retry only finds the chat again.
+      expect(await service.forkT3History(fork)).toMatchObject({ kind: "ready", session: { id } });
+      const kept = fs.readFileSync(written, "utf8");
+      expect(kept).toContain("A follow up");
+      expect(kept.match(/t3-history:/g)?.length).toBe(lines.join("").match(/t3-history:/g)?.length);
+      expect(sessions.get(row.id)).toMatchObject({ startedAt: now, settledAt: now, toolType: "t3-chat", status: "completed" });
+      const longId = "t3-" + "e".repeat(64);
+      await service.importT3History([{ ...page.histories[0], id: longId, model: undefined, messages: [
+        { role: "user", text: "Private opening question", at: now },
+        { role: "assistant", text: "x".repeat(1_010_000), at: now },
+        { role: "user", text: "Recent question", at: now },
+        { role: "assistant", text: "Recent reply", at: now },
+      ] }]);
+      const shorter = { ...fork, sourceId: longId, modelId: "openai/gpt-6.3-astra" };
+      await expect(service.forkT3History(shorter)).resolves.toEqual({ kind: "shortened", kept: 1, total: 2 });
+      expect(sessions.list()).toHaveLength(3);
+      const confirmed = await service.forkT3History({ ...shorter, acceptedTurnCount: 1 });
+      if (confirmed.kind !== "ready") throw new Error("Expected shortened replay");
+      const replay = readPersistedChatState(confirmed.session.id).pendingTranscriptReplay;
+      expect(replay).toContain("Recent question");
+      expect(replay).not.toContain("Private opening");
+      // A copy is filed and removed like any chat, and can then be brought in again.
+      await service.archiveSession({ sessionId: longId });
+      expect(sessions.get(longId)?.archivedAt).toBeTruthy();
+      await service.unarchiveSession({ sessionId: longId });
+      expect(sessions.get(longId)?.archivedAt).toBeNull();
+      await expect(service.deleteSession({ sessionId: row.id })).resolves.toEqual({ recoverable: false });
+      expect(sessions.get(row.id)).toBeNull();
+      expect(await service.importT3History(page.histories)).toEqual({ copied: 1, existing: 0, skipped: 0 });
+      source.exec("update orchestration_v2_projection_threads set deleted_at='removed'");
+      expect(readT3Source({ mode: "page", tickets, root, source: plan.source }, tmpRoot)).toEqual({ processed: 1, histories: [] });
+    } finally {
+      service?.forceDisposeAll();
+      source.close();
+      db.close();
+    }
+  });
+
   it("gives a PR origin to the first ordinary persisted chat and cleans up failed claims", async () => {
     const db = await openFreshKvDb(path.join(tmpRoot, "origin.db"), { debug() {}, info() {}, warn() {}, error() {} } as any);
     const now = new Date().toISOString();
@@ -313,6 +445,22 @@ describe("createAgentChatService", () => {
     });
   });
 
+  // A newer app can ask a computer on an older build for a model that build has no row for. Matched to the nearest
+  // row, an Opus 5.6 chat ran, and billed, as Opus 5 with no word of it.
+  it.each([
+    ["a model newer than this build runs as itself", "anthropic/claude-opus-9-9", "claude-opus-9-9"],
+    ["a dated snapshot of a known model runs as that model", "anthropic/claude-opus-5-20260301", "claude-opus-5"],
+  ])("%s", async (_label, modelId, runs) => {
+    installClaudeResponseFixture({ sdkSessionId: "sdk-newer-model", responseText: "Done." });
+    const { service } = createService();
+    const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "", modelId });
+    await service.runSessionTurn({ sessionId: session.id, text: "Go." });
+    // The harness stubs the launch's last step (`resolveClaudeCliModel`), so the real alias table runs here.
+    const launched = vi.mocked(claudeSdkCreateSessionCompat).mock.calls.at(-1)?.[0] as { model?: string } | undefined;
+    expect(resolveClaudeCliModelAlias(launched?.model, null)).toBe(runs);
+    service.forceDisposeAll();
+  });
+
   it("reports a persisted terminal turn through the content-free settlement hook", async () => {
     installClaudeResponseFixture({
       sdkSessionId: "sdk-turn-settled",
@@ -487,15 +635,26 @@ describe("createAgentChatService", () => {
       );
 
       const { service, sessionService } = createService();
+      // The harness maps every mode to "plan"; the access check needs the real mapping.
+      const mapping = await vi.importActual<typeof import("./permissionMapping")>("./permissionMapping");
+      const previousMapping = vi.mocked(mapPermissionToClaude).getMockImplementation()!;
+      vi.mocked(mapPermissionToClaude).mockImplementation(mapping.mapPermissionToClaude);
       const result = await service.importExternalChatSession({
         provider: "claude",
         externalSessionId,
         laneId: "lane-1",
         cwd: tmpRoot,
         fork: false,
-      });
+        // The session ran with full access; the agent that imports it has less.
+        sourcePermissionMode: "full-auto",
+        permissionCeiling: "ask",
+      }).finally(() => vi.mocked(mapPermissionToClaude).mockImplementation(previousMapping));
+      expect(result.chatSummary.permissionMode).toBe("default");
+      expect((await service.getSessionSummary(result.chatSessionId))?.permissionMode).toBe("default");
 
       const persisted = readPersistedChatState(result.chatSessionId);
+      // The mark that stops a cloud computer from raising a Codex chat to full access.
+      expect(persisted.agentLaunched).toBe(true);
       expect(result.chatSummary).toMatchObject({
         sessionId: result.chatSessionId,
         laneId: "lane-1",
@@ -962,13 +1121,6 @@ describe("createAgentChatService", () => {
         const { service, sessionService } = createService();
 
         await expect(service.importExternalChatSession({
-          provider: "grok",
-          externalSessionId: "grok-session-2",
-          laneId: "lane-1",
-          cwd: tmpRoot,
-          fork: false,
-        })).rejects.toThrow("Grok sessions can't be continued as a DAEX chat. Open a copy instead.");
-        await expect(service.importExternalChatSession({
           provider: "cursor",
           externalSessionId: "cursor-session-1",
           laneId: "lane-1",
@@ -1000,6 +1152,81 @@ describe("createAgentChatService", () => {
         })).rejects.toThrow(/only be continued on a Droid model/);
 
         expect(sessionService.get("test-uuid-1")).toBeNull();
+      });
+
+      it("keeps an imported chat's own dates through a reload until someone writes in it, and trusts no bad date", async () => {
+        const externalSessionId = "33333333-4444-4555-8666-777777777777";
+        const defaultHome = process.env.CLAUDE_CONFIG_DIR?.trim() || path.join(tmpHomeRoot, ".claude");
+        const sourcePath = path.join(defaultHome, "projects", tmpRoot.replace(/[^A-Za-z0-9]/g, "-"), `${externalSessionId}.jsonl`);
+        fs.mkdirSync(path.dirname(sourcePath), { recursive: true });
+        const line = (type: "user" | "assistant", timestamp: string, text: string) => JSON.stringify({
+          type, uuid: `${type}-1`, timestamp, cwd: tmpRoot, sessionId: externalSessionId,
+          message: { role: type, content: [{ type: "text", text }] },
+        });
+        fs.writeFileSync(sourcePath, [
+          line("user", "2025-11-01T09:00:00.000Z", "Audit the queue."),
+          line("assistant", "2025-11-01T10:30:00.000Z", "Queue looks clean."),
+        ].join("\n"), "utf8");
+        const base = { laneId: "lane-1", cwd: tmpRoot };
+        const { service, sessionService } = createService();
+
+        const claude = await service.importExternalChatSession({ ...base, provider: "claude", externalSessionId, fork: false });
+        const own = { startedAt: "2025-11-01T09:00:00.000Z", lastActivityAt: "2025-11-01T10:30:00.000Z" };
+        expect(claude.chatSummary).toMatchObject(own);
+        // A preview from the past is not new output: it must not wake or raise the row.
+        expect(sessionService.setLastOutputPreview).not.toHaveBeenCalled();
+        expect(sessionService.get(claude.chatSessionId)).toMatchObject({ ...own, lastOutputPreview: "Queue looks clean." });
+        await service.updateSession({ sessionId: claude.chatSessionId, title: "Renamed historical import" });
+        const { service: reloaded } = createService({ sessionService });
+        expect(await reloaded.getSessionSummary(claude.chatSessionId)).toMatchObject(own);
+
+        const before = Date.now();
+        await reloaded.sendMessage({ sessionId: claude.chatSessionId, text: "Follow up now" });
+        const live = await reloaded.getSessionSummary(claude.chatSessionId);
+        expect(live?.startedAt).toBe(own.startedAt);
+        expect(Date.parse(live?.lastActivityAt ?? "")).toBeGreaterThanOrEqual(before);
+        expect(readPersistedChatState(claude.chatSessionId).lastActivityAt).toBeUndefined();
+
+        // Codex keeps its dates on the thread, and the copy is a thread made just now.
+        const thread = (id: string, createdAt: string, updatedAt: string) => ({
+          thread: { id, createdAt, updatedAt, turns: [{ id: "t-1", items: [{ type: "userMessage", text: "Old codex work" }] }] },
+        });
+        const now = new Date().toISOString();
+        mockState.codexResponseOverrides.set("thread/fork", () => ({ thread: { id: "forked-thread" } }));
+        mockState.codexResponseOverrides.set("thread/read", (payload) =>
+          (payload.params as { threadId?: unknown } | undefined)?.threadId === "source-thread"
+            ? thread("source-thread", "2025-10-10T08:00:00.000Z", "2025-10-12T16:45:00.000Z")
+            : thread("forked-thread", now, now));
+        const codex = await service.importExternalChatSession({ ...base, provider: "codex", externalSessionId: "source-thread", fork: true });
+        expect(codex.chatSummary).toMatchObject({ startedAt: "2025-10-10T08:00:00.000Z", lastActivityAt: "2025-10-12T16:45:00.000Z" });
+
+        // A date in the future, or none at all, gives way to the messages' own.
+        vi.mocked(loadExternalSessionEvents).mockResolvedValueOnce({
+          events: [
+            { sessionId: "import-preview", timestamp: "2025-09-01T12:00:00.000Z", event: { type: "user_message", text: "Historical prompt" } },
+            { sessionId: "import-preview", timestamp: "2025-09-01T12:05:00.000Z", event: { type: "text", text: "Historical answer" } },
+          ],
+          hasOlder: false, olderCursor: null, truncated: false,
+        });
+        const bad = await service.importExternalChatSession({
+          ...base, provider: "grok", externalSessionId: "grok-bad-dates", fork: true,
+          sourceCreatedAt: "2099-01-01T00:00:00.000Z", sourceLastActivityAt: "not-a-timestamp",
+        });
+        expect(bad.chatSummary).toMatchObject({ startedAt: "2025-09-01T12:00:00.000Z", lastActivityAt: "2025-09-01T12:05:00.000Z" });
+
+        // Bringing back a deleted chat of ours is an act of today.
+        vi.mocked(loadExternalSessionEvents).mockResolvedValueOnce({
+          ...importEvents("import-preview", { user: "Deleted chat", assistant: "Back again" }),
+          sourceCreatedAt: Date.parse("2025-08-01T10:00:00.000Z"), sourceLastActivityAt: Date.parse("2025-08-02T10:00:00.000Z"),
+        });
+        const reopened = await service.importExternalChatSession(
+          { ...base, provider: "droid", externalSessionId: "droid-reopen-1", fork: false },
+          { adeOwned: true, instanceId: null, configHome: null, env: undefined, keptTranscript: null },
+        );
+        expect(Date.parse(reopened.chatSummary.startedAt)).toBeGreaterThanOrEqual(before);
+        expect(Date.parse(reopened.chatSummary.lastActivityAt ?? "")).toBeGreaterThanOrEqual(before);
+        reloaded.forceDisposeAll();
+        service.forceDisposeAll();
       });
     });
 

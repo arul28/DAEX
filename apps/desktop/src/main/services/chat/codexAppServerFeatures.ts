@@ -1,5 +1,5 @@
 export const CODEX_COMPACTION_STALL_MS = 180_000;
-export const PINNED_CODEX_APP_SERVER_VERSION = "0.177.4";
+export const PINNED_CODEX_APP_SERVER_VERSION = "0.180.0";
 
 export type CodexAppServerVersion = {
   major: number;
@@ -119,6 +119,14 @@ export function codexServerSupportsAccountVoiceSettings(version: CodexAppServerV
  */
 export function codexServerSupportsLocalAudio(version: CodexAppServerVersion | null): boolean {
   return codexServerAtLeast(version, 177);
+}
+
+/**
+ * With no reviewer named, a thread on `on-request` in the workspace sandbox
+ * starts with OpenAI's AI reviewer as the approver (0.180+, openai/codex#68884).
+ */
+export function codexServerDefaultsToAutoReview(version: CodexAppServerVersion | null): boolean {
+  return codexServerAtLeast(version, 180);
 }
 
 export type { ContextCompactFailReason as CodexCompactionFailReason } from "../../../shared/contextCompaction";

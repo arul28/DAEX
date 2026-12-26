@@ -40,7 +40,7 @@ import {
 } from "./computerUseActionOutput";
 import { androidSummaryParts, resolveAndroidVerb } from "./computerUseAndroid";
 import { appNameFromBundleId, flagValue, NUMBER, type TargetShape, type VerbSpec } from "./computerUseCommandReaders";
-import { readRecord } from "./readRecord";
+import { readRecord } from "./guards";
 import { BRAND } from "./brand";
 import { ADE_CLI_NAME_SOURCE, isAdeCliCommandWord } from "./cliCommandNames";
 import { ENV_NAME_PREFIX_SOURCE } from "./envAliases";

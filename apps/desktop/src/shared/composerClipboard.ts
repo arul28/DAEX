@@ -29,6 +29,7 @@ const MAX_CHIPS = 64;
 /** Cap on entries examined, so rejects cannot be used to burn paste-path time. */
 const MAX_RAW_CHIP_ENTRIES = MAX_CHIPS * 8;
 const MAX_LABEL_CHARS = 256;
+const MAX_ATTACHMENT_ID_CHARS = 128;
 const MAX_TEXT_CHARS = 100_000;
 
 export type ComposerClipboardChip = {
@@ -38,12 +39,21 @@ export type ComposerClipboardChip = {
   label: string;
 };
 
+export type ComposerClipboardAttachmentRef = {
+  /** Canonical attachment chip token, exactly as it appears in `text`. */
+  token: string;
+  /** Window-private opaque handle resolved in-memory (never a filesystem path). */
+  id: string;
+};
+
 export type ComposerClipboardPayload = {
   version: 1;
   /** The plain-text form of the selection, tokens included. */
   text: string;
   /** Label for each chip in `text`. Order follows first appearance. */
   chips: ComposerClipboardChip[];
+  /** Opaque handles for attachment chips copied in this window. */
+  attachments?: ComposerClipboardAttachmentRef[];
 };
 
 /**
@@ -102,7 +112,30 @@ export function parseComposerClipboard(raw: string | null | undefined): Composer
     chips.push({ token, label: label.slice(0, MAX_LABEL_CHARS) });
   }
 
-  return { version: 1, text: record.text, chips };
+  const attachments: ComposerClipboardAttachmentRef[] = [];
+  const rawAttachments = Array.isArray(record.attachments) ? record.attachments : [];
+  const seenAttachments = new Set<string>();
+  let examinedAttachments = 0;
+  for (const entry of rawAttachments) {
+    if (attachments.length >= MAX_CHIPS) break;
+    if (examinedAttachments >= MAX_RAW_CHIP_ENTRIES) break;
+    examinedAttachments += 1;
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const ref = entry as Record<string, unknown>;
+    const token = typeof ref.token === "string" ? ref.token.trim() : "";
+    const id = typeof ref.id === "string" ? ref.id.trim() : "";
+    if (!token || !id || id.length > MAX_ATTACHMENT_ID_CHARS || seenAttachments.has(token)) continue;
+    if (!record.text.includes(token)) continue;
+    seenAttachments.add(token);
+    attachments.push({ token, id });
+  }
+
+  return {
+    version: 1,
+    text: record.text,
+    chips,
+    ...(attachments.length ? { attachments } : {}),
+  };
 }
 
 /**
@@ -119,6 +152,7 @@ export function parseComposerClipboard(raw: string | null | undefined): Composer
 export function buildComposerClipboardPayload(
   text: string,
   labelForToken: ReadonlyMap<string, string>,
+  attachmentIdForToken?: ReadonlyMap<string, string>,
 ): ComposerClipboardPayload | null {
   if (text.length > MAX_TEXT_CHARS) return null;
   const chips: ComposerClipboardChip[] = [];
@@ -128,5 +162,19 @@ export function buildComposerClipboardPayload(
     if (!token || !trimmedLabel || !text.includes(token)) continue;
     chips.push({ token, label: trimmedLabel.slice(0, MAX_LABEL_CHARS) });
   }
-  return { version: 1, text, chips };
+  const attachments: ComposerClipboardAttachmentRef[] = [];
+  if (attachmentIdForToken) {
+    for (const [token, id] of attachmentIdForToken) {
+      if (attachments.length >= MAX_CHIPS) break;
+      const trimmedId = id?.trim();
+      if (!token || !trimmedId || trimmedId.length > MAX_ATTACHMENT_ID_CHARS || !text.includes(token)) continue;
+      attachments.push({ token, id: trimmedId });
+    }
+  }
+  return {
+    version: 1,
+    text,
+    chips,
+    ...(attachments.length ? { attachments } : {}),
+  };
 }

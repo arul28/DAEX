@@ -208,6 +208,10 @@ struct WorkChatMessage: Identifiable, Equatable {
   /// Set for a message a scout wrote (its answer, or its ask): drawn with
   /// that scout's face and name.
   var botAuthor: WorkBotAuthor? = nil
+  /// True on events emitted during a Lead's quiet background wake.
+  var leadInternal = false
+  /// True on explicit user-facing updates emitted by a Lead.
+  var leadUserUpdate = false
   /// Who sent it, when another scout, chat, agent or the CTO did, named on
   /// its own row (`WorkProvenanceMessageRow`).
   var provenance: WorkChatProvenance? = nil
@@ -312,6 +316,32 @@ struct WorkAgentCardModel: Hashable {
   /// `false` when no provider option fits a plain Allow (Droid's spec
   /// choices): the strip draws only the choices and Deny.
   var allow: Bool = true
+  /// `approve`: what the command does, in the provider's own words.
+  var summary: WorkAgentCardCommandSummary? = nil
+  /// `approve`: what the ask is about, for the drawing on the card. Nil from an
+  /// older host: the card shows who asks.
+  var about: WorkApprovalAbout? = nil
+}
+
+/// `ApprovalAbout` in approvalAbout.ts, where one reading of the request picks
+/// it for every provider.
+struct WorkApprovalAbout: Hashable {
+  /// `agent` also stands for a kind this app does not know yet.
+  enum Kind: String { case command, delete, edit, read, folder, web, app, screen, agent }
+  let kind: Kind
+  /// The one word the drawing carries: the program, the file's name, the site.
+  var label: String? = nil
+}
+
+/// `AgentCardCommandSummary` in agentCard.ts. The strip draws it first, then
+/// always the full command, and leaves out the request's description, which
+/// repeats the command.
+struct WorkAgentCardCommandSummary: Hashable {
+  /// Whose words these are: "Copilot's summary", "Claude's description".
+  let label: String
+  let text: String
+  /// The request's other words, such as why it asks.
+  var note: String? = nil
 }
 
 /// One of an approval's own choices (`AgentCardApproveChoice` in agentCard.ts).
@@ -345,7 +375,7 @@ enum WorkAgentCardLabels {
   static let planKeepPlanning = "Keep planning"
   static let planHeadline = "Plan ready for review"
   static func answerHeadline(_ asker: String) -> String { "\(asker) needs your input" }
-  static func approveHeadline(_ subject: String) -> String { "Allow \(subject)?" }
+  static func approveHeadline(_ agent: String, _ wants: String?) -> String { "\(agent) \(wants ?? "needs your OK")" }
   static let sending = "Sending…"
   static let restarting = "Restarting…"
   static let receiptWaiting = "Waiting on you"
@@ -361,13 +391,15 @@ enum WorkAgentCardLabels {
   static let endedOnRestart = "This request ended when \(Brand.name) restarted"
 }
 
-struct WorkPendingQuestionOption: Hashable {
+struct WorkPendingQuestionOption: Hashable, Identifiable {
   let label: String
   let value: String
   let description: String?
   var recommended: Bool = false
   var preview: String? = nil
   var previewFormat: String? = nil
+
+  var id: String { value }
 }
 
 struct WorkPendingQuestion: Identifiable, Hashable {
@@ -380,6 +412,8 @@ struct WorkPendingQuestion: Identifiable, Hashable {
   var impact: String? = nil
   var multiSelect: Bool = false
   var isSecret: Bool = false
+  /// The agent's own example of an answer.
+  var placeholder: String? = nil
 
   var id: String { questionId }
 }
@@ -435,6 +469,8 @@ struct WorkPendingQuestionModel: Identifiable, Hashable {
   var cloudLaneApproval: WorkCloudLaneApprovalCardModel? = nil
   /// The Apple plan card (`providerMetadata.applePlanChoice`), when present.
   var applePlanCard: WorkApplePlanCardModel? = nil
+  /// A scout's texting setup card (`providerMetadata.scoutTextingRequest`), when present.
+  var scoutTextingCard: WorkScoutTextingCardModel? = nil
 
   var primary: WorkPendingQuestion { questions.first ?? WorkPendingQuestion(questionId: "response", question: "", options: [], allowsFreeform: true) }
   var questionId: String { primary.questionId }
@@ -564,6 +600,12 @@ func workChatSurfaceProviderName(_ source: String?) -> String {
   }
 }
 
+/// Who a card says asks: in a scout's chat the scout by its name, else the provider.
+func workCardAskerName(_ scout: CtoBotAvatarContext?, provider: String?) -> String {
+  if let name = scout?.name, !name.isEmpty { return name }
+  return workChatSurfaceProviderName(provider)
+}
+
 func workModelHandoffNoticeMessage(fromProvider: String, toProvider: String) -> String {
   let from = workChatSurfaceProviderName(fromProvider)
   let to = workChatSurfaceProviderName(toProvider)
@@ -595,9 +637,10 @@ func workChatPendingInputHeaderVerb(
   source: String?,
   fallbackProvider: String?,
   kind: String,
-  blocking: Bool = true
+  blocking: Bool = true,
+  scout: CtoBotAvatarContext? = nil
 ) -> String {
-  let name = workChatSurfaceProviderName(workCardAskerProvider(source: source, fallbackProvider: fallbackProvider))
+  let name = workCardAskerName(scout, provider: workCardAskerProvider(source: source, fallbackProvider: fallbackProvider))
   if kind == "plan_approval" { return "\(name) · \(WorkAgentCardLabels.planHeadline)" }
   if !blocking { return "\(name) has a question" }
   return "\(name) asks"
@@ -616,12 +659,13 @@ extension WorkPendingQuestionModel {
     workChatPendingInputHeaderVerb(source: source, fallbackProvider: nil, kind: "question", blocking: blocking)
   }
 
-  func providerHeaderVerb(fallbackProvider: String?) -> String {
+  func providerHeaderVerb(fallbackProvider: String?, scout: CtoBotAvatarContext? = nil) -> String {
     workChatPendingInputHeaderVerb(
       source: source,
       fallbackProvider: fallbackProvider,
       kind: "question",
-      blocking: blocking
+      blocking: blocking,
+      scout: scout
     )
   }
 }
@@ -630,8 +674,8 @@ extension WorkPendingPlanApprovalModel {
   /// Header verb shown beside the provider logo: "{Provider} · Plan ready for review".
   var providerHeaderVerb: String { "\(workChatSurfaceProviderName(source)) · \(WorkAgentCardLabels.planHeadline)" }
 
-  func providerHeaderVerb(fallbackProvider: String?) -> String {
-    workChatPendingInputHeaderVerb(source: source, fallbackProvider: fallbackProvider, kind: "plan_approval")
+  func providerHeaderVerb(fallbackProvider: String?, scout: CtoBotAvatarContext? = nil) -> String {
+    workChatPendingInputHeaderVerb(source: source, fallbackProvider: fallbackProvider, kind: "plan_approval", scout: scout)
   }
 }
 
@@ -1300,6 +1344,10 @@ struct WorkCodexStallContext: Hashable {
   /// Set on a Resume offer (`turn_resumable`): why the turn stopped
   /// (`stopped`, `failed`, `worker_exit`). Nil on a quiet card.
   var resumableReason: String? = nil
+  /// The provider's own record that it is retrying the request: `silent` when
+  /// the model stopped sending, `error` when the request failed. Nil when
+  /// nothing shows a retry.
+  var providerRetryCause: String? = nil
 }
 
 struct WorkUserMessageResolution: Equatable {
@@ -1317,6 +1365,7 @@ struct WorkCodexRecoveryReceipt: Hashable {
   var provider: String? = nil
   var recoveryCount: Int = 0
   var providerNeutral: Bool = false
+  var sourceSessionId: String? = nil
   /// The host's words for this step (why it failed), when a card shows it.
   var message: String? = nil
 }
@@ -1447,6 +1496,7 @@ struct WorkAdeCardModel: Identifiable, Hashable {
     "cloud_disk_grow",
     "cloud_disk_limit",
     "tool_handoff",
+    WorkDevicePickFacts.variant,
   ]
 
   let id: String
@@ -1473,6 +1523,9 @@ struct WorkAdeCardModel: Identifiable, Hashable {
   /// bottom on every progress emit. Stamped by `buildWorkAdeCards` from the
   /// envelope, so the decoders that have no envelope context can leave it.
   var timestamp: String = ""
+  /// Timestamp of the NEWEST envelope carrying this `cardId`, stamped beside
+  /// `timestamp`: when the card last heard from its computer.
+  var lastUpdateAt: String = ""
   /// PR Watch / Ship wake: the exact message ADE sent the agent. The wake is a
   /// `user_message` the user did not write, so it renders as this card with the
   /// text folded underneath. Nil for every ordinary card.
@@ -1482,6 +1535,8 @@ struct WorkAdeCardModel: Identifiable, Hashable {
   var toolHold: WorkToolHoldFacts? = nil
   /// `apple_phone_link`: the checked link "Open on this iPhone" opens; nil otherwise.
   var phoneLink: WorkApplePhoneLink? = nil
+  /// `device_pick`: where one kind of device work runs in this chat; nil otherwise.
+  var devicePick: WorkDevicePickFacts? = nil
 
   var isKnownVariant: Bool {
     Self.knownVariants.contains(variant.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -1530,9 +1585,11 @@ struct WorkAdeCardModel: Identifiable, Hashable {
       fallbackText: incoming.fallbackText.isEmpty ? fallbackText : incoming.fallbackText,
       turnId: incoming.turnId ?? turnId,
       timestamp: timestamp,
+      lastUpdateAt: lastUpdateAt,
       wakeText: incoming.wakeText ?? wakeText,
       toolHold: incoming.toolHold ?? toolHold,
-      phoneLink: incoming.phoneLink ?? phoneLink
+      phoneLink: incoming.phoneLink ?? phoneLink,
+      devicePick: incoming.devicePick ?? devicePick
     )
   }
 }
@@ -2021,11 +2078,29 @@ func workLatestTurnEndTurnId(in timeline: [WorkTimelineEntry]) -> String? {
 /// question every collapsible card asks — "is my turn still going?" — and it
 /// answers "no" for the whole transcript when nothing is streaming, which is
 /// what makes a reopened chat render entirely collapsed.
-func workEntryIdsAfterLatestTurnEnd(in timeline: [WorkTimelineEntry]) -> Set<String> {
+func workEntryIdsAfterLatestTurnEnd(
+  in timeline: [WorkTimelineEntry],
+  endedTurnIds: Set<String> = []
+) -> Set<String> {
   var ids = Set<String>()
   for entry in timeline.reversed() {
     if case .turnEndMarker = entry.payload {
       return ids
+    }
+    if !endedTurnIds.isEmpty {
+      if let turnId = normalizedWorkTurnId(entry.turnId), endedTurnIds.contains(turnId) {
+        return ids
+      }
+      if case .message(let message) = entry.payload,
+         let turnId = normalizedWorkTurnId(message.turnId),
+         endedTurnIds.contains(turnId) {
+        return ids
+      }
+    }
+    // `leadUserUpdate` is always a finished user-facing status update, never a
+    // live streaming turn body — even when `endedTurnIds` is empty.
+    if case .message(let message) = entry.payload, message.leadUserUpdate {
+      continue
     }
     ids.insert(entry.id)
   }
@@ -2041,10 +2116,18 @@ struct WorkTimelineEntry: Identifiable, Equatable {
 }
 
 struct WorkSubagentSnapshot: Identifiable, Hashable {
-  enum Status: Equatable { case running, succeeded, failed, stopped }
+  enum Status: Equatable {
+    /// `standby`: a helper that lives on (an Antigravity `/swarm` worker) and
+    /// is parked until it gets a message. It does no work, so nothing counts
+    /// it as running.
+    case running, standby, succeeded, failed, stopped
 
-  let taskId: String
-  let agentId: String?
+    /// Its end was not reported: it works, or it is parked.
+    var isOpen: Bool { self == .running || self == .standby }
+  }
+
+  var taskId: String
+  var agentId: String?
   let agentType: String?
   var provider: String? = nil
   let parentToolUseId: String?
@@ -2082,9 +2165,13 @@ struct WorkSubagentSnapshot: Identifiable, Hashable {
   /// from the child's own Work row, not the parent's transcript, so the row
   /// says "Needs you" even after the spawn result landed.
   var needsInput: Bool = false
+  /// The child chat's own status line, from its Work row.
+  var childStatusNote: String? = nil
   /// The agent's first start is not in the loaded transcript: the snapshot
   /// began at a result or a resumed start whose spawn sits in an older page.
   var startNotLoaded: Bool = false
+  /// The computer a spawned chat runs on, when it is not this chat's.
+  var childMachineName: String? = nil
 
   var id: String { taskId }
 }
@@ -2207,7 +2294,7 @@ func workCanPromoteChatToSubagent(
 }
 
 /// The menu labels for the reporting switch, named after the parent chat:
-/// "Stop reports to <parent>" and "Report back to <parent>". A long title is
+/// "Release from <parent>" and "Report back to <parent>". A long title is
 /// cut in the middle; with no title the label says "parent".
 enum WorkReportingMenuAction {
   case stopReports
@@ -2215,7 +2302,7 @@ enum WorkReportingMenuAction {
 
   var prefix: String {
     switch self {
-    case .stopReports: return "Stop reports to"
+    case .stopReports: return "Release from"
     case .reportBack: return "Report back to"
     }
   }
@@ -2398,12 +2485,12 @@ struct WorkTurnDiagnosticWarning: Hashable {
 struct WorkEventCardModel: Identifiable, Hashable {
   let id: String
   let kind: String
-  let title: String
+  var title: String
   let icon: String
   let tint: ColorToken
   let timestamp: String
   var turnId: String? = nil
-  let body: String?
+  var body: String?
   let bullets: [String]
   let metadata: [String]
   /// Populated for `kind == "plan"`. Each step keeps its status so the rich plan
@@ -2439,6 +2526,9 @@ struct WorkEventCardModel: Identifiable, Hashable {
   /// A quiet card whose own turn already ended in this transcript: its
   /// actions no longer apply (desktop `turnEnded`).
   var recoveryTurnEnded = false
+  var recoveryTurnStarted = false
+  var recoveryMirrored = false
+  var recoveryIdentity: String? = nil
   /// Aggregated, low-noise diagnostics disclosed from "Turn details" instead
   /// of rendering each routine moderation or optional integration event.
   let diagnosticModerationChecks: Int
@@ -2466,7 +2556,7 @@ struct WorkEventCardModel: Identifiable, Hashable {
   /// whole transcript into its newest row and stamps the `×N` from it. `1` for
   /// every other card.
   let spawnCompletionTurns: Int
-  let technicalDetail: String?
+  var technicalDetail: String?
   let nextAction: String?
   let taskList: WorkChatTaskListSnapshot?
   /// `kind == "ctoLearned"`: the CTO turn's "Learned" row, newest copy.
@@ -2482,8 +2572,16 @@ struct WorkEventCardModel: Identifiable, Hashable {
   /// `kind == "error"`: the chat's model can't go on, so the card offers the
   /// model picker (desktop "Switch model").
   var offersModelSwitch = false
+  /// Connecting GitHub is a way out (a free model's smaller day without it): the failure block shows its button.
+  var offersGitHubConnect = false
+  /// Every DAEX Free Model stopped, not only this chat's: the card wears their gift, not the model's mark.
+  var stopsEveryFreeModel = false
+  /// `kind == "error"`: how often this same failure came in a row, this one
+  /// included (desktop `repeatCount`).
+  var failureCount = 1
   /// `kind == "error"`: normalized failure category (`"auth"`, `"rate_limit"`,
-  /// `"network"`, `"permission"`, `"configuration"`, `"unknown"`).
+  /// `"network"`, `"permission"`, `"configuration"`, `"unknown"`, or
+  /// `workStorageReadFailedCategory`).
   var errorCategory: String? = nil
   /// `kind == "error"`: model label folded from the failed turn's end marker
   /// (e.g. `"Grok 4.5"`) so the redundant red footer line can be hidden.
@@ -2705,6 +2803,37 @@ func workDecodedProofImage(_ data: Data) -> UIImage? {
   return UIImage(cgImage: image)
 }
 
+func workDecodedProofImageOffMain(_ data: Data) async -> UIImage? {
+  await Task.detached(priority: .userInitiated) { workDecodedProofImage(data) }.value
+}
+
+func workProofImageCacheKey(_ artifact: ComputerUseArtifactSummary) -> String {
+  "work-artifact::\(artifact.id)::\(artifact.uri)"
+}
+
+/// The decoded picture if it is still in memory. No disk and no decoding, so a
+/// row may ask for its first frame.
+func workKeptProofImage(_ cacheKey: String) -> UIImage? {
+  ADEImageCache.shared.peek(cacheKey, maxPixel: CGFloat(workProofImageMaxPixelSize))
+}
+
+/// A picture this phone saved before, read and decoded off the main thread.
+func workSavedProofImage(_ cacheKey: String) async -> UIImage? {
+  await ADEImageCache.shared.decodedImage(for: cacheKey, maxPixel: CGFloat(workProofImageMaxPixelSize))
+}
+
+/// Saves a proof's bytes and decodes them, off the main thread. Nil, and
+/// nothing saved, when they are not a picture.
+func workStoredProofImage(_ data: Data, cacheKey: String) async -> UIImage? {
+  await Task.detached(priority: .userInitiated) { () -> UIImage? in
+    guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+          CGImageSourceGetCount(source) > 0
+    else { return nil }
+    ADEImageCache.shared.store(data, for: cacheKey)
+    return await workSavedProofImage(cacheKey) ?? workDecodedProofImage(data)
+  }.value
+}
+
 /// A fresh temp file for one load of a stored video. Each load gets its own,
 /// so a stale load that deletes its file never deletes the one on screen.
 func workArtifactVideoTempURL(artifactId: String, fileExtension: String) -> URL {
@@ -2835,13 +2964,19 @@ struct WorkChatEnvelope: Identifiable, Equatable {
   var userMessageAdeReasonLabel: String? = nil
   /// True on a `status` event while a silent background wake has not produced visible work yet.
   var statusSilentTurn: Bool? = nil
+  /// Pending-input `itemId`s still live on the host when a `status: started` turn began.
+  var statusOpenPendingInputItemIds: [String]? = nil
   /// True on a `done` the brain stamped `quiet`: the turn told the person nothing.
   var doneQuiet = false
+  /// True on events emitted during a Lead's quiet background wake.
+  var leadInternal = false
+  /// True on explicit user-facing updates emitted by a Lead.
+  var leadUserUpdate = false
   /// The other person on a shared lane who wrote this user message (`metadata.author`).
   var userMessageGuestAuthorName: String? = nil
   var userMessageBotAuthor: WorkBotAuthor? = nil
   var userMessageProvenance: WorkChatProvenance? = nil
-  var userMessageSentThroughMcp = false
+  var userMessageCarriesSenderNote = false
   var userMessageIsRecoveryHandOff = false
   /// True for the message that continues a chat after ADE restarted
   /// (`workIsRestartResumeScheduleId`). Never a bubble.
@@ -2891,6 +3026,10 @@ struct WorkChatEnvelope: Identifiable, Equatable {
   let subagentResourceLinks: [AgentChatResourceLink]
   /// True when this start reopens a completed tracked child session.
   let subagentResumed: Bool?
+  /// A progress event's own word that its helper is parked.
+  let subagentStandby: Bool?
+  /// The computer a spawned chat runs on, when it is not this chat's.
+  let subagentChildMachineName: String?
   /// A spawned chat that started read-only: a background helper.
   let subagentReadOnly: Bool?
   /// HTTP status attached to an SDK terminal API error on a `done` frame
@@ -2937,6 +3076,8 @@ struct WorkChatEnvelope: Identifiable, Equatable {
     subagentSpawnDepth: Int? = nil,
     subagentResourceLinks: [AgentChatResourceLink] = [],
     subagentResumed: Bool? = nil,
+    subagentStandby: Bool? = nil,
+    subagentChildMachineName: String? = nil,
     subagentReadOnly: Bool? = nil,
     apiErrorStatus: Int? = nil,
     isLegacySubagentCompletedFrame: Bool = false,
@@ -2960,6 +3101,8 @@ struct WorkChatEnvelope: Identifiable, Equatable {
     self.subagentSpawnDepth = subagentSpawnDepth
     self.subagentResourceLinks = subagentResourceLinks
     self.subagentResumed = subagentResumed
+    self.subagentStandby = subagentStandby
+    self.subagentChildMachineName = subagentChildMachineName
     self.subagentReadOnly = subagentReadOnly
     self.apiErrorStatus = apiErrorStatus
     self.isLegacySubagentCompletedFrame = isLegacySubagentCompletedFrame

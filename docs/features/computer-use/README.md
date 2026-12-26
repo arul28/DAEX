@@ -103,7 +103,9 @@ and stores a validated risk score per step.
   run over persistent scrcpy.
 - **Live black-box eval (`scripts/cua-eval/`):** `fixture-server.mjs`, `run-eval.mjs`,
   `run-cross-os-smoke.mjs`, `blackbox-tasks.json`, and `verify-ledger.mjs` verify
-  real end-to-end CUA accuracy against an independent server ledger.
+  real end-to-end CUA accuracy against an independent server ledger. The smoke
+  run includes a sign-in on a lane screen (on a Mac in `web-page-app.swift`, so the
+  person's own browser stays out of it).
 
 ### Muscle memory (`apps/desktop/src/main/services/cua/muscleMemory/`)
 
@@ -129,7 +131,7 @@ and stores a validated risk score per step.
   domain, is kept on the summary and names that computer in the row ("Took a
   screenshot on launch ad filming mac") instead of "the lane screen".
 - `computerUseActionOutput.ts`, `computerUseActionPresentation.ts`,
-  `readRecord.ts`: output parsing, words and run layout.
+  `guards.ts`: output parsing, words and run layout.
 - `apps/desktop/src/renderer/components/chat/chatComputerUseRows.ts`,
   `ChatComputerUseActions.tsx`, `ChatViewedImages.tsx`: the rows.
 - `apps/desktop/src/main/services/apps/appIcons.ts`: app icons for rows
@@ -160,8 +162,6 @@ and stores a validated risk score per step.
   as `video/mp4` for Chromium (stored metadata keeps the true type).
 - `AgentChatMessageList.tsx`, `chatCardPrimitives.tsx`, `ChatProofCitation.tsx`:
   per-turn "N proof filed" (`ChatProofCount`) and `ProofActionThumbnail`.
-- `apps/desktop/src/renderer/lib/computerUse.ts`: `window.ade.computerUse.*`
-  helpers.
 
 ### IPC and runtime RPC
 
@@ -207,13 +207,31 @@ same broker.
   App Control and lane desktop observations. Handles still resolve against
   recent observations. Browser actions that start a new main document wait
   for DOM readiness and paint within a bounded budget.
+- **An agent never moves the person's browser.** The tab in front changes for an
+  agent only from that chat's own tab (`agentMayTakeFront`), popups come forward
+  only from a tab in front, and a page nobody sees gives the keyboard back
+  (`returnStrayFocus`). `--panel` and handoffs emit `open-request` with
+  `laneId`/`chatSessionId`; the pane that shows that chat opens the tab, or the
+  request waits up to 10 min for it (`renderer/lib/agentBrowserOpens.ts`).
+  An AI app outside DAEX has no chat but follows the same rules, in tabs of its
+  own (`outsideAppTabs`). Its `--panel`, which the CLI sends for it by default,
+  shows at once.
 - **Hidden browser tabs have no compositor surface.** Opening a tab with
   `--background` (`--bg`) keeps it inactive and leaves the Browser panel closed.
+  With no DAEX Desktop to hold it, that open fails; other opens fall back to the
+  lane's screen.
   Image observations, `screenshot`, `proof` and `record` park a hidden tab
   attached just past every display for the capture (warmed ~120 ms if never
-  shown), then detached. With the window minimized or no window open, optional
-  image requests answer with the DOM and `screenshotUnavailable`; `screenshot`
-  and `proof` (`requireScreenshot: true`) fail.
+  shown), then detached. A minimized or hidden window draws nothing, so on macOS
+  and Windows the page moves to a transparent stand-in window until the DAEX
+  window is back (`builtInBrowserStandInWindow.ts`). It is never shown while the
+  Mac app is hidden: showing any window un-hides the app. With no window open,
+  or on Linux with the window minimized, optional image requests answer with the
+  DOM and `screenshotUnavailable`; `screenshot` and `proof`
+  (`requireScreenshot: true`) fail. A `--keep-rendering` tab off screen is always
+  drawn in the stand-in window. Electron's throttling switch applies to one page,
+  so each navigation sends it again (`keepNavigatedPageDrawing`): without that, a
+  page in a covered window draws nothing.
 - **Continuous paths & mobile helpers.** `drag --path "x1,y1;x2,y2;..."` (2–128
   points) works across browser, App Control, and lane screens; `batch` accepts
   up to 64 drag steps (256 total segments), routing >2-point mobile drags to
@@ -262,7 +280,7 @@ One answer covers every site. Keys in the dialog's first 0.6 s are ignored.
 Grants live in the desktop's global state. Electron main decides for every
 caller (local chat, brain bridge, remote runtime). When asked, an agent command
 waits up to two minutes; each desktop call returns `approval_pending` after
-15 s (keeping the bridge's 30 s liveness) and the CLI re-runs it. A Block fails
+15 s (within the bridge's 60 s for opening a page) and the CLI re-runs it. A Block fails
 with `approval_blocked`. Unanswered prompts close after 10 minutes. Protocol
 blocks, site-permission prompts, login handoffs, chat/lane tagging and tab
 leases do not change with the setting.
@@ -344,12 +362,16 @@ title, windows, scroll, elements, count, focus and a frame hash; element hashes
 ignore reordering, sub-4-point jitter, whitespace and busy indicators, and only
 the shared prefix of capped lists is compared.
 
+An action that opens a page reads the new page: Chromium never answers a
+screenshot of a page that is being replaced, so `capturePageScreenshotForObservation`
+listens for `Page.frameNavigated` and takes it again.
+
 ## Take over and hand back
 
 A person can take any of a chat's hands-on tools (built-in browser, a lane
 screen on Mac/Windows/Linux, the iOS Simulator or DAEX Cloud iPhone, the
-Android emulator) from Work, Chats, a scout's Computer tab, the web client or
-the phone, and an agent can hand one to them (`daex ui handoff <tool>
+Android emulator) from Work, Chats, a scout's Browser and Screen tabs, the web
+client or the phone, and an agent can hand one to them (`daex ui handoff <tool>
 --reason`, also `daex screen|apple|android handoff`).
 
 - **One gate for every provider.** The brain keeps the holds
@@ -370,8 +392,14 @@ the phone, and an agent can hand one to them (`daex ui handoff <tool>
   hand-back note; an end in the last 10 minutes still answers a late wait.
 - **No stray turns.** The note reaches the agent through the waiter if one is
   waiting, else an inline steer naming the running turn (`expectedTurnId`,
-  providers that take notes mid-turn), else `queueAgentNote` for the chat's
-  next turn. Nothing starts a turn (`toolHolds.test.ts`).
+  providers that take notes mid-turn), else it stays for the chat's next turn
+  (`toolHolds.test.ts`). One case starts that turn at once: the person presses
+  Hand back and the chat is a scout's (`noteHandBack` and `startHandBackWake`
+  in `agentChatService.ts`). A scout works alone, so nobody writes the next
+  message. A timeout or a let-go never starts a turn. A browser sign-in the
+  person hands back does the same when the scout's turn already ended. The note
+  is DAEX's words, not the person's: it carries `hostContinuation.reason: "tool_hold"`,
+  and every client hides it.
 - **Ends.** Hand back (person only), timeout (30 min for a take-over, 15 for an
   agent's hand-off, 2 h at most), or released: the agent withdrew a hand-off
   nobody took yet, the window that took it let go (it names its hold, so a newer
@@ -380,20 +408,39 @@ the phone, and an agent can hand one to them (`daex ui handoff <tool>
   note, so nothing writes into a deleted chat). An agent hand-off raises the
   chat's hand and a phone alert; an end lowers it once no other hand-off of the
   chat still waits. A take-over the person made on their own goes back when
-  they leave its pane; an agent's hand-off stays theirs until Done. A touch
-  on a device's picture while the agent uses it takes a quiet hold
-  (`ToolHold.quiet`): refused the same, but no card and no note, and it goes
-  back a minute after the last touch.
+  they leave its pane; an agent's hand-off stays theirs until Done. Input
+  that reaches a device while the agent uses it (a touch that starts on the
+  screen, a scroll over it, a key it takes, a hinge pinch, or a pane control
+  that sends to it: a hardware button, a turn, a fold from the hinge dock or a
+  posture, store screenshots that fold it, Power off, Switch device, a Tools
+  drawer or quick-chip command such as a location, appearance, setting,
+  permission, app launch, opened URL or test run) takes a
+  quiet hold (`ToolHold.quiet`, from `DEVICE_INPUT_EVENT` in
+  `device/deviceInputSignal.ts`): refused the same, but no card and no note,
+  and it goes back a minute after the last such input, each tool on its own
+  countdown. Turning or zooming the 3D body, view and inspect toggles, inspect
+  clicks, screenshots, recordings, and a touch on a picture with no live video
+  take nothing.
 - **Analytics.** `ade_feature_used` `work`/`tool_hold`
   (`toolHoldProductAnalytics.ts`, `docs/logging.md`).
 - **Surfaces.** The chat gets a `tool_handoff` card (`ToolHandoffCard.tsx`,
   also drawn for `browser_login_handoff`). The tool's pane shows `ToolHoldBar`
   ("You're in control", elapsed time, note, Done — hand back) in Work
-  (`WorkToolPanelBar`), scouts (`BotComputerPanel`) and Chats
+  (`WorkToolPanelBar`), scouts (`ChatToolHoldStrip` in `BotComputerTools.tsx`) and Chats
   (`ChatToolHoldStrip`). The renderer copy is `state/toolHoldStore.ts`: one
   `listHolds` read when a pane opens, then `tool_hold_changed` events and the
-  cards; nothing polls, and a resting DAEX Cloud scout is never asked. Phone
-  and web client use `workTools.listHolds|takeOver|handBack` sync commands.
+  cards; nothing polls, and a resting DAEX Cloud scout is never asked. The
+  chat reads its cards from the events, not only the ones on screen
+  (`useHandoffCardFeed`): a card that ended out of view must end in the store
+  too. Phone and web client use `workTools.listHolds|takeOver|handBack` sync
+  commands.
+- **A browser sign-in hand-off** lives on the desktop's tab, not in the brain's
+  table. The desktop sends its start and end to the brain
+  (`chats.browserHandoff`), which writes the card, wakes the chat and works for a
+  chat no project window has open. A hand-off that was open when the desktop
+  quit ends at its next start (`endBrowserHandoffsOfLastRun`). The web client
+  and the phone end it with the `handBack` tab input of
+  `workTools.sendBrowserTabInput`, which names the chat and the start time.
 
 ## Cross-links
 

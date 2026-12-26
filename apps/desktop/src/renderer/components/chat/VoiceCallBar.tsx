@@ -26,7 +26,7 @@ export function CodexVoiceButton({ voice, className }: { voice: CodexVoiceContro
         label: active ? "End voice call" : "Talk to this chat",
         description: active
           ? "End the live voice call."
-          : "Start a live voice call with this chat. Configure engine and voices in Settings → Voice.",
+          : "Start a live DAEX Voice call with this chat. Configure backend and voices in Settings → Voice.",
       }}
     >
       <button
@@ -99,12 +99,25 @@ function VoiceWaveform({
 
 /**
  * Bar D: docked 1-row voice bar above the composer at rest, smoothly expanding
- * a thin 2nd `↳` activity line during lookups, surface looks, handoffs, or the
- * 10-second idle countdown.
+ * a thin 2nd `↳` activity line during lookups, surface looks, handoffs, the
+ * 10-second idle countdown, or a notice about the call itself.
  */
 export function CodexVoiceBar({ voice }: { voice: CodexVoiceController }) {
   const elapsed = useElapsed(voice.startedAt);
-  if (voice.phase === "idle") return null;
+  const shell = React.useRef<HTMLDivElement>(null);
+  const shown = voice.phase !== "idle";
+  const { setBarOnScreen } = voice;
+  // A chat behind another tab stays mounted, so only the bar itself knows.
+  React.useEffect(() => {
+    if (!shown || !shell.current) return;
+    const observer = new IntersectionObserver((entries) => setBarOnScreen(entries.at(-1)!.isIntersecting));
+    observer.observe(shell.current);
+    return () => {
+      observer.disconnect();
+      setBarOnScreen(false);
+    };
+  }, [setBarOnScreen, shown]);
+  if (!shown) return null;
 
   const connecting = voice.phase === "connecting";
   const status = voice.speaking
@@ -118,10 +131,11 @@ export function CodexVoiceBar({ voice }: { voice: CodexVoiceController }) {
   const newest = voice.captions[voice.captions.length - 1];
   const caption = newest?.text.trim() ?? "";
 
-  const showSecondRow = Boolean(voice.activity) || voice.idleSecondsLeft != null;
+  const showSecondRow = Boolean(voice.activity) || Boolean(voice.notice) || voice.idleSecondsLeft != null;
 
   return (
     <div
+      ref={shell}
       role="region"
       aria-label="Voice call"
       data-codex-voice-bar={voice.phase}
@@ -138,7 +152,7 @@ export function CodexVoiceBar({ voice }: { voice: CodexVoiceController }) {
         >
           {connecting ? (
             <span className="text-muted-fg/65">
-              {voice.engine === "daex" ? "Connecting to DAEX Voice…" : "Connecting to Codex…"}
+              {voice.connectingLabel ?? "Connecting to DAEX Voice…"}
             </span>
           ) : caption ? (
             <>
@@ -154,8 +168,8 @@ export function CodexVoiceBar({ voice }: { voice: CodexVoiceController }) {
           <SmartTooltip
             forceEnabled
             content={{
-              label: voice.engine === "codex" ? "Using Codex fallback" : "Using DAEX Voice fallback",
-              description: "Your preferred engine wasn't available. Click to open Settings → Voice.",
+              label: voice.engine === "codex" ? "Using ChatGPT backend" : "Using Gemini backend",
+              description: "Your selected backend wasn't available. Click to open Settings → Voice.",
             }}
           >
             <button
@@ -165,7 +179,7 @@ export function CodexVoiceBar({ voice }: { voice: CodexVoiceController }) {
               }}
               className="shrink-0 rounded-full border border-amber-400/25 bg-amber-400/10 px-2 py-0.5 text-[length:calc(var(--chat-font-size)*9.5/14)] font-medium text-amber-300/90 transition-colors hover:bg-amber-400/18"
             >
-              {voice.engine === "codex" ? "Codex fallback" : "DAEX fallback"}
+              {voice.engine === "codex" ? "ChatGPT backend" : "Gemini backend"}
             </button>
           </SmartTooltip>
         ) : null}
@@ -179,7 +193,7 @@ export function CodexVoiceBar({ voice }: { voice: CodexVoiceController }) {
               {status}
             </span>
             <span className="shrink-0 font-mono text-[length:calc(var(--chat-font-size)*10/14)] tabular-nums text-muted-fg/45">
-              {elapsed}
+              {voice.limitSecondsLeft == null ? elapsed : `Ends in ${voice.limitSecondsLeft}s`}
             </span>
           </>
         ) : null}
@@ -187,24 +201,36 @@ export function CodexVoiceBar({ voice }: { voice: CodexVoiceController }) {
         {!connecting && voice.canLookAtSurface ? (
           <SmartTooltip
             forceEnabled
-            content={{
-              label: "Share a look at this surface",
-              description: "Send one fresh read-only frame from your open browser or device surface into the call.",
-            }}
+            content={voice.watchingSurface
+              ? {
+                  label: "Stop live watch (1 fps)",
+                  description: "Streaming changed frames from your open preview into the call. Click to pause.",
+                }
+              : {
+                  label: "Watch open preview live (1 fps)",
+                  description: "Stream frames from your open browser or device preview while you talk. Click again to stop.",
+                }}
           >
             <button
               type="button"
-              onClick={voice.lookAtSurface}
-              disabled={voice.lookingAtSurface}
-              aria-label="Share a look at open surface"
+              onClick={voice.toggleWatchSurface}
+              disabled={voice.lookingAtSurface && !voice.watchingSurface}
+              aria-label={voice.watchingSurface ? "Stop watching open surface" : "Watch open surface live"}
+              aria-pressed={voice.watchingSurface}
               className={cn(
                 "inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-colors",
-                voice.lookingAtSurface
-                  ? "bg-[color:color-mix(in_srgb,var(--chat-accent)_16%,transparent)] text-[var(--chat-accent)]"
-                  : "text-muted-fg/55 hover:bg-fg/[0.06] hover:text-fg/85",
+                voice.watchingSurface
+                  ? "bg-[color:color-mix(in_srgb,var(--chat-accent)_20%,transparent)] text-[var(--chat-accent)] ring-1 ring-[color:color-mix(in_srgb,var(--chat-accent)_40%,transparent)]"
+                  : voice.lookingAtSurface
+                    ? "bg-[color:color-mix(in_srgb,var(--chat-accent)_16%,transparent)] text-[var(--chat-accent)]"
+                    : "text-muted-fg/55 hover:bg-fg/[0.06] hover:text-fg/85",
               )}
             >
-              {voice.lookingAtSurface ? <SpinnerGap size={12} className="animate-spin" /> : <Eye size={13} />}
+              {voice.lookingAtSurface && !voice.watchingSurface ? (
+                <SpinnerGap size={12} className="animate-spin" />
+              ) : (
+                <Eye size={13} weight={voice.watchingSurface ? "fill" : "regular"} />
+              )}
             </button>
           </SmartTooltip>
         ) : null}
@@ -258,8 +284,10 @@ export function CodexVoiceBar({ voice }: { voice: CodexVoiceController }) {
               onClick={voice.stayOnCall}
               className="min-w-0 flex-1 truncate text-left text-amber-300/85 hover:text-amber-200"
             >
-              Ending in <span className="font-mono tabular-nums">{voice.idleSecondsLeft}s</span> · Speak or click to stay
+              Ending in <span className="font-mono tabular-nums">{voice.idleSecondsLeft}s</span> · {voice.muted ? "Unmute or click to stay" : "Speak or click to stay"}
             </button>
+          ) : voice.notice ? (
+            <span className="min-w-0 flex-1 truncate tabular-nums text-amber-300/85">{voice.notice}</span>
           ) : voice.activity ? (
             <div className="flex min-w-0 flex-1 items-center gap-1.5 truncate">
               {voice.activity.running ? (

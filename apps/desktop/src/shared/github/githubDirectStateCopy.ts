@@ -92,7 +92,7 @@ export function githubDirectStateCopy(error: GithubDirectError, ctx: GithubDirec
       || kind === "rights_not_accepted"
       || kind === "repo_not_reachable"
       ? ` for ${repoLabel(context)}`
-      : ", or change this in Settings › GitHub";
+      : ", or change this in Settings › Integrations › GitHub";
     const verb = kind === "rights_not_accepted" ? "work with" : "view";
     return {
       title: "GitHub CLI only is enabled",

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useLocation } from "react-router-dom";
 import {
   AppWindow,
+  Bot,
   ChevronRight,
   CircleDot,
   Download,
@@ -14,6 +15,7 @@ import {
   Link2Off,
   History,
   MessageSquare,
+  Phone,
   Settings,
   Users,
   type LucideIcon,
@@ -49,6 +51,18 @@ type OpenTarget =
   | { kind: "settings"; entryId: string; machineId?: string }
   | { kind: "lane-share"; grantId: string }
   | { kind: "lane-share-link"; token: string }
+  | { kind: "bot"; botId: string }
+  | { kind: "call"; targetKind: "bot"; botId: string }
+  | {
+      kind: "call";
+      targetKind: "session";
+      sessionId: string;
+      laneId?: string;
+      envelope?: OpenEnvelope;
+      ownership?: OpenOwnership;
+      accountProjectId?: string;
+      accountMachineKey?: string;
+    }
   | { kind: "unknown" };
 
 /** The computer and project a link belongs to (`shared/deeplinks.ts` DeeplinkOwnership). */
@@ -65,6 +79,7 @@ const CANONICAL_OPEN_ORIGIN = "https://ade-app.dev";
 
 // The desktop parser's shapes (`shared/deeplinks.ts`): ADE refuses anything else.
 const SETTINGS_ENTRY_ID_RE = /^[a-z0-9][a-z0-9.-]{0,95}$/;
+const BOT_ID_RE = /^(?:cto_[a-z2-7]{20}|bot_[a-z2-7]{26})$/;
 // A lane share invite names its grant only; the account directory decides who may see it.
 const LANE_SHARE_GRANT_ID_RE = /^ls_[0-9a-f]{32}$/;
 // A lane share link (knock link `lk_…` or single-use `lo_…`), the account
@@ -139,10 +154,11 @@ function readAccountProjectId(params: URLSearchParams): string | undefined | nul
 function parseQuery(search: string): OpenTarget {
   const params = new URLSearchParams(search);
   const type = (params.get("type") ?? "").toLowerCase();
-  const machineHint = type === "session" ? readSessionMachineHint(params) : null;
+  const isCallSession = type === "call" && Boolean((params.get("session") ?? "").trim()) && !(params.get("bot") ?? "").trim();
+  const machineHint = (type === "session" || isCallSession) ? readSessionMachineHint(params) : null;
   const read = machineHint ? undefined : readOwnership(params);
   const accountProject = readAccountProjectId(params);
-  const owned = type === "lane" || type === "session" || type === "pr" || type === "automation-run";
+  const owned = type === "lane" || type === "session" || type === "pr" || type === "automation-run" || isCallSession;
   if ((read === null && type !== "automation-run" && owned) || (accountProject === null && owned)) return { kind: "unknown" };
   const ownership = read ?? undefined;
   const accountProjectId = accountProject ?? undefined;
@@ -249,6 +265,34 @@ function parseQuery(search: string): OpenTarget {
       return { kind: "lane-share-link", token };
     }
   }
+  if (type === "bot") {
+    const botId = (params.get("id") ?? "").trim();
+    if (BOT_ID_RE.test(botId)) return { kind: "bot", botId };
+  }
+  if (type === "call") {
+    const botId = (params.get("bot") ?? "").trim();
+    const sessionId = (params.get("session") ?? "").trim();
+    if (botId && !sessionId && BOT_ID_RE.test(botId)) {
+      return { kind: "call", targetKind: "bot", botId };
+    }
+    if (sessionId && !botId && sessionId.length <= 512 && !MACHINE_ID_BAD_RE.test(sessionId)) {
+      const rawLane = params.get("lane");
+      if (rawLane !== null && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawLane)) {
+        return { kind: "unknown" };
+      }
+      const laneId = rawLane ?? "";
+      return {
+        kind: "call",
+        targetKind: "session",
+        sessionId,
+        ...(laneId ? { laneId } : {}),
+        envelope: readEnvelope(params),
+        ownership,
+        ...withAccountProject,
+        ...(machineHint ? { accountMachineKey: machineHint } : {}),
+      };
+    }
+  }
   if (type === "settings") {
     const entryId = (params.get("id") ?? "").toLowerCase();
     if (SETTINGS_ENTRY_ID_RE.test(entryId)) {
@@ -330,6 +374,20 @@ function buildAdeUrl(target: OpenTarget): string | null {
       return `${LINK_SCHEME}://lane-share/${encodeURIComponent(target.grantId)}`;
     case "lane-share-link":
       return `${LINK_SCHEME}://lane-share-link/${encodeURIComponent(target.token)}`;
+    case "bot":
+      return `${LINK_SCHEME}://bot/${encodeURIComponent(target.botId)}`;
+    case "call": {
+      if (target.targetKind === "bot") {
+        return `${LINK_SCHEME}://call/bot/${encodeURIComponent(target.botId)}`;
+      }
+      const base = `${LINK_SCHEME}://call/session/${encodeURIComponent(target.sessionId)}`;
+      return appendQuery(base, [
+        ["lane", target.laneId],
+        ...envelopeEntries(target.envelope),
+        ...ownershipEntries(target.ownership, target.accountProjectId),
+        ["accountMachineKey", target.ownership ? undefined : target.accountMachineKey],
+      ]);
+    }
     case "unknown":
       return null;
   }
@@ -442,6 +500,18 @@ function describeTarget(target: OpenTarget): { title: string; summary: string; v
         title: `Join a shared lane in ${BRAND.NAME}`,
         summary: `Open in ${BRAND.NAME} to view or join this shared lane.`,
       };
+    case "bot":
+      return {
+        title: `Open your ${BRAND.BOT_NOUN} in ${BRAND.NAME}`,
+        summary: "Opens its chat, where you can answer it.",
+      };
+    case "call":
+      return {
+        title: `Call in ${BRAND.NAME}`,
+        summary: target.targetKind === "bot"
+          ? `Start a live voice call with this ${BRAND.BOT_NOUN}.`
+          : `Start a live voice call with chat ${target.sessionId.slice(0, 8)}…`,
+      };
     case "unknown":
       return {
         title: `This ${BRAND.NAME} link is broken`,
@@ -485,6 +555,12 @@ const APP_FALLBACK_MS = 2_500;
  * The old 0.8 s read as a flash with no chance to choose.
  */
 const AUTO_OPEN_MS = 1_500;
+/**
+ * Set on the history entry of a call link once its page has shown. The browser
+ * keeps it through a reload, Back and a restored tab, and none of those may
+ * dial by itself again.
+ */
+const CALL_SHOWN_STATE = "daexCallShown";
 /** `?choose=1` shows the choices even when one is remembered. */
 const CHOOSE_PARAM = "choose";
 
@@ -625,7 +701,11 @@ export function OpenPage() {
   const [preference, setPreference] = useState<OpenPreference | null>(() => readOpenPreference());
   // Only a choice remembered from an earlier visit opens on its own, after a
   // pause with Change in view. A choice made on this page has already opened.
-  const [autoOpen, setAutoOpen] = useState<OpenPreference | null>(() => (forceChoice ? null : preference));
+  // A call link does so only on the visit that opened it, never on a return.
+  const isCall = target.kind === "call";
+  const [autoOpen, setAutoOpen] = useState<OpenPreference | null>(
+    () => (forceChoice || (isCall && window.history.state?.[CALL_SHOWN_STATE]) ? null : preference),
+  );
   const [remember, setRemember] = useState(true);
   const [appAttempt, setAppAttempt] = useState<AppAttempt>("idle");
   const [attemptCount, setAttemptCount] = useState(0);
@@ -705,6 +785,10 @@ export function OpenPage() {
     setAppAttempt("idle");
   };
 
+  useEffect(() => {
+    if (isCall) window.history.replaceState({ ...window.history.state, [CALL_SHOWN_STATE]: true }, "");
+  }, [isCall]);
+
   // A remembered choice opens on its own after the pause. Without one nothing
   // launches until the person picks: a page can't tell whether an app took an
   // ade:// link (some browsers ask, some do nothing at all), so guessing would
@@ -715,12 +799,20 @@ export function OpenPage() {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") changeChoice();
     };
+    // Leaving during the pause: Back can bring this same page back to life.
+    const onLeave = () => {
+      if (!isCall) return;
+      clearTimeout(timer);
+      changeChoice();
+    };
     window.addEventListener("keydown", onKey);
+    window.addEventListener("pagehide", onLeave);
     return () => {
       clearTimeout(timer);
       window.removeEventListener("keydown", onKey);
+      window.removeEventListener("pagehide", onLeave);
     };
-  }, [counting, autoOpen, autoOpenUrl]);
+  }, [counting, autoOpen, autoOpenUrl, isCall]);
 
   // Still here a while after trying the app: offer the browser and the
   // installer. A page that went to the background meanwhile handed off.
@@ -923,6 +1015,8 @@ const KIND_ICONS: Record<OpenTarget["kind"], LucideIcon> = {
   "linear-issue": CircleDot,
   "lane-share": Users,
   "lane-share-link": Users,
+  bot: Bot,
+  call: Phone,
   settings: Settings,
   unknown: Link2Off,
 };

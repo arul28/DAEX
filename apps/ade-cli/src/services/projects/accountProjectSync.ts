@@ -1,8 +1,12 @@
+import { watchAccountProjects } from "../../../../desktop/src/shared/accountProjectChanges";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  ACCOUNT_PROJECT_LIST_MAX_BYTES,
   ACCOUNT_PROJECT_PATHS,
+  accountProjectStableId,
+  daexRepoIdentityFromOrigin,
   githubRepoIdentityFromOrigin,
   githubRepoKey,
   type AccountProjectCopiesRequest,
@@ -12,13 +16,15 @@ import {
   type AccountProjectView,
   type GithubRepoIdentity,
 } from "../../../../desktop/src/shared/accountProject";
+import { daexSlugFromRemote } from "../../../../desktop/src/shared/codeHost";
 import { ACCOUNT_PROJECT_MAX_COPIES_PER_MACHINE } from "../../../../account-directory/src/accountProjects/contract";
 import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
 import { isInsideTempFolder } from "../../../../desktop/src/main/services/shared/pathCompare";
 import type { ProjectAccountLink, ProjectRecord, ProjectRegistry } from "./projectRegistry";
-import type { ProjectFolderState } from "./projectFolderPresence";
+import type { readProjectFolderMarks } from "./projectFolderPresence";
 import type { GithubRepoLookup, GithubRepoLookupResult } from "./githubRepoLookup";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { isLinkedWorktree } from "../../../../desktop/src/shared/linkedWorktree";
 import { ADE_DIR_NAMES } from "../../../../desktop/src/shared/adeDirNames";
 
 /**
@@ -31,8 +37,9 @@ import { ADE_DIR_NAMES } from "../../../../desktop/src/shared/adeDirNames";
  * 1. The heartbeat answer carries the list's cursor. When it differs from the
  *    one held here, read what changed (`GET /account/projects?since=`).
  * 2. Build this machine's copies from the registry: projects the person
- *    opened, with a GitHub origin, not a test registration, not gone, and
- *    not inside a folder a tool owns (`.git`, `node_modules`, `.ade/worktrees`,
+ *    opened, with a GitHub origin, not a test registration, not gone, not a
+ *    Git worktree of another checkout (wherever it is), and not inside a
+ *    folder a tool owns (`.git`, `node_modules`, `.ade/worktrees`,
  *    `.claude/worktrees`, the OS temp folders). A project opened on purpose
  *    (desktop, phone, `ade` with a path) counts anywhere else, a hidden
  *    folder such as `~/.config/nvim` too; any other one only in a real folder
@@ -59,7 +66,8 @@ import { ADE_DIR_NAMES } from "../../../../desktop/src/shared/adeDirNames";
  */
 
 const STATE_FILE = "account-projects.json";
-const STATE_VERSION = 1;
+// Bumped 1 -> 2 for one-time cursor reset when adopting `?hosted=1` (DAEX-hosted + local projects).
+const STATE_VERSION = 2;
 const FIRST_FILL_WINDOW_MS = 90 * 24 * 60 * 60 * 1000;
 const LOOKUP_REFRESH_MS = 7 * 24 * 60 * 60 * 1000;
 const LOOKUP_NOT_FOUND_RETRY_MS = 24 * 60 * 60 * 1000;
@@ -84,8 +92,11 @@ const PULL_BACKOFF_BASE_MS = 60 * 1000;
 const PULL_BACKOFF_MAX_MS = 30 * 60 * 1000;
 /** Even with no visible change, look at the folders again this often (a deleted folder). */
 const FULL_RECHECK_MS = 30 * 60 * 1000;
+/** How long a run waits for the disk to say which folders are there. A new folder it does not hear of is not published. */
+const FOLDER_READ_BUDGET_MS = 1_000;
+/** When a new folder that could not be read is looked at again. */
+const UNREAD_FOLDER_RECHECK_MS = 5 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 15_000;
-const MAX_LIST_BODY_BYTES = 8 * 1024 * 1024;
 /** Path segments that mark a scratch folder. */
 const SCRATCH_SEGMENT = /^(tmp|temp|scratch)$/i;
 /** Folders a tool owns, by name. */
@@ -113,6 +124,8 @@ export type AccountProjectSyncState = {
   /** The account everything below belongs to, except `repoLookups`. */
   userId: string | null;
   cursor: number | null;
+  /** Set when migrating a v1 state file so the next sync performs one full `?hosted=1` pull while keeping cached projects readable offline. */
+  hostedBackfillNeeded?: boolean;
   projects: Record<string, AccountProjectView>;
   firstFill: { at: number; machineKey: string } | null;
   /** Each account's first fill on this machine, kept across account switches so a fill never runs twice for one account. */
@@ -140,13 +153,15 @@ type Logger = {
 
 export type AccountProjectSyncOptions = {
   adeDir: string;
-  registry: Pick<ProjectRegistry, "list" | "setAccountLinks" | "resolveMovedProjectId" | "path">;
+  registry: Pick<ProjectRegistry, "list" | "setAccountLinks" | "resolveMovedProjectId" | "path">
+    & Partial<Pick<ProjectRegistry, "invalidateOriginCache">>;
   /** The account signed in on this machine now, or null. */
   getAccountUserId: () => string | null;
   lookupRepo: GithubRepoLookup;
-  readFolderStates: (records: readonly { rootPath: string }[]) => Promise<ProjectFolderState[]>;
+  readFolderMarks: typeof readProjectFolderMarks;
   isDevTestMachine: () => boolean;
   fetchImpl?: typeof fetch;
+  watchChanges?: boolean;
   now?: () => number;
   logger?: Logger;
   /**
@@ -155,6 +170,12 @@ export type AccountProjectSyncOptions = {
    * joins an open tab without a window focus). Runs after the write.
    */
   onListChanged?: () => void;
+  /**
+   * A checkout here moved from its DAEX address to GitHub (the project was
+   * published on another computer). A cloud computer reads the account's
+   * GitHub sign-in then: it needed none before.
+   */
+  onOriginMigrated?: () => void;
 };
 
 export type AccountProjectSync = {
@@ -218,10 +239,17 @@ export function accountProjectStatePath(adeDir: string): string {
 export function readAccountProjectState(adeDir: string, logger?: Logger): AccountProjectSyncState {
   try {
     const parsed = JSON.parse(fs.readFileSync(accountProjectStatePath(adeDir), "utf8")) as Partial<AccountProjectSyncState>;
-    if (!parsed || typeof parsed !== "object" || parsed.version !== STATE_VERSION) return emptyState();
+    if (!parsed || typeof parsed !== "object") return emptyState();
+    const version: unknown = parsed.version;
+    if (version !== STATE_VERSION && version !== 1) return emptyState();
+    // Upgrading from v1 -> v2 preserves cached projects, cursor, and GitHub
+    // lookups for immediate offline reads, while flagging `hostedBackfillNeeded`
+    // so the next sync performs a one-time full pull with `?hosted=1`.
     return {
       ...emptyState(),
       ...parsed,
+      version: STATE_VERSION,
+      ...(version === 1 ? { hostedBackfillNeeded: true } : {}),
       projects: parsed.projects && typeof parsed.projects === "object" ? parsed.projects : {},
       mainCheckouts: Array.isArray(parsed.mainCheckouts) ? parsed.mainCheckouts.filter((id) => typeof id === "string") : [],
       repoLookups: parsed.repoLookups && typeof parsed.repoLookups === "object" ? parsed.repoLookups : {},
@@ -281,6 +309,25 @@ export function readAccountProjectListForRpc(adeDir: string, accountUserId: stri
   return { state: "ready", cursor: state.cursor, projects, ...(retired.length > 0 ? { retired } : {}) };
 }
 
+/** Resolve an `ap_...` account project id for a DAEX slug (`^[a-z0-9]{24}$`) from the cached account project state. */
+export function resolveAccountProjectIdByDaexSlug(
+  adeDir: string,
+  accountUserId: string | null,
+  slug: string,
+): string | null {
+  const cleanSlug = slug.trim().toLowerCase();
+  if (!cleanSlug) return null;
+  const state = readAccountProjectState(adeDir);
+  if (accountUserId && state.userId !== accountUserId) return null;
+  for (const project of Object.values(state.projects)) {
+    if (project.mergedInto !== null) continue;
+    if (accountProjectStableId(project) === cleanSlug) return project.id;
+    if (daexSlugFromRemote(project.repoKey) === cleanSlug) return project.id;
+    if (project.aliases.some((alias) => daexSlugFromRemote(alias) === cleanSlug)) return project.id;
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------------------
 // Pure helpers
 
@@ -335,7 +382,19 @@ function lookupDue(entry: RepoLookupEntry | undefined, now: number): boolean {
   return !entry || entry.nextAt <= now;
 }
 
-function nextLookupEntry(previous: RepoLookupEntry | undefined, result: GithubRepoLookupResult, now: number): RepoLookupEntry {
+/** The live account project with a GitHub id that lists this address, or null. */
+function projectNaming(projects: Record<string, AccountProjectView>, repoKey: string): AccountProjectView | null {
+  return Object.values(projects).find((row) => row.repoId != null && row.removedAt === null && row.mergedInto === null
+    && (row.repoKey === repoKey || row.aliases.includes(repoKey))) ?? null;
+}
+
+/**
+ * `onAccount`: the account lists a repository with a GitHub id at this
+ * address, so "not found" most likely means that this computer can't read it
+ * yet (its GitHub sign-in is still on the way). It is asked again soon, less
+ * and less often, not a day later.
+ */
+function nextLookupEntry(previous: RepoLookupEntry | undefined, result: GithubRepoLookupResult, now: number, onAccount = false): RepoLookupEntry {
   switch (result.kind) {
     case "found":
       return {
@@ -349,10 +408,13 @@ function nextLookupEntry(previous: RepoLookupEntry | undefined, result: GithubRe
         failures: 0,
         nextAt: now + LOOKUP_REFRESH_MS,
       };
-    case "not_found":
+    case "not_found": {
       // Keep an id found before: a repository that turned private for this
       // credential is still the same repository.
-      return { ...previous, status: previous?.repoId ? "found" : "not_found", checkedAt: now, failures: 0, nextAt: now + LOOKUP_NOT_FOUND_RETRY_MS };
+      const failures = onAccount && !previous?.repoId ? (previous?.failures ?? 0) + 1 : 0;
+      const wait = failures > 0 ? backoff(LOOKUP_BACKOFF_BASE_MS, LOOKUP_NOT_FOUND_RETRY_MS, failures) : LOOKUP_NOT_FOUND_RETRY_MS;
+      return { ...previous, status: previous?.repoId ? "found" : "not_found", checkedAt: now, failures, nextAt: now + wait };
+    }
     case "unsupported":
       return { status: "unsupported", checkedAt: now, failures: 0, nextAt: now + LOOKUP_UNSUPPORTED_RETRY_MS };
     case "unavailable": {
@@ -368,10 +430,15 @@ function nextLookupEntry(previous: RepoLookupEntry | undefined, result: GithubRe
   }
 }
 
+type CopyIdentity =
+  | ({ kind: "github" } & GithubRepoIdentity)
+  | { kind: "daex"; host: "daex"; owner: "p"; name: string; repoKey: string; slug: string }
+  | { kind: "local"; host: "local"; owner: "local"; name: string; repoKey: string; checkoutId: string };
+
 type Candidate = {
   record: ProjectRecord;
-  identity: GithubRepoIdentity;
-  /** The first fill may add it: it is in a real folder (`copyFolderKind` is `fill`). */
+  identity: CopyIdentity;
+  /** The first fill may add it: it is in a real folder (`copyFolderKind` is `fill`) and GitHub-hosted. */
   autoFill: boolean;
 };
 
@@ -384,16 +451,22 @@ function matchProject(
   let found = (copy.repoId != null
     ? values.find((project) => project.mergedInto === null && project.host === copy.host && project.repoId === copy.repoId)
     : undefined)
-    ?? values.find((project) => project.aliases.includes(copy.repoKey) || (copy.canonicalRepoKey != null && project.aliases.includes(copy.canonicalRepoKey)))
+    ?? values.find((project) =>
+      project.repoKey === copy.repoKey
+      || project.aliases.includes(copy.repoKey)
+      || (copy.canonicalRepoKey != null && project.aliases.includes(copy.canonicalRepoKey)))
     ?? null;
   for (let hops = 0; found?.mergedInto && hops < 8; hops += 1) found = projects[found.mergedInto] ?? null;
   return found;
 }
 
-/** Folders of one repository on this machine share this key: the repository id when known, else the origin. */
-function copyGroupKey(identity: GithubRepoIdentity, state: AccountProjectSyncState): string {
-  const lookup = state.repoLookups[identity.repoKey];
-  return lookup?.repoId ? `id:${identity.host}:${lookup.repoId}` : `key:${identity.repoKey}`;
+/** Folders of one repository on this machine share this key: the repository id when known, else the origin/repoKey. */
+function copyGroupKey(identity: CopyIdentity, state: AccountProjectSyncState): string {
+  if (identity.kind === "github") {
+    const lookup = state.repoLookups[identity.repoKey];
+    return lookup?.repoId ? `id:${identity.host}:${lookup.repoId}` : `key:${identity.repoKey}`;
+  }
+  return `key:${identity.repoKey}`;
 }
 
 /**
@@ -444,22 +517,39 @@ function buildCopies(args: {
   // depends on the folder only, so it stays the same after the fill.
   const sent = [...ordered].sort((left, right) => Number(right.autoFill) - Number(left.autoFill));
   const copies = sent.map((candidate): AccountProjectCopyInput => {
-    const lookup = state.repoLookups[candidate.identity.repoKey];
-    const found = lookup?.repoId ? lookup : null;
-    const owner = found?.owner ?? candidate.identity.owner;
-    const name = found?.name ?? candidate.identity.name;
+    if (candidate.identity.kind === "github") {
+      const lookup = state.repoLookups[candidate.identity.repoKey];
+      const found = lookup?.repoId ? lookup : null;
+      const owner = found?.owner ?? candidate.identity.owner;
+      const name = found?.name ?? candidate.identity.name;
+      return {
+        host: candidate.identity.host,
+        owner,
+        name,
+        repoKey: candidate.identity.repoKey,
+        canonicalRepoKey: found ? githubRepoKey(candidate.identity.host, owner, name) : null,
+        repoId: found?.repoId ?? null,
+        defaultBranch: found?.defaultBranch ?? null,
+        checkoutId: candidate.record.projectId,
+        rootPath: candidate.record.rootPath,
+        isMain: mainByGroup.get(groupKey(candidate)) === candidate.record.projectId,
+        add: args.autoAdd && candidate.autoFill && now - candidate.record.lastOpenedAt <= FIRST_FILL_WINDOW_MS ? "auto" : "none",
+      };
+    }
+    // DAEX-hosted and local-only copies never use `add: "auto"`; they link to
+    // server-created (`POST /account/projects/hosted`) or explicitly added rows.
     return {
       host: candidate.identity.host,
-      owner,
-      name,
+      owner: candidate.identity.owner,
+      name: candidate.identity.name,
       repoKey: candidate.identity.repoKey,
-      canonicalRepoKey: found ? githubRepoKey(candidate.identity.host, owner, name) : null,
-      repoId: found?.repoId ?? null,
-      defaultBranch: found?.defaultBranch ?? null,
+      canonicalRepoKey: null,
+      repoId: null,
+      defaultBranch: null,
       checkoutId: candidate.record.projectId,
       rootPath: candidate.record.rootPath,
       isMain: mainByGroup.get(groupKey(candidate)) === candidate.record.projectId,
-      add: args.autoAdd && candidate.autoFill && now - candidate.record.lastOpenedAt <= FIRST_FILL_WINDOW_MS ? "auto" : "none",
+      add: "none",
     };
   });
   return { copies, mainCheckouts: [...mainByGroup.values()].sort() };
@@ -477,7 +567,7 @@ function publishDigest(machineKey: string, copies: AccountProjectCopyInput[], st
     copies: copies.map(({ add: _add, ...copy }) => copy),
     known,
   };
-  return createHash("sha256").update(JSON.stringify(body)).digest("hex");
+  return "v2:" + createHash("sha256").update(JSON.stringify(body)).digest("hex");
 }
 
 // ---------------------------------------------------------------------------
@@ -491,6 +581,8 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
   let queued: AccountProjectHeartbeat | null = null;
   let stopped = false;
   let runs = 0;
+  /** New folders the last check held back because it could not read them. */
+  let unreadFolders = 0;
   /** List reads that failed in a row; the next one waits a backoff, not 30 minutes. */
   let pullFailures = 0;
   /**
@@ -543,12 +635,12 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
         return { ok: false, status: response.status };
       }
       const declared = Number(response.headers.get("content-length") ?? "");
-      if (Number.isFinite(declared) && declared > MAX_LIST_BODY_BYTES) {
+      if (Number.isFinite(declared) && declared > ACCOUNT_PROJECT_LIST_MAX_BYTES) {
         await response.body?.cancel().catch(() => {});
         return { ok: false, status: null };
       }
       const text = await response.text();
-      if (text.length > MAX_LIST_BODY_BYTES) return { ok: false, status: null };
+      if (text.length > ACCOUNT_PROJECT_LIST_MAX_BYTES) return { ok: false, status: null };
       return { ok: true, value: JSON.parse(text) as T };
     } catch {
       return { ok: false, status: null };
@@ -559,8 +651,8 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
 
   /** Read what changed since the cursor held, into `state`. False when the read failed. */
   const pull = async (event: AccountProjectHeartbeat, state: AccountProjectSyncState): Promise<boolean> => {
-    const since = state.cursor === null ? "" : `?since=${state.cursor}`;
-    const result = await request<AccountProjectListResponse>(event, "GET", `${ACCOUNT_PROJECT_PATHS.root}${since}`);
+    const query = state.cursor === null || state.hostedBackfillNeeded ? "?hosted=1" : `?hosted=1&since=${state.cursor}`;
+    const result = await request<AccountProjectListResponse>(event, "GET", `${ACCOUNT_PROJECT_PATHS.root}${query}`);
     if (!result.ok || !Array.isArray(result.value?.projects) || typeof result.value.cursor !== "number") {
       pullFailures += 1;
       logger.warn?.("account_projects.pull_failed", { status: result.ok ? "bad_body" : result.status, failures: pullFailures });
@@ -572,41 +664,92 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
     for (const project of page.projects) projects[project.id] = project;
     state.projects = projects;
     state.cursor = page.cursor;
+    delete state.hostedBackfillNeeded;
     return true;
   };
 
-  const eligibleCandidates = async (): Promise<Candidate[]> => {
+  const eligibleCandidates = async (machineKey: string, userId: string): Promise<Candidate[]> => {
     const withIdentity: Candidate[] = [];
     for (const record of options.registry.list()) {
       if (record.catalogVisibility !== "recent" || record.registrationSource === "test") continue;
       const kind = copyFolderKind(record);
-      const identity = githubRepoIdentityFromOrigin(record.gitOriginUrl);
-      if (kind && identity) withIdentity.push({ record, identity, autoFill: kind === "fill" });
+      if (!kind) continue;
+      const github = githubRepoIdentityFromOrigin(record.gitOriginUrl);
+      if (github) {
+        withIdentity.push({ record, identity: { kind: "github", ...github }, autoFill: kind === "fill" });
+        continue;
+      }
+      const daex = daexRepoIdentityFromOrigin(record.gitOriginUrl);
+      if (daex) {
+        withIdentity.push({
+          record,
+          identity: {
+            kind: "daex",
+            host: "daex",
+            owner: "p",
+            name: record.displayName?.trim() || daex.slug,
+            repoKey: daex.repoKey,
+            slug: daex.slug,
+          },
+          autoFill: false,
+        });
+        continue;
+      }
+      if (!record.gitOriginUrl && machineKey && record.accountProjectId) {
+        withIdentity.push({
+          record,
+          identity: {
+            kind: "local",
+            host: "local",
+            owner: "local",
+            name: record.displayName?.trim() || path.basename(record.rootPath) || record.projectId,
+            repoKey: `local:${machineKey}:${record.projectId}`,
+            checkoutId: record.projectId,
+          },
+          autoFill: false,
+        });
+      }
     }
     // A folder that is gone is not a copy. A drive that is not plugged in, or
     // a check that ran out of time, keeps the copy: it is still the person's.
-    const states = await options.readFolderStates(withIdentity.map((candidate) => candidate.record));
-    return withIdentity.filter((_candidate, index) => states[index] !== "gone");
+    // Nor is a Git worktree: its repository's copy is its main checkout. A
+    // folder whose Git files gave no answer may be one, also when the folder
+    // itself is there. So only a copy this account already has stays; any
+    // other is published once it is read.
+    const marks = await options.readFolderMarks(withIdentity.map((candidate) => candidate.record), { budgetMs: FOLDER_READ_BUDGET_MS });
+    let unread = 0;
+    const eligible = withIdentity.filter(({ record }, index) => {
+      const mark = marks[index]!;
+      if (mark.exists === false || isLinkedWorktree(mark)) return false;
+      if (mark.worktreeOf === null || (record.accountProjectId && record.accountProjectUserId === userId)) return true;
+      unread += 1;
+      return false;
+    });
+    unreadFolders = unread;
+    return eligible;
+  };
+
+  /** GitHub's answer at one address. Never throws. */
+  const lookUp = async (identity: GithubRepoIdentity): Promise<GithubRepoLookupResult> => {
+    try {
+      return await options.lookupRepo({ host: identity.host, owner: identity.owner, name: identity.name });
+    } catch (error) {
+      logger.warn?.("account_projects.repo_lookup_threw", { error: errorReason(error) });
+      return { kind: "unavailable", reason: "lookup_threw" };
+    }
   };
 
   const runLookups = async (candidates: Candidate[], state: AccountProjectSyncState, limit: number): Promise<void> => {
+    const githubCandidates = candidates.filter(
+      (candidate): candidate is Candidate & { identity: { kind: "github" } & GithubRepoIdentity } =>
+        candidate.identity.kind === "github",
+    );
     const at = now();
-    // An answer for a folder that is no longer a copy is not asked again
-    // until it is one; without this it would stay due, and every heartbeat
-    // would run in full.
-    // The other addresses of each copy's account project (proved by the
-    // copy's own repository id) are looked up too, and every address that is
-    // not its project's current one is kept fresh: project secrets join an
-    // address only when this computer has a recent answer that it is still
-    // the same repository (`ACCOUNT_PROJECT_FRESH_PROOF_MS`).
     const proofKeys = new Map<string, GithubRepoIdentity>();
     const oldAddresses = new Set<string>();
     const projects = Object.values(state.projects);
-    for (const candidate of candidates) {
+    for (const candidate of githubCandidates) {
       const repoId = state.repoLookups[candidate.identity.repoKey]?.repoId;
-      // On first fill the checkout itself has no lookup yet. Its listed
-      // addresses are hints for parallel GitHub lookups only. Readers still
-      // require matching ids for both ends before joining any secrets.
       const project = projects.find((row) =>
         row.mergedInto === null && row.removedAt === null && row.host === candidate.identity.host
         && (repoId == null ? row.aliases.includes(candidate.identity.repoKey) : row.repoId === repoId));
@@ -618,32 +761,35 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
         if (identity?.repoKey === alias) proofKeys.set(alias, identity);
       }
     }
-    const candidateKeys = new Set([...candidates.map((candidate) => candidate.identity.repoKey), ...proofKeys.keys()]);
+    // A checkout still on the DAEX address of a published project (its origin
+    // could not be moved) needs GitHub's id at the current address, or it
+    // never reads what the other computers save there (`repositoryKeys`).
+    for (const candidate of candidates) {
+      if (candidate.identity.kind !== "daex") continue;
+      const project = projectNaming(state.projects, candidate.identity.repoKey);
+      const identity = project ? githubRepoIdentityFromOrigin(`https://${project.repoKey.slice("repo:".length)}`) : null;
+      if (identity && identity.repoKey === project?.repoKey) proofKeys.set(identity.repoKey, identity);
+    }
+    const candidateKeys = new Set([...githubCandidates.map((candidate) => candidate.identity.repoKey), ...proofKeys.keys()]);
     for (const [repoKey, entry] of Object.entries(state.repoLookups)) {
       if (!candidateKeys.has(repoKey) && entry.nextAt <= at) state.repoLookups[repoKey] = { ...entry, nextAt: at + LOOKUP_NOT_FOUND_RETRY_MS };
     }
     const isDue = (repoKey: string): boolean => {
       const entry = state.repoLookups[repoKey];
       if (lookupDue(entry, at)) return true;
-      // A stamp later than now (a clock that moved back) proves nothing: ask again.
       if (entry!.checkedAt > at || (entry!.foundAt ?? 0) > at) return true;
       return oldAddresses.has(repoKey) && entry!.repoId != null && (entry!.foundAt ?? 0) <= at - ACCOUNT_PROJECT_FRESH_PROOF_MS && entry!.checkedAt <= at - FRESH_PROOF_RETRY_MS;
     };
     const due = [...new Map([
-      ...candidates.map((candidate) => [candidate.identity.repoKey, candidate.identity] as const),
+      ...githubCandidates.map((candidate) => [candidate.identity.repoKey, candidate.identity] as const),
       ...proofKeys.entries(),
     ].filter(([repoKey]) => isDue(repoKey))).values()]
       .slice(0, limit);
     for (let index = 0; index < due.length; index += LOOKUP_CONCURRENCY) {
       await Promise.all(due.slice(index, index + LOOKUP_CONCURRENCY).map(async (identity) => {
-        let result: GithubRepoLookupResult;
-        try {
-          result = await options.lookupRepo({ host: identity.host, owner: identity.owner, name: identity.name });
-        } catch (error) {
-          logger.warn?.("account_projects.repo_lookup_threw", { error: errorReason(error) });
-          result = { kind: "unavailable", reason: "lookup_threw" };
-        }
-        const next = nextLookupEntry(state.repoLookups[identity.repoKey], result, now());
+        const result = await lookUp(identity);
+        const onAccount = projectNaming(state.projects, identity.repoKey) !== null;
+        const next = nextLookupEntry(state.repoLookups[identity.repoKey], result, now(), onAccount);
         // An old address is asked again when its found answer goes stale.
         if (oldAddresses.has(identity.repoKey) && result.kind === "found") next.nextAt = Math.min(next.nextAt, next.checkedAt + ACCOUNT_PROJECT_FRESH_PROOF_MS);
         state.repoLookups[identity.repoKey] = next;
@@ -670,14 +816,17 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
     const links: ProjectAccountLink[] = [];
     for (const record of options.registry.list()) {
       const identity = githubRepoIdentityFromOrigin(record.gitOriginUrl);
+      const copy = copyByCheckout.get(record.projectId);
+      const repoKey = daexRepoIdentityFromOrigin(record.gitOriginUrl)?.repoKey ?? identity?.repoKey
+        // A project with no remote is its own address.
+        ?? (!record.gitOriginUrl && copy?.host === "local" ? copy.repoKey : null);
       const repoId = identity ? state.repoLookups[identity.repoKey]?.repoId ?? null : null;
       // The copy was published for the address its origin had then. A checkout
       // whose origin moved to another address while this sync ran gets no
       // account link now (the next sync links it from its new origin): saving
       // the old repository's project id with the new origin would send work
       // meant for the old repository here.
-      const copy = copyByCheckout.get(record.projectId);
-      const stillThatAddress = copy != null && identity != null && identity.repoKey === copy.repoKey;
+      const stillThatAddress = copy != null && repoKey === copy.repoKey;
       const projectId = stillThatAddress ? linked.get(record.projectId) ?? null : null;
       links.push({
         projectId: record.projectId,
@@ -705,6 +854,101 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
     }
   };
 
+  /**
+   * Moves the checkouts of projects that were published on another computer
+   * from their DAEX address to GitHub. Returns whether one moved.
+   */
+  const migrateOrigins = async (candidates: Candidate[], state: AccountProjectSyncState, userId: string): Promise<boolean> => {
+    let moved = false;
+    for (const candidate of candidates) {
+      if (candidate.identity.kind !== "daex") continue;
+      if (stopped || options.getAccountUserId() !== userId) break;
+      const { migratePublishedOrigin } = await import("../../../../desktop/src/main/services/projects/publishedOrigin");
+      const migrated = await migratePublishedOrigin(candidate.record.rootPath, candidate.record.gitOriginUrl, Object.values(state.projects))
+        .catch((error) => { logger.warn?.("account_projects.origin_migration_failed", { reason: errorReason(error) }); return null; });
+      if (!migrated) continue;
+      options.registry.invalidateOriginCache?.(candidate.record.rootPath);
+      candidate.record = { ...candidate.record, gitOriginUrl: migrated.url };
+      candidate.identity = { kind: "github", ...migrated.identity };
+      // An answer from before the move is asked again, except this project's own id.
+      const id = projectNaming(state.projects, migrated.identity.repoKey)?.repoId;
+      if (state.repoLookups[migrated.identity.repoKey]?.repoId !== id) delete state.repoLookups[migrated.identity.repoKey];
+      moved = true;
+    }
+    if (moved) options.onOriginMigrated?.();
+    return moved;
+  };
+
+  /**
+   * Asks GitHub at once for the checkouts here whose address the account lists
+   * and whose id this computer lacks: a checkout that just moved from its DAEX
+   * address, by this brain or by the app or the Publish that ran here. Until
+   * then it can't read what the account keeps under the DAEX address
+   * (`repositoryKeys`). Only a found answer is kept. A cloud computer can
+   * still be reading the account's GitHub sign-in (`onOriginMigrated`), and a
+   * private repository is not found without it, so the next heartbeat asks
+   * again. Returns whether one was found.
+   */
+  const lookUpUnproved = async (candidates: Candidate[], state: AccountProjectSyncState): Promise<boolean> => {
+    let found = 0;
+    const unproved = new Map<string, GithubRepoIdentity>();
+    for (const { identity } of candidates) {
+      if (identity.kind !== "github" || !lookupDue(state.repoLookups[identity.repoKey], now())) continue;
+      if (!state.repoLookups[identity.repoKey]?.repoId && projectNaming(state.projects, identity.repoKey)) unproved.set(identity.repoKey, identity);
+    }
+    const asked = [...unproved.values()].slice(0, LOOKUPS_PER_RUN);
+    for (let index = 0; index < asked.length; index += LOOKUP_CONCURRENCY) {
+      await Promise.all(asked.slice(index, index + LOOKUP_CONCURRENCY).map(async (identity) => {
+        const result = await lookUp(identity);
+        if (result.kind !== "found") return;
+        state.repoLookups[identity.repoKey] = nextLookupEntry(undefined, result, now());
+        found += 1;
+      }));
+    }
+    if (asked.length > 0) logger.info?.("account_projects.unproved_repo_lookups", { count: asked.length, found });
+    return found > 0;
+  };
+
+  let stopWatching: (() => void) | undefined;
+  let latest: AccountProjectHeartbeat | null = null;
+  const watch = (event: AccountProjectHeartbeat, userId: string) => {
+    if (!options.watchChanges) return;
+    if (latest && (tokenSubject(latest.accessToken) !== userId || latest.baseUrl !== event.baseUrl)) {
+      stopWatching?.();
+      stopWatching = undefined;
+    }
+    latest = event;
+    stopWatching ??= watchAccountProjects({
+      fetchImpl,
+      async credentials() {
+        if (!latest || options.getAccountUserId() !== userId) return null;
+        const state = readAccountProjectState(options.adeDir);
+        if (state.userId !== userId || state.cursor == null) return null;
+        return { ...latest, cursor: state.cursor };
+      },
+      changed: (cursor) => exclusive(async () => {
+        const gen = purgeGeneration;
+        if (!latest || stopped || options.getAccountUserId() !== userId) return;
+        const state = readAccountProjectState(options.adeDir);
+        if (state.userId !== userId || state.cursor === cursor) return;
+        if (!await pull(latest, state)) throw new Error("Project refresh failed");
+        if (stopped || options.getAccountUserId() !== userId) return;
+        // Now, not at the next heartbeat: until then a push here goes to the frozen DAEX copy.
+        const candidates = await eligibleCandidates(latest.machineKey, userId);
+        await migrateOrigins(candidates, state, userId);
+        if (gen !== purgeGeneration || stopped || options.getAccountUserId() !== userId) return;
+        writeState(options.adeDir, state);
+        lastGate = null;
+        options.onListChanged?.();
+        // After the list is saved: a slow GitHub must not hold it back.
+        if (!await lookUpUnproved(candidates, state)) return;
+        if (gen !== purgeGeneration || stopped || options.getAccountUserId() !== userId) return;
+        writeState(options.adeDir, state);
+        options.onListChanged?.();
+      }),
+    });
+  };
+
   const runOnce = async (event: AccountProjectHeartbeat): Promise<void> => {
     const gen = purgeGeneration;
     runs += 1;
@@ -716,6 +960,7 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
     if (!userId || options.getAccountUserId() !== userId) return;
     if (event.accountOwnerId && event.accountOwnerId !== userId) return;
 
+    if (stopWatching) watch(event, userId);
     const at = now();
     // A new folder shows as a registry change (the stamp in the key), so only
     // lookups already held can fall due without one.
@@ -739,13 +984,15 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
     const listBefore = JSON.stringify(state.projects);
 
     let dirty = switched;
-    if (state.cursor !== event.accountProjectsCursor) {
+    if (state.cursor !== event.accountProjectsCursor || state.hostedBackfillNeeded) {
       if (await pull(event, state)) dirty = true;
     }
     // Signed out or switched while the read ran: drop what was read.
     if (options.getAccountUserId() !== userId) return;
 
-    const candidates = await eligibleCandidates();
+    const candidates = await eligibleCandidates(event.machineKey, userId);
+    if (await migrateOrigins(candidates, state, userId)) dirty = true;
+    if (stopped || options.getAccountUserId() !== userId) return;
     const lookupsBefore = JSON.stringify(state.repoLookups);
     await runLookups(candidates, state, state.firstFill ? LOOKUPS_PER_RUN : LOOKUPS_PER_FIRST_FILL);
     if (JSON.stringify(state.repoLookups) !== lookupsBefore) dirty = true;
@@ -770,7 +1017,7 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
 
     if (needsPublish && !publishBlocked) {
       const body: AccountProjectCopiesRequest = { machineKey: event.machineKey, copies };
-      const result = await request<AccountProjectCopiesResponse>(event, "PUT", ACCOUNT_PROJECT_PATHS.copies, body);
+      const result = await request<AccountProjectCopiesResponse>(event, "PUT", ACCOUNT_PROJECT_PATHS.copies + "?hosted=1", body);
       if (stopped || gen !== purgeGeneration || options.getAccountUserId() !== userId) return;
       if (result.ok && Array.isArray(result.value?.copies)) {
         const linked = new Map<string, string>();
@@ -830,6 +1077,7 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
         logger.warn?.("account_projects.state_write_failed", { error: error instanceof Error ? error.message : String(error) });
       }
     }
+    if (persisted && state.cursor != null && !stopWatching) watch(event, userId);
     if (dirty && persisted && JSON.stringify(state.projects) !== listBefore) {
       try {
         options.onListChanged?.();
@@ -862,6 +1110,7 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
           ...(pullFailures > 0 && state.cursor !== event.accountProjectsCursor
             ? [at + backoff(PULL_BACKOFF_BASE_MS, PULL_BACKOFF_MAX_MS, pullFailures)]
             : []),
+          ...(unreadFolders > 0 ? [at + UNREAD_FOLDER_RECHECK_MS] : []),
         ),
       }
       : null;
@@ -912,7 +1161,9 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
     }
     const userId = options.getAccountUserId();
     if (!userId) return { ok: false, code: "signed_out", message: `Sign in to ${BRAND.NAME} on this computer first.` };
-    const candidates = await eligibleCandidates();
+    const loadedBefore = readAccountProjectState(options.adeDir, logger);
+    const machineKeyHint = stateForAccount(loadedBefore, userId).published?.machineKey ?? "";
+    const candidates = await eligibleCandidates(machineKeyHint, userId);
     const target = candidates.find((candidate) => candidate.record.projectId === checkoutId);
     if (!target) {
       return { ok: false, code: "not_a_copy", message: `That folder is not a GitHub project ${BRAND.NAME} lists on this computer.` };
@@ -957,6 +1208,9 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
    * touches `projects.json` or any repository on disk.
    */
   const purge = (): void => {
+    stopWatching?.();
+    stopWatching = undefined;
+    latest = null;
     purgeGeneration += 1;
     queued = null;
     lastGate = null;
@@ -990,6 +1244,8 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
       while (running) await running;
     },
     stop() {
+      stopWatching?.();
+      latest = null;
       stopped = true;
       queued = null;
     },

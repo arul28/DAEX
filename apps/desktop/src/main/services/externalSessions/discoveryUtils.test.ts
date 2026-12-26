@@ -150,6 +150,8 @@ describe("firstUserTextFromRecords", () => {
       .toBe("Fix Cursor import");
     expect(cleanExternalSessionUserText("ADE session guidance.\n\nUser prompt: Fix Codex import"))
       .toBe("Fix Codex import");
+    expect(cleanExternalSessionUserText("ADE session guidance.\n\n## ADE\nUse the CLI.\n\nUser prompt:\nFix Codex import"))
+      .toBe("Fix Codex import");
   });
 });
 

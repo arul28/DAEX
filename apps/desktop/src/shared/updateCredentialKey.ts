@@ -34,6 +34,10 @@ export type UpdatableCredentialStore = {
     key: string,
     mutator: (current: string | null) => string | null | undefined,
   ): void;
+  updateKeyAsync?(
+    key: string,
+    mutator: (current: string | null) => string | null | undefined,
+  ): Promise<void>;
 };
 
 /** Which rung of the ladder actually ran. */
@@ -80,4 +84,23 @@ export function updateCredentialKeySync(
   if (next === null) store.deleteSync(key);
   else store.setSync(key, next);
   return "read_modify_write";
+}
+
+/**
+ * Async counterpart to {@link updateCredentialKeySync}: uses the store's
+ * non-blocking `updateKeyAsync` when available so async callers avoid
+ * synchronous lock/rename waits on the event loop, falling back to
+ * {@link updateCredentialKeySync} for stores without an async update seam.
+ */
+export async function updateCredentialKeyAsync(
+  store: UpdatableCredentialStore,
+  key: string,
+  mutator: (current: string | null) => string | null | undefined,
+): Promise<CredentialKeyUpdateMode> {
+  const updateKeyAsync = store.updateKeyAsync;
+  if (updateKeyAsync) {
+    await updateKeyAsync.call(store, key, mutator);
+    return "atomic";
+  }
+  return updateCredentialKeySync(store, key, mutator);
 }

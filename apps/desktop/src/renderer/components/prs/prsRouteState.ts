@@ -1,3 +1,4 @@
+import { parseSyntheticGithubPrId } from "../../../shared/types/prs";
 import type { GitHubTabSort } from "./tabs/prBlockedSort";
 
 export type PrActiveTab = "github" | "normal";
@@ -18,6 +19,19 @@ export type PrRouteSelectionTarget = {
   repoOwner: string | null;
   repoName: string | null;
 };
+
+/** A whole PR link, never a bare number, a filter containing a URL or another host. */
+export function pastedPrTarget(text: string): PrRouteSelectionTarget | null {
+  if (text.length > 8192) return null;
+  const path = /^https?:\/\/(?:www\.)?github\.com(\/\S+)$/i.exec(text.trim())?.[1];
+  if (!path) return null;
+  const link = /^\/([^/?#]+)\/([^/?#]+)\/pull\/(\d+)(?:\/(?:files|changes|checks|commits(?:\/[a-fA-F0-9]{7,40})?))?\/?(?:[?#]\S*)?$/.exec(path);
+  if (!link) return null;
+  const coords = parseSyntheticGithubPrId(`gh:${link[1]}/${link[2]}#${link[3]}`);
+  return coords
+    ? { prId: null, prNumber: coords.githubPrNumber, repoOwner: coords.repoOwner, repoName: coords.repoName }
+    : null;
+}
 
 export type ParsedPrsRouteState = {
   tab: PrActiveTab | null;

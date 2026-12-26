@@ -206,6 +206,11 @@ export function zstdPatch(baseTar, nextTar) {
   return { bytes, windowLog };
 }
 
+/** Same codec and framing on the release thread and its compression worker. */
+export function compressLayer({ tar, base }) {
+  return base ? zstdPatch(base, tar) : { bytes: zstdArchive(tar) };
+}
+
 export function zstdApplyPatch(baseTar, patch, windowLog) {
   return zlib.zstdDecompressSync(patch, {
     dictionary: baseTar,
@@ -284,6 +289,7 @@ const SEQ_VERSION = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
  * every 1.2.145 beta and below 1.2.146-beta.1. `build-signed-layers.mjs`
  * checks every published layer release against this rule (assertSeqHistory).
  */
+// Mirrored by layerSeqForShellVersion in apps/desktop/src/main/services/shared/layers/layerStore.ts; keep in sync.
 export function layerSeqForVersion(version) {
   const match = SEQ_VERSION.exec(String(version ?? "").trim().replace(/^v/, ""));
   if (!match) throw new Error(`Cannot derive a layer seq from version ${version}.`);

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { clearCloudApiEtagCache, createCloudApiClient } from "./cloudApiClient";
+import { expectedErrorKind } from "./expectedError";
 import { createCloudServerProvider } from "../main/services/adeCloud/cloudServerProvider";
 
 function jwtWithSub(sub: string | null): string {
@@ -232,5 +233,23 @@ describe("createCloudApiClient bootstrap & conditional ETag caching", () => {
       "\"server-acct-v2\"",
       null,
     ]);
+  });
+
+  it("marks local signed-out missing-token errors as expected user outcomes while leaving real HTTP 401 server errors unmarked", async () => {
+    const signedOutClient = createCloudApiClient({
+      baseUrl: "https://directory.example",
+      accessToken: () => null,
+      fetch: async () => new Response(null, { status: 200 }),
+    });
+    const signedOutErr = await signedOutClient.account().catch((err: unknown) => err);
+    expect(expectedErrorKind(signedOutErr)).toBe("user");
+
+    const server401Client = createCloudApiClient({
+      baseUrl: "https://directory.example",
+      accessToken: () => jwtWithSub("user_1"),
+      fetch: async () => new Response(JSON.stringify({ error: { code: "unauthorized", message: "Invalid token" } }), { status: 401 }),
+    });
+    const server401Err = await server401Client.account().catch((err: unknown) => err);
+    expect(expectedErrorKind(server401Err)).toBeNull();
   });
 });

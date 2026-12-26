@@ -192,7 +192,7 @@ async function isGitRepo(rootPath: string): Promise<boolean> {
   }
 }
 
-export function parseDirtyStatus(raw: string): {
+function parseDirtyStatus(raw: string): {
   count: number;
   breakdown: ProjectDirtyBreakdown;
 } {
@@ -412,8 +412,3 @@ export async function getProjectWorkSummary(rootPath: string): Promise<RemoteRun
     })),
   };
 }
-
-export const __internal = {
-  parseLastCommitLine,
-  parseAheadBehind,
-};

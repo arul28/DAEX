@@ -1,9 +1,7 @@
-import fs from "node:fs";
-import { createRequire } from "node:module";
-import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { purgeDeletedAccounts } from "../src/accountPurge";
 import type { RelayEnv } from "../src/shared";
+import { sqliteD1 } from "./sqliteD1";
 
 /*
  * A deleted account leaves this relay (`src/accountPurge.ts`): the cross-Worker
@@ -12,38 +10,6 @@ import type { RelayEnv } from "../src/shared";
  * account's ID and data for good.
  */
 
-type SqliteStatement = { run(...params: unknown[]): { changes: number | bigint }; all(...params: unknown[]): Array<Record<string, unknown>> };
-const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as {
-  DatabaseSync: new (path: string) => { exec(sql: string): void; prepare(sql: string): SqliteStatement };
-};
-
-function sqliteD1() {
-  const db = new DatabaseSync(":memory:");
-  const dir = path.join(__dirname, "../migrations");
-  for (const file of fs.readdirSync(dir).filter((name) => name.endsWith(".sql")).sort()) db.exec(fs.readFileSync(path.join(dir, file), "utf8"));
-  const statement = (sql: string, params: unknown[] = []) => ({
-    bind: (...next: unknown[]) => statement(sql, next),
-    apply: () => ({ success: true, meta: { changes: Number(db.prepare(sql).run(...params).changes) } }),
-    run: async () => statement(sql, params).apply(),
-    all: async () => ({ success: true, results: db.prepare(sql).all(...params) }),
-  });
-  const DB = {
-    prepare: (sql: string) => statement(sql),
-    batch: async (statements: Array<ReturnType<typeof statement>>) => {
-      db.exec("begin");
-      try {
-        const results = statements.map((entry) => entry.apply());
-        db.exec("commit");
-        return results;
-      } catch (error) {
-        db.exec("rollback");
-        throw error;
-      }
-    },
-  };
-  return { DB: DB as unknown as D1Database, run: (sql: string, ...params: unknown[]) => db.prepare(sql).run(...params), rows: (sql: string) => db.prepare(sql).all() };
-}
-
 const GONE = "user_gone";
 const KEPT = "user_kept";
 const AT = "2026-11-25T00:00:00.000Z";
@@ -51,7 +17,7 @@ const NOW = Date.parse(AT);
 const MINUTE = 60_000;
 
 function seed(data: ReturnType<typeof sqliteD1>, account: string): void {
-  const run = data.run;
+  const run = data.exec;
   run("insert into custom_hooks (hook_id, account_id, token_hash, created_at, updated_at, forward_url) values (?, ?, ?, ?, ?, 'https://forward.test')", `hook-${account}`, account, `hash-${account}`, AT, AT);
   run("insert into custom_hook_events (event_id, hook_id, account_id, method, headers_json, body, received_at) values (?, ?, ?, 'POST', '{}', 'body', ?)", `hev-${account}`, `hook-${account}`, account, AT);
   run("insert into github_events (project_id, event_id, github_event, summary, payload_json, received_at, account_id) values ('p', ?, 'push', 's', '{}', ?, ?)", `gh-${account}`, AT, account);
@@ -85,8 +51,8 @@ function directory(answer: () => Response, seen: Array<string | null>) {
 describe("deleted account purge", () => {
   it("deletes or clears every row of each listed account, keeps shared rows and other accounts, and skips the dev directory that refuses", async () => {
     const data = sqliteD1();
-    seed(data, GONE);
     seed(data, KEPT);
+    seed(data, GONE);
     const secrets: Array<string | null> = [];
     const env = {
       DB: data.DB,
@@ -104,6 +70,11 @@ describe("deleted account purge", () => {
     // Only the purge record names the account, until it goes 25 hours after the last purge.
     expect(mentions(data, GONE)).toEqual(["deleted_account_purges.account_id"]);
     expect(mentions(data, KEPT)).toEqual(keptBefore);
+    // Clients page by row number: the next event must not get the number of a purged one.
+    for (const table of ["github_events", "linear_events", "cursor_events"]) {
+      expect(data.rows(`select rowid as seq, event_id from ${table} order by rowid`), table)
+        .toEqual([{ seq: 1, event_id: expect.stringContaining(KEPT) }, { seq: 3, event_id: "purged:2" }]);
+    }
     // Shared rows stay without the account: another account can link the repository or workspace again.
     expect(data.rows(`select repository_key from github_app_repositories where repository_key like '%${GONE}' order by repository_key`))
       .toEqual([{ repository_key: `old-repo-${GONE}` }, { repository_key: `repo-${GONE}` }]);

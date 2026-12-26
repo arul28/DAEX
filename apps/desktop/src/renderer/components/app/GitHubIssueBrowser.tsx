@@ -12,6 +12,7 @@ import { cn } from "../ui/cn";
 import { GITHUB_BRAND } from "../lanes/githubBrand";
 import { fgTint } from "../lanes/laneDesignTokens";
 import { useGitHubIssuePin, useProjectGitHubRepo } from "../issues/githubIssueStore";
+import { IssueTitleText } from "../issues/IssueTitleText";
 import { BRAND } from "../../../shared/brand";
 
 type IssueStateFilter = "open" | "closed" | "all";
@@ -245,7 +246,7 @@ export function GitHubIssueBrowser({
                         {issue.state}
                       </span>
                     </span>
-                    <span className="mt-0.5 block truncate text-[12px] text-fg/90">{issue.title}</span>
+                    <span className="mt-0.5 block truncate text-[12px] text-fg/90"><IssueTitleText>{issue.title}</IssueTitleText></span>
                   </span>
                 </button>
               );
@@ -291,7 +292,7 @@ function IssueDetails({
             {issue.state}
           </span>
         </div>
-        <h2 className="mt-3 text-[18px] font-semibold text-fg">{issue.title}</h2>
+        <h2 className="mt-3 text-[18px] font-semibold text-fg"><IssueTitleText>{issue.title}</IssueTitleText></h2>
         {issue.labels.length ? (
           <div className="mt-3 flex flex-wrap gap-1.5">
             {issue.labels.map((label) => (

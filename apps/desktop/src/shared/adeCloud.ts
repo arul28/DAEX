@@ -56,6 +56,7 @@ import type {
   CloudReferralSummary,
 } from "../../../account-directory/src/cloud/contract";
 import { BRAND } from "./brand";
+import { cloudSizeNoun, cloudTierKindOf, cloudTiers, type CloudTier } from "./cloudTiers";
 import { promoRewardWords, type PromoRewardWords } from "./promoReward";
 import { displayLegacyDefaultName } from "./legacyDefaultNames";
 export {
@@ -145,10 +146,9 @@ export type { CloudComputerLimitDetail, CloudComputerLimitLane, CloudDiskRefusal
 export {
   CLOUD_BACKUP_NOT_SAVED_SENTENCE,
   CLOUD_IGNORED_FILES_MAX_PATHS,
-  idleCleanupSaveSentence,
   idleCleanupWhen,
+  idleDaysAfterGrowSentence,
   ignoredFilesList,
-  ignoredFilesSentence,
   idleHeldWords,
 } from "../../../account-directory/src/cloud/contract";
 export type { CloudIdleHeldKind, CloudIdleHeldWords } from "../../../account-directory/src/cloud/contract";
@@ -186,11 +186,12 @@ export const ADE_CLOUD_APPROVAL_METADATA_KEY = "adeCloudApproval" as const;
  */
 /**
  * Cloud actions that ask the person in the calling chat (or apply saved
- * always-allow rules / agent limits) inside the cloud domain itself.
+ * always-allow rules, or a card) inside the cloud domain itself.
  */
 export const CLOUD_SELF_APPROVED_ACTIONS: ReadonlySet<string> = new Set([
-  "create", "resize", "update", "copy", "move", "delete", "set_limits", "wake",
+  "resize", "update", "delete", "set_limits", "wake", "computer_sign_in",
   "lane_launch", "lane_start", "lane_delete", "lane_free",
+  "runner_ensure", "runner_stop",
   "clear_caches", "saved_chat_delete", "session_delete", "backup_forget", "snapshot_delete", "job_cancel",
 ]);
 
@@ -212,6 +213,8 @@ export const CLOUD_APPROVED_ACTIONS: ReadonlySet<string> = new Set([
   // Out-of-chat approval cards (terminal CLI / DAEX MCP): person-only reads and answers.
   "pending_approvals",
   "respond_approval",
+  // Borrowed DAEX Cloud runner status (read-only, scoped to the host-stamped calling chat).
+  "runner_status",
 ]);
 
 const CLOUD_PHONE_SPEND_ACTION_SET: ReadonlySet<string> = new Set(CLOUD_PHONE_SPEND_ACTIONS);
@@ -251,7 +254,8 @@ export const BRING_YOUR_OWN_CLOUD_ENABLED = false;
 /** What the person picks: a sandboxed box, or a full VM. */
 export type CloudMachineKind = "box" | "vm";
 
-export type CloudShapeId = "2x4" | "4x8" | "4x16" | "4x32";
+/** A shape without its kind (CPUs x GB of memory): what a computer's kind is asked for beside. A size a person picks is a `CloudSizeId` (`cloudTiers.ts`). */
+export type CloudShapeId = "2x4" | "2x8" | "4x8" | "4x16" | "4x32" | "8x32";
 
 /** A box's size as the provider reports it: vCPUs, and memory and disk in GB. */
 export type CloudResources = { cpu: number; memoryGb: number; diskGb: number };
@@ -266,12 +270,14 @@ export type CloudShape = {
 
 const CLOUD_SHAPE_BY_ID: Record<CloudShapeId, CloudShape> = {
   "2x4": { id: "2x4", label: "Small", cpu: 2, memoryGb: 4 },
+  "2x8": { id: "2x8", label: "2 CPU, 8 GB", cpu: 2, memoryGb: 8 },
   "4x8": { id: "4x8", label: "Medium", cpu: 4, memoryGb: 8 },
   "4x16": { id: "4x16", label: "Large", cpu: 4, memoryGb: 16 },
   "4x32": { id: "4x32", label: "X-Large", cpu: 4, memoryGb: 32 },
+  "8x32": { id: "8x32", label: "8 CPU, 32 GB", cpu: 8, memoryGb: 32 },
 };
 
-/** Smallest first. */
+/** Smallest first, by memory then CPU. */
 export const CLOUD_SHAPES: readonly CloudShape[] = Object.values(CLOUD_SHAPE_BY_ID);
 
 /** The shape for an id from anywhere (a caller, a saved setting), or null when it is none. */
@@ -460,14 +466,10 @@ export function cloudShapeForResources(cpu: number, memoryBytes: number): CloudS
   return CLOUD_SHAPES.find((shape) => shape.cpu === cpu && shape.memoryGb === memoryGb) ?? null;
 }
 
-/** The smallest full computer that runs the Android emulator. */
-const CLOUD_ANDROID_VM_SHAPE = cloudShapeById("4x8");
-
-/** The full computer a computer of this size moves to for Android: Medium, or its own size when bigger. */
-export function cloudAndroidVmShape(boxShape: CloudShape | null): CloudShape {
-  return boxShape && CLOUD_SHAPES.indexOf(boxShape) > CLOUD_SHAPES.indexOf(CLOUD_ANDROID_VM_SHAPE)
-    ? boxShape
-    : CLOUD_ANDROID_VM_SHAPE;
+/** The full computer a computer of this size moves to for Android: the smallest offered one with 4 CPUs and no less memory than it has, else the biggest. */
+export function cloudAndroidVmSize(boxShape: Pick<CloudShape, "memoryGb"> | null, catalog: Pick<CloudCatalog, "sizes"> = CLOUD_CATALOG_FALLBACK): CloudTier {
+  const full = cloudTiers(catalog).filter((size) => size.type === "vm");
+  return full.find((size) => size.cpu >= 4 && size.memoryGb >= (boxShape?.memoryGb ?? 0)) ?? full.at(-1) ?? cloudAndroidVmSize(boxShape);
 }
 
 /**
@@ -493,16 +495,16 @@ export function cloudFullComputerSizeLabel(shape: CloudShape): string {
 
 /**
  * The first half of {@link cloudAndroidNeedsVmMessage}: that this computer
- * can't run the emulator, that a full computer (Large or X-Large) can, and
- * what that uses in credits. `kind` is what this computer is now.
+ * can't run the emulator, that a full computer can, and what that uses in
+ * credits. `kind` is what this computer is now.
  */
-export function cloudAndroidNeedsVmCost(boxShape: CloudShape | null, kind: CloudMachineKind = "box"): string {
-  const vmShape = cloudAndroidVmShape(boxShape);
-  const rate = cloudHoursRate("vm", vmShape.id);
-  const boxRate = boxShape ? cloudHoursRate(kind, boxShape.id) : null;
+export function cloudAndroidNeedsVmCost(boxShape: CloudShape | null, kind: CloudMachineKind = "box", catalog: CloudCatalog = CLOUD_CATALOG_FALLBACK): string {
+  const size = cloudAndroidVmSize(boxShape, catalog);
+  const rate = size.multiplierMilli / 1000;
+  const boxRate = boxShape ? cloudHoursRate(kind, boxShape.id, catalog) : null;
   const more = boxRate == null ? "" : boxRate > 0 ? `, about ${(rate - boxRate).toFixed(1).replace(/\.0$/, "")} more than this computer` : "; this Small computer uses none";
-  return "This computer can't run the Android emulator. A full computer can (Large or X-Large). "
-    + `A ${cloudFullComputerSizeLabel(vmShape)} full computer uses about ${rate} credits for each hour it's awake${more}.`;
+  return "This computer can't run the Android emulator. A full computer can. "
+    + `A ${cloudSizeNoun(size)} uses about ${rate} credits for each hour it's awake${more}.`;
 }
 
 /**
@@ -535,6 +537,9 @@ export type CloudCreateMachineArgs = {
   /** The name the machine gets in ADE and on ADE Cloud. */
   name: string;
 };
+
+/** Outcome of an approval window or headless sign-in for a DAEX Cloud computer. */
+export type CloudApprovalWindowResult = "signed_in" | "closed" | "timed_out" | "cancelled";
 
 export type CloudCreateStage =
   | "creating"
@@ -633,6 +638,11 @@ export function cloudStatusAwake(status: string): boolean {
   return CLOUD_AWAKE_STATUSES.has(status);
 }
 
+/** Whether it uses credits now (the server's `isMeteredStatus`): not yet while it starts, no longer while it stops. */
+export function cloudStatusCharged(status: string): boolean {
+  return status === "running" || status === "restarting" || status === "updating";
+}
+
 /**
  * Asleep or stopped, or on its way to or from that: the box can't answer by
  * design, and wakes when it is used.
@@ -646,13 +656,12 @@ export function cloudMachineSettling(state: CloudMachineState): boolean {
   return state === "starting" || state === "stopping" || state === "deleting";
 }
 
-/** What the person calls the instance type. */
+/** What the person calls the instance type. `performance` is every kind with no sizes of ours: a Mac (its `os` says so), one a newer server has. */
 export type CloudMachineType = "box" | "vm" | "performance";
 
 export function cloudMachineType(type: string | null): CloudMachineType {
-  if (type === "vm") return "vm";
-  if (type === "performance") return "performance";
-  return "box";
+  const kind = cloudTierKindOf(type);
+  return kind === "vm" ? "vm" : kind ? "box" : "performance";
 }
 
 /** One cloud box that ADE made (or that is signed in to the account), for the machine list. */
@@ -680,6 +689,11 @@ export type CloudMachine = {
    * longer reaches). It reads as stopped; every wake and send is refused.
    */
   unavailable?: string;
+  /**
+   * It runs, but lost its DAEX sign-in (`CloudInstance.signedOut`), so nothing
+   * reaches it: the `sign-in` action signs it in again.
+   */
+  signedOut?: true;
   /** The box's ADE machine (account row), when ADE recorded it on the box. */
   machineKey: string | null;
   /**
@@ -714,6 +728,16 @@ export type CloudMachine = {
    * server's units; worded with `CloudUnitWords.milli`. Absent from an older server.
    */
   usedMilli?: number | null;
+  /** The scout this computer was made for (`CloudInstance.botId`). Absent for any other computer. */
+  botId?: string;
+  /** The local chat borrowing this computer as a runner, or null. */
+  runnerChatId?: string | null;
+  /** Optional repository origin cloned into this borrowed runner at boot. */
+  runnerProjectOrigin?: string | null;
+  /** The cloud computers the borrowing chat itself lives on (`CloudInstance.runnerChatInstanceIds`); absent when the server didn't say. */
+  runnerChatInstanceIds?: readonly string[];
+  /** Previous machine keys replaced by this computer during a move/resize (contract C3). */
+  formerMachineKeys?: readonly string[];
 };
 
 /**
@@ -839,11 +863,12 @@ export function cloudDiskGrowRefusedWayOut(
   reason: string | null | undefined,
   exactReason?: string | null,
 ): string | null {
-  // There is no plan or account disk: a size's own disk maximum
-  // (`tier_limit`) stops a grow, or ADE Cloud can't grow disks right now.
+  // A size's own disk maximum (`tier_limit`) stops a grow, the Free plan's for
+  // all its computers together (`plan_disk`), or ADE Cloud can't grow disks right now.
   const value = exactReason || reason;
   if (!value) return null;
   if (value === "tier_limit") return "This size can't have a bigger disk. Move it to a bigger size.";
+  if (value === "plan_disk" || value === "free_limit") return "Your cloud computers are at the Free plan's disk limit. Free up space on this one, or delete a lane you don't use. Paid plans have no such limit.";
   if (value === "unavailable") return `${BRAND.CLOUD_NAME} can't grow it right now.`;
   return "Free up space on it, or move it to a bigger size.";
 }
@@ -871,38 +896,13 @@ export function describeCloudSleepPolicy(policy: CloudSleepPolicy): string {
 }
 
 /**
- * What an unattended agent (a full-auto chat, an automation run) may spend
- * without asking. An agent the person is watching always asks.
+ * The person's saved rules for starting DAEX Cloud computers without a card.
+ * Credits and plan limits still apply. Granted only by a person's own click
+ * on the approval card.
  */
-export type CloudAgentLimits = {
-  /** False: an unattended agent may not make, copy or move anything. A size change always needs the person. */
-  unattendedSpend: boolean;
-  /** New machines (made, copied or moved) unattended agents may start in a UTC day. */
-  machinesPerDay: number;
-  /** The largest size an unattended agent may pick. */
-  maxShape: CloudShapeId;
-  /**
-   * Older apps' limit on paid extra disk, which ADE Cloud no longer sells.
-   * Read and kept as saved so an older app finds it; nothing here shows or uses it.
-   */
-  extraDiskMonthCents?: number | null;
-  /**
-   * "May they start a Mac?": with `unattendedSpend` also on, a full-auto chat
-   * or an automation run may start a DAEX Cloud Mac with no card, within
-   * `machinesPerDay`. Unset or false (every preset): a Mac start always shows
-   * the person its "Start the Mac" card. A DAEX MCP app never starts one alone.
-   */
-  allowMacStart?: boolean;
-  /**
-   * Saved always-allow rules for starting DAEX Cloud lane computers without
-   * asking on a card. Daily count, largest size, credits and plan limits still
-   * apply. Granted only by a person's own click on the approval card.
-   */
-  alwaysAllow?: CloudAgentAlwaysAllowRule[];
-  /**
-   * Set when ADE couldn't read the account's copy: these are this computer's
-   * copy or the default, and may be out of date.
-   */
+export type CloudAlwaysAllow = {
+  alwaysAllow: CloudAgentAlwaysAllowRule[];
+  /** Set when ADE couldn't read the account's copy: this is this computer's, and may be out of date. */
   fallback?: true;
 };
 
@@ -1027,7 +1027,9 @@ export function cloudAlwaysAllowIsWidened(
 /**
  * Finds the most specific saved always-allow rule matching a lane start
  * (`chat`/`scout` -> `project` -> `all`). Only matches rules for the exact
- * requested OS (`linux` or `mac`).
+ * requested OS (`linux` or `mac`). `projectAliases` are the project's other
+ * addresses (`repositoryKeys(...).read`, proved ones only: a rule spends), so
+ * a yes given before a repository was renamed still counts.
  */
 export function findMatchingCloudAlwaysAllow(
   rules: readonly CloudAgentAlwaysAllowRule[] | null | undefined,
@@ -1036,11 +1038,13 @@ export function findMatchingCloudAlwaysAllow(
     callerKind: "chat" | "scout";
     callerId: string | null;
     projectOrigin: string | null;
+    projectAliases?: readonly string[];
   },
 ): CloudAgentAlwaysAllowRule | null {
   const list = normalizeCloudAlwaysAllowRules(rules);
   if (!list.length) return null;
   const normalizedProject = normalizeGitRemoteIdentity(context.projectOrigin);
+  const projectAddresses = new Set(normalizedProject ? [normalizedProject, ...context.projectAliases ?? []] : []);
   let projectMatch: CloudAgentAlwaysAllowRule | null = null;
   let allMatch: CloudAgentAlwaysAllowRule | null = null;
   for (const rule of list) {
@@ -1048,9 +1052,9 @@ export function findMatchingCloudAlwaysAllow(
     if (rule.scope === context.callerKind && context.callerId && rule.target === context.callerId) {
       return rule;
     }
-    if (rule.scope === "project" && normalizedProject && rule.target) {
+    if (rule.scope === "project" && rule.target) {
       const ruleRepo = normalizeGitRemoteIdentity(rule.target) ?? rule.target.toLowerCase();
-      if (ruleRepo === normalizedProject) projectMatch = rule;
+      if (projectAddresses.has(ruleRepo)) projectMatch = rule;
     }
     if (rule.scope === "all") allMatch = rule;
   }
@@ -1092,35 +1096,6 @@ export function describeCloudAlwaysAllowRule(rule: CloudAgentAlwaysAllowRule): {
         osLabel,
       };
   }
-}
-
-export type CloudLimitsPreset = "ask" | "balanced" | "hands_off";
-export const CLOUD_LIMITS_PRESETS: Readonly<Record<CloudLimitsPreset, CloudAgentLimits>> = {
-  ask: { unattendedSpend: false, machinesPerDay: 1, maxShape: "4x8", allowMacStart: false },
-  balanced: { unattendedSpend: true, machinesPerDay: 3, maxShape: "4x16", allowMacStart: false },
-  hands_off: { unattendedSpend: true, machinesPerDay: 10, maxShape: "4x32", allowMacStart: false },
-};
-export const CLOUD_DEFAULT_AGENT_LIMITS: CloudAgentLimits = CLOUD_LIMITS_PRESETS.balanced;
-export const CLOUD_MACHINES_PER_DAY_CHOICES = [1, 3, 5, 10] as const;
-/** The preset these limits match, or null (Custom). */
-export function cloudLimitsPresetOf(limits: CloudAgentLimits): CloudLimitsPreset | null {
-  for (const [id, preset] of Object.entries(CLOUD_LIMITS_PRESETS) as Array<[CloudLimitsPreset, CloudAgentLimits]>) {
-    if (
-      preset.unattendedSpend === limits.unattendedSpend
-      && preset.machinesPerDay === limits.machinesPerDay
-      && preset.maxShape === limits.maxShape
-      && (preset.allowMacStart === true) === (limits.allowMacStart === true)
-    ) {
-      return id;
-    }
-  }
-  return null;
-}
-
-/** Bigger sizes later: whether `shape` is within `max`. */
-export function cloudShapeWithin(shape: CloudShapeId, max: CloudShapeId): boolean {
-  const order = CLOUD_SHAPES.map((entry) => entry.id);
-  return order.indexOf(shape) <= order.indexOf(max);
 }
 
 export type { CloudAccountState, CloudCatalog, CloudHoursState, CloudPaidPlanId, CloudPlanChangeTiming, CloudPlanFacts, CloudPlanId };
@@ -1215,6 +1190,12 @@ export function cloudHoursShownMilli(account: CloudAccountState | null | undefin
 
 /** The name DAEX shows for a computer it made with no lane name (`cloudMachineCreator`). */
 export const CLOUD_MACHINE_DEFAULT_NAME = `${BRAND.CLOUD_NAME} computer`;
+
+/** A cloud computer's name as DAEX saves it: one line, at most 60 characters. */
+export function normalizeCloudMachineName(raw: string): string {
+  const cleaned = raw.replace(/[\u0000-\u001f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 60);
+  return cleaned || CLOUD_MACHINE_DEFAULT_NAME;
+}
 
 /**
  * True for the name DAEX gives a computer with no lane name, under either
@@ -1520,7 +1501,7 @@ export type CloudMachinesResult = {
   computersUnread?: boolean;
 };
 
-export type CloudMachineActionKind = "sleep" | "wake" | "resize" | "backup" | "delete" | "update";
+export type CloudMachineActionKind = "sleep" | "wake" | "resize" | "backup" | "delete" | "update" | "sign-in";
 
 export type CloudMachineActionArgs = {
   instanceId: string;
@@ -1577,6 +1558,8 @@ export type CloudMachineActionResult = {
    * saving its drive): a notice to wait, not a failure to report.
    */
   retryLater?: boolean;
+  /** For `sign-in`: the page where the person approves the computer's sign-in. It signs in on its own after that. */
+  approvalUrl?: string;
 };
 
 /**
@@ -1598,7 +1581,9 @@ export function describeCloudMachineSize(
   // Only when the provider says it: a grown disk is the one size a resize can't undo.
   const diskGb = resources?.diskGb;
   const disk = typeof diskGb === "number" && Number.isFinite(diskGb) && diskGb > 0 ? `${diskGb} GB disk` : null;
-  return [machine.type === "vm" ? "Full computer" : null, name, size, disk].filter(Boolean).join(" · ");
+  // The kind: a full computer always, a standard one when its size has no name to say it.
+  const kind = machine.type === "vm" ? "Full computer" : machine.type === "box" && size && !name ? "Standard" : null;
+  return [kind, name, size, disk].filter(Boolean).join(" · ");
 }
 
 /**

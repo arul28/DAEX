@@ -6,7 +6,7 @@ import type {
   CreateLaneFromPrBranchResult,
   GitHubPrListItem,
 } from "../../../../shared/types";
-import type { CloudTierId } from "../../../../shared/cloudTiers";
+import type { CloudSizeId } from "../../../../shared/cloudTiers";
 import { ADE_CLOUD_NAME } from "../../remoteTargets/cloudBrand";
 import { originUrlForBinding } from "../../lanes/laneMachines";
 import { startAdeCloudLaunch } from "../../chat/launch/adeCloudLaunch";
@@ -124,7 +124,7 @@ export function useCreateLaneFromPrBranch({
   /** The machine the open dialog creates on; null = the tab's machine. */
   const [target, setTarget] = React.useState<LaneMachine | null>(null);
   /** The open dialog creates on ADE Cloud, on a new computer of this size. */
-  const [cloudSize, setCloudSize] = React.useState<CloudTierId | null>(null);
+  const [cloudSize, setCloudSize] = React.useState<CloudSizeId | null>(null);
   // Linux or a DAEX Cloud Mac, as the person picked in the machine picker.
   const [cloudOs, setCloudOs] = React.useState<"linux" | "mac">("linux");
   /** Shown in the dialog whenever there was a machine to choose. */

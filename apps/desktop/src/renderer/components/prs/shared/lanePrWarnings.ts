@@ -1,11 +1,5 @@
 import type { GitUpstreamSyncStatus, LaneSummary } from "../../../../shared/types";
 
-export type LanePrWarning = {
-  laneId: string;
-  laneName: string;
-  issues: string[];
-};
-
 function formatCommitSuffix(count: number): string {
   return count === 1 ? "commit" : "commits";
 }
@@ -58,25 +52,4 @@ export function describeLanePrIssues(
   }
 
   return issues;
-}
-
-export function buildLanePrWarnings(args: {
-  lanes: LaneSummary[];
-  selectedLaneIds: string[];
-  syncStatusByLaneId: Record<string, GitUpstreamSyncStatus | null | undefined>;
-}): LanePrWarning[] {
-  const laneById = new Map(args.lanes.map((lane) => [lane.id, lane]));
-  return args.selectedLaneIds
-    .map((laneId) => {
-      const lane = laneById.get(laneId);
-      if (!lane) return null;
-      const issues = describeLanePrIssues(lane, args.syncStatusByLaneId[laneId]);
-      if (issues.length === 0) return null;
-      return {
-        laneId,
-        laneName: lane.name,
-        issues,
-      };
-    })
-    .filter((warning): warning is LanePrWarning => warning != null);
 }

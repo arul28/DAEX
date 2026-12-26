@@ -2,13 +2,17 @@ import type { CloudMachineActionResult } from "../../../shared/adeCloud";
 import { CloudApiError, type CloudApiClient } from "../../../shared/cloudApiClient";
 import { cloudMachineLaneFactsOf, CLOUD_LANE_NAME_METADATA } from "../../../shared/cloudLaneLaunch";
 import {
+  CLOUD_LANE_CHECK_TOO_OLD,
   CLOUD_LANE_CHANGE_RUNNING_MESSAGE,
   CLOUD_LANE_SAVE_WARNING_DETAIL,
   cloudLaneJobGrowsDiskOnly,
   cloudLaneJobIsLive,
+  cloudLaneJobSizeFields,
+  cloudLaneJobSizes,
   cloudLaneJobStageIds,
   CLOUD_WORK_UNREAD_MESSAGE,
   cloudRestingWorkState,
+  type CloudLaneDeleteOptions,
   type CloudLaneDeleteResult,
   type CloudLaneFreeResult,
   type CloudLaneJobSnapshot,
@@ -19,14 +23,14 @@ import {
 } from "../../../shared/cloudLaneLife";
 import {
   cloudTierRequestChatMachineKey,
-  cloudTierRequestEndArgs,
+  cloudTierRequestReportArgs,
+  cloudTierRequestReportOfJob,
   cloudTierRequestIdsOf,
-  cloudTierRequestOutcomeOfJob,
   cloudTierRequestProjectRef,
   createTierRequestTelling,
   type CloudTierRequestAnswerArgs,
 } from "../../../shared/cloudTierRequest";
-import { cloudTierOfShape, cloudTiers, type CloudTier } from "../../../shared/cloudTiers";
+import { cloudAllSizes, cloudSizeRequest, cloudTierOfShape, type CloudTier } from "../../../shared/cloudTiers";
 import type { CloudCatalog } from "../../../shared/adeCloud";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import { sanitizeRendererProjectBinding } from "../../../shared/projectBinding";
@@ -47,6 +51,7 @@ import {
 } from "../../../../../account-directory/src/cloud/computerCommands";
 import type { CloudFreeRecord, CloudInstance } from "../../../../../account-directory/src/cloud/contract";
 import { BRAND } from "../../../shared/brand";
+import type { LocalState } from "./infra/localState";
 import { CLOUD_PUSH_WORK_COMMAND_MS, waitForStartedComputer } from "../../../shared/wokenMachine";
 
 /**
@@ -79,7 +84,7 @@ const DELETE_CONFIRM_ATTEMPTS = 15;
 const DELETE_CONFIRM_POLL_MS = 2_000;
 const FREE_POLL_MS = 2_500;
 const FREE_WAIT_MAX_MS = 15 * 60_000;
-const IDLE_POLL_MS = 30_000;
+const IDLE_POLL_MS = [2_000, 3_000, 5_000, 10_000] as const;
 const IDLE_WAIT_MAX_MS = 24 * 60 * 60_000;
 const RESTART_WAIT_MS = 15 * 60_000;
 const RESTART_POLL_MS = 5_000;
@@ -269,20 +274,24 @@ export function createWebCloudLaneLife(deps: WebCloudLaneLifeDeps) {
   /**
    * Every saved chat the lane left on ADE Cloud: the computer's own, and the
    * lane's older copies from computers a move replaced (only those the server
-   * says are deleted). How many went, or null when some are left.
+   * says are deleted). How many went, or null when some are left. `onlyChats`:
+   * a lane move's chats, and nothing else.
    */
-  const deleteSavedChatsOf = async (api: CloudApiClient, lane: { machineKey: string; formerMachineKeys: readonly string[] }): Promise<number | null> => {
+  const deleteSavedChatsOf = async (api: CloudApiClient, lane: { machineKey: string; formerMachineKeys: readonly string[]; onlyChats?: readonly string[] }): Promise<number | null> => {
     let deleted = 0;
+    const listed = (chat: { chatId: string }) => !lane.onlyChats || lane.onlyChats.includes(chat.chatId);
     const clear = async (machineKey: string, deletable: (chat: { computer?: { state?: string } | null }) => boolean): Promise<boolean> => {
-      // Each pass lists what is left, so the next page is the first page again.
+      // The cursor names the last row read, so a delete never moves the next page, and a page with none of these still leads on.
+      let cursor: string | null = null;
       for (let pass = 0; pass < SAVED_CHAT_PAGES; pass += 1) {
-        const page = await api.savedChats({ machineKey, limit: SAVED_CHAT_PAGE });
-        const mine = page.chats.filter((chat) => sameMachineKey(chat.machineKey, machineKey) && deletable(chat));
+        const page: Awaited<ReturnType<CloudApiClient["savedChats"]>> = await api.savedChats({ machineKey, limit: SAVED_CHAT_PAGE, cursor });
+        const mine = page.chats.filter((chat) => sameMachineKey(chat.machineKey, machineKey) && listed(chat) && deletable(chat));
         for (const chat of mine) {
-          await api.deleteSavedChat(chat.machineKey, chat.chatId);
+          await api.deleteSavedChat({ machineKey: chat.machineKey, chatId: chat.chatId });
           deleted += 1;
         }
-        if (!page.nextCursor || mine.length === 0) return false;
+        cursor = page.nextCursor ?? null;
+        if (!cursor) return false;
       }
       return true;
     };
@@ -326,7 +335,7 @@ export function createWebCloudLaneLife(deps: WebCloudLaneLifeDeps) {
       }
     },
 
-    deleteLane: async (args: { instanceId: string; skipCheck?: boolean; keepChats?: boolean; keepLane?: boolean; onlyIfRestedAt?: number }): Promise<CloudLaneDeleteResult> => {
+    deleteLane: async (args: { instanceId: string; skipCheck?: boolean } & CloudLaneDeleteOptions): Promise<CloudLaneDeleteResult> => {
       const api = need();
       const refuse = (message: string, state: CloudLaneWorkState | null = null, retryLater = false): CloudLaneDeleteResult => ({
         ok: false,
@@ -350,10 +359,11 @@ export function createWebCloudLaneLife(deps: WebCloudLaneLifeDeps) {
           ? `This lane has work that isn't on GitHub, so ${BRAND.NAME} kept it. Push it first, or delete anyway.`
           : `${BRAND.NAME} couldn't check this lane for work that isn't on GitHub, so it stays: ${withoutStop(state.message ?? "no answer")}.`, state);
       }
+      if (args.onlyBefore != null && Date.now() >= args.onlyBefore) return refuse(CLOUD_LANE_CHECK_TOO_OLD, state);
       let gone: boolean;
       try {
         // A check read from the saved copy holds only while the computer still rests from that rest (the server refuses otherwise).
-        gone = await deleteComputerConfirmed(api, args.instanceId, keepLane, keepLane ? undefined : args.onlyIfRestedAt ?? state?.restedAt, args.keepChats === true);
+        gone = await deleteComputerConfirmed(api, args.instanceId, keepLane, keepLane ? undefined : args.onlyIfRestedAt ?? state?.restedAt, args.keepChats === true || args.onlyChats != null);
       } catch (error) {
         // A Mac still saving its drive (`try_again`), or a computer used since the check: a wait, not a failure.
         return refuse(errorText(error), state, error instanceof CloudApiError && DELETE_WAIT_CODES.has(error.code));
@@ -361,7 +371,7 @@ export function createWebCloudLaneLife(deps: WebCloudLaneLifeDeps) {
       if (!gone) return refuse(DELETE_UNCONFIRMED, state);
       // The chats go after the computer, so a turn that saves a last part can't bring one back.
       const chatsDeleted = !args.keepChats && !keepLane && machineKey
-        ? await deleteSavedChatsOf(api, { machineKey, formerMachineKeys: formerMachineKeysOf(instance?.metadata) })
+        ? await deleteSavedChatsOf(api, { machineKey, formerMachineKeys: formerMachineKeysOf(instance?.metadata), onlyChats: args.onlyChats })
         : null;
       return {
         ok: true,
@@ -447,8 +457,31 @@ export type WebTierRequestReach = {
   pinOnMachine: (machineKey: string, ref: MachineProjectRef) => Promise<OpenProjectBinding>;
 };
 
-/** A chat this tab couldn't tell how its change ended is tried again after these waits. */
-const TELL_CHAT_RETRY_MS = [15_000, 60_000];
+/** The ends (a job and its outcome) this browser told a chat. */
+export type WebToldEnds = { has: (end: string) => boolean; add: (end: string) => void };
+
+function toldInMemory(): WebToldEnds {
+  const ends = new Set<string>();
+  return { has: (end) => ends.has(end), add: (end) => void ends.add(end) };
+}
+
+const TOLD_ENDS_KEY = "cloudChangeEndsTold";
+/** Past the day the server lists an ended move for. */
+const TOLD_ENDS_KEEP_MS = 2 * 24 * 60 * 60_000;
+
+/** The same, kept in this browser across reloads and tabs; this page's own ends stay in memory too, since storage may be full or off. */
+export function createWebToldEnds(local: LocalState): WebToldEnds {
+  const here = toldInMemory();
+  const read = () => local.get<Record<string, number>>(TOLD_ENDS_KEY, {});
+  return {
+    has: (end) => here.has(end) || Object.hasOwn(read(), end),
+    add: (end) => {
+      here.add(end);
+      const now = Date.now();
+      local.set(TOLD_ENDS_KEY, { ...Object.fromEntries(Object.entries(read()).filter(([, at]) => now - at < TOLD_ENDS_KEEP_MS)), [end]: now });
+    },
+  };
+}
 
 /**
  * The request a change carries, or null without one. Its pin is rebuilt
@@ -470,24 +503,25 @@ export function webTierRequestOf(raw: WebTierRequestInput | null | undefined): W
  * its end is a new end). A pin that names no machine, or a chat that moved
  * with the lane, is reached by its machine key
  * (`cloudTierRequestChatMachineKey`). The chat's machine tells the agent
- * once, by the card.
+ * once, by the card. `told` keeps the ends told past this page: the server
+ * lists an ended move for a day, and each telling may wake the chat's computer.
+ * One that no try could tell is left until the page loads again.
  */
-export function createWebTierRequestTeller(reach: WebTierRequestReach) {
+export function createWebTierRequestTeller(reach: WebTierRequestReach, told: WebToldEnds = toldInMemory()) {
   type Entry = {
     request: WebTierRequest;
     job: CloudLaneJobSnapshot;
     /** The machine the job started on: a move's old computer. */
     fromMachineKey: string | null;
-    /** The job and end last told. */
-    told: string | null;
   };
   const byRequest = new Map<string, Entry>();
+  const gaveUp = new Set<string>();
   const telling = createTierRequestTelling({
-    retryMs: TELL_CHAT_RETRY_MS,
-    onFailed: (error, { key, final }) => {
+    onFailed: (error, { key, end, final }) => {
       if (!final) return;
+      gaveUp.add(end);
       const entry = byRequest.get(key);
-      forwardSignalToSentry("web.cloud_tier_request_tell_failed", { outcome: entry ? cloudTierRequestOutcomeOfJob(entry.job) : null, message: errorText(error) }, "cloud_tier_request_tell_failed", "info");
+      forwardSignalToSentry("web.cloud_tier_request_tell_failed", { outcome: entry ? cloudTierRequestReportOfJob(entry.job) : null, message: errorText(error) }, "cloud_tier_request_tell_failed", "info");
     },
   });
 
@@ -498,10 +532,10 @@ export function createWebTierRequestTeller(reach: WebTierRequestReach) {
     return await reach.pinOnMachine(machineKey, cloudTierRequestProjectRef(pin, entry.job));
   };
 
-  /** The job's end, by job: a Retry's new job ends anew. */
+  /** The job's end (or that it waits), by job: a Retry's new job ends anew. */
   const endOf = (entry: Entry): string | null => {
-    const outcome = cloudTierRequestOutcomeOfJob(entry.job);
-    return outcome ? `${entry.job.jobId}:${outcome}` : null;
+    const report = cloudTierRequestReportOfJob(entry.job);
+    return report ? `${entry.job.jobId}:${report}` : null;
   };
 
   return {
@@ -510,19 +544,19 @@ export function createWebTierRequestTeller(reach: WebTierRequestReach) {
       if (!request) return;
       const known = byRequest.get(request.requestId);
       if (known && known.job.jobId !== job.jobId && job.startedAt < known.job.startedAt) return;
-      const entry: Entry = known ?? { request, job, fromMachineKey, told: null };
+      const entry: Entry = known ?? { request, job, fromMachineKey };
       Object.assign(entry, { request, job, fromMachineKey });
       byRequest.set(request.requestId, entry);
       telling.note(request.requestId, {
         read: () => endOf(entry),
-        tell: async () => {
-          // `read` just gave an end, so the job has ended; if not, the try fails and nothing is marked told.
-          await reach.answer(await pinNow(entry), cloudTierRequestEndArgs(entry.job, entry.request));
+        tell: async (end) => {
+          const pin = await pinNow(entry);
+          // To reach the chat can wake its machine. The change may have gone on (or its lane moved) by then.
+          if (endOf(entry) !== end) return;
+          await reach.answer(pin, cloudTierRequestReportArgs(entry.job, entry.request));
         },
-        isTold: (end) => entry.told === end,
-        markTold: (end) => {
-          entry.told = end;
-        },
+        isTold: (end) => told.has(end) || gaveUp.has(end),
+        markTold: (end) => told.add(end),
       });
     },
   };
@@ -560,6 +594,25 @@ export function createWebCloudResizes(deps: {
   teller: WebTierRequestTeller;
 }) {
   const jobs = new Map<string, ResizeRecord>();
+  const waitWakers = new Map<string, () => void>();
+  const wakeWait = (jobId: string): void => {
+    const wake = waitWakers.get(jobId);
+    if (!wake) return;
+    waitWakers.delete(jobId);
+    wake();
+  };
+  const waitForJob = (jobId: string, ms: number): Promise<void> => new Promise<void>((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (waitWakers.get(jobId) === done) waitWakers.delete(jobId);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    waitWakers.set(jobId, done);
+  });
   const listeners = new Set<(job: CloudLaneJobSnapshot) => void>();
   const nowIso = () => new Date().toISOString();
 
@@ -597,21 +650,29 @@ export function createWebCloudResizes(deps: {
     const job = record.job;
     const api = deps.api();
     let active: CloudLaneJobStageId = "save";
+    // A disk-only grow's save leaves a note on the computer, which would read its next restart as a disk grow.
+    let noteLeft = false;
     try {
       if (!api) throw new Error(`Sign in to ${BRAND.NAME} to change your ${BRAND.CLOUD_NAME} lanes.`);
       // Save work: wait for the agent (or stop its turn), then write the chats' saved copy.
       const growOnly = cloudLaneJobGrowsDiskOnly(job);
-      setStage(record, "save", "running", growOnly ? "Saving the chats" : job.timing === "now" ? "Stopping the running turn" : "Waiting for the agent to finish. Keep this page open.");
+      const activeSaveDetail = growOnly ? "Saving the chats" : "Stopping the running turn";
+      setStage(record, "save", "running", job.timing === "idle" ? "Waiting for the agent to finish. Keep this page open." : activeSaveDetail);
       if (job.timing === "idle") {
         const since = Date.now();
-        while ((await deps.agentWork(job.instanceId).catch(() => "unknown" as const)) !== "idle") {
+        let pollIndex = 0;
+        while (job.timing === "idle" && (await deps.agentWork(job.instanceId).catch(() => "unknown" as const)) !== "idle") {
           assertActive(record);
+          if (job.timing !== "idle") break;
           if (Date.now() - since > IDLE_WAIT_MAX_MS) throw new Error("The agent didn't finish within a day. Change the size now, or try again later.");
-          await wait(IDLE_POLL_MS);
+          const delayMs = IDLE_POLL_MS[Math.min(pollIndex, IDLE_POLL_MS.length - 1)]!;
+          pollIndex += 1;
+          await waitForJob(job.jobId, delayMs);
           assertActive(record);
         }
+        assertActive(record);
         job.phase = "running";
-        publish(record);
+        setStage(record, "save", "running", activeSaveDetail);
       }
       assertActive(record);
       const before = await api.computer(job.instanceId);
@@ -619,6 +680,7 @@ export function createWebCloudResizes(deps: {
       if (wasAwake) {
         // Stops what still runs and writes the saved chat copy, so the chats read the same while it restarts.
         // A save that fails goes on: the person chose to restart now.
+        noteLeft = growOnly;
         const ran = await api.exec(job.instanceId, prepareStopCommand(growOnly ? { gb: job.diskGb ?? 0, jobId: job.jobId } : null), PREPARE_STOP_TIMEOUT_MS, { onlyIfRunning: true }).catch(() => null);
         setStage(record, "save", ran?.exitCode === 0 ? "done" : "warning", ran?.exitCode === 0 ? null : CLOUD_LANE_SAVE_WARNING_DETAIL);
       } else {
@@ -629,18 +691,10 @@ export function createWebCloudResizes(deps: {
       active = "resize";
       const diskGb = job.diskGb ?? null;
       setStage(record, "resize", "running", diskGb ? `With a ${diskGb} GB disk` : null);
-      let status: string;
-      try {
-        status = (await api.resize(job.instanceId, growOnly
-          ? { disk: diskGb ?? 0, computerIdle: true }
-          : { cpu: record.tier.cpu, memory: record.tier.memoryGb, ...(diskGb ? { disk: diskGb, computerIdle: true } : {}) })).status;
-      } catch (error) {
-        // The save left a grow note that would read the next restart as a disk grow.
-        if (growOnly && wasAwake) {
-          await api.exec(job.instanceId, `f="$ADE_HOME/cloud/disk-grow.json"; grep -q '"jobId":"${shellJobId(job.jobId)}"' "$f" 2>/dev/null && rm -f "$f"; true`, 20_000, { onlyIfRunning: true }).catch(() => null);
-        }
-        throw error;
-      }
+      let status = (await api.resize(job.instanceId, growOnly
+        ? { disk: diskGb ?? 0, computerIdle: true }
+        : { ...cloudSizeRequest(record.tier.id), cpu: record.tier.cpu, memory: record.tier.memoryGb, ...(diskGb ? { disk: diskGb, computerIdle: true } : {}) })).status;
+      noteLeft = false;
       setStage(record, "resize", "done");
 
       active = "start";
@@ -668,6 +722,10 @@ export function createWebCloudResizes(deps: {
       job.endedAt = nowIso();
       publish(record);
     } catch (error) {
+      // No grow came of it (refused, or cancelled during the save): this job's note goes, a newer grow's stays.
+      if (noteLeft) {
+        await api?.exec(job.instanceId, `f="$ADE_HOME/cloud/disk-grow.json"; grep -q '"jobId":"${shellJobId(job.jobId)}"' "$f" 2>/dev/null && rm -f "$f"; true`, 20_000, { onlyIfRunning: true }).catch(() => null);
+      }
       if (error instanceof Stopped) return;
       const message = errorText(error);
       job.phase = "failed";
@@ -729,7 +787,7 @@ export function createWebCloudResizes(deps: {
       const { computer, tier } = args;
       const request = webTierRequestOf(args.request);
       if (changing(computer.id)) throw new Error(CLOUD_LANE_CHANGE_RUNNING_MESSAGE);
-      const from = cloudTierOfShape({ type: computer.type, cpu: computer.resources?.cpu, memoryGb: computer.resources?.memory }, cloudTiers(args.catalog));
+      const from = cloudTierOfShape({ type: computer.type, cpu: computer.resources?.cpu, memoryGb: computer.resources?.memory }, cloudAllSizes(args.catalog));
       const diskGb = diskGrowOf(args.diskGb, computer.resources?.disk ?? null, tier);
       if (from?.id === tier.id && diskGb == null) throw new Error(`It's already ${tier.label}.`);
       const lane = cloudMachineLaneFactsOf(computer.metadata);
@@ -742,8 +800,7 @@ export function createWebCloudResizes(deps: {
         laneId: lane?.laneId ?? null,
         laneName: lane?.laneName ?? computer.metadata[CLOUD_LANE_NAME_METADATA] ?? computer.name ?? computer.id,
         projectOrigin: lane?.projectOrigin ?? null,
-        fromSizeId: from?.id ?? null,
-        toSizeId: tier.id,
+        ...cloudLaneJobSizeFields(from?.id ?? null, tier.id),
         ...cloudTierRequestIdsOf(args.request),
         diskGb,
       }, tier, request);
@@ -766,7 +823,23 @@ export function createWebCloudResizes(deps: {
       record.job.endedAt = nowIso();
       const save = stageOf(record, "save");
       if (save && save.status === "running") Object.assign(save, { status: "skipped", endedAt: nowIso() });
+      wakeWait(jobId);
       publish(record);
+      return structuredClone(record.job);
+    },
+    /** Promotes a waiting ("when idle") resize to run right now, waking its idle wait at 0 ms. */
+    promoteNow(jobId: string): CloudLaneJobSnapshot | null {
+      const record = jobs.get(jobId);
+      if (!record) return null;
+      if (record.job.phase !== "waiting") return structuredClone(record.job);
+      record.job.timing = "now";
+      record.job.phase = "running";
+      const save = stageOf(record, "save");
+      if (save && save.status === "running") {
+        save.detail = cloudLaneJobGrowsDiskOnly(record.job) ? "Saving the chats" : "Stopping the running turn";
+      }
+      publish(record);
+      wakeWait(jobId);
       return structuredClone(record.job);
     },
     /** A change that ended without changing: the same change again, as a new job. */
@@ -788,8 +861,7 @@ export function createWebCloudResizes(deps: {
         laneId: job.laneId,
         laneName: job.laneName,
         projectOrigin: job.projectOrigin,
-        fromSizeId: job.fromSizeId,
-        toSizeId: job.toSizeId,
+        ...cloudLaneJobSizeFields(cloudLaneJobSizes(job).from, record.tier.id),
         requestedByChat: job.requestedByChat,
         requestId: job.requestId ?? null,
         diskGb: job.diskGb ?? null,

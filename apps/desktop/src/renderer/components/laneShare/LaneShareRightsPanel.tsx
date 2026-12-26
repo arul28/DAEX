@@ -292,7 +292,7 @@ export function LaneShareRightsPanel({
         ) : null}
         {showEnd ? afterEnd : null}
         <ToggleRow
-          title="Hide my machines"
+          title="Hide my computers"
           hint="Hide computer names from guests." checked={rights.privacy.hideMachines} disabled={disabled} onChange={(hideMachines) => set("privacy", { hideMachines })} />
         <ToggleRow
           title="Hide my models"
@@ -395,7 +395,7 @@ export function LaneShareRightsPanel({
               hint="Resets daily in your local time zone."
               control={(
                 <input
-                  className="kit-input kit-num ade-ls-limit"
+                  className="ade-modern-field kit-num ade-ls-limit"
                   inputMode="numeric"
                   disabled={disabled}
                   value={rights.limits.messagesPerDay ?? ""}
@@ -409,7 +409,7 @@ export function LaneShareRightsPanel({
               title="Messages in total"
               control={(
                 <input
-                  className="kit-input kit-num ade-ls-limit"
+                  className="ade-modern-field kit-num ade-ls-limit"
                   inputMode="numeric"
                   disabled={disabled}
                   value={rights.limits.messagesTotal ?? ""}

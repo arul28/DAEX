@@ -11,6 +11,7 @@ import type {
   ProjectMoveRecord,
   ProjectMoveStepId,
 } from "../../../../../desktop/src/shared/types/projectMove";
+import { ownProcessStartId } from "../../../../../desktop/src/main/services/shared/lockFile";
 import { nonAsarFs } from "../../../../../desktop/src/main/services/shared/nonAsarFs";
 import { removeTreeOffProcess } from "../../../../../desktop/src/main/services/shared/removeTreeOffProcess";
 import { listAppleDeviceMarkers, writeAppleDeviceMarker } from "../../../../../desktop/src/main/services/ios/appleDeviceMarker";
@@ -288,7 +289,10 @@ async function rewrite(run: MoveRun): Promise<WorktreeLink[]> {
   await enableRelativeWorktrees(copyRoot);
   const configKeys = await rewriteAbsoluteGitConfig({ copyRoot, finalRoot, oldSpellings });
   const relinked = await relinkAbsoluteSymlinks({ copyRoot, finalRoot, oldSpellings, includeDependencies: run.record.copiedDependencies === true });
-  run.progress(`Updated ${plural(links.inside.length, "lane link")}, ${plural(configKeys.length, "git setting")}, ${plural(relinked, "symlink")}`);
+  if (relinked.failed.length > 0) {
+    throw new Error(`Couldn't repoint ${plural(relinked.failed.length, "symlink")}: ${relinked.failed[0]!.error}`);
+  }
+  run.progress(`Updated ${plural(links.inside.length, "lane link")}, ${plural(configKeys.length, "git setting")}, ${plural(relinked.count, "symlink")}`);
 
   enter(run, "data", `Updating ${BRAND.NAME}'s project data`);
   rewriteProjectDatabasePaths({ dbPath: projectDatabasePath(copyRoot), oldSpellings, finalRoot });
@@ -404,6 +408,7 @@ export async function runProjectMove(args: {
     problems: [],
     pid: process.pid,
     bootMinute: currentBootMinute(),
+    startId: ownProcessStartId() ?? undefined,
     resume: { sourceSpellings: rootSpellings(sourceRoot), knownPaths: [sourceRoot], moveAgentHistory: args.moveAgentHistory, outsideLanes: [] },
   };
   writeMoveRecord(record);
@@ -499,7 +504,7 @@ function finishSwitch(record: ProjectMoveRecord): void {
       if (fs.existsSync(lane.lanePath)) pointOutsideLaneAt({ ...lane, relativePath: null, exists: true }, finalRoot);
     });
   }
-  attempt(`${BRAND.NAME} couldn't update its project list`, () => new ProjectRegistry().relocate(resume.sourceSpellings, finalRoot));
+  attempt(`${BRAND.NAME} couldn't update its project list`, () => new ProjectRegistry().relocate(resume.sourceSpellings, finalRoot, { listAnyway: true }));
   attempt(`${BRAND.NAME} couldn't update the lane simulators`, () => {
     const simulators = rewriteSimulatorMarkers(resume.sourceSpellings, finalRoot);
     if (simulators) record.followUps.push(`${plural(simulators, "lane simulator")} now point at the new location.`);

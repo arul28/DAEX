@@ -54,6 +54,15 @@ final class AppUpdateAdvisor: ObservableObject {
 
   static let lastCheckKey = "ade.appUpdateAdvisor.lastCheckAt"
   static let dismissedVersionKey = "ade.appUpdateAdvisor.dismissedVersion"
+  static let availableUpdateKey = "ade.appUpdateAdvisor.availableUpdate"
+
+  /// The update the last lookup found. Saved, because the next launch may not
+  /// look again for hours and has to show the prompt from its first frame.
+  private struct SavedUpdate: Codable {
+    let version: String
+    let storeURL: URL?
+    let trackId: Int?
+  }
 
   private static let checkInterval: TimeInterval = 6 * 60 * 60
 
@@ -86,6 +95,17 @@ final class AppUpdateAdvisor: ObservableObject {
       ?? "0.0.0"
     self.now = now
     self.dismissedVersion = defaults.string(forKey: Self.dismissedVersionKey)
+    if let data = defaults.data(forKey: Self.availableUpdateKey) {
+      if let saved = try? JSONDecoder().decode(SavedUpdate.self, from: data),
+         compareAppVersions(saved.version, self.currentVersion) == .orderedDescending {
+        availableVersion = saved.version
+        storeURL = saved.storeURL
+        trackId = saved.trackId
+      } else {
+        // The person updated since.
+        defaults.removeObject(forKey: Self.availableUpdateKey)
+      }
+    }
   }
 
   /// The App Store URL when available, or the direct App Store scheme when the
@@ -175,11 +195,14 @@ final class AppUpdateAdvisor: ObservableObject {
     availableVersion = version
     storeURL = result.trackViewUrl.flatMap(URL.init(string:))
     trackId = result.trackId
+    let saved = SavedUpdate(version: version, storeURL: storeURL, trackId: trackId)
+    defaults.set(try? JSONEncoder().encode(saved), forKey: Self.availableUpdateKey)
   }
 
   private func clearAvailableUpdate() {
     availableVersion = nil
     storeURL = nil
     trackId = nil
+    defaults.removeObject(forKey: Self.availableUpdateKey)
   }
 }

@@ -34,7 +34,7 @@ export function macDesktopMachineVersion(
 export function useMacDesktopMachineFacts(
   pin: OpenProjectBinding | null,
 ): MacDesktopMachineFacts {
-  // eslint-disable-next-line no-restricted-syntax -- with no pin, the screen's machine IS the tab's.
+  // eslint-disable-next-line chat-scope/no-tab-store-read -- with no pin, the screen's machine IS the tab's.
   const bound = useAppStore((state) => state.projectBinding);
   const binding = pin ?? bound;
   const label = useMachineLabelForBinding(binding);

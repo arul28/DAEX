@@ -16,7 +16,7 @@ import { BRAND } from "../../../shared/brand";
  *
  * `pin` is null for the tab's own machine. For another machine every read and
  * the draft carry that machine's pin, so the chat starts there, where its main
- * checkout and its `.ade/local.yaml` are.
+ * checkout and its `local.yaml` are.
  */
 export function useLaneTemplateSetupChat({
   pin,

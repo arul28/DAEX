@@ -1,45 +1,11 @@
-import { spawn } from "node:child_process";
-
 import {
   EDITOR_TARGETS,
   editorTargetDefinition,
   type EditorTarget,
 } from "../../../shared/editorTargets";
+import { commandSucceeds } from "../shared/commandSucceeds";
 import { editorProcessEnv } from "./editorProcessEnv";
 import { resolveWindowsEditorExecutableCached } from "./editorWindowsInstall";
-
-function commandSucceeds(
-  command: string,
-  args: string[],
-  env: NodeJS.ProcessEnv,
-  timeoutMs = 1_500,
-): Promise<boolean> {
-  return new Promise((resolve) => {
-    let settled = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const finish = (value: boolean) => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      resolve(value);
-    };
-    try {
-      const child = spawn(command, args, {
-        stdio: "ignore",
-        windowsHide: true,
-        env,
-      });
-      child.once("error", () => finish(false));
-      child.once("exit", (code) => finish(code === 0));
-      timer = setTimeout(() => {
-        child.kill();
-        finish(false);
-      }, timeoutMs);
-    } catch {
-      finish(false);
-    }
-  });
-}
 
 /**
  * Where each detected editor was actually found, so opening it does not need

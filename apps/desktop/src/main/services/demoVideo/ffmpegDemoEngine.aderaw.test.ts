@@ -1,0 +1,261 @@
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterAll, describe, expect, it, vi } from "vitest";
+
+import {
+  DEMO_MAX_BYTES,
+  DEMO_RAW_KIND_JPEG,
+  type DemoEngine,
+} from "../../../shared/demoVideo/demoContract";
+import { resolveExecutableFromKnownLocations } from "../ai/cliExecutableResolver";
+import type { Logger } from "../logging/logger";
+import { createDemoEngineSet } from "./demoEngines";
+import { createDemoRawWriter } from "./demoRawFormat";
+import { findDemoRawRecordIndexAtTime, inspectDemoRaw } from "./demoRawReader";
+import { connectSentry, type SentryApi } from "../../../shared/sentry/capture";
+import { produceDemoVideo } from "./demoRenderService";
+import { createFfmpegDemoEngine, resolveFfmpegTools, type FfmpegTools } from "./ffmpegDemoEngine";
+
+const silentLogger = {
+  info: vi.fn(),
+  warn: vi.fn(),
+  error: vi.fn(),
+  debug: vi.fn(),
+} as unknown as Logger;
+
+function resolveTestFfmpegTools(): FfmpegTools | null {
+  const full = resolveFfmpegTools();
+  if (full) return full;
+  const ffmpeg = resolveExecutableFromKnownLocations("ffmpeg");
+  const ffprobe = resolveExecutableFromKnownLocations("ffprobe");
+  return ffmpeg && ffprobe ? { ffmpegPath: ffmpeg.path, ffprobePath: ffprobe.path } : null;
+}
+
+const fullTools = resolveFfmpegTools();
+const tools = resolveTestFfmpegTools();
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function generateJpegFrame(ffmpegPath: string, color: string, width: number, height: number): Buffer {
+  const result = spawnSync(
+    ffmpegPath,
+    [
+      "-hide_banner", "-loglevel", "error",
+      "-f", "lavfi", "-i", `color=c=${color}:s=${width}x${height}:d=0.1`,
+      "-frames:v", "1",
+      "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+    ],
+    { encoding: "buffer", timeout: 15_000, windowsHide: true },
+  );
+  if (result.status !== 0 || !result.stdout?.length) {
+    throw new Error(`Could not generate synthetic JPEG frame: ${result.stderr?.toString("utf8")}`);
+  }
+  return result.stdout;
+}
+
+function probeOutput(ffprobePath: string, filePath: string): { codec: string; width: number; height: number; duration: number } {
+  const result = spawnSync(
+    ffprobePath,
+    [
+      "-v", "error",
+      "-select_streams", "v:0",
+      "-show_entries", "stream=codec_name,width,height:format=duration",
+      "-of", "json",
+      filePath,
+    ],
+    { encoding: "utf8", timeout: 15_000, windowsHide: true },
+  );
+  expect(result.status).toBe(0);
+  const parsed = JSON.parse(result.stdout) as {
+    streams?: Array<{ codec_name?: string; width?: number; height?: number }>;
+    format?: { duration?: string };
+  };
+  const stream = parsed.streams?.[0];
+  return {
+    codec: stream?.codec_name ?? "",
+    width: stream?.width ?? 0,
+    height: stream?.height ?? 0,
+    duration: Number(parsed.format?.duration ?? 0),
+  };
+}
+
+afterAll(() => {
+  for (const dir of tempDirs.splice(0)) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("demoEngines priority for .aderaw", () => {
+  it("keeps Desktop chromium ahead of ffmpeg for .aderaw captures", () => {
+    const fakeChromium: DemoEngine = {
+      id: "chromium",
+      canRead: (filePath) => filePath.endsWith(".aderaw"),
+      analyze: vi.fn(),
+      render: vi.fn(),
+    };
+    const set = createDemoEngineSet({
+      logger: silentLogger,
+      getChromiumDemoEngine: () => fakeChromium,
+    });
+    const readable = set.engines().filter((engine) => engine.canRead("/tmp/capture.aderaw"));
+    expect(readable[0]?.id).toBe("chromium");
+    if (fullTools) {
+      expect(readable.map((engine) => engine.id)).toEqual(["chromium", "ffmpeg"]);
+    }
+  });
+
+  it("rejects invalid .aderaw headers and binary-searches frame timestamps accurately", async () => {
+    const dir = makeTempDir("ade-raw-invalid-");
+    const badPath = path.join(dir, "bad.aderaw");
+    fs.writeFileSync(badPath, "NOT_ADERAW");
+    await expect(inspectDemoRaw(badPath)).rejects.toThrow(/ADERAW1/i);
+
+    const records = [
+      { kind: DEMO_RAW_KIND_JPEG, flags: 0, t: 0.0, offset: 24, length: 10 },
+      { kind: DEMO_RAW_KIND_JPEG, flags: 0, t: 1.5, offset: 50, length: 10 },
+      { kind: DEMO_RAW_KIND_JPEG, flags: 0, t: 4.0, offset: 76, length: 10 },
+    ] as const;
+    expect(findDemoRawRecordIndexAtTime(records, -1)).toBe(0);
+    expect(findDemoRawRecordIndexAtTime(records, 0.0)).toBe(0);
+    expect(findDemoRawRecordIndexAtTime(records, 1.49)).toBe(0);
+    expect(findDemoRawRecordIndexAtTime(records, 1.5)).toBe(1);
+    expect(findDemoRawRecordIndexAtTime(records, 3.9)).toBe(1);
+    expect(findDemoRawRecordIndexAtTime(records, 10.0)).toBe(2);
+  });
+
+  it("attaches only closed Apple domain/code tokens on demo_video.all_engines_failed without leaking filenames", async () => {
+    const dir = makeTempDir("ade-demo-swift-telemetry-");
+    const rawPath = path.join(dir, "capture.aderaw");
+    const outputPath = path.join(dir, "demo.mp4");
+    fs.writeFileSync(rawPath, "placeholder");
+
+    const capturedTags: Record<string, string> = {};
+    let capturedExtras: Record<string, unknown> = {};
+    let capturedCalls = 0;
+    connectSentry({
+      withScope: (cb) => cb({
+        setTag: (key, value) => { capturedTags[key] = value; },
+        setExtras: (extras) => { capturedExtras = { ...capturedExtras, ...extras }; },
+        setFingerprint: () => {},
+        setLevel: () => {},
+      }),
+      captureException: () => {
+        capturedCalls += 1;
+        return "evt-swift";
+      },
+      addBreadcrumb: () => {},
+      logger: { warn: () => {}, error: () => {} },
+    });
+
+    const failingSwift: DemoEngine = {
+      id: "swift",
+      canRead: () => true,
+      analyze: vi.fn(async () => {
+        throw new Error(
+          "Could not decode /Users/alice/com.apple.acme-layoffs 2026.mov: The operation could not be completed [AVFoundationErrorDomain -11800] (underlying NSOSStatusErrorDomain -12909)",
+        );
+      }),
+      render: vi.fn(),
+    };
+    try {
+      await expect(produceDemoVideo({
+        rawPath,
+        outputPath,
+        track: null,
+        plain: false,
+        engines: [failingSwift],
+        logger: silentLogger,
+      })).rejects.toThrow();
+      expect(capturedCalls).toBe(1);
+      expect(capturedTags.swift_failure_kind).toBe("media_error");
+      expect(capturedTags.swift_error_domain).toBe("AVFoundationErrorDomain");
+      expect(capturedTags.swift_error_code).toBe("-11800");
+      expect(capturedExtras.swiftErrors).toEqual([
+        "AVFoundationErrorDomain -11800",
+        "NSOSStatusErrorDomain -12909",
+      ]);
+      expect(JSON.stringify({ capturedTags, capturedExtras })).not.toContain("acme-layoffs");
+      expect(JSON.stringify({ capturedTags, capturedExtras })).not.toContain("/Users/alice");
+    } finally {
+      connectSentry(null as unknown as SentryApi);
+    }
+  });
+});
+
+describe.skipIf(!tools)("ffmpegDemoEngine native .aderaw pipeline", () => {
+  it("inspects, analyzes, and renders a JPEG .aderaw with static holds and idle cuts into an H.264 MP4 under 10 MB", async () => {
+    const dir = makeTempDir("ade-ffmpeg-aderaw-");
+    const rawPath = path.join(dir, "capture.aderaw");
+    const outputPath = path.join(dir, "demo.mp4");
+
+    const frameA = generateJpegFrame(tools!.ffmpegPath, "0x101010", 640, 360);
+    const frameB = generateJpegFrame(tools!.ffmpegPath, "0xf0f0f0", 640, 360);
+    const frameC = generateJpegFrame(tools!.ffmpegPath, "0x303030", 640, 360);
+
+    const writer = await createDemoRawWriter(rawPath);
+    // Active opening (0..1s), 10s static idle stretch (1..11s), active ending (11..12.5s)
+    writer.append(DEMO_RAW_KIND_JPEG, 0.0, frameA);
+    writer.append(DEMO_RAW_KIND_JPEG, 0.5, frameB);
+    writer.append(DEMO_RAW_KIND_JPEG, 1.0, frameB);
+    writer.append(DEMO_RAW_KIND_JPEG, 5.0, frameB);
+    writer.append(DEMO_RAW_KIND_JPEG, 11.0, frameB);
+    writer.append(DEMO_RAW_KIND_JPEG, 11.5, frameC);
+    writer.append(DEMO_RAW_KIND_JPEG, 12.5, frameC);
+    await writer.close();
+
+    // Append 5 trailing garbage bytes to verify truncated-tail tolerance
+    fs.appendFileSync(rawPath, Buffer.from([1, 2, 3, 4, 5]));
+
+    const inspected = await inspectDemoRaw(rawPath);
+    expect(inspected.kind).toBe("jpeg");
+    expect(inspected.width).toBe(640);
+    expect(inspected.height).toBe(360);
+    expect(inspected.frameCount).toBe(7);
+    expect(inspected.durationSeconds).toBeCloseTo(12.5, 2);
+
+    const engine = createFfmpegDemoEngine({
+      resolveTools: async () => tools!,
+      logger: silentLogger,
+    });
+    expect(engine.canRead(rawPath)).toBe(true);
+
+    const analysis = await engine.analyze(rawPath);
+    expect(analysis.width).toBe(640);
+    expect(analysis.height).toBe(360);
+    expect(analysis.durationSeconds).toBeCloseTo(12.5, 1);
+    expect(analysis.frames.length).toBe(7);
+    expect(analysis.frames[0]!.changed).toBe(1);
+    expect(analysis.frames[1]!.changed).toBeGreaterThan(0.5);
+    expect(analysis.frames[2]!.changed).toBe(0);
+    expect(analysis.frames[5]!.changed).toBeGreaterThan(0.5);
+
+    const produced = await produceDemoVideo({
+      rawPath,
+      outputPath,
+      track: null,
+      plain: false,
+      engines: [engine],
+      logger: silentLogger,
+    });
+
+    expect(produced.engine).toBe("ffmpeg");
+    expect(produced.bytes).toBeGreaterThan(0);
+    expect(produced.bytes).toBeLessThanOrEqual(DEMO_MAX_BYTES);
+    expect(fs.existsSync(outputPath)).toBe(true);
+    expect(fs.existsSync(rawPath)).toBe(false);
+
+    const probed = probeOutput(tools!.ffprobePath, outputPath);
+    expect(probed.codec).toBe("h264");
+    expect(probed.width).toBeGreaterThan(0);
+    expect(probed.height).toBeGreaterThan(0);
+    expect(probed.duration).toBeGreaterThan(0.5);
+    expect(probed.duration).toBeLessThan(12.5);
+  }, 60_000);
+});

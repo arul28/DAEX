@@ -27,7 +27,7 @@ its own folder. Do not build a one-off version in a feature folder.
 | A feature that would help right now, because DAEX saw a signal: a lane template once a repo with packages has lanes | `useAppBanner(model, { placement: "suggestion", priority: APP_BANNER_PRIORITY.suggestion })` (see [Suggestions](#suggestions)) |
 | A state of one tab, pane, or panel: a lane needs a rebase, a PR is blocked | `<Banner model={...} layout="inline" />` inside that surface |
 | The same, on a panel that is dark in every theme (the DAEX Cloud hero's night sky) | `<Banner model={...} layout="inline" surface="night" />`: frosted glass, dark-theme tokens |
-| A short state of the chat a composer writes to: settled, snoozed, the lane is on another branch | `<StatusChip tone ...>` inside the composer's one `<StatusStrip>` (chips sit side by side; the explanation goes in `tooltip`, or in `help`, a small "?" after the actions, when the chip has actions with their own hover) |
+| A short state of the chat a composer writes to: settled, snoozed, the lane is on another branch | `<StatusChip tone ...>` inside the composer's one `<StatusStrip>` (chips sit side by side; the explanation goes in `tooltip`, or in `help`, a small "?" after the actions, when the chip has actions with their own hover). A chip that only informs takes `hide={{ id, content }}`, an X that hides it for the chat until `content` changes; one the person must act on, or that shows something running, has none |
 | One sentence about the composer's own provider or model, with a button that fixes it: not signed in, a newer version is out | `<ComposerStrip>` (`chat/ProviderSignInSlot.tsx`), a tab on the prompt box in the provider's or model's tint; two at once go in one `<ComposerNoticeStack>`, the one that blocks the send first. `ProviderSignInStrip` and `ModelUpgradeStrip` are built on it |
 | Something that just happened: lane created, PR checks failed, undo available | `showToast({...})` |
 | Yes/no before an action | `await confirmDialog({...})` |
@@ -279,6 +279,10 @@ swapped for a still frame while anything overlaps it). So the notice stack
   every toast's timer paused, and shows again once a corner is free. A card that
   asks for a decision is never lost or timed out unseen.
 
+A page whose main button sits in the bottom-right corner (Upstream's Launch)
+calls `useKeepClearOfNotices` with the bar around it. The stack then slides to
+the bottom-left while that corner is free. A button never holds the stack.
+
 The stack stays mounted throughout, so a move between corners slides it without
 resetting any card. Browser panels publish their live page rects to
 `cornerNoticeDock.ts` while the page is meant to be on screen, not while a menu
@@ -369,8 +373,10 @@ a **warning**:
 | `ade-ui/no-legacy-brand-name` | The word `ADE` in user-facing copy in `.tsx` | `BRAND` from `shared/brand.ts` (see `docs/brand/README.md`) |
 
 CI runs `npm run lint:ci` (`apps/desktop/scripts/lint-ratchet.mjs`) in the
-`lint-desktop` job (`.github/workflows/ci.yml`). The script lints once and fails on any error, as
-`npm run lint` does. It also compares each file's count for each `ade-ui/*`
+`lint-desktop` job (`.github/workflows/ci.yml`). The script runs oxlint on the
+rules in `apps/desktop/lint.config.mjs` and fails on any error. `npm run lint`
+runs the same rules on ESLint, which is much slower and needs about 4 GB. The
+script also compares each file's count for each `ade-ui/*`
 rule against `apps/desktop/lint-baseline.json` and **fails if any count goes
 up**, including for a file that had no violations before. When counts go down,
 the script prints a reminder to lock in the lower numbers:
@@ -381,6 +387,11 @@ npm run lint:ci                # what CI runs; add -- --warnings to list every w
 npm run lint:baseline          # rewrite lint-baseline.json after fixing violations
 npm run test:lint-tooling      # rule + ratchet unit tests (node --test)
 ```
+
+An `eslint-disable` comment does not lower a file's `ade-ui/*` count, and an
+`oxlint-disable` comment is an error. To add a rule from another plugin, map it
+in `apps/desktop/eslint-rules/to-oxlint.mjs` and add a probe to
+`scripts/lint-ratchet.test.mjs`, which checks that oxlint and ESLint agree.
 
 Run `lint:baseline` when you fix violations, and commit the smaller baseline.
 Never raise the baseline to get a feature through CI. The only exception is a

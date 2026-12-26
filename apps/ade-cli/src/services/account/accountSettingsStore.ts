@@ -5,8 +5,20 @@ import {
   type AccountCacheLogger,
   type AccountCacheSyncStatus,
 } from "./accountCacheStore";
+import { isDeepStrictEqual } from "node:util";
+import {
+  accountSettingSize,
+  LANE_TEMPLATES_KEY,
+  MAX_ACCOUNT_SETTING_CHARS,
+  editedLaneTemplateTimes,
+  laneTemplateTimes,
+  mergeLaneTemplates,
+  takeLaneTemplateTimes,
+  withLaneTemplateTimes,
+  type LaneTemplateTimes,
+} from "../../../../desktop/src/main/services/lanes/laneTemplateRow";
 import { machineAccountStoreLogger } from "./accountCacheDiagnostics";
-import { uploadAccountItems } from "./accountCacheUpload";
+import { uploadAccountItems, type AccountPutAnswer } from "./accountCacheUpload";
 import type {
   AccountSettingRecord,
   AccountSettingWrite,
@@ -36,12 +48,10 @@ const DEFAULT_SYNC_INTERVAL_MS = 30_000;
 /** Long enough that dragging a slider stays well under the relay's request limit. */
 const FLUSH_ON_WRITE_AFTER_MS = 2_000;
 
-/**
- * The Worker's cap on one setting's JSON (`MAX_SETTING_VALUE_BYTES` in
- * `push-relay/src/accountSettings.ts`). It rejects a whole batch for one value
- * over it, so such a value is dropped from the queue instead of sent.
- */
-const MAX_UPLOAD_VALUE_CHARS = 16_000;
+/** The relay replaces a row stamped up to this long after `writtenAt` (`WRITE_CONFLICT_TOLERANCE_MS` in push-relay). */
+const RELAY_CONFLICT_TOLERANCE_MS = 5_000;
+/** How often one upload joins a list that other machines keep changing; the next sync goes on. */
+const MAX_JOINS_PER_UPLOAD = 4;
 /** The Worker's `MAX_SETTINGS_PER_WRITE`; a longer batch is refused whole (413). */
 const MAX_SETTINGS_PER_PUT = 200;
 
@@ -63,6 +73,8 @@ type CachedSetting = {
   writerDeviceId: string | null;
   /** True on a tombstone: this key was deleted on some machine. */
   deleted?: boolean;
+  /** `LANE_TEMPLATES_KEY` only: when each template was edited. The value itself never holds these here. */
+  times?: LaneTemplateTimes;
 };
 
 type PendingWrite = {
@@ -77,7 +89,10 @@ type PendingWrite = {
   /** Cache-owned; see `AccountCachePending`. */
   queuedAt?: string;
   parked?: { reason: string; at: string };
-};
+} & LastOnAccount;
+
+/** For a setting that joins (`LANE_TEMPLATES_KEY`): what the account held last, and its stamp. Absent when unknown. `times` are the value's own (`CachedSetting`). */
+type LastOnAccount = { base?: unknown; baseAt?: string; times?: LaneTemplateTimes };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -87,7 +102,14 @@ function nonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
-function decodeCachedSetting(value: unknown): CachedSetting | null {
+/** A row's value as this store keeps it. A version from before the times may have cached one with them in it. */
+const rowValue = (key: string | undefined, value: unknown): { value: unknown; times?: LaneTemplateTimes } => {
+  if (key !== LANE_TEMPLATES_KEY) return { value };
+  const taken = takeLaneTemplateTimes(value);
+  return Object.keys(taken.times).length > 0 ? taken : { value: taken.value };
+};
+
+function decodeCachedSetting(value: unknown, composite: string): CachedSetting | null {
   if (!isRecord(value) || !("value" in value)) return null;
   const updatedAt = nonEmptyString(value.updatedAt);
   const changedAt = value.changedAt === null || typeof value.changedAt === "string"
@@ -99,11 +121,12 @@ function decodeCachedSetting(value: unknown): CachedSetting | null {
   if (!updatedAt || changedAt === undefined || writerDeviceId === undefined) return null;
   if (value.deleted !== undefined && typeof value.deleted !== "boolean") return null;
   return {
-    value: value.value,
+    ...rowValue(splitCacheKey(composite)?.key, value.value),
     updatedAt,
     changedAt,
     writerDeviceId,
     ...(value.deleted === true ? { deleted: true } : {}),
+    ...(isRecord(value.times) ? { times: value.times as LaneTemplateTimes } : {}),
   };
 }
 
@@ -125,10 +148,12 @@ function decodePendingWrite(value: unknown): PendingWrite | null {
   return {
     scope,
     key,
-    value: value.value,
+    ...rowValue(key, value.value),
     deleted: value.deleted,
     changedAt,
     seq: value.seq,
+    ...(typeof value.baseAt === "string" ? { base: rowValue(key, value.base).value, baseAt: value.baseAt } : {}),
+    ...(isRecord(value.times) ? { times: value.times as LaneTemplateTimes } : {}),
   };
 }
 
@@ -158,6 +183,7 @@ export type AccountSettingsRelay = {
   putAccountSettings(
     settings: AccountSettingWrite[],
     deviceId: string | null,
+    options?: { relayTimes?: boolean },
   ): Promise<{ updatedAt: string | null; results?: AccountWriteResult<AccountSettingRecord>[] } | null>;
   deleteAccountSetting(
     scope: string,
@@ -178,6 +204,89 @@ export function createAccountSettingsStore(args: {
 }) {
   const now = args.now ?? Date.now;
   const logger = args.logger ?? { info: () => {}, warn: () => {} };
+
+  const lastOnAccount = (
+    current: { rows: Record<string, CachedSetting>; pending: PendingWrite[] },
+    scope: string,
+    key: string,
+  ): LastOnAccount => {
+    const queued = current.pending.find((entry) => entry.scope === scope && entry.key === key);
+    if (queued) return queued.baseAt ? { base: queued.base, baseAt: queued.baseAt } : {};
+    const row = current.rows[cacheKey(scope, key)];
+    // A value over the cap never reached the account.
+    if (!row || row.deleted || accountSettingSize(row.value) > MAX_ACCOUNT_SETTING_CHARS) return {};
+    return { base: row.value, baseAt: row.updatedAt };
+  };
+
+  /**
+   * Sends one list of lane templates. The relay takes it only while the account
+   * holds the list this machine started from; when another machine changed it,
+   * the two lists are joined and sent again.
+   */
+  const putLaneTemplates = async (entry: PendingWrite, joined: () => void, abandoned: () => boolean): Promise<AccountPutAnswer<AccountSettingRecord> | null> => {
+    const owner = cache.readCache().accountUserId;
+    let { value, changedAt, times = {} } = entry;
+    let last: LastOnAccount = { base: entry.base, baseAt: entry.baseAt };
+    /**
+     * From here on `next` is this write and the account holds `on`: in the queue
+     * too, before it is sent, so a lost answer never sends the older list over a
+     * joined one. A list saved since goes on from it.
+     */
+    const goOnFrom = (next: unknown, nextTimes: LaneTemplateTimes, on: LastOnAccount): void => {
+      const live = cache.readCache();
+      const queued = live.pending.find((other) => !other.deleted && other.scope === entry.scope && other.key === entry.key);
+      const row = live.rows[cacheKey(entry.scope, entry.key)];
+      if (live.accountUserId === owner && queued && row) {
+        if (!isDeepStrictEqual(next, value)) {
+          if (queued.seq === entry.seq) Object.assign(queued, { value: next, changedAt, times: nextTimes });
+          else {
+            const saved = { value: queued.value, times: queued.times };
+            queued.value = mergeLaneTemplates(next, saved.value, value, () => true);
+            queued.times = laneTemplateTimes(queued.value, saved, { value: next, times: nextTimes });
+          }
+          row.value = queued.value;
+          row.times = queued.times;
+          joined();
+        }
+        Object.assign(queued, on);
+      }
+      value = next;
+      times = nextTimes;
+      last = on;
+    };
+    for (let round = 0; round < MAX_JOINS_PER_UPLOAD; round += 1) {
+      if (abandoned()) return null;
+      // The project keeps what doesn't fit on this computer (`projectNewLaneSettings.ts`) and saves the rest again.
+      if (accountSettingSize(value) > MAX_ACCOUNT_SETTING_CHARS) return { updatedAt: null, results: [{ status: "rejected", reason: "too_large" }] };
+      // DAEX can stop before the answer: what is sent is on disk first.
+      if (!cache.persist()) throw new Error("The lane templates couldn't be saved on this computer.");
+      const writtenAt = new Date(last.baseAt ? Date.parse(last.baseAt) - RELAY_CONFLICT_TOLERANCE_MS : 0).toISOString();
+      // The times go along when there is room: without them a template is as old as its list.
+      const timed = withLaneTemplateTimes(value, times);
+      const answer = await args.relay!.putAccountSettings(
+        [{ scope: entry.scope, key: entry.key, value: accountSettingSize(timed) > MAX_ACCOUNT_SETTING_CHARS ? value : timed, changedAt, writtenAt }],
+        // The relay lets a device replace its own row unchecked, so not before this one knows that row.
+        last.baseAt ? args.getDeviceId?.() ?? null : null,
+        { relayTimes: true },
+      );
+      const result = answer?.results?.[0];
+      if (result?.status !== "stale") {
+        if (answer?.updatedAt && result?.status !== "rejected") goOnFrom(value, times, { base: value, baseAt: answer.updatedAt });
+        return answer;
+      }
+      const theirs = result.current;
+      if (!theirs) break;
+      const theirsAt = theirs.changedAt ?? theirs.updatedAt;
+      const onAccount = takeLaneTemplateTimes(theirs.value);
+      const [mineAt, mine] = [changedAt, { value, times }];
+      const joinedList = mergeLaneTemplates(onAccount.value, value, last.base, (id) =>
+        Date.parse(mine.times[id] ?? mineAt) > Date.parse(onAccount.times[id] ?? theirsAt));
+      if (Date.parse(theirsAt) >= Date.parse(changedAt)) changedAt = theirsAt;
+      goOnFrom(joinedList, laneTemplateTimes(joinedList, mine, onAccount), { base: onAccount.value, baseAt: theirs.updatedAt });
+      if (!theirs.deleted && isDeepStrictEqual(value, onAccount.value)) return { updatedAt: theirs.updatedAt, results: [{ status: "written" }] };
+    }
+    throw new Error("Another computer keeps changing these lane templates.");
+  };
 
   const cache = createAccountCacheStore<CachedSetting, PendingWrite, AccountSettingRecord>({
     adeDir: args.adeDir,
@@ -206,18 +315,19 @@ export function createAccountSettingsStore(args: {
     isFinalRejection: (reason) => reason === ACCOUNT_SCOUTS_LIMIT_REASON,
     hasRelay: () => args.relay !== null,
     relayId: () => args.relay?.baseUrl ?? null,
+    joinsNewerRow: (entry) => entry.key === LANE_TEMPLATES_KEY,
     pendingMatches: (existing, write) =>
       existing.scope === write.scope && existing.key === write.key,
     pendingKey: (entry) => cacheKey(entry.scope, entry.key),
     remoteKey: (row) => cacheKey(row.scope, row.key),
     decodeRow: decodeCachedSetting,
     decodePending: decodePendingWrite,
-    async upload(pending) {
+    async upload(pending, abandoned) {
       const relay = args.relay!;
       const completedSeqs: number[] = [];
       const writes = pending.filter((entry) => {
-        if (entry.deleted) return false;
-        if ((JSON.stringify(entry.value) ?? "").length <= MAX_UPLOAD_VALUE_CHARS) return true;
+        if (entry.deleted || entry.key === LANE_TEMPLATES_KEY) return false;
+        if (accountSettingSize(entry.value) <= MAX_ACCOUNT_SETTING_CHARS) return true;
         // Retrying it can never succeed, and while it waits in the batch every
         // other setting this machine changes stays off the account too. It
         // stays in this machine's cache; the next smaller write replaces it.
@@ -227,12 +337,13 @@ export function createAccountSettingsStore(args: {
       });
       // One setting the Worker will not take is set aside on its own, never
       // held against the rest of the batch.
-      return await uploadAccountItems<PendingWrite, AccountSettingRecord>({
-        groups: [writes],
+      let rowsChanged = false;
+      const result = await uploadAccountItems<PendingWrite, AccountSettingRecord>({
+        groups: [writes, ...pending.filter((entry) => !entry.deleted && entry.key === LANE_TEMPLATES_KEY).map((entry) => [entry])],
         deletes: pending.filter((entry) => entry.deleted),
         maxBatch: MAX_SETTINGS_PER_PUT,
         completedSeqs,
-        put: (batch) => relay.putAccountSettings(
+        put: (batch) => batch[0]!.key === LANE_TEMPLATES_KEY ? putLaneTemplates(batch[0]!, () => { rowsChanged = true; }, abandoned) : relay.putAccountSettings(
           batch.map((entry) => ({
             scope: entry.scope,
             key: entry.key,
@@ -246,7 +357,11 @@ export function createAccountSettingsStore(args: {
           writtenAt: entry.queuedAt ?? entry.changedAt,
           deviceId: args.getDeviceId?.() ?? null,
         }),
+        abandoned,
       });
+      // A joined list is shown at once, also when the account couldn't be asked again for it.
+      if (!result) return rowsChanged ? { updatedAt: null, completedSeqs: [], rowsChanged } : null;
+      return { ...result, rowsChanged };
     },
     async pull(cursor) {
       const page = await args.relay!.getAccountSettings({ since: cursor });
@@ -254,7 +369,7 @@ export function createAccountSettingsStore(args: {
       return { rows: page.settings, cursor: page.cursor, truncated: page.truncated };
     },
     toRow: (row) => ({
-      value: row.value,
+      ...rowValue(row.key, row.value),
       updatedAt: row.updatedAt,
       changedAt: row.changedAt,
       writerDeviceId: row.writerDeviceId,
@@ -316,7 +431,8 @@ export function createAccountSettingsStore(args: {
         const setting = current.rows[composite];
         // A tombstone is bookkeeping, not a setting. Callers list settings.
         if (!setting || setting.deleted) continue;
-        rows.push({ scope: rowScope, key, ...setting });
+        const { times: _times, ...shown } = setting;
+        rows.push({ scope: rowScope, key, ...shown });
       }
       return rows;
     },
@@ -343,6 +459,11 @@ export function createAccountSettingsStore(args: {
       return row?.deleted ? undefined : row?.value;
     },
 
+    /** What the account held last, without a change that still waits to go up; undefined when unknown. */
+    lastOnAccount(scope: string, key: string): unknown {
+      return lastOnAccount(cache.readCache(), scope, key).base;
+    },
+
     /**
      * Record a change. Answers from the cache immediately; the upload is the
      * store's problem, not the caller's.
@@ -355,6 +476,13 @@ export function createAccountSettingsStore(args: {
     ): boolean {
       const changedAt = new Date(now()).toISOString();
       const written = cache.mutate((current, queue) => {
+        const before = current.rows[cacheKey(scope, key)];
+        const last: LastOnAccount = key === LANE_TEMPLATES_KEY
+          ? {
+              ...lastOnAccount(current, scope, key),
+              times: editedLaneTemplateTimes(value, before, changedAt),
+            }
+          : {};
         current.rows[cacheKey(scope, key)] = {
           value,
           // Provisional until the relay stamps it. Marked with the local clock so
@@ -362,8 +490,9 @@ export function createAccountSettingsStore(args: {
           updatedAt: changedAt,
           changedAt,
           writerDeviceId: args.getDeviceId?.() ?? null,
+          ...(last.times ? { times: last.times } : {}),
         };
-        queue({ scope, key, value, deleted: false, changedAt });
+        queue({ scope, key, value, deleted: false, changedAt, ...last });
       }, { expectedAccountUserId: options?.expectedAccountUserId });
       if (written) noteLocalChange(scope, key);
       return written;

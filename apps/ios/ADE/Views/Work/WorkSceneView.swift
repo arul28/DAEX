@@ -556,7 +556,7 @@ final class WorkSceneController: NSObject, ObservableObject {
         DeepLinkRouter.shared.handle(url)
       }
     case .web(let url):
-      UIApplication.shared.open(url)
+      workOpenWebLink(url)
     }
   }
 

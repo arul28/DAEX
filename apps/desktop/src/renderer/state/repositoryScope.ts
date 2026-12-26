@@ -24,15 +24,18 @@ import {
 import type { OpenProjectBinding } from "../../shared/types";
 import { useAppStore } from "./appStore";
 import { isAdeCloudBinding } from "../../shared/adeCloud/binding";
+import { sameMachineKey } from "../../shared/machineAddress";
 import { THIS_MACHINE_NAME } from "../../shared/machineIdentity";
+import { arePathsEqual, sameBindingKey, sameLocalPath } from "../lib/pathUtils";
 import { originUrlForBinding, subscribeProjectOriginMemory } from "../components/lanes/laneMachines";
 import { useStableBinding } from "./laneMachineRouting";
-import { useRemoteTargetState, withMachineTimeout } from "./projectMachines";
+import { useRemoteTargetMachineKey, useRemoteTargetState, withMachineTimeout } from "./projectMachines";
 import {
   useAccountProjectList,
   useRepositoryCopies,
   useRepositoryReader,
   useStartOn,
+  useThisMachineKey,
   type AccountProjectListState,
   type StartOnState,
 } from "./useRepositoryCopies";
@@ -50,6 +53,8 @@ function repositoryTabForBinding(
   binding: OpenProjectBinding | null,
   list: AccountProjectListState,
   originUrl: string | null = binding?.gitOriginUrl ?? null,
+  /** The account machine key of the binding's own computer; null while it is not known. */
+  machineKey: string | null = null,
 ): RepositoryTab | null {
   if (!binding) return null;
   const repoKey = accountRepoScopeKey(originUrl);
@@ -71,6 +76,17 @@ function repositoryTabForBinding(
       repoKeys: [repoKey],
     };
   }
+  if (list.state === "ready") {
+    // Two computers can hold unrelated projects at one path, so a copy counts
+    // only on the binding's own computer. DAEX Cloud binds the account id.
+    // A folder here compares by this computer's rules, another computer's by its own spelling.
+    const samePath = binding.kind === "local" ? sameLocalPath : arePathsEqual;
+    const matched = list.projects.find((row) => (binding.kind === "remote" && row.id === binding.projectId)
+      || row.copies.some((copy) => sameMachineKey(copy.machineKey, machineKey)
+        && ((binding.kind === "remote" && copy.checkoutId === binding.projectId)
+          || (Boolean(binding.rootPath) && samePath(copy.rootPath, binding.rootPath)))));
+    if (matched) return repositoryTabFromAccountProject(matched, { iconDataUrl });
+  }
   return thisComputerOnlyTab({ rootPath: binding.rootPath, displayName: binding.displayName, iconDataUrl });
 }
 
@@ -79,6 +95,13 @@ function tabIdentity(tab: RepositoryTab | null): string {
   return tab.kind === "account"
     ? `${tab.id}\n${tab.displayName}\n${tab.iconDataUrl ?? ""}\n${tab.repoKeys.join(",")}`
     : `${tab.id}\n${tab.displayName}\n${tab.iconDataUrl ?? ""}`;
+}
+
+/** The account machine key of a binding's computer: this computer's for a local one, else its target's. */
+function useBindingMachineKey(binding: OpenProjectBinding | null): string | null {
+  const thisMachineKey = useThisMachineKey(binding?.kind === "local");
+  const targetKey = useRemoteTargetMachineKey(binding?.kind === "remote" ? binding.targetId : null);
+  return binding?.kind === "local" ? thisMachineKey : targetKey;
 }
 
 /** The repository the window shows, held by identity so effects keyed on it do not restart. */
@@ -90,9 +113,10 @@ export function useActiveRepositoryTab(): RepositoryTab | null {
   // change to this binding's origin renders the caller again.
   const readOrigin = useCallback(() => originUrlForBinding(binding), [binding]);
   const originUrl = useSyncExternalStore(subscribeProjectOriginMemory, readOrigin, readOrigin);
+  const machineKey = useBindingMachineKey(binding);
   const tab = useMemo(
-    () => repositoryTabForBinding(binding, list, originUrl),
-    [binding, list, originUrl],
+    () => repositoryTabForBinding(binding, list, originUrl, machineKey),
+    [binding, list, machineKey, originUrl],
   );
   const held = useRef(tab);
   if (tabIdentity(held.current) !== tabIdentity(tab)) held.current = tab;
@@ -186,7 +210,7 @@ export function useOnlineCopyPins(active = true): readonly MachineAddress[] {
     const pins: MachineAddress[] = tabPin ? [tabPin] : [];
     for (const copy of copies) {
       if (!copy.online || !copy.address) continue;
-      if (pins.some((pin) => pin.key === copy.address?.key)) continue;
+      if (pins.some((pin) => sameBindingKey(pin.key, copy.address?.key))) continue;
       pins.push(copy.address);
     }
     return pins;
@@ -194,6 +218,33 @@ export function useOnlineCopyPins(active = true): readonly MachineAddress[] {
   const held = useRef<readonly MachineAddress[]>(next);
   held.current = holdPins(held.current, next);
   return held.current;
+}
+
+/** A copy whose own computer is online. DAEX Cloud and a lane's cloud computer are nobody's own. */
+export function isOnlineOwnCopy(copy: RepositoryCopy): boolean {
+  return copy.online && copy.address != null && !copy.isAdeCloud && !isAdeCloudBinding(copy.address);
+}
+
+/**
+ * The copy that does a repository-wide job which needs a folder (Publish to
+ * GitHub): the tab's, else the first online one on an own computer. Never
+ * DAEX Cloud, which holds no folder, or a lane's own cloud computer. Null when
+ * no such computer is online.
+ */
+export function useOwnCopyPin(active = true): MachineAddress | null {
+  const tabPin = useTabCopyPin();
+  const tabCopy = isAdeCloudBinding(tabPin) ? null : tabPin;
+  const copies = useActiveRepositoryCopies(active && tabCopy == null);
+  return useStableBinding(active ? tabCopy ?? copies.find(isOnlineOwnCopy)?.address ?? null : null);
+}
+
+/**
+ * This computer's copy of the open project, for a setting that only matters
+ * where this desktop runs (how it opens links). Null when this computer has
+ * no copy online, and always in the hosted web client.
+ */
+export function useThisComputerCopyPin(active = true): OpenProjectBinding | null {
+  return useOnlineCopyPins(active).find((pin) => pin.kind === "local") ?? null;
 }
 
 /**
@@ -243,9 +294,9 @@ function writeCopyPick(slot: string, key: string | null): void {
 }
 
 export type CopyPick = {
-  /** The online copies the picker offers. */
+  /** The online copies the picker offers. DAEX Cloud is never one: it holds no copy. */
   pins: readonly MachineAddress[];
-  /** The picked copy while it is online, else the tab's copy, else the first online copy. Null when none is online. */
+  /** The picked copy while it is online, else the default copy. Null when none is online. */
   pin: MachineAddress | null;
   /** Pick a copy by its address key; null goes back to the default. */
   pick: (key: string | null) => void;
@@ -255,10 +306,17 @@ export type CopyPick = {
  * One copy picked on a page, remembered per client for each repository and
  * page (`scope`, e.g. "settings.projectConfig"). The default is the tab's
  * copy, which is where the page read before it had a picker.
+ *
+ * `preferThisComputer` is for a page with no picker: this computer's copy, else
+ * the default. A pick saved when the page had a picker does not count there.
  */
-export function useCopyPick(scope: string, active = true): CopyPick {
+export function useCopyPick(scope: string, active = true, preferThisComputer = false): CopyPick {
   const tab = useActiveRepositoryTab();
-  const pins = useOnlineCopyPins(active);
+  const onlinePins = useOnlineCopyPins(active);
+  const pins = useMemo(
+    () => (onlinePins.some(isAdeCloudBinding) ? onlinePins.filter((pin) => !isAdeCloudBinding(pin)) : onlinePins),
+    [onlinePins],
+  );
   const slot = tab ? `${tab.id}\n${scope}` : null;
   const [picked, setPicked] = useState<string | null>(() => (slot ? readCopyPick(slot) : null));
   const [readSlot, setReadSlot] = useState(slot);
@@ -266,15 +324,18 @@ export function useCopyPick(scope: string, active = true): CopyPick {
     setReadSlot(slot);
     setPicked(slot ? readCopyPick(slot) : null);
   }
-  const pin = useStableBinding(pins.find((candidate) => candidate.key === picked) ?? pins[0] ?? null);
+  const preferred = preferThisComputer
+    ? pins.find((candidate) => candidate.kind === "local")
+    : pins.find((candidate) => candidate.key === picked);
+  const pickedPin = useStableBinding(preferred ?? pins[0] ?? null);
   return useMemo(() => ({
     pins,
-    pin,
+    pin: pickedPin,
     pick: (key: string | null) => {
       setPicked(key);
       if (slot) writeCopyPick(slot, key);
     },
-  }), [pin, pins, slot]);
+  }), [pickedPin, pins, slot]);
 }
 
 // ── One subscription for each machine ───────────────────────────────────────

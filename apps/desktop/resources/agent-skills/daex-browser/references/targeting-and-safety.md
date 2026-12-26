@@ -11,7 +11,9 @@ daex browser claim --tab <tab-id> --text             # only for free or user-att
 daex browser close --tab <tab-id> --text
 ```
 
-- **Pin `--tab <id>`** (copied from `opened:`/`navigated:`) on follow-up calls. Use `--new-tab` only when a second tab is needed, `--active-tab` for intentional same-tab navigation, `--panel` to show the Browser pane, `--no-panel` or `--background` (`--bg`) to stay out of the user's way.
+- **Pin `--tab <id>`** (copied from `opened:`/`navigated:`) on follow-up calls. Use `--new-tab` only when a second tab is needed, `--active-tab` for intentional same-tab navigation, `--panel` to show the Browser pane (your `open`, `new-tab` and `switch` keep it closed without it), `--background` (`--bg`) when it must open in DAEX Desktop's browser out of sight, or fail.
+- The tab the user is looking at stays in front. `switch` picks the tab your next commands use; `--panel` shows it where this chat is open, or when the user next opens this chat.
+- `open` never loads over a tab the user opened, clicked or typed in: it uses a tab of your own. The exception is a tab they attached to this chat, or handed back after a sign-in, and have not clicked or typed in since. `--background --tab <id>` on a tab of theirs is refused.
 - **Owner column rules:**
   - `this chat` — yours; reuse and `close` when done.
   - `free` — unclaimed (or idle 10 min); `claim --tab <id>` (`--lane` defaults to `DAEX_LANE_ID`).
@@ -34,7 +36,7 @@ daex browser observe --tab <id> --screenshot --text  # includes scratch PNG
 
 - **Row/container context binding & viewport scope:** `observe` lists interactive controls in the current viewport (scroll to surface below-the-fold controls) and includes a `context` column (row/card/container label) when elements repeat in lists or tables. Saved `--handle` actions verify the page URL, document `timeOrigin`, role/label/text/testId/href, `framePath`/`shadowPath`, **and** row/container `context`. If a virtualized or reordered row shifted underneath your handle, DAEX refuses with *"row or container context changed (recycled or reordered item)"* — re-observe before clicking so you never hit the wrong row.
 - **Covered-target refusal (element targets):** Before clicking/hovering an element target (`--handle`, `--selector`, `--text-match`, `--test-id`, `--element`), DAEX checks center reachability (`targetReachable` / `targetBlocker`). If a modal, sticky header, or toast covers the control, DAEX refuses instead of silently clicking the blocker — dismiss the overlay or scroll first, then re-observe. (Raw `--x`/`--y` coordinate fallback bypasses this check and dispatches directly to whatever is on top at that point.)
-- **Hidden / background tabs:** Detached tabs have no live compositor surface. For `--screenshot`, `--map`, `screenshot`, `proof`, and `record`, DAEX briefly parks the tab off-screen (~120 ms warm-up if never shown). If the desktop window is minimized or closed, optional image observes still return DOM + `screenshotUnavailable`, while `screenshot`/`proof` fail.
+- **Hidden / background tabs:** Detached tabs have no live compositor surface. For `--screenshot`, `--map`, `screenshot`, `proof`, and `record`, DAEX briefly parks the tab off-screen (~120 ms warm-up if never shown). This also works while the DAEX window is minimized or hidden (not on Linux). With no DAEX window open, optional image observes still return DOM + `screenshotUnavailable`, while `screenshot`/`proof` fail.
 - **Read `hit:` and `effect:`** after every action (`observed`, `unconfirmed`, `not_checked`, `waiting`). On `unconfirmed`, re-observe before retrying.
 
 ## 4. Reading prose, console, find & network

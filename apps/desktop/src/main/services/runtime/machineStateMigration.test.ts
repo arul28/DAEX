@@ -56,32 +56,16 @@ describe("machine state migration", () => {
     expect(add).not.toHaveBeenCalled();
   });
 
-  it("merges legacy sync secrets and registers valid recent projects", () => {
+  it("registers valid recent projects and takes no pairing state from them", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-machine-migration-"));
     const layout = makeLayout(path.join(root, ".ade-home"));
-    fs.mkdirSync(layout.secretsDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(layout.secretsDir, "sync-paired-devices.json"),
-      `${JSON.stringify({ existing: { name: "Machine" } })}\n`,
-      "utf8",
-    );
     const projectA = makeProject(root, "project-a");
     const projectB = makeProject(root, "project-b");
     const missingAdeProject = path.join(root, "missing-ade");
     fs.mkdirSync(missingAdeProject, { recursive: true });
-    fs.writeFileSync(path.join(projectA, ".ade", "secrets", "sync-bootstrap-token"), "token-a", "utf8");
-    fs.writeFileSync(path.join(projectB, ".ade", "secrets", "sync-bootstrap-token"), "token-b", "utf8");
-    fs.writeFileSync(path.join(projectB, ".ade", "secrets", "sync-pin.json"), "{\"pin\":\"123456\"}", "utf8");
-    fs.writeFileSync(
-      path.join(projectA, ".ade", "secrets", "sync-paired-devices.json"),
-      `${JSON.stringify({ existing: { name: "Legacy" }, phoneA: { name: "Phone A" } })}\n`,
-      "utf8",
-    );
-    fs.writeFileSync(
-      path.join(projectB, ".ade", "secrets", "sync-paired-devices.json"),
-      `${JSON.stringify({ phoneB: { name: "Phone B" } })}\n`,
-      "utf8",
-    );
+    for (const fileName of ["sync-bootstrap-token", "sync-pin.json", "sync-paired-devices.json"]) {
+      fs.writeFileSync(path.join(projectA, ".ade", "secrets", fileName), "{\"phoneA\":{}}", "utf8");
+    }
     const projectRegistry = new ProjectRegistry(layout);
     const add = vi.spyOn(projectRegistry, "add");
 
@@ -96,21 +80,15 @@ describe("machine state migration", () => {
     });
 
     expect(result).toMatchObject({ didRun: true, shouldShowNotice: true });
-    expect(fs.readFileSync(path.join(layout.secretsDir, "sync-bootstrap-token"), "utf8")).toBe("token-a");
-    expect(fs.readFileSync(path.join(layout.secretsDir, "sync-pin.json"), "utf8")).toBe("{\"pin\":\"123456\"}");
-    expect(JSON.parse(fs.readFileSync(path.join(layout.secretsDir, "sync-paired-devices.json"), "utf8"))).toEqual({
-      existing: { name: "Machine" },
-      phoneA: { name: "Phone A" },
-      phoneB: { name: "Phone B" },
-    });
+    expect(fs.readdirSync(layout.secretsDir)).toEqual([]);
     expect(add).toHaveBeenCalledWith(projectA, {
       catalogVisibility: "recent",
       registrationSource: "desktop",
-    });
+    }, { hadBefore: true });
     expect(add).toHaveBeenCalledWith(projectB, {
       catalogVisibility: "recent",
       registrationSource: "desktop",
-    });
+    }, { hadBefore: true });
     expect(add).not.toHaveBeenCalledWith(missingAdeProject);
     expect(projectRegistry.listRecent()).toEqual([
       expect.objectContaining({
@@ -171,11 +149,11 @@ describe("machine state migration", () => {
     expect(add).toHaveBeenCalledWith(projectA, {
       catalogVisibility: "recent",
       registrationSource: "desktop",
-    });
+    }, { hadBefore: true });
     expect(add).toHaveBeenCalledWith(projectB, {
       catalogVisibility: "recent",
       registrationSource: "desktop",
-    });
+    }, { hadBefore: true });
   });
 
   it("exposes machine registry projects as startup recents", () => {
@@ -222,22 +200,6 @@ describe("machine state migration", () => {
     expect(fs.readFileSync(path.join(layout.adeDir, MACHINE_STATE_MIGRATION_MARKER), "utf8")).toBe(
       "2026-05-10T12:00:00.000Z\n",
     );
-  });
-
-  it("treats malformed legacy pairing files as empty", () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-machine-migration-"));
-    const layout = makeLayout(path.join(root, ".ade-home"));
-    const projectRoot = makeProject(root, "project-a");
-    fs.writeFileSync(path.join(projectRoot, ".ade", "secrets", "sync-paired-devices.json"), "{not-json", "utf8");
-
-    expect(() =>
-      runMachineStateMigration({
-        layout,
-        recentProjects: [{ rootPath: projectRoot, displayName: "A", lastOpenedAt: "2026-05-10T00:00:00.000Z" }],
-        projectRegistry: { add: vi.fn() },
-      })
-    ).not.toThrow();
-    expect(JSON.parse(fs.readFileSync(path.join(layout.secretsDir, "sync-paired-devices.json"), "utf8"))).toEqual({});
   });
 });
 

@@ -23,7 +23,7 @@ import {
   shouldUseWindowsCmdWrapper,
 } from "../../../desktop/src/main/services/shared/processExecution";
 import { isSourceCheckoutRuntimeModule } from "../runtimePackaging";
-import { isCliGlobalValueFlag, looksLikeSocketPathOverride } from "./cliGlobalArgs";
+import { cliCommandWord, scanCliArgv } from "./cliGlobalArgs";
 
 /** Set on the delegated child: never delegate again (loop guard). */
 export const CLI_DELEGATED_ENV = "ADE_CLI_DELEGATED";
@@ -408,33 +408,6 @@ function exitLike(result: DelegatedCliExit): never {
  * would start an older brain on this app's socket.
  */
 const RUNTIME_OWNING_COMMANDS = new Set(["serve", "runtime", "rpc"]);
-
-/**
- * The leading global part of an `ade` argv: the flags before the first
- * command word (a value flag's value is skipped, not listed), and that word.
- * `--` ends the walk with no word.
- */
-function scanCliArgv(argv: readonly string[]): { word: string | null; flags: string[] } {
-  const flags: string[] = [];
-  for (let index = 0; index < argv.length; index += 1) {
-    const token = argv[index]!;
-    if (token === "--") return { word: null, flags };
-    if (!token.startsWith("-")) return { word: token, flags };
-    flags.push(token);
-    if (isCliGlobalValueFlag(token)) {
-      index += 1;
-    } else if (token === "--socket" && looksLikeSocketPathOverride(argv[index + 1] ?? "")) {
-      // Bare, `--socket` means "the default socket".
-      index += 1;
-    }
-  }
-  return { word: null, flags };
-}
-
-/** The first command word of an `ade` argv, after the global flags. */
-export function cliCommandWord(argv: readonly string[]): string | null {
-  return scanCliArgv(argv).word;
-}
 
 export function cliArgvOwnsRuntime(argv: readonly string[]): boolean {
   const word = cliCommandWord(argv);

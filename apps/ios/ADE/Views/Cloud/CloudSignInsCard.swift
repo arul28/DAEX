@@ -87,6 +87,7 @@ struct CloudGitHubSignInRow: View {
 /// one row per provider ADE Cloud signs in with, in plain words, the rest as
 /// one line of names, and the one switch for AI providers.
 struct CloudSignInsCard: View {
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   @ObservedObject var store: CloudPaneStore
   @ObservedObject private var github = GitHubAccountConnection.shared
 
@@ -121,7 +122,7 @@ struct CloudSignInsCard: View {
                   Text(tile.label)
                     .font(.system(size: 14.5, weight: .medium))
                     .foregroundStyle(ADEColor.textPrimary)
-                  Text([tile.account, tile.source].compactMap { $0 }.joined(separator: ". "))
+                  Text(streamerMode ? tile.source : [tile.account, tile.source].compactMap { $0 }.joined(separator: ". "))
                     .font(.system(size: 12.5))
                     .foregroundStyle(ADEColor.textSecondary)
                     .lineLimit(2)

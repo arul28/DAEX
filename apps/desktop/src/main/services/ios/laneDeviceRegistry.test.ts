@@ -4,18 +4,16 @@ import os from "node:os";
 import path from "node:path";
 import { bareSimulatorPowerOff, createSimulatorPower } from "./simulatorPower";
 import {
-  appleLaneDeviceName,
   createLaneDeviceRegistry,
   type LaneDeviceRegistry,
 } from "./laneDeviceRegistry";
 import {
-  appleDeviceDataRoot,
-  appleDeviceFamily,
-  parseAppleDeviceDiskUsage,
+  appleInstalledSimulatorsFrom,
+  parseAppleInstalledRuntimes,
+  parseSimctlDevices,
   pickAppleDeviceSpec,
 } from "./appleSimulatorCatalog";
 import { appleLaneBuildDerivedDataPath, appleLaneDerivedDataPath, endLaneDeviceRow, releaseLaneAppleDevice } from "./laneDeviceRelease";
-import { appleRuntimeScore } from "../../../shared/appleRuntimeVersions";
 import { AppleDeviceAttachedNotDeletableError } from "./appleDeviceErrors";
 import type { LaneDeviceStore } from "./laneDeviceRows";
 import {
@@ -130,21 +128,7 @@ function memoryStore(
   };
 }
 
-describe("laneDeviceRegistry pure helpers", () => {
-  it("reads the family off the device type before the name", () => {
-    // A user can rename a simulator to anything, so "iPad" in a custom name is
-    // not evidence; the device-type identifier is.
-    expect(appleDeviceFamily({ deviceTypeIdentifier: "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-11", name: "Phone rig" })).toBe("ipad");
-    expect(appleDeviceFamily({ deviceTypeIdentifier: null, name: "Apple Watch Series 10" })).toBe("watch");
-    expect(appleDeviceFamily({ deviceTypeIdentifier: null, name: "iPhone 17 Pro" })).toBe("iphone");
-    expect(appleDeviceFamily({ deviceTypeIdentifier: null, name: "" })).toBe("iphone");
-  });
-
-  it("orders runtimes numerically, not lexically", () => {
-    expect(appleRuntimeScore("iOS 26.3")).toBeGreaterThan(appleRuntimeScore("iOS 9.0"));
-    expect(appleRuntimeScore("iOS 18.4")).toBeGreaterThan(appleRuntimeScore("iOS 18.1"));
-  });
-
+describe("the model and runtime a lane device gets", () => {
   it("uses an installed runtime and remembers the last model when it is supported", () => {
     const selected = pickAppleDeviceSpec({ runtimes: RUNTIMES, lastDeviceType: RUNTIMES[0]!.deviceTypes[1]!.identifier });
     expect(selected.runtime.identifier).toBe(RUNTIMES[0]!.identifier);
@@ -166,11 +150,66 @@ describe("laneDeviceRegistry pure helpers", () => {
     );
   });
 
-  it("names a lane device and suffixes a collision", () => {
-    expect(appleLaneDeviceName({ laneId: "abc12345def", laneName: "Apple env" })).toBe("DAEX · Apple env");
-    expect(appleLaneDeviceName({ laneId: "abc12345def" })).toBe("DAEX · abc12345");
-    expect(appleLaneDeviceName({ laneId: "x", laneName: "A", taken: ["DAEX · A"] })).toBe("DAEX · A (2)");
-    expect(appleLaneDeviceName({ laneId: "x", laneName: "A", requested: "Mine" })).toBe("Mine");
+  describe("with a model-specific runtime beside standard ones (Xcode 27.2 simctl shape)", () => {
+    const type = (identifier: string, name: string) => ({ identifier: `com.apple.CoreSimulator.SimDeviceType.${identifier}`, name, productFamily: "iPhone" });
+    const STANDARD_TYPES = [type("iPhone-18-Pro", "iPhone 18 Pro"), type("iPhone-18-Pro-Max", "iPhone 18 Pro Max"), type("iPhone-17-Pro", "iPhone 17 Pro")];
+    const DUO = type("iPhone-Duo", "iPhone Duo");
+    const IOS_27_0 = { identifier: "com.apple.CoreSimulator.SimRuntime.iOS-27-0", name: "iOS 27.0", version: "27.0", buildversion: "24A434", platform: "iOS", isAvailable: true, supportedDeviceTypes: STANDARD_TYPES };
+    const IOS_27_2_DUO = { identifier: "com.apple.CoreSimulator.SimRuntime.iOS-27-2-iPhone19-4", name: "iOS 27.2", version: "27.2", buildversion: "24B91014", platform: "iOS", isAvailable: true, supportedDeviceTypes: [DUO] };
+    // The standard runtime of the same version, beside the model-specific one: same name and version, its own identifier.
+    const IOS_27_2 = { ...IOS_27_0, identifier: "com.apple.CoreSimulator.SimRuntime.iOS-27-2", name: "iOS 27.2", version: "27.2", buildversion: "24B90" };
+    const mac = (...runtimes: object[]) => parseAppleInstalledRuntimes(JSON.stringify({ runtimes }));
+    const pick = (input: Omit<Parameters<typeof pickAppleDeviceSpec>[0], "runtimes">, runtimes: AppleInstalledRuntime[]) => {
+      const spec = pickAppleDeviceSpec({ ...input, runtimes });
+      return [spec.runtime.identifier, spec.deviceType.name];
+    };
+
+    it("keeps the remembered model on the newest runtime that runs it", () => {
+      const runtimes = mac(IOS_27_0, IOS_27_2_DUO);
+      // Scored by `version`: 27.2 is newest; the identifier's "iPhone19-4" plays no part.
+      expect(runtimes.map((runtime) => runtime.identifier)).toEqual([IOS_27_2_DUO.identifier, IOS_27_0.identifier]);
+      expect(pick({ lastDeviceType: "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro" }, runtimes)).toEqual([IOS_27_0.identifier, "iPhone 17 Pro"]);
+      expect(pick({ lastDeviceType: DUO.identifier }, runtimes)).toEqual([IOS_27_2_DUO.identifier, "iPhone Duo"]);
+      // Nothing remembered, or nothing installed runs it: the newest runtime and the first iPhone it lists.
+      expect(pick({}, runtimes)).toEqual([IOS_27_2_DUO.identifier, "iPhone Duo"]);
+      expect(pick({ lastDeviceType: "com.apple.CoreSimulator.SimDeviceType.iPhone-99" }, runtimes)).toEqual([IOS_27_2_DUO.identifier, "iPhone Duo"]);
+      // The person's chosen model ranks before the last-used one, after an explicit one; one nothing runs falls through.
+      const pro18 = STANDARD_TYPES[0]!.identifier;
+      expect(pick({ preferredDeviceType: pro18, lastDeviceType: DUO.identifier }, runtimes)).toEqual([IOS_27_0.identifier, "iPhone 18 Pro"]);
+      expect(pick({ preferredDeviceType: "com.apple.CoreSimulator.SimDeviceType.iPhone-99", lastDeviceType: STANDARD_TYPES[2]!.identifier }, runtimes)).toEqual([IOS_27_0.identifier, "iPhone 17 Pro"]);
+      expect(pick({ preferredDeviceType: pro18, deviceType: DUO.identifier }, runtimes)).toEqual([IOS_27_2_DUO.identifier, "iPhone Duo"]);
+      expect(pick({ preferredDeviceType: pro18, runtime: IOS_27_0.identifier }, runtimes)).toEqual([IOS_27_0.identifier, "iPhone 18 Pro"]);
+    });
+
+    it("copies a simulator's exact runtime and resolves a shared name by the model", () => {
+      // simctl prints the model-specific runtime first; the one that runs more models sorts first.
+      const runtimes = mac(IOS_27_2_DUO, IOS_27_0, IOS_27_2);
+      expect(runtimes.map((runtime) => runtime.identifier)).toEqual([IOS_27_2.identifier, IOS_27_2_DUO.identifier, IOS_27_0.identifier]);
+      const installed = appleInstalledSimulatorsFrom(parseSimctlDevices(JSON.stringify({
+        devices: {
+          [IOS_27_2_DUO.identifier]: [
+            { udid: "DUO-1", name: "My Duo", state: "Shutdown", isAvailable: true, deviceTypeIdentifier: DUO.identifier },
+            { udid: "DUO-2", name: "Old Duo", state: "Shutdown", isAvailable: true },
+          ],
+          [IOS_27_2.identifier]: [{ udid: "PRO-1", name: "My Pro", state: "Shutdown", isAvailable: true, deviceTypeIdentifier: STANDARD_TYPES[2]!.identifier }],
+        },
+      })));
+      // The hardware suffix is not part of the name: both read "iOS 27.2", as simctl names the runtimes.
+      expect(installed.map((sim) => sim.runtime)).toEqual(["iOS 27.2", "iOS 27.2", "iOS 27.2"]);
+      expect(pick({ installed, from: "My Pro" }, runtimes)).toEqual([IOS_27_2.identifier, "iPhone 17 Pro"]);
+      expect(pick({ installed, from: "My Duo" }, runtimes)).toEqual([IOS_27_2_DUO.identifier, "iPhone Duo"]);
+      // No model to go by: the identifier alone decides, not the same-named runtime that sorts first.
+      expect(pick({ installed, from: "DUO-2" }, runtimes)).toEqual([IOS_27_2_DUO.identifier, "iPhone Duo"]);
+      // Named by name or version only: the one that runs the model, whatever the order.
+      const withoutIds = installed.map((sim) => ({ ...sim, runtimeIdentifier: null }));
+      expect(pick({ installed: withoutIds, from: "My Pro" }, [...runtimes].reverse())).toEqual([IOS_27_2.identifier, "iPhone 17 Pro"]);
+      expect(pick({ installed: withoutIds, from: "My Duo" }, runtimes)).toEqual([IOS_27_2_DUO.identifier, "iPhone Duo"]);
+      expect(pick({ runtime: "27.2", deviceType: "iPhone 18 Pro" }, [...runtimes].reverse())).toEqual([IOS_27_2.identifier, "iPhone 18 Pro"]);
+      // A shared name and no model named: the project's chosen (else last-used) model picks between them.
+      expect(pick({ runtime: "iOS 27.2", preferredDeviceType: DUO.identifier, lastDeviceType: STANDARD_TYPES[0]!.identifier }, runtimes)).toEqual([IOS_27_2_DUO.identifier, "iPhone Duo"]);
+      expect(pick({ runtime: "iOS 27.2", lastDeviceType: STANDARD_TYPES[2]!.identifier }, [...runtimes].reverse())).toEqual([IOS_27_2.identifier, "iPhone 17 Pro"]);
+      expect(() => pickAppleDeviceSpec({ runtimes, runtime: "iOS 27.2", deviceType: "iPad Air" })).toThrow(/Device type iPad Air/);
+    });
   });
 });
 
@@ -650,53 +689,20 @@ describe("laneDeviceRegistry device lifecycle", () => {
     expect(run).toHaveBeenCalledTimes(1);
   });
 
-  it("lends a chat on another machine one of the person's own free simulators, never an ADE, held or booted one, and makes one only when none is free", async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-apple-borrow-"));
-    const dataRoot = path.join(root, "devices");
-    const projectRoot = path.join(root, "project");
-    const KEPT = "00000000-0000-4000-8000-0000000000a1";
-    const listed = [
-      simulator({ udid: KEPT, name: "Kept iPhone" }),
-      simulator({ udid: "ade-named", name: "ADE · old lane" }),
-      simulator({ udid: "held", name: "iPhone in a lane" }),
-      simulator({ udid: "users-booted", name: "My iPhone", state: "Booted" }),
-      simulator({ udid: "users-free", name: "My iPad" }),
-    ];
-    // A device the person kept: it must stay theirs, so it is never lent out.
-    // CoreSimulator makes the device's folder; the marker goes in it.
-    fs.mkdirSync(path.join(dataRoot, KEPT), { recursive: true });
-    writeAppleDeviceMarker(dataRoot, KEPT, {
-      version: 1, projectRoot, laneId: "lane-gone", name: "Kept iPhone", createdAt: "2026-10-01T00:00:00.000Z", keptAt: "2026-10-02T00:00:00.000Z",
-    });
-    const store = memoryStore({
-      "lane-1": { lane_id: "lane-1", udid: "held", name: "iPhone in a lane", origin: "attached", family: "iphone", runtime: "iOS 26.3", created_at: "2026-10-01T00:00:00.000Z" },
-    });
-    const run = vi.fn(async (_command: string, args: string[]) => (
-      args[1] === "create" ? { stdout: "made-udid\n", stderr: "" } : { stdout: "", stderr: "" }
-    ));
+  it("makes a chat on another machine its own simulator and never takes a free one that is already here", async () => {
+    // No lane of this project holds it and nothing marks it, so it reads as
+    // free. It can still be the person's, or attached by another project's lane.
+    const run = vi.fn(async () => ({ stdout: "made-udid\n", stderr: "" }));
     const registry = createLaneDeviceRegistry({
       run: run as never,
       powerOffDevice: bareSimulatorPowerOff(run as never),
-      listInstalledSimulators: async () => listed,
+      listInstalledSimulators: async () => [simulator({ udid: "users-free", name: "launch-ad-video" })],
       listInstalledRuntimes: async () => RUNTIMES,
-      projectRoot,
-      deviceDataRoot: dataRoot,
-      store,
+      store: memoryStore(),
       logger: noopLogger,
     });
 
-    try {
-      // Only a shut-down one: a booted one is in use by someone at the Mac.
-      expect(await registry.ensure({ laneId: remoteWorkLaneIdFor("remote:mac:chat-1") })).toMatchObject({ udid: "users-free", origin: "attached" });
-      expect(run).not.toHaveBeenCalled();
-      // Nothing of the person's is free now (the booted one never is): ADE makes one.
-      expect(await registry.ensure({ laneId: remoteWorkLaneIdFor("remote:mac:chat-2") })).toMatchObject({ udid: "made-udid", origin: "created" });
-      expect(run.mock.calls.filter((call) => call[1][1] === "create")).toHaveLength(1);
-      expect(store.rows["lane-1"]).toMatchObject({ udid: "held" });
-      expect(readAppleDeviceMarker(dataRoot, KEPT)?.keptAt).toBe("2026-10-02T00:00:00.000Z");
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+    expect(await registry.ensure({ laneId: remoteWorkLaneIdFor("remote:mac:chat-1") })).toMatchObject({ udid: "made-udid", origin: "created" });
   });
 });
 
@@ -1075,43 +1081,6 @@ describe("laneDeviceRegistry deviceList ownership and disk", () => {
 
     expect(listed.disk).toBeNull();
     expect(listed.installed).toHaveLength(3);
-  });
-});
-
-describe("apple device disk parsing", () => {
-  it("names CoreSimulator's device store under the home directory", () => {
-    expect(appleDeviceDataRoot("/Users/x")).toBe("/Users/x/Library/Developer/CoreSimulator/Devices");
-  });
-
-  it("splits du's depth-1 output into per-device rows and the store's total", () => {
-    const parsed = parseAppleDeviceDiskUsage({
-      root: "/devices/",
-      stdout: [
-        "2048\t/devices/8A3E9C11-0F42-4E77-9B21-6D5C1A8F0E33",
-        "1024\t/devices/1B2C3D4E-5F60-7182-93A4-B5C6D7E8F901/data",
-        "16\t/devices/.DS_Store",
-        "4096\t/devices",
-        "nonsense",
-      ].join("\n"),
-    });
-
-    // Only udid-shaped direct children become rows; the nested `data` path is
-    // not a device and `.DS_Store` is disk with no device to attribute it to.
-    expect(parsed.devices).toEqual([{ udid: "8A3E9C11-0F42-4E77-9B21-6D5C1A8F0E33", bytes: 2048 * 1024 }]);
-    expect(parsed.totalBytes).toBe(4096 * 1024);
-  });
-
-  it("falls back to the sum of the children when du never prints the root", () => {
-    const parsed = parseAppleDeviceDiskUsage({
-      root: "/devices",
-      stdout: [
-        "100\t/devices/8A3E9C11-0F42-4E77-9B21-6D5C1A8F0E33",
-        "200\t/devices/1B2C3D4E-5F60-7182-93A4-B5C6D7E8F901",
-      ].join("\n"),
-    });
-
-    expect(parsed.totalBytes).toBe(300 * 1024);
-    expect(parsed.devices).toHaveLength(2);
   });
 });
 

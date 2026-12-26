@@ -14,6 +14,7 @@ import { Banner } from "../ui/notice";
 import { settingsRouteFor } from "../settings/settingsManifest";
 import { useAppStore, useActiveProjectRoot } from "../../state/appStore";
 import { ChipPicker } from "./issuePickerChip";
+import { IssueTitleText } from "./IssueTitleText";
 import { buildJiraLaunchIssue } from "../../lib/linearBatchLaunch";
 import { useIssueLaunchSelection } from "./useIssueLaunchSelection";
 
@@ -274,7 +275,7 @@ export function JiraIssuesPane({
                   >
                     <span className="mt-[2px]"><JiraStatusIcon category={issue.status.category} /></span>
                     <span className="min-w-0 flex-1">
-                      <span className="line-clamp-2 text-[12.5px] leading-snug text-fg/90">{issue.title}</span>
+                      <span className="line-clamp-2 text-[12.5px] leading-snug text-fg/90"><IssueTitleText>{issue.title}</IssueTitleText></span>
                       <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] text-[color:var(--kit-text-3)]">
                         <span className="kit-num">{issue.key}</span>
                         <span>·</span>

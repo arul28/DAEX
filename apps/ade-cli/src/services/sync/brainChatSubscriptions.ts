@@ -1,3 +1,4 @@
+import { isParentVisibleTranscriptEnvelope } from "../../../../desktop/src/shared/chatTranscript";
 import fs from "node:fs";
 import path from "node:path";
 import type { WebSocket } from "ws";
@@ -36,6 +37,7 @@ import {
   chatSubscribeUnavailableSnapshot,
   compactChatEventEnvelopeForMobileSync,
   compactChatEventEnvelopeForSync,
+  peerKeepsPinnedEventsApart,
   prepareChatSnapshotEventsForPeer,
   readStoredToolResultResponse,
 } from "./syncChatWire";
@@ -327,6 +329,7 @@ export function createBrainChatSubscriptions(args: {
         sessionId,
         maxBytes: clampChatSnapshotMaxBytes(payload.maxBytes),
         chatLogV2: chatLogV2Requested,
+        omitOlderPinnedEvents: !peerKeepsPinnedEventsApart(peer.metadata?.capabilities),
         knownSize: hydrationStartOffset,
         logger: args.logger,
         logPrefix: "sync_brain",
@@ -569,6 +572,7 @@ export function createBrainChatSubscriptions(args: {
         }
         let allDelivered = true;
         for (const event of next.events) {
+          if (event.sessionId !== sessionId || !isParentVisibleTranscriptEnvelope(event)) continue;
           if (subscription.sentKeys.has(chatEventDeliveryKey(event))) continue;
           const wire = peerWantsSlimChat(peer)
             ? compactChatEventEnvelopeForMobileSync(event)

@@ -1,0 +1,50 @@
+name: Release sync rings
+
+# Moves Stable's `default` ring to a stable release when /release makes it
+# public (`gh release edit --draft=false --latest` fires `published`; a stable
+# sits as a draft until then). Like beta.yml's layer-offer job it only moves a
+# ring the owner marked for automatic layer offers
+# (`rollout-rings.mjs set-layer-offer stable default <v> --auto`): the signed JS
+# layer offer and the full-update pins together, never backwards. A ring with
+# no auto pin is left exactly as it is. Who gets the offer is the track's
+# layer-rollout percentage (`rollout-rings.mjs policy --track stable
+# --layer-percent N`, 0 by default).
+#
+# Skips without ADE_RING_PINS_TOKEN / ADE_RING_PINS_URL and never fails a release.
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  sync-stable-default:
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Move stable default pins marked auto to this release
+        env:
+          CLOUD_OWNER_TOKEN: ${{ secrets.ADE_RING_PINS_TOKEN }}
+          ADE_RING_PINS_URL: ${{ vars.ADE_RING_PINS_URL }}
+          TAG_NAME: ${{ github.event.release.tag_name }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CLOUD_OWNER_TOKEN" ] || [ -z "$ADE_RING_PINS_URL" ]; then
+            echo "::notice::No Traffic Cop owner token or URL; no automatic stable ring sync."
+            exit 0
+          fi
+          ADE_ACCOUNT_ORIGIN="$(node -p 'new URL(process.env.ADE_RING_PINS_URL).origin')"
+          export ADE_ACCOUNT_ORIGIN
+          node scripts/release-tools/rollout-rings.mjs sync-auto-ring stable default "${TAG_NAME#v}" --repo "$GH_REPO"

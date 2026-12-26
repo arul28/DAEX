@@ -214,6 +214,14 @@ export function lanePrRole(
   return lanePrMatchesCurrentBranch(lane, pr) ? "active" : "previous";
 }
 
+/**
+ * A bookmark of a resting lane that the account knows by its number alone
+ * (`savedPullRequests.ts`): it is that lane's pull request, with no branch to compare.
+ */
+function isNumberOnlyBookmark(pr: Pick<PrSummary, "unmapped" | "headBranch">): boolean {
+  return pr.unmapped === true && !normalizeLanePrBranch(pr.headBranch);
+}
+
 export function selectLanePrs(
   lane: LanePrMatchLane,
   prs: PrSummary[],
@@ -247,7 +255,7 @@ export function selectLanePrs(
       // stays visible even once the lane moves to another branch. Historical
       // rows with no link still fall back to the branch rule and stay hidden.
       if ((pr.chatSessionIds?.filter(Boolean).length ?? 0) > 0) return true;
-      if (lanePrMatchesCurrentBranch(lane, pr)) return true;
+      if (lanePrMatchesCurrentBranch(lane, pr) || isNumberOnlyBookmark(pr)) return true;
       // A drifted checkout did not move the lane: it still records its branch,
       // so that branch's PR is still the lane's work. Without this, an agent
       // cutting a follow-up branch hid the lane's own PR.
@@ -326,10 +334,12 @@ export function selectGithubLanePrTags(
 }
 
 function toLaneTabPrTagFromPrSummary(pr: PrSummary, laneRole?: "active" | "previous"): LaneTabPrTag {
+  // A bookmark: no machine here has its row, and nobody read its checks, reviews or size.
+  const readable = pr.unmapped ? null : pr;
   return {
     source: "ade",
     id: pr.id,
-    linkedPrId: pr.id,
+    linkedPrId: readable?.id ?? null,
     githubPrNumber: pr.githubPrNumber,
     githubUrl: pr.githubUrl,
     repoOwner: pr.repoOwner,
@@ -339,11 +349,13 @@ function toLaneTabPrTagFromPrSummary(pr: PrSummary, laneRole?: "active" | "previ
     laneRole,
     baseBranch: pr.baseBranch,
     headBranch: pr.headBranch,
-    checksStatus: pr.checksStatus,
-    checksReason: pr.checksReason ?? null,
-    reviewStatus: pr.reviewStatus,
-    additions: pr.additions,
-    deletions: pr.deletions,
+    ...(readable ? {
+      checksStatus: readable.checksStatus,
+      checksReason: readable.checksReason ?? null,
+      reviewStatus: readable.reviewStatus,
+      additions: readable.additions,
+      deletions: readable.deletions,
+    } : {}),
     mergeConflicts: pr.mergeConflicts,
     behindBaseBy: pr.behindBaseBy,
     updatedAt: pr.updatedAt,
@@ -475,7 +487,7 @@ export function selectLaneTabPrTags(
     const githubPr = laneGithubPrs.find((candidate) => githubPrMatchesAdePr(mappedPr, candidate)) ?? null;
     // The PrSummary carries diff/checks/reviews; the matching GitHub item carries
     // labels/author. Merge so the popover card has the richest data available.
-    const role = lanePrRole(lane, mappedPr) ?? "previous";
+    const role = lanePrRole(lane, mappedPr) ?? (isNumberOnlyBookmark(mappedPr) ? "active" : "previous");
     const githubTag = githubPr ? toLaneTabPrTagFromGithubItem(githubPr, lane.id, role) : null;
     const terminalGithubPr = selectTerminalGithubUpdateForPr(mappedPr, githubPrs);
     if (terminalGithubPr) {

@@ -5,7 +5,8 @@
   project lands on Work; AI runtimes, GitHub and Linear live in Settings. No
   setup dashboard blocks the project.
 - **Settings** is long-lived configuration, grouped by scope. Project
-  configuration saves to `.ade/local.yaml` through `projectConfigService`;
+  configuration saves to the account or to `local.yaml` in DAEX's home, through
+  `projectConfigService`;
   desktop-install preferences (automatic update installs) save in the Electron
   user-data `ade-state.json`.
 
@@ -17,8 +18,8 @@ guest. The CLI is `daex`; `ade` is a permanent alias (both are `bin` entries in
 
 Detail docs:
 
-- [configuration-schema.md](./configuration-schema.md): `.ade/local.yaml` and
-  the one-time legacy carry-over.
+- [configuration-schema.md](./configuration-schema.md): `local.yaml`, where it
+  is, and how older settings come over.
 - [first-run.md](./first-run.md): what a first launch does.
 - [desktop-auto-update.md](./desktop-auto-update.md): update tracks, staging,
   install and the post-update transaction.
@@ -53,9 +54,11 @@ Renderer components are under `renderer/components/`.
   brain refresh broker.
 - `apps/ade-cli/src/services/account/accountAuthService.ts`,
   `sharedAccountAuthService.ts`, `cliRefreshBroker.ts`,
-  `brokeredAccountToken.ts`, `accountSessionRotationJournal.ts`: session
+  `brokeredAccountToken.ts`, `accountSessionRotationJournal.ts`,
+  `accountUnsavedSession.ts`: session
   state, the brain-owned refresh (and its compare-and-refresh answer to a
-  refused token), the rotation journal. See
+  refused token), the rotation journal, the spare file for a refreshed
+  sign-in. See
   [Account session state](#account-session-state-is-a-four-state-not-a-boolean).
 - `apps/ade-cli/src/services/account/accountMachineDirectoryService.ts`:
   machine directory ownership. Logout or an account switch removes only that
@@ -109,13 +112,20 @@ Renderer components are under `renderer/components/`.
 - `projects/ProjectWelcomePage.tsx`, `ProjectWelcomeHome.tsx`,
   `ProjectWelcomeSidePanels.tsx`: the projectless home (hero, actions, machine
   list, widget grid). The Projects card lists the account's projects
-  (`homeProjectRows.ts`, `useHomeAccountProjects.ts`); folders on no account
-  project follow, one folded line per computer ("12 folders only on
-  windows") that opens on a press. Its "Hide all" hides every folder of the
-  group from this computer's list (`homeHiddenProjects.ts`, by location key,
-  with Undo). The hidden folders join the hidden account projects under the
-  header's "N hidden", where "Show again" lists each one again; opening one
-  lists it again too. A loose folder in a system temp location
+  and the folders on no account project in one flat list
+  (`homeProjectRows.ts`, `useHomeAccountProjects.ts`): pinned first, then the
+  last one opened on any computer, then by name. A row's second line is what
+  the project is: `owner/name`, "Synced privately", "Only on X" for a folder
+  on another computer, else its path. No row counts computers; the row menu's
+  "Computers with a copy..." and Settings > This project show them. The project
+  picker of the prompt box and Quick Prompt use the same order, with no
+  computer headings: **Run on** picks the computer. With no projects, Home
+  starts on "New project" (on this computer in the desktop app, on DAEX Cloud
+  on the web), so the first Enter creates it and opens Work. Hide one folder
+  from its row menu (`homeHiddenProjects.ts`, by location key, with Undo). A
+  hidden folder joins the hidden account projects under the header's "N
+  hidden", where "Show again" lists each one again; opening one lists it again
+  too. A loose folder in a system temp location
   (`isSystemTempPath` in `renderer/lib/pathUtils.ts`: macOS `/tmp`,
   `/var/folders`; Linux `/tmp`, `/var/tmp`; Windows `%TEMP%`) never shows; the
   iPhone Hub uses the same rule (`hubIsSystemTempPath`). The card's "N more"
@@ -123,9 +133,9 @@ Renderer components are under `renderer/components/`.
   `owner/name` and folder path across account projects, hidden ones and loose
   folders (typing focuses it, Escape clears it). The iPhone Hub searches name
   and `owner/name` (never paths) and folds its "Only on" sections the same way.
-- `settings/projects/ProjectsSettingsPage.tsx`: **Settings › Projects** (You).
+- `settings/projects/ProjectsSettingsPage.tsx`: **Settings > Projects** (You).
   Every account project opens to its copies: computer, folder, main mark,
-  last used (what that machine reports), its size as "Repo X · DAEX Y",
+  last used (what that machine reports), its size as "Repo X - DAEX Y",
   and Remove (the top bar's remove window, on that copy). The size comes
   from the copy's own machine, read only while the row is open and the
   machine is online: `project.getCopySize` (this computer's main process) or
@@ -150,15 +160,10 @@ Renderer components are under `renderer/components/`.
   renders the Work New Chat composer itself (`AgentChatComposer`) and the Work
   launch shelf under it (project, Run on, lane: New lane, Main checkout, or one of
   the project's lanes on that computer). `homeCloudTarget.tsx` owns its DAEX
-  Cloud pick: a local folder with a GitHub origin is added to the account
-  when Run on picks DAEX Cloud (the row keeps that choice once the account
-  list takes the folder in), and the one line above the box says what stands
-  before Send (Publish, Connect GitHub, Select or Install DAEX for GitHub
-  only when the clone would need the App, or the add still running).
-  `HomeProjectPicker.tsx` and
-  `homeProjectPickerModel.ts` give the Desktop/Mesh/DAEX Cloud project list;
-  its Open folder, New project and From GitHub buttons open the same dialogs
-  as the command palette. Hybrid has no title: the prompt box heads the page.
+  Cloud pick. A DAEX-hosted project already has a clone URL. A local-only
+  project needs publishing to run elsewhere. For GitHub repositories, check
+  access when the clone needs it. The picker offers New project directly and
+  opens Add project for more choices.
   `projects/useHomeComposerSend.ts` opens the destination (a personal chat,
   DAEX Cloud, a remote copy or a local folder) and its Work draft, then hands
   the text, the file refs and the model, permission, effort and lane to Work
@@ -178,32 +183,9 @@ Renderer components are under `renderer/components/`.
   send displaced is kept (`chat/homeHandoffDraftStash.ts`, account-scoped).
   `homeGridPack.ts` fits widgets without scroll. Main side
   `main/services/home/` behind `ade.home.*`.
-- `projects/AddProjectWays.tsx`, `AddProjectForm.tsx`,
-  `accountProjectCopies.ts`, `projectCopyJobs.ts`: **Add project** is one
-  screen: first what to add (a GitHub repo, a folder already on a computer,
-  or a new project), then the computers to have it on, ticked like copies.
-  The desktop starts with this computer ticked; it can be unticked. A GitHub
-  repo goes on the account and its tab opens at once; each ticked computer
-  clones in the background. That list holds connected computers and every
-  computer the account directory sees awake (`copyMachines` with
-  `fetchAccountMachines`); ticking one that is not connected connects it
-  (`window.ade.machines.connect`), and Add waits for that connect. A folder
-  and a new project first name the computer that has it ("Open folder from" /
-  "Create on"), then list the other computers ("Copy folder to" / "Copy
-  project to"), each ticked to get a copy. A folder with a GitHub origin
-  goes on the account and the ticked computers clone it; a folder with no
-  origin opens Publish to GitHub and they clone it once it is published
-  (`holdCopiesUntilPublished`); a folder whose origin is on another host opens
-  on its computer only and a toast says why. A new project is made on its
-  computer (the create form starts over when that computer changes); with
-  copies ticked, Publish to GitHub opens and they clone it once it is
-  published. DAEX Web shows the GitHub repo way only.
-- `projects/accountProjectCopies.ts` (`askToPublishToGitHub`): DAEX copies
-  GitHub repos only, so every place that needs a copy offers Publish to
-  GitHub when the project has no origin: the DAEX Cloud notice in the prompt
-  box, the DAEX Cloud row in the lane menus ("Publish to GitHub first"), and
-  another computer without a copy in the prompt box's Run on menu. The top
-  bar owns the Publish dialog and opens it on each ask.
+- `projects/AddProjectWays.tsx`, `NewProjectFields.tsx`, `useProjectCreation.ts`:
+  [Add project](#add-project). `useCopyPlan.ts` and
+  `main/services/projects/projectCopyService.ts` handle on-demand copies.
 - `projects/ProjectCopiesMenu.tsx`, `useProjectCopiesMenu.ts`,
   `projectCopies.ts`: a project's copies, one row per machine.
 - `projects/RemoveProjectDialog.tsx`, `shared/projectRemoval.ts`,
@@ -217,16 +199,17 @@ Renderer components are under `renderer/components/`.
 - `apps/ade-cli/src/services/projects/projectRegistry.ts`,
   `projectRegistrationRefusal.ts`: the machine registry and the
   `project_not_registered` refusal (see [Where state lives](#where-state-lives)).
-- Opening a project with no own computer online binds the tab to DAEX Cloud
+- Opening a hosted project with no own computer online binds it to DAEX Cloud
   (`openAdeCloudProject` in `renderer/state/appStore.ts`; tab helpers in
   `renderer/state/adeCloudTabs.ts`).
 
 **First run and help**
 
-- `onboarding/FirstRunFlow.tsx`, `FirstRunSteps.tsx`, `FirstRunAgents.tsx`,
-  `FirstRunAgentRail.tsx`, `FirstRunChatPicker.tsx`:
-  2-step desktop first-run setup (Sign in → `FirstRunProjects` to pick local
-  git projects and optional chat imports, landing directly on Focus Home with
+- `onboarding/FirstRunFlow.tsx`, `FirstRunSteps.tsx`,
+  `FirstRunChatPicker.tsx`:
+  2-step desktop first-run setup (Sign in -> `FirstRunProjects` to open an
+  account project (`FirstRunAccountProjects.tsx`) or pick local git projects
+  and optional chat imports; it never starts a new project, landing directly on Focus Home with
   the top imported project pre-selected while local agents auto-detect in the
   background). `onboarding/OnboardingBootstrap.tsx` re-shows it over the app
   ("Show me around again").
@@ -249,15 +232,23 @@ Renderer components are under `renderer/components/`.
 
 **Settings shell**
 
+- [settings-map.md](./settings-map.md): where each setting goes and how a page
+  is built. Read it before you add, move or rename a setting.
 - `app/SettingsPage.tsx`: the page container. It renders only.
 - `shared/settingsManifest.ts`: tabs, groups, every `SettingEntry` (`id`,
   `label`, `keywords`, `tab`, `anchor`, `scope`, `web`), legacy tab and hash
-  aliases, search. Shared with `daex settings find` and chat chips.
+  aliases. Shared with `daex settings find` and chat chips.
   `settings/settingsManifest.ts` adds platform, web and standalone rules.
-- `settings/settingsTabContent.tsx`: sections per tab and named blocks;
-  `primitives/SettingsSectionRail.tsx`: the block rail.
-- `settings/primitives/`, `SettingsRows.tsx`, `SettingsModern.tsx`: the control
-  and page vocabulary.
+- `shared/settingsSearch.ts`: the one search that Cmd-K, the sidebar and
+  `daex settings find` use.
+- `settings/settingsTabContent.tsx`: the sections of each page.
+- `settings/primitives/`: the control and page vocabulary. `SettingsLead.tsx`
+  has the shape of a page (`SettingsLead`, `SettingsMore`, `SettingsMoreRow`),
+  and `SettingsModern.tsx` has the rows.
+- `settings/art/`: the sky behind each page (`SettingsSky`), the small window
+  onto it (`SkyWindow`), and what is drawn in it (`ComputerArt.tsx`,
+  `BrowserArt.tsx`; the safe and the cloud come from `chat/promptCardArt.tsx`).
+- `settings/SettingsSidebar.tsx`: the page list and its search.
 - `settings/SettingsMachinesNav.tsx`, `SettingsMachineScope.tsx`: machine pages
   and the page's pin (`useSettingsMachineScope`, `useSettingsMachinePage`).
 - `shared/settingsAgentAccess.ts`: which settings an agent may change (see
@@ -267,28 +258,39 @@ Renderer components are under `renderer/components/`.
 
 **Settings pages** (one line per area; files under `settings/`)
 
-- General: `general/GeneralPage.tsx`, `NeedsAttentionStrip.tsx`,
-  `MachineUpdateRows.tsx`, `overview/useNeedsAttention.ts`,
-  `AutoUpdatesSection.tsx`, `UpdateTrackControls.tsx`.
-- Your computers: `machines/MachinesPage.tsx`, `MachineSettings.tsx`,
-  `MachineWorkCopies.tsx` ("Work from other machines").
-- Advanced: `BackgroundServiceSection.tsx` (with
+- Account & updates (the first page): `general/GeneralPage.tsx`,
+  `YouSky.tsx`, `NeedsAttentionStrip.tsx`, `GlanceCards.tsx`,
+  `UpdatesRows.tsx` (both choices, then one row for each computer) with
+  `UpdateTrackControls.tsx`,
+  `overview/useNeedsAttention.ts`, `account/AccountDetailsRows.tsx`.
+- Your computers: `machines/MachinesPage.tsx`, `ComputerRows.tsx`,
+  `computerUpdate.tsx` (one computer's update and why it waits),
+  `MachineSettings.tsx`, `MachineOnThisComputer.tsx`, `KeepAwakeSection.tsx`,
+  `machines/TerminalShellRow.tsx`, `MachineWorkCopies.tsx`.
+- Repair & reset: `repair/RepairPage.tsx`, `useServiceResponse.ts`,
+  `BackgroundServiceSection.tsx` (with
   `services/runtime/backgroundServiceControls.ts`), `AdeCliSection.tsx`,
   `DiagnosticsSharingSection.tsx`, `DatabaseCopiesSection.tsx`,
   `ResetAdeSection.tsx`.
-- Browser: `BrowserLinksSection.tsx`. Keyboard also has
-  `CaptureGestureSection.tsx`, and Advanced has `KeepAwakeSection.tsx`.
+- Browser: `browser/BrowserPage.tsx`, `BrowserLinksSection.tsx`,
+  `BrowserAgentAccessSection.tsx`, `BrowserSettingsSection.tsx`.
+- Keyboard: `keyboard/`, `CaptureGestureSection.tsx`.
+- Simulators: `simulators/SimulatorsPage.tsx`; its two setup pages are
+  `AppleDevicesSection.tsx` and `AndroidDevicesSection.tsx`.
 - Appearance: `AppearanceSection.tsx`, `ThemeGallery.tsx`,
   `ThemeCustomizer.tsx`, `ThemeImportExport.tsx`,
   `AppearanceScheduleSettings.tsx`; themes in `shared/theme/` and
   `renderer/theme/`; backgrounds in `renderer/scene/`.
-- Chat: `ChatSection.tsx`, `DictationSection.tsx`, `LaunchPromptSection.tsx`,
-  `SmartDecisionsSection.tsx`, `ContinueAfterRestartSection.tsx`.
+- Chat: `chat/ChatPage.tsx`, `SmartHelperLine.tsx`, `ScheduledWorkLine.tsx`,
+  `ChatAppearancePreview.tsx`.
+- Voice: `VoiceSettingsSection.tsx`, `VoiceConversationSection.tsx`,
+  `DictationSection.tsx`.
 - Providers: `ProvidersSection.tsx`, `providers/ProviderDetailPage.tsx`,
   `providers/accounts/` (Accounts panel), `providers/keys/` (API keys,
   OpenCode custom providers; field specs in `providerKeySpecs.ts`),
   `providers/ProviderContextPanel.tsx`, `PiProvidersPanel.tsx`,
-  `OAuthConnectModal.tsx`, `providers/cliTools.ts`.
+  `OAuthConnectModal.tsx`, `providers/SignInMethodRows.tsx`,
+  `providers/cliTools.ts`.
 - Integrations: `integrations/` (`IntegrationsHome.tsx`,
   `ComposioAppPage.tsx`, `VendorMcpAppPage.tsx`, `MacAppDetailPage.tsx`,
   `UnifiedBuiltInPages.tsx`, `WhereScopePicker.tsx`, `ProjectScopePicker.tsx`,
@@ -305,22 +307,26 @@ Renderer components are under `renderer/components/`.
   `mcp/` (MCP servers and the catalogue dialog;
   [mcp-servers.md](./mcp-servers.md)),
   `GitHubIntegrationSection.tsx`, `GitHubSection.tsx`,
-  `github/GitHubAppInstallPanel.tsx`, `LinearIntegrationSection.tsx`,
-  `LinearSection.tsx`, `JiraSection.tsx`.
-- DAEX Cloud: `CloudSection.tsx`, `CloudAgentLimitsCard.tsx`,
+  `github/GitHubAppInstallPanel.tsx`, `LinearSection.tsx`, `JiraSection.tsx`.
+- DAEX Cloud: `CloudSection.tsx`, `CloudAlwaysAllowCard.tsx`,
   `WebAccountCloudCards.tsx`, `cloudDashboard/CloudDashboard.tsx`.
 - Passwords & Secrets: `passwords/PasswordsSection.tsx`, `PasswordDialogs.tsx`
   ([Passwords & Secrets](../passwords/README.md)).
-- Lanes: `lanes/LanesSettingsPage.tsx`, `NewLaneSettingsSection.tsx`,
-  `BranchVarsEditor.tsx` (Branch names → Custom: one row per custom
+- Lanes & pull requests: `lanes/LanesPage.tsx`, `LaneBranches.tsx` (the lanes
+  as branches), `LaneList.tsx`, `NewLaneSettingsSection.tsx`,
+  `BranchVarsEditor.tsx` (Branch names -> Custom: one row per custom
   `{variable}` with its source, and "If a variable is missing"),
   `LaneTemplatesSection.tsx`.
-- Deleted & Archived: `RecentlyDeletedSection.tsx`, `ArchiveSection.tsx`,
+- Deleted & Archived: `lanes/DeletedArchivedPage.tsx`, `RecentlyDeletedSection.tsx`, `ArchiveSection.tsx`,
   `EveryCopyList.tsx`, `state/everyCopyRead.ts`.
-- Disk space: `health/`, `storage/`, `SessionLifecycleSection.tsx`,
-  `ProjectSection.tsx` ([Storage and recovery](../storage-and-recovery/README.md)).
-- Notifications: `NotificationsSection.tsx`, `ActivitySettingsControls.tsx`,
-  `AiFeaturesSection.tsx` (scheduled-work pause and list).
+- Disk space: `storage/DiskSpacePage.tsx` (this project, all projects, the
+  whole computer), `SpaceFolder.tsx`, `useProjectSpace.ts`,
+  `health/HealthCleanups.tsx` ([Storage and recovery](../storage-and-recovery/README.md)).
+- Your projects: `projects/ProjectsSettingsPage.tsx`, `ImportAppsSection.tsx`;
+  This project: `location/LocationPage.tsx`, `ProjectSection.tsx`, `health/`.
+- Notifications: `notifications/NotificationsPage.tsx`, `QuietRing.tsx` (quiet
+  hours), `EventRows.tsx`, `TargetsLine.tsx`, `ActivitySettingsControls.tsx`
+  (the reads and writes).
 - Usage: `AdeUsageSection.tsx`, `BudgetCapEditor.tsx` and `usage/`
   ([usage-tracking.md](./usage-tracking.md)).
 - Connections: `SyncDevicesSection.tsx`, `app/ConnectionsPanel.tsx`
@@ -358,8 +364,9 @@ Renderer components are under `renderer/components/`.
   `githubRateLimit.ts`, `credentialReadState.ts`,
   `shared/githubOperationCredential.ts`, `shared/githubServiceHealth.ts`,
   `githubStatusPage.ts`: GitHub credentials (see [GitHub](#github)).
-- `apps/ade-cli/src/headlessLinearServices.ts`: the runtime's twin of the
-  GitHub and Linear status path.
+- `main/services/github/desktopGithubService.ts`, `desktopGithubPatStorage.ts`:
+  what the desktop supplies to the shared GitHub service. The brain supplies
+  its own in `apps/ade-cli/src/headlessLinearServices.ts`.
 - `main/services/archive/archiveService.ts`, `shared/archive.ts`: the archive
   (see [Archive](#archive)).
 - `apps/ade-cli/src/services/power/brainKeepAwakeService.ts`,
@@ -367,6 +374,9 @@ Renderer components are under `renderer/components/`.
   `shared/types/keepAwake.ts`: keep-awake.
 - `main/services/runtime/quitPrompt.ts`, `app/QuitPromptHost.tsx`,
   `shared/quitPromptModel.ts`: the quit and restart confirmation.
+- `main/services/runtime/desktopRecordings.ts`: recordings that end with the
+  desktop app. Quitting, closing a window that records and updating read it, so
+  none of them drops a recording without asking, even after "Don't ask again".
 - `main/services/updates/` and `app/AutoUpdate*.tsx`: auto-update
   ([desktop-auto-update.md](./desktop-auto-update.md)).
 - `main/services/tools/agentToolsCacheService.ts`: the desktop half of the
@@ -376,7 +386,7 @@ Renderer components are under `renderer/components/`.
 
 - `shared/types/config.ts` (config schema), `shared/types/core.ts`
   (`AutoUpdatePreferences`, `DEFAULT_AUTO_UPDATE_PREFERENCES`:
-  `automaticInstall: false`, `onlyWhenIdle: true`), `shared/types/git.ts`
+  `installTiming: "when-idle"`), `shared/types/git.ts`
   (`GitHubStatus`), `shared/types/providerInstances.ts`,
   `shared/types/apiCredentials.ts`, `shared/types/projectSecrets.ts`.
 - `shared/ipc.ts` and `preload/preload.ts`: `ade.onboarding.*`,
@@ -397,10 +407,9 @@ Renderer components are under `renderer/components/`.
   (everything or one repository). A value holding a path, a port or a hardware
   fact is machine scope; everything else is account scope. `SettingScope` is
   the four combinations.
-- **No trust gate, no committed config.** `.ade/ade.yaml` is carried into
-  `local.yaml` once and deleted
-  ([configuration-schema.md](./configuration-schema.md#no-trust-gate)). Use
-  `getEffective`.
+- **No trust gate, no committed config.** No setting is read from the project
+  folder ([configuration-schema.md](./configuration-schema.md#where-the-file-is)).
+  Use `getEffective`.
 - **New `ai.*` fields need both `coerceAiConfig` and `mergeAiConfig`**
   (`projectConfigService.ts`), or they fail to load or to survive the merge.
   Array fields replace; the UI writes the whole list.
@@ -408,9 +417,11 @@ Renderer components are under `renderer/components/`.
   and some changes (the proxy port) need a restart.
 - **`freshProject`** is computed when `createOnboardingService` is built and
   never updates; a wrong value shows first-run surfaces on a used project.
-- **Two GitHub status owners.** The desktop service and
-  `apps/ade-cli/src/headlessLinearServices.ts` both build `GitHubStatus`. A
-  change to one is dead in the other build.
+- **One GitHub service, two hosts.** `githubService.ts` holds the requests, the
+  credential order and `GitHubStatus` for the desktop and the brain. It must
+  not import `electron` (`check-repo-invariants.mjs`). A difference between
+  the two apps is a field of `GithubServiceHost`. Each app still decides how
+  long it keeps a status (`createStatusReader`).
 - **A provider account is a path, not a credential.** Never add a field to the
   provider-account registry that a token would fit in.
 - **Phone-sync port 8787.** Binding always tries 8787 first; a brain on 8788
@@ -428,7 +439,7 @@ Renderer components are under `renderer/components/`.
 |---|---|---|---|
 | Machine | `~/.ade/` (`ADE_HOME` overrides; Alpha uses `~/.ade-alpha/`) | runtime (`daex serve`) | socket, `projects.json`, `provider-instances.json` and `provider-homes/`, encrypted `secrets/`, `bin/ade`, natives, logs, `keep-awake.json`, account settings and vault caches |
 | Desktop install | `<Electron userData>/ade-state.json` | desktop main | recent projects, update handoff state, automatic-install preferences, the quick prompt's switch and key |
-| Project (local) | `<project>/.ade/local.yaml` | `projectConfigService` | per-user, gitignored config |
+| Project (local) | `<DAEX home>/project-data/<key>/local.yaml` | `projectConfigService` | this computer's settings of one project, and what waits for a sign-in |
 | Project (data) | `<project>/.ade/` | various | lanes, attachments, databases, generated assets |
 | Renderer | localStorage | renderer | per-computer UI state: appearance, keybindings, terminal preferences, capture-gesture switch, suggestions |
 | Account | account settings store | account server | `account` and `account-repo` scoped settings, onboarding progress, secrets vault |
@@ -437,21 +448,25 @@ Renderer components are under `renderer/components/`.
   project move all write `projects.json`. Each write
   (`ProjectRegistry.mutate`) holds `projects.json.lock`, reads fresh and
   appends to `projects.journal.jsonl`.
-- **Only a person adds a project.** Add project in the app and `daex projects
-  add <path>` (`cli-explicit`, the same settings) are the only ways. The CLI's
+- **Adding a project takes an explicit action.** A person can import, create
+  or open one, send a Home prompt with New project selected, or run
+  `daex projects add <path>` (`cli-explicit`). The CLI's
   own lookup of the folder it runs in sends `projects.add` with
   `requireRegistered: true`; the brain answers a registered folder (a lane
   worktree folds into its project) and refuses any other with
   `project_not_registered`, registering nothing. The CLI prints how to add it
-  and never retries on an in-process brain. With `--socket` and an inherited
-  `ADE_PROJECT_ROOT` that differs from the current folder's project, the CLI
-  warns which one it uses.
+  and never retries on an in-process brain. When an inherited
+  `ADE_PROJECT_ROOT` differs from the current folder's project, a project
+  command says once on stderr which one it uses (`warnInheritedProjectRoot`).
+  Not in a folder of no project, and not for `apple` and `expo`, which work on
+  the app in the folder. With an explicit `--socket` it is refused.
 - **A stranded list comes back once.** When `~/.ade` and `~/.daex` are both
   real folders (a move that failed on Windows), the brain at start copies the
   other name's `projects.json` records this list lacks, whole, with their
-  database records, and touches no project folder
+  settings and database records, and touches no project folder
   (`importStrandedSiblingList`). `sibling-projects-imported.json` in the home
-  makes it once, so a project removed later stays removed.
+  makes it once, so a project removed later stays removed. A project whose
+  settings could not be copied waits there for the next start.
 - **One machine home.** When `~/.ade` and `~/.daex` are both real folders,
   every resolver (an explicit `ADE_HOME=~/.ade` included, and the Windows
   installer, Alpha wrapper and SSH bootstrap) uses `~/.ade` when only it holds
@@ -485,8 +500,8 @@ Renderer components are under `renderer/components/`.
    `apps/ade-cli/src/serviceManager/`: launchd, systemd, Windows startup),
    reported as `LocalRuntimeStatus.serviceInstall` / `serviceHealth`.
 4. **Put `ade` on `PATH`** via `window.ade.adeCli.installForUser()`
-   (Settings → Advanced). DAEX-launched agents always get the bundled CLI.
-5. **Register projects.** Opening one calls `ensureProject(rootPath)` →
+   (Settings -> Advanced). DAEX-launched agents always get the bundled CLI.
+5. **Register projects.** Opening one calls `ensureProject(rootPath)` ->
    `projects.add`, so every client sees it.
 
 Project open runs a cheap first pass: lanes load without per-lane status;
@@ -518,24 +533,18 @@ app state) on the computer DAEX opens on. `npm run dev:desktop -- --first-run`
 walks it as a new user
 ([local development](../../development/local-development.md#walk-first-run-setup-as-a-new-user)).
 
-1. **Welcome** card (**Get started**, **Skip setup**; skipping still leaves the
-   tour).
-2. **Sign in**, if there is no session.
-3. **Connect your agents**: every provider on a rail with its status
-   (`ai.getStatus`, works before a project opens) and the Settings sign-in
-   flows on this computer. Left out when the front tab is on another machine.
-   Status is re-read on open, after a sign-in, on focus and when the tools
-   cache finishes; never polled.
-4. **Bring your projects in**: `app.discoverOnboardingProjects` reads
-   provider histories (Claude transcripts, Codex's thread index, other
-   importers; time-boxed per provider) and maps folders to git projects. A
-   project with two or more chats in 30 days starts ticked. An **Import N
-   chats** pill (off by default) opens a per-chat picker.
-5. **Into DAEX**: chosen projects join recents and open as tabs. On first open
-   `useOnboardingChatImport` imports up to 25 chats from the last 30 days into
-   the lane each ran in, minus the excluded ones (`excludedKeys`). Setup lands
-   in the first project, not on Home.
-6. **The tour** (`onboarding/tour/`): five cards inside a project, never on
+1. **Sign in** if needed. DAEX detects local agents in the background.
+2. **Choose your projects**. `app.discoverOnboardingProjects` reads
+   provider histories and maps folders to Git projects. Suggested projects
+   start selected. Importing recent chats is optional. Continue without
+   adding a project or connecting GitHub.
+3. **Into DAEX**. First run lands on Focus Home with the first imported
+   project selected. With no projects, **New project** is selected after
+   the list loads successfully, including hidden and offline rows. The first
+   prompt can supply the name and start work without a GitHub repository.
+   On first open `useOnboardingChatImport` imports up to 25 chats from the
+   last 30 days into the lane each ran in, minus excluded chats.
+4. **The tour** (`onboarding/tour/`): five cards inside a project, never on
    Home: where work runs (with DAEX Cloud, or the one step that unlocks it),
    the first chat, the chats list, the tools, and what DAEX gives for free with
    a ring on the DAEX Tips button. With no chats, step 2 is **Send your first
@@ -548,11 +557,34 @@ walks it as a new user
    no timer), so the "Tour paused" pill goes and the later tiers stop waiting.
    The account record carries that skip, so no copy brings the tour back.
 
-DAEX Web shows only the welcome card, to an account that has not started
-onboarding anywhere (`webWelcomeDue` in `FirstRunSteps.tsx`).
+DAEX Web opens Focus Home directly. `webOnboardingDue` in
+`FirstRunSteps.tsx` starts guided help in the background for eligible new
+accounts. Replaying setup on Web shows the welcome card.
 
 CTO first run is the model picker: a project with no stored CTO model opens on
-`CtoWelcome` ([CTO › Welcome](../cto/README.md#welcome)).
+`CtoWelcome` ([CTO > Welcome](../cto/README.md#welcome)).
+
+### Add project
+
+- **New project** opens first. **Publish to GitHub** starts on when connected
+  and off with a **Connect GitHub** link otherwise. Check the owner, name
+  and visibility (private by default). With publishing off, a signed-in user
+  gets [private Git storage](../ade-cloud/README.md#private-project-storage).
+  Desktop also offers **Keep only on this computer**, locked on while signed
+  out. If storage setup fails, Desktop can still create the local folder.
+- **Open project** offers **From GitHub** (browse or paste a URL) and
+  **Open local folder** (pick an online computer if several are available).
+  A folder without an origin stays on its computer and is not on the account
+  (`daex projects add --account` says so). Open DAEX there or
+  [publish to GitHub](#github) to clone it elsewhere.
+
+Adding a project no longer asks which computers should get copies. When
+another computer needs one, `projects.planCopy` looks for a registered or
+matching checkout and asks which to use if several match. Otherwise
+`projects.ensureCopy` clones into an available folder. The destination
+computer owns the plan and job. Change its **Default projects folder**
+(initially `~/Projects`) in machine settings. This affects future projects
+and downloads and leaves existing folders in place.
 
 ### What's new pages
 
@@ -594,7 +626,7 @@ stepped transforms only and stop while the window is behind others.
   minute. A terminal an agent works in stays focused for hours, so focus alone
   does not hold it.
 - A self-opening showing waits for its first page's code to load, so the window
-  never opens empty. Help › What's new shows every page at once.
+  never opens empty. Help > What's new shows every page at once.
 - **iPhone**: `apps/ios/ADE/App/WhatsNew.swift` has its own few pages, for what
   matters on a phone.
 
@@ -618,7 +650,7 @@ spend the unasked budget. To reshow it, change `LAST_UPDATED`
 
 ### DAEX Tips
 
-Help › DAEX Tips, the palette, the Home widget or the tour's last card open a
+Help > DAEX Tips, the palette, the Home widget or the tour's last card open a
 tile wall of features (`renderer/onboarding/adeTips.ts`). **Try it** navigates
 and rings the control with the spotlight; it makes no machine call. With no
 project open, a project page goes Home first and points at the projects; a
@@ -774,12 +806,35 @@ check" row; a project row can be ignored per folder
 **Other machines** are reached from Your computers or from a provider's accounts. A
 machine's page reads and writes through its pin; a row only that machine can
 change shows its value and "Change on that machine". GitHub and Linear calls
-carry the page's pin; browser steps open on this computer, and Linear browser
-sign-in is not offered for another machine (its callback cannot reach it).
+carry the page's pin and browser steps open on this computer. The desktop app
+forwards Linear's sign-in callback to that machine
+([linear-integration](../linear-integration/README.md#gotchas)).
 
 **Project pages** read from the project's machine. Deleted & Archived reads
 every online copy at once (not an asleep DAEX Cloud computer) and acts on each
 row's own pin. A machine change clears the previous machine's data first.
+
+#### Project pages with no copy online
+
+DAEX Cloud is not a copy (`ProjectCopyScope.tsx`). One notice names the project's
+computers and offers Connect or Add a copy (`ProjectComputersNotice.tsx`); what
+the account holds stays, on a DAEX Cloud pin (`useAccountProjectPage`):
+
+- **This project** keeps the name and the copies list.
+- **Lanes & pull requests** keeps where new lanes start (branches from GitHub),
+  branch names, the template that new lanes get and the pull request rows
+  (`LanesAccountPage`). This computer reads and saves them in the account settings
+  store, with the rules of a computer that has the project
+  (`main/services/account/accountProjectSettings.ts`). The account does not know
+  the main checkout's branch (`primaryBranch: ""`; null is a checkout on no
+  branch). A template can hold keys that one computer has, so it can be picked
+  there, not edited. The lane list and the settled-chat switches are on a computer.
+- **Integrations** uses the signed-in account
+  ([linear-integration](../linear-integration/README.md#connect-and-disconnect));
+  GitHub shows this computer's own sign-in over the machine route. With copies
+  online it uses this computer's copy first, not a saved pick.
+- **Disk space** and, on DAEX Web, Lanes & pull requests show only the notice. The
+  web's Linear and Jira pages show the status and dim the changes.
 
 ### Settings with no project
 
@@ -810,9 +865,9 @@ An agent changes a setting by name, from a DAEX chat, a terminal or DAEX MCP:
   `USER_SETTING_WRITES` (`adeActions/actionPolicy.ts`), and
   `ownerOnlyProjectConfigChange` for an agent `project_config.save` outside
   `AGENT_EDITABLE_PROJECT_CONFIG_KEYS`. An agent can still hand-edit
-  `.ade/local.yaml` (a known gap).
+  `local.yaml` (a known gap).
 - **Not here on purpose:** sign-ins, keys, plans and billing, DAEX MCP access,
-  the DAEX Cloud agent limits, and what agents may do in the DAEX browser.
+  what agents may always start on DAEX Cloud, and what agents may do in the DAEX browser.
 - `shared/settingsAgentAccess.ts` says what each setting's chip shows.
 
 ### Account settings sync
@@ -826,9 +881,41 @@ An agent changes a setting by name, from a DAEX chat, a terminal or DAEX MCP:
   survive sign-out. A sync pulls every page before ready. **One refused item
   never blocks the queue**: refused items park with a reason and retry hourly.
   **Older writes lose**: the Worker refuses a write older than the stored row.
-  `health()` shows in Settings › DAEX MCP.
+  `health()` shows in Settings > DAEX MCP.
 - **Vault cache** (`accountVaultStore.ts`): encrypted, purged on sign-out or
   account switch, never reaches the renderer settings bridge.
+
+### Streamer mode
+
+Before recording or sharing your screen, open **Settings -> Appearance -> Screen
+sharing**. Turn on **Streamer mode** and check the example. The change takes
+effect in that window immediately. Check each window you plan to share
+after turning it on. Switch it off there to restore the usual view.
+
+- On desktop and the web, the switch hides DAEX account details, pairing
+  and sign-in codes, and QR images. It also masks common email addresses and
+  home folder names in rendered text, including a Windows path like
+  `C:\Users\Sam\project`. It leaves the rest of the project path visible.
+- On iPhone, the same switch covers the account, provider, pairing and home
+  folder fields in the app. Each provider account gets a label on this
+  phone that stays the same when another account joins or leaves. Check
+  the account with the switch off if you need its identity.
+  The phone does not scan messages or file contents.
+- If an email address is the only way to identify a recipient, stop sharing
+  your screen and switch off Streamer mode before granting access,
+  changing permissions or moving a chat to that person. You can still
+  deny requests, stop sharing a lane or invite a visible GitHub handle
+  with `@username`.
+- Each installation or browser profile remembers its own choice. The switch
+  defaults to off and stays out of shared appearance settings. A window
+  connected to another machine follows the setting on the device showing it.
+  If the browser cannot save the setting, Appearance warns you that only
+  the current window has the change until you reload.
+
+This is a visual aid. Check chats, editors, terminal output, shared links,
+notifications and other windows before sharing. Copy actions still copy the
+original data. Copied and saved share images can still contain your name,
+even when the preview is hidden. Screen sharing does not start automatically.
 
 ### Themes and backgrounds
 
@@ -857,8 +944,20 @@ radiogroup. The selected machine's brain stores it in
 - **A wake lock stops idle sleep only.** No code or copy may imply it survives
   a closed lid. Only `pmset -a disablesleep` does; it is root-only, so the
   level asks for a password and warns that it stays on.
-- **The lock follows the work.** A 5-second brain poll counts active agent
-  turns and running agent CLI sessions. A failed read releases the lock.
+- **The lock follows active work, not open cards.** A 5-second brain poll
+  counts non-stale actively executing agent turns (`hasKeepAwakeWorkloads()`,
+  reusing `listBusyFacts()`'s `!waitingOnPerson` check so chats paused waiting
+  for a human to approve a tool or answer a question release the OS wake lock)
+  and running agent CLI sessions. A run of failed reads releases the lock.
+- **Battery guard (default OFF).** `allowOnBattery` defaults to `false`. The
+  brain's keep-awake service watches `sharedMachinePowerMonitor` (macOS
+  `pmset -g batt`, Windows WMI/CIM, Linux `/sys/class/power_supply`; desktops
+  and battery-less hosts default to AC/allowed): when on battery with
+  `allowOnBattery` off, it pauses the OS sleep assertion and resumes
+  automatically if plugged back into AC while agents are still working.
+  `KeepAwakeSnapshot` reports live status (`holdingLock`, `holdingSince`,
+  `pausedForBattery`, `holdingSummary`, `onBattery`), surfaced in
+  `KeepAwakeSection.tsx` alongside the **Allow on battery** switch.
 - **The OS idle timer.** The section reads it (`pmset -g custom`, `powercfg`)
   and offers a fix when a non-zero timer would stop agents.
 - **Routing.** A pinned machine uses the `keep_awake` action; this computer
@@ -866,12 +965,12 @@ radiogroup. The selected machine's brain stores it in
   desktop; a remote Mac is sent to its own Settings. Hosted web shows the inert
   snapshot.
 - When the machine sleeps anyway, see
-  [chat → When the host machine sleeps](../chat/README.md#when-the-host-machine-sleeps).
+  [chat -> When the host machine sleeps](../chat/README.md#when-the-host-machine-sleeps).
 
 ### Capturing a window with a key gesture
 
-**Keyboard → Capture with a key gesture** (`CaptureGestureSection.tsx`) arms
-the global chord (both ⌘ on macOS, both Ctrl on Windows); see
+**Keyboard -> Capture with a key gesture** (`CaptureGestureSection.tsx`) arms
+the global chord (both Cmd on macOS, both Ctrl on Windows); see
 [Capture gesture](../capture-gesture/README.md).
 
 - Machine scope, hidden on the web, stored in localStorage
@@ -906,14 +1005,88 @@ whole page. With several (`ProvidersPlace`, `SettingsMachineScope.tsx`):
 | URL | Shows |
 | --- | --- |
 | `?tab=agents` | Each provider once: how many accounts, and the computers it is signed in on |
-| `?tab=agents&provider=X` | Every account of that provider, with its computers and usage. Add, switches, models and API keys are This computer's |
-| `?tab=agents&provider=X&machine=Y` | The full page for one computer, as part of Machines: only that computer's accounts, plus version, troubleshooting, plugins, compaction and context window |
-| `?tab=agents&machine=ade-cloud` | What DAEX Cloud signs in with |
+| `?tab=agents&provider=X` | The provider's page: the banner, the Accounts box for every computer, then **Details on [computer]** |
+| `?tab=agents&provider=X&on=Y` | The same page with the Details of computer `Y` (a machine id) |
+| `?tab=agents&machine=Y` | One computer's AI tools list (Machines); a tile opens `provider=X&on=Y&from=tools` |
+| `?tab=agents&machine=ade-cloud` | What DAEX Cloud signs in with; `&provider=X` is DAEX Cloud's page of that provider |
 
-A machine id this window does not know opens the page for every computer. Each
-reachable computer is asked when the list or a provider page opens (never a
-timer, never a cloud computer); the last answers stay in memory and show at once
-the next time (`useComputerSignIns.ts`).
+A provider's page (`ProviderDetailPage.tsx`) has three parts, top to bottom:
+
+1. **The banner** (`ProviderHero.tsx`). With several computers its chip says
+   where the provider is signed in ("Signed in on 3 of 4 computers", DAEX Cloud
+   not counted). Its panel is the account's 30-day usage; a provider whose
+   tool keeps no history DAEX reads (Antigravity, Kimi, Devin, Muse) shows this
+   computer's turns from the turn ledger instead, labelled **This computer**.
+   "No chats ran" shows only when both are empty.
+2. **The Accounts box**, the one place logins are managed. Each account once,
+   with the computers it is on; its dropdown checklist puts it on a computer (for a
+   one-login provider, that switches the computer to it) or signs it out there
+   ("Signs in when it's back online" for an offline one). Antigravity's login
+   kept in the OS Keychain, Credential Manager or keyring (which DAEX never
+   reads on its own) is named by agy itself: the status read runs DAEX's pinned
+   `agy login --status` ("Signed in as person@gmail.com (Google OAuth).", about
+   0.2 s, cached per keyring item and sign-in, at most 10 min; no prompt; a
+   Linux keyring's lock is checked again just before agy starts), so
+   the row is the account. A status read waits for agy at most 3 s, and not at
+   all after agy gave no answer for that login; a later answer makes this
+   computer's open pages read again, and an answer about a login a sign-in or
+   sign-out here replaced is dropped (`antigravityStatusEmail.ts`). Such a
+   computer shares the account's row, so unchecking it, or "Sign out
+   everywhere", also signs out its own login there; only that computer does it,
+   never relayed through another. A computer that is off can't be read, so
+   one there stays: the dialog and the result name the computers that are off. On This computer, with no copy in the DAEX account,
+   the row has **Use on other computers**: the one click that reads the item
+   (the row says "macOS asks you to allow it first") and saves it to the
+   account. When agy can't name it (no pinned agy yet, an older DAEX there) the
+   row reads "Signed in, account unknown" and the button is **Show account**.
+   The button is only ever on This computer's row, so a prompt is on the screen
+   in front of the person, and every read that can prompt (this button, "Copy
+   again", DAEX Cloud's Copy, unchecking This computer on a Keychain copy)
+   first asks **Are you at this Mac?** (`keychainPrompt.ts`; a Linux keyring:
+   "this computer"; Credential Manager never prompts, so no dialog). Seeing the
+   account never needs it. "Sign out everywhere", the "last computer with this
+   account" confirm and the browser login import say it in their own dialog.
+   Under the rows, a shaded group lists the computers with no account, one row
+   per reason ("Not signed in", "Offline") with the computers as chips.
+   **Add account** asks which computer the sign-in
+   runs on (each with its online dot and what it uses now; offline ones can't
+   be picked):
+   - Claude and Codex: their sign-in sheet on that computer. The account cards
+     with usage stay as they are.
+   - Grok, Devin, Muse, Copilot, Droid, Kimi: DAEX's CLI sign-in sheet there
+     (`switchAccount` when it is signed in with another account).
+   - OpenCode and Pi (one sign-in per model provider): that computer's Details,
+     where their list is.
+   - The rest (Antigravity, Cursor, Qwen): a drawer under the box's header runs
+     the provider's own sign-in on that computer (`part="signin"`), at its form
+     even when signed in (`FreshSignInContext`). Gemini Enterprise is disabled
+     on another computer: Antigravity opens its browser there.
+   With one computer, the button signs in here, and the header has **Sign out**.
+3. **Details on [computer]**: version, models, troubleshooting, the
+   provider's settings, compaction, API keys and the starting context, about
+   one of the person's own computers (never DAEX Cloud; its page is
+   `machine=ade-cloud&provider=X`, opened from its chip). For Claude and Codex
+   it starts with that computer's account choice: **New chats use**, **Smart
+   balance**, **Auto-start 5-hour windows** (`ComputerAccountSettings.tsx`).
+   This computer's Details use the page's scope; another computer's run under
+   that computer's scope (`ProviderOnComputer`, `MachineRouted`, its pin,
+   `part="details"`), so nothing they do lands on This computer; an offline one
+   says what it had when last seen. A sign-in or Remove login the page runs on
+   that computer makes them read its status and accounts again
+   (`detailsRevision`, `announceProviderAccounts`). With one computer the header is just
+   **Details**.
+
+Picking a computer changes only `on=` (replace navigation): nothing is asked
+again, and only the picked computer's Details load. A chip in an account's list
+shows that computer's Details. **Back** returns to what opened the page:
+`from=tools` to that computer's AI tools, `from=machine` to its Machines page,
+else the Providers list (DAEX Cloud's page of a provider goes back to the
+provider's page with `from=provider`, else to DAEX Cloud's list). An older link
+`provider=X&machine=Y` is rewritten to `provider=X&on=Y` before it renders. A
+machine id this window does not know shows This computer. Each reachable
+computer is asked once when the list or a provider page opens (never a timer,
+never a cloud computer); the last answers stay in memory and show at once the
+next time (`useComputerSignIns.ts`).
 
 A forced status read after a setup, key or sign-in re-reads only that
 provider's model list on that machine (`refreshRuntimeCatalogsForMachine`).
@@ -921,12 +1094,18 @@ For the ACP providers the page-open diagnostics read
 (`ai.acpProviderDiagnostics`) never wakes a sleeping cloud computer; **Run
 doctor** does.
 
+**Copy diagnostics**, the doctor's output and the copied details of a failed
+sign-in go through `scrubSupportText` (`shared/supportText.ts`): no secrets,
+email addresses or home folder, while the rest of a path stays (`~/.grok`).
+
 - **Sign-in** happens in-app on the owning machine: Claude and Codex through the
   account sheet, Cursor and Antigravity through their browser sign-ins, Grok,
   Devin, Muse, Copilot, Droid and Kimi through `agentCliLoginRunner.ts`, Pi in
   `PiProvidersPanel.tsx` (DAEX stores nothing typed into a Pi prompt), OpenCode
   subscriptions in `OAuthConnectModal.tsx` (settles on
-  `onOpencodeOAuthStatus`, no polling). On DAEX Cloud, Qwen Code signs in with
+  `onOpencodeOAuthStatus`, no polling; for another machine this computer
+  [takes the browser's way back](../remote-runtime/README.md#provider-sign-ins-on-another-machine)).
+  On DAEX Cloud, Qwen Code signs in with
   a DashScope key (`shared/cloudSignIns.ts`). A Qwen subscription (Qwen
   Account with Subscription, Plus or Pro) signs in only in Qwen's own `/auth`
   menu, so **Sign in with a Qwen subscription** (`bodies/QwenBody.tsx`) opens
@@ -993,7 +1172,7 @@ providers have one identity per machine.
   (`<provider>-<n>`, what `--instance` takes).
 - **Action domain `provider_instances`** (`list`, `create`, `remove`,
   `setDefault`, `getSettings`, `setSettings`, `loginStart`, `signOut`,
-  `removeOwnLogin`, `restoreOwnLogin`, `refresh`, …), agent tier, no CTO gate. Also `daex providers accounts
+  `removeOwnLogin`, `restoreOwnLogin`, `refresh`, ...), agent tier, no CTO gate. Also `daex providers accounts
   list|add|remove|default`.
 - **Removing** signs the account out first and forgets it; its folder stays.
   The machine's own login and the current default refuse removal.
@@ -1002,7 +1181,7 @@ providers have one identity per machine.
   room relative to its reset, gated on five-hour room
   (`main/services/usage/accountBalance.ts`). A running chat stays on its
   account; at a usage limit it moves.
-- **Per-account settings** (⋯ menu): auto-compact override, Claude's subagent
+- **Per-account settings** (... menu): auto-compact override, Claude's subagent
   and main prompt cache TTL (`claudeAccountPromptCacheEnv` sets
   `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL` / `CLAUDE_CODE_PROMPT_CACHE_TTL`; not
   added when the env already sets one or on a preset/stored credential), and
@@ -1012,7 +1191,7 @@ providers have one identity per machine.
   show `Copy`, add no quota and are skipped by balance.
 - **Replaced login**: when a home's email changes, the card says the old email
   is signed out here and offers **Sign it back in** or **Dismiss**.
-- **Remove login** (⋯ menu of a computer's own login, and of a card for an
+- **Remove login** (... menu of a computer's own login, and of a card for an
   account only on other computers; on iPhone, the account's menu, swipe and
   page): for someone else's login on a shared computer. On each computer the
   person checks (one computer: a plain confirm),
@@ -1105,8 +1284,9 @@ to the next chat or terminal started there.
 
 ## GitHub
 
-- **Credential order** (`shared/githubOperationCredential.ts`): env > app > gh
-  > pat > account_app > account_gh for reads; writes skip `app` (read-only).
+- **Credential order** (`shared/githubOperationCredential.ts`). Reads try
+  `environment`, `app`, `gh`, `pat`, `account_app`, then `account_gh`.
+  Legacy `app` supports reads and issue edits only.
 - **Fallback**: 401/403/429 and permission errors move to the next source.
   Invalid or denied credentials cool down five minutes; rate limits honour
   GitHub's reset. An exhausted user quota pauses every credential of that
@@ -1116,24 +1296,29 @@ to the next chat or terminal started there.
   (cached 60 s); a corroborated incident turns the card neutral and never
   blames the user. See
   [pull requests](../pull-requests/README.md#telling-a-github-outage-apart-from-a-broken-credential).
-- **Publishing** routes with `resolveGithubCreateRepositoryRoute`
-  (`shared/githubApiPath.ts`) and refuses a repository whose owner is not the
-  requested one before `git remote add`.
+- **Publish to GitHub** defaults to private. One-click creation through the
+  account GitHub App needs `repository_creation: write` or
+  `administration: write` on the target owner. Approve the permission on
+  GitHub or use an authorized `gh` login or personal access token (PAT).
+  `resolveGithubCreateRepositoryRoute` selects the user or organization
+  endpoint. DAEX checks the returned owner. For a DAEX-hosted repository
+  it copies and verifies local branches and tags, excluding hidden saves. For a
+  tab on another computer's copy, that computer does it. With no computer that
+  has a copy online, and always on DAEX Web, the account server publishes a
+  DAEX-hosted project (`POST /account/projects/<id>/publish-direct`), privately
+  only: a public publish reads the full history for secrets on a computer. Web
+  and desktop share its rules (`shared/accountProjectPublish.ts`): a publish
+  whose answer was lost is looked up before another is sent, and a change of
+  account stops it. On the desktop the call runs in main
+  (`project.accountPublish`), which keeps the token.
 - **How GitHub connects** is an account setting: **GitHub CLI only** uses
   `gh auth login`; **App, token or CLI** restores every choice.
-- **Sign-in puts GitHub first** (`ClerkSignInPanel.tsx`, iOS
-  `AccountSignInView.swift`) with a quiet "Recommended" tag: a GitHub sign-in
-  turns on the free credits with no second step. **Choose your projects**
-  (`FirstRunGithubStrip.tsx`) sits at the top of the card in three states:
-  no GitHub access (Connect GitHub primary CTA plus inline `Use gh CLI` /
-  `Paste a token` links), local `gh` CLI / token only (Connect GitHub primary
-  CTA for DAEX Cloud with the redundant `gh`/token links hidden), and connected
-  (compact green connected badge). While Connect GitHub waits on Desktop, the
-  row renders inline **Cancel** and **Already installed? Sign in instead**
-  controls inside the gate itself. Clicking **Open from GitHub** while no
-  GitHub access exists pulses and highlights the top Connect GitHub row. The
-  screen shows no other device rows. Connect GitHub opens the account server's
-  Install & Authorize flow (`connectMode`, [account directory](../../../apps/account-directory/README.md#github-app-sign-in)).
+- **GitHub is optional during setup.** Continue or open projects without it.
+  `FirstRunGithubStrip.tsx` is one optional line under the local folders. **Open from
+  GitHub** opens Add project even when disconnected. A public URL can work
+  without a login. **Connect GitHub** opens the account server's
+  [Install & Authorize flow](../../../apps/account-directory/README.md#github-app-sign-in).
+  Free access can still require [verification](../ade-cloud/README.md#free-access-without-github).
 - **The DAEX GitHub App** (`github/GitHubAppInstallPanel.tsx`,
   `app/IntegrationBanners.tsx`, `renderer/lib/githubIntegrationStatus.ts`) has
   two axes: the account token (`valid` / `blocked` / `needs_reauth` /
@@ -1186,7 +1371,7 @@ destroys good sessions.
 
 | State | What happened | What the surface says |
 | --- | --- | --- |
-| `active` | Signed in. | — |
+| `active` | Signed in. | - |
 | `signed_out` | No session on this machine. | Offer sign-in. |
 | `expired` | The issuer definitively rejected the grant. | Say it expired; offer sign-in. |
 | `unreadable` | The credential store could not be read this time. | Say nothing changed; offer repair; demote sign-in to "Sign in anyway". |
@@ -1216,14 +1401,18 @@ destroys good sessions.
 - **Rotation is crash-safe.** `accountSessionRotationJournal.ts` records an
   exchange start; a surviving entry means the token may be consumed, so the
   next `invalid_grant` is not definitive. `tryBegin` compare-and-swaps it, so a
-  live peer is waited out, never raced.
+  live peer is waited out, never raced. A refresh does not start while another
+  process holds the credential file, and the new sign-in goes to
+  `accountUnsavedSession.ts` until the credential file has it.
+- **A sign-in is done only when it is saved.** `persistSession` reads the
+  record back and throws otherwise; `daex login` then exits 1.
 - **Every mutation logs** one `account.session_mutation` line (action, reason,
   source, a truncated hash of the token).
 
 ## Archive
 
 Archiving **hides** a lane, chat or shell; DAEX never deletes an archived item
-by itself. Settings → Deleted & Archived, `daex archive` and a weekly desktop
+by itself. Settings -> Deleted & Archived, `daex archive` and a weekly desktop
 banner read `archive.list` / `archive.summary`.
 
 - **Delete is the person's alone**: `archive.delete` is `ADE_ACTION_USER_ONLY`,
@@ -1238,7 +1427,10 @@ banner read `archive.list` / `archive.summary`.
 
 ## Removing a project
 
-**Remove project…** removes the entry from the tab's machine, or with **Remove
+Removing a checkout and deleting a [private repository](../ade-cloud/README.md#private-project-storage)
+are separate operations.
+
+**Remove project...** removes the entry from the tab's machine, or with **Remove
 from all my machines** from every copy. Folders stay by default. With **Also
 delete the folders**, each machine reports its copy (`projects.inspectRemoval`):
 copies with unpushed work need ticking by name, running copies cannot be

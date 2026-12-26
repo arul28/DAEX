@@ -329,7 +329,7 @@ func makeWorkChatEvent(from event: AgentChatEvent) -> WorkChatEvent {
         recommended: opt.recommended ?? false,
         preview: opt.preview,
         previewFormat: opt.previewFormat
-      )
+      ).readingPickMark()
     }
     return .structuredQuestion(question: question, options: mapped, itemId: itemId, turnId: turnId)
   case .approvalRequest(let itemId, _, _, let description, let turnId, let detail):
@@ -655,7 +655,8 @@ func makeWorkChatEvent(from event: AgentChatEvent) -> WorkChatEvent {
     let recoveryCount,
     let supportedActions,
     let automaticRecoveryAttempted,
-    let sourceSessionId
+    let sourceSessionId,
+    let providerRetryCause
   ):
     return .codexTurnStalled(
       message: message,
@@ -670,23 +671,25 @@ func makeWorkChatEvent(from event: AgentChatEvent) -> WorkChatEvent {
         automaticRecoveryAttempted: automaticRecoveryAttempted,
         provider: provider,
         recoveryCount: recoveryCount,
-        providerNeutral: true
+        providerNeutral: true,
+        providerRetryCause: providerRetryCause
       )
     )
   case .turnResumable(let provider, let turnId, let reason, let supportedActions, let at):
     return workTurnResumableEvent(provider: provider, turnId: turnId, reason: reason, supportedActions: supportedActions, at: at)
-  case .codexTurnRecovery(let turnId, let action, let state, let message, let automatic, let at):
+  case .codexTurnRecovery(let turnId, let action, let state, let message, let automatic, let at, let sourceSessionId):
     return .codexTurnRecovery(
       message: message,
       receipt: WorkCodexRecoveryReceipt(
         action: action,
         state: state,
         automatic: automatic,
-        at: at
+        at: at,
+        sourceSessionId: sourceSessionId
       ),
       turnId: turnId
     )
-  case .turnRecovery(let provider, let turnId, let action, let state, let message, let automatic, let at, let recoveryCount):
+  case .turnRecovery(let provider, let turnId, let action, let state, let message, let automatic, let at, let recoveryCount, let sourceSessionId):
     return .codexTurnRecovery(
       message: message,
       receipt: WorkCodexRecoveryReceipt(
@@ -696,7 +699,8 @@ func makeWorkChatEvent(from event: AgentChatEvent) -> WorkChatEvent {
         at: at,
         provider: provider,
         recoveryCount: recoveryCount,
-        providerNeutral: true
+        providerNeutral: true,
+        sourceSessionId: sourceSessionId
       ),
       turnId: turnId
     )
@@ -841,10 +845,18 @@ func makeWorkAdeCardModel(from payload: AgentChatAdeCardPayload) -> WorkAdeCardM
     turnId: payload.turnId
   )
   model.toolHold = WorkToolHoldFacts(payload.toolHold)
+  if variant == WorkDevicePickFacts.variant { model.devicePick = WorkDevicePickFacts(payload.devicePick) }
   if variant == WorkApplePhoneLink.variant, let link = payload.phoneLink {
-    model.phoneLink = WorkApplePhoneLink(kind: link.kind, url: link.url, laneId: link.laneId, expiresAt: link.expiresAt, machineDeviceId: link.machineDeviceId)
+    model.phoneLink = WorkApplePhoneLink(
+      kind: link.kind,
+      url: link.url,
+      laneId: link.laneId,
+      expiresAt: link.expiresAt,
+      machineDeviceId: link.machineDeviceId,
+      version: link.version
+    )
   }
-  return model
+  return workSanitizeCloudDiskCardForPhone(model)
 }
 
 private func makeWorkAdeCardNavTarget(from target: AgentChatAdeCardNavTarget?) -> WorkAdeCardNavTarget? {
@@ -942,10 +954,15 @@ func workLegacyRecoveryAction(_ action: String) -> String? {
   }
 }
 
+/// The host stopped the turn because it could not read the project's drive in
+/// time. Known by `errorInfo.code` only: a model has no part in it, so its card
+/// offers Retry and no other model.
+let workStorageReadFailedCategory = "storage_read_failed"
+
 private func workStructuredErrorCategory(from errorInfo: RemoteJSONValue?) -> String? {
-  guard case .object(let fields)? = errorInfo,
-        case .string(let rawCategory)? = fields["category"]
-  else { return nil }
+  guard case .object(let fields)? = errorInfo else { return nil }
+  if case .string(workStorageReadFailedCategory)? = fields["code"] { return workStorageReadFailedCategory }
+  guard case .string(let rawCategory)? = fields["category"] else { return nil }
 
   let category = rawCategory.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
   switch category {
@@ -1001,8 +1018,7 @@ struct WorkPresentedChatFailure {
 }
 
 /// Default recovery line when the host sent no specific next action. Left empty
-/// because `WorkTurnErrorBlockView` renders direct `Retry` and `Switch model`
-/// pill buttons instead of dead bullet copy.
+/// because `WorkTurnErrorBlockView` renders `Retry` and `Switch model` itself.
 private let workFailureDefaultNextAction = ""
 
 /// The technical fold never repeats the body, and never renders blank.
@@ -1020,24 +1036,35 @@ func workPresentedChatFailure(
 ) -> WorkPresentedChatFailure {
   let category = workStructuredErrorCategory(from: errorInfo)
     ?? workErrorCategory(message: message, detail: detail)
+  let isDiskFull: Bool = {
+    guard case .object(let fields)? = errorInfo,
+          case .string(let code)? = fields["code"] else { return false }
+    return code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "disk_full"
+  }()
+  let diskFullFallbackBody = "This computer is almost out of storage, so \(Brand.name) didn't start this turn."
   if case .object(let fields)? = errorInfo,
      case .object(let presentation)? = fields["presentation"],
      case .string(let title)? = presentation["title"],
      case .string(let body)? = presentation["body"] {
     let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-    let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
+    let rawBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmedBody = isDiskFull
+      ? (cloudPhoneWords(rawBody) ?? diskFullFallbackBody)
+      : rawBody
     if !trimmedTitle.isEmpty, !trimmedBody.isEmpty {
       var next: String?
       if case .string(let action)? = presentation["nextAction"] {
         let trimmedAction = action.trimmingCharacters(in: .whitespacesAndNewlines)
-        next = trimmedAction.isEmpty ? nil : trimmedAction
+        let phoneAction = isDiskFull ? cloudPhoneWords(trimmedAction) : trimmedAction
+        next = phoneAction?.isEmpty == false ? phoneAction : nil
       }
-      let technical: String?
+      let rawTechnical: String?
       if case .string(let detailText)? = presentation["technicalDetail"] {
-        technical = detailText
+        rawTechnical = detailText
       } else {
-        technical = detail
+        rawTechnical = detail
       }
+      let technical = isDiskFull ? rawTechnical.flatMap { cloudPhoneWords($0) } : rawTechnical
       return WorkPresentedChatFailure(
         title: trimmedTitle,
         body: trimmedBody,
@@ -1048,17 +1075,19 @@ func workPresentedChatFailure(
     }
   }
   let style = errorPresentation(for: category)
-  let body = message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  let rawBody = message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     ? workUnfinishedTurnBody(provider: workErrorInfoProvider(errorInfo))
     : message
+  let body = isDiskFull ? (cloudPhoneWords(rawBody) ?? diskFullFallbackBody) : rawBody
   // An older host sends `errorInfo` with no presentation and no `detail`. Its
   // provider codes stay recoverable in the technical fold — never in the body.
-  let legacyDetail: String?
+  let rawLegacyDetail: String?
   if let detail, !detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-    legacyDetail = detail
+    rawLegacyDetail = detail
   } else {
-    legacyDetail = prettyPrintedRemoteJSONValue(errorInfo)
+    rawLegacyDetail = prettyPrintedRemoteJSONValue(errorInfo)
   }
+  let legacyDetail = isDiskFull ? rawLegacyDetail.flatMap { cloudPhoneWords($0) } : rawLegacyDetail
   return WorkPresentedChatFailure(
     title: style.title,
     body: body,

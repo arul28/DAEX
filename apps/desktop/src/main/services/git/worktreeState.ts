@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { runGit } from "./git";
 import { isWithinDir } from "../shared/utils";
-import { adeScaffoldFileContents } from "../../../shared/adeLayout";
+import { adeScaffoldFileContents, withoutAdeRootIgnoreRules } from "../../../shared/adeLayout";
 import { markExpected } from "../../../shared/expectedError";
 import { BRAND } from "../../../shared/brand";
 import { ADE_DIR_NAME_PATTERN, ADE_DIR_NAMES, LEGACY_ADE_DIR_NAME, lstatOrNull } from "../../../shared/adeDirNames";
@@ -57,7 +57,7 @@ function legacyFolderIsLink(checkoutPath: string): boolean {
 }
 
 /** Whether a file is exactly what DAEX writes under its data folder (path and content). */
-async function isAdeScaffoldFile(checkoutPath: string, relativeToCheckout: string): Promise<boolean> {
+export async function isAdeScaffoldFile(checkoutPath: string, relativeToCheckout: string): Promise<boolean> {
   const underAde = relativeToCheckout.replace(new RegExp(String.raw`^${ADE_DIR_NAME_PATTERN}/`), "");
   const expected = adeScaffoldFileContents().get(underAde);
   if (expected === undefined) return false;
@@ -69,18 +69,65 @@ async function isAdeScaffoldFile(checkoutPath: string, relativeToCheckout: strin
   }
 }
 
+/** A tracked file older builds deleted when they opened a project: the retired `ade.yaml` and `README.txt`, Finder's file, and a deleted CTO's folder. */
+const OLD_BUILD_DELETE_LINE = new RegExp(String.raw`^ D "?(${ADE_DIR_NAME_PATTERN})/(?:ade\.yaml|README\.txt|\.DS_Store|(cto)/.+?)"?$`);
+/** The tracked `.gitignore` older builds rewrote at that same open. */
+const OLD_BUILD_REWRITE_LINE = new RegExp(String.raw`^ M (${ADE_DIR_NAME_PATTERN}/\.gitignore)$`);
+/** The root `.gitignore`, which they took the data folder's rules out of. */
+const ROOT_GITIGNORE_LINE = " M .gitignore";
+
+/**
+ * Whether a status line is a change an older build made to a tracked file
+ * just by opening the project. Nothing is lost with it: the last commit has
+ * the deleted file, and the new text is DAEX's own. A staged change is the
+ * person's, and so are any other text, any change in a checkout DAEX has not
+ * opened as a project (it keeps no database there), and a delete that left
+ * part of the CTO's folder in place (DAEX took all of it).
+ */
+async function isOldBuildOpenChange(checkoutPath: string, line: string, folderGone: (folder: string) => Promise<boolean>): Promise<boolean> {
+  if (!ADE_DIR_NAMES.some((name) => fs.existsSync(path.join(checkoutPath, name, "ade.db")))) return false;
+  if (line === ROOT_GITIGNORE_LINE) {
+    const [committed, onDisk] = await Promise.all([
+      runGit(["show", "HEAD:.gitignore"], { cwd: checkoutPath, timeoutMs: 8_000 }),
+      fs.promises.readFile(path.join(checkoutPath, ".gitignore"), "utf8").catch(() => null),
+    ]);
+    return committed.exitCode === 0 && onDisk?.replace(/\r\n/g, "\n") === withoutAdeRootIgnoreRules(committed.stdout);
+  }
+  const rewritten = OLD_BUILD_REWRITE_LINE.exec(line)?.[1];
+  if (rewritten) return await isAdeScaffoldFile(checkoutPath, rewritten);
+  const [, folder, cto] = OLD_BUILD_DELETE_LINE.exec(line) ?? [];
+  if (!folder) return false;
+  return cto ? await folderGone(`${folder}/${cto}`) : true;
+}
+
+/** Whether every file the repository tracks in `folder` is gone from disk. */
+async function trackedFolderGone(checkoutPath: string, folder: string): Promise<boolean> {
+  const tracked = await runGit(["ls-files", "-z", "--", folder], { cwd: checkoutPath, timeoutMs: 8_000 });
+  return tracked.exitCode === 0 && tracked.stdout.split("\0").every((file) => !file || !fs.existsSync(path.join(checkoutPath, file)));
+}
+
 /**
  * The changed files of a checkout, from `git status --porcelain=v1`, leaving
  * out the files DAEX itself writes under its data folder when it opens a
- * project, and the `.ade` link the folder move leaves.
+ * project, what older builds changed there (`isOldBuildOpenChange`), and the
+ * `.ade` link the folder move leaves.
  * Status collapses an untracked folder into one line (`?? .ade/`), so the
  * untracked files under `.ade/` are listed again one by one, and each counts
- * unless it is exactly a file of ADE's scaffold. Tracked changes always count.
+ * unless it is exactly a file of ADE's scaffold. Any other tracked change counts.
  * Null when git fails.
  */
 export async function countChangedFilesOutsideAdeScaffold(checkoutPath: string, statusStdout: string, timeoutMs: number): Promise<number | null> {
   const linkIsOurs = legacyFolderIsLink(checkoutPath);
-  const lines = nonEmptyLines(statusStdout).filter((line) => !(linkIsOurs && UNTRACKED_LEGACY_LINK_LINE.test(line)));
+  const listed = nonEmptyLines(statusStdout).filter((line) => !(linkIsOurs && UNTRACKED_LEGACY_LINK_LINE.test(line)));
+  // One look per folder, however many of its files are gone.
+  const looks = new Map<string, Promise<boolean>>();
+  const folderGone = (folder: string): Promise<boolean> => {
+    const look = looks.get(folder) ?? trackedFolderGone(checkoutPath, folder);
+    looks.set(folder, look);
+    return look;
+  };
+  const oldBuild = await Promise.all(listed.map((line) => isOldBuildOpenChange(checkoutPath, line, folderGone)));
+  const lines = listed.filter((_, index) => !oldBuild[index]);
   const others = lines.filter((line) => !UNTRACKED_ADE_LINE.test(line));
   if (others.length === lines.length) return lines.length;
   const untracked = await runGit(["ls-files", "--others", "--exclude-standard", "--", ...ADE_DIR_NAMES], { cwd: checkoutPath, timeoutMs });
@@ -231,7 +278,7 @@ async function listGitlinkPaths(repoPath: string, timeoutMs: number): Promise<st
   return paths;
 }
 
-async function describeUnsavedSubmoduleWork(
+export async function describeUnsavedSubmoduleWork(
   repoPath: string,
   timeoutMs = 8_000,
   depth = 0,

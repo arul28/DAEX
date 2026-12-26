@@ -1,3 +1,4 @@
+import { unverifiedSummary } from "./unverifiedBackstop";
 import { captureCloudAction, type CloudWaitUntil } from "./analytics";
 import { isCloudBlocked } from "./blocks";
 import { sendCloudEmail } from "./email";
@@ -298,6 +299,8 @@ async function describeAccount(env: CloudEnv, account: AccountRow, email: string
       throttle: throttleOf(meter, now),
       callsSinceCard: meter?.calls ?? 0,
       inputTokensSinceCard: meter?.input_tokens ?? 0,
+      ownKeyMicrosNoCard: meter?.own_key_micros ?? 0,
+      noAdRequests: meter?.no_fill_streak ?? 0,
     },
     log: (log.results ?? []).map((row) => ({ at: row.at, action: row.action, detail: safeJson(row.detail) })),
   };
@@ -518,7 +521,7 @@ export async function handleOwnerAccount(env: CloudEnv, body: Record<string, unk
   if (meterChoice) {
     const calls = meterChoice === "paused" ? PAUSE_AFTER_CALLS : meterChoice === "slowed" ? SLOW_AFTER_CALLS : 0;
     statements.push(env.DB.prepare(`insert into cloud_free_model_meters (user_id, calls, input_tokens, since_at, updated_at) values (?, ?, 0, ?, ?)
-      on conflict (user_id) do update set calls = excluded.calls, input_tokens = 0, since_at = excluded.since_at, slowed_at = null, paused_at = null, updated_at = excluded.updated_at`)
+      on conflict (user_id) do update set calls = excluded.calls, input_tokens = 0, own_key_micros = 0, no_fill_streak = 0, card_at = null, since_at = excluded.since_at, slowed_at = null, paused_at = null, updated_at = excluded.updated_at`)
       .bind(who.userId, calls, now, now));
   }
   const testChanged = statements.length > 0;
@@ -736,6 +739,7 @@ export async function handleOwnerSettings(env: GravityEnv, body: Record<string, 
   return json({
     ok: true,
     settings,
+    unverified24h: await unverifiedSummary(env, now),
     ceilings: {
       gravity_ads: env.GRAVITY_ADS?.trim() || "off",
       gravity_live: env.GRAVITY_LIVE?.trim() === "1" ? "on" : "off",

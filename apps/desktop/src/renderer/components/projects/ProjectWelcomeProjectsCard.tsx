@@ -9,7 +9,7 @@ import {
   type MutableRefObject,
   type ReactNode,
 } from "react";
-import { CaretRight, FolderSimple, MagnifyingGlass } from "@phosphor-icons/react";
+import { FolderSimple, MagnifyingGlass } from "@phosphor-icons/react";
 import type { RecentProjectGroup } from "../app/projectTabGrouping";
 import { ACCOUNT_MACHINE_TARGET_PREFIX, recentProjectLocationKey } from "../app/projectTabGrouping";
 import type { AppState } from "../../state/appStore";
@@ -21,8 +21,7 @@ import { LaneShareHomeRows } from "../laneShare/guest/LaneShareHomeRows";
 import { WelcomeCardHead } from "./ProjectWelcomeSidePanels";
 import { RecentProjectRow, type WebRowChrome } from "./ProjectWelcomeWebRows";
 import { welcomeDisplayPath } from "./projectPathText";
-import type { HomeLocalGroup, HomeProjectRow } from "./homeProjectRows";
-import { requestCopiesMenu } from "./removeProjectRequest";
+import type { HomeProjectRow } from "./homeProjectRows";
 import type { RecentProjectSummary, RemoteRuntimeConnectionState } from "../../../shared/types";
 import type { LaneShareReceivedEntry } from "../../../shared/types/laneShare";
 
@@ -47,10 +46,8 @@ type RowContext = {
   onRemove: (row: HomeProjectRow) => void;
   /** A row hidden from this list: list it again. */
   onShowAgain: (row: HomeProjectRow) => void;
-  /** "Hide all" on an "Only on <computer>" line; absent on the web (nothing is kept there). */
-  onHideGroup?: (group: HomeLocalGroup) => void;
   onMerge: (rp: RecentProjectSummary) => void;
-  onRowMenu: (menu: { x: number; y: number; key: string }) => void;
+  onRowMenu: (menu: { x: number; y: number; key: string; closeDialog?: () => void }) => void;
 };
 
 function webMachineFor(ctx: RowContext, targetId: string | undefined): WebMachine | null {
@@ -63,15 +60,13 @@ function webMachineFor(ctx: RowContext, targetId: string | undefined): WebMachin
 
 /**
  * One project, with its live connection, open and busy state. In the full
- * Projects dialog, `closeDialog` shuts it: the copies menu belongs to the top
- * bar, which a modal dialog covers, so a chip there closes the dialog first.
+ * Projects dialog, `closeDialog` shuts it: the row menu can open the copies
+ * menu, which belongs to the top bar, and a modal dialog covers that.
  */
-const ProjectsCardRowView = memo(function ProjectsCardRowView({ row, ctx, closeDialog, namedByGroup = false, hiddenOnList = false }: {
+const ProjectsCardRowView = memo(function ProjectsCardRowView({ row, ctx, closeDialog, hiddenOnList = false }: {
   row: HomeProjectRow;
   ctx: RowContext;
   closeDialog?: () => void;
-  /** Under an "Only on <computer>" heading. */
-  namedByGroup?: boolean;
   /** Hidden from this list and shown on request: its button lists it again. */
   hiddenOnList?: boolean;
 }) {
@@ -126,21 +121,13 @@ const ProjectsCardRowView = memo(function ProjectsCardRowView({ row, ctx, closeD
       onMerge={canMerge ? () => ctx.onMerge(rp) : undefined}
       onContextMenu={(event) => {
         event.preventDefault();
-        ctx.onRowMenu({ x: event.clientX, y: event.clientY, key });
+        ctx.onRowMenu({ x: event.clientX, y: event.clientY, key, ...(closeDialog ? { closeDialog } : {}) });
       }}
-      primary={group.primary}
       locations={group.locations}
       repository={row.repository}
-      computers={row.computers}
+      onlyOn={row.onlyOn}
       iconDataUrl={row.iconDataUrl}
       local={row.kind === "local"}
-      namedByGroup={namedByGroup}
-      onShowCopies={row.kind === "account"
-        ? (anchor) => {
-            closeDialog?.();
-            requestCopiesMenu({ ...anchor, projectId: row.key });
-          }
-        : undefined}
       lastActiveAt={group.lastOpenedAt}
       web={web}
     />
@@ -176,36 +163,17 @@ function capRowItems(items: readonly RowItem[], cap: number): { items: RowItem[]
   return { items: kept, unrendered };
 }
 
-function folderCountLabel(count: number, computerName: string): string {
-  return `${count} ${count === 1 ? "folder" : "folders"} only on ${computerName}`;
-}
-
-/** Which "Only on <computer>" groups show their folders. */
-type GroupFold = { open: ReadonlySet<string>; toggle: (key: string) => void };
-
-/**
- * The list's lines: hidden rows on request, the account's projects, then each
- * computer's folders that are on no account project. A computer's folders
- * start folded into one line ("12 folders only on windows") that opens on a
- * press: they are often a test's or an agent's leftovers.
- */
+/** The list's lines: hidden rows on request, then every listed project. */
 function buildRowItems({
   rows,
   hiddenRows,
-  localGroups,
   revealHidden,
-  fold,
-  searching = false,
   ctx,
   closeDialog,
 }: {
   rows: readonly HomeProjectRow[];
   hiddenRows: readonly HomeProjectRow[];
-  localGroups: readonly HomeLocalGroup[];
   revealHidden: boolean;
-  fold: GroupFold;
-  /** A search shows every group open, with no fold or Hide all. */
-  searching?: boolean;
   ctx: RowContext;
   closeDialog?: () => void;
 }): RowItem[] {
@@ -219,7 +187,7 @@ function buildRowItems({
       </div>
     ),
   });
-  const rowItem = (row: HomeProjectRow, extra?: { namedByGroup?: boolean; hiddenOnList?: boolean }) => items.push({
+  const rowItem = (row: HomeProjectRow, extra?: { hiddenOnList?: boolean }) => items.push({
     key: row.key,
     row: true,
     node: <ProjectsCardRowView key={row.key} row={row} ctx={ctx} closeDialog={closeDialog} {...extra} />,
@@ -231,91 +199,32 @@ function buildRowItems({
     if (rows.length > 0) head("listed-head", "Listed");
   }
   for (const row of rows) rowItem(row);
-  for (const group of localGroups) {
-    if (group.rows.length === 0) continue;
-    if (!group.label) {
-      // No account list (signed out): this computer's recents are the list.
-      for (const row of group.rows) rowItem(row);
-      continue;
-    }
-    const open = searching || fold.open.has(group.key);
-    const label = folderCountLabel(group.rows.length, group.computerName);
-    const onHideGroup = ctx.webMode || searching ? undefined : ctx.onHideGroup;
-    // The fold line is a line of the list: the card counts it as a row.
-    items.push({
-      key: group.key,
-      row: true,
-      node: (
-        <div key={group.key} className="ade-welcome-fold-line">
-          <button
-            type="button"
-            className="ade-welcome-fold"
-            aria-expanded={open}
-            disabled={searching}
-            title={searching ? undefined : open ? `Hide the ${label}` : `Show the ${label}`}
-            onClick={() => fold.toggle(group.key)}
-          >
-            <CaretRight size={11} weight="bold" className="ade-welcome-fold-caret" aria-hidden />
-            <span>{label}</span>
-          </button>
-          {onHideGroup ? (
-            <button
-              type="button"
-              className="ade-welcome-hidden-toggle ade-welcome-fold-hide"
-              title={`Hide these folders from this list on this computer. Opening one lists it again.`}
-              aria-label={`Hide all ${label} from this list`}
-              onClick={() => onHideGroup(group)}
-            >
-              Hide all
-            </button>
-          ) : null}
-        </div>
-      ),
-    });
-    if (open) for (const row of group.rows) rowItem(row, { namedByGroup: true });
-  }
   return items;
 }
 
-function useGroupFold(): GroupFold {
-  const [open, setOpen] = useState<ReadonlySet<string>>(() => new Set());
-  const toggle = useCallback((key: string) => {
-    setOpen((current) => {
-      const next = new Set(current);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
-  }, []);
-  return useMemo(() => ({ open, toggle }), [open, toggle]);
-}
-
-/** What a search looks in: the name, `owner/name`, and every folder path (as shown and as stored). */
+/** What a search looks in: the name, the subtitle, and every folder path (as shown and as stored). */
 function searchText(row: HomeProjectRow): string {
   const paths = row.group.locations.flatMap((location) => {
     const path = location.summary.rootPath;
     return path ? [path, welcomeDisplayPath(path)] : [];
   });
-  return [row.group.displayName, row.repository ?? "", ...paths].join("\n").toLowerCase();
+  return [row.group.displayName, row.repository ?? "", row.onlyOn ? `Only on ${row.onlyOn}` : "", ...paths].join("\n").toLowerCase();
 }
 
 /**
  * Every project in one dialog, with a search over name, `owner/name` and
- * folder path: the account's projects, the ones hidden from this list, and
- * each computer's other folders. The search box takes focus on open and on
+ * folder path, the ones hidden from this list included. The search box takes focus on open and on
  * any typing; Escape clears it, and a second Escape closes the dialog.
  */
 function ProjectsDialog({
   rows,
   hiddenRows,
-  localGroups,
   revealHidden,
   ctx,
   onClose,
 }: {
   rows: readonly HomeProjectRow[];
   hiddenRows: readonly HomeProjectRow[];
-  localGroups: readonly HomeLocalGroup[];
   revealHidden: boolean;
   ctx: RowContext;
   onClose: () => void;
@@ -324,13 +233,12 @@ function ProjectsDialog({
   // The rows follow the typing a frame late, so each key paints at once.
   const deferredQuery = useDeferredValue(query);
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const fold = useGroupFold();
   // One lowercase text per row, built when the lists change, not per key.
   const texts = useMemo(() => {
     const map = new Map<HomeProjectRow, string>();
-    for (const row of [...rows, ...hiddenRows, ...localGroups.flatMap((group) => group.rows)]) map.set(row, searchText(row));
+    for (const row of [...rows, ...hiddenRows]) map.set(row, searchText(row));
     return map;
-  }, [hiddenRows, localGroups, rows]);
+  }, [hiddenRows, rows]);
   const words = useMemo(() => searchWords(deferredQuery), [deferredQuery]);
   const filtered = useMemo(() => {
     if (words.length === 0) return null;
@@ -338,22 +246,16 @@ function ProjectsDialog({
     return {
       rows: rows.filter(matches),
       hiddenRows: hiddenRows.filter(matches),
-      localGroups: localGroups
-        .map((group) => ({ ...group, rows: group.rows.filter(matches) }))
-        .filter((group) => group.rows.length > 0),
     };
-  }, [hiddenRows, localGroups, rows, texts, words]);
+  }, [hiddenRows, rows, texts, words]);
   const items = useMemo(() => buildRowItems({
     rows: filtered?.rows ?? rows,
     hiddenRows: filtered?.hiddenRows ?? hiddenRows,
-    localGroups: filtered?.localGroups ?? localGroups,
     // A search finds hidden projects too; they keep their "show again" button.
     revealHidden: filtered ? true : revealHidden,
-    fold,
-    searching: filtered != null,
     ctx,
     closeDialog: onClose,
-  }), [ctx, filtered, fold, hiddenRows, localGroups, onClose, revealHidden, rows]);
+  }), [ctx, filtered, hiddenRows, onClose, revealHidden, rows]);
 
   return (
     <Dialog
@@ -410,31 +312,24 @@ function ProjectsDialog({
 }
 
 /**
- * The home page's Projects widget: the account's projects that fit, then this
- * computer's other folders ("Only on <computer>", folded), the rest behind
- * "more". A gallery preview (`preview`) shows the same rows without the
+ * The home page's Projects widget: one list of every project, the ones that
+ * fit, the rest behind "more". A gallery preview (`preview`) shows the same rows without the
  * dialog and without taking the page list's ref.
  */
 export function ProjectsCard({
   preview,
   rows,
   hiddenRows,
-  localGroups,
-  count,
   listRef,
   onListKeyDown,
   sharedRows,
   ...ctx
 }: RowContext & {
   preview: boolean;
-  /** The account's projects. */
+  /** Every listed project; the header counts them. */
   rows: readonly HomeProjectRow[];
-  /** Account projects hidden from this list; they count, and show on request. */
+  /** Projects hidden from this list; they show on request. */
   hiddenRows: readonly HomeProjectRow[];
-  /** Folders that are no account project, one group per computer. */
-  localGroups: readonly HomeLocalGroup[];
-  /** The header count: account projects only (local folders when there is no account list). */
-  count: number;
   /** Lanes shared with this account and open invites (`useLaneShareHomeRows`). */
   sharedRows: readonly LaneShareReceivedEntry[];
   listRef: MutableRefObject<HTMLDivElement | null>;
@@ -443,20 +338,19 @@ export function ProjectsCard({
   const [showHidden, setShowHidden] = useState(false);
   const [dialogOpen, setDialogOpen] = useState(false);
   const closeDialog = useCallback(() => setDialogOpen(false), []);
-  const fold = useGroupFold();
   const revealHidden = showHidden && hiddenRows.length > 0;
-  const hasProjects = rows.length > 0 || revealHidden || localGroups.some((group) => group.rows.length > 0);
+  const hasProjects = rows.length > 0 || revealHidden;
   // The card shows what fits, at most INLINE_ROW_CAP rows; the dialog shows every row.
   const inlineItems = capRowItems(
-    buildRowItems({ rows, hiddenRows, localGroups, revealHidden, fold, ctx }),
+    buildRowItems({ rows, hiddenRows, revealHidden, ctx }),
     INLINE_ROW_CAP,
   );
   const searchable = !preview && (hasProjects || hiddenRows.length > 0);
   return (
     <section className="kit-card ade-home-card ade-home-projects" aria-label="Projects">
-      <WelcomeCardHead icon={FolderSimple} title="Projects" count={count > 0 ? count : null}>
+      <WelcomeCardHead icon={FolderSimple} title="Projects" count={rows.length > 0 ? rows.length : null}>
         {/* "From this list" hides a project on this computer only; the
-            account still has it, so it still counts. This shows them again. */}
+            account still has it. This shows them again. */}
         {hiddenRows.length > 0 && !preview ? (
           <button
             type="button"
@@ -496,10 +390,10 @@ export function ProjectsCard({
           </FitList>
         </div>
       ) : hiddenRows.length > 0 ? (
-        // Every project is hidden from this list: they still count, so say where they went.
+        // Every project is hidden from this list: say where they went.
         <div className="ade-welcome-empty">
           <strong>Every project is hidden from this list</strong>
-          They stay on your account and on your computers.
+          They stay on your account.
           {preview ? null : (
             <button type="button" className="ade-welcome-hidden-toggle" onClick={() => setShowHidden(true)}>
               Show hidden projects
@@ -510,8 +404,8 @@ export function ProjectsCard({
         <div className="ade-welcome-empty">
           <strong>No projects yet</strong>
           {ctx.webMode
-            ? "Projects you add on your computers show up here."
-            : "Add a folder or clone a repository to get started. You can also drop a folder anywhere on this page."}
+            ? "Describe what you want to build, or open a repository from GitHub."
+            : "Describe what you want to build, or drop a folder anywhere on this page."}
         </div>
       )}
       {preview ? null : <LaneShareHomeRows rows={sharedRows} />}
@@ -519,7 +413,6 @@ export function ProjectsCard({
         <ProjectsDialog
           rows={rows}
           hiddenRows={hiddenRows}
-          localGroups={localGroups}
           revealHidden={revealHidden}
           ctx={ctx}
           onClose={closeDialog}

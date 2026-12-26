@@ -10,9 +10,21 @@ import {
   ErrorSurfaceScreen,
   TechnicalDetailsFold,
 } from "./errorSurfaceKit";
+import {
+  CLEAR_CHUNK_ERROR_STATE,
+  deriveChunkErrorState,
+  handleChunkBoundaryCatch,
+  renderChunkErrorFallback,
+  type ChunkErrorState,
+} from "./chunkErrorSurface";
 import { ReportIssueFooter } from "./ReportIssueFooter";
 import { isAdeAvailable } from "../../lib/adeAvailability";
-import { isChunkLoadFailure, reloadForStaleChunk } from "../../lib/staleChunkReload";
+import {
+  cancelPendingStaleChunkReload,
+  isChunkLoadFailure,
+  subscribeStaleChunkReloading,
+} from "../../lib/staleChunkReload";
+import { isWebClientMode } from "../../lib/webClientMode";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -22,11 +34,9 @@ import { BRAND } from "../../../shared/brand";
 
 const PAGE_CRASH_HEADLINE = "Something went wrong on this screen";
 
-type PageErrorBoundaryState = {
+type PageErrorBoundaryState = ChunkErrorState & {
   hasError: boolean;
   message: string;
-  /** A lazy screen's file failed to load: only a page reload fetches it again. */
-  chunkFailure: boolean;
   /** This crash's Sentry event, once captured. */
   crashEventId: string | null;
   /** Sentry confirmed it has this crash. */
@@ -34,33 +44,135 @@ type PageErrorBoundaryState = {
 };
 
 const CLEAR_STATE: PageErrorBoundaryState = {
+  ...CLEAR_CHUNK_ERROR_STATE,
   hasError: false,
   message: "",
-  chunkFailure: false,
   crashEventId: null,
   errorReportReceived: false,
 };
 
+type PageErrorBoundaryInnerProps = {
+  children: React.ReactNode;
+  onGoHome: () => void;
+  goHomeLabel: string;
+  active: boolean;
+  resetKey: string;
+};
+
 class PageErrorBoundaryInner extends React.Component<
-  { children: React.ReactNode; onGoHome: () => void; goHomeLabel: string },
+  PageErrorBoundaryInnerProps,
   PageErrorBoundaryState
 > {
   state: PageErrorBoundaryState = CLEAR_STATE;
 
   /** One automatic diagnostic report per boundary, however often the screen breaks again. */
   private autoReportRequested = false;
+  /** One guarded stale-chunk warning per broken boundary instance. */
+  private chunkWarningCaptured = false;
+  /** True once this boundary armed a stale-chunk reload (including its offline-recovery listener). */
+  private ownsChunkReload = false;
+  /** Chunk failure caught while this boundary was parked; only armed once active again. */
+  private deferredChunkError: Error | null = null;
+  /** True when `resetKey` changed while parked so clearing happens on reactivation, not while hidden. */
+  private pendingResetWhileInactive = false;
+  private unsubscribeReloading: (() => void) | null = null;
 
   static getDerivedStateFromError(error: unknown): Partial<PageErrorBoundaryState> {
     return {
       hasError: true,
       message: error instanceof Error ? error.message : String(error),
-      chunkFailure: isChunkLoadFailure(error),
+      ...deriveChunkErrorState(error),
     };
   }
 
+  componentDidMount(): void {
+    this.unsubscribeReloading = subscribeStaleChunkReloading((active) => {
+      if (!this.state.hasError || !this.state.chunkFailure) return;
+      this.setState({
+        chunkReloading: active,
+        chunkOffline: !active && typeof navigator !== "undefined" && navigator.onLine === false,
+      });
+    });
+  }
+
+  componentDidUpdate(prevProps: PageErrorBoundaryInnerProps): void {
+    const routeChanged = this.props.resetKey !== prevProps.resetKey;
+    // A parked surface stays mounted behind other tabs: cancel its delayed
+    // reload or offline-recovery listener as soon as it leaves the front so
+    // it never reloads a working tab 25 s later (or on reconnect).
+    if (prevProps.active && !this.props.active && this.ownsChunkReload) {
+      this.ownsChunkReload = false;
+      cancelPendingStaleChunkReload();
+    }
+    if (!this.props.active) {
+      // Defer route resets while parked so we never re-render a cached rejected
+      // `React.lazy` chunk in the background and trigger a reload on the active tab.
+      if (this.state.hasError && routeChanged) {
+        this.pendingResetWhileInactive = true;
+      }
+      return;
+    }
+    if (this.state.hasError && (routeChanged || this.pendingResetWhileInactive)) {
+      this.pendingResetWhileInactive = false;
+      this.deferredChunkError = null;
+      if (this.ownsChunkReload) {
+        this.ownsChunkReload = false;
+        cancelPendingStaleChunkReload();
+      }
+      this.chunkWarningCaptured = false;
+      this.setState(CLEAR_STATE);
+      return;
+    }
+    // A chunk error caught while parked (e.g. background warm-up or leaving
+    // mid-load) arms its reload only once this boundary actually becomes visible.
+    if (!prevProps.active && this.state.hasError && this.deferredChunkError) {
+      const deferred = this.deferredChunkError;
+      this.deferredChunkError = null;
+      const chunkOutcome = handleChunkBoundaryCatch({
+        error: deferred,
+        boundary: "page",
+        alreadyCaptured: this.chunkWarningCaptured,
+      });
+      if (chunkOutcome.handled) {
+        if (chunkOutcome.captured) this.chunkWarningCaptured = true;
+        if (chunkOutcome.nextState.chunkReloading) this.ownsChunkReload = true;
+        this.setState(chunkOutcome.nextState);
+      }
+    }
+  }
+
+  componentWillUnmount(): void {
+    this.unsubscribeReloading?.();
+    this.unsubscribeReloading = null;
+    this.deferredChunkError = null;
+    this.pendingResetWhileInactive = false;
+    if (this.ownsChunkReload) {
+      this.ownsChunkReload = false;
+      cancelPendingStaleChunkReload();
+    }
+  }
+
   componentDidCatch(error: Error, errorInfo: React.ErrorInfo): void {
-    // Web client after a deploy: this page's old chunk is gone; reload into the new build.
-    if (reloadForStaleChunk(error)) return;
+    if (!this.props.active && isChunkLoadFailure(error)) {
+      this.deferredChunkError = error;
+      this.setState({
+        chunkReloading: false,
+        chunkOffline: isWebClientMode() && typeof navigator !== "undefined" && navigator.onLine === false,
+      });
+      return;
+    }
+    const chunkOutcome = handleChunkBoundaryCatch({
+      error,
+      boundary: "page",
+      alreadyCaptured: this.chunkWarningCaptured,
+    });
+    if (chunkOutcome.handled) {
+      this.deferredChunkError = null;
+      if (chunkOutcome.captured) this.chunkWarningCaptured = true;
+      if (chunkOutcome.nextState.chunkReloading) this.ownsChunkReload = true;
+      this.setState(chunkOutcome.nextState);
+      return;
+    }
     console.error("page.crash", error, errorInfo, error?.stack);
     const crashEventId = captureError(error, {
       handled: false,
@@ -95,12 +207,34 @@ class PageErrorBoundaryInner extends React.Component<
     });
   }
 
+  private handleGoHome = () => {
+    this.deferredChunkError = null;
+    this.pendingResetWhileInactive = false;
+    if (this.ownsChunkReload) {
+      this.ownsChunkReload = false;
+      cancelPendingStaleChunkReload();
+    }
+    this.chunkWarningCaptured = false;
+    this.setState(CLEAR_STATE);
+    this.props.onGoHome();
+  };
+
   render() {
     if (this.state.hasError) {
+      const chunkFallback = renderChunkErrorFallback({
+        fill: "pane",
+        state: this.state,
+        message: this.state.message,
+        offlineTarget: "this screen",
+        goHomeLabel: this.props.goHomeLabel,
+        onGoHome: this.handleGoHome,
+      });
+      if (chunkFallback) return chunkFallback;
       const { chunkFailure, crashEventId, errorReportReceived, message } = this.state;
       return (
         <ErrorSurfaceScreen>
             <ErrorSurfaceCard
+              tone="warning"
               icon={<WarningCircle size={14} weight="bold" aria-hidden="true" />}
               headline={PAGE_CRASH_HEADLINE}
               body={`The rest of ${BRAND.NAME} is still running — your project, chats and files are safe.`}
@@ -114,10 +248,7 @@ class PageErrorBoundaryInner extends React.Component<
                 <button
                   type="button"
                   className={ERROR_PRIMARY_BUTTON}
-                  onClick={() => {
-                    this.setState(CLEAR_STATE);
-                    this.props.onGoHome();
-                  }}
+                  onClick={this.handleGoHome}
                 >
                   {this.props.goHomeLabel}
                 </button>
@@ -158,7 +289,15 @@ class PageErrorBoundaryInner extends React.Component<
   }
 }
 
-export function PageErrorBoundary({ children }: { children: React.ReactNode }) {
+export function PageErrorBoundary({
+  children,
+  active = true,
+  resetKey,
+}: {
+  children: React.ReactNode;
+  active?: boolean;
+  resetKey?: string;
+}) {
   const navigate = useNavigate();
   const location = useLocation();
   // Work is home for every other screen, but it cannot be its own escape
@@ -168,6 +307,8 @@ export function PageErrorBoundary({ children }: { children: React.ReactNode }) {
   const crashedOnWork = location.pathname === "/work" || location.pathname.startsWith("/work/");
   return (
     <PageErrorBoundaryInner
+      active={active}
+      resetKey={resetKey ?? location.pathname}
       goHomeLabel={crashedOnWork ? "Go to Lanes" : "Go to Work"}
       onGoHome={() => navigate(crashedOnWork ? "/lanes" : "/work")}
     >

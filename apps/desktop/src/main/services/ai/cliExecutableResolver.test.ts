@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import fsPromises from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -8,6 +9,7 @@ import {
   augmentProcessPathWithShellAndKnownCliDirs,
   getPathEnvKey,
   getPathEnvValue,
+  invalidateExecutableLookupCache,
   onShellPathRefreshed,
   primeShellPathCache,
   readCachedShellConfigEnv,
@@ -15,7 +17,9 @@ import {
   saveShellPaths,
   refreshWindowsPersistedPathDirs,
   resolveExecutableCandidatesFromKnownLocations,
+  resolveExecutableCandidatesFromKnownLocationsAsync,
   resolveExecutableFromKnownLocations,
+  resolveExecutableFromKnownLocationsAsync,
   setPathEnvValue,
 } from "./cliExecutableResolver";
 
@@ -546,5 +550,58 @@ describe("cliExecutableResolver", () => {
     const posixEnv: NodeJS.ProcessEnv = { Path: "/custom", PATH: "/usr/bin" };
     expect(getPathEnvKey(posixEnv, "linux")).toBe("PATH");
     expect(getPathEnvValue(posixEnv, "linux")).toBe("/usr/bin");
+  });
+
+  it("deduplicates in-flight async lookups, isolates env overrides, and drops stale results on invalidation", async () => {
+    invalidateExecutableLookupCache();
+    tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cli-async-"));
+    const homeDir = path.join(tempRoot, "home");
+    const firstBin = path.join(tempRoot, "first");
+    const pnpmA = path.join(tempRoot, "pnpm-a");
+    const pnpmB = path.join(tempRoot, "pnpm-b");
+    makeExecutable(path.join(firstBin, executableFileName("fake-tool")));
+    makeExecutable(path.join(pnpmA, executableFileName("fake-tool")));
+    makeExecutable(path.join(pnpmB, executableFileName("fake-tool")));
+
+    const envA: NodeJS.ProcessEnv = { HOME: homeDir, PATH: firstBin, PNPM_HOME: pnpmA };
+    const envB: NodeJS.ProcessEnv = { HOME: homeDir, PATH: "", PNPM_HOME: pnpmB };
+
+    // Deduplicates concurrent identical async lookups and respects PATH-before-known-dir order.
+    const statSpy = vi.spyOn(fsPromises, "stat");
+    const [a1, a2] = await Promise.all([
+      resolveExecutableCandidatesFromKnownLocationsAsync("fake-tool", envA),
+      resolveExecutableCandidatesFromKnownLocationsAsync("fake-tool", envA),
+    ]);
+    expect(a1).toEqual([
+      { path: path.join(firstBin, executableFileName("fake-tool")), source: "path" },
+      { path: path.join(pnpmA, executableFileName("fake-tool")), source: "known-dir" },
+    ]);
+    expect(a2).toEqual(a1);
+    const statCallsAfterDedupe = statSpy.mock.calls.length;
+    // Cached hit performs zero additional stat calls.
+    expect(await resolveExecutableFromKnownLocationsAsync("fake-tool", envA)).toEqual(a1[0]);
+    expect(statSpy.mock.calls.length).toBe(statCallsAfterDedupe);
+
+    // Different known-dir env override (PNPM_HOME) does not collide with envA's cache.
+    expect(await resolveExecutableFromKnownLocationsAsync("fake-tool", envB)).toEqual({
+      path: path.join(pnpmB, executableFileName("fake-tool")),
+      source: "known-dir",
+    });
+
+    // Mid-flight invalidation prevents a stale lookup from poisoning the cache after a file disappears.
+    invalidateExecutableLookupCache();
+    let releaseStat!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseStat = resolve; });
+    const realStat = fsPromises.stat.bind(fsPromises);
+    statSpy.mockImplementationOnce(async (p, opts) => {
+      await gate;
+      return realStat(p, opts);
+    });
+    const inFlight = resolveExecutableFromKnownLocationsAsync("fake-tool", { HOME: homeDir, PATH: firstBin });
+    invalidateExecutableLookupCache();
+    fs.rmSync(path.join(firstBin, executableFileName("fake-tool")));
+    releaseStat();
+    await inFlight;
+    expect(await resolveExecutableFromKnownLocationsAsync("fake-tool", { HOME: homeDir, PATH: firstBin })).toBeNull();
   });
 });

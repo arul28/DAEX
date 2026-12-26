@@ -43,6 +43,8 @@ export type CtoHomeBridge = {
   previewSystemPrompt(): Ret<CtoIpc["previewSystemPrompt"]>;
   refreshContext(): Ret<CtoIpc["refreshContext"]>;
   getSummary(args: Arg<ChatIpc["getSummary"]>): Ret<ChatIpc["getSummary"]>;
+  listEventWaits(args: { sessionId: string }): Ret<ChatIpc["listEventWaits"]>;
+  cancelEventWait(args: { sessionId: string; id: string }): Ret<ChatIpc["cancelEventWait"]>;
   listScheduledWork(args: Arg<ChatIpc["listScheduledWork"]>): Ret<ChatIpc["listScheduledWork"]>;
   setScheduledWorkItemPaused(args: Arg<ChatIpc["setScheduledWorkItemPaused"]>): Ret<ChatIpc["setScheduledWorkItemPaused"]>;
   runScheduledWorkNow(args: Arg<ChatIpc["runScheduledWorkNow"]>): Ret<ChatIpc["runScheduledWorkNow"]>;
@@ -106,6 +108,8 @@ function projectCtoBridge(pin: OpenProjectBinding): CtoHomeBridge {
     previewSystemPrompt: () => cto().previewSystemPrompt(undefined, pin),
     refreshContext: () => cto().refreshContext(pin),
     getSummary: (args) => chat().getSummary(args, pin),
+    listEventWaits: (args) => chat().listEventWaits(args, pin),
+    cancelEventWait: (args) => chat().cancelEventWait(args, pin),
     listScheduledWork: (args) => chat().listScheduledWork(args, pin),
     setScheduledWorkItemPaused: (args) => chat().setScheduledWorkItemPaused(args, pin),
     runScheduledWorkNow: (args) => chat().runScheduledWorkNow(args, pin),

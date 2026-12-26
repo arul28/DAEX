@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import React, { useEffect, useMemo, useRef } from "react";
 import { THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
 import {
   MACHINE_SCOPE_DOMAINS,
@@ -12,7 +12,7 @@ import type { OpenProjectBinding } from "../../../shared/types";
 import type { ProjectMachine } from "../../state/projectMachines";
 import { useStableBinding } from "../../state/laneMachineRouting";
 import { Banner } from "../ui/notice";
-import { settingsMachineScope, type SettingsMachineScope, type SettingsMachineTarget } from "./SettingsMachineScope";
+import { SettingsMachineScopeProvider, settingsMachineScope, type SettingsMachineScope, type SettingsMachineTarget } from "./SettingsMachineScope";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -28,8 +28,6 @@ import { BRAND } from "../../../shared/brand";
  *  - `local`: plain IPC to the main process ADE runs in (Electron power
  *    blocker, the desktop updater, the `ade` shell installer, the ADE browser),
  *    so it is only ever about This computer.
- *  - `bound`: unpinned calls that follow the tab's binding, so it is shown for
- *    the machine the project tab is bound to and nowhere else.
  *  - `machine`: the computer's own settings (Providers, Terminal shell,
  *    Android devices, the Machines page's Restarts, Update track, Shell and
  *    Keep awake rows). Reaches the machine through its machine route
@@ -39,7 +37,7 @@ import { BRAND } from "../../../shared/brand";
  *    computer show up whichever project window is open. A section of this
  *    kind renders under `routedPageFor`.
  */
-export type MachineSectionKind = "routed" | "local" | "bound" | "machine";
+export type MachineSectionKind = "routed" | "local" | "machine";
 
 /** The kinds a page can pick its machine for: each reaches a machine through a pin. */
 export type PickableSectionKind = Extract<MachineSectionKind, "routed" | "machine">;
@@ -180,7 +178,6 @@ export function useSettingsMachinePage(machine: ProjectMachine | null): Settings
 export function machineSectionAvailable(kind: MachineSectionKind, page: SettingsMachinePage): boolean {
   if (!page.online) return false;
   if (kind === "local") return page.isThisMachine;
-  if (kind === "bound") return page.isActiveBinding;
   if (kind === "machine") return page.target != null || page.machineRoute != null;
   return page.target != null;
 }
@@ -223,5 +220,59 @@ export function MachineUnavailableNotice({
       testId="settings-machine-unavailable"
       model={{ id: `settings-machine-unavailable:${machine.machineId}`, tone: "neutral", title: message, detail }}
     />
+  );
+}
+
+/**
+ * A `machine` or `account` section: rendered under the machine's routed
+ * scope (`routedPageFor`), so its pin is the copy of this repository there or
+ * else the machine's own route. Keyed on that route: a machine that gains or
+ * loses its copy remounts the section on the new route instead of keeping
+ * closures and feeds bound to the old one. A machine whose brain is too old
+ * for the machine route gets the sentence that says to update it.
+ */
+export function MachineRouted({
+  page,
+  domain,
+  titles,
+  holdWhileActiveSignIn = false,
+  children,
+}: {
+  page: SettingsMachinePage;
+  domain?: MachineScopeLaterDomain;
+  titles: string[];
+  holdWhileActiveSignIn?: boolean;
+  children: React.ReactNode;
+}) {
+  const computedRouted = useMemo(() => routedPageFor(page, domain), [domain, page]);
+  const lastRoutedRef = useRef<ReturnType<typeof routedPageFor>>(null);
+  const holdingCurrentMachine = holdWhileActiveSignIn && lastRoutedRef.current?.machineId === page.machineId;
+  useEffect(() => {
+    if (holdingCurrentMachine) return;
+    if (computedRouted) lastRoutedRef.current = computedRouted;
+    else lastRoutedRef.current = null;
+  }, [computedRouted, holdingCurrentMachine]);
+  // While a sign-in sheet is actively running on this machine, keep the exact
+  // mounted route (and SettingsMachineScopeProvider key) so a transient drop
+  // of `machineRoute` that falls back to `page.target` never remounts the
+  // Providers subtree and cancels the open sign-in.
+  const routed = holdingCurrentMachine ? lastRoutedRef.current : computedRouted;
+  if (!routed) {
+    return (
+      <MachineUnavailableNotice
+        machine={page}
+        unavailableTitles={titles}
+        needsUpdate={machineRouteNeedsUpdate(page, domain)}
+      />
+    );
+  }
+  // Keyed on both routes: a machine that gains or loses its copy of this
+  // repository remounts the section, so nothing stays bound to the old copy.
+  const projectTarget = routed.projectTarget;
+  const projectKey = projectTarget?.kind === "pinned" ? projectTarget.binding.key : projectTarget?.kind ?? "";
+  return (
+    <SettingsMachineScopeProvider key={`${routed.pin?.key ?? routed.machineId}|${projectKey}`} scope={routed}>
+      {children}
+    </SettingsMachineScopeProvider>
   );
 }

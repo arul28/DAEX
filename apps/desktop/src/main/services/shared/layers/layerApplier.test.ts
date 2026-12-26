@@ -39,6 +39,7 @@ function makeLayersRoot(): string {
 }
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   while (tempDirs.length > 0) fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
@@ -140,6 +141,49 @@ describe("layerApplier", () => {
     expect(staged.staged.usedPatch.desktop).toBe(false);
     expect(events).toContainEqual({ kind: "patch_fallback", component: "desktop", reason: "hash_mismatch" });
     expect(server.fetched.some((url) => url.endsWith("desktop.tar.zst"))).toBe(true);
+  });
+
+  it("finishes a slow download that keeps moving, and times out one that stops or never ends", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const signer = createLayerSigner();
+    const release = buildLayerReleaseFixture({ signer, version: "1.2.145-beta.1", seq: 10, kind: "renderer_only" });
+    const archiveUrl = [...release.served.keys()].find((url) => url.endsWith("desktop.tar.zst"))!;
+    const archive = new Uint8Array(release.served.get(archiveUrl)!);
+
+    /** Sends the archive in `parts` pieces, `everyMs` apart, and stops for good after `stopAfter`. */
+    const stageOverLink = async (link: { parts: number; everyMs: number; stopAfter?: number }) => {
+      const { fetchImpl } = createFixtureFetch(release);
+      const size = Math.ceil(archive.length / link.parts);
+      let sent = 0;
+      const slowBody = () => new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (sent === link.stopAfter) return new Promise<void>(() => undefined);
+          await new Promise((resolve) => setTimeout(resolve, link.everyMs));
+          controller.enqueue(archive.slice(sent * size, (sent + 1) * size));
+          sent += 1;
+          if (sent === link.parts) controller.close();
+        },
+      }, { highWaterMark: 0 });
+      const startedAt = Date.now();
+      let result: Awaited<ReturnType<typeof stageLayerOffer>> | null = null;
+      void stageLayerOffer(stageOptions(makeLayersRoot(), signer, release.offer, (url, init) =>
+        url === archiveUrl ? Promise.resolve(new Response(slowBody())) : fetchImpl(url, init),
+      )).then((value) => { result = value; });
+      while (!result && Date.now() - startedAt < 30 * 60_000) await vi.advanceTimersByTimeAsync(5_000);
+      return { result, seconds: (Date.now() - startedAt) / 1_000 };
+    };
+
+    const steady = await stageOverLink({ parts: 5, everyMs: 40_000 });
+    expect(steady.result).toMatchObject({ ok: true });
+    expect(steady.seconds).toBeGreaterThanOrEqual(200);
+
+    const stalled = await stageOverLink({ parts: 5, everyMs: 1_000, stopAfter: 2 });
+    expect(stalled.result).toMatchObject({ ok: false, stage: "download", reason: "timeout" });
+    expect(stalled.seconds).toBeLessThan(90);
+
+    const endless = await stageOverLink({ parts: 100, everyMs: 40_000 });
+    expect(endless.result).toMatchObject({ ok: false, stage: "download", reason: "timeout" });
+    expect(endless.seconds).toBeLessThan(330);
   });
 
   it("refuses a release whose Ed25519 signature does not verify, before downloading any code", async () => {

@@ -298,6 +298,11 @@ function serializeSingleMessage(message: JsonRpcResponse | JsonRpcNotification):
     if (preSerialized !== null) {
       return `{"jsonrpc":"2.0","id":${JSON.stringify(message.id)},"result":${preSerialized}}`;
     }
+  } else if ("method" in message && message.params !== undefined) {
+    const preSerialized = readPreSerializedJson(message.params);
+    if (preSerialized !== null) {
+      return `{"jsonrpc":"2.0","method":${JSON.stringify(message.method)},"params":${preSerialized}}`;
+    }
   }
   return JSON.stringify(message);
 }

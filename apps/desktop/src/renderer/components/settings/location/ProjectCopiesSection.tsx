@@ -1,5 +1,8 @@
+import { CloneToMachineDialog, type CloneDialogMachine } from "../../projects/CloneToMachineDialog";
 import { useEffect, useMemo, useState } from "react";
 import { CheckCircle, CircleNotch, Desktop, Plus, XCircle } from "@phosphor-icons/react";
+import { isAdeCloudBinding } from "../../../../shared/adeCloud/binding";
+import { BRAND } from "../../../../shared/brand";
 import { THIS_MACHINE_ID } from "../../../../shared/machineIdentity";
 import { computerCountLabel, copyComputers, type RepositoryCopy } from "../../../../shared/repositoryTab";
 import { useActiveRepositoryTab } from "../../../state/repositoryScope";
@@ -7,8 +10,8 @@ import { useRepositoryCopies, useStartOn } from "../../../state/useRepositoryCop
 import { useAppStore } from "../../../state/appStore";
 import { isWebClientMode } from "../../../lib/webClientMode";
 import { ModernRow, ModernRows, ModernSection } from "../primitives";
-import { repoKeyForOriginIdentity } from "../../projects/projectCopies";
-import { retryCopyJob, startCopyJob, subscribeCopyJobReady, useCopyJobs, watchCopyJobs, type CopyJob } from "../../projects/projectCopyJobs";
+import { repoKeyForTab } from "../../projects/projectCopies";
+import { retryCopyJob, subscribeCopyJobReady, useCopyJobs, watchCopyJobs, type CopyJob } from "../../projects/projectCopyJobs";
 import { PROJECT_COPIES_CHANGED_EVENT, requestRemoveProject } from "../../projects/removeProjectRequest";
 
 /** The binding key the tab bar gives a copy: a local folder by its path, a remote copy by its binding key. */
@@ -54,7 +57,7 @@ function ProjectCopiesList() {
   const binding = useAppStore((state) => state.projectBinding);
   const copies = useRepositoryCopies(tab);
   const { choices } = useStartOn(tab);
-  const repoKey = tab?.kind === "account" ? repoKeyForOriginIdentity(tab.repoKeys[0]?.slice("repo:".length) ?? null) : null;
+  const repoKey = repoKeyForTab(tab);
   useEffect(() => (repoKey ? watchCopyJobs(repoKey) : undefined), [repoKey]);
   const jobs = useCopyJobs(repoKey);
 
@@ -71,19 +74,12 @@ function ProjectCopiesList() {
     jobs.find((job) => job.machine.machineId === machineId) ?? null;
   const inUseKey = binding?.kind === "remote" ? binding.key : binding?.rootPath ?? null;
 
+  const [selected, setSelected] = useState<CloneDialogMachine | null>(null);
   if (!tab) return null;
 
   const addCopy = (machineId: string, machineName: string) => {
     if (!repoKey) return;
-    const name = repoKey.split("/").pop() ?? tab.displayName;
-    startCopyJob({
-      repoKey,
-      url: `https://${repoKey}`,
-      name,
-      parentDir: null,
-      displayName: name,
-      machine: { machineId, name: machineName, targetId: machineId === THIS_MACHINE_ID ? null : machineId },
-    });
+    setSelected({ machineId, name: machineName, targetId: machineId === THIS_MACHINE_ID ? null : machineId });
   };
 
   return (
@@ -98,6 +94,7 @@ function ProjectCopiesList() {
         <button
           type="button"
           className="ade-modern-btn ade-modern-btn-danger"
+          data-size="sm"
           onClick={() => requestRemoveProject({ kind: "copy", bindingKey: inUseKey })}
         >
           Remove project…
@@ -105,8 +102,32 @@ function ProjectCopiesList() {
       ) : undefined}
     >
       <ModernRows>
-        {shownCopies.length === 0 && cloneable.length === 0 ? (
-          <ModernRow title="No copy yet" hint="No computer has a folder of this project." />
+        {shownCopies.length === 0 ? (
+          inUseKey && binding && !isAdeCloudBinding(binding) ? (
+            <ModernRow
+              leading={<CopyStateDot online />}
+              title={(
+                <span style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                  <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {binding.kind === "remote" ? binding.runtimeName : "This computer"}
+                  </span>
+                  <span className="kit-tag">In use</span>
+                </span>
+              )}
+              hint={(
+                <span style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                  <code title={binding.rootPath} style={{ overflowWrap: "anywhere" }}>{binding.rootPath}</code>
+                  <span>{binding.kind === "remote" ? `Open on ${binding.runtimeName}.` : "Only on this computer."}</span>
+                </span>
+              )}
+            />
+          ) : cloneable.length === 0 ? (
+            inUseKey && binding ? (
+              <ModernRow title="No local copy yet" hint={`Open on ${BRAND.CLOUD_NAME}. No computer has a local folder of this project yet.`} />
+            ) : (
+              <ModernRow title="No copy yet" hint="No computer has a folder of this project." />
+            )
+          ) : null
         ) : null}
         {shownCopies.map((copy) => {
           const key = tabBindingKey(copy);
@@ -158,13 +179,16 @@ function ProjectCopiesList() {
             />
           );
         })}
-        {repoKey && !webMode
+        {selected && repoKey && <CloneToMachineDialog open machine={selected} repoKey={repoKey}
+          url={`https://${repoKey}`} repoName={tab.displayName} confirmLabel="Add copy"
+          onCancel={() => setSelected(null)} onReady={() => setSelected(null)} />}
+        {repoKey
           ? cloneable.map((choice) => {
             const job = jobFor(choice.machineId);
             return (
               <ModernRow
                 key={`clone\n${choice.machineId}`}
-                leading={<Desktop size={14} aria-hidden style={{ opacity: 0.6, flexShrink: 0 }} />}
+                leading={<Desktop size={14} aria-hidden style={{ color: "var(--kit-text-3)", flexShrink: 0 }} />}
                 title={choice.machineName}
                 hint={job?.status === "failed"
                   ? <span style={{ color: "var(--kit-crit)" }}>{job.failure?.reason ?? "The copy could not be added."}</span>

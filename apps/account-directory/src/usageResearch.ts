@@ -7,9 +7,9 @@ import {
   quotaAddress,
   readBoundedBody,
   secondsUntilNextUtcDay,
-  sha256Hex,
   utcDayKey,
 } from "./sinkUtils";
+import { sha256Hex } from "../../worker-common/src/crypto";
 
 /**
  * `POST /usage-research/daily` — one compact usage report per ADE install per

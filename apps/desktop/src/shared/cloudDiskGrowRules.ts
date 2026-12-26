@@ -3,7 +3,7 @@
  * computer. `adeCloud.ts` re-exports all of it.
  */
 
-import type { CloudAccountState, CloudDiskRefusalReason } from "../../../account-directory/src/cloud/contract";
+import { idleDaysAfterGrowSentence, type CloudAccountState, type CloudDiskRefusalReason } from "../../../account-directory/src/cloud/contract";
 import {
   cloudCatalogOf,
   cloudInstanceType,
@@ -18,7 +18,8 @@ const CLOUD_DISK_GROW_MARGIN_MB = 256;
 /**
  * What a disk grow ADE or an agent asks for may do. There is no plan or
  * account disk, only each size's own maximum:
- * - `plan`: inside the size's own maximum. It grows with nothing to ask.
+ * - `plan`: inside the size's own maximum. It grows with nothing to ask. The
+ *   sentence says when the bigger disk makes the idle cleanup come sooner.
  * - `limit`: it can't grow: the size's maximum (`tier_limit`), or an account
  *   ADE couldn't read (`unavailable`), the server's reasons for the same answer.
  *
@@ -50,7 +51,7 @@ export function cloudDiskGrowFit(
   const type = computer.type === "vm" ? "vm" : "default";
   const maxGb = catalog.sizes.find((size) => size.type === type && size.cpu === computer.cpu && size.memoryGb === computer.memoryGb)?.diskMaxGb;
   // A size asked for by GB (`--disk`) at or under the maximum stops at the last whole step on the server's ladder
-  // (`nextDisk % stepGb === 0`, e.g. Large's 50 GB tops out at 48) instead of being refused for the step past it.
+  // (`nextDisk % stepGb === 0`, e.g. a 50 GB maximum tops out at 48) instead of being refused for the step past it.
   // A free-space ask still needs every GB it asked for.
   const toGb = "toGb" in want && maxGb != null && want.toGb <= maxGb && rounded > maxGb
     ? Math.floor(maxGb / stepGb) * stepGb
@@ -64,7 +65,8 @@ export function cloudDiskGrowFit(
   if (!account) {
     return { kind: "limit", fromGb, toGb, reason: "unavailable", sentence: `${BRAND.NAME} couldn't read your ${BRAND.CLOUD_NAME} account, so it didn't grow this disk. Try again in a minute.` };
   }
-  return { kind: "plan", fromGb, toGb, sentence: `Grow this computer's disk from ${fromGb} GB to ${toGb} GB. The computer restarts.` };
+  const idleNote = idleDaysAfterGrowSentence(account.plan, fromGb, toGb);
+  return { kind: "plan", fromGb, toGb, sentence: `Grow this computer's disk from ${fromGb} GB to ${toGb} GB. The computer restarts.${idleNote ? ` ${idleNote}` : ""}` };
 }
 
 /**

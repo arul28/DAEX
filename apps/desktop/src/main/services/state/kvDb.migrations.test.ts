@@ -1,10 +1,14 @@
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { createLaneWorktreeLockService } from "../lanes/laneWorktreeLockService";
+import { createLaneWorktreeLockService, LaneWorktreeLockedError } from "../lanes/laneWorktreeLockService";
+import { processStartId } from "../shared/lockFile";
 import { pathKey } from "../shared/pathCompare";
 import { openKvDb, packSchemaFastPathUserVersion } from "./kvDb";
 import { getKvDbSchemaFingerprint } from "./kvDbSchemaFingerprint";
@@ -568,6 +572,49 @@ describe("kvDb migrations - lane worktree lock schema", () => {
       expect(service.release({ token: acquired.token })).toBe(1);
       expect(service.release({ token: acquired.token })).toBe(0);
     } finally {
+      db.close();
+    }
+  });
+
+  it("a storage lock of a process that is gone frees its lane after two minutes, and every other lock still blocks", async () => {
+    const dbPath = makeDbPath("ade-kvdb-lane-lock-holder-");
+    const db = await openKvDb(dbPath, createLogger());
+    const other = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", windowsHide: true });
+    try {
+      await once(other, "spawn");
+      const service = createLaneWorktreeLockService({ db, logger: createLogger() });
+      const take = (lane: string, ownerKind: "storage_lifecycle" | "conflict_resolution" = "storage_lifecycle") => service.acquire({
+        laneId: lane, worktreePath: path.join(path.dirname(dbPath), lane), ownerKind, ownerSessionId: randomUUID(), ownerLabel: `Delete: ${lane}`,
+      });
+      const mark = `${other.pid}|${processStartId(other.pid!) ?? ""}`;
+      // A lock as another process, or an older build, left it in the database.
+      const leave = (lane: string, token: string, kind?: "conflict_resolution") =>
+        db.run("update lane_worktree_locks set token = ? where token = ?", [token, take(lane, kind).token]);
+      take("held-here");
+      leave("held-by-other", `a|${mark}`);
+      leave("same-id-other-start", `b|${process.pid}|earlier`);
+      leave("other-kind", `c|${mark}`, "conflict_resolution");
+      leave("older-build", "a-token-without-a-mark");
+      const free = () => ["held-here", "held-by-other", "same-id-other-start", "other-kind", "older-build"].filter((lane) => {
+        try {
+          service.release({ token: take(lane).token });
+          return true;
+        } catch (error) {
+          expect(error).toBeInstanceOf(LaneWorktreeLockedError);
+          return false;
+        }
+      });
+
+      expect(free()).toEqual(["same-id-other-start"]);
+      other.kill("SIGKILL");
+      await once(other, "exit");
+      // Its last heartbeat is new: a removal it started may still run in the lane's folder.
+      expect(free()).toEqual(["same-id-other-start"]);
+      db.run("update lane_worktree_locks set heartbeat_at = ?", [new Date(Date.now() - 2 * 60_000).toISOString()]);
+      expect(service.getActiveForLane("held-by-other")).toEqual([]);
+      expect(free()).toEqual(["held-by-other", "same-id-other-start"]);
+    } finally {
+      other.kill("SIGKILL");
       db.close();
     }
   });

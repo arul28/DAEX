@@ -44,7 +44,7 @@ export function ReclaimConfirmDialog({
         width: "min(560px, 100%)",
         padding: 20,
         boxShadow: "0 28px 90px rgba(0,0,0,0.55)",
-        overflow: "visible",
+        overflowY: "auto",
       }}
     >
         <div style={{ display: "flex", justifyContent: "space-between", gap: 12 }}>
@@ -73,7 +73,12 @@ export function ReclaimConfirmDialog({
               <Banner
                 key={warning.code}
                 layout="inline"
-                model={{ id: `lane-reclaim-warning:${warning.code}`, tone: "warning", title: warning.message }}
+                model={{
+                  id: `lane-reclaim-warning:${warning.code}`,
+                  tone: "warning",
+                  title: warning.message,
+                  detail: warning.detail && <span data-ph-mask="">{warning.detail}</span>,
+                }}
               />
             ))}
           </div>

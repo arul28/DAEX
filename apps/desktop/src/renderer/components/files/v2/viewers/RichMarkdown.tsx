@@ -358,7 +358,7 @@ function extractText(node: HastElement): string {
 }
 
 /** Slug rule: lower-case, ASCII, dashed, dedupe with `-2`, `-3`, ... */
-export function slugify(text: string, taken: Set<string>): string {
+function slugify(text: string, taken: Set<string>): string {
   const base =
     text
       .normalize("NFKD")

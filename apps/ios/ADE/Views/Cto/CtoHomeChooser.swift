@@ -121,6 +121,7 @@ struct CtoHomeChooser: View {
       }
       .padding(.horizontal, 20)
     }
+    .scrollIndicators(.hidden)
     .scrollBounceBehavior(.basedOnSize)
     .background(ADEColor.pageBackground.ignoresSafeArea())
     .task {

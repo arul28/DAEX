@@ -40,7 +40,7 @@ import { createRemoteLaunchBudget } from "../../lib/remoteLaunchBudget";
 import { resolveMachineAdeLayout } from "../projects/machineLayout";
 import { SYNC_REMOTE_COMMAND_RESULT_MAX_BYTES } from "../sync/syncProtocol";
 import { codedError } from "../../../../desktop/src/shared/codedError";
-import { probeRpcLiveness, type RpcLivenessClient } from "../../../../desktop/src/shared/rpcLiveness";
+import { probeRpcLiveness, RPC_LIVENESS_PROBE_TIMEOUT_MS, type RpcLivenessClient } from "../../../../desktop/src/shared/rpcLiveness";
 import { isRuntimeTransportTimeoutError } from "../../../../desktop/src/shared/runtimeErrors";
 import {
   REMOTE_MACHINE_CALL_MAX_TIMEOUT_MS,
@@ -56,6 +56,8 @@ import {
   getSharedAccountDirectoryBaseUrl,
 } from "./sharedAccountAuthService";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { worktreeParentOf } from "../../../../desktop/src/shared/linkedWorktree";
+import { folderPresenceOf, type FolderPresence } from "../../../../desktop/src/shared/projectFolderState";
 
 /** Opening a route, including one re-pair. */
 const CONNECT_BUDGET_MS = 25_000;
@@ -75,6 +77,13 @@ const IDLE_CLOSE_MS = 90_000;
  * alive (2026-11-04, box A to android-test-vm2, fixed only by a brain restart).
  */
 const HEARTBEAT_INTERVAL_MS = 20_000;
+/**
+ * Before a call that may start a cloud computer goes out on a connection that
+ * was quiet this long, one ping must come back in this time. A computer that
+ * fell asleep a moment ago closes nothing: its connection looks open.
+ */
+const SEND_CHECK_QUIET_MS = 2_000;
+const SEND_CHECK_PING_MS = 3_000;
 
 export type RemoteProjectRecord = {
   projectId: string;
@@ -83,10 +92,17 @@ export type RemoteProjectRecord = {
   gitOriginUrl: string | null;
   lastOpenedAt: number;
   catalogVisibility?: "recent" | "system";
-  /** False when the folder is gone on that machine; absent from older brains. */
+  /** Whether the folder is on that machine (`FolderPresence`); both absent from older brains. */
   exists?: boolean;
+  folderState?: FolderPresence["folderState"];
   /** The account project this folder is a copy of; absent from older brains. */
   accountProjectId?: string;
+  /** The repository's main folder there, which `pickLiveCheckout` prefers; absent from older brains. */
+  isMain?: boolean;
+  /** The project's CTO lives in this folder (`pickCtoCheckout`). */
+  holdsCto?: boolean;
+  /** The folder is a Git worktree of another checkout there, not a checkout of its own. False: that machine looked. */
+  isWorktree?: boolean;
 };
 
 export type PooledConnection = {
@@ -123,8 +139,6 @@ export type MachineConnectionPoolOptions = {
   /** `ade/initialize` params every connection in this pool sends. */
   initializeParams: (appVersion: string) => Record<string, unknown>;
   appVersion: string;
-  /** Project roots whose account config resolves the signed-in session. */
-  projectRoots: () => string[];
   /** Who is asking, in user-facing errors: "the CTO", "agents". */
   who: string;
   /** What the target is too old to take: "CTO requests". */
@@ -243,10 +257,14 @@ export function coerceProjects(value: unknown): RemoteProjectRecord[] {
       ...(entry.catalogVisibility === "recent" || entry.catalogVisibility === "system"
         ? { catalogVisibility: entry.catalogVisibility }
         : {}),
-      ...(typeof entry.exists === "boolean" ? { exists: entry.exists } : {}),
+      ...folderPresenceOf(entry),
       ...(typeof entry.accountProjectId === "string" && /^ap_[0-9a-f]{32}$/.test(entry.accountProjectId)
         ? { accountProjectId: entry.accountProjectId }
         : {}),
+      ...(entry.isMain === true ? { isMain: true } : {}),
+      ...(entry.holdsCto === true ? { holdsCto: true } : {}),
+      ...(worktreeParentOf({ rootPath, worktreeOf: entry.worktreeOf }) ? { isWorktree: true }
+        : entry.worktreeOf === null ? { isWorktree: false } : {}),
     }];
   });
 }
@@ -364,6 +382,24 @@ export function createMachineConnectionPool(options: MachineConnectionPoolOption
     probeRpcLiveness(entry.client, livenessProbes);
 
   /**
+   * Whether the machine is there right now, asked just before a send, so a
+   * send never goes out on a connection that died without a close. With other
+   * calls under way on it, also ones that began meanwhile, the ping gets the
+   * full time: a miss drops them too.
+   */
+  const answersNow = async (entry: PooledConnection): Promise<boolean> => {
+    const { client } = entry;
+    if (client.isClosed()) return false;
+    const heardAt = client.lastInboundAt();
+    if (heardAt != null && Date.now() - heardAt < SEND_CHECK_QUIET_MS) return true;
+    // Any reply counts, an error from an older brain included.
+    const ping = (timeoutMs: number): Promise<boolean> => client.call("ping", {}, { timeoutMs })
+      .then(() => true, (error: unknown) => !client.isClosed() && !isRuntimeTransportTimeoutError(error));
+    if (entry.inFlight === 0 && await ping(SEND_CHECK_PING_MS)) return true;
+    return entry.inFlight > 0 && await ping(RPC_LIVENESS_PROBE_TIMEOUT_MS);
+  };
+
+  /**
    * Drop the connection unless it still answers, so the next call redials
    * instead of riding a socket that died without a close.
    */
@@ -392,7 +428,7 @@ export function createMachineConnectionPool(options: MachineConnectionPoolOption
   };
 
   const account = (): Pick<AccountAuthService, "getStatus" | "getAccessToken"> =>
-    getSharedAccountAuthService({ projectRoots: options.projectRoots });
+    getSharedAccountAuthService();
 
   /** A local read of the stored session; no network. */
   const isSignedIn = (): boolean => {
@@ -409,7 +445,7 @@ export function createMachineConnectionPool(options: MachineConnectionPoolOption
   const directory = (): AccountDirectory =>
     new AccountMachineDirectoryService(account(), {
       appVersion: options.appVersion,
-      directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: options.projectRoots }),
+      directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
       pairedStore: pairedStore(),
       onMachinesDropped: (dropped) => {
         const lowerKeys = new Set(dropped.map((entry) => entry.machineKey.trim().toLowerCase()).filter(Boolean));
@@ -463,6 +499,8 @@ export function createMachineConnectionPool(options: MachineConnectionPoolOption
   };
 
   let directoryCache: { at: number; machines: AdeAccountMachine[] } | null = null;
+  /** Cloud computers seen in the list, with what it last said about them. */
+  const cloudMachines = new Map<string, NonNullable<AdeAccountMachine["cloud"]>>();
   const listAccountMachines = async (fresh = false): Promise<AdeAccountMachine[]> => {
     if (!fresh && directoryCache && Date.now() - directoryCache.at < DIRECTORY_CACHE_MS) {
       return directoryCache.machines;
@@ -480,8 +518,14 @@ export function createMachineConnectionPool(options: MachineConnectionPoolOption
         `${BRAND.NAME} couldn't read your account's machines${listed.message ? `: ${listed.message}` : "."}`,
       );
     }
-    directoryCache = { at: Date.now(), machines: listed.machines };
-    return listed.machines;
+    // A list whose read of the cloud part failed leaves `cloud` out. A cloud computer stays one.
+    const machines = listed.machines.map((machine) => {
+      if (machine.cloud) cloudMachines.set(machine.machineKey, machine.cloud);
+      const known = cloudMachines.get(machine.machineKey);
+      return machine.cloud || !known ? machine : { ...machine, cloud: known };
+    });
+    directoryCache = { at: Date.now(), machines };
+    return machines;
   };
 
   const relayProof = async (): Promise<AccountRelayProof | null> => {
@@ -794,6 +838,7 @@ export function createMachineConnectionPool(options: MachineConnectionPoolOption
     clearDirectory: (): void => { directoryCache = null; },
     acquire,
     liveConnection,
+    answersNow,
     /** Whether an open pooled connection to this machine exists; never dials. */
     hasLiveConnection: (machineKey: string): boolean => liveConnection(machineKey) != null,
     dropConnection,

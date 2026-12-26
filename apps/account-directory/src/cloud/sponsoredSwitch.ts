@@ -57,6 +57,17 @@ export async function isTester(env: GravityEnv, userId: string): Promise<boolean
   return Boolean(await env.DB.prepare("select 1 as listed from cloud_sponsored_testers where user_id = ?").bind(userId).first<{ listed: number }>());
 }
 
+/**
+ * The DAEX Free Models paid-fallback switch in force: the setting held under
+ * `FREE_MODELS_FALLBACK` (unset or `off`: a hard off), and `off` with no
+ * `OPENROUTER_FREE_MODELS_KEY`.
+ */
+export function fallbackMode(env: GravityEnv, settings: CloudSettings): CloudSettingValue<"free_models_fallback"> {
+  if (!env.OPENROUTER_FREE_MODELS_KEY?.trim()) return "off";
+  const ceiling = env.FREE_MODELS_FALLBACK?.trim().toLowerCase();
+  return heldUnder("free_models_fallback", settings.free_models_fallback, isCloudSettingValue("free_models_fallback", ceiling) ? ceiling : "off");
+}
+
 /** Whether the switch reaches this account: `all`, or `testers` and it is one. Plan and country aside. */
 export async function switchReaches(env: GravityEnv, account: AccountRow, mode: SponsoredMode): Promise<boolean> {
   if (mode === "off") return false;

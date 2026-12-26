@@ -5,7 +5,7 @@ import { isMeteredStatus } from "./plans";
 import { heldUnder, isCloudSettingValue, readCloudSettings, type CloudSettings } from "./settings";
 import { isTester } from "./sponsoredSwitch";
 import { TURN_TTL_MS } from "./sponsoredTurns";
-import type { AccountRow, ComputerRow } from "./store";
+import { withBotLinks, type AccountRow, type ComputerRow } from "./store";
 
 /**
  * Timed and routed cards (`gravity.ts` `handleAd`, `phase: "timed" | "routed"`).
@@ -438,7 +438,8 @@ export async function owedSidebarCard(
     env.DB.prepare("select phone_id, rate_milli from cloud_phones where user_id = ? and state = 'live' and credits = 1 and ready_at is not null").bind(userId).all<{ phone_id: string; rate_milli: number | null }>(),
   ]);
   const watched = new Set((viewersRes.results ?? []).map((row) => row.instance_id));
-  const awake = (computersRes.results ?? []).filter(
+  const hydratedComputers = await withBotLinks(env, computersRes.results ?? []);
+  const awake = hydratedComputers.filter(
     (computer) => computer.instance_id !== exclude.instanceId && isMeteredStatus(computer.status) && !watched.has(computer.instance_id),
   );
   const phones = (phonesRes.results ?? []).filter((phone) => phone.phone_id !== exclude.phoneId);
@@ -457,6 +458,19 @@ export async function owedSidebarCard(
   const winner = dueCandidates[0];
   if (winner) {
     if (winner.kind === "computer") {
+      if (winner.computer.runner_chat_id) {
+        return {
+          owed: {
+            kind: "computer",
+            instanceId: winner.computer.instance_id,
+            phoneId: null,
+            chatId: winner.computer.runner_chat_id,
+            laneName: null,
+            runnerChatId: winner.computer.runner_chat_id,
+            count: dueCandidates.length,
+          },
+        };
+      }
       const chatRow = await env.DB.prepare(`
         select chat_id from cloud_chat_copies
         where user_id = ? and instance_id = ? and ${NOT_SUBAGENT_COPY_SQL("cloud_chat_copies")}
