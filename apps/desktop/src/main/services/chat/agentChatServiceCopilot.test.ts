@@ -956,15 +956,15 @@ describe("copilot chat runtime", () => {
     ];
     const { events, harness, session } = await openCopilotChat("ask");
     expect(collapseChatTranscriptEvents(events).flatMap(({ event }) => (event.type === "text" ? [event.text] : []))).toEqual(shown);
-    // So do an agent that reads the chat, and the report a parent chat gets.
+    const { parseAgentChatTranscript: parse } = await vi.importActual<typeof import("../../../shared/chatTranscript")>("../../../shared/chatTranscript");
+    vi.mocked(parseAgentChatTranscript).mockImplementation(parse);
+    await flushAllQueuedTranscriptWrites();
+    // So do an agent that reads the chat from its transcript, and the report a parent chat gets.
     const replies = (entries: ReadonlyArray<{ role: string; text: string }> | undefined) =>
       entries?.filter((entry) => entry.role === "assistant").map((entry) => entry.text);
     expect(replies((await harness.service.getChatTranscript({ sessionId: session.id })).entries)).toEqual(shown);
     expect(replies(readPersistedChatState(session.id).recentConversationEntries)).toEqual(shown);
     // And a new Copilot session after a restart, which gets the end of the chat from its transcript.
-    const { parseAgentChatTranscript: parse } = await vi.importActual<typeof import("../../../shared/chatTranscript")>("../../../shared/chatTranscript");
-    vi.mocked(parseAgentChatTranscript).mockImplementation(parse);
-    await flushAllQueuedTranscriptWrites();
     harness.service.forceDisposeAll();
     const { service: reopened } = createService();
     mockState.copilotPooled.send.mockClear();

@@ -22263,9 +22263,10 @@ export function createAgentChatService(args: {
           newestFirst.push(envelope);
           retainedFailureEvents += 1;
           retainedChars += envelopeChars;
-        } else if (omittedHistoryRowMayHoldMessage(envelope)) {
+        } else if (omittedHistoryRowMayHoldMessage(envelope) || envelope.event.type === "transcript_retraction") {
           // A message too large to page: kept as is (small), so a transcript
-          // read can report the gap instead of joining both sides of it.
+          // read can report the gap instead of joining both sides of it. So is
+          // a retraction, or the reply it took back would be read as said.
           newestFirst.push(envelope);
         } else if (newestFirst.length > 0 && newestFirst.at(-1)?.event.type !== "status") {
           newestFirst.push({

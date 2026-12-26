@@ -100,7 +100,7 @@ Return only the title text.
  * agent have been reached", or 2.6's "This is your last step"). Never a
  * title: the caller tries the next model or keeps the title it has.
  */
-const NAMING_META_REPLY = /^(?:the user\b|user (?:asked|wants|requested)\b|here(?:'s| is| are)\b|sure,|certainly\b|i (?:can(?:not|'t)?|will|would|'ll|am|'m)\b|as an ai\b|title\s*:)|\b(?:title string|only a title|the user asked|the user wants|the request asks|max(?:imum)? (?:number of )?steps|this is your last step)\b/iu;
+const NAMING_META_REPLY = /^(?:the user\b|user (?:asked|wants|requested)\b|here(?:'s| is| are)\b|sure,|certainly\b|i (?:can(?:not|'t)?|will|would|'ll|am|'m)\b|as an ai\b|title\s*:|this is your last step\b)|\b(?:title string|only a title|the user asked|the user wants|the request asks|max(?:imum)? (?:number of )?steps)\b/iu;
 const BRAND_WORD = /\b(?:daex|ade)\b/iu;
 
 const MODEL_CONTROL_MARKUP = [

@@ -235,13 +235,19 @@ describe("OpenCode accounts", () => {
     ["a copy that moves away", 0, carryRemove],
     ["a copy OpenCode fails to remove", 1, carryRemove],
   ])("%s takes the opencode.ai login off this computer without revoking it", async (_label, failRemoves, remove) => {
-    const { readOpenCodeCarryCredential, readOpenCodeCredentials, resolveAdeOpenCodeDbPath } = await import("./openCodeCredentials");
+    const {
+      readOpenCodeCarryCredential, readOpenCodeCredentials, readOpenCodeLaunchSecret, readOpenCodeSignedInSources, resolveAdeOpenCodeDbPath,
+    } = await import("./openCodeCredentials");
     const { OPENCODE_DB_REL, carryRow } = await import("../providerLogins/providerLoginCarry");
-    // What the account would take if the removal stopped here.
+    // What the account would take, and a launch would use, if the removal stopped here.
     const halfway: unknown[] = [];
     server.onRemove = () => {
       const row = Buffer.from(JSON.stringify(readOpenCodeCarryCredential(resolveAdeOpenCodeDbPath())));
-      halfway.push(carryRow("opencode").parse!({} as never, new Map([[OPENCODE_DB_REL, row]]), {} as never));
+      halfway.push(
+        carryRow("opencode").parse!({} as never, new Map([[OPENCODE_DB_REL, row]]), {} as never),
+        readOpenCodeSignedInSources(),
+        readOpenCodeLaunchSecret("opencode"),
+      );
     };
     insertCredential({
       id: "zen",
@@ -256,7 +262,7 @@ describe("OpenCode accounts", () => {
 
     expect(readOpenCodeCredentials()).toEqual([]);
     expect(server.revoked).toEqual([]);
-    expect(halfway).toEqual([{ logins: [], skipped: [] }]);
+    expect(halfway).toEqual([{ logins: [], skipped: [] }, [], null]);
   });
 
   it("keeps a synced cloud login signed in when the ADE account cannot be updated", async () => {

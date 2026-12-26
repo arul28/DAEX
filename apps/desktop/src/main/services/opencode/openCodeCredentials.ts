@@ -166,6 +166,9 @@ export function openCodeIntegrationForProvider(providerId: string): string {
   return openCodeSignInViaProvider(id) ?? id;
 }
 
+/** The method id of a row a sign-out detached (see `removeOpenCodeCredentialHere`): no sign-in any more. */
+const DETACHED_METHOD_ID = "daex-removed";
+
 export function readOpenCodeLaunchSecret(
   providerId: string,
   dbPath: string = resolveAdeOpenCodeDbPath(),
@@ -179,7 +182,7 @@ export function readOpenCodeLaunchSecret(
              json_extract(value, '$.expires') AS expires,
              json_extract(value, '$.metadata.orgID') AS orgId
         FROM credential
-       WHERE integration_id = ?
+       WHERE integration_id = ? AND COALESCE(json_extract(value, '$.methodID'), '') <> '${DETACHED_METHOD_ID}'
        ORDER BY (active = 1) DESC, time_updated DESC
        LIMIT 1
     `).get(integrationId) as Record<string, unknown> | undefined;
@@ -295,8 +298,6 @@ export function deleteOpenCodeCredentialRow(dbPath: string, id: string): void {
   writeCredentialRow(dbPath, "DELETE FROM credential WHERE id = ?", id);
 }
 
-const DETACHED_METHOD_ID = "daex-removed";
-
 /** A row `removeOpenCodeCredentialHere` detached and then did not get to delete. */
 export function isDetachedOpenCodeCredential(value: Record<string, unknown>): boolean {
   return value.methodID === DETACHED_METHOD_ID;
@@ -359,9 +360,14 @@ export type OpenCodeSignedInSource = {
   signInKind: HarnessSourceSignInKind | null;
 };
 
+/** The rows that still sign a provider in: not one a sign-out detached and did not get to delete. */
+function usableOpenCodeCredentials(dbPath: string): OpenCodeCredentialSummary[] {
+  return readOpenCodeCredentials(dbPath).filter((row) => row.methodId !== DETACHED_METHOD_ID);
+}
+
 /** OpenCode provider ids with a usable sign-in on this machine (no secrets). */
 export function readOpenCodeSignedInProviderIds(dbPath: string = resolveAdeOpenCodeDbPath()): string[] {
-  return providerIdsForIntegrations(new Set(readOpenCodeCredentials(dbPath).map((row) => row.integrationId)));
+  return providerIdsForIntegrations(new Set(usableOpenCodeCredentials(dbPath).map((row) => row.integrationId)));
 }
 
 /**
@@ -372,7 +378,7 @@ export function readOpenCodeSignedInSources(
   dbPath: string = resolveAdeOpenCodeDbPath(),
 ): OpenCodeSignedInSource[] {
   const signInKindByIntegration = new Map<string, HarnessSourceSignInKind | null>();
-  for (const row of readOpenCodeCredentials(dbPath)) {
+  for (const row of usableOpenCodeCredentials(dbPath)) {
     if (!signInKindByIntegration.has(row.integrationId)) {
       signInKindByIntegration.set(row.integrationId, row.type);
     }
