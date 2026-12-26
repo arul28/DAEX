@@ -22,11 +22,60 @@ export type ProjectSecretValueResult = ProjectSecretSummary & {
   value: string;
 };
 
-export type ProjectSecretSetArgs = {
+/** Save a value under a name, replacing any value it has. */
+export type ProjectSecretUpsertArgs = {
   name: string;
   value: string;
   storage?: ProjectSecretStorage;
+  createOnly?: undefined;
+  secretValue?: undefined;
 };
+
+/**
+ * Save a value only while the project has no secret by that name; otherwise
+ * nothing is written (`projectSecretCreateRefusal` reads the refusal).
+ *
+ * The value is `secretValue`, never `value`: a host from before this ignores
+ * `createOnly` and would replace, but refuses a `set` with no `value`.
+ */
+export type ProjectSecretCreateArgs = {
+  name: string;
+  createOnly: true;
+  secretValue: string;
+  storage?: ProjectSecretStorage;
+  value?: undefined;
+};
+
+export type ProjectSecretSetArgs = ProjectSecretUpsertArgs | ProjectSecretCreateArgs;
+
+/** Why a `createOnly` save wrote nothing. */
+export type ProjectSecretCreateRefusal =
+  /** The project already has a secret by that name. */
+  | "exists"
+  /** The account could not be asked whether it has one. */
+  | "unconfirmed"
+  /** That computer's host is too old to check while saving. */
+  | "unsupported";
+
+export function projectSecretExistsMessage(name: string): string {
+  return `${name} already exists in this project. Its value was not changed.`;
+}
+
+export function projectSecretUnconfirmedMessage(name: string): string {
+  return `Couldn't confirm the save for ${name}. Check again before replacing it.`;
+}
+
+/**
+ * Which refusal a failed `createOnly` save was, or null for any other failure.
+ * Read from the text: only the message survives every hop to another computer.
+ */
+export function projectSecretCreateRefusal(message: string, name: string): ProjectSecretCreateRefusal | null {
+  if (message.includes(projectSecretExistsMessage(name))) return "exists";
+  if (message.includes(projectSecretUnconfirmedMessage(name)) || message.includes(`Couldn't check whether ${name} already exists, so it was not saved.`)) return "unconfirmed";
+  // What older hosts say to a `set` with no `value`.
+  if (message.includes(`${name} needs a value.`) || message.includes("Secret value is required")) return "unsupported";
+  return null;
+}
 
 /**
  * `project_secret.answerWithSaved`: answer the open secret card (`itemId` in

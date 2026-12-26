@@ -12,7 +12,7 @@ import {
   type ProjectSecretRequestCard,
   type ProjectSecretRequestResult,
 } from "../../../shared/projectSecretRequest";
-import type { ProjectSecretSetArgs, ProjectSecretSummary, ProjectSecretsListResult } from "../../../shared/types/projectSecrets";
+import type { ProjectSecretUpsertArgs, ProjectSecretSummary, ProjectSecretsListResult } from "../../../shared/types/projectSecrets";
 import {
   cardTimeoutMs,
   cardWasDeclined,
@@ -34,7 +34,7 @@ export type ProjectSecretRequestDeps = {
   requestChatInput: CardRequestChatInput;
   projectSecrets: {
     listFresh(): Promise<ProjectSecretsListResult>;
-    set(args: ProjectSecretSetArgs): Promise<ProjectSecretSummary>;
+    set(args: ProjectSecretUpsertArgs): Promise<ProjectSecretSummary>;
   };
   /**
    * Temporary private files (`secretTempFiles.ts`) on the machine that runs the

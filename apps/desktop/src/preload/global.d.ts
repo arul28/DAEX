@@ -3910,6 +3910,11 @@ declare global {
           args: { uri: string },
           pin: OpenProjectBinding,
         ) => Promise<string | null>;
+        /** Desktop only: one bounded slice of a stored proof's original file, as base64. */
+        readArtifactRange?: (
+          args: { uri: string; offset: number; length: number },
+          pin: OpenProjectBinding,
+        ) => Promise<{ totalSize: number; offset: number; data: string }>;
         /** `http://127.0.0.1:<port>/<token>` for proof videos, or null when main has none. */
         mediaBaseUrl: () => Promise<string | null>;
         /** Desktop only: the bytes a media server URL would send, or null. */

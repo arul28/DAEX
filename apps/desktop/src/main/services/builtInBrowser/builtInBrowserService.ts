@@ -2730,9 +2730,13 @@ export function createBuiltInBrowserService(args: {
     ): Promise<BuiltInBrowserStopRecordingResult> {
       return serviceForInput(input, sourceWindow).stopRecording(input);
     },
-    /** Side-effect-free check for whether any open browser tab is recording or starting a recording. */
-    hasActiveRecording(): boolean {
-      return allWindowServices().some((service) => service.hasActiveRecording());
+    /** Include parked projects and the interval between stopping capture and publishing the video. */
+    recordingState(windowId?: number): "recording" | "saving" | null {
+      const services = windowId === undefined
+        ? allWindowServices()
+        : [...windowServices.values()].filter(({ win }) => win.id === windowId).map(({ service }) => service);
+      if (services.some((service) => service.hasActiveRecording())) return "recording";
+      return services.some((service) => service.hasSavingRecording()) ? "saving" : null;
     },
     /**
      * A step caption (`ade proof step`) for the browser recordings in scope:
@@ -11548,6 +11552,7 @@ function createBuiltInBrowserWindowService(args: {
      */
     listTabIds: (): string[] => tabs.map((tab) => tab.id),
     hasActiveRecording: (): boolean => tabs.some((tab) => Boolean(tab.recording) || tab.recordingStarting === true),
+    hasSavingRecording: tabCapabilities.hasSavingRecording,
     /** This collection's tab id for a `WebContents`, or null. */
     tabIdForWebContents: (wc: WebContents): string | null => tabForWebContents(wc)?.id ?? null,
     describeTabForWebContents: (wc: WebContents) => {
