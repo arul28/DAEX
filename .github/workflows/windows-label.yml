@@ -15,12 +15,16 @@ on:
 permissions:
   contents: read
 
-# One group per pull request and label: another label added during a run
-# does not cancel it. A new push cancels the old label run because CI
-# runs the matrix itself when the push saw the label. An unlabeled push
-# must not cancel a label added to the same head just after that push.
+# A push with the label runs Windows in CI. Cancel only the label run for
+# the commit it replaced. A delayed push must never cancel a newer request.
+# Retries of push events and unrelated labels get their own group.
 concurrency:
-  group: windows-label-${{ github.event.pull_request.number }}-${{ github.event.label.name || (contains(github.event.pull_request.labels.*.name, 'windows') && 'windows') || github.run_id }}
+  group: >-
+    windows-label-${{ github.event.pull_request.number }}-${{
+    github.event.label.name == 'windows' && github.event.pull_request.head.sha ||
+    github.event.action == 'synchronize' && github.run_attempt == 1 &&
+    contains(github.event.pull_request.labels.*.name, 'windows') && github.event.before ||
+    github.run_id }}
   cancel-in-progress: true
 
 jobs:
