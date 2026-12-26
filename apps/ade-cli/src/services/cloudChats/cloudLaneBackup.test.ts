@@ -11,7 +11,7 @@ import { buildAdeGitignore } from "../../../../desktop/src/shared/adeLayout";
 import { windowsScaledTimeout } from "../../../vitest.timeouts";
 import { removeDeletedLaneSnapshot, saveDeletedLaneSnapshot } from "../../../../desktop/src/main/services/lanes/deletedLaneSnapshots";
 import { unownedBranchId } from "../../../../desktop/src/main/services/git/unownedBranches";
-import { putBackRestoredFiles } from "../../../../desktop/src/main/services/git/setupFiles";
+import { restoredFilesAtSetupStart } from "../../../../desktop/src/main/services/git/setupFiles";
 import { ignoredCopyId, mainFolderIgnoredCopyId } from "./cloudIgnoredCopy";
 import { readGitOriginUrl } from "../../../../desktop/src/main/services/projects/recentProjectSummary";
 import { normalizeGitRemoteIdentity } from "../../../../desktop/src/shared/crossMachineHandoff";
@@ -710,12 +710,24 @@ describe("lane backups", () => {
 
     const target = copyBranchClone(origin);
     write(target, "config/other.json", "here\n");
+    // The same file is there, with another mode.
+    write(target, "config/local.json", "{}\n");
+    fs.chmodSync(path.join(target, "config/local.json"), 0o700);
     await restoreUnownedBranches({ api: server.api, instanceId: "box2", machineKey: "key-new", laneId: LANE, formerMachineKey: "key-old", worktreePath: target, projectRoot: target, logger });
     // The setup of the new lane writes its own, and the lane's comes back.
-    write(target, ".env", "TOKEN=template\n");
-    putBackRestoredFiles(target);
-    expect(fs.readFileSync(path.join(target, ".env"), "utf8")).toBe("TOKEN=mine\n");
-    if (process.platform !== "win32") expect(fs.statSync(path.join(target, ".env")).mode & 0o777).toBe(0o600);
+    const setup = (ended: "ok" | "failed") => {
+      const end = restoredFilesAtSetupStart(target);
+      write(target, ".env", "TOKEN=template\n");
+      end(ended);
+      return fs.readFileSync(path.join(target, ".env"), "utf8");
+    };
+    // Also after a setup that failed, and after its next try.
+    expect([setup("failed"), setup("failed")]).toEqual(["TOKEN=mine\n", "TOKEN=mine\n"]);
+    const modeOf = (file: string) => fs.statSync(path.join(target, file)).mode & 0o777;
+    if (process.platform !== "win32") expect([modeOf(".env"), modeOf("config/local.json")]).toEqual([0o600, fs.statSync(path.join(source, "config/local.json")).mode & 0o777]);
+    // A file that was edited since is the person's: no later setup brings the saved one back over it.
+    write(target, ".env", "TOKEN=edited\n");
+    expect(setup("ok")).toBe("TOKEN=template\n");
     if (process.platform === "linux") expect(fs.existsSync(path.join(target, ".GIT"))).toBe(false);
     expect(git(target, "status", "--porcelain", "-uall")).toBe("?? config/other.json");
 

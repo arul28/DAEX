@@ -127,22 +127,33 @@ function placeOf(root: string, file: string): string | null {
   return path.join(at, segments[segments.length - 1]!);
 }
 
+/** Whether the file at `target` is the saved one: the same bytes, or the same link. */
+function isSaved(target: string, there: fs.Stats, file: IgnoredFile): boolean {
+  if ("link" in file) return there.isSymbolicLink() && fs.readlinkSync(target) === file.link;
+  const data = Buffer.from(file.data, "base64");
+  return there.isFile() && there.size === data.byteLength && fs.readFileSync(target).equals(data);
+}
+
+/** Windows keeps no such mode. */
+const hasSavedMode = (there: fs.Stats, file: IgnoredFile): boolean => process.platform === "win32" || !("mode" in file) || (there.mode & 0o777) === file.mode;
+
 /** Puts one file in its place. `replace`: over what a setup wrote there. False when another one stays there. */
 function putFile(root: string, file: IgnoredFile, replace: boolean): boolean {
   const target = placeOf(root, file.path);
   if (!target) return false;
   const there = fs.lstatSync(target, { throwIfNoEntry: false });
-  const data = "data" in file ? Buffer.from(file.data, "base64") : null;
   if (there) {
-    const same = data ? there.isFile() && there.size === data.byteLength && fs.readFileSync(target).equals(data) : there.isSymbolicLink() && "link" in file && fs.readlinkSync(target) === file.link;
-    if (same) return true;
+    if (isSaved(target, there, file)) {
+      if ("mode" in file && !hasSavedMode(there, file)) fs.chmodSync(target, file.mode);
+      return true;
+    }
     if (!replace || there.isDirectory()) return false;
     fs.rmSync(target);
   }
   fs.mkdirSync(path.dirname(target), { recursive: true });
   // `wx`: never through a link, or over a file, that appeared meanwhile.
-  if (data && "mode" in file) {
-    fs.writeFileSync(target, data, { mode: file.mode, flag: "wx" });
+  if ("mode" in file) {
+    fs.writeFileSync(target, Buffer.from(file.data, "base64"), { mode: file.mode, flag: "wx" });
     // The mode of a new file is cut by the process's umask.
     fs.chmodSync(target, file.mode);
   } else if ("link" in file) {
@@ -180,10 +191,11 @@ async function excludeHere(cwd: string, files: readonly string[]): Promise<void>
  * Puts the saved files back in `cwd` (the top of a checkout). `left` counts
  * those that another file, or a tracked one, is in the way of; `failed` those
  * that this computer couldn't write (a link on Windows). One of them never
- * stops the others. `putBack` writes the restored ones again over what a setup
- * made of them.
+ * stops the others. `atSetupStart` looks at the restored ones as a setup
+ * begins, and answers how to write them again over what it made of them: only
+ * those that are still as they were saved, never one that was edited since.
  */
-export async function restoreIgnoredFiles(cwd: string, bundle: Buffer): Promise<{ files: number; left: number; failed: number; putBack: () => void }> {
+export async function restoreIgnoredFiles(cwd: string, bundle: Buffer): Promise<{ files: number; left: number; failed: number; atSetupStart: () => () => void }> {
   try {
     const files = readList(bundle);
     const index = await runGit(["ls-files", "-z", "--cached"], { cwd, timeoutMs: GIT_TIMEOUT_MS, maxOutputBytes: 64 * 1024 * 1024 });
@@ -200,7 +212,14 @@ export async function restoreIgnoredFiles(cwd: string, bundle: Buffer): Promise<
         return false;
       }
     });
-    return { files: put.length, left: files.length - put.length - failed, failed, putBack: () => put.forEach((file) => putFile(cwd, file, true)) };
+    return { files: put.length, left: files.length - put.length - failed, failed, atSetupStart: () => {
+      const asSaved = put.filter((file) => {
+        const target = placeOf(cwd, file.path);
+        const there = target ? fs.lstatSync(target, { throwIfNoEntry: false }) : undefined;
+        return target != null && there != null && isSaved(target, there, file) && hasSavedMode(there, file);
+      });
+      return () => asSaved.forEach((file) => putFile(cwd, file, true));
+    } };
   } catch (error) {
     throw new Error(`${BRAND.NAME} couldn't put back the files that Git ignores (${codeOf(error)}).`);
   }

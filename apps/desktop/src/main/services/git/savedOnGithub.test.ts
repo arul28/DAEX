@@ -98,4 +98,11 @@ it("finds the commits where GitHub has them now: a branch or pull request that w
   commit(clone, "five");
   git(clone, "revert", "--no-edit", "HEAD");
   expect(await ask()).toEqual({ count: 2, unchecked: false });
+
+  // Another branch was made from them elsewhere and went on: this clone never saw it.
+  git(elsewhere, "fetch", "-q", clone, "lane");
+  git(elsewhere, "switch", "-q", "-c", "release", "FETCH_HEAD");
+  commit(elsewhere, "six");
+  git(elsewhere, "push", "-q", "origin", "release");
+  expect(await ask()).toEqual({ count: 0, unchecked: false });
 }, 60_000);

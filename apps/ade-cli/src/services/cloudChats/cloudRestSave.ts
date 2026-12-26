@@ -1252,7 +1252,8 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
       if (!lanes) copiesSaved = false;
       archivedLanesOf.set(runtime, lanes?.filter((lane) => lane.archivedAt) ?? []);
     }));
-    const sessionsToSave = (runtime: AdeRuntime, limit: number): TerminalSessionSummary[] => [
+    /** `limit` null: every one of them, for a step that says whether all is saved. */
+    const sessionsToSave = (runtime: AdeRuntime, limit: number | null): TerminalSessionSummary[] => [
       ...runtime.sessionService.list({ limit, includeArchived: false }),
       ...(archivedLanesOf.get(runtime) ?? []).flatMap((lane) =>
         runtime.sessionService.list({ laneId: lane.id, limit, includeArchived: true }).filter((row) => row.archivedAt != null && row.archivedAt >= lane.archivedAt!)),
@@ -1263,7 +1264,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     for (const runtime of runtimes) {
       let rows: TerminalSessionSummary[] = [];
       try {
-        rows = sessionsToSave(runtime, 200);
+        rows = sessionsToSave(runtime, null);
       } catch (error) {
         copiesSaved = false;
         logger.warn("cloud.rest_save_sessions_read_failed", { error: errorText(error) });
@@ -1505,7 +1506,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
       if (!chat) continue;
       let rows: TerminalSessionSummary[] = [];
       try {
-        rows = sessionsToSave(runtime, 500);
+        rows = sessionsToSave(runtime, null);
       } catch (error) {
         copiesSaved = false;
         logger.warn("cloud.rest_save_sessions_read_failed", { error: errorText(error) });
@@ -1643,7 +1644,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         if (!chat) continue;
         let rows: TerminalSessionSummary[] = [];
         try {
-          rows = sessionsToSave(runtime, 200);
+          rows = sessionsToSave(runtime, null);
         } catch (error) {
           copiesSaved = false;
           logger.warn("cloud.rest_save_sessions_read_failed", { error: errorText(error) });

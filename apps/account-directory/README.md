@@ -1252,7 +1252,7 @@ copy says nothing of one either, as its computer.
 Deleting a computer keeps its copies. Deleting a chat removes its parts,
 messages and capsule. Deleting a lane removes its sessions, capsules, Git
 summaries and its computer's saved `@` menu (`DELETE /cloud/instances/:id` with no `keepLane`,
-or `DELETE /cloud/lanes/without-computer/:lane`); its backups stay 30 days for the undo, except
+or `DELETE /cloud/lanes/without-computer/:lane`); its backups stay 30 days for the undo, with
 the files git ignored. A computer deletes the
 backup of a lane whose work is all on GitHub, with every backup of that lane
 it restored. Deleting the account (Clerk `user.deleted`) removes the R2

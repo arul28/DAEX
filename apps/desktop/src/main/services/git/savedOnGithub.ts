@@ -45,6 +45,8 @@ const LIST_MAX_BYTES = 64 * 1024 * 1024;
 const FAILED_ASK_KEPT_MS = 15_000;
 /** Branches this clone saw the commits on that are looked at again. */
 const SEEN_ON_MAX = 20;
+/** Other branches that went on since this clone last fetched: with more of them, the answer is "could not check". */
+const OTHER_BRANCHES_MAX = 100;
 const FULL_SHA = /^[0-9a-f]{40,64}$/;
 const READ_ENV: NodeJS.ProcessEnv = { GIT_TERMINAL_PROMPT: "0", ...GIT_ENGLISH_MESSAGES_ENV, ...GIT_NO_LAZY_FETCH_ENV };
 
@@ -163,9 +165,14 @@ async function compareWith(github: GithubTips, tip: string, args: SavedAsk): Pro
     const branch = line.trim().slice("refs/remotes/origin/".length);
     if (branch) add(`refs/heads/${branch}`, github.heads.get(branch));
   }
-  const missing = await notHere(cwd, candidates, timeoutMs);
-  let complete = missing != null && seenOn.exitCode === 0;
-  if (missing?.length) {
+  let complete = seenOn.exitCode === 0;
+  // Then every other branch: one made from these commits elsewhere holds them too. A pull request that DAEX has no
+  // record of is not looked at (a repository has thousands): its work can read as not on GitHub, never as saved.
+  const others = new Map([...github.heads].map(([branch, sha]) => [`refs/heads/${branch}`, sha]));
+  for (const [heads, max] of [[candidates, Infinity], [others, OTHER_BRANCHES_MAX]] as const) {
+    const missing = await notHere(cwd, heads, timeoutMs);
+    if (!missing || missing.length > max) complete = false;
+    if (!missing?.length || missing.length > max) continue;
     const fetched = await runGitWithGithubAuthFallback(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--refmap=", "origin", ...missing], { cwd, timeoutMs: LIST_TIMEOUT_MS, env: READ_ENV });
     if (fetched.exitCode !== 0) complete = false;
     left = await countWithout(cwd, tip, github.tips, timeoutMs);

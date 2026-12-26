@@ -100,24 +100,33 @@ export async function withoutSetupFiles(worktreePath: string, lines: readonly st
 
 /** The latest lanes whose saved files came back and whose setup has not ended yet. */
 const HELD_LANES = 4;
-const restored = new Map<string, () => void>();
+const restored = new Map<string, () => () => void>();
 
 /**
  * A lane that comes back on a new computer has its own `.env` again before
  * its setup runs, and a setup writes a fresh one over it (an env file, a
- * copied path, a script). `putBack` writes the lane's own once more at the end
- * of the setup's blocking steps, before anyone works in the lane.
+ * copied path, a script). The lane's own are written once more at the end of
+ * the setup's blocking steps, before anyone works in the lane. `atSetupStart`
+ * says which: a file the person changed before that setup began is not one.
  */
-export function holdRestoredFiles(worktreePath: string, putBack: () => void): void {
+export function holdRestoredFiles(worktreePath: string, atSetupStart: () => () => void): void {
   const key = path.resolve(worktreePath);
   restored.delete(key);
-  restored.set(key, putBack);
+  restored.set(key, atSetupStart);
   if (restored.size > HELD_LANES) restored.delete(restored.keys().next().value!);
 }
 
-export function putBackRestoredFiles(worktreePath: string): void {
+/** A setup with nothing to do is over. */
+export function forgetRestoredFiles(worktreePath: string): void {
+  restored.delete(path.resolve(worktreePath));
+}
+
+/** Called as a setup starts; the answer, as its blocking steps end, puts the files back. After a failed setup they are held for its next try. */
+export function restoredFilesAtSetupStart(worktreePath: string): (ended: "ok" | "failed") => void {
   const key = path.resolve(worktreePath);
-  const putBack = restored.get(key);
-  restored.delete(key);
-  putBack?.();
+  const putBack = restored.get(key)?.();
+  return (ended) => {
+    if (ended === "ok") restored.delete(key);
+    putBack?.();
+  };
 }

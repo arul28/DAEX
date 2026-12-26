@@ -1405,7 +1405,8 @@ async function restoreIgnoredOf(args: Parameters<typeof restoreUnownedBranches>[
       if (!backup) continue;
       const cwd = await git(folder, ["rev-parse", "--show-toplevel"]);
       const put = await restoreIgnoredFiles(cwd, await readPartsPatiently(api, backup));
-      if (backup === ofLane) holdRestoredFiles(cwd, put.putBack);
+      // On the person's own machine no setup follows.
+      if (backup === ofLane && args.instanceId) holdRestoredFiles(cwd, put.atSetupStart);
       const left = put.failed + put.left;
       logger.info("cloud.ignored_files_restored", { laneId, files: put.files, left });
       result.files += left;
