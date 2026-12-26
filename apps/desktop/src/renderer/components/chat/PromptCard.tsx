@@ -7,9 +7,11 @@
  * (`ChatComposerShell`) the box itself becomes the card, so there is never a
  * box in a box; anywhere else it draws its own edge.
  *
- * A card people see all day (a command, a plan) passes no `art`. One whose
- * answers need the room (a question) passes `scene`: the whole card is the sky,
- * with the question and its facts on it and the answers as solid tiles.
+ * Every ask has its drawing: an approval people see all day too
+ * (`AgentCardComposer`), with one that says what is asked and no more height
+ * for it. A plan, which is a page to read, passes no `art`. One whose answers
+ * need the room (a question) passes `scene`: the whole card is the sky, with
+ * the question and its facts on it and the answers as solid tiles.
  */
 import { createContext, useContext, type CSSProperties, type DragEvent, type KeyboardEvent, type MouseEvent, type ReactNode, type Ref } from "react";
 import { GearSix, Robot, X } from "@phosphor-icons/react";
