@@ -94,8 +94,16 @@ function deletesFiles(parts: readonly string[]): boolean {
     const run = part.replace(BEFORE_PROGRAM, "");
     return /^(?:\S*[\\/])?(?:rm|rmdir|rd|unlink|shred|del|erase|remove-item|ri)(?:\.exe)?(?:\s|$)/i.test(run)
       || /^(?:\S*\/)?find\s.*(?:\s-delete\b|-exec\s+(?:\S*\/)?rm\s)/i.test(run)
-      || /^git(?:\.exe)?\s+(?:-(?:c|-git-dir|-work-tree)\s+[^-\s]\S*\s+|-\S+\s+)*(?:clean|rm)(?:\s|$)/i.test(run);
+      || gitDeletes(run);
   });
+}
+
+/** `git clean` and `git rm`, but not their dry run (`-n`), which only lists the files. What follows `-e` or `--` is a name, not an option. */
+function gitDeletes(run: string): boolean {
+  const options = run.match(/^git(?:\.exe)?\s+(?:-(?:c|-git-dir|-work-tree)\s+[^-\s]\S*\s+|-\S+\s+)*(?:clean|rm)(?=\s|$)(.*)/is)?.[1];
+  if (options === undefined) return false;
+  const own = options.split(/\s--(?=\s|$)/)[0]!.replace(/\s(?:-[a-z]*e|--exclude)\s+\S+/gi, "");
+  return !/\s(?:--dry-run|-[dfiqrx]*n[dfinqrx]*)(?=\s|$)/i.test(own) || /\s--no-dry-run\b/.test(own);
 }
 
 /** The program a command runs first, for the terminal's one line. */
@@ -118,7 +126,7 @@ function hostOf(url: string | null): string | null {
 }
 
 /** The title and the drawing of an approval, from the request's own metadata and what the card already read from it. */
-export function approvalSubject(meta: Record<string, unknown> | undefined, read: { command: string | null; paths: readonly string[]; tool: string | null }): ApprovalSubject {
+export function approvalSubject(meta: Record<string, unknown> | undefined, read: { command: string | null; paths: readonly string[]; tool: string | null; words?: string | null }): ApprovalSubject {
   // Where each provider keeps what its call was given: Claude and the ACP agents, Cursor and Droid, Copilot, Muse.
   const given = [meta?.input, meta?.toolInput, meta?.request, meta?.subject].flatMap((value) => record(value) ?? []);
   const field = (...names: string[]): string | null => {
@@ -131,6 +139,8 @@ export function approvalSubject(meta: Record<string, unknown> | undefined, read:
   const raw = record(meta?.raw);
   // Pi's own gate names the tool it holds as the ask's source.
   const tool = read.tool ?? field("toolName") ?? (meta?.origin === "approval" ? text(meta.sourceId) : null);
+  // That gate's words are the command or the path itself; an extension's own question is prose.
+  const held = meta?.origin === "approval" ? text(read.words) : null;
   const mcp = mcpTool(tool);
   const serverName = mcp?.server ?? text(meta?.serverName) ?? field("serverName") ?? text(raw?.mcp_server_name) ?? text(raw?.mcpServerName);
   if (mcp && !serverName) return { about: { kind: "app" }, wants: `wants to use ${mcp.tool}`, serverName: null };
@@ -146,7 +156,7 @@ export function approvalSubject(meta: Record<string, unknown> | undefined, read:
   // A tool's own name says more than the provider's kind for it ("Delete" is a write to Cursor).
   const what = [tool, text(meta?.toolKind), field("kind"), text(meta?.type), text(meta?.risk)].map(known).find((entry) => entry !== null) ?? null;
   // OpenCode lists the commands themselves.
-  const command = read.command ?? field("command", "cmd", "CommandLine") ?? (what === COMMAND && resources.length ? resources.join("\n") : null);
+  const command = read.command ?? field("command", "cmd", "CommandLine") ?? (what === COMMAND ? resources.join("\n") || held : null);
   if (command && (!what || what === COMMAND || what === DELETE)) {
     const parts = commandParts(command.slice(0, READ_COMMAND_MAX_CHARS));
     return deletesFiles(parts)
@@ -154,7 +164,7 @@ export function approvalSubject(meta: Record<string, unknown> | undefined, read:
       : { about: { kind: "command", label: programOf(parts) }, wants: COMMAND.wants as string, serverName: null };
   }
 
-  const one = field("file_path", "filePath", "path", "fileName", "notebook_path");
+  const one = field("file_path", "filePath", "path", "fileName", "notebook_path") ?? (held && !/^\{|\n/.test(held) ? held : null);
   const paths = read.paths.length ? read.paths : one ? [one] : resources;
   // Codex names no tool for a file change: its request carries the folder it asks for.
   const found = what ?? (meta && "grantRoot" in meta ? EDIT : null);

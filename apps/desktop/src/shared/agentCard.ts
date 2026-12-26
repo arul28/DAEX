@@ -558,7 +558,8 @@ export function approvalAgentName(family: string | null | undefined): string {
 }
 
 /** DAEX's own titles that say only that an approval is asked for. */
-const EMPTY_TITLE = /^(?:copilot [\w-]+ permission|(?:cursor|cursor sdk|droid) permission required|additional permissions requested|.+ needs permission)$/i;
+const EMPTY_TITLE = /^(?:copilot [\w-]+ permission|(?:cursor|cursor sdk|droid) permission required|additional permissions requested)$/i;
+const EMPTY_ACP_TITLE = /^.+ needs permission$/i;
 /** DAEX's own titles that say no more than the plain one: "Allow Bash?", "Run bash?", "Muse wants to run a command", "Cursor asks before changing this file". */
 const PLAIN_TITLE = /^(?:(?:allow|run) \S+(?: once)?\?|muse wants .+|cursor asks before .+)$/i;
 
@@ -602,11 +603,12 @@ export function buildToolApprovalAgentCard(input: ToolApprovalAgentCardInput): A
       ? { label: grantLabel ?? AGENT_CARD_LABELS.allowCommandForChat, scope: "command" as const }
       : { label: grantLabel ?? (tool ? AGENT_CARD_LABELS.allowToolForChat(tool) : AGENT_CARD_LABELS.allowServerForChat), scope: "tool" as const };
   const agent = input.askerName ?? approvalAgentName(input.request.source);
-  const { about, wants, serverName } = approvalSubject(meta, { command, paths, tool });
+  const { about, wants, serverName } = approvalSubject(meta, { command, paths, tool, words: input.request.description });
   // The asker's own title can quote what it runs (a Pi extension's confirm sets
   // any title): masked like every approval line on screen. It is the title when
   // the ask says nothing else, and else a line of its own.
-  const ownTitle = title && !EMPTY_TITLE.test(title) && !(wants && PLAIN_TITLE.test(title)) ? redactCommandLine(title) : null;
+  const empty = title && (EMPTY_TITLE.test(title) || (input.request.source === "acp" && EMPTY_ACP_TITLE.test(title)));
+  const ownTitle = title && !empty && !(wants && PLAIN_TITLE.test(title)) ? redactCommandLine(title) : null;
   const headline = wants || !ownTitle ? AGENT_CARD_LABELS.approveHeadline(agent, wants) : ownTitle;
   const explained = commandSummaryOf(input.request, command, agent);
   // A summary takes the place of the other words, so it carries that line too.
