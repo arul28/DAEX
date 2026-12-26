@@ -234,7 +234,7 @@ const CLI_SIGN_IN: Readonly<Record<ProviderId, Support>> = {
   codex: cliSignIn("`auth.json` in the launch's `CODEX_HOME`", "its sign-in onboarding, or \"access token could not be refreshed\""),
   cursor: {
     level: "daex",
-    via: "`cursor-agent status --format json` before launch (one spawn of DAEX's pinned copy, a sign-in kept ten minutes; `CURSOR_API_KEY` or `GROK_BUILD_API_KEY` counts), then its signed-out screen (\"Press any key to log in\")",
+    via: "`cursor-agent status --format json` before launch (one spawn of DAEX's pinned copy, a sign-in kept ten minutes; `CURSOR_API_KEY`, `GROK_BUILD_API_KEY` or `CURSOR_API_KEY_FILE` counts), then its signed-out screen (\"Press any key to log in\")",
   },
   droid: cliSignIn("Factory's `auth.v2.*` files or `FACTORY_API_KEY`", "\"Authentication failed. Please log in using /login\""),
   opencode: none("Opens on OpenCode's free models when signed out, so there is nothing to hold; `/connect` adds a provider in the TUI."),
@@ -678,7 +678,7 @@ export const PROVIDER_PROFILES: Readonly<Record<ProviderId, ProviderSurfaceProfi
       goals: {
         level: "partial",
         via: "OpenCode's goal plugin: `/goal <objective>|pause|resume|clear` through `client.session.command` (between turns as the chat's own `/goal` turn, during one straight to the command endpoint with `delivery: \"queue\"`); status from `rpc.call` `opencode.goal` `get` on reopen and after a gap, then its `rpc.opencode.goal.changed` event (active, paused with its reason, complete as reached, rounds as checks)",
-        gap: "Read from the OpenCode 2.4.3 binary, not yet checked with a live goal. The plugin has no edit, so an edit sets a new goal and restarts its rounds. Needs the server to list the `goal` command.",
+        gap: "Set, pause and clear were checked on a live OpenCode 2.6.7 server; a goal that runs to its end was not. The plugin has no edit, so an edit sets a new goal and restarts its rounds. Needs the server to list the `goal` command.",
         edit: true,
         pauseResume: true,
         clear: true,
@@ -734,7 +734,7 @@ export const PROVIDER_PROFILES: Readonly<Record<ProviderId, ProviderSurfaceProfi
       goals: {
         level: "partial",
         via: "OpenCode's goal plugin on DAEX's server: `rpc.call` `opencode.goal` `get` at attach and after a gap, then its `rpc.opencode.goal.changed` event (active, paused, complete); shown on the Work row and the terminal header",
-        gap: "Read from the OpenCode 2.4.3 binary, not yet checked with a live goal. The row cannot change the goal.",
+        gap: "`get` and the event were checked on a live OpenCode 2.6.7 server, not in a live TUI. The row cannot change the goal.",
       },
     },
   },

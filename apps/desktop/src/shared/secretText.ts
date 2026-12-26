@@ -24,6 +24,7 @@ const SECRET_PATTERNS: readonly RegExp[] = [
   /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/,
   /\blin_(?:api|oauth)_[A-Za-z0-9]{30,}/,
   /\bnpm_[A-Za-z0-9]{36}\b/,
+  /\b(?:crsr|grok)_[A-Za-z0-9]{24,}/,
 ];
 
 /**

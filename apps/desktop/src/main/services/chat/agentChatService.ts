@@ -1889,6 +1889,7 @@ import {
   parseAgentChatTranscript,
   parseAgentChatTranscriptAsync,
   readSteerQueueStanding,
+  retractedMessageIds,
   steerReachedModel,
   type UserMessageChatEvent,
 } from "../../../shared/chatTranscript";
@@ -2212,7 +2213,7 @@ import {
 } from "./copilotSlashCommands";
 import type { CopilotRewindListing, CopilotRewindPreview, CopilotRewindResult } from "./copilotSdkProtocol";
 import type { CopilotSdkQueueRequest, CopilotSdkQueueResult, CopilotSdkTaskControl, CopilotSdkTaskControlResult } from "./copilotSdkProtocol";
-import { copilotPersonAnswer } from "./copilotSdkProtocol";
+import { copilotAssistedAnswer, copilotPersonAnswer } from "./copilotSdkProtocol";
 import { copilotBreadcrumb, reportCopilotProblem } from "./copilotSentry";
 import { classifyCopilotError, createCopilotSdkEventMapperState, nextCopilotTurnMapperState, mapCopilotSdkEvent, mapCopilotSubagentEventsToTranscript, copilotGoalBlockedDetail, copilotSdkDoneUsage, copilotTurnOwnPaths, isCopilotFusionPassEvent, takeCopilotFusionTurnNotice, type CopilotSdkEventMapperState } from "./copilotSdkEventMapper";
 import { copilotParentDomainApproval, copilotSessionApproval, copilotSessionApprovalLabel, copilotShellRequestReadsOnly, copilotUserInputReply, evaluateCopilotPermissionPolicy } from "./copilotSdkPermissions";
@@ -7576,6 +7577,8 @@ type ManagedChatSession = {
     turnId?: string;
     /** The latest assistant message joined into this entry. */
     messageId?: string;
+    /** Its assistant messages apart, in memory only, so a `transcript_retraction` can take one back. */
+    parts?: Array<{ messageId?: string; text: string }>;
   }>;
   /**
    * Steers whose row this process showed as `accepted` and that no one has
@@ -8081,7 +8084,8 @@ type SessionTurnCollector = {
   unattended?: boolean;
   resolve: (value: AgentChatBackgroundTurnResult) => void;
   reject: (error: Error) => void;
-  outputText: string;
+  /** The reply so far, by message, so a `transcript_retraction` can take one back. */
+  output: Array<{ messageId?: string; text: string }>;
   turnId: string | null;
   turnStarted: boolean;
   usage?: {
@@ -22259,9 +22263,10 @@ export function createAgentChatService(args: {
           newestFirst.push(envelope);
           retainedFailureEvents += 1;
           retainedChars += envelopeChars;
-        } else if (omittedHistoryRowMayHoldMessage(envelope)) {
+        } else if (omittedHistoryRowMayHoldMessage(envelope) || envelope.event.type === "transcript_retraction") {
           // A message too large to page: kept as is (small), so a transcript
-          // read can report the gap instead of joining both sides of it.
+          // read can report the gap instead of joining both sides of it. So is
+          // a retraction, or the reply it took back would be read as said.
           newestFirst.push(envelope);
         } else if (newestFirst.length > 0 && newestFirst.at(-1)?.event.type !== "status") {
           newestFirst.push({
@@ -23595,7 +23600,9 @@ export function createAgentChatService(args: {
     // covers through it covers all of it.
     const fromTranscript: Array<SessionMetadataConversationEntry & { displayText?: string; turnId?: string; messageId?: string; at?: string }> = [];
     try {
-      for (const { event, timestamp } of readRecentTranscriptEnvelopes(managed)) {
+      const envelopes = readRecentTranscriptEnvelopes(managed);
+      const retracted = retractedMessageIds(envelopes);
+      for (const { event, timestamp } of envelopes) {
         if (sinceIso && timestamp < sinceIso) continue;
         if (isCtoReviewMessage(event)) continue;
         if (event.type === "user_message") {
@@ -23603,6 +23610,7 @@ export function createAgentChatService(args: {
           const displayText = event.displayText?.trim();
           if (text) fromTranscript.push({ role: "user", text, at: timestamp, ...(displayText ? { displayText } : {}) });
         } else if (event.type === "text") {
+          if (retracted.has(event.messageId?.trim() ?? "")) continue;
           const last = fromTranscript[fromTranscript.length - 1];
           if (last?.role === "assistant" && last.turnId === event.turnId) {
             last.text = joinAssistantChunk(last, event);
@@ -23799,7 +23807,19 @@ export function createAgentChatService(args: {
     requestCtoProviderThreadRefresh(managed, "compaction");
   };
 
+  const retractRecentReply = (managed: ManagedChatSession, messageIds: readonly string[]): void => {
+    for (const entry of managed.recentConversationEntries) {
+      const kept = entry.parts?.filter((part) => !part.messageId || !messageIds.includes(part.messageId));
+      if (!kept || kept.length === entry.parts?.length) continue;
+      entry.parts = kept;
+      entry.text = kept.reduce((text, part) => (text ? `${text.trimEnd()}\n\n${part.text}` : part.text), "");
+      entry.messageId = kept.at(-1)?.messageId;
+    }
+    managed.recentConversationEntries = managed.recentConversationEntries.filter((entry) => !entry.parts || entry.parts.length > 0);
+  };
+
   const appendRecentConversationEntry = (managed: ManagedChatSession, event: AgentChatEvent): void => {
+    if (event.type === "transcript_retraction") return retractRecentReply(managed, event.messageIds);
     if (event.type !== "user_message" && event.type !== "text") return;
     if (isCtoReviewMessage(event)) return;
     // A steer is one entry, on the row where the model read it: not its
@@ -23810,6 +23830,14 @@ export function createAgentChatService(args: {
     const turnId = "turnId" in event ? event.turnId : undefined;
     const lastEntry = managed.recentConversationEntries[managed.recentConversationEntries.length - 1];
     if (event.type === "text" && lastEntry?.role === "assistant" && lastEntry.turnId === turnId) {
+      const parts = (lastEntry.parts ??= [{ messageId: lastEntry.messageId, text: lastEntry.text }]);
+      const part = parts.at(-1)!;
+      if (event.messageId && part.messageId && event.messageId !== part.messageId) {
+        parts.push({ messageId: event.messageId, text: event.text });
+      } else {
+        part.text += event.text;
+        part.messageId ??= event.messageId;
+      }
       lastEntry.text = joinAssistantChunk(lastEntry, event);
       if (event.messageId) lastEntry.messageId = event.messageId;
       return;
@@ -23827,6 +23855,7 @@ export function createAgentChatService(args: {
       ...(displayText ? { displayText } : {}),
       turnId,
       ...(messageId ? { messageId } : {}),
+      ...(event.type === "text" ? { parts: [{ messageId, text }] } : {}),
     });
     if (managed.recentConversationEntries.length > MAX_RECENT_CONVERSATION_ENTRIES) {
       managed.recentConversationEntries.splice(
@@ -34396,7 +34425,13 @@ export function createAgentChatService(args: {
     if (liveEvent.type !== "done") noteSessionTurnActivity(managed.session.id, collector, liveEvent);
 
     if (liveEvent.type === "text") {
-      collector.outputText += liveEvent.text;
+      collector.output.push({ messageId: liveEvent.messageId, text: liveEvent.text });
+      return;
+    }
+
+    if (liveEvent.type === "transcript_retraction") {
+      const { messageIds } = liveEvent;
+      collector.output = collector.output.filter((part) => !part.messageId || !messageIds.includes(part.messageId));
       return;
     }
 
@@ -34423,7 +34458,7 @@ export function createAgentChatService(args: {
       outputText: withBackgroundWorkNote(
         collector,
         managed.runtime,
-        collector.outputText.trim() || managed.preview?.trim() || "",
+        collector.output.map((part) => part.text).join("").trim() || managed.preview?.trim() || "",
       ),
       // The turn's own verdict, not a guess made from its text. On a failed
       // turn `outputText` above falls through to the session preview, which is
@@ -85446,8 +85481,9 @@ export function createAgentChatService(args: {
           tags: { "copilot.turn_active": current.busy },
         });
       };
-      // A card a person answered is labeled as theirs (copilotPersonAnswer);
-      // ADE's own approvals, cancels and timeouts go back unlabeled.
+      // A card a person answered is labeled as theirs (copilotPersonAnswer). The
+      // worker labels ADE's own approvals (copilotDecisionLabel); cancels and
+      // timeouts go back unlabeled.
       const answeredOnCard = (response: { byPerson?: boolean }, answer: unknown): unknown =>
         response.byPerson === true ? copilotPersonAnswer(answer) : answer;
       acquired.pooled.bridge.onExitPlanRequest = async (chatId, _waiterId, rawRequest) => {
@@ -85595,7 +85631,7 @@ export function createAgentChatService(args: {
         const assistedRaw = prompt?.assistedApproval ?? request.assistedApproval;
         const assisted = assistedRaw && typeof assistedRaw === "object" ? assistedRaw as Record<string, unknown> : null;
         if (!managedApprovalRequired && !policyRequiresAsk && mode === "assisted" && assisted?.recommendation === "approve") {
-          return { kind: "approve-once", approvedInteractively: false };
+          return copilotAssistedAnswer({ kind: "approve-once", approvedInteractively: false });
         }
         // The reviewer itself failed (runtime 1.0.117 sends `recommendation:
         // "error"`): the request asks like Ask, and the chat says why once per session.
@@ -112790,7 +112826,7 @@ export function createAgentChatService(args: {
         ...(metadata?.automationRun && !metadata.automationRun.attended ? { unattended: true } : {}),
         resolve,
         reject,
-        outputText: "",
+        output: [],
         turnId: null,
         turnStarted: false,
         lastError: null,

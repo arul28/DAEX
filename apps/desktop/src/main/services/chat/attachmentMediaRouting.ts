@@ -46,11 +46,12 @@ function readHeadWithinRoot(rootPath: string, filePath: string): Buffer | null {
 }
 
 /**
- * OpenCode's server drops an audio or video file part before the request,
- * with no note to the model, whatever the model lists: checked on the pinned
- * 2.4.3 on 2026-12-10 through `session.prompt` for the openai-compatible,
- * openrouter and google providers (a PDF and an image went; an mp4 and an mp3
- * did not). Such a file goes as a path hint, so the agent knows of it.
+ * OpenCode's server dropped an audio or video file part before the request,
+ * with no note to the model, whatever the model lists: checked on 2.4.3 on
+ * 2026-12-10 through `session.prompt` for the openai-compatible, openrouter and
+ * google providers (a PDF and an image went; an mp4 and an mp3 did not). 2.6.0's
+ * notes say several providers now send both inline; not checked per provider,
+ * so such a file still goes as a path hint, and the agent knows of it.
  */
 const OPENCODE_DROPS_MEDIA: ReadonlySet<AttachmentMediaKind> = new Set(["audio", "video"]);
 

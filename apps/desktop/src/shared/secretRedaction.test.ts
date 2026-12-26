@@ -21,6 +21,7 @@ describe("command display redaction", () => {
     ['curl https://user:fake@host.test', 'curl https://user:<redacted>@host.test'],
     ['echo sk-ant-api03-FAKEFAKEFAKEFAKE', 'echo <redacted-token>'],
     ['TOKEN=abc\\$def', 'TOKEN=<redacted>'],
+    [`echo crsr_${"0a".repeat(32)} grok_${"z".repeat(24)} grok_build_api_key crsr_foo`, 'echo <redacted-token> <redacted-token> grok_build_api_key crsr_foo'],
     ['-----BEGIN PRIVATE KEY-----\nfake\n-----END PRIVATE KEY-----', '<redacted-private-key>'],
   ])("masks literals and preserves executable code: %s", (command, expected) => {
     expect(redactCommandLine(command)).toBe(expected);

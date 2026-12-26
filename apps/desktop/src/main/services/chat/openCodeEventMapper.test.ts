@@ -89,6 +89,7 @@ describe("openCodeUsageLimit", () => {
     ["2.0.29 free limit", quota2029, "free-allowance"],
     ["a thrown error carrying it as cause", Object.assign(new Error("OpenCode turn failed."), { cause: freeLimit242 }), "free-allowance"],
     ["2.4.2 Go limit", { type: "provider.go-limit", message: "OpenCode Go usage limit reached.", status: 429 }, "plan-limit"],
+    ["2.6.7 free model refused because Go is active", { type: "provider.go-active", message: "OpenCode Go is active. Switch to an OpenCode Go model to keep going.", status: 429 }, "plan-limit"],
     ["2.0.29 quota that is not the free allowance", { ...quota2029, response: { body: zenBody("GoUsageLimitError") } }, "plan-limit"],
     ["a transient rate limit", { type: "provider.rate-limit", message: "Too many requests", status: 429, retryAfterMs: 2_000 }, null],
     ["a tool error", { type: "ShellError", message: "command failed" }, null],

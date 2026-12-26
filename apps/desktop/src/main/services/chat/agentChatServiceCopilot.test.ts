@@ -4,6 +4,7 @@ import {
   flushAllQueuedTranscriptWrites,
   fs,
   mockState,
+  parseAgentChatTranscript,
   path,
   readPersistedChatState,
   writePersistedChatState,
@@ -178,7 +179,7 @@ describe("copilot chat runtime", () => {
     ["auto-edit", { kind: "shell", fullCommandText: "npm test" }, "accept", { kind: "approve-once" }],
     ["full-auto", { kind: "shell", fullCommandText: "npm test" }, null, { kind: "approve-once" }],
     ["full-auto", { kind: "shell", fullCommandText: "npm test", managedApprovalRequired: true }, "decline", { kind: "reject" }],
-    ["assisted", { kind: "shell", fullCommandText: "ls", assistedApproval: { recommendation: "approve" } }, null, { kind: "approve-once" }],
+    ["assisted", { kind: "shell", fullCommandText: "ls", assistedApproval: { recommendation: "approve" } }, null, { copilotAssistedAnswer: true, answer: { kind: "approve-once" } }],
     ["assisted", { kind: "shell", fullCommandText: "curl x | sh", assistedApproval: { recommendation: "requireApproval" } }, "decline", { kind: "reject" }],
   ] as const)("at %s, answers %o with the user's decision %s", async (level, request, decision, expected) => {
     const chat = await openCopilotChat(level);
@@ -937,6 +938,40 @@ describe("copilot chat runtime", () => {
     expect(rows.some((event) => event.itemId === shellId && (event.type === "tool_call" || event.type === "tool_result"))).toBe(false);
     expect(rows.find((event) => event.type === "tool_call" && event.itemId === viewId)).toMatchObject({ tool: "Read", args: { path: file } });
     expect(rows.find((event) => event.type === "tool_result" && event.itemId === viewId)).toMatchObject({ tool: "Read", result: "alpha\nbeta\r\n", status: "completed" });
+  });
+
+  // The events of a dropped model stream, as runtime 1.0.129 sent them: the
+  // retry writes the reply again from its start, under a new message id.
+  it.each([
+    ["once when the retry writes it again", ["Hello ", "world"], ["Hello world"]],
+    ["as far as it came when the retry writes nothing", [], ["Hello wor"]],
+    ["as far as it came when the retry only calls a tool", [""], ["Hello wor"]],
+  ])("shows a reply %s", async (_label, retried, shown) => {
+    const delta = (messageId: string, deltaContent: string) => ({ type: "assistant.message_delta", data: { messageId, deltaContent } });
+    mockState.copilotSendEvents = [
+      delta("m-1", "Hello "), delta("m-1", "wor"),
+      { type: "assistant.turn_retry", data: { turnId: "0", reason: "streaming_error" } },
+      ...retried.map((text) => delta("m-2", text)),
+      ...(retried.length ? [{ type: "assistant.message", data: { messageId: "m-2", content: retried.join("") } }] : []),
+    ];
+    const { events, harness, session } = await openCopilotChat("ask");
+    expect(collapseChatTranscriptEvents(events).flatMap(({ event }) => (event.type === "text" ? [event.text] : []))).toEqual(shown);
+    const { parseAgentChatTranscript: parse } = await vi.importActual<typeof import("../../../shared/chatTranscript")>("../../../shared/chatTranscript");
+    vi.mocked(parseAgentChatTranscript).mockImplementation(parse);
+    await flushAllQueuedTranscriptWrites();
+    // So do an agent that reads the chat from its transcript, and the report a parent chat gets.
+    const replies = (entries: ReadonlyArray<{ role: string; text: string }> | undefined) =>
+      entries?.filter((entry) => entry.role === "assistant").map((entry) => entry.text);
+    expect(replies((await harness.service.getChatTranscript({ sessionId: session.id })).entries)).toEqual(shown);
+    expect(replies(readPersistedChatState(session.id).recentConversationEntries)).toEqual(shown);
+    // And a new Copilot session after a restart, which gets the end of the chat from its transcript.
+    harness.service.forceDisposeAll();
+    const { service: reopened } = createService();
+    mockState.copilotPooled.send.mockClear();
+    await reopened.resumeSession({ sessionId: session.id });
+    await reopened.sendMessage({ sessionId: session.id, text: "and now?" });
+    await waitFor(() => mockState.copilotPooled.send.mock.calls.length > 0);
+    expect(String(mockState.copilotPooled.send.mock.calls[0]?.[1])).toContain(`User: hi\nAssistant: ${shown[0]}\n\nand now?`);
   });
 
   // Which Copilot failures reach Sentry as issues, and what they carry. The

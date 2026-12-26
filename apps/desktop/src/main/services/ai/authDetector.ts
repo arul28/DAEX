@@ -1703,8 +1703,8 @@ export type CliSignInLiveCheck = {
 };
 
 /**
- * Droid's own sign-in check, `droid doctor --checks auth --json` (1.0.0 and
- * 1.23.0): it loads the saved login, tries Factory's token refresh and asks
+ * Droid's own sign-in check, `droid doctor --checks auth --json` (1.0.0 to
+ * 1.42.0): it loads the saved login, tries Factory's token refresh and asks
  * Factory who it is. No model call, and it writes no credential (measured on
  * a dead login, 2026-11-28: about 0.5 s, `auth.v2.file` untouched). It needs
  * the network, so the one-provider check and a sign-in run it, and a status

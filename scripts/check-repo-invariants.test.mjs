@@ -8,6 +8,7 @@ import {
   checkAgentSkillFreshness,
   checkAppVersionReads,
   checkBrainServicesWithoutElectron,
+  checkCopilotMcpSignInsInMemory,
   checkD1MigrationNumbers,
   checkDeployWebPaths,
   checkDevHarnessGuards,
@@ -609,6 +610,20 @@ describe("check-repo-invariants", () => {
       assert.ok(errors.some((e) => e.includes("rogue2.ts")));
       assert.ok(errors.some((e) => e.includes("rogue3.ts")));
       assert.ok(errors.some((e) => e.includes("rogue4.ts")));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("asks for Copilot's MCP sign-ins to stay in memory, a comment aside", () => {
+    const dir = makeTempDir();
+    try {
+      const file = path.join(dir, "apps/desktop/src/main/services/chat/copilotSdkWorker.ts");
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, 'mcp: { oauthTokenStorage: "in-memory" }\n');
+      assert.deepEqual(checkCopilotMcpSignInsInMemory(dir), []);
+      fs.writeFileSync(file, 'mcp: { // oauthTokenStorage: "in-memory"\n}\n');
+      assert.equal(checkCopilotMcpSignInsInMemory(dir).length, 1);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

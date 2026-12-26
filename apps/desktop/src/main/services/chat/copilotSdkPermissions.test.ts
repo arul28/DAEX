@@ -1,6 +1,23 @@
 import { describe, expect, it } from "vitest";
 import { QUESTION_DECLINED_MODEL_MESSAGE, QUESTION_UNANSWERED_MODEL_MESSAGE } from "../../../shared/pendingInputAnswers";
 import { copilotUserInputReply } from "./copilotSdkPermissions";
+import { copilotDecisionLabel } from "./copilotSdkProtocol";
+
+// Assisted counts an answer labeled `human_response` as the person's own authority.
+describe("copilotDecisionLabel", () => {
+  const automatic = { kind: "approve-once", approvedInteractively: false };
+  const onCard = { kind: "approve-once", approvedInteractively: true };
+  it.each([
+    ["an automatic approval", "permission_request", automatic, {}, "host_policy"],
+    ["an Assisted approval", "permission_request", automatic, { assisted: true }, "assisted_approval"],
+    ["the person's approval", "permission_request", onCard, { byPerson: true }, "human_response"],
+    ["the person's refusal", "permission_request", { kind: "reject" }, { byPerson: true }, "human_response"],
+    ["an agent's answer on a card", "permission_request", onCard, {}, undefined],
+    ["a refusal nobody gave", "permission_request", { kind: "reject" }, {}, undefined],
+  ] as const)("names who gave %s", (_label, waiter, result, answeredBy, source) => {
+    expect(copilotDecisionLabel(waiter, result, { waiterId: "w", ...answeredBy })?.source).toBe(source);
+  });
+});
 
 describe("copilotUserInputReply", () => {
   // Copilot's ask_user answer has no refusal field, so whatever `answer` holds

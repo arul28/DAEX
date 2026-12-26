@@ -35,6 +35,7 @@ const SECRET_PATTERNS: readonly RegExp[] = [
   /\bsntrys_[A-Za-z0-9_=-]{20,}/g,
   /\b(?:xai-|gsk_|sk_live_|sk_test_|rk_live_)[A-Za-z0-9_-]{16,}/g,
   /\b(?:npm|hf)_[A-Za-z0-9]{30,}\b/g,
+  /\b(?:crsr|grok)_[A-Za-z0-9]{24,}/g,
   /\bya29\.[A-Za-z0-9._-]{20,}/g,
   /\bauth_tokens\/[A-Za-z0-9._-]{16,}/g,
   /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,

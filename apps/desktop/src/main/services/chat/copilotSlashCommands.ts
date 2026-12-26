@@ -32,8 +32,8 @@ const COPILOT_ADE_OWNED_COMMANDS: Record<string, string> = {
 
 /**
  * What the `/` menu offers before a chat's runtime has listed its own
- * commands: Copilot's built-ins (runtime 1.0.112), minus the ones ADE owns and
- * the experimental `/index`.
+ * commands: Copilot's built-ins (runtime 1.0.112, `/remove-dir` from 1.0.129),
+ * minus the ones ADE owns and the experimental `/index`.
  */
 const COPILOT_BUILT_IN_COMMANDS: AgentChatSlashCommand[] = [
   { name: "/compact", description: "Summarize conversation history to reduce context window usage.", source: "sdk", argumentHint: "[focus instructions]" },
@@ -54,6 +54,7 @@ const COPILOT_BUILT_IN_COMMANDS: AgentChatSlashCommand[] = [
   { name: "/share", description: "Share the session via GitHub and get a shareable link.", source: "sdk", argumentHint: "[link|off]" },
   { name: "/add-dir", description: "Allow file access to another directory.", source: "sdk", argumentHint: "<directory>" },
   { name: "/list-dirs", description: "Display allowed directories and path grants.", source: "sdk" },
+  { name: "/remove-dir", description: "Remove a saved folder and its access.", source: "sdk", argumentHint: "<directory>" },
   { name: "/reset-allowed-tools", description: "Reset session tool and path approvals.", source: "sdk" },
   { name: "/blame", description: "Trace code history with git blame and linked Copilot sessions.", source: "sdk", argumentHint: "<text | pull request | commit>" },
   { name: "/chronicle", description: "Session history tools and insights.", source: "sdk", argumentHint: "[standup|search|tips|cost-tips|improve|reindex]" },

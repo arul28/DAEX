@@ -1,8 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
+import type { OpenCodeClient } from "@opencode/client";
 import { resolveAdeOpenCodeStoreDir } from "../../../shared/opencodeDataHome";
 import type { HarnessSourceSignInKind } from "../../../shared/harnessRoutes";
-import { openReadOnlyDatabase } from "../projects/readOnlySqlite";
+import { loadNodeSqlite, openReadOnlyDatabase } from "../projects/readOnlySqlite";
 import { OPENCODE_HOUSE_PROVIDER_IDS, openCodeSignInViaProvider } from "../../../shared/opencodeProviders";
 
 /**
@@ -165,6 +166,9 @@ export function openCodeIntegrationForProvider(providerId: string): string {
   return openCodeSignInViaProvider(id) ?? id;
 }
 
+/** The method id of a row a sign-out detached (see `removeOpenCodeCredentialHere`): no sign-in any more. */
+const DETACHED_METHOD_ID = "daex-removed";
+
 export function readOpenCodeLaunchSecret(
   providerId: string,
   dbPath: string = resolveAdeOpenCodeDbPath(),
@@ -178,7 +182,7 @@ export function readOpenCodeLaunchSecret(
              json_extract(value, '$.expires') AS expires,
              json_extract(value, '$.metadata.orgID') AS orgId
         FROM credential
-       WHERE integration_id = ?
+       WHERE integration_id = ? AND COALESCE(json_extract(value, '$.methodID'), '') <> '${DETACHED_METHOD_ID}'
        ORDER BY (active = 1) DESC, time_updated DESC
        LIMIT 1
     `).get(integrationId) as Record<string, unknown> | undefined;
@@ -277,6 +281,57 @@ export function readOpenCodeCredentialValue(dbPath: string, id: string): Record<
   });
 }
 
+/** One write to one credential row; waits up to 2 s for a server's lock. Answers whether a row changed. */
+function writeCredentialRow(dbPath: string, sql: string, id: string): boolean {
+  const { DatabaseSync } = loadNodeSqlite();
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec("PRAGMA busy_timeout = 2000");
+    return Number(db.prepare(sql).run(id).changes) > 0;
+  } finally {
+    db.close();
+  }
+}
+
+/** One row out by SQL, for a store whose OpenCode cannot be asked. */
+export function deleteOpenCodeCredentialRow(dbPath: string, id: string): void {
+  writeCredentialRow(dbPath, "DELETE FROM credential WHERE id = ?", id);
+}
+
+/** A row `removeOpenCodeCredentialHere` detached and then did not get to delete. */
+export function isDetachedOpenCodeCredential(value: Record<string, unknown>): boolean {
+  return value.methodID === DETACHED_METHOD_ID;
+}
+
+/**
+ * Remove one login from this computer's store and end it nowhere else.
+ *
+ * Since 2.6.0 OpenCode revokes an opencode.ai login at the server when its row
+ * is removed, which would sign out every other computer that shares it. It
+ * finds the revoke by the row's method id, so the row is detached first: with
+ * no known method id and no refresh token there is nothing to revoke. Other
+ * providers' logins are never copied between computers and keep OpenCode's own
+ * removal. When OpenCode cannot remove a detached row, SQL does: it can no
+ * longer renew, and a carried copy's row would read as changed by the person.
+ */
+export async function removeOpenCodeCredentialHere(
+  client: OpenCodeClient,
+  id: string,
+  dbPath: string = resolveAdeOpenCodeDbPath(),
+): Promise<void> {
+  const detached = writeCredentialRow(dbPath, `
+    UPDATE credential
+       SET value = json_set(value, '$.methodID', '${DETACHED_METHOD_ID}', '$.refresh', '')
+     WHERE id = ? AND integration_id = '${CARRY_INTEGRATION}' AND json_extract(value, '$.type') = 'oauth'
+  `, id);
+  try {
+    await client.credential.remove({ credentialID: id });
+  } catch (error) {
+    if (!detached) throw error;
+    deleteOpenCodeCredentialRow(dbPath, id);
+  }
+}
+
 /** OpenCode provider ids to offer for a set of signed-in integrations. */
 function providerIdsForIntegrations(integrations: ReadonlySet<string>): string[] {
   // The house services ride the opencode.ai sign-in. OpenCode Go first: it is
@@ -305,9 +360,14 @@ export type OpenCodeSignedInSource = {
   signInKind: HarnessSourceSignInKind | null;
 };
 
+/** The rows that still sign a provider in: not one a sign-out detached and did not get to delete. */
+function usableOpenCodeCredentials(dbPath: string): OpenCodeCredentialSummary[] {
+  return readOpenCodeCredentials(dbPath).filter((row) => row.methodId !== DETACHED_METHOD_ID);
+}
+
 /** OpenCode provider ids with a usable sign-in on this machine (no secrets). */
 export function readOpenCodeSignedInProviderIds(dbPath: string = resolveAdeOpenCodeDbPath()): string[] {
-  return providerIdsForIntegrations(new Set(readOpenCodeCredentials(dbPath).map((row) => row.integrationId)));
+  return providerIdsForIntegrations(new Set(usableOpenCodeCredentials(dbPath).map((row) => row.integrationId)));
 }
 
 /**
@@ -318,7 +378,7 @@ export function readOpenCodeSignedInSources(
   dbPath: string = resolveAdeOpenCodeDbPath(),
 ): OpenCodeSignedInSource[] {
   const signInKindByIntegration = new Map<string, HarnessSourceSignInKind | null>();
-  for (const row of readOpenCodeCredentials(dbPath)) {
+  for (const row of usableOpenCodeCredentials(dbPath)) {
     if (!signInKindByIntegration.has(row.integrationId)) {
       signInKindByIntegration.set(row.integrationId, row.type);
     }

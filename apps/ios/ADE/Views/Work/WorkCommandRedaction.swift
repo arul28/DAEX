@@ -25,6 +25,7 @@ private enum WorkCommandRedaction {
     regex(#"\blin_api_[A-Za-z0-9]{20,}"#),
     regex(#"\bnpm_[A-Za-z0-9]{30,}"#),
     regex(#"\bhf_[A-Za-z0-9]{30,}"#),
+    regex(#"\b(?:crsr|grok)_[A-Za-z0-9]{24,}"#),
     regex(#"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"#),
   ]
   static let escapes = regex(#"\\[\s\S]"#)

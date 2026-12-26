@@ -5,9 +5,40 @@ permissions, subagents and background shells. Read before changing
 `apps/desktop/src/main/services/opencode/**`, the OpenCode block of
 `agentChatService.ts`, or `openCodeEventMapper.ts`.
 
-DAEX pins `@opencode/cli` and `@opencode/client` at **2.5.1** exactly
+DAEX pins `@opencode/cli` and `@opencode/client` at **2.6.7** exactly
 (`apps/desktop/package.json`, `apps/ade-cli/package.json`). There is no 1.x
 path.
+
+## 2.5.1 to 2.6.7 (2026-12-26)
+
+Checked on the real 2.6.7 server with local stand-ins for opencode.ai and for a
+model server, unless a line says otherwise.
+
+- **Removing the opencode.ai login revokes it** at `<server>/auth/oauth/revoke`
+  (2.6.0). DAEX detaches the row first; see "Accounts and cloud logins".
+  OpenCode finds the revoke only once the location of its own config folder has
+  loaded, so a check must load that location first or it proves nothing.
+- **`opencode.session.create` and `opencode.session.prompt`** are always on for
+  local sessions and ask no permission (2.6.0). The lane guard denies them.
+- **Subagents nest two levels** by default, up from one (release notes).
+- **`provider.go-active`** is a new typed limit: a free model refused because
+  OpenCode Go is active. DAEX shows OpenCode's sentence and does not try another
+  free model, which would be refused too.
+- **`generate_image` can save svg, heic, heif, avif, bmp and tiff** (source).
+- **Kong and LiteLLM are always listed.** Their key form needs an address DAEX
+  cannot ask for, so `OPENCODE_UNOFFERED_INTEGRATION_IDS` hides both. One set up
+  in OpenCode's own config is still listed.
+- **`/api/event` is gzipped** when the client asks, and Node's fetch does
+  (2.6.4). Each frame is flushed: a streamed word reached DAEX's listener 2 to
+  24 ms after the model server sent it.
+- **The store migrates one way** on first start. A chat 2.5.1 wrote opened and
+  continued on 2.6.7, and 2.5.1 then opened and continued the migrated store.
+- **Shell commands run non-interactive** (`GIT_TERMINAL_PROMPT=0`, `PAGER=cat`,
+  `NO_COLOR=1` and more), over any value DAEX sets. A foreground command moves
+  to the background after 10 minutes (source); DAEX's tracker follows it.
+- **Smaller context windows** (release notes): Claude models stop at 432,000
+  tokens and OpenAI models at their first higher price step, so the context
+  meter shows less and compaction comes earlier. DAEX keeps these caps.
 
 ## 2.4.2 to 2.4.3 (2026-11-29)
 
@@ -181,6 +212,12 @@ Facts below marked "2.4.2" were checked on 2.4.2 and not re-measured.
 - Settings → provider → **Accounts** (`ai.opencodeAccounts`,
   `opencodeAccountActivate`, `…Rename`, `…Remove`; all pinned to the page's
   machine). No secret leaves SQLite.
+- Sign out, Disconnect and the sign-in carry end the opencode.ai login on this
+  computer only (`removeOpenCodeCredentialHere`): the row loses its method id and
+  refresh token before `credential.remove`, so OpenCode sends no revoke that
+  would end it on the other computers. Every other provider's login goes through
+  OpenCode's own removal, which revokes it where the provider has a revoke
+  (ChatGPT, xAI, Google and others, already in 2.5.1).
 - **Cloud logins** are OpenCode `external` methods (`google-adc`,
   `aws-profile`, `azure-cli` when the Azure CLI is installed). Only these three
   method ids are offered as cloud logins (`openCodeAuthMethods.ts`); any other
@@ -195,10 +232,13 @@ Facts below marked "2.4.2" were checked on 2.4.2 and not re-measured.
 DAEX owns worktrees, so `OPENCODE_LANE_GUARD_RULES` go last on every DAEX agent
 and every session (including `config-toml`) except Full access, which is
 `* allow` with no lane guard (the owner's no-limits rule): deny `opencode_worktree_create`,
-`opencode_worktree_list`, `opencode_session_move` (removes them from the Code
-Mode catalog) and `edit` on `.` (stops `worktree_remove` removing the chat's own
-lane). 2.4 moved the session tool to `tools.opencode.session.move` in Code
-Mode; its permission name is still `opencode_session_move` (a namespaced tool
+`opencode_worktree_list`, `opencode_session_move`, `opencode_session_create`,
+`opencode_session_prompt` and `opencode_session_interrupt` (removes them from the
+Code Mode catalog) and `edit` on `.` (stops `worktree_remove` removing the chat's
+own lane). The last three session tools reach any session on the shared server
+without asking, so a Plan or Edit chat could steer a Full access chat. 2.4 moved
+the session tool to `tools.opencode.session.move` in Code Mode; its permission
+name is still `opencode_session_move` (a namespaced tool
 is named `<namespace>_<name>`, dots as underscores; 2.4.2 source). The `cd`
 tool that changes a session's working directory exists only behind the
 `machines` flag, which is off in releases.

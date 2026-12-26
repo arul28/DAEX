@@ -280,7 +280,9 @@ describe("OpenCode lane guard", () => {
   ])("keeps a %s out of OpenCode's worktree tools and off its own lane", (_label, rules) => {
     expect(decide(rules, "opencode_worktree_create", "*")).toBe("deny");
     expect(decide(rules, "opencode_worktree_list", "*")).toBe("deny");
-    expect(decide(rules, "opencode_session_move", "*")).toBe("deny");
+    for (const tool of ["move", "create", "prompt", "interrupt"]) {
+      expect(decide(rules, `opencode_session_${tool}`, "*"), tool).toBe("deny");
+    }
     // `worktree_remove` asks for `edit` on the worktree, relative to the session directory.
     expect(decide(rules, "edit", ".")).toBe("deny");
   });
@@ -291,7 +293,9 @@ describe("OpenCode lane guard", () => {
     ["ade-full-auto agent", agents["ade-full-auto"]!.permissions],
   ])("lets a %s use every tool, worktree tools and its own lane included", (_label, rules) => {
     expect(decide(rules, "opencode_worktree_create", "*")).toBe("allow");
-    expect(decide(rules, "opencode_session_move", "*")).toBe("allow");
+    for (const tool of ["move", "create", "prompt", "interrupt"]) {
+      expect(decide(rules, `opencode_session_${tool}`, "*"), tool).toBe("allow");
+    }
     expect(decide(rules, "edit", ".")).toBe("allow");
   });
 
