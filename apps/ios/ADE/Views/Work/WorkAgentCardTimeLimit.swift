@@ -120,12 +120,11 @@ struct WorkAgentCardTimeLine: View {
       .allowsHitTesting(false)
       .accessibilityHidden(true)
       // Back from the background, a finished animation would show the end of the wait.
-      .task(id: scenePhase == .active) {
-        guard scenePhase == .active else { return }
+      .task(id: scenePhase) {
         let remaining = limit.remaining(sessionId: sessionId)
         var still = Transaction()
         still.disablesAnimations = true
-        withTransaction(still) { fraction = remaining / limit.waits }
+        withTransaction(still) { fraction = CGFloat(remaining / limit.waits) }
         await Task.yield()
         withAnimation(.linear(duration: remaining)) { fraction = 0 }
       }
