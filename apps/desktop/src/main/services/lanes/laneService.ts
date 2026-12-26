@@ -77,6 +77,7 @@ import {
   LaneUnsavedWorkError,
   worktreeRemovalRefusal,
 } from "./laneFolderRemoval";
+import { LaneHasOpenLeadError, openLeadGuard } from "./openLeadGuard";
 import {
   HOT_SPARE_POOL_DIR_NAME,
   isPathInsideHotSparePool,
@@ -1609,6 +1610,8 @@ function isTerminalLaneDeleteProgress(progress: LaneDeleteProgress): boolean {
 
 /** What the host that runs a lane delete adds to it. */
 export type LaneDeleteRuntimeOptions = {
+  /** A rule or an automation deletes it, not a person: refused while a Lead is open in the lane. */
+  automatic?: boolean;
   teardownEnv?: () => Promise<void>;
   /** Runs once the lane is deleted, also when the caller stopped waiting (`background`). */
   onDeleted?: () => void;
@@ -5931,6 +5934,8 @@ export function createLaneService({
     row: LaneRow,
     options: { afterStopWork?: () => Promise<void>; autoArchive?: LaneLifecycleEvent["autoArchive"] } = {},
   ): Promise<void> => {
+    const refuseOpenLead = openLeadGuard(db, laneId, Boolean(options.autoArchive));
+    refuseOpenLead();
     // Before the status write, so a failure leaves the lane visible and still
     // owned rather than hidden with live processes behind it.
     await stopLaneRuntimeWork(laneId);
@@ -5938,6 +5943,7 @@ export function createLaneService({
     if (row.lane_type !== "primary" && row.worktree_path) {
       await evictAndReapLaneFolderProcesses(laneId, row.worktree_path, "lane archived", "lane.archive");
     }
+    refuseOpenLead();
 
     const now = new Date().toISOString();
     db.run("update lanes set status = 'archived', archived_at = ? where id = ? and project_id = ?", [now, laneId, projectId]);
@@ -6181,6 +6187,7 @@ export function createLaneService({
       remoteName = "origin",
       force = false
     } = args;
+    const refuseOpenLead = openLeadGuard(db, laneId, runtimeOpts?.automatic);
     // The delete removes the branch this row names, so a rename that already runs lands first. No await before this:
     // `delete()` marks the lane as being deleted in the same step.
     const branchMove = branchMovesRunning.get(laneId)?.catch(() => undefined);
@@ -6379,6 +6386,7 @@ export function createLaneService({
         });
       }
 
+      refuseOpenLead();
       // The checks passed: from here the delete stops and removes things, and
       // it finishes here even when the caller that started it is gone.
       onAccepted();
@@ -6386,6 +6394,7 @@ export function createLaneService({
       // removed, so it cannot recreate a remote branch this delete removes or
       // push from a folder being deleted.
       await settleUpstreamPush(laneId, { stop: true });
+      refuseOpenLead();
 
       // Stopping a chat drops its agent's id from the chat's record, and
       // Recently deleted needs that id to bring the chat back with the lane.
@@ -6597,7 +6606,10 @@ export function createLaneService({
 
       // Without a folder the branch steps are the first to save, and their
       // failures are only warnings: a failed save must stop the delete.
-      if (!hasWorktree && (deleteBranch || deleteRemoteBranch)) await ensureWorkSaved();
+      if (!hasWorktree) {
+        refuseOpenLead();
+        if (deleteBranch || deleteRemoteBranch) await ensureWorkSaved();
+      }
 
       if (hasWorktree) {
         // The one slow step with no progress to watch, so the user can stop
@@ -6765,8 +6777,12 @@ export function createLaneService({
                     // at once to a removal that stops at the first held file.
                     // Elsewhere a rename is refused only for a reason
                     // waiting does not fix (permissions), so it is tried once.
-                    return await moveLaneFolderAsideWhenReleased(folder, { waitMs: isWindows ? LANE_DELETE_FOLDER_RELEASE_WAIT_MS : 0 });
+                    return await moveLaneFolderAsideWhenReleased(folder, {
+                      waitMs: isWindows ? LANE_DELETE_FOLDER_RELEASE_WAIT_MS : 0,
+                      beforeRename: async () => refuseOpenLead(),
+                    });
                   } catch (error) {
+                    if (error instanceof LaneHasOpenLeadError) throw error;
                     // A handle still open inside the tree blocks the rename.
                     folderHeld = error instanceof LaneFolderBusyError;
                     keptReason = error instanceof Error ? error.message : String(error);
@@ -6843,6 +6859,7 @@ export function createLaneService({
             };
             const renamedAside = await renameAsideWorktree();
             if (renamedAside) return renamedAside;
+            refuseOpenLead();
             // On Windows `git worktree remove` never gets a folder that exists
             // (see `removeWorktreeCheckout`). DAEX deletes a folder of its own
             // in place; one of the user's stays whole, with the reason.
@@ -9349,8 +9366,11 @@ export function createLaneService({
       runtimeOpts?: {
         onArchived?: () => void;
         teardownEnv?: () => Promise<void>;
+        /** As in `LaneDeleteRuntimeOptions`. */
+        automatic?: boolean;
       },
     ): Promise<ArchiveAndReclaimLaneResult> {
+      const refuseOpenLead = openLeadGuard(db, args.laneId, runtimeOpts?.automatic);
       if (args.confirmation !== "RECLAIM") {
         throw new AdeExpectedError('Type "RECLAIM" to confirm removing this lane folder.', "user");
       }
@@ -9409,6 +9429,7 @@ export function createLaneService({
         if (await hasSymlinkInManagedPath(packAdeDir, lanePackDir)) {
           throw new Error(`${BRAND.NAME} will not reclaim generated data through a symbolic link.`);
         }
+        refuseOpenLead();
         // `teardownEnv` below already runs the environment cleanup for this
         // path, so this goes straight to the core and never fires the archive
         // hook — otherwise `compose down` would run twice.
@@ -9537,10 +9558,15 @@ export function createLaneService({
               }
               let trashPath: string;
               if (risk.finishRemoval) {
-                trashPath = await moveLaneFolderAsideWhenReleased(normalizedWorktree);
+                trashPath = await moveLaneFolderAsideWhenReleased(normalizedWorktree, { beforeRename: async () => refuseOpenLead() });
               } else {
                 const aside = await moveWorktreeAsideAndUnregister(normalizedWorktree, {
-                  moveAside: (folder) => moveLaneFolderAsideWhenReleased(folder, { beforeRename: recheckIgnoredFiles }),
+                  moveAside: (folder) => moveLaneFolderAsideWhenReleased(folder, {
+                    beforeRename: async () => {
+                      await recheckIgnoredFiles();
+                      refuseOpenLead();
+                    },
+                  }),
                   dropRecord: () => dropGoneWorktreeRecord(normalizedWorktree),
                   isListed: () => isListedGitWorktree(normalizedWorktree),
                 });
@@ -9566,6 +9592,7 @@ export function createLaneService({
               void sweepLaneDeletingTrash(path.dirname(normalizedWorktree), logger);
             } else {
               await recheckIgnoredFiles();
+              refuseOpenLead();
               const remove = await runGit(
                 ["worktree", "remove", "--force", normalizedWorktree],
                 { cwd: projectRoot, timeoutMs: GIT_TREE_WRITE_TIMEOUT_MS },
@@ -9652,6 +9679,8 @@ export function createLaneService({
           warnings,
         };
       } catch (error) {
+        // Kept, not failed: the next check frees it up once the Lead is gone.
+        if (error instanceof LaneHasOpenLeadError) throw error;
         const message = error instanceof Error ? error.message : String(error);
         if (error instanceof LaneFolderBusyError) {
           // Nothing was removed, or what is left is a leftover reclaim can

@@ -3157,7 +3157,7 @@ export function createAutomationService({
       if (!lanes.some((lane) => lane.id === cleanup.laneId)) {
         output = `Scheduled cleanup ${cleanup.id}: lane ${cleanup.laneId} was already deleted.`;
       } else {
-        await laneService.delete({ laneId: cleanup.laneId, ...cleanup.options });
+        await laneService.delete({ laneId: cleanup.laneId, ...cleanup.options }, { automatic: true });
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -4280,7 +4280,7 @@ export function createAutomationService({
           }),
         };
       }
-      await laneService.delete({ laneId, ...options });
+      await laneService.delete({ laneId, ...options }, { automatic: true });
       return {
         status: "succeeded",
         output: JSON.stringify({ status: "deleted", laneId }),

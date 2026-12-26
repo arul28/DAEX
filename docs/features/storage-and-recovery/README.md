@@ -451,6 +451,11 @@ ancestor of its base with its own commits). Delete and free-up get the same
 checks; an open PR keeps a lane; the primary lane is never touched. Each lane's
 last result shows as "Last run".
 
+The lane service itself makes the open-Lead check of every automatic archive,
+free-up and delete, also an automation's `delete-lane` (`automatic: true`,
+`lanes/openLeadGuard.ts`): with no await before the teardown starts, and again
+right before the folder goes. A person's own archive, free-up or delete skips it.
+
 ### Archive & Reclaim removal
 
 The existing RECLAIM dialog flags likely local data that Git ignores, such as

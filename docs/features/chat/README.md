@@ -143,8 +143,8 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   ("Waiting for PR #12"). A child that only waits (a timer, a pull request, a monitor) is not at work
   and not in the count (`summarizeLeadCrew`). A Lead gets an automatic status line after its opening turn too.
 - **What it says at rest:** `leadRestLine` (`shared/leadRestLine.ts`) is read when the row is saved or uploaded, not when
-  the Lead last wrote: "Needs you", "Waiting for N threads", what it waits for, its own note when that
-  surely says something is finished, or "Done". Any other note is dropped, so a sleeping Lead never reads as at work.
+  the Lead last wrote: "Needs you", "Waiting for N threads", what it waits for, else its own note told as
+  the past ("Asleep. Last note: Tests in flight: 3 passed"), or "Done" without one. DAEX never guesses what a note means.
 - **Deterministic `Needs you` bubbling:** Blocking pending-input cards on managed
   children mirror into the Lead's composer queue (`scoutMirroredChildCards.ts`) and
   switch the Lead's avatar to `blocked`: its own shape, head tilted, eyes on the person
@@ -163,8 +163,9 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   refused on direct user turns or completed crew summaries), hiding the turn with `done.quiet`.
   News after the no-reply (a report the turn reads, or a command or helper it started that ends)
   opens the turn again, as for a scout (`leadQuietTurn.ts`): what the Lead writes then shows, and
-  the turn stays quiet only if it writes nothing, or only that a report came in ("Noted."), which
-  is quiet on any background wake unless the person asked to see every one.
+  the turn stays quiet only if it writes nothing, or its whole reply is one of a fixed list
+  of words that a report came in ("Noted.", "Got it", "OK"), which is quiet on any background wake
+  unless the person asked to see every one. Any other reply shows, however short.
 - **Lifecycle & two-stage avatars:** Normal chats managing 3+ lanes offer a dismissible
   promotion card; Stage-1 Jev picks an immediate curated icon + color, and Stage-2
   automatically upgrades the avatar once after 2+ substantive user messages (unless

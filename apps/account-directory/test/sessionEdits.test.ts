@@ -373,6 +373,12 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     for (const key of ["mk-2", "mk-3"]) {
       expect(await box.call("POST", "", { sessionIds: ["moved"], edit: { settled: true } }, "user-1", NOW + 1000, key)).toMatchObject({ error: { code: "lead_stays_open" } });
     }
+    // The old computer stayed, and the chat was made a Lead on it after the move, with no new work: that says nothing of the new one's chat.
+    box.exec("update cloud_chat_copies set updated_at = ? where chat_id = 'moved' and machine_key = 'mk-2'", NOW + 500);
+    box.exec("delete from cloud_chat_copies where chat_id = 'moved' and machine_key = 'mk-1'");
+    box.exec("update cloud_computers set deleted_at = null where instance_id = 'inst2'");
+    expect((await settle(["moved"], "mk-2")).body).toMatchObject({ error: { code: "lead_stays_open" } });
+    expect(await box.call("POST", "", { sessionIds: ["moved"], edit: { settled: true } }, "user-1", NOW + 1000, "mk-3")).toMatchObject({ sessionIds: ["moved"] });
     box.exec("delete from cloud_computer_moves");
     box.exec("delete from cloud_session_edits");
     box.exec("delete from cloud_chat_copies where chat_id = 'moved'");

@@ -624,7 +624,7 @@ import {
   type LeadChildReportMode,
   type SessionLeadConfig,
 } from "../../../shared/lead";
-import { crewWaitsForLine, leadWaitsForLine } from "../../../shared/leadRestLine";
+import { crewWaitsForLine, leadNoteOfRestLine, leadWaitsForLine } from "../../../shared/leadRestLine";
 import { checkAgentSpawn, createAgentSpawnBurstTracker, isLiveSpawnChild } from "./agentSpawnGuard";
 import { createPersistedRateWindow } from "../shared/persistedRateWindow";
 import { withDeadline } from "../shared/withTimeout";
@@ -75457,7 +75457,8 @@ export function createAgentChatService(args: {
       const lead = reused || restoreArgs.identity ? null : normalizeSessionLeadConfig(restoreArgs.lead);
       if (lead) sessionService.setLead(sessionId, lead);
       if (lead?.avatar.definition) leadAvatars.keepStarter(sessionId);
-      if (!reused && restoreArgs.statusNote) sessionService.setStatusNote(sessionId, restoreArgs.statusNote);
+      const statusNote = restoreArgs.lead ? leadNoteOfRestLine(restoreArgs.statusNote) : restoreArgs.statusNote;
+      if (!reused && statusNote) sessionService.setStatusNote(sessionId, statusNote);
       const parentId = reused || restoreArgs.identity ? "" : restoreArgs.parentChatId?.trim() ?? "";
       if (parentId && parentId !== sessionId) {
         // Still under the chat that started it. It reports there only when that chat is within reach: a
@@ -97920,18 +97921,24 @@ export function createAgentChatService(args: {
   /**
    * What a Lead waits for through children here that only wait themselves (a
    * timer, a pull request), in words. Read at each save of a Lead at rest, so
-   * it costs one indexed query and one read of the watches however large the
-   * crew is: no child is loaded.
+   * it costs one indexed query, and one read each of the watches, the moves and
+   * the scheduled work, however large the crew is: no child is loaded.
    */
   const leadCrewWaitsFor = async (leadSessionId: string): Promise<string | null> => {
     const childIds = sessionService.listOpenCrewIds?.(leadSessionId) ?? [];
     if (!childIds.length) return null;
     await scheduledWorkReady;
-    const scope = createSummaryCallScope();
-    const paused = scope.projectConfig().effective.ai?.chat?.scheduledWorkPaused === true;
+    const paused = projectConfigService.get().effective.ai?.chat?.scheduledWorkPaused === true;
+    const wakeTimes = scheduledWorkScheduler?.nextWakeTimes(paused, isUpdateResumeScheduledWork);
+    const watches: ReadonlyMap<string, SessionActivePrWatch> = args.listActivePrWatches?.() ?? new Map();
+    // As in a row's summary: the watch of a chat that moved away is parked here.
+    const moves = crossMachineSource.readMoves(childIds.filter((id) => watches.has(id)));
     return crewWaitsForLine(childIds.flatMap((id) => {
-      const wakeAt = scheduledWorkScheduler?.nextWakeAt(id, paused, isUpdateResumeScheduledWork) ?? null;
-      const child = { activePrWatch: scope.activePrWatch(id), nextWakeAt: wakeAt == null ? null : new Date(wakeAt).toISOString() };
+      const wakeAt = wakeTimes?.get(id);
+      const child = {
+        activePrWatch: readCrossMachineMoveLock(moves.get(id)?.record) ? null : watches.get(id) ?? null,
+        nextWakeAt: wakeAt == null ? null : new Date(wakeAt).toISOString(),
+      };
       return leadWaitsForLine(child) ? [child] : [];
     }));
   };

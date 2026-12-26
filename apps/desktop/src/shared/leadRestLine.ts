@@ -5,30 +5,22 @@ import { prWatchHint, type SessionActivePrWatch } from "./prWatch";
 /** What a session waits for on its own: a pull request it watches, its next scheduled check. */
 type SessionWaits = { activePrWatch?: SessionActivePrWatch | null; nextWakeAt?: string | null };
 
-/** Ends on the finished work: "Login fix merged", "Done: all three shipped". A finished first word says nothing of the rest. */
-const FINISHED_NOTE = /\b(?:done|completed?|finished|merged|shipped|passed)\W*$/i;
-
-/**
- * Words that leave open whether it is over: "Not done", "Merging once checks
- * passed", "2 of 5 done", "Deploy blocked, PR merged". More than one clause or
- * sentence is unsure too, as only the last one is read. Broad on purpose: a
- * finished note that goes missing costs little, a stale claim of work misleads.
- */
-const UNSURE_NOTE = /\b(?:\w+ing|no|not|never|\w+n['’]t|yet|still|now|next|then|until|till|when|once|if|after|before|while|but|except|almost|nearly|half|part\w*|some|first|to|be|will|should|must|can|could|may|might|needs?|waits?|left|remain\w*|started|queued|in progress|under ?way|and|active|pending|open|blocked|stuck|broken|fail\w*)\b|\d\s*(?:\/|of)\s*\d|[?…,;\n]|[.!]\s+\S|\s[-–—]\s/i;
-
 /** The lines `leadRestLine` makes itself, as a saved copy carries them. */
 const REST_LINE = /^(?:Needs you|Done|Waiting for (?:\d+ threads?|PR #\d+|\d+ pull requests|a pull request|its next check|a thread's next check))$/;
+const ASLEEP_NOTE_PREFIX = "Asleep. Last note: ";
 
-/** The agent's own last words, only when they surely say that something is finished. */
-function finishedNote(note: string | null | undefined): string | null {
-  const line = note?.trim();
-  return line && FINISHED_NOTE.test(line) && !UNSURE_NOTE.test(line) ? line : null;
+/** The Lead's own last note in what a saved copy carries; null when that is a line of DAEX. */
+export function leadNoteOfRestLine(line: string | null | undefined): string | null {
+  const text = line?.trim();
+  if (!text || REST_LINE.test(text)) return null;
+  return text.startsWith(ASLEEP_NOTE_PREFIX) ? text.slice(ASLEEP_NOTE_PREFIX.length).trim() || null : text;
 }
 
-/** A Lead's status line while no turn of it runs: null unless it is a finished note or DAEX's own resting line. */
+/** A Lead's status line while no turn of it runs. Its own note is told as the past: what it said can be over by now. */
 export function leadNoteAtRest(note: string | null | undefined): string | null {
   const line = note?.trim();
-  return line && REST_LINE.test(line) ? line : finishedNote(line);
+  if (!line) return null;
+  return REST_LINE.test(line) || line.startsWith(ASLEEP_NOTE_PREFIX) ? line : `Last note: ${line}`;
 }
 
 /** What a Lead at rest waits for on its own: a pull request it watches or its next scheduled check. */
@@ -47,8 +39,8 @@ export function crewWaitsForLine(waiting: readonly SessionWaits[], nowMs: number
 
 /**
  * What the saved copy of a Lead says while its computer sleeps: whom or what
- * it waits for, else its own last words when they say it finished, else that
- * it is done. Null: its status alone says it (a turn that was stopped).
+ * it waits for, else its own last note, told as the past, else that it is
+ * done. Null: its status alone says it (a turn that was stopped).
  */
 export function leadRestLine(args: {
   note: string | null | undefined;
@@ -60,5 +52,7 @@ export function leadRestLine(args: {
 }): string | null {
   if (args.needsPerson) return "Needs you";
   if (args.crewAtWork > 0) return `Waiting for ${args.crewAtWork} ${args.crewAtWork === 1 ? "thread" : "threads"}`;
-  return args.waitsFor ?? finishedNote(args.note) ?? (args.stopped ? null : "Done");
+  if (args.waitsFor) return args.waitsFor;
+  const note = leadNoteOfRestLine(args.note);
+  return note ? `${ASLEEP_NOTE_PREFIX}${note}` : args.stopped ? null : "Done";
 }

@@ -18,7 +18,7 @@ import { LAUNCHED_CHATS_SQL, SAVED_RUNNER_OWNERS_SQL, borrowedNotReleased, chats
 import { userKeys, type UserKeys } from "./seal";
 import { callingComputer, deleteSessionCopy, patchSessionSummary, segmentsAfter, subagentSessionIdsUnder } from "./sessionCopies";
 import { editValues, openEditText, pendingValues, sealEditText, showPendingSettles, takeBackDelete, type EditRow, type EditText, type SummaryPatch } from "./sessionEditRows";
-import { logCloud, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
+import { logCloud, reportCloudFailure, workedSinceMoveSql, type CloudEnv, type ComputerRow } from "./store";
 
 /**
  * What a person does to a chat, CLI or shell of a DAEX Cloud computer that is
@@ -209,7 +209,7 @@ async function movedTo(env: CloudEnv, userId: string, sessionIds: string[], notO
       union
       select held.id, m.target_instance_id, null, m.created_at from held
       join cloud_computer_moves m on m.source_instance_id = held.instance_id and m.user_id = ?1
-      where not exists (select 1 from copies k where k.id = held.id and k.instance_id = m.source_instance_id and k.last_activity_at > m.created_at)
+      where not exists (select 1 from copies k where k.id = held.id and k.instance_id = m.source_instance_id and ${workedSinceMoveSql("m.created_at")})
     )
     select held.id, c.machine_key from held
     join cloud_computers c on c.user_id = ?1 and c.machine_key is not null and c.deleted_at is null and c.mac_delete_after_save_at is null

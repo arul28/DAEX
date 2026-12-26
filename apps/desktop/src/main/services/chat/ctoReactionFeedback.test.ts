@@ -216,13 +216,13 @@ describe("a Lead's no-reply", () => {
     step(wake, command("failed"));
     expect(endsQuiet()).toBe(true);
     // A word that only confirms the report is no news, in whatever pieces it streams.
-    for (const text of ["Not", "ed. Got it, ", "thanks! "]) step(wake, { type: "text", text });
+    for (const text of ["Not", "ed. "]) step(wake, { type: "text", text });
     expect(endsQuiet()).toBe(true);
     expect(step(wake, { type: "text", text: "The tests fail." }).metadata?.leadInternal).toBeUndefined();
     expect(endsQuiet()).toBe(false);
 
     // The same with no no-reply at all, unless the person asked to see every wake.
-    for (const [text, quiet] of [["Noted.", true], ["Noted, the deploy broke.", false], ["", false]] as const) {
+    for (const [text, quiet] of [["Noted.", true], ["got it!", true], ["OK?", false], ["❌", false], ["Noted. Got it", false], [`Noted.${" ".repeat(300)}The deploy broke.`, false], ["", false]] as const) {
       const plain = newLeadWakeTurn();
       if (text) step(plain, { type: "text", text });
       expect(leadWakeEndsQuiet(plain, () => true)).toBe(quiet);

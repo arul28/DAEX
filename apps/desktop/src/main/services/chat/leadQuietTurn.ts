@@ -16,7 +16,7 @@ export type LeadWakeTurn = {
   updated?: boolean;
   /** Characters of normal reply text written in this turn. */
   replyChars: number;
-  /** The start of the text the person would see: this turn's, or since news reopened it. */
+  /** The text the person would see: this turn's, or since news reopened it. */
   reply: string;
   /** Commands and helpers this turn started that still run: what comes of them can be news. */
   runningWork: Set<string>;
@@ -28,23 +28,11 @@ export function newLeadWakeTurn(): LeadWakeTurn {
   return { silent: false, reopened: false, surfaced: false, replyChars: 0, reply: "", runningWork: new Set(), housekeeping: new Set() };
 }
 
-/** Words that only confirm that a report came in; the prompt forbids them (`buildLeadPrompt`). */
-const ACKNOWLEDGEMENTS: ReadonlySet<string> = new Set([
-  "noted", "got it", "ok", "okay", "understood", "acknowledged", "received", "thanks", "thank you", "will do", "great", "perfect",
-]);
-
-/** Long enough that no text made only of those words reaches it. */
-const REPLY_START_CHARS = 200;
-
 /**
- * Whether a reply says nothing beyond that a report came in: "Noted.",
- * "Got it, thanks!". Every part must be such a word, so a reply with any news
- * in it, however short ("Noted, the deploy broke"), is none.
+ * A whole reply that only confirms that a report came in, which the prompt forbids (`buildLeadPrompt`). A fixed list and
+ * an exact match: any other reply shows, however short ("OK?", "Noted, the deploy broke").
  */
-function onlyAcknowledges(reply: string): boolean {
-  return reply.length < REPLY_START_CHARS && reply.toLowerCase().split(/[^\p{L}\p{N}'’ \t]+/u)
-    .every((part) => !part.trim() || ACKNOWLEDGEMENTS.has(part.trim().replace(/\s+/g, " ")));
-}
+const ACKNOWLEDGEMENT = /^(?:noted|got it|ok|understood|acknowledged|will do|thanks)[.!]?$/i;
 
 /** The events of a silent Lead turn that say what it did; status, errors, cards and `done` stay as they are. */
 const LEAD_INTERNAL_EVENT_TYPES: ReadonlySet<AgentChatEvent["type"]> = new Set<AgentChatEvent["type"]>([
@@ -106,7 +94,7 @@ export function stepLeadWakeTurn(wake: LeadWakeTurn, event: AgentChatEvent, prov
   } else if (event.type === "text" && event.metadata?.leadUserUpdate !== true) {
     // A lone "." is what a harness that refuses an empty final message makes the Lead write.
     if (wake.reopened && /^[\s.]*$/.test(event.text)) return asLeadInternalEvent(event);
-    if (!wake.silent && wake.reply.length < REPLY_START_CHARS) wake.reply += event.text;
+    if (!wake.silent) wake.reply += event.text;
     wake.replyChars += event.text.trim().length;
   }
   return wake.silent ? asLeadInternalEvent(event) : event;
@@ -120,8 +108,10 @@ export function stepLeadWakeTurn(wake: LeadWakeTurn, event: AgentChatEvent, prov
 export function leadWakeEndsQuiet(wake: LeadWakeTurn | null | undefined, hidesRoutineWakes: () => boolean): boolean {
   if (!wake) return false;
   if (wake.silent) return true;
-  if (wake.surfaced || !onlyAcknowledges(wake.reply)) return false;
-  return wake.reopened || (wake.reply.trim().length > 0 && hidesRoutineWakes());
+  if (wake.surfaced) return false;
+  const reply = wake.reply.trim();
+  if (!reply) return wake.reopened;
+  return ACKNOWLEDGEMENT.test(reply) && (wake.reopened || hidesRoutineWakes());
 }
 
 /** What `no-reply` answers while work of this turn still runs; null when nothing does. */

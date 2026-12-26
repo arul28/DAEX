@@ -9,8 +9,8 @@ import { archivedForDays, laneCleanupChecksOn, laneFreeUpStatus } from "../../..
 import type { LaneAutoArchiveFacts } from "../lanes/laneService";
 import { isLaneFinishUndone } from "../lanes/laneFinishService";
 import { LaneUnsavedWorkError } from "../lanes/laneFolderRemoval";
+import { LaneHasOpenLeadError, laneHasOpenLead } from "../lanes/openLeadGuard";
 import type { Logger } from "../logging/logger";
-import { isLeadSql } from "../sessions/settleLifecycleWriter";
 import type { AdeDb } from "../state/kvDb";
 import { BRAND } from "../../../shared/brand";
 import { errorMessage } from "../../../shared/runtimeErrors";
@@ -32,7 +32,7 @@ const PENDING_REMOVAL_RETRY_MS = 10 * 60_000;
 const PENDING_REMOVAL_MAX_ATTEMPTS = 12;
 
 const STARTED_DURING_CHECK = "Kept: something started in it during the check.";
-const LEAD_IS_OPEN = "Kept: a Lead is open in it.";
+const LEAD_IS_OPEN = new LaneHasOpenLeadError().message;
 const FOLDER_IN_USE = `Folder kept: files in it are still in use. ${BRAND.NAME} will try again.`;
 
 export type LaneLifecycleBackend = {
@@ -48,9 +48,9 @@ export type LaneLifecycleBackend = {
    * Frees up an archived lane's folder ("Automatically"), and finishes a
    * reclaim kept because its folder was in use (`keptForRetry`).
    */
-  archiveAndReclaim?: (args: ArchiveAndReclaimLaneArgs) => Promise<ArchiveAndReclaimLaneResult>;
+  archiveAndReclaim?: (args: ArchiveAndReclaimLaneArgs, opts: { automatic: true }) => Promise<ArchiveAndReclaimLaneResult>;
   /** The lane delete, with its own guards; the automatic delete of archived lanes calls it. */
-  delete?: (args: { laneId: string; deleteBranch?: boolean; deleteRemoteBranch?: boolean; force?: boolean }) => Promise<unknown>;
+  delete?: (args: { laneId: string; deleteBranch?: boolean; deleteRemoteBranch?: boolean; force?: boolean }, opts: { automatic: true }) => Promise<unknown>;
   pruneDeletedLanes?: () => Promise<void>;
   /** Open chats, live terminals and watchers in the lane; null when not known yet. */
   getLiveWorkCounts?: (laneId: string) => {
@@ -139,10 +139,7 @@ export function createLaneLifecycleScan(options: {
   ));
 
   /** A Lead that a person has not ended, archived or deleted: it stays, and its lane with it, however long it rests. */
-  const hasOpenLead = (laneId: string): boolean => Boolean(options.db.get<{ found: number }>(
-    `select 1 as found from terminal_sessions where lane_id = ? and archived_at is null and status != 'disposed' and ${isLeadSql("terminal_sessions")} limit 1`,
-    [laneId],
-  ));
+  const hasOpenLead = (laneId: string): boolean => laneHasOpenLead(options.db, laneId);
 
   const readLastRun = (projectId: string): StorageLifecycleRunReport | null => {
     const row = options.db.get<{ last_run_json: string | null }>(
@@ -221,9 +218,11 @@ export function createLaneLifecycleScan(options: {
       try {
         // Without `forceDirty`, even when the person gave it the first time:
         // files changed since are not theirs to have confirmed.
-        const result = await laneService.archiveAndReclaim({ laneId: row.lane_id, confirmation: "RECLAIM" });
+        const result = await laneService.archiveAndReclaim({ laneId: row.lane_id, confirmation: "RECLAIM" }, { automatic: true });
         outcomes.push(reclaimOutcome({ id: row.lane_id, name: row.name }, result, "Removed its folder, which was in use earlier."));
       } catch (error) {
+        // A Lead was opened during the try: it goes on later, as above.
+        if (error instanceof LaneHasOpenLeadError) continue;
         const message = errorMessage(error);
         if (error instanceof LaneUnsavedWorkError) {
           // The retry stops here and waits for the person, with the reason.
@@ -421,6 +420,10 @@ export function createLaneLifecycleScan(options: {
           } catch (error) {
             // Deleted while the scan ran: nothing to report.
             if (!options.db.get("select 1 as found from lanes where id = ?", [lane.id])) continue;
+            if (error instanceof LaneHasOpenLeadError) {
+              keep(error.message);
+              continue;
+            }
             options.logger.warn("storage.lifecycle_auto_archive_failed", {
               laneId: lane.id,
               error: errorMessage(error),
@@ -494,7 +497,7 @@ export function createLaneLifecycleScan(options: {
                   deleteBranch: policy.deleteLocalBranchOnAutoDelete,
                   deleteRemoteBranch: false,
                   force: false,
-                });
+                }, { automatic: true });
                 await options.releaseLaneRuntimeResources?.(row.id);
                 outcomes.push({
                   laneId: row.id,
@@ -509,7 +512,7 @@ export function createLaneLifecycleScan(options: {
                 keep(started);
                 continue;
               }
-              const result = await laneService.archiveAndReclaim!({ laneId: row.id, confirmation: "RECLAIM" });
+              const result = await laneService.archiveAndReclaim!({ laneId: row.id, confirmation: "RECLAIM" }, { automatic: true });
               outcomes.push(reclaimOutcome(
                 row,
                 result,
@@ -517,7 +520,7 @@ export function createLaneLifecycleScan(options: {
               ));
             } catch (error) {
               if (!options.db.get("select 1 as found from lanes where id = ?", [row.id])) continue;
-              if (!deleting && error instanceof LaneUnsavedWorkError) {
+              if (error instanceof LaneHasOpenLeadError || (!deleting && error instanceof LaneUnsavedWorkError)) {
                 keep(error.message);
                 continue;
               }

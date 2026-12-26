@@ -719,6 +719,53 @@ describe("lane storage lifecycle", () => {
     db.close();
   });
 
+  it.each([
+    ["free-up", "while the checks run"],
+    ["free-up", "during the teardown"],
+    ["delete", "while the checks run"],
+    ["delete", "during the teardown"],
+  ] as const)("an automatic %s keeps a lane where a Lead opens %s; a person's own goes on", async (operation, when) => {
+    const { db, service, worktreePath } = await fixture({ status: "archived" });
+    const laneId = "12345678-lane";
+    fs.mkdirSync(worktreePath, { recursive: true });
+    fs.writeFileSync(path.join(worktreePath, "work.txt"), "lane work\n", "utf8");
+    installGitStub();
+    const addLead = (id: string, status: string) => db.run(
+      `insert or ignore into terminal_sessions(id, lane_id, tracked, title, started_at, transcript_path, status, tool_type, lead_json)
+       values (?, ?, 1, 'Lead', '2026-07-01T00:00:00.000Z', '', ?, 'claude-chat', '{"color":"#abc"}')`,
+      [id, laneId, status],
+    );
+    // One the person ended long ago does not hold the lane.
+    addLead("ended", "disposed");
+    if (when === "while the checks run") {
+      const git = vi.mocked(runGit).getMockImplementation()!;
+      vi.mocked(runGit).mockImplementation(async (command, options) => {
+        if (withoutConfigFlags(command)[0] === "status") addLead("lead", "idle");
+        return await git(command, options);
+      });
+    }
+    let teardowns = 0;
+    const teardownEnv = async () => {
+      teardowns += 1;
+      // The teardown ends the lane's chats, this one too.
+      addLead("lead", "disposed");
+    };
+    const run = (automatic?: true): Promise<unknown> => operation === "delete"
+      ? service.delete({ laneId, deleteBranch: false }, { teardownEnv, automatic })
+      : service.archiveAndReclaim({ laneId, confirmation: "RECLAIM" }, { teardownEnv, automatic });
+
+    await expect(run(true)).rejects.toThrow("Kept: a Lead is open in it.");
+    expect(teardowns).toBe(when === "during the teardown" ? 1 : 0);
+    expect(fs.existsSync(path.join(worktreePath, "work.txt"))).toBe(true);
+    expect(db.get("select id from lanes where id = ?", [laneId])).toBeTruthy();
+    // Not a failed free-up: the next check tries it again.
+    expect(db.get("select 1 as found from local_lane_storage_state where reclaim_state = 'failed'")).toBeNull();
+
+    await run();
+    expect(fs.existsSync(worktreePath)).toBe(false);
+    db.close();
+  });
+
   it("removes machine-local reclaim metadata when a lane is fully deleted", async () => {
     const { db, service, projectId, worktreePath } = await fixture({ status: "archived" });
     const now = new Date().toISOString();
