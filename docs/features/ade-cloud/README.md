@@ -655,6 +655,9 @@ is `cloudChatFreeDefaultModelId` in `apps/desktop/src/shared/freeModels.ts`
   the day (`usage`) and not answered `declined` (a yes, or no answer yet); otherwise OpenCode Zen's free model
   (`zenFreeDefaultModelId`: the manifest's `defaults.free`, else Big Pickle;
   the phone has no manifest list and prefers Big Pickle).
+- **Home** (`resolveHomeDefaultModel` in `HomeComposer.tsx`) reads no sign-ins:
+  a new project on DAEX Cloud starts on the DAEX Free Model by this rule, then
+  the last-used model if DAEX Cloud lists it, then OpenCode Zen's free model.
 - **The yes is asked at the first message.** When a person sends the first
   message of a new DAEX Cloud chat on a DAEX Free Model, the account state
   lists them as available and not locked, and `freeModels.consent` is not
