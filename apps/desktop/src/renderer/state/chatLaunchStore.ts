@@ -1497,6 +1497,7 @@ function rowSignature(source: ChatLaunchRowSource): string {
     s.modelId ?? "",
     wg ? `${wg.id}\u0002${wg.name}\u0002${wg.icon ?? ""}\u0002${wg.color ?? ""}` : "",
     source.pendingWorkGroup ? "pending-wg" : "",
+    s.lead ? JSON.stringify(s.lead) : "",
     s.orchestrationParentSessionId ?? "",
     s.spawnKind ?? "",
     s.orchestrationParentSessionId && (s.cloud?.signIn || s.cloud?.approvalUrl) ? "asks" : "",

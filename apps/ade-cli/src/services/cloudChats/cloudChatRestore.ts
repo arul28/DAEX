@@ -81,6 +81,10 @@ export type CloudChatRestoreDeps = {
     toolType: string;
     title: string | null;
     workGroup?: SessionWorkGroup | null;
+    startedAt?: string | null;
+    statusNote?: string | null;
+    parentChatId?: string | null;
+    spawnKind?: string | null;
     capsule: AgentChatCrossMachineHandoffCapsule | null;
     prompt: string;
     clientMessageId: string;
@@ -289,6 +293,11 @@ async function restoreCloudCli(deps: CloudChatRestoreDeps, args: CloudChatRestor
       title: copy?.session.title ?? capsule?.source.title ?? null,
       // A copy that is there but could not be read may say the person took it out of the group its older capsule names.
       workGroup: copyUnread ? null : copy?.session.workGroup,
+      startedAt: copy?.session.startedAt,
+      statusNote: copy?.session.statusNote,
+      ...(copy
+        ? { parentChatId: copy.session.parentChatId, spawnKind: copy.session.spawnKind }
+        : { parentChatId: capsule?.source.orchestrationParentSessionId, spawnKind: capsule?.source.spawnKind }),
       capsule,
       prompt: args.prompt,
       clientMessageId: args.clientMessageId,

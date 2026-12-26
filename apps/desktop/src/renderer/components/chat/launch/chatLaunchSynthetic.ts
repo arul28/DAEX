@@ -142,6 +142,7 @@ export function buildChatLaunchSessionRow(
     chatSessionId: null,
     ...(snapshot.modelId ? { modelId: snapshot.modelId as TerminalSessionSummary["modelId"] } : {}),
     ...(effectiveWorkGroup ? { workGroup: effectiveWorkGroup } : {}),
+    ...(snapshot.lead ? { lead: snapshot.lead } : {}),
     ...(parentId ? { orchestrationParentSessionId: parentId, ...(snapshot.spawnKind ? { spawnKind: snapshot.spawnKind } : {}) } : {}),
     // Nobody can have taken over a chat that isn't there yet.
     ...(parentId && snapshot.spawnKind === "peer" ? { reportingTakenOver: false } : {}),

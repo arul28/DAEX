@@ -13,6 +13,7 @@ import {
 } from "./agentChatService.testHarness";
 import { resolveAdeLayout } from "../../../shared/adeLayout";
 import { APPLE_PLAN_REPLACED } from "../../../shared/applePlan";
+import { spawnTakeoverMark } from "../../../shared/sessionSpawnNesting";
 import { createDefaultLeadConfig, LEAD_AVATAR_CATALOG } from "../../../shared/lead";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { openFreshKvDb } from "../../../test/freshKvDb";
@@ -1476,6 +1477,11 @@ describe("DAEX Leads runtime contracts", () => {
     for (const [id, parentChatId, spawnKind] of [["parent-here", null, null], ["child-here", "parent-here", "subagent"], ["grandchild-here", "child-here", "subagent"], ["child-alone", "chat-elsewhere", "peer"]] as const) {
       await service.restoreSavedCloudChat({ sessionId: id, laneId: "lane-1", modelId: "claude-opus-5-5", title: "Child", envelopes: [], capsule: null, parentChatId, spawnKind: parentChatId ? "subagent" : null });
       if (parentChatId) expect(await service.getSessionSummary(id)).toMatchObject({ orchestrationParentSessionId: parentChatId, spawnKind });
+    }
+    // A peer whose copy doesn't say if the person took it over never says "not taken over" here: it would join the crew.
+    for (const [id, reportingTakenOver] of [["peer-unknown", undefined], ["peer-kept", false], ["peer-taken", true]] as const) {
+      await service.restoreSavedCloudChat({ sessionId: id, laneId: "lane-1", modelId: "claude-opus-5-5", title: "Peer", envelopes: [], capsule: null, parentChatId: "chat-elsewhere", spawnKind: "peer", reportingTakenOver });
+      expect(spawnTakeoverMark((await service.getSessionSummary(id))!).reportingTakenOver).toBe(reportingTakenOver);
     }
     // Settle/unsettle cascade stops at nested Leads while settling a Lead directly still reaches its own subagents.
     expect(await service.listSubagentLinks(["parent-here"])).toEqual([{ sessionId: "child-here", parentSessionId: "parent-here" }]);

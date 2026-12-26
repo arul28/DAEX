@@ -3684,6 +3684,8 @@ export type SpawnLineageSessionFields = {
   subagentTakeoverPromptShownAt?: string | null;
   /** True only for an explicit takeover. Older peers lack this distinction. */
   reportingTakenOver?: boolean;
+  /** Restored from a copy that didn't say whether the person took it over; `reportingTakenOver` ends it. */
+  takeoverUnknown?: boolean;
   /**
    * False when the parent is gone, or is neither a chat nor a tracked agent
    * CLI (a CLI parent is woken at its prompt). Renderers hide
