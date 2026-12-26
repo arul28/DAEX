@@ -8,6 +8,7 @@
 import path from "node:path";
 
 import {
+  CLI_FOLDER_TRUST_ARGS,
   CODEX_DEVELOPER_INSTRUCTIONS_KEY,
   isClaudeBinaryCommand,
   isCodexDeveloperInstructionsArg,
@@ -17,6 +18,9 @@ import {
   withArgsAfterProviderCommandWord,
   withClaudeSettingsInCommandLine,
 } from "../../../shared/cliLaunch";
+import { BRAND } from "../../../shared/brand";
+import { AdeExpectedError } from "../../../shared/expectedError";
+import { DEVIN_CONFIG_FLAG, devinAskFirstArgs } from "../ai/devinAskFirstConfig";
 import { codexPersonReviewerArgs } from "../ai/codexPersonReviewer";
 import { readProviderMachineSettings } from "../ai/providerMachineSettings";
 import { CLAUDE_LANES_NOT_WORKTREES_PROMPT, claudeCliMachineSettings, mergeClaudeLaunchSettings } from "../chat/claudeMachineLaunch";
@@ -108,6 +112,53 @@ export function withCodexPersonReviewer(
       ? []
       : [...reviewerArgs]
   ));
+}
+
+/** Devin commands that run no agent. A sign-in or a setup saves into the person's own config. */
+const DEVIN_COMMANDS_WITHOUT_AGENT: ReadonlySet<string> = new Set([
+  "auth", "completion", "doctor", "help", "list", "ls", "mcp", "migrate", "models", "plugins",
+  "rm", "rules", "setup", "skills", "uninstall", "update", "version",
+]);
+
+/**
+ * Start a Devin terminal with the config that makes Devin ask before it
+ * controls the person's computer (`devinAskFirstConfig.ts`). Throws rather than
+ * let one start without it: when the file cannot be saved, when the line names
+ * a `--config` of its own (Devin takes one, and that file would replace DAEX's),
+ * and when the flag has nowhere to go.
+ */
+export function withDevinAskFirst(
+  parts: ProviderLaunchParts,
+  binaries: readonly string[],
+  env: NodeJS.ProcessEnv,
+): ProviderLaunchParts {
+  let placed = false;
+  let runsNoAgent = false;
+  const next = withCliFolderTrustArgs(parts, binaries, devinAskFirstArgs(env), (args, configArgs) => {
+    // DAEX's folder-trust flag is already in front of the command.
+    const command = args.find((arg) => !CLI_FOLDER_TRUST_ARGS.devin?.includes(arg));
+    if (command && DEVIN_COMMANDS_WITHOUT_AGENT.has(command)) {
+      runsNoAgent = true;
+      return [];
+    }
+    const promptAt = args.indexOf("--");
+    const flags = promptAt < 0 ? args : args.slice(0, promptAt);
+    if (flags.some((arg) => arg === DEVIN_CONFIG_FLAG || arg.startsWith(`${DEVIN_CONFIG_FLAG}=`))) {
+      throw new AdeExpectedError(
+        `${BRAND.NAME} starts Devin with a config file of its own, so that Devin asks before it controls this computer. Take ${DEVIN_CONFIG_FLAG} out of the command. ${BRAND.NAME} keeps the settings from your Devin config.json.`,
+        "user",
+      );
+    }
+    placed = true;
+    return [...configArgs];
+  });
+  if (!placed && !runsNoAgent) {
+    throw new AdeExpectedError(
+      `${BRAND.NAME} did not start Devin. It could not add the setting that makes Devin ask before it controls this computer to this command.`,
+      "user",
+    );
+  }
+  return next;
 }
 
 const CLAUDE_FULL_ACCESS_PATTERN = /(?:^|\s)(?:--dangerously-skip-permissions|--permission-mode[\s=]+["']?bypassPermissions)(?=["'\s]|$)/;

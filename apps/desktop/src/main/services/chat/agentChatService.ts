@@ -235,6 +235,7 @@ import {
 import { readClaudeWorkflowAgentMessages } from "./claudeWorkflowTranscript";
 import { readClaudeTeamBoard } from "./teamBoard/claudeTeamBoard";
 import { decodeTeamBoardCursor } from "./teamBoard/teamBoardTail";
+import { asksForDevinComputer } from "./acpHost/devinComputerUse";
 import { antigravitySwarmMemberIds, readAntigravitySwarmBoard } from "./acpHost/acpDialects/antigravitySwarmBoard";
 import { readPendingInputRequest } from "../../../shared/pendingInputRequest";
 import { answerAfterRestartMessage, isQuestionShapedPendingInput, pendingInputIsLatestWork, pickedOptionsAllow, readPendingInputRecord } from "./pendingInputRecovery";
@@ -2114,6 +2115,7 @@ import {
   acpInlineMedia,
   acpModelRefusal,
   acpSessionGrantFor,
+  isComputerControlGrant,
   acpCallNamesMcpTool,
   acpOwnToolReads,
   acpToolCallOnlyReads,
@@ -19404,6 +19406,10 @@ export function createAgentChatService(args: {
       },
       endProviderProcess: (managed) => {
         teardownRuntime(managed, "restart", { backgroundLossCause: "explicit_restart" });
+        // The person restarted the agent: it asks again before it controls this computer.
+        for (const key of managed.sessionApprovalGrants ?? []) {
+          if (isComputerControlGrant(key)) managed.sessionApprovalGrants?.delete(key);
+        }
         if (managed.session.status === "active") markSessionIdleWithFreshCache(managed);
       },
       resumeLastRequest: async (managed) => {
@@ -48908,8 +48914,11 @@ export function createAgentChatService(args: {
     // `matchAcpDaexOwnMcpTool` strictly refuses file locations, shell commands,
     // and third-party servers.
     const hostPolicy = managed.session.permissionPolicy ?? null;
+    // Control of the person's screen, mouse and keyboard: only the person
+    // allows it, in every mode. A host policy can still refuse it.
+    const onlyPersonAllows = asksForDevinComputer(pending.toolCall);
     // With a host policy also when the tool says that it reads: a server says that itself.
-    const daexOwnMcp = matchAcpDaexOwnMcpTool(pending.toolCall, { orReads: hostPolicy !== null });
+    const daexOwnMcp = onlyPersonAllows ? null : matchAcpDaexOwnMcpTool(pending.toolCall, { orReads: hostPolicy !== null });
     let hostPolicyRequiresAsk = false;
     // The chat's mode now, or the one its runtime opened with.
     const readOnlyPosture = runtime.permissionMode === "plan"
@@ -48981,7 +48990,7 @@ export function createAgentChatService(args: {
         planMode: readOnlyPosture,
         reads: () => acpOwnToolReads(runtime.provider, pending.toolCall) || shellCallOnlyReads(),
       });
-      if (answeredByPolicy(hostPolicy, verdict)) return;
+      if (answeredByPolicy(hostPolicy, onlyPersonAllows && verdict === "allow" ? "ask" : verdict)) return;
       hostPolicyRequiresAsk = true;
     }
 
@@ -48992,6 +49001,7 @@ export function createAgentChatService(args: {
     // the host wins.
     if (
       !hostPolicyRequiresAsk
+      && !onlyPersonAllows
       && readOnlyPosture
       && !permissionPolicyDeniesByFallback(managed.session)
       && shellCallOnlyReads()
@@ -49009,7 +49019,7 @@ export function createAgentChatService(args: {
     // before this hide those cards (`autoApproved` in chatTranscriptRows.ts).
     // Only an allow is ever sent; a request that offers none still shows its card.
     // A plan is always shown, as Claude's is in a Bypass chat: it is there to be read.
-    if (!hostPolicyRequiresAsk && !plan) {
+    if (!hostPolicyRequiresAsk && !plan && !onlyPersonAllows) {
       const autoAllow = fullAccessAutoAllow(managed, acpProviderOptions(pending), { acpRuntime: runtime });
       if (autoAllow) {
         pending.select(autoAllow.id);
