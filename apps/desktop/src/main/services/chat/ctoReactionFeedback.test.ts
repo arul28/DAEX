@@ -274,6 +274,17 @@ describe("a Lead's no-reply", () => {
     step(plainQuiet, command("completed", "cd /x && daex chat no-reply"));
     expect(plainQuiet.silent).toBe(true);
 
+    // A command that comes in parts under one id: its last text decides, also when only its end has it.
+    for (const lastRunning of ["daex chat no-reply && npm test", "command"]) {
+      const parts = newLeadWakeTurn();
+      step(parts, command("running", "a", "daex chat no-reply"));
+      step(parts, command("running", "a", lastRunning));
+      parts.silent = true;
+      step(parts, command("failed", "a", "daex chat no-reply && npm test"));
+      expect(step(parts, { type: "text", text: "Tests failed. Retry?" }).metadata?.leadInternal).toBeUndefined();
+      expect(leadWakeEndsQuiet(parts, () => true)).toBe(false);
+    }
+
     // The same with no no-reply at all, unless the person asked to see every wake.
     for (const [text, quiet] of [["Noted.", true], ["got it!", true], ["OK?", false], ["❌", false], ["Noted. Got it", false], [`Noted.${" ".repeat(300)}The deploy broke.`, false], ["", false]] as const) {
       const plain = newLeadWakeTurn();

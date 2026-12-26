@@ -2,6 +2,9 @@ import type { AgentChatEvent, AgentChatEventMetadata, AgentChatProvider } from "
 import { ctoTurnReadsNewMessage } from "./ctoQuietTurn";
 import { commandIsOnlyLeadStatus } from "./readOnlyShellCommand";
 
+/** What a Codex command event has as its text when Codex sent none: every piece of output, and an item with no command. */
+export const COMMAND_WITHOUT_TEXT = "command";
+
 /** What a Lead's background wake turn has done so far, for `daex chat no-reply`. */
 export type LeadWakeTurn = {
   /** The Lead ended this turn with no reply: its later events are internal and its `done` is quiet. */
@@ -23,7 +26,7 @@ export type LeadWakeTurn = {
   held: { text: string; message: string } | null;
   /** Commands and helpers this turn started that still run: what comes of them can be news. */
   runningWork: Set<string>;
-  /** The Lead's own words to DAEX that still run: later events of one may not repeat its command text. */
+  /** The Lead's own words to DAEX that still run. */
   housekeeping: Set<string>;
   /** The text each running command was last judged by: a provider can repeat it with every piece of output. */
   judged: Map<string, string>;
@@ -54,6 +57,22 @@ function asLeadInternalEvent(event: AgentChatEvent): AgentChatEvent {
 }
 
 /**
+ * Files a command under the Lead's own words or under its work. An agent can send a command in parts, so its last real
+ * text decides. An event with no text keeps what is known, and is work when nothing is.
+ */
+function judgeLeadCommand(wake: LeadWakeTurn, key: string, text: string): void {
+  if (!text.trim() || text === COMMAND_WITHOUT_TEXT) {
+    if (!wake.housekeeping.has(key)) wake.runningWork.add(key);
+    return;
+  }
+  if (wake.judged.get(key) === text) return;
+  wake.judged.set(key, text);
+  const isOwnWords = commandIsOnlyLeadStatus(text);
+  (isOwnWords ? wake.housekeeping : wake.runningWork).add(key);
+  (isOwnWords ? wake.runningWork : wake.housekeeping).delete(key);
+}
+
+/**
  * A command or a helper starts or ends. True when one ended that this turn waited for. The Lead's own words to DAEX (the
  * no-reply itself, its status line) are none, when they are all the command does.
  */
@@ -64,19 +83,15 @@ function leadWorkEnded(wake: LeadWakeTurn, event: AgentChatEvent): boolean {
       ? event.taskId
       : null;
   if (!key) return false;
-  if (event.type === "subagent_started" || (event.type === "command" && event.status === "running")) {
-    if (event.type === "command") {
-      if (wake.judged.get(key) === event.command) return false;
-      wake.judged.set(key, event.command);
-    }
-    if (event.type === "command" && commandIsOnlyLeadStatus(event.command)) {
-      wake.housekeeping.add(key);
-      // Its first events may have come without the text.
-      wake.runningWork.delete(key);
-    } else if (!wake.housekeeping.has(key)) {
-      wake.runningWork.add(key);
-    }
+  if (event.type === "subagent_started") {
+    wake.runningWork.add(key);
     return false;
+  }
+  if (event.type === "command") {
+    const runs = event.status === "running";
+    // One that this turn never saw run is no news when it ends.
+    if (runs || wake.housekeeping.has(key) || wake.runningWork.has(key)) judgeLeadCommand(wake, key, event.command);
+    if (runs) return false;
   }
   wake.judged.delete(key);
   if (wake.housekeeping.delete(key)) return false;

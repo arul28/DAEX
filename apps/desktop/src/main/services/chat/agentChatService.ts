@@ -1509,7 +1509,7 @@ import {
   stepCtoQuietTurn,
   type CtoQuietTurnState,
 } from "./ctoQuietTurn";
-import { leadNoReplyRunningNote, leadWakeEndsQuiet, newLeadWakeTurn, stepLeadWakeTurn, type LeadWakeTurn } from "./leadQuietTurn";
+import { COMMAND_WITHOUT_TEXT, leadNoReplyRunningNote, leadWakeEndsQuiet, newLeadWakeTurn, stepLeadWakeTurn, type LeadWakeTurn } from "./leadQuietTurn";
 import { createCtoReviewTurns, ctoLearnedEvent } from "./ctoLearningLoop";
 import {
   ctoReactableMessage,
@@ -34995,7 +34995,7 @@ export function createAgentChatService(args: {
     }
     const liveCommandEvent: AgentChatEvent = {
       type: "command",
-      command: "command",
+      command: COMMAND_WITHOUT_TEXT,
       cwd: managed.laneWorktreePath,
       output: delta,
       itemId,
@@ -35008,7 +35008,7 @@ export function createAgentChatService(args: {
     }
     const storedCommandEvent: AgentChatEvent = {
       type: "command",
-      command: "command",
+      command: COMMAND_WITHOUT_TEXT,
       cwd: managed.laneWorktreePath,
       output: compacted?.text ?? delta,
       itemId,
@@ -57626,7 +57626,7 @@ export function createAgentChatService(args: {
       if (compacted) state.commandOutputStorageClosedItemIds.add(itemId);
       const commandEvent: AgentChatEvent = {
         type: "command",
-        command: "command",
+        command: COMMAND_WITHOUT_TEXT,
         cwd: managed.laneWorktreePath,
         output: compacted?.text ?? delta,
         itemId,
@@ -58701,7 +58701,7 @@ export function createAgentChatService(args: {
         emitChatEvent(managed, {
           type: "activity",
           activity: "running_command",
-          detail: String(item.command ?? "command"),
+          detail: String(item.command ?? COMMAND_WITHOUT_TEXT),
           turnId,
         });
       }
@@ -58715,7 +58715,7 @@ export function createAgentChatService(args: {
       if (commandSource === "userShell") runtime.userShellItemIds.add(itemId);
       emitChatEvent(managed, {
         type: "command",
-        command: String(item.command ?? "command"),
+        command: String(item.command ?? COMMAND_WITHOUT_TEXT),
         cwd: String(item.cwd ?? managed.laneWorktreePath),
         output,
         itemId,
@@ -110725,7 +110725,7 @@ export function createAgentChatService(args: {
         ];
       }
       case "commandExecution": {
-        const command = typeof item.command === "string" ? item.command : "command";
+        const command = typeof item.command === "string" ? item.command : COMMAND_WITHOUT_TEXT;
         const cwd = typeof item.cwd === "string" ? item.cwd : "";
         const output = typeof item.aggregatedOutput === "string" ? item.aggregatedOutput : "";
         const exitCode = typeof item.exitCode === "number" ? item.exitCode : null;
