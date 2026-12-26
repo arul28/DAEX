@@ -9606,8 +9606,16 @@ function AgentChatMessageListMain({
     }
     return lifted ?? byRowKey;
   }, [foldIdByHiddenRowKey, hidesLeadBackground, openTurnFolds, thoughtRunKeyByMember, turnProofTimeline.inlineByRowKey]);
-  // While a Lead works, its next turn end takes them; after its last turn, nothing else would show them.
-  const unanchoredProofArtifacts = leadTurnLive ? EMPTY_PROOF_ARTIFACTS : turnProofTimeline.unanchored;
+  const unanchoredProofArtifacts = useMemo(() => {
+    if (!hidesLeadBackground) return turnProofTimeline.unanchored;
+    // While a Lead works, its next turn end takes them.
+    if (leadTurnLive) return EMPTY_PROOF_ARTIFACTS;
+    // What came after its last turn end has no other place.
+    const lastEnd = allGroupedRows.findLast((row) => row.event.type === "done");
+    const lastEndMs = lastEnd ? Date.parse(lastEnd.timestamp) : Number.POSITIVE_INFINITY;
+    const late = [...turnProofTimeline.inlineByRowKey.values()].flat().filter((artifact) => Date.parse(artifact.createdAt) > lastEndMs);
+    return late.length ? [...turnProofTimeline.unanchored, ...late] : turnProofTimeline.unanchored;
+  }, [allGroupedRows, hidesLeadBackground, leadTurnLive, turnProofTimeline]);
 
   // Opens the Files tab for this chat's lane. It is NOT a revert: reverting is
   // checkpoint-scoped and lives on the `turn_diff_summary` panel, which has the

@@ -7200,6 +7200,8 @@ function AgentChatPaneContent({
   const olderHistoryCursorRef = useRef<Record<string, number>>({});
   /** Mirror of `newerHistoryCursorBySession` for the async paths. */
   const newerHistoryCursorRef = useRef<Record<string, number>>({});
+  /** The host's history generation when each newer cursor was read. */
+  const newerHistoryGenerationRef = useRef<Record<string, number | undefined>>({});
   const newerHistoryInFlightRef = useRef<Map<string, number>>(new Map());
   /**
    * Chats, by route (pin key, or the tab's binding) and id, whose host
@@ -11797,7 +11799,8 @@ function AgentChatPaneContent({
     ));
   }, []);
 
-  const applyNewerHistoryCursor = useCallback((sessionId: string, cursor: number | null) => {
+  const applyNewerHistoryCursor = useCallback((sessionId: string, cursor: number | null, generation?: number) => {
+    newerHistoryGenerationRef.current[sessionId] = generation;
     if (cursor == null) {
       if (sessionId in newerHistoryCursorRef.current) {
         const next = { ...newerHistoryCursorRef.current };
@@ -12589,7 +12592,8 @@ function AgentChatPaneContent({
           // detached keeps the rows it buffered (its way back to the tail).
           if (!detachedHistorySessionsRef.current.has(sessionId)) detachHistoryView(sessionId, existing);
           // The dropped newest rows: paged back down when their place is known.
-          applyNewerHistoryCursor(sessionId, droppedNewerCursor);
+          // They came from several reads, so no generation vouches for it (0).
+          applyNewerHistoryCursor(sessionId, droppedNewerCursor, 0);
         }
         const isDetached = detachedHistorySessionsRef.current.has(sessionId);
         if (merged !== existing) {
@@ -12782,7 +12786,7 @@ function AgentChatPaneContent({
       const detaches = plan.kind === "detach" || plan.hitResidentCap;
       if (detaches && !wasDetached) detachHistoryView(sessionId, held);
       applyOlderHistoryCursor(sessionId, plan.olderCursor, false);
-      applyNewerHistoryCursor(sessionId, detaches ? plan.newerCursor : null);
+      applyNewerHistoryCursor(sessionId, detaches ? plan.newerCursor : null, page.historyGeneration);
       eventsBySessionRef.current = { ...eventsBySessionRef.current, [sessionId]: plan.events };
       setEventsBySession((prev) => ({ ...prev, [sessionId]: plan.events }));
       const derived = !detaches ? deriveRuntimeState(plan.events) : undefined;
@@ -12863,15 +12867,28 @@ function AgentChatPaneContent({
     setNewerHistoryLoadingBySession((prev) => ({ ...prev, [sessionId]: true }));
     setNewerHistoryErrorBySession((prev) => (prev[sessionId] ? { ...prev, [sessionId]: null } : prev));
     try {
-      const page = await withChatPin(chatApiPin(pin, isBoundScopePaneRef.current), (chatPin) => api.getEventHistoryPage({
-        sessionId,
-        // An older host ignores `afterOffset` and answers an empty page here.
-        beforeOffset: 0,
-        afterOffset: cursor,
-        maxBytes: CHAT_HISTORY_PAGE_MAX_BYTES,
-        supersessionScope: paneHistorySupersessionScope,
-      }, chatPin));
+      const readPage = async (place: { afterOffset: number } | { aroundSequence: number }) => (
+        await withChatPin(chatApiPin(pin, isBoundScopePaneRef.current), (chatPin) => api.getEventHistoryPage({
+          sessionId,
+          // An older host ignores `afterOffset` and answers an empty page here.
+          beforeOffset: 0,
+          ...place,
+          maxBytes: CHAT_HISTORY_PAGE_MAX_BYTES,
+          supersessionScope: paneHistorySupersessionScope,
+        }, chatPin))
+      );
+      let page = await readPage({ afterOffset: cursor });
       if (!isCurrentRequest()) return;
+      const cursorGeneration = newerHistoryGenerationRef.current[sessionId];
+      let rewritten = false;
+      if (cursorGeneration !== undefined && page.historyGeneration !== undefined && page.historyGeneration !== cursorGeneration) {
+        // The host rewrote the file, and the cursor is no place in it any more: go on after the newest row held.
+        const newestHeld = (eventsBySessionRef.current[sessionId] ?? []).reduce((newest, entry) => Math.max(newest, entry.sequence ?? 0), 1);
+        const around = await readPage({ aroundSequence: newestHeld });
+        if (!isCurrentRequest()) return;
+        page = { ...around, events: around.events.filter((entry) => (entry.sequence ?? 0) > newestHeld), envelopeStartOffsets: undefined };
+        rewritten = true;
+      }
       if (page.unavailable === true) throw new Error("Chat runtime is temporarily unavailable.");
       if (page.sessionId !== sessionId) throw new Error("Newer-message page did not match this chat.");
       if (!isChatHistoryWindowPage(page)) {
@@ -12880,7 +12897,7 @@ function AgentChatPaneContent({
         void loadHistory(sessionId, { force: true, pin });
         return;
       }
-      if (page.hasNewer && page.endOffset <= cursor) throw new Error("Newer-message cursor did not advance.");
+      if (!rewritten && page.hasNewer && page.endOffset <= cursor) throw new Error("Newer-message cursor did not advance.");
       const { maxEvents, maxBytes } = residentCapsFor(sessionId);
       const next = appendNewerChatHistoryPage({
         page,
@@ -12902,7 +12919,7 @@ function AgentChatPaneContent({
         return;
       }
       if (next.trimmedHead) applyOlderHistoryCursor(sessionId, next.olderCursor, next.olderCursor == null);
-      applyNewerHistoryCursor(sessionId, next.newerCursor);
+      applyNewerHistoryCursor(sessionId, next.newerCursor, page.historyGeneration);
       eventsBySessionRef.current = { ...eventsBySessionRef.current, [sessionId]: next.events };
       setEventsBySession((prev) => ({ ...prev, [sessionId]: next.events }));
     } catch (error) {

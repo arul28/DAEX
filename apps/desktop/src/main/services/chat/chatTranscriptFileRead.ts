@@ -65,6 +65,14 @@ function afterValue(line: Buffer, start: number): number {
   return -1;
 }
 
+function jsonString(quoted: string): string | null {
+  try {
+    return String(JSON.parse(quoted));
+  } catch {
+    return null;
+  }
+}
+
 /** Field names a reader treats apart: an id, or a value that is a state of its own. */
 const FIELD_ROLES = new Map<string, "agentId" | "taskId" | "state" | "summary" | "usage">([
   ["agentId", "agentId"], ["taskId", "taskId"], ["standby", "state"], ["blockedReason", "state"],
@@ -110,7 +118,8 @@ export function subagentProgressRowOfLine(line: Buffer, sessionId: string): Suba
       } else if (role === "state") {
         states += `|${line.toString("latin1", value, end)}`;
       } else if (role === "summary") {
-        const summary = line[value] === QUOTE ? String(JSON.parse(line.toString("utf8", value, end))) : "";
+        const summary = line[value] === QUOTE ? jsonString(line.toString("utf8", value, end)) : "";
+        if (summary === null) return null;
         states += !summary.trim() ? "|" : isSubagentPlaceholderSummary(summary) ? "|p" : "|s";
       } else if (role === "usage") {
         states += `|${line.toString("latin1", value, end).replace(/:[^,}]*/g, "")}`;
@@ -126,9 +135,14 @@ export function subagentProgressRowOfLine(line: Buffer, sessionId: string): Suba
   return { kind: "progress", agentKey, shape: mirror ? "mirror" : `${fieldsHigh * 0x100000000 + fieldsLow}${states}` };
 }
 
-/** `subagentProgressRowOfLine` with a parse of the whole row, for a caller that deletes rows by the answer. */
+const SUBAGENT_TYPE = Buffer.from('"type":"subagent');
+
+/**
+ * `subagentProgressRowOfLine` with a parse of the whole row, for a caller that
+ * deletes rows by the answer. It also knows a row whose fields came in another order.
+ */
 export function parsedSubagentProgressRow(line: Buffer, sessionId: string): SubagentProgressRow | null {
-  if (!subagentProgressRowOfLine(line, sessionId)) return null;
+  if (!line.includes(SUBAGENT_TYPE)) return null;
   const envelope = parseTranscriptLineEnvelope(line.toString("utf8").trim(), sessionId);
   return envelope && !envelope.provenance ? subagentProgressRow(envelope.event) : null;
 }
@@ -218,7 +232,8 @@ class TranscriptRowCollector {
     const envelope = this.parse(line);
     if (!envelope) return;
     if (typeof envelope.sequence === "number") this.maxSequence = Math.max(this.maxSequence, envelope.sequence);
-    this.keep({ envelope, line: null, bytes: line.length, superseded: false }, progressRow);
+    const parsedRow = envelope.provenance ? null : subagentProgressRow(envelope.event);
+    this.keep({ envelope, line: null, bytes: line.length, superseded: false }, parsedRow?.kind === "boundary" ? parsedRow : progressRow);
     this.parsedBytes += line.length;
     if (this.parsedBytes > MAX_PARSED_BYTES) this.dropOldestHalf();
   }

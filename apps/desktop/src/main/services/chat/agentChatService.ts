@@ -106371,6 +106371,8 @@ export function createAgentChatService(args: {
     // recreating files. We do NOT set endedNotified here — dispose() still
     // needs to run finishSession so sessionService.end fires.
     if (tombstoned) {
+      // Its last progress, for a kept copy: a deleted chat saves nothing more.
+      progressSaves.flush(tombstoned);
       tombstoned.deleted = true;
     }
 
@@ -106390,8 +106392,6 @@ export function createAgentChatService(args: {
     /** The write of its last lines, when it outlasted the wait. */
     let lateTranscriptFlush: Promise<void> | null = null;
     if (managed) {
-      // A kept copy of the chat has its newest progress; a deleted chat saves nothing more.
-      progressSaves.flush(managed);
       // Resolve any outstanding input waiters (plan approvals, questions, etc.)
       // so callers awaiting them unblock with a cancellation instead of hanging
       // forever once the session is gone.

@@ -317,14 +317,30 @@ export async function readSubscribedTranscriptHistoryPage(args: {
   };
 }
 
-/** The rows after the newest one that was sent; none when no row of `events` was. */
-export function eventsNotSentYet(
-  events: AgentChatEventEnvelope[],
+/** How far back a tail that lost its place looks for the newest row it sent. */
+const REWRITTEN_TAIL_MAX_BYTES = 8 * 1024 * 1024;
+
+/** The rows after the newest one that was sent; none when that one is not near the end. */
+async function rowsNotSentYet(
+  fh: fs.promises.FileHandle,
+  size: number,
   wasSent: (event: AgentChatEventEnvelope) => boolean,
-): AgentChatEventEnvelope[] {
-  let newestSent = events.length - 1;
-  while (newestSent >= 0 && !wasSent(events[newestSent]!)) newestSent -= 1;
-  return newestSent < 0 ? [] : events.slice(newestSent + 1);
+): Promise<{ events: AgentChatEventEnvelope[]; nextOffset: number }> {
+  for (let window = SYNC_HOST_CHAT_TRANSCRIPT_DELTA_MAX_BYTES; ; window *= 4) {
+    const start = Math.max(0, size - window);
+    const buffer = Buffer.alloc(size - start);
+    const { bytesRead } = await fh.read(buffer, 0, buffer.length, start);
+    const slice = buffer.subarray(0, bytesRead);
+    const first = start > 0 ? slice.indexOf(0x0a) + 1 : 0;
+    const end = slice.lastIndexOf(0x0a) + 1;
+    const events = end > first
+      ? (await parseAgentChatTranscriptAsync(slice.toString("utf8", first, end))).filter(isParentVisibleTranscriptEnvelope)
+      : [];
+    let newestSent = events.length - 1;
+    while (newestSent >= 0 && !wasSent(events[newestSent]!)) newestSent -= 1;
+    if (newestSent >= 0) return { events: events.slice(newestSent + 1), nextOffset: start + end };
+    if (start === 0 || window >= REWRITTEN_TAIL_MAX_BYTES) return { events: [], nextOffset: size };
+  }
 }
 
 /**
@@ -336,6 +352,7 @@ export async function readChatTranscriptEventsSince(
   transcriptPath: string,
   startOffset: number,
   scanOffset: number | null,
+  wasSent?: (event: AgentChatEventEnvelope) => boolean,
 ): Promise<{
   events: AgentChatEventEnvelope[];
   nextOffset: number;
@@ -343,8 +360,6 @@ export async function readChatTranscriptEventsSince(
   droppedOversizedRecordBytes: number | null;
   reachedEof: boolean;
   readFailed?: boolean;
-  /** The file was rewritten: `events` are its last rows, sent before or not (`eventsNotSentYet`). */
-  afterRewrite?: boolean;
 }> {
   let fh: fs.promises.FileHandle | null = null;
   try {
@@ -353,17 +368,10 @@ export async function readChatTranscriptEventsSince(
     const size = stat.size;
     const durableStart = Math.max(0, Math.floor(startOffset));
     // A truncation/rotation invalidates both cursors. Restart from the new
-    // EOF, with the last rows before it: some may be newer than what was sent.
+    // EOF, with the rows before it that were not sent yet.
     if (size < durableStart || (scanOffset != null && size < scanOffset)) {
-      const tail = await readChatTranscriptEventsSince(
-        transcriptPath,
-        Math.max(0, size - SYNC_HOST_CHAT_TRANSCRIPT_DELTA_MAX_BYTES),
-        null,
-      );
-      if (tail.reachedEof) return { ...tail, afterRewrite: true };
       return {
-        events: [],
-        nextOffset: size,
+        ...(wasSent ? await rowsNotSentYet(fh, size, wasSent) : { events: [], nextOffset: size }),
         nextScanOffset: null,
         droppedOversizedRecordBytes: null,
         reachedEof: true,

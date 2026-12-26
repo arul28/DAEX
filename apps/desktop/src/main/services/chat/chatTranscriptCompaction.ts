@@ -169,7 +169,18 @@ export async function compactTranscriptFile(
       const beforeBytes = size();
       if (beforeBytes === null) return null;
       if (beforeBytes > position) fs.appendFileSync(temp, readFrom(transcriptPath, position, beforeBytes - position));
-      fs.renameSync(temp, transcriptPath);
+      // Another process does not know the lock: what it wrote to the old file up to the swap comes along.
+      const old = process.platform === "win32" ? null : fs.openSync(transcriptPath, "r");
+      try {
+        fs.renameSync(temp, transcriptPath);
+        const late = old === null ? 0 : fs.fstatSync(old).size - beforeBytes;
+        if (old !== null && late > 0) {
+          const rows = Buffer.allocUnsafe(late);
+          fs.appendFileSync(transcriptPath, rows.subarray(0, fs.readSync(old, rows, 0, late, beforeBytes)));
+        }
+      } finally {
+        if (old !== null) fs.closeSync(old);
+      }
       return { beforeBytes, afterBytes: fs.statSync(transcriptPath).size };
     });
   } finally {

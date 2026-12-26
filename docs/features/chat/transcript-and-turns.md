@@ -611,11 +611,14 @@ the run.
 - **Old files** (`chatTranscriptCompaction.ts`): 2 seconds after the brain
   starts, and then once an hour, superseded rows go out of each transcript of
   8 MB or more when that frees at least half of it. A 590 MB chat became 1.8 MB
-  and loads in 2 ms, not 5 seconds. Only a chat at rest is rewritten, under the
-  file's write lock; every other row stays byte for byte, and so do the sequence
-  numbers. Byte positions change, so the chat gets a new `historyGeneration`,
-  clients load it again, and its copy in the account starts over
-  (`noteHistoryRewritten`).
+  and loads in 2 ms, not 5 seconds. Only a chat at rest is rewritten. The copy
+  runs beside the chat's writes, and the file's write lock is held only for the
+  swap. Every other row stays byte for byte, and so do the sequence numbers.
+  Byte positions change, so the chat gets a new `historyGeneration`, saved
+  before the swap. Whoever saves a position saves the generation with it: the
+  search index and the account's copy start over, and a window far back in a
+  chat goes on by sequence. An open chat does not reload, because no row it
+  shows changed.
 - **Paging** (`readParentTranscriptPage`): a page reads past superseded
   progress, up to 64 MiB, until it holds half a page of other rows.
 - **Sequence numbers:** progress that was only sent live used numbers too, at

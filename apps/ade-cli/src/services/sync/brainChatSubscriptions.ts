@@ -24,7 +24,6 @@ import { nowIso } from "../../../../desktop/src/main/services/shared/utils";
 import {
   clampChatSnapshotMaxBytes,
   currentReadableTranscriptPath,
-  eventsNotSentYet,
   readChatTranscriptEventsSince,
   readFileBackedChatSnapshot,
   readSubscribedTranscriptHistoryPage,
@@ -560,6 +559,7 @@ export function createBrainChatSubscriptions(args: {
           transcriptPath,
           subscription.offset,
           subscription.scanOffset,
+          (event) => subscription.sentKeys.has(chatEventDeliveryKey(event)),
         );
         if (!isCurrent()) return;
         if (peer.chatSubscriptions.get(sessionId) !== subscription || subscription.hydrating) continue;
@@ -572,10 +572,7 @@ export function createBrainChatSubscriptions(args: {
           });
         }
         let allDelivered = true;
-        const events = next.afterRewrite
-          ? eventsNotSentYet(next.events, (event) => subscription.sentKeys.has(chatEventDeliveryKey(event)))
-          : next.events;
-        for (const event of events) {
+        for (const event of next.events) {
           if (event.sessionId !== sessionId || !isParentVisibleTranscriptEnvelope(event)) continue;
           if (subscription.sentKeys.has(chatEventDeliveryKey(event))) continue;
           const wire = peerWantsSlimChat(peer)

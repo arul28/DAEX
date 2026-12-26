@@ -744,7 +744,7 @@ export function newerHistoryCursorAfterTailTrim(
 /** A host's answer to `aroundSequence` or `afterOffset`. */
 export type ChatHistoryWindowPage = Pick<
   AgentChatEventHistoryPage,
-  "events" | "startOffset" | "hasMore" | "envelopeStartOffsets"
+  "events" | "startOffset" | "hasMore" | "envelopeStartOffsets" | "historyGeneration"
 > & { endOffset: number; hasNewer: boolean };
 
 /** The page answers the window or newer request it was sent for (a host before them omits `endOffset`). */

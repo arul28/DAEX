@@ -872,8 +872,9 @@ export function createSearchService(deps: SearchServiceDeps) {
       let pendingResetBeforeFirstWrite = false;
       const priorHistory = priorState?.history ?? 1;
       const history = kind === "chat" ? deps.chatHistoryGeneration?.(session.id) ?? priorHistory : 1;
-      if (history !== priorHistory && source.cursor > 0) {
-        // The transcript was rewritten: the cursor is no place in it any more.
+      const sameArchive = filePath?.endsWith(".gz") === true && priorState?.path === filePath;
+      if (history !== priorHistory && source.cursor > 0 && !sameArchive) {
+        // The transcript was rewritten: the cursor is no place in it any more. An archive never is.
         withTransaction(() => {
           deleteDocsWhere("session_id = ? AND kind = ? AND doc_id NOT LIKE '%:meta'", [session.id, kind]);
         });
