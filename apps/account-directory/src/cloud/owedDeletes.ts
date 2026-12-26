@@ -93,7 +93,7 @@ export async function tryOwedDelete(env: CloudEnv, provider: CloudProvider, comp
   const tries = owed.tries + 1;
   const facts = { launchId: owed.launchId ?? null, instanceId: computer.instance_id, tries };
   try {
-    const pass = await passOwedDelete(env, computer);
+    const pass = await passOwedDelete(env, provider, computer);
     if (!pass) return false;
     // The meter still runs: a tick that read the row before its mark opened it after, or the write that frees the time
     // from the mark on failed. What ran before the mark stays charged.

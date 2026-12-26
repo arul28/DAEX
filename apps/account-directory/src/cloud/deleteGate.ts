@@ -10,11 +10,12 @@
  * gate may go, or adds a reason to refuse.
  *
  * **The whole list of proofs** (`findProof`). A computer goes only when:
- * 1. `gone`: the provider has no such computer. Only its row is left to close.
+ * 1. `gone`: the provider has no such computer. Only its row is closed: the
+ *    provider is never asked to delete it, so a wrong answer deletes nothing.
  * 2. `account_deleted`: the account's own row says that it is deleted.
  * 3. `answered`: a person said "delete without a copy" for this computer, in
  *    this very delete, after their screen named what is lost
- *    (`cloud_delete_answers`).
+ *    (`cloud_delete_asks`).
  * 4. `replaced`: another computer took its place, and is there. The old one's
  *    DAEX is still held from before the copy, and it sent every file.
  * 5. `unfinished_copy`: it is the new end of the server's move or copy that
@@ -23,27 +24,37 @@
  * 6. `unused_launch`: the launch that made it is there, still owns it, is
  *    cancelled or failed, never started its agent, and nobody used the
  *    computer. A launch's row that is missing proves nothing.
- * 7. `rested_save`: it sleeps, and has slept without a break since a save that
+ * 7. `never_joined`: it has no machine key, and it never sent a save report, a
+ *    chat or a word of its work, got no message, and no launch on it finished.
+ *    Read again right before the provider's delete. The new end of a move or a
+ *    copy has the old computer's files, so it counts only while that one is there.
+ * 8. `rested_save`: it sleeps, and has slept without a break since a save that
  *    says it has everything. The sleep is the freeze. A sleep that did not
- *    come right after its own save has no such mark.
- * 8. `fresh_save`: it is awake, and saved everything just now, frozen, under
+ *    come right after its own save has no such mark, and the provider's own
+ *    list of its starts must show none since (`startedSince`).
+ * 9. `fresh_save`: it is awake, and saved everything just now, frozen, under
  *    this claim.
  *
  * A save counts only when it says itself that it has the files git ignores; an
  * older DAEX never says so. When a delete does not happen, the gate ends the
  * freeze while it still holds the claim, and then gives the claim back.
+ *
+ * **A delete that is cut off still ends.** What a person asked is written down
+ * with the claim (`cloud_delete_asks`), and the minute tick does it once more
+ * when its request died (`deleteAsks.ts`).
  */
 import { ComputerCloseError, deleteComputer, logCloud, reportCloudFailure, type CloudEnv, type ComputerRow, type DeleteArgs } from "./store";
-import { CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT, type CloudInstance, type CloudLaneWithoutComputer } from "./contract";
-import { MOVE_STILL_HELD_COMMAND, moveStillHeld } from "./computerCommands";
-import { lastSave, readInstance, saveFrozen, unfreezeComputer, type DeleteRefusal } from "./deleteSave";
+import { CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT, CLOUD_BACKUP_NOT_SAVED_SENTENCE, type CloudInstance, type CloudLaneWithoutComputer } from "./contract";
+import { CLOUD_MACHINE_KEY_METADATA, MOVE_STILL_HELD_COMMAND, moveStillHeld } from "./computerCommands";
+import { dropAskStatements, writeAskStatement, type DeleteNote } from "./deleteAskRows";
+import { BACKUP_NOT_CURRENT_CODE, lastSave, readInstance, saveFrozen, unfreezeComputer, type DeleteRefusal } from "./deleteSave";
 import { claimComputerDelete, unclaimComputerDelete } from "./jobs";
 import { laneFactsOf, laneFactsOfRow, markKeepLaneStatement, mergeLaneFacts, namesLane, unmarkKeepLaneStatement, type CloudLaneFacts } from "./lanesWithoutComputer";
 import { LAUNCH_AGENT_STAGE, launchComputerInUse, type LaunchComputerRow } from "./launchComputerUse";
 import { MAC_DELETE_FAILED_CODE, MAC_DELETE_WAIT_SENTENCES, isMacRow, macStoppedForDelete, markMacDeleteAfterSave, type MacDeleteAfterSave } from "./macProvider";
 import { oweDelete } from "./owedDeletes";
-import { isMeteredStatus } from "./plans";
-import { CloudProviderError, TRY_AGAIN_CODE, type CloudProvider } from "./provider";
+import { isMeteredStatus, isRestingStatus } from "./plans";
+import { CloudProviderError, TRY_AGAIN_CODE, type CloudEvent, type CloudProvider } from "./provider";
 
 export const WORK_CHANGED_CODE = "work_changed";
 export const COMPUTER_AWAKE_CODE = "computer_awake";
@@ -56,10 +67,10 @@ const NO_LANE_MESSAGE = "DAEX Cloud doesn't know a lane on this computer, so the
 const NO_PROOF_CODE = "computer_in_use";
 const NO_PROOF_MESSAGE = "This computer may hold work that isn't saved, so DAEX kept it.";
 
-type Proof = "gone" | "account_deleted" | "answered" | "replaced" | "unfinished_copy" | "unused_launch" | "rested_save" | "fresh_save" | "owed";
+type Proof = "gone" | "account_deleted" | "answered" | "replaced" | "unfinished_copy" | "unused_launch" | "never_joined" | "rested_save" | "fresh_save" | "owed";
 
 /** Not exported: the one way to a pass. */
-let makePass: (computer: ComputerRow, instance: CloudInstance | null, proof: Proof) => DeletePass;
+let makePass: (computer: ComputerRow, instance: CloudInstance | null, proof: Proof, events: CloudEvent[] | null) => DeletePass;
 
 /**
  * That a computer passed the gate. Its private part and constructor keep every other file from making one; a cast is
@@ -67,7 +78,8 @@ let makePass: (computer: ComputerRow, instance: CloudInstance | null, proof: Pro
  */
 export class DeletePass {
   readonly #computer: ComputerRow;
-  private constructor(computer: ComputerRow, readonly instance: CloudInstance | null, readonly proof: Proof) {
+  /** `events`: its starts and sleeps, read before the delete because they go with it. Null: not read. */
+  private constructor(computer: ComputerRow, readonly instance: CloudInstance | null, readonly proof: Proof, readonly events: CloudEvent[] | null) {
     this.#computer = computer;
   }
   /** The computer that may go: every delete and every mark reads it here. */
@@ -75,7 +87,7 @@ export class DeletePass {
     return this.#computer;
   }
   static {
-    makePass = (computer, instance, proof) => new DeletePass(computer, instance, proof);
+    makePass = (computer, instance, proof, events) => new DeletePass(computer, instance, proof, events);
   }
 }
 /** What a delete lets the gate do. None of it is a proof, and none of it can make a pass on its own. */
@@ -97,19 +109,9 @@ export type DeleteAsk = {
   replaced?: boolean;
   /** What else the delete depends on, read again under the claim. False: it stays. */
   stands?: () => Promise<boolean>;
+  /** What the person asked, written down with the claim: their "delete without a copy" is read back from there, and it counts for this delete only. */
+  note?: DeleteNote;
 };
-
-/**
- * The person's own "delete without a copy", said for this computer in the
- * delete at `at`, after their screen named what is lost. The routes that read
- * it from the person's request write it, and it counts for that delete only.
- */
-export async function recordDeleteAnswer(env: CloudEnv, computer: Pick<ComputerRow, "instance_id" | "user_id">, who: string | null, at: number): Promise<void> {
-  await env.DB.prepare(`
-    insert into cloud_delete_answers (instance_id, user_id, who, answered_at) values (?, ?, ?, ?)
-    on conflict (instance_id) do update set user_id = excluded.user_id, who = excluded.who, answered_at = excluded.answered_at
-  `).bind(computer.instance_id, computer.user_id, who, at).run();
-}
 
 /** The computer that took this one's place on the account, joined: a size change's or a move's new computer. */
 export async function tookItsPlace(env: CloudEnv, computer: Pick<ComputerRow, "instance_id" | "user_id">): Promise<string | null> {
@@ -153,8 +155,44 @@ async function unusedLaunch(env: CloudEnv, computer: ComputerRow): Promise<boole
   return launch != null && !await launchComputerInUse(env, launch, Date.now());
 }
 
+/** Nobody ever used it: a create that stopped before the sign-in leaves one, and no launch or save speaks for it. */
+async function neverJoined(env: CloudEnv, provider: Pick<CloudProvider, "getInstance">, computer: ComputerRow, instance: CloudInstance | null): Promise<boolean> {
+  if (!instance || instance.metadata?.[CLOUD_MACHINE_KEY_METADATA]) return false;
+  const row = await env.DB.prepare(`
+    select coalesce(c.moving_from, (select m.source_instance_id from cloud_computer_moves m where m.target_instance_id = c.instance_id),
+      (select coalesce(j.source_instance_id, json_extract(j.params_json, '$.sourceInstanceId')) from cloud_jobs j
+        where j.kind in ('move', 'copy') and (j.target_instance_id = c.instance_id or j.target_launch_id = c.request_id) order by j.created_at desc limit 1)) as source
+    from cloud_computers c where c.instance_id = ?1 and c.user_id = ?2 and c.machine_key is null and c.backup_report_at is null and c.backup_report_id is null
+      and not exists (select 1 from cloud_computer_saves s where s.instance_id = ?1)
+      and not exists (select 1 from cloud_computer_activity a where a.instance_id = ?1)
+      and not exists (select 1 from cloud_chat_copies h where h.user_id = ?2 and h.instance_id = ?1)
+      and not exists (select 1 from cloud_session_copies t where t.user_id = ?2 and t.instance_id = ?1)
+      and not exists (select 1 from cloud_chat_messages g where g.user_id = ?2 and g.instance_id = ?1)
+      and not exists (select 1 from cloud_launches l where l.instance_id = ?1
+        and (l.state = 'done' or l.join_used_at is not null or l.computer_used_at is not null or l.sign_in_used_at is not null))
+  `).bind(computer.instance_id, computer.user_id).first<{ source: string | null }>();
+  return row != null && (row.source == null || await readInstance(provider, row.source) != null);
+}
+
+/** Its starts and sleeps as the provider knows them, from the rest on; null when they can't be read. */
+async function readEvents(provider: Pick<CloudProvider, "instanceEvents">, computer: ComputerRow): Promise<CloudEvent[] | null> {
+  try {
+    return await provider.instanceEvents(computer.instance_id, computer.backup_rest_at ?? undefined);
+  } catch (error) {
+    reportCloudFailure("cloud.delete_events_read_failed", { instanceId: computer.instance_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
+    return null;
+  }
+}
+
+/**
+ * Whether the provider started the computer after the rest at `restedAt`, by itself or for a request DAEX never saw.
+ * Its times are in seconds, on the minute after the change, so a start never reads earlier than it was.
+ */
+const startedSince = (events: CloudEvent[], restedAt: number): boolean =>
+  events.some((event) => (event.type === "instance.started" || event.type === "instance.woke") && event.at * 1000 > restedAt);
+
 /** The proof that lets this computer go, or why it stays: the list in this file's header, in its order. `freeze` is told before the computer is frozen. */
-async function findProof(env: CloudEnv, provider: CloudProvider, computer: ComputerRow, instance: CloudInstance | null, ask: DeleteAsk, reason: string, freeze: () => void): Promise<{ proof: Proof } | DeleteRefusal> {
+async function findProof(env: CloudEnv, provider: CloudProvider, computer: ComputerRow, instance: CloudInstance | null, events: CloudEvent[] | null, ask: DeleteAsk, reason: string, freeze: () => void): Promise<{ proof: Proof } | DeleteRefusal> {
   if (!instance) return { proof: "gone" };
   if (await accountDeleted(env, computer)) return { proof: "account_deleted" };
   const changed: DeleteRefusal = { code: WORK_CHANGED_CODE, reason: WORK_CHANGED_MESSAGE };
@@ -164,7 +202,7 @@ async function findProof(env: CloudEnv, provider: CloudProvider, computer: Compu
     if (!await env.DB.prepare("select 1 from cloud_computers where instance_id = ? and backup_rest_at = ?").bind(computer.instance_id, ask.restedAt).first()) return changed;
   }
   if (ask.stands && !await ask.stands()) return changed;
-  if (await env.DB.prepare("select 1 from cloud_delete_answers where instance_id = ? and user_id = ? and answered_at = ?").bind(computer.instance_id, computer.user_id, ask.at).first()) return { proof: "answered" };
+  if (await env.DB.prepare("select 1 from cloud_delete_asks where instance_id = ? and user_id = ? and asked_at = ? and without_copy = 1").bind(computer.instance_id, computer.user_id, ask.at).first()) return { proof: "answered" };
   if (ask.replaced) {
     const taker = await tookItsPlace(env, computer);
     if (!taker || await readInstance(provider, taker) == null) return { code: WORK_CHANGED_CODE, reason: "The computer that took this one's place isn't there any more, so this one wasn't deleted." };
@@ -174,11 +212,15 @@ async function findProof(env: CloudEnv, provider: CloudProvider, computer: Compu
   }
   if (ask.ownJob && await unfinishedCopy(env, provider, computer, ask.ownJob)) return { proof: "unfinished_copy" };
   if (await unusedLaunch(env, computer)) return { proof: "unused_launch" };
+  if (await neverJoined(env, provider, computer, instance)) return { proof: "never_joined" };
   if (ask.save === "none") return { code: NO_PROOF_CODE, reason: NO_PROOF_MESSAGE };
   const chats = ask.chatsGo !== true;
   if (!awake) {
     const saved = await lastSave(env, computer.instance_id, { chats, restingOnly: true });
-    return saved.ok ? { proof: "rested_save" } : saved;
+    if (!saved.ok) return saved;
+    // On its way to sleep or to a start, or started since: what it did then is in no save.
+    if (!isRestingStatus(instance.status) || events == null || startedSince(events, saved.restedAt!)) return { code: BACKUP_NOT_CURRENT_CODE, reason: CLOUD_BACKUP_NOT_SAVED_SENTENCE, unsaved: true };
+    return { proof: "rested_save" };
   }
   if (ask.save === "rest") return { code: COMPUTER_AWAKE_CODE, reason: COMPUTER_AWAKE_MESSAGE };
   freeze();
@@ -195,10 +237,10 @@ async function holdsClaim(env: CloudEnv, instanceId: string, at: number): Promis
   return !row || row.idle_deleting_at === at;
 }
 
-/** Nothing was deleted: the freeze of this delete ends first, while its claim still keeps every other delete away, then the claim. */
+/** Nothing was deleted: the freeze of this delete ends first, while its claim still keeps every other delete away, then the claim, with what was asked. */
 async function giveBack(env: CloudEnv, provider: CloudProvider, computer: ComputerRow, at: number, frozen: boolean): Promise<void> {
   if (frozen) await unfreezeComputer(env, provider, computer.instance_id, at);
-  await unclaimComputerDelete(env, computer.instance_id, at);
+  await unclaimComputerDelete(env, computer.instance_id, at, dropAskStatements(env, computer.instance_id, at));
 }
 
 /** Passes one delete, or says why the computer stays. The claim and the freeze hold from here until the row closes; a refusal or a throw gives them back. */
@@ -207,23 +249,25 @@ async function passDeleteGate(env: CloudEnv, provider: CloudProvider, computer: 
   const unclaimed = !ask.heldByCaller && await accountDeleted(env, computer);
   if (!ask.heldByCaller) {
     const held = unclaimed ? null
-      : await claimComputerDelete(env, computer.instance_id, ask.at, { ownJob: ask.ownJob ?? null, waits: ask.waits === true, notUpdating: ask.notUpdating === true });
+      : await claimComputerDelete(env, computer.instance_id, ask.at, { ownJob: ask.ownJob ?? null, waits: ask.waits === true, notUpdating: ask.notUpdating === true }, ask.note && writeAskStatement(env, computer, ask.at, ask.note));
     if (held) {
       // An earlier delete went through at the provider and couldn't close the row: its claim stands, and only the close is left.
-      if (held.code === "computer_deleting" && await readInstance(provider, computer.instance_id) == null) return { ok: true, pass: makePass(computer, null, "gone"), frozen: false };
+      if (held.code === "computer_deleting" && await readInstance(provider, computer.instance_id) == null) return { ok: true, pass: makePass(computer, null, "gone", null), frozen: false };
       return { ok: false, code: held.code, reason: held.message };
     }
   }
   let frozen = false;
   try {
     const instance = await readInstance(provider, computer.instance_id);
-    const found = await findProof(env, provider, computer, instance, ask, reason, () => { frozen = true; });
+    // Before the proof: a rest counts only with them, and the log of the delete keeps them.
+    const events = instance && await readEvents(provider, computer);
+    const found = await findProof(env, provider, computer, instance, events, ask, reason, () => { frozen = true; });
     // Another delete's claim, or none: whatever was read above may change under it.
     const refused = !("proof" in found) ? found
       : unclaimed || await holdsClaim(env, computer.instance_id, ask.at) ? null : { code: WORK_CHANGED_CODE, reason: WORK_CHANGED_MESSAGE };
     if (!refused && "proof" in found) {
       logCloud("cloud.delete_gate_passed", { instanceId: computer.instance_id, reason, proof: found.proof });
-      return { ok: true, pass: makePass(computer, found.proof === "gone" ? null : instance, found.proof), frozen };
+      return { ok: true, pass: makePass(computer, found.proof === "gone" ? null : instance, found.proof, events), frozen };
     }
     await giveBack(env, provider, computer, ask.at, frozen);
     logCloud("cloud.delete_gate_refused", { instanceId: computer.instance_id, reason, code: refused!.code });
@@ -240,10 +284,10 @@ async function passDeleteGate(env: CloudEnv, provider: CloudProvider, computer: 
  * which only a pass can write, and it refuses every start. Null when the mark
  * is not there any more.
  */
-export async function passOwedDelete(env: CloudEnv, computer: ComputerRow): Promise<DeletePass | null> {
+export async function passOwedDelete(env: CloudEnv, provider: Pick<CloudProvider, "instanceEvents">, computer: ComputerRow): Promise<DeletePass | null> {
   const marked = await env.DB.prepare("select 1 from cloud_computers where instance_id = ? and deleted_at is null and mac_delete_after_save_at is not null and mac_delete_after_save_at = ?")
     .bind(computer.instance_id, computer.mac_delete_after_save_at ?? null).first();
-  return marked ? makePass(computer, null, "owed") : null;
+  return marked ? makePass(computer, null, "owed", await readEvents(provider, computer)) : null;
 }
 
 /** The provider said no: the computer is there as it was. Anything else (a time-out, no answer, a 5xx) may have deleted it. */
@@ -299,6 +343,17 @@ export async function deleteThroughGate(
   } catch (error) {
     await stays();
     throw error;
+  }
+  if (pass.proof === "never_joined") {
+    const still = await readInstance(provider, computer.instance_id).then((instance) => neverJoined(env, provider, computer, instance)).catch(async (error: unknown) => {
+      await stays();
+      throw error;
+    });
+    // It joined while the delete was on its way.
+    if (!still) {
+      await stays();
+      return { ok: false, code: WORK_CHANGED_CODE, reason: WORK_CHANGED_MESSAGE };
+    }
   }
   try {
     await deleteComputer(env, provider, pass, by, Date.now());

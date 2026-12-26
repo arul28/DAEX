@@ -947,7 +947,9 @@ for the current branch tips.
 
 - **Small files git ignores**, such as `.env`, are one more entry a lane,
   `ignored:<hash>` (`cloudIgnoredCopy.ts`): sealed like the rest, put back at
-  the same path with the same mode, and never in a commit, a log or an error. Limits:
+  the same path with the same mode, and never in a commit, a log or an error. Inside
+  the seal it names its lane and branch (`ignoredOf`), so a lane with no other
+  saved work comes back as itself. Limits:
   2 MB a file, 20 MB a lane (`CLOUD_IGNORED_FILE_MAX_BYTES`,
   `CLOUD_IGNORED_FILES_MAX_BYTES`), inside the lane and account caps. Dependency,
   build and cache folders are left out (`REBUILDABLE`, `cloudIgnoredFiles.ts`). A file outside
@@ -983,11 +985,22 @@ for the current branch tips.
   claim, then the proof, read by the gate itself, then the delete. A computer
   that anyone used goes only with a complete save made under that claim while
   `prepare-stop --for-delete` froze it (`cloudDeleteFreeze.ts`), with the save it
-  went to sleep with, or with the person's "Delete without a copy" for that very
-  computer (`cloud_delete_answers`). A delete that doesn't happen ends its own
+  went to sleep with and no start since (the provider's own list says so), or
+  with the person's "Delete without a copy" for that very computer
+  (`cloud_delete_asks`). One that never joined the account can always go
+  (`neverJoined`). For one the provider says it doesn't have, only the row
+  closes: the provider gets no delete, so were that answer wrong, the computer
+  is still there. A delete that doesn't happen ends its own
   freeze, never another's. When the provider doesn't answer, the computer may be
   gone: it stays claimed, stopped and free (`owedDeletes.ts`) until the provider
   confirms. `check-repo-invariants.mjs` refuses a delete outside the gate.
+- **A delete ends without its caller.** Cloudflare ends a request's work 30
+  seconds after its caller left, and a save can take minutes. So the claim
+  writes down what was asked (`cloud_delete_asks`), and after 10 minutes the
+  minute cron takes the claim over and does the same delete through the same
+  gate, once (`cloud/deleteAsks.ts`). When the work can't be saved, everything is
+  given back. The same table and tick delete the computer a deleted chat had
+  borrowed; that one is tried again every 15 minutes while it can't be saved.
 - **Restore**: a lane launch applies the newest backup (`applyHandoffGitBundle`)
   unless the lane has its own diverging work. After that,
   `restoreUnownedBranches` makes the old computer's other branches again from
@@ -3194,8 +3207,9 @@ never a pin.
     computer in the write that checks this (`claimComputerDelete`,
     `idle_deleting_at`) and gives it back when the provider refuses, so a move
     and a delete never run on one computer at once, nor two deletes (409
-    `computer_deleting`). A delete runs to its end when its caller goes away; a
-    claim left by one that died counts for nothing after 20 minutes
+    `computer_deleting`, "This lane is being deleted."). A delete whose request was
+    cut off is finished by the minute cron after 10 minutes (`cloud/deleteAsks.ts`);
+    any other claim whose holder died counts for nothing after 20
     (`deleteClaimCutoff`), and the computer reads as its own status again. When the
     provider deleted the computer but its row couldn't be closed
     (`ComputerCloseError`), the claim and the lane's keep mark stay: the next tick

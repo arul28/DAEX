@@ -220,9 +220,10 @@ export type AfterSteps = { personDeletedLane?: unknown; laneId?: unknown; machin
 
 /**
  * Records a retry mark on an already-closed computer row (`deleted_at is not null`)
- * when `afterComputerDeleted` did not finish (for example a transient D1 or R2
- * error deleting saved chats or `@` menus), so `finishAfterSteps` retries it on
- * later cron ticks without re-invoking the provider's delete.
+ * before `afterComputerDeleted` runs. When that doesn't finish (its request is
+ * cut off, or a transient D1 or R2 error deleting saved chats or `@` menus),
+ * `finishAfterSteps` retries it on later cron ticks without re-invoking the
+ * provider's delete. When it does, `dropAfterDeleteRetry` takes the mark off.
  */
 export async function scheduleAfterDeleteRetry(
   env: CloudEnv,
@@ -237,6 +238,12 @@ export async function scheduleAfterDeleteRetry(
         mac_delete_after_save_json = ?
     where instance_id = ? and user_id = ? and deleted_at is not null
   `).bind(now, JSON.stringify({ ...(reason ? { reason } : {}), after }), computer.instance_id, computer.user_id).run();
+}
+
+export async function dropAfterDeleteRetry(env: CloudEnv, computer: Pick<ComputerRow, "instance_id">, now: number): Promise<void> {
+  await env.DB.prepare("update cloud_computers set mac_delete_after_save_at = null, mac_delete_after_save_json = null where instance_id = ? and deleted_at is not null and mac_delete_after_save_at = ?")
+    .bind(computer.instance_id, now).run()
+    .catch((error: unknown) => reportCloudFailure("cloud.after_delete_retry_drop_failed", { instanceId: computer.instance_id, message: error instanceof Error ? error.name : "unknown" }));
 }
 
 /** Merges facts into a marked computer's mark (`mac_delete_after_save_json`). */

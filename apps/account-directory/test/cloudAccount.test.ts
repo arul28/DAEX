@@ -1920,7 +1920,7 @@ describe("ADE Cloud account", () => {
     ["its last save failed", "sleeping", { backup_rest_at: null, backup_report_id: SAVED_REPORT, backup_report_state: "failed" }, 409, "backup_not_current"],
     ["it never saved", "sleeping", { backup_rest_at: null, backup_report_id: null }, 409, "backup_never_saved"],
   ])("a keep-the-lane delete only if saved: %s", async (_label, status, backup, expected, code) => {
-    seedComputer(harness, { status, awake_since: status === "running" ? NOW : null, lane_id: "lane_pricing", lane_name: "pricing", ...backup });
+    seedComputer(harness, { status, awake_since: status === "running" ? NOW : null, machine_key: "key-a", lane_id: "lane_pricing", lane_name: "pricing", ...backup });
     provide(harness, INSTANCE, status);
 
     const response = await harness.send(OWNER, "DELETE", instancePath, { reason: "moved", keepLane: { branchRef: "ade/pricing", onlyIfSaved: true } });
@@ -3867,7 +3867,7 @@ describe("ADE Cloud idle cleanup", () => {
     let keep: Response | null = null;
     // Lands as the delete reads the computer's last events, just before the provider delete.
     harness.net.after.push({
-      match: new RegExp(`GET .*/instances/${INSTANCE}/events$`),
+      match: new RegExp(`GET .*/instances/${INSTANCE}/events(\\?|$)`),
       run: async () => { keep = await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/keep`); },
     });
 
@@ -15386,7 +15386,7 @@ describe("Pricing v3's ad price", () => {
       it("a person's delete marked after a launch's keeps the first mark's time and still takes the lane's saved work", async () => {
         const first = clock;
         harness.exec(`update cloud_computers set mac_delete_after_save_at = ${first}, mac_delete_after_save_json = '{"who":null,"reason":"launch_cancel"}' where instance_id = '${MAC}'`);
-        await markMacDeleteAfterSave(harness.env, (await passOwedDelete(harness.env, computer(harness, MAC) as never))!, { who: null, reason: "user", after: { personDeletedLane: true, laneId: "lane-mac", machineKey: "mk-mac" } }, first + MINUTE);
+        await markMacDeleteAfterSave(harness.env, (await passOwedDelete(harness.env, { instanceEvents: async () => [] }, computer(harness, MAC) as never))!, { who: null, reason: "user", after: { personDeletedLane: true, laneId: "lane-mac", machineKey: "mk-mac" } }, first + MINUTE);
         expect(computer(harness, MAC).mac_delete_after_save_at).toBe(first);
         await tickAt(clock + 2 * MINUTE);
         await sweep();

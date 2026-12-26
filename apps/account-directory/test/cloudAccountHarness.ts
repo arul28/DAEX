@@ -97,7 +97,7 @@ export function fakeNetwork() {
       instances.set(made.id, made);
       return reply(instanceJson(made), 201);
     }
-    const match = rest.match(/^\/instances\/([^/]+)(?:\/([a-z-]+))?$/);
+    const match = rest.match(/^\/instances\/([^/?]+)(?:\/([a-z-]+))?(?:\?|$)/);
     if (!match) return reply({ error: { code: "not_found" } }, 404);
     const [, id, action] = match as unknown as [string, string, string | undefined];
     const instance = instances.get(id);

@@ -319,8 +319,8 @@ async function confirmDelete(env: CloudEnv, job: JobRow, ctx: JobContext): Promi
     gone = true;
   }
   const started = job.step_started_at ?? ctx.now;
+  // Only the gate asks for a delete: a computer whose row closed because the provider had lost it may hold work.
   if (!gone && ctx.now - started <= DELETE_CONFIRM_MAX_MS) {
-    await ctx.provider.deleteInstance(job.source_instance_id!).catch(() => undefined);
     return { kind: "wait", delayMs: DELETE_CONFIRM_POLL_MS };
   }
   const facts = factsOf(job);

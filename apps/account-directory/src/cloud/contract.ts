@@ -134,6 +134,8 @@ import type { CloudPlanId } from "./billingPaths";
  * `keepLane`: the person said to delete it without a new copy. `reason: "moved"` skips the save only when the server
  * sees the computer that took its place, and this one's DAEX is still paused from before the copy; else 409 `work_changed`.
  * An answer of the provider that says nothing (a time-out) is a delete for the client: the server finishes it. An older server ignores `saveFirst` and `withoutCopy` and saves nothing.
+ * A client that leaves before the answer cancels nothing: the server finishes the delete within some minutes, or keeps
+ * the computer when its work can't be saved. A second delete meanwhile is a 409 `computer_deleting`.
  * `POST /cloud/instances` with `{ moveFromInstanceId }` gives the new computer
  * that computer's disk (a move). A move never counts against the computer
  * limit (its computer replaces the old one).
@@ -3268,7 +3270,11 @@ export type CloudLaneBackupFacts = {
   commits: number;
   /** Files the snapshot changes. */
   files: number;
+  /** The lane whose files git ignores this copy holds (`IGNORED_FILES_ID_PREFIX`), when it is one: its id is only a hash of it. */
+  ignoredOf?: CloudIgnoredCopyLane;
 };
+
+export type CloudIgnoredCopyLane = { laneId: string; laneName: string | null; branchRef: string | null };
 
 export type CloudLaneBackup = CloudLaneBackupFacts & {
   machineKey: string;

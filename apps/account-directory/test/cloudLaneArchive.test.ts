@@ -1,12 +1,13 @@
 import { beforeEach, expect, it } from "vitest";
 import { MOVE_STILL_HELD_COMMAND } from "../src/cloud/computerCommands";
 import { CLOUD_INSTANCE_HEADER } from "../src/cloud/contract";
+import { runDeleteAsks } from "../src/cloud/deleteAsks";
 import { deleteThroughGate } from "../src/cloud/deleteGate";
 import { failUnjoinedLaunches } from "../src/cloud/launches";
 import { routeLaneArchive, routeLaneArchiveAsks, routeRunnerChatsArchived, runLaneArchives } from "../src/cloud/laneArchive";
 import { markRestedWithBackups, routeLaneBackups } from "../src/cloud/laneBackups";
 import { listLanesWithoutComputer } from "../src/cloud/lanesWithoutComputer";
-import { CloudProviderError, type CloudProvider } from "../src/cloud/provider";
+import { CloudProviderError, type CloudEvent, type CloudProvider } from "../src/cloud/provider";
 import { deleteComputerAsAsked } from "../src/cloud/routes";
 import type { CloudEnv, ComputerRow } from "../src/cloud/store";
 import { sqliteD1 } from "./sqliteD1";
@@ -24,9 +25,10 @@ let exec: ReturnType<typeof sqliteD1>["exec"];
 let env: CloudEnv;
 let deleted: string[];
 let providerStatus: string;
+let events: () => Promise<CloudEvent[]>;
 const provider = {
   getInstance: async () => ({ status: providerStatus, metadata: {} }),
-  instanceEvents: async () => [],
+  instanceEvents: () => events(),
   deleteInstance: async (instanceId: string) => void deleted.push(instanceId),
 } as unknown as CloudProvider;
 
@@ -52,6 +54,7 @@ beforeEach(() => {
   env = { DB: d1.DB } as unknown as CloudEnv;
   deleted = [];
   providerStatus = "running";
+  events = async () => [];
   exec(
     `insert into cloud_computers (instance_id, user_id, machine_key, lane_id, lane_name, name, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at)
      values ('abcde12345', 'user-1', 'key-a', 'lane-1', 'Fix login', 'Box', 'default', 2, 4, 20, 1000, 'running', ?, ?)`,
@@ -192,8 +195,9 @@ it("never takes an older report's count of ignored files, or a command's 404, fo
   expect((await deleteLane({ ignoredSaved: undefined })).code).toBe("work_not_saved");
   // The endpoint for commands answers 404 for a computer that is there.
   expect((await deleteLane({ box: { exec: GONE } })).code).toBe("work_not_saved");
-  // Really gone: nothing is left to lose, and its row closes.
-  expect((await deleteLane({ box: { exec: GONE, getInstance: GONE } })).code).toBe("deleted");
+  // The provider doesn't have it: only its row closes. It is asked for no delete, so were that wrong, the computer is still there.
+  expect((await deleteLane({ box: { exec: GONE, getInstance: GONE } }, {}, [])).code).toBe("deleted");
+  expect(await env.DB.prepare("select deleted_at is not null as closed from cloud_computers").first()).toEqual({ closed: 1 });
 });
 
 // An older app reserves the new computer first and copies later; another device can delete the old one in between.
@@ -243,6 +247,13 @@ it("deletes a sleeping lane only from the very rest its save was found with", as
   beforeClaim(() => exec("update cloud_computers set backup_rest_at = null"));
   expect((await deleteLane({ status: "sleeping" })).code).toBe("work_not_saved");
   await rest(REPORT);
+  // Its own save is good, but the provider started it since, or can't say.
+  for (const read of [async () => [{ type: "instance.woke", at: NOW / 1000 + 60 }, { type: "instance.slept", at: NOW / 1000 + 120 }], GONE]) {
+    events = read;
+    expect((await deleteLane({ status: "sleeping" })).code).toBe("work_not_saved");
+  }
+  events = async () => [{ type: "instance.woke", at: NOW / 1000 - 600 }, { type: "instance.slept", at: NOW / 1000 + 30 }];
+  expect((await deleteLane({ status: "stopping" })).code).toBe("work_not_saved");
   // It rests again since the person read what is on it.
   expect((await deleteLane({ status: "sleeping" }, { onlyIfRestedAt: NOW - 1 })).code).toBe("work_changed");
   expect((await deleteLane({ status: "sleeping" })).code).toBe("deleted");
@@ -257,11 +268,51 @@ it("deletes an awake lane only with its own save and claim, and ends no other de
   expect([code, commands.includes("unfreeze")]).toEqual(["work_changed", false]);
 });
 
-it("takes a missing launch record for no proof that nobody used a computer", async () => {
-  exec("update cloud_computers set machine_key = null, request_id = 'launch-1'");
-  const computer = (await env.DB.prepare("select * from cloud_computers").first<ComputerRow>())!;
-  const gone = await deleteThroughGate(env, provider, computer, { who: "launch_join", reason: "launch_never_joined" }, { ask: { at: NOW, save: "none" } });
-  expect([gone.ok, deleted]).toEqual([false, []]);
+it("deletes a computer that never joined, and takes a missing launch record for no proof of it", async () => {
+  const run = async (box = provider) => {
+    const computer = (await env.DB.prepare("select * from cloud_computers").first<ComputerRow>())!;
+    return (await deleteThroughGate(env, box, computer, { who: null, reason: "create_failed" }, { ask: { at: NOW, save: "none" } })).ok;
+  };
+  exec("update cloud_computers set request_id = 'launch-1'");
+  expect(await run(), "it joined").toBe(false);
+  exec("update cloud_computers set machine_key = null");
+  exec("insert into cloud_chat_messages (user_id, machine_key, chat_id, message_id, instance_id, state, seq, body_sealed, created_at, updated_at) values ('user-1', 'key-a', 'chat-1', 'm1', 'abcde12345', 'sent', 1, '', 1, 1)");
+  expect(await run(), "it got a message").toBe(false);
+  exec("delete from cloud_chat_messages");
+  let reads = 0;
+  expect(await run({ ...provider, getInstance: async () => ({ status: "running", metadata: (reads += 1) > 1 ? { ade_machine_key: "key-a" } : {} }) } as unknown as CloudProvider), "it joined under the claim").toBe(false);
+  expect(deleted).toEqual([]);
+  expect(await run()).toBe(true);
+  expect(deleted).toEqual(["abcde12345"]);
+});
+
+it("finishes a delete whose request was cut off in its save, once and with the same rules", async () => {
+  const askedFor = async (save: (command: string) => Promise<unknown>, body: Record<string, unknown> = {}) => {
+    const computer = (await env.DB.prepare("select * from cloud_computers").first<ComputerRow>())!;
+    return await deleteComputerAsAsked(env, computer, { ...provider, exec: async (_id: string, command: string) => await save(command) } as unknown as CloudProvider, body, { now: Date.now(), waitUntil: undefined });
+  };
+  const cutOff = async () => {
+    await new Promise<void>((saving) => void askedFor(() => {
+      saving();
+      return new Promise(() => undefined);
+    }, { keepLane: { branchRef: "fix-login" } }));
+  };
+  const later = (ignoredSaved: boolean) => runDeleteAsks(env, { ...provider, exec: async (_id: string, command: string) => {
+    if (command.includes("save-for-rest")) await report(REPORT, null, { ignoredSaved });
+    return { exitCode: 0, stdout: JSON.stringify({ result: { stillRunning: 0, chatsNotUploaded: 0, timedOut: false, backups: { reportId: REPORT } } }), stderr: "" };
+  } } as unknown as CloudProvider, Date.now() + 11 * 60_000);
+  const left = async () => await env.DB.prepare("select (select count(*) from cloud_delete_asks) as asks, (select count(*) from cloud_computers where idle_deleting_at is not null and deleted_at is null) as claims").first();
+
+  await cutOff();
+  const second = await askedFor(async () => null, { withoutCopy: true });
+  expect([second.status, await second.json()]).toMatchObject([409, { error: { code: "computer_deleting", message: "This lane is being deleted." } }]);
+  expect(await runDeleteAsks(env, provider, Date.now()), "its request may still work").toBe(0);
+  expect(await later(false), "its work can't be saved").toBe(0);
+  expect([deleted, await left()]).toEqual([[], { asks: 0, claims: 0 }]);
+
+  await cutOff();
+  expect(await later(true)).toBe(1);
+  expect([deleted, await kept(), await left()]).toEqual([["abcde12345"], [["lane-1", undefined]], { asks: 0, claims: 0 }]);
 });
 
 it("a delete the provider never answered holds the computer, gone for the person, until the provider confirms", async () => {

@@ -1,4 +1,6 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { afterComputerDeleted } from "../src/cloud/computerDeleteAfter";
@@ -14,6 +16,8 @@ import type { CloudEnv } from "../src/cloud/store";
 import { createCloudApiClient } from "../../desktop/src/shared/cloudApiClient";
 import { stagedVersionId, unownedBranchId } from "../../desktop/src/main/services/git/unownedBranches";
 import { ignoredCopyId } from "../../ade-cli/src/services/cloudChats/cloudIgnoredCopy";
+import { runLaneBackups } from "../../ade-cli/src/services/cloudChats/cloudLaneBackup";
+import { restoreKeptLaneBranch } from "../../ade-cli/src/services/cloudChats/keptLaneRestore";
 import { buildCloudHarness, INSTANCE, NOW as HARNESS_NOW, OWNER, provide, providerCalls, seedAccount, seedComputer } from "./cloudAccountHarness";
 import { memoryBucket } from "./memoryBucket";
 import { sqliteD1 } from "./sqliteD1";
@@ -130,6 +134,60 @@ describe("a backup delete that an upload overtakes", () => {
     exec("update cloud_lane_backups set deleted_lane_id = null");
     await afterComputerDeleted(env, lone, false);
     expect(await rows("select lane_id from cloud_deleted_lanes")).toEqual([{ lane_id: COMPUTER.instance_id }]);
+  });
+
+  it("brings a lane back whose only saved work is a file git ignores, by its own name, branch and project", async () => {
+    uploading = false;
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "daex-ignored-lane-"));
+    try {
+      const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.email=a@b.test", "-c", "user.name=A", ...args], { cwd, encoding: "utf8" }).trim();
+      const [origin, box, mac] = ["origin.git", "box", "mac"].map((name) => path.join(root, name)) as [string, string, string];
+      git(root, "init", "-q", "--bare", "-b", "main", origin);
+      git(root, "clone", "-q", origin, box);
+      fs.writeFileSync(path.join(box, ".gitignore"), ".env\n");
+      git(box, "add", "-A");
+      git(box, "commit", "-q", "-m", "base");
+      git(box, "push", "-q", "origin", "HEAD:main");
+      git(root, "clone", "-q", origin, mac);
+      git(box, "checkout", "-q", "-b", "fix-login");
+      fs.writeFileSync(path.join(box, ".env"), "TOKEN=mine\n");
+
+      env = { ...env, CLOUD_CHATS: memoryBucket(), CLOUD_CHAT_MASTER_KEY: Buffer.alloc(32, 7).toString("base64") } as CloudEnv;
+      const api = createCloudApiClient({ baseUrl: "https://directory.test", accessToken: async () => "token", fetch: async (input, init) => {
+        const request = new Request(input as string, init as RequestInit);
+        const url = new URL(request.url);
+        if (url.pathname.startsWith("/cloud/backups")) return await routeLaneBackups(request, url, url.pathname, env, "user-1", NOW);
+        if (url.pathname.startsWith("/cloud/lanes/deleted")) return await routeDeletedLanes(request, url.pathname, env, "user-1", NOW);
+        if (url.pathname === "/cloud/lanes/without-computer") return await routeLanesWithoutComputer(request, url.pathname, env, "user-1");
+        return Response.json({ data: [], chats: [], sessions: [] });
+      } });
+      const logger = { info: () => undefined, warn: () => undefined, error: () => undefined, debug: () => undefined } as never;
+      const saved = await runLaneBackups({
+        api, instanceId: COMPUTER.instance_id, machineKey: "key-a", logger, mayGoOn: () => true, retryPauseMs: 0,
+        lanes: async () => ({ complete: true, lanes: [{ laneId: "lane-9", laneName: "Fix login", worktreePath: box, branch: "fix-login", projectKey: "github.com/acme/web" }] }),
+      });
+      expect([saved.state, await lanes()]).toEqual(["current", [ignoredCopyId("lane-9")]]);
+
+      // The computer names no lane, so only the copy itself can say whose it is.
+      exec("update cloud_computers set deleted_at = ?, lane_id = null", NOW);
+      expect(await afterComputerDeleted(env, { ...COMPUTER, lane_id: null, deleted_at: NOW }, false)).toBe(true);
+      const restored = await routeDeletedLanes(new Request("https://directory.test/cloud/lanes/deleted/lane-9/restore", { method: "POST" }), "/cloud/lanes/deleted/lane-9/restore", env, "user-1", NOW);
+      expect(restored.status).toBe(200);
+      const kept = (await api.lanesWithoutComputer()).find((lane) => lane.laneId === "lane-9")!;
+      expect(kept).toMatchObject({ laneName: "Fix login", branchRef: "fix-login", projectOrigin: "github.com/acme/web" });
+
+      const worktreePath = path.join(root, "lane");
+      const back = await restoreKeptLaneBranch({
+        api, machineKey: "key-mac", kept, branchRef: kept.branchRef!, projectRoot: mac, logger,
+        lanes: { list: async () => [], importBranch: async ({ branchRef }, { laneId }) => {
+          git(mac, "worktree", "add", "-q", worktreePath, branchRef);
+          return { id: laneId!, worktreePath };
+        } },
+      });
+      expect([back.localLaneId, back.notBack, git(worktreePath, "branch", "--show-current"), fs.readFileSync(path.join(worktreePath, ".env"), "utf8")]).toEqual(["lane-9", null, "fix-login", "TOKEN=mine\n"]);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("a lane that moved to the person's own machine leaves the copies that machine couldn't take, and every other lane's", async () => {

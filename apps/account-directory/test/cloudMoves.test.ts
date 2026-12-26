@@ -580,8 +580,8 @@ describe("one thing at a time on a computer", () => {
       harness.insert("cloud_chat_copies", { user_id: OWNER, machine_key: "mk_source", chat_id: chatId, instance_id: INSTANCE, lane_id: laneId, r2_key: `chats/u/${chatId}`, last_activity_at: workedAt, updated_at: NOW });
     }
     const edits = async (sessionId: string, deleted: boolean) => await (await harness.send(OWNER, "POST", "/cloud/chats/mk_source/edits", { sessionIds: [sessionId], edit: { deleted } })).json();
-    // One whose chat is deleted waits for its own save (`deleteReleased`).
-    const borrowedLeft = () => harness.rows<{ id: string }>("select instance_id as id from cloud_computers where instance_id like 'borrowed%' and deleted_at is null and instance_id not in (select instance_id from cloud_lane_archives where asked = 3) order by id").map((row) => row.id);
+    // One whose chat is deleted waits for its own save (`runDeleteAsks`).
+    const borrowedLeft = () => harness.rows<{ id: string }>("select instance_id as id from cloud_computers where instance_id like 'borrowed%' and deleted_at is null and instance_id not in (select instance_id from cloud_delete_asks) order by id").map((row) => row.id);
     await harness.tick();
     // The server writes a settle on the saved copy: that is no work on the old computer.
     expect((await harness.send(OWNER, "POST", "/cloud/chats/mk_source/settle", { chatIds: ["went-along"], settled: true })).status).toBe(200);

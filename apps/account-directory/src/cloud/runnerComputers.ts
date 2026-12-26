@@ -420,16 +420,13 @@ export async function isBorrowedBy(env: CloudDb, computer: Pick<ComputerRow, "in
     .bind(computer.instance_id, computer.user_id, chatId).first() != null;
 }
 
-/** `cloud_lane_archives.asked` of a computer whose chat was deleted: it goes once its work is saved, awake or asleep. */
-export const RELEASED = 3;
-
 /**
  * Ends what `chatIds`, which are going, borrowed: cancels their runner
- * launches, and asks for the delete of their computers (`RELEASED` in
- * `cloud_lane_archives`), skipping any chat that still lives on another live
+ * launches, and asks for the delete of their computers
+ * (`cloud_delete_asks`), skipping any chat that still lives on another live
  * cloud computer or on the person's own machine. The chat's delete is no word
  * on the work on the computer it borrowed, so the minute cron saves that first
- * and then deletes it (`runLaneArchives`); one that can't be saved stays, and
+ * and then deletes it (`runDeleteAsks`); one that can't be saved stays, and
  * the person can delete it itself. Never throws. False when the chats could not
  * be read or the ask not written: then keep the saved chats, which are how the
  * next try finds the borrowed computers.
@@ -482,12 +479,12 @@ export async function releaseBorrowedComputersForChats(
     // The link is all it takes to find them, those of the launches above as well: a reservation and its link are one
     // batch (`reserveComputer`), and the adoption that gives both the real id is one too (`adoptionStatements`).
     await env.DB.prepare(`
-      insert into cloud_lane_archives (instance_id, user_id, lane_id, report_id, archived_at, asked, next_at)
-      select r.instance_id, r.user_id, '', r.chat_id, ?1, ${RELEASED}, ?1 from cloud_chat_runners r
+      insert into cloud_delete_asks (instance_id, user_id, chat_id, next_at)
+      select r.instance_id, r.user_id, r.chat_id, ?1 from cloud_chat_runners r
         join cloud_computers c on c.instance_id = r.instance_id and c.user_id = r.user_id
       where r.user_id = ?2 and r.chat_id in (select value from json_each(?3))
         and c.deleted_at is null and c.mac_delete_after_save_at is null and c.instance_id not like 'pending:%' and c.instance_id <> ?4
-      on conflict (instance_id) do update set lane_id = excluded.lane_id, report_id = excluded.report_id, archived_at = excluded.archived_at, asked = excluded.asked, next_at = excluded.next_at
+      on conflict (instance_id) do update set chat_id = excluded.chat_id, next_at = case when cloud_delete_asks.asked_at is null then excluded.next_at else cloud_delete_asks.next_at end
     `).bind(now, userId, releasableJson, excludeInstance).run();
     return true;
   } catch (error) {

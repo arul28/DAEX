@@ -99,7 +99,7 @@ export async function deleteCloudAccount(
   ]);
   // Lane names, repository origins and branches of lanes whose computer is gone.
   await env.DB.prepare("delete from cloud_lanes_without_computer where user_id = ?").bind(userId).run();
-  await env.DB.batch(["cloud_lane_archives", "cloud_computer_saves", "cloud_delete_answers"].map((table) => env.DB.prepare(`delete from ${table} where user_id = ?`).bind(userId)));
+  await env.DB.batch(["cloud_lane_archives", "cloud_computer_saves", "cloud_delete_asks"].map((table) => env.DB.prepare(`delete from ${table} where user_id = ?`).bind(userId)));
   // Saved chats, their queued messages, CLI and shell copies, Git summaries and fork capsules, then the key.
   await deleteAllAccountChats(env, userId);
   // The account lane index: every machine's lane names, branches and PR numbers.

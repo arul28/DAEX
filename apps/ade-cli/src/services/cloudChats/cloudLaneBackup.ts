@@ -939,14 +939,18 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
         return;
       }
       report.fingerprint = pack.fingerprint;
-      if (stored?.fingerprint === pack.fingerprint) {
+      // Which lane it is, for a delete that finds nothing else saved of it. The project's main folder is none.
+      const branch = await runGit(["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd: lane.worktreePath, timeoutMs: 15_000, env: READ_ENV });
+      const ignoredOf = lane.isProjectFolder ? undefined : { laneId: lane.laneId, laneName: lane.laneName, branchRef: branch.stdout.trim() || (localBranchNamesOfLaneRef(lane.branch)[0] ?? null) };
+      const onOtherBranch = stored?.ignoredOf != null && stored.ignoredOf.branchRef !== ignoredOf?.branchRef;
+      if (stored?.fingerprint === pack.fingerprint && !onOtherBranch) {
         report.state = "unchanged";
       } else {
         const work = own.get(lane.laneId);
         // The cap of a lane counts both of its entries.
         if (pack.bundle.byteLength + (work ? work.bundleBytes + work.patchBytes : 0) > CLOUD_BACKUP_MAX_BYTES) throw new IgnoredFilesDontFit();
         // No commit and no count: an older DAEX reads this entry as one with no work, and git is never asked about it.
-        const facts: CloudLaneBackupFacts = { branchRef: null, laneName: null, projectKey: lane.projectKey, headSha: EMPTY_TREE_SHA, snapshotSha: null, baseSha: EMPTY_TREE_SHA, commits: 0, files: 0 };
+        const facts: CloudLaneBackupFacts = { branchRef: null, laneName: null, projectKey: lane.projectKey, headSha: EMPTY_TREE_SHA, snapshotSha: null, baseSha: EMPTY_TREE_SHA, commits: 0, files: 0, ...(ignoredOf ? { ignoredOf } : {}) };
         await upload(laneId, pack.fingerprint, { bundle: pack.bundle, patch: Buffer.alloc(0), facts });
         report.state = "saved";
       }

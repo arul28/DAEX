@@ -119,7 +119,7 @@ import {
   type CloudEnv,
   type ComputerRow,
 } from "./store";
-import { deleteThroughGate, passOwedDelete, recordDeleteAnswer } from "./deleteGate";
+import { deleteThroughGate, passOwedDelete } from "./deleteGate";
 import { createAnswerOf, type CreateComputerExtras, type CreateComputerOutcome } from "./createOutcome";
 import { accountOnBeta, channelTemplate, launchChannel, readUpdateChannel, readUpdateTargets } from "./updates";
 import { repoSnapshotsEnabled, resolveLaunchSnapshot } from "./repoSnapshots";
@@ -2765,7 +2765,7 @@ const launchOwnsComputer = (computer: Pick<ComputerRow, "request_id">, launchId:
 /**
  * Deletes the computer of a launch that ended before its agent, through the
  * gate: only while the launch's row says so and nobody used the computer, or
- * when the person's cancel named it (`recordDeleteAnswer`). `owe`: the delete
+ * when the person's cancel named it (`withoutCopy`). `owe`: the delete
  * of a cancel, which the server goes on with when the provider refuses it
  * (`owedDeletes.ts`). Every other caller gets a refusal thrown, as one of the
  * gate: the computer stays then.
@@ -2776,7 +2776,7 @@ async function deleteLaunchComputer(
   row: LaunchRow,
   now: number,
   why: { who: string; reason: string } = CANCEL_DELETE,
-  { owe = false }: { owe?: boolean } = {},
+  { owe = false, withoutCopy = false }: { owe?: boolean; withoutCopy?: boolean } = {},
 ): Promise<"deleted" | "owed" | "none" | "not_its"> {
   if (!row.instance_id) return "none";
   const computer = await ownedComputer(env, row.user_id, row.instance_id);
@@ -2793,7 +2793,7 @@ async function deleteLaunchComputer(
     return await tryOwedDelete(env, provider, computer, owed, now) ? "deleted" : "owed";
   }
   const lane = continuedLaneOf(row, computer);
-  const gone = await deleteThroughGate(env, provider, computer, why, { ask: { at: now, save: "none" }, keepLane: lane && { reason: "freed", facts: lane }, owe });
+  const gone = await deleteThroughGate(env, provider, computer, why, { ask: { at: now, save: "none", ...(withoutCopy ? { note: { who: why.who, withoutCopy, body: null } } : {}) }, keepLane: lane && { reason: "freed", facts: lane }, owe });
   if (!gone.ok) throw new CloudProviderError(gone.reason, gone.code, 409);
   // A Mac whose drive still saves is gone for the person already, as a deleted one is.
   return gone.state === "owed" && owe && !isMacRow(computer) ? "owed" : "deleted";
@@ -2910,7 +2910,7 @@ async function deleteOwedComputers(env: CloudEnv, provider: CloudProvider, now: 
       continue;
     }
     try {
-      const pass = await passOwedDelete(env, computer);
+      const pass = await passOwedDelete(env, provider, computer);
       if (!pass) continue;
       await deleteComputer(env, provider, pass, args, now);
       if (after) await runAfterSteps(env, provider, computer, after, now, why?.reason);
@@ -3003,8 +3003,7 @@ async function handleCancel(env: CloudEnv, row: LaunchRow, deps: LaunchRouteDeps
         return json(recordOf(row, deps.now));
       }
       if (!deps.provider) return cannotDelete();
-      if (mayDeleteUsed(computer.instance_id)) await recordDeleteAnswer(env, computer, CANCEL_DELETE.who, deps.now);
-      const deleted = await deleteLaunchComputer(env, deps.provider, row, deps.now, CANCEL_DELETE, { owe: true });
+      const deleted = await deleteLaunchComputer(env, deps.provider, row, deps.now, CANCEL_DELETE, { owe: true, withoutCopy: mayDeleteUsed(computer.instance_id) });
       if (deleted === "owed") return deleteOwed();
       if (deleted === "not_its") await noteKeptByOther(env, row, deps.now);
     }
@@ -3043,8 +3042,7 @@ async function handleCancel(env: CloudEnv, row: LaunchRow, deps: LaunchRouteDeps
       await keepCancelledComputer(env, latest, closed.instance_id, deps.now);
     } else {
       if (!deps.provider) return cannotDelete();
-      if (mayDeleteUsed(closed.instance_id)) await recordDeleteAnswer(env, { instance_id: closed.instance_id, user_id: row.user_id }, CANCEL_DELETE.who, deps.now);
-      const deleted = await deleteLaunchComputer(env, deps.provider, target, deps.now, CANCEL_DELETE, { owe: true });
+      const deleted = await deleteLaunchComputer(env, deps.provider, target, deps.now, CANCEL_DELETE, { owe: true, withoutCopy: mayDeleteUsed(closed.instance_id) });
       if (deleted === "not_its") {
         await noteKeptByOther(env, latest, deps.now);
         kept = true;

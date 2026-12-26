@@ -1134,7 +1134,7 @@ async function confirmDelete(job: JobRow, ctx: JobContext): Promise<StepResult> 
     reportCloudFailure("cloud.move_source_delete_unconfirmed", { jobId: job.job_id, sourceId: job.source_instance_id });
     return next;
   }
-  await ctx.provider.deleteInstance(job.source_instance_id!).catch(() => undefined);
+  // Only the gate asks for a delete: a computer whose row closed because the provider had lost it may hold work.
   return { kind: "wait", delayMs: DELETE_CONFIRM_POLL_MS };
 }
 

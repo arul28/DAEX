@@ -27,6 +27,7 @@ import { runProjectComputerDeletes } from "./cloud/projectComputers";
 import { runCloudMoves } from "./cloud/moves";
 import { sweepStaleBackupUploads } from "./cloud/laneBackups";
 import { pruneDeletedLanes } from "./cloud/deletedLanes";
+import { runDeleteAsks } from "./cloud/deleteAsks";
 import { runLaneArchives } from "./cloud/laneArchive";
 import { runPlanCleanupPicks } from "./cloud/planCleanup";
 import { runIdleCleanup, scrubIgnoredNames } from "./cloud/idleCleanup";
@@ -476,6 +477,12 @@ export default Sentry.withSentry(sentryOptions, {
         settle("cloud_lane_archives", async () => {
           const provider = createComputerProvider(env);
           if (provider) await runLaneArchives(env, provider, Date.now());
+        }),
+        // The deletes no request is left to do: a person's that was cut off, and the computers that deleted chats had
+        // borrowed. One indexed read when there are none.
+        settle("cloud_delete_asks", async () => {
+          const provider = createComputerProvider(env);
+          if (provider) await runDeleteAsks(env, provider, Date.now());
         }),
         // The computers a person picked to free for a cheaper plan: saved,
         // then freed, a few a tick. One indexed read when no pick waits.

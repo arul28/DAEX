@@ -9,7 +9,7 @@ import type { CloudInstance } from "../src/cloud/contract";
 import { createComputerProvider } from "../src/cloud/computerProvider";
 import { runCloudMinuteCron } from "../src/cloud/cron";
 import { MOVE_STILL_HELD_COMMAND } from "../src/cloud/computerCommands";
-import { runLaneArchives } from "../src/cloud/laneArchive";
+import { runDeleteAsks } from "../src/cloud/deleteAsks";
 import { failUnjoinedLaunches } from "../src/cloud/launches";
 import { handleCloudRequest } from "../src/cloud/routes";
 import { applyCloudPlanChange, type CloudEnv } from "../src/cloud/store";
@@ -204,8 +204,8 @@ async function setupRunnerHarness(options: { macEnabled?: boolean } = {}) {
 
 /** The minute cron's part of what deleted chats borrowed: each is saved, then deleted. */
 const saveReleased = async (env: CloudEnv) => {
-  await env.DB.prepare("update cloud_lane_archives set next_at = 0").run();
-  await runLaneArchives(env, createComputerProvider(env)!, Date.now());
+  await env.DB.prepare("update cloud_delete_asks set next_at = 0").run();
+  await runDeleteAsks(env, createComputerProvider(env)!, Date.now());
 };
 
 describe("borrowed DAEX Cloud runners (kind: runner)", () => {

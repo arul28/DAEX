@@ -1953,11 +1953,10 @@ export function checkUnderscoreFunctionsHaveCallers(root = DEFAULT_ROOT) {
  * Everything that deletes a cloud computer or a Mac's drive for good, and the files that may do it, with how many times.
  * `deleteComputer` (store.ts) needs a `DeletePass`, which only `deleteGate.ts` can make: the type sees to
  * that, so a cast to it is refused as well. The rest:
- * a snapshot's own fork, the last step of a free and of a move (both ask again for a computer that passed), and the Macs
- * of an account that is deleted (`forgetAccountMacs`).
+ * a snapshot's own fork, and the Macs of an account that is deleted (`forgetAccountMacs`).
  */
 const CLOUD_DELETE_ENTRIES = [
-  [/\.deleteInstance\(/g, { "store.ts": 1, "repoSnapshotJob.ts": 1, "frees.ts": 1, "moves.ts": 1, "computerProvider.ts": 1 }],
+  [/\.deleteInstance\(/g, { "store.ts": 1, "repoSnapshotJob.ts": 1, "computerProvider.ts": 1 }],
   [/"DELETE", instancePath\(/g, { "provider.ts": 1 }],
   [/(?<!function )\bdeleteMac\(/g, { "computerProvider.ts": 1, "macProvider.ts": 1 }],
   [/"DELETE", `\/labels\//g, { "macProvider.ts": 2 }],

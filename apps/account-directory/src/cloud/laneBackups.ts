@@ -169,6 +169,7 @@ export function readBackupFacts(value: unknown): CloudLaneBackupFacts | null {
   const commits = count(record.commits, 10_000_000);
   const files = count(record.files, 10_000_000);
   if (!headSha || !baseSha || snapshotSha === undefined || commits == null || files == null) return null;
+  const of = record.ignoredOf && typeof record.ignoredOf === "object" ? record.ignoredOf as Record<string, unknown> : null;
   return {
     // As it is: a name can end in a no-break space, and without it names another branch.
     branchRef: typeof record.branchRef === "string" && record.branchRef ? record.branchRef.slice(0, 300) : null,
@@ -179,6 +180,8 @@ export function readBackupFacts(value: unknown): CloudLaneBackupFacts | null {
     baseSha,
     commits,
     files,
+    ...(typeof of?.laneId === "string" && ROW_ID.test(of.laneId)
+      ? { ignoredOf: { laneId: of.laneId, laneName: clip(of.laneName, 200), branchRef: typeof of.branchRef === "string" && of.branchRef ? of.branchRef.slice(0, 300) : null } } : {}),
   };
 }
 
@@ -819,13 +822,20 @@ async function keepCopiesOfComputer(env: CloudEnv, computer: DeletedLaneFrom & {
   if (!rows.results?.length) return;
   const lanes: Array<DeletedLaneFrom & { laneId: string }> = [];
   for (const row of rows.results) {
-    if (row.lane_id.startsWith("staged:") || row.lane_id.startsWith(IGNORED_FILES_ID_PREFIX)) continue;
+    if (row.lane_id.startsWith("staged:")) continue;
     const facts = await manifestOf(keys, row);
+    // A copy of ignored files goes with its lane, which has no other copy when all else of it is on GitHub.
+    const ignored = row.lane_id.startsWith(IGNORED_FILES_ID_PREFIX);
+    const named = ignored ? facts?.ignoredOf : facts;
+    const laneId = ignored ? facts?.ignoredOf?.laneId : row.lane_id;
+    if (!laneId || (ignored && rows.results.some((other) => other.lane_id === laneId))) continue;
     lanes.push({
-      ...computer, laneId: row.lane_id,
-      laneName: facts?.laneName ?? facts?.branchRef?.replace(/^refs\/heads\//, "") ?? computer.laneName, projectOrigin: facts?.projectKey ?? computer.projectOrigin, branch: facts?.branchRef ?? null,
+      ...computer, laneId,
+      laneName: named?.laneName ?? named?.branchRef?.replace(/^refs\/heads\//, "") ?? computer.laneName, projectOrigin: facts?.projectKey ?? computer.projectOrigin, branch: named?.branchRef ?? null,
     });
   }
+  // The computer's own lane takes what no lane names.
+  lanes.sort((a, b) => Number(b.laneId === computer.laneId) - Number(a.laneId === computer.laneId));
   const [first = computer, ...others] = lanes;
   for (const lane of others) await env.DB.batch(keepDeletedLaneStatements(env, lane, { sql: "machine_key = ? and lane_id in (?, ?, ?)", binds: [computer.machineKey, ...Object.values(await copyIdsOf(lane.laneId))] }, deletedAt, LANE_IS_BACK));
   // Last: it takes all that is left.

@@ -1726,6 +1726,7 @@ export function closedComputerStatements(
     env.DB.prepare("delete from cloud_event_wakes where instance_id = ?").bind(computer.instance_id),
     env.DB.prepare("delete from cloud_idle_email_tries where instance_id = ?").bind(computer.instance_id),
     env.DB.prepare("delete from cloud_lane_archives where instance_id = ?").bind(computer.instance_id),
+    env.DB.prepare("delete from cloud_delete_asks where instance_id = ?").bind(computer.instance_id),
     env.DB.prepare("delete from cloud_computer_saves where instance_id = ?").bind(computer.instance_id),
     env.DB.prepare("delete from cloud_event_wake_state where instance_id = ?").bind(computer.instance_id),
     // The pull requests the server watched for it at rest (`prWakes.ts`).
@@ -1810,35 +1811,36 @@ export class ComputerCloseError extends Error {
 }
 
 /**
- * Deletes a computer that passed the gate (`deleteGate.ts`) on the provider, then logs it and closes its row. Its events
- * go with it, so they're read first. Already gone counts as deleted; any other
+ * Deletes a computer that passed the gate (`deleteGate.ts`) on the provider, then logs it and closes its row, with the
+ * events the pass read before. One the provider said it doesn't have (`gone`) only gets its row closed: were that
+ * answer wrong, a delete would take work nobody saved. Already gone at the delete counts as deleted; any other
  * provider failure throws, with the row left open. A close that fails after
  * the provider's delete throws `ComputerCloseError`.
  */
 export async function deleteComputer(
   env: CloudDb,
-  provider: Pick<CloudProvider, "instanceEvents" | "deleteInstance">,
+  provider: Pick<CloudProvider, "deleteInstance">,
   pass: DeletePass,
   args: DeleteArgs,
   now: number,
 ): Promise<void> {
   const computer = pass.computer;
-  const events = await provider.instanceEvents(computer.instance_id).catch((error: unknown) => {
-    reportCloudFailure("cloud.delete_events_read_failed", { instanceId: computer.instance_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
-    return null;
-  });
-  try {
-    await provider.deleteInstance(computer.instance_id);
-  } catch (error) {
-    if (!(error instanceof CloudProviderError && error.status === 404)) {
-      // A retry's refused tries read in order before its `delete`. Never in place of the error.
-      await refusedDeleteStatement(env, computer, error, args.powerReason ?? args.reason, now).run()
-        .catch((logError: unknown) => reportCloudFailure("cloud.delete_failed_log_failed", { instanceId: computer.instance_id, message: logError instanceof Error ? logError.message : "unknown" }));
-      throw error;
+  if (pass.proof === "gone") {
+    logCloud("cloud.delete_closed_gone", { userId: computer.user_id, instanceId: computer.instance_id, reason: args.reason });
+  } else {
+    try {
+      await provider.deleteInstance(computer.instance_id);
+    } catch (error) {
+      if (!(error instanceof CloudProviderError && error.status === 404)) {
+        // A retry's refused tries read in order before its `delete`. Never in place of the error.
+        await refusedDeleteStatement(env, computer, error, args.powerReason ?? args.reason, now).run()
+          .catch((logError: unknown) => reportCloudFailure("cloud.delete_failed_log_failed", { instanceId: computer.instance_id, message: logError instanceof Error ? logError.message : "unknown" }));
+        throw error;
+      }
     }
   }
   try {
-    await env.DB.batch(closedComputerStatements(env, computer, { ...args, events }, now));
+    await env.DB.batch(closedComputerStatements(env, computer, { ...args, events: pass.events }, now));
   } catch (error) {
     throw new ComputerCloseError(error);
   }
