@@ -63,6 +63,7 @@ export type CloudChatRestoreDeps = {
     /** The chat it was started by, and whether it reports there. */
     parentChatId?: string | null;
     spawnKind?: string | null;
+    reportingTakenOver?: boolean;
     envelopes: AgentChatEventEnvelope[];
     capsule: AgentChatCrossMachineHandoffCapsule | null;
     olderPartLeftOut?: boolean;
@@ -420,6 +421,7 @@ async function restoreSaved(deps: CloudChatRestoreDeps, args: CloudChatRestoreAr
       statusNote: saved.chat.statusNote,
       parentChatId: saved.chat.parentChatId,
       spawnKind: saved.chat.spawnKind,
+      reportingTakenOver: saved.chat.reportingTakenOver,
       envelopes,
       capsule,
       olderPartLeftOut: saved.olderPartLeftOut,

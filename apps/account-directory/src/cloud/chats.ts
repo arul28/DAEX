@@ -354,14 +354,17 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
   const pending = await pendingValuesAtSave(env, keys, computer, { userId, machineKey, sessionId: chatId, lastActivityMs, saysGroup: rowInput.workGroup !== undefined }, now);
   const { settledAt: editedSettle, ...edited } = pending.values;
   // An older computer says nothing about the group, the Lead role, the start or the note: the copy keeps what it has.
+  // So does one that names a peer, or no kind at all, with no word on who took the chat over.
   const keepsGroup = rowInput.workGroup === undefined && !pending.groupEnded;
-  const held = existing && (keepsGroup || rowInput.lead === undefined || !rowInput.startedAt || rowInput.statusNote === undefined)
+  const keepsTakeover = rowInput.reportingTakenOver === undefined && (rowInput.spawnKind === undefined || rowInput.spawnKind === "peer");
+  const held = existing && (keepsGroup || keepsTakeover || rowInput.lead === undefined || !rowInput.startedAt || rowInput.statusNote === undefined)
     ? await openSummary(keys, existing)
     : null;
   const workGroup = keepsGroup ? cloudWorkGroupOf(held?.workGroup) : rowInput.workGroup;
   const lead = rowInput.lead === undefined ? cloudSessionLeadOf(held?.lead) : rowInput.lead;
   const startedAt = rowInput.startedAt ?? isoTimeOf(held?.startedAt);
   const statusNote = rowInput.statusNote === undefined ? statusNoteOf(held?.statusNote) : rowInput.statusNote;
+  const takenOver = keepsTakeover && typeof held?.reportingTakenOver === "boolean" ? held.reportingTakenOver : rowInput.reportingTakenOver;
   const summary = await sealText(keys.aes, summaryAad(userId, sealKey, chatId), encoder.encode(JSON.stringify({
     title: row.title,
     laneName: row.laneName,
@@ -380,7 +383,7 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
     ...(lead !== undefined ? { lead } : {}),
     ...(startedAt ? { startedAt } : {}),
     ...(statusNote ? { statusNote } : {}),
-    ...(rowInput.reportingTakenOver !== undefined ? { reportingTakenOver: rowInput.reportingTakenOver } : {}),
+    ...(takenOver !== undefined ? { reportingTakenOver: takenOver } : {}),
     ...edited,
   })));
   const settledAt = editedSettle !== undefined ? editedSettle : rowInput.settledAt;
