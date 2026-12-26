@@ -641,9 +641,10 @@ export type CloudInstance = {
   /**
    * `restedAt`: when it began the rest its backups are from (any start
    * ends it); a delete that sends it back as `onlyIfRestedAt` goes only while
-   * that rest holds. Absent from an older server.
+   * that rest holds. Absent from an older server. `savedAt`: when it last
+   * reported its save, so what it read from then on is from this rest.
    */
-  backups?: { saved: boolean; problems: CloudBackupProblem[]; restedAt?: number | null } | null;
+  backups?: { saved: boolean; problems: CloudBackupProblem[]; restedAt?: number | null; savedAt?: number | null } | null;
   /** The files git ignores on it, as it last read them: no saved copy holds them. Null before its first read. */
   ignoredFiles?: CloudIgnoredFiles | null;
   /**
@@ -879,7 +880,20 @@ export type CloudLaneWork = {
   checkedAt: number;
   unpushed: boolean;
   prState: "draft" | "open" | "merged" | "closed" | null;
+  /**
+   * The pull request of each lane's current branch, never of a branch the lane
+   * had before (at most `CLOUD_LANE_WORK_MAX_PRS`). Older computers and
+   * servers leave it out: `prState` then names no lane.
+   */
+  prs?: CloudLaneWorkPr[];
+  /**
+   * Docker on the computer holds containers or volumes, which no saved copy
+   * has. Left out when the computer couldn't say.
+   */
+  dockerData?: boolean;
 };
+export type CloudLaneWorkPr = { laneId: string; state: "draft" | "open" | "merged" | "closed"; number: number };
+export const CLOUD_LANE_WORK_MAX_PRS = 50;
 
 /** What a part of a computer's disk holds. `caches` and `docker` can be cleared from ADE. */
 export const CLOUD_DISK_USAGE_KINDS = ["repository", "dependencies", "docker", "android", "caches", "other"] as const;

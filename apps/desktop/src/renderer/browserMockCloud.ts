@@ -130,13 +130,14 @@ function mockBackup(facts: Pick<CloudLaneBackupFacts, "branchRef" | "laneName" |
     restoredByMachineKey: null,
   };
 }
+import { MOCK_LEAD_LANES, mockLeadChats, mockLeadProjects } from "./browserMockCloudLeads";
 import { CLOUD_PLAN_SEEN_STORAGE_KEY } from "./components/settings/cloudDashboard/cloudPlanMoment";
 
 /** The launch codes, in thousandths. */
 export const MOCK_PROMO_MILLI: Record<string, number | undefined> = { SHIPIOS: 30_000, CLOUDMAC: 30_000, FREECLOUD: 10_000, ALLFREE: 10_000 };
 
-type Scenario = "free" | "empty" | "plus" | "pro" | "max" | "downgrade" | "over" | "full" | "blocked" | "idle" | "idlepaid" | "idleheld" | "pastdue" | "limit" | "upgraded" | "emptyplus";
-const SCENARIOS: readonly Scenario[] = ["free", "empty", "plus", "pro", "max", "downgrade", "over", "full", "blocked", "idle", "idlepaid", "idleheld", "pastdue", "limit", "upgraded", "emptyplus"];
+type Scenario = "free" | "empty" | "plus" | "pro" | "max" | "downgrade" | "over" | "full" | "blocked" | "idle" | "idlepaid" | "idleheld" | "pastdue" | "limit" | "upgraded" | "emptyplus" | "leads";
+const SCENARIOS: readonly Scenario[] = ["free", "empty", "plus", "pro", "max", "downgrade", "over", "full", "blocked", "idle", "idlepaid", "idleheld", "pastdue", "limit", "upgraded", "emptyplus", "leads"];
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 
@@ -177,7 +178,7 @@ function mockSizesOf(catalog: CloudAccountState["catalog"]): CloudAccountState["
 /** The server's own catalog (Pricing v2 numbers), with every plan offered. */
 const CATALOG: CloudAccountState["catalog"] = mockSizesOf(cloudCatalog({ pro: true, max: true }));
 
-type LaneSpec = {
+export type LaneSpec = {
   id: string;
   lane: string | null;
   tier: "small" | "medium" | "large" | "xlarge";
@@ -187,6 +188,11 @@ type LaneSpec = {
   createdAgoMs: number;
   unpushed?: boolean;
   pr?: "open" | "merged" | null;
+  prNumber?: number;
+  /** Nothing on it would be lost, as it checked when it went to sleep: with a merged pull request it is safe to delete. */
+  clean?: boolean;
+  /** The chat that borrowed it (no lane), and whether it is a Mac. */
+  runner?: { chatId: string; mac?: boolean };
   /** The scout it was made for. */
   botId?: string;
 };
@@ -215,6 +221,19 @@ function mockLaneIdOf(spec: LaneSpec): string {
   const chatLane = param("mockCloudChatLane");
   if ((chatLane === "awake" && spec.id === "k3j9x0a1") || (chatLane === "asleep" && spec.id === "m2q8w1b2") || (chatLane === "idle" && spec.id === "i9d1l2e3")) return "lane-auth";
   return spec.id === "k3j9x0a1" ? "cloud-lane-checkout" : `lane-${spec.id}`;
+}
+
+/** A computer a chat borrowed: it holds no lane, and says whose chat uses it. */
+function mockBorrowedMachine(spec: LaneSpec, now: number): CloudLaneMachine {
+  const box: CloudLaneMachine = {
+    ...machine(spec, now),
+    name: spec.runner!.mac ? CLOUD_MAC_NAME : BRAND.CLOUD_NAME,
+    laneWork: null,
+    runnerChatId: spec.runner!.chatId,
+    runnerProjectOrigin: "github.com/acme-labs/browser-preview",
+    runnerChatInstanceIds: [],
+  };
+  return spec.runner!.mac ? asMockMac(box, { state: "running", status: "running", usedGb: 8.2, agoMs: 14 * 60_000 }, now) : box;
 }
 
 /** A size change as the real call answers it: a job, here with every step done (the preview follows none). */
@@ -246,6 +265,8 @@ function mockTierJob(machines: readonly CloudLaneMachine[], args: CloudLaneChang
 }
 
 function machine(spec: LaneSpec, now: number): CloudLaneMachine {
+  const restedAt = spec.state === "asleep" ? now - (spec.lastActiveAgoMs ?? 0) + 3 * 60_000 : null;
+  const checkedAt = (restedAt ?? now - 3 * HOUR) - 5_000;
   const shape = SHAPES[spec.tier];
   const repo = Math.min(spec.diskGb, Math.max(0.4, spec.diskGb * 0.18));
   const deps = Math.max(0, spec.diskGb * 0.42);
@@ -280,11 +301,18 @@ function machine(spec: LaneSpec, now: number): CloudLaneMachine {
         { kind: "other", label: "Other", gb: round(shape.type === "vm" ? rest * 0.3 : rest), clearable: false },
       ],
     },
-    laneWork: { checkedAt: now - 3 * HOUR, unpushed: spec.unpushed ?? false, prState: spec.pr ?? null },
+    laneWork: {
+      checkedAt,
+      unpushed: spec.unpushed ?? false,
+      prState: spec.pr ?? null,
+      ...(spec.prNumber || !spec.pr ? { prs: spec.prNumber && spec.pr ? [{ laneId: mockLaneIdOf(spec), state: spec.pr, number: spec.prNumber }] : [] } : {}),
+      dockerData: shape.type === "vm",
+    },
+    backups: { saved: restedAt != null, problems: [], restedAt, savedAt: checkedAt - 5_000 },
     // The files git ignores that a delete would lose (a `.env`, a local database), as the card's amber line shows them.
-    ignoredFiles: { checkedAt: now - 3 * HOUR, paths: [".env", "prisma/dev.db"], more: 0, rebuildable: 2 },
+    ignoredFiles: { checkedAt, paths: spec.clean ? [] : [".env", "prisma/dev.db"], more: 0, rebuildable: 2 },
     update: { channel: "stable", image: "ade@42", target: "ade@42", auto: true, state: "auto", error: null, updatedAtMs: now - 2 * DAY },
-    lane: spec.lane ? { laneId: mockLaneIdOf(spec), laneName: spec.lane, projectOrigin: "github.com/acme/web" } : null,
+    lane: spec.lane ? { laneId: mockLaneIdOf(spec), laneName: spec.lane, projectOrigin: MOCK_LEAD_LANES.includes(spec) ? "github.com/acme-labs/browser-preview" : "github.com/acme/web" } : null,
     ...(spec.botId ? { botId: spec.botId } : {}),
     // `&mockCloudSignedOut=k3j9x0a1`: this computer runs, but lost its sign-in.
     ...(param("mockCloudSignedOut") === spec.id ? { signedOut: true } : {}),
@@ -527,6 +555,16 @@ function fixture(scenario: Scenario): Fixture {
       };
     case "upgraded":
       return { planId: "plus", usedMilli: 200, freshPeriod: true, lanes: fixture("free").lanes.slice(0, 2), without: [] };
+    case "leads":
+      return {
+        planId: "max",
+        usedMilli: 640_000,
+        recentUsedMilli: 180_000,
+        extraHours: true,
+        lanes: MOCK_LEAD_LANES,
+        without: [{ name: "billing-webhooks", reason: "freed" }],
+        idle: [{ id: "ld7k2m9q", inMs: 2 * DAY - HOUR, days: 10, ignored: null }],
+      };
     case "emptyplus":
       return { planId: "plus", usedMilli: 0, freshPeriod: true, recentUsedMilli: 4_000, lanes: [], without: [] };
     case "over":
@@ -772,6 +810,7 @@ function mockSavedChats(now: number, lanes: LaneSpec[]) {
       : { state: "deleted" as const, deletedAt: now - spec.deletedAgoMs, reason: spec.reason ?? "idle" },
   });
   let chats = [
+    ...lanes.some((spec) => MOCK_LEAD_LANES.includes(spec)) ? mockLeadChats(chat) : [],
     chat({ chatId: "saved-pricing-1", machineKey: "mk-gone-pricing", laneId: "lane-pricing-page", laneName: "pricing-page", title: "Pricing page copy", agoMs: 3 * DAY, deletedAgoMs: DAY, reason: "idle" }),
     chat({ chatId: "saved-onboarding-1", machineKey: "mk-gone-lane-without-0", laneId: "lane-without-0", laneName: "onboarding-copy", title: "Onboarding copy pass", agoMs: 4 * DAY, deletedAgoMs: DAY, reason: "idle" }),
     // Two chats of each computer that sleeps.
@@ -839,6 +878,7 @@ export function applyBrowserMockCloud(ade: any): void {
   const phoneParam = param("mockPhone") === "on";
   const providerParam = param("mockPhoneProvider");
   const scenario: Scenario = SCENARIOS.includes(requested) ? requested : "free";
+  if (scenario === "leads") ade.project.accountList = async () => ({ state: "ready", projects: mockLeadProjects() });
   const accessOn = param("mockCloudAccess") !== "off";
   // Read once: the app routes away from the first URL and drops its query.
   const savedParam = param("mockCloudSaved");
@@ -856,7 +896,7 @@ export function applyBrowserMockCloud(ade: any): void {
   const scoutComputer = param("mockScoutComputer");
   if (scoutComputer != null) fix.lanes.push({ id: "i-mockscout01", lane: null, tier: scoutComputer ? "medium" : "small", botId: scoutComputer || undefined, diskGb: 4, state: "running", lastActiveAgoMs: 60_000, createdAgoMs: 5 * HOUR });
   const machines = fix.lanes.map((spec) => {
-    const box = machine(spec, now);
+    const box = spec.runner ? mockBorrowedMachine(spec, now) : machine(spec, now);
     if (!macLaneState || spec.lane !== "checkout-redesign") return box;
     const status = macLaneState === "running" ? "running" : macLaneState === "queued" || macLaneState === "starting" ? "starting" : "stopped";
     return asMockMac({ ...box, state: status === "running" ? "running" : status === "starting" ? "starting" : "stopped" }, { state: macLaneState, status, usedGb: 7.4, agoMs: 3 * 60_000 }, now);
@@ -917,7 +957,7 @@ export function applyBrowserMockCloud(ade: any): void {
     state = { ...state, freePlan: next.freePlan, hours: next.hours, ...(state.freeModels ? { freeModels: { ...state.freeModels, locked: undefined } } : {}) };
     for (const listener of statusListeners) listener();
   };
-  if (macParam === "1" || macParam === "offer" || macParam === "broke" || macLaneState || runnerIsMac) state = { ...state, catalog: { ...state.catalog, mac: MOCK_MAC_OFFER } };
+  if (macParam === "1" || macParam === "offer" || macParam === "broke" || macLaneState || runnerIsMac || fix.lanes.some((spec) => spec.runner?.mac)) state = { ...state, catalog: { ...state.catalog, mac: MOCK_MAC_OFFER } };
   // Credits: the iPhone has used some of the balance.
   const withCredits = (next: CloudAccountState): CloudAccountState => {
     let out = next;
@@ -1440,7 +1480,7 @@ export function applyBrowserMockCloud(ade: any): void {
     },
     // `idle`: saved chats of the asleep computer and of computers ADE deleted, so
     // Work and the chat show both (of the deleted, one lane kept by the server, one not).
-    ...(scenario === "idle" ? {
+    ...(scenario === "idle" || scenario === "leads" ? {
       savedChats: mockSavedChats(now, fix.lanes),
       // The account's queue: a message to a deleted computer's chat makes a new one.
       sendChatMessage: async (args: { messageId: string }) => {

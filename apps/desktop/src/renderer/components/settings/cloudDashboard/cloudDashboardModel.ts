@@ -10,6 +10,7 @@ import {
   type CloudDiskUsage,
   type CloudIdleCleanupEntry,
   type CloudLaneWork,
+  type CloudLaneWorkPr,
   type CloudMachine,
 } from "../../../../shared/adeCloud";
 import { borrowedComputerName } from "../../../../shared/cloudRunnerDeleteWords";
@@ -73,6 +74,8 @@ export type DashLane = {
    */
   /** `full`: it has the full price now (its reason reads as a warning); false for the ad price or a size's two prices. */
   price: { text: string; reason: string | null; full: boolean } | null;
+  /** What it costs an hour while it runs, in thousandths of a Medium-hour; null when the account doesn't say. */
+  rateMilli: number | null;
   /** The disk it holds against the plan (its size), or 0 for a lane without a computer. */
   diskGb: number;
   state: DashLaneState;
@@ -80,8 +83,8 @@ export type DashLane = {
   old: boolean;
   usage: CloudDiskUsage | null;
   work: CloudLaneWork | null;
-  /** Pull request merged and nothing unpushed, as the computer last read it; null when it hasn't said. */
-  safe: boolean | null;
+  /** A check from this very rest says a delete loses nothing (`provenSafe`). False is "no proof", never "not safe": it shows no advice. */
+  safe: boolean;
   machine: CloudLaneMachine | null;
   without: CloudLaneWithoutComputer | null;
   /** A computer the account pays for that holds no lane (made before lanes had their own computer). */
@@ -138,10 +141,28 @@ function stateOf(machine: CloudMachine): DashLaneState {
   }
 }
 
-/** Safe to delete: the pull request is merged and nothing is only on the computer. */
-function laneSafety(work: CloudLaneWork | null | undefined): boolean | null {
-  if (!work) return null;
-  return work.prState === "merged" && !work.unpushed;
+/** The pull request of a lane's current branch as its computer last read it; undefined from a computer that doesn't say which lane it is of. */
+export function reportedPrOf(work: CloudLaneWork | null | undefined, laneId: string | null | undefined): CloudLaneWorkPr | null | undefined {
+  return work?.prs ? work.prs.find((pr) => pr.laneId === laneId) ?? null : undefined;
+}
+
+/** The server's and the computer's clocks can differ by this much. Two idle steps are further apart. */
+const REST_CHECK_SLACK_MS = 30_000;
+
+/**
+ * Safe to delete: the lane's pull request is merged, and checks made as this
+ * very rest began say that nothing is only on the computer: every lane is
+ * saved and on GitHub, no file git ignores would be lost, and Docker holds
+ * nothing. Awake, an older check, an incomplete one or none at all is no proof.
+ */
+function provenSafe(machine: CloudLaneMachine): boolean {
+  const { backups, laneWork: work, ignoredFiles: ignored } = machine;
+  if (!machine.lane || (machine.state !== "asleep" && machine.state !== "stopped")) return false;
+  if (!backups?.saved || backups.problems.length || backups.restedAt == null || backups.savedAt == null) return false;
+  const since = backups.savedAt - REST_CHECK_SLACK_MS;
+  return work != null && work.checkedAt >= since && !work.unpushed && work.dockerData === false
+    && reportedPrOf(work, machine.lane.laneId)?.state === "merged"
+    && ignored != null && ignored.checkedAt >= since && !ignored.incomplete && !ignored.paths.length && !ignored.more;
 }
 
 /** Every cloud lane: the lane computers first, then the lanes kept without one. */
@@ -172,6 +193,14 @@ export function dashLanes(input: {
     if (mac) return macOffer ? { text: cloudMacRateText(macOffer, words, view), reason: null, full: false } : null;
     return tier ? { text: cloudRateText(cloudTierRatePair(tier), view, words), reason: null, full: false } : null;
   };
+  // One the server doesn't list yet counts at its full price: ads being on doesn't mean an ad covers this computer.
+  const rateOf = (machine: CloudLaneMachine, tier: CloudTier | null, mac: boolean): number | null => {
+    const listed = priced ? cloudComputerPriceOf(input.account, machine.instanceId) : null;
+    if (listed) return listed.rateMilli;
+    if (mac) return macOffer ? macOffer.creditMilliPerMinute * 60 : null;
+    if (tier) return cloudTierRatePair(tier).fullMilli;
+    return machine.hoursRate != null ? machine.hoursRate * 1000 : null;
+  };
   // Every computer the account pays for: a lane's own, and one that holds no lane.
   const withComputer = input.machines
     .map((machine): DashLane => {
@@ -189,6 +218,7 @@ export function dashLanes(input: {
           : mac ? macOffer ? cloudMacRateText(macOffer, words) : null
           : rateLabelOf(tier ? tier.multiplierMilli / 1000 : machine.hoursRate ?? null, words),
         price: priceOf(machine, tier, mac != null),
+        rateMilli: rateOf(machine, tier, mac != null),
         // A Mac's drive isn't plan disk (the server counts it apart).
         diskGb: mac ? 0 : machine.resources?.diskGb ?? 0,
         state: mac ? MAC_DOT[cloudMacPhaseTone(mac.phase)] : stateOf(machine),
@@ -196,7 +226,7 @@ export function dashLanes(input: {
         old: lastActiveAt != null ? input.now - lastActiveAt >= CLOUD_LANE_OLD_MS : machine.createdAtMs != null && input.now - machine.createdAtMs >= CLOUD_LANE_OLD_MS,
         usage: machine.diskUsage ?? null,
         work: machine.laneWork ?? null,
-        safe: laneSafety(machine.laneWork),
+        safe: provenSafe(machine),
         machine,
         without: null,
         noLane: !machine.lane,
@@ -220,13 +250,14 @@ export function dashLanes(input: {
         // No computer, so nothing uses credits: the size is the one its next computer starts at.
         rateLabel: null,
         price: null,
+        rateMilli: null,
         diskGb: 0,
         state: "none",
         lastActiveAt: null,
         old: false,
         usage: null,
         work: null,
-        safe: null,
+        safe: false,
         machine: null,
         without: lane,
         noLane: false,
@@ -358,11 +389,11 @@ export function lastRunText(lane: DashLane, now: number): string {
   }
   if (lane.state === "awake") return "Running now";
   if (lane.lastActiveAt == null) return "Not used yet";
-  return `Ran ${formatAgo(lane.lastActiveAt, now)}`;
+  return `Used ${formatAgo(lane.lastActiveAt, now)}`;
 }
 
 export const STATE_LABEL: Record<DashLaneState, string> = {
-  awake: "Awake",
+  awake: "Running",
   asleep: "Asleep",
   updating: "Updating",
   starting: "Changing",
