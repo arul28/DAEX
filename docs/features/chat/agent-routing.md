@@ -629,7 +629,7 @@ create.
 - The flags are part of the host's reuse key. Leaving Plan starts a new host at
   the next turn, which resumes the same session and can write again. A mode
   change during a turn sends the approval mode at once; the flags wait for the
-  next turn, so the running turn keeps its file tools.
+  next turn, so the running turn keeps its file tools and the chat says so.
 - Each turn tells the agent that the tools are off (`museReadOnlyDirective`).
 - `--disable-shell` also refuses the person's own `!command`, so that command
   gets a host with only `--disable-write`; the next message takes the shell

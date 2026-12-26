@@ -5689,6 +5689,8 @@ type MuseRuntime = {
   hostKey: string;
   /** `hostKey` without the access flags: equal when only the permission mode changed. */
   hostBaseKey: string;
+  /** The host started without Muse's file-writing tools (`museAccessServeArgs`). */
+  writesOff: boolean;
   museSessionId: string;
   unsubscribe: () => void;
   /** Ends the subscription to `museSessionId` alone; a rewind moves it to the child session. */
@@ -12576,6 +12578,13 @@ function resolveSessionMusePermissionMode(session: AgentChatSession): AgentChatM
   return normalizePersistedMusePermissionMode(session.musePermissionMode)
     ?? musePermissionModeFromLegacyPermissionMode(session.permissionMode)
     ?? "onRequest";
+}
+
+/** The Muse mode's name as the picker shows it. */
+function musePermissionModeName(session: AgentChatSession): string {
+  return museSessionInPlanMode(session)
+    ? "Plan"
+    : AGENT_CHAT_MUSE_PERMISSION_MODE_DETAILS[resolveSessionMusePermissionMode(session)].label;
 }
 
 function buildInteractionModeDirective(session: AgentChatSession): string | null {
@@ -51151,9 +51160,7 @@ export function createAgentChatService(args: {
     detail: string | null,
   ): void => {
     const { session } = managed;
-    const refused = museSessionInPlanMode(session)
-      ? "Plan"
-      : AGENT_CHAT_MUSE_PERMISSION_MODE_DETAILS[resolveSessionMusePermissionMode(session)].label;
+    const refused = musePermissionModeName(session);
     session.interactionMode = "default";
     session.musePermissionMode = applied;
     session.permissionMode = syncLegacyPermissionMode(session) ?? session.permissionMode;
@@ -51844,6 +51851,7 @@ export function createAgentChatService(args: {
         host,
         hostKey,
         hostBaseKey,
+        writesOff: launch.serveArgs.includes("--disable-write"),
         museSessionId,
         unsubscribe: () => {
           runtime.unsubscribeSession();
@@ -51928,6 +51936,14 @@ export function createAgentChatService(args: {
       try {
         await runtime.host.command("session/setApprovalMode", { sessionId: runtime.museSessionId, mode: desiredApproval });
         runtime.appliedApprovalMode = desiredApproval;
+        // The running turn's host keeps the tools it started with.
+        if (desiredApproval === "denyUnmatched" && runtime.busy && !runtime.writesOff) {
+          emitChatEvent(managed, {
+            type: "system_notice",
+            noticeKind: "info",
+            message: `${museSessionInPlanMode(managed.session) ? "Plan mode" : musePermissionModeName(managed.session)} starts with your next message. Muse can still change files until this turn ends. Press Stop to end it now.`,
+          });
+        }
       } catch (error) {
         const kept = runtime.appliedApprovalMode ?? resumedApproval;
         if (kept && isMuseApprovalModeCeiling(error)) {
