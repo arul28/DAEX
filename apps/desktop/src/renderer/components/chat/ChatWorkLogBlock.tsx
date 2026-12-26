@@ -299,16 +299,18 @@ function entryHasResolvedPayload(entry: ChatWorkLogEntry): boolean {
   return false;
 }
 
-function resolvedEntryStatus(entry: ChatWorkLogEntry): EntryStatus {
-  if (entry.status === "failed") return "failed";
-  if (entry.status === "interrupted") return "interrupted";
-  if (entry.status === "completed") return "completed";
-  if (entry.status === "running" && entryHasResolvedPayload(entry)) return "completed";
+/**
+ * `live`: the entry's turn still runs, so its status is the truth: a running
+ * call with text so far is a progress line or streamed output, not an answer.
+ * In a turn that is over, a call that got something but no end counts as done.
+ */
+function resolvedEntryStatus(entry: ChatWorkLogEntry, live: boolean): EntryStatus {
+  if (!live && entry.status === "running" && entryHasResolvedPayload(entry)) return "completed";
   return entry.status;
 }
 
-function workLogStatusGlyph(entry: ChatWorkLogEntry) {
-  const status = resolvedEntryStatus(entry);
+function workLogStatusGlyph(entry: ChatWorkLogEntry, live: boolean) {
+  const status = resolvedEntryStatus(entry, live);
   if (status === "completed") {
     return <Check size={12} weight="bold" className="shrink-0 text-emerald-400" aria-hidden />;
   }
@@ -326,8 +328,8 @@ function workLogStatusGlyph(entry: ChatWorkLogEntry) {
   );
 }
 
-function workLogEntryKindToneClass(entry: ChatWorkLogEntry): string {
-  const status = resolvedEntryStatus(entry);
+function workLogEntryKindToneClass(entry: ChatWorkLogEntry, live: boolean): string {
+  const status = resolvedEntryStatus(entry, live);
   if (status === "failed") return "text-red-300/80";
   if (status === "running") return "text-violet-200/75";
   if (status === "interrupted") return "text-amber-200/75";
@@ -554,9 +556,12 @@ function WebSearchActionLinks({ actions }: { actions: ReturnType<typeof webSearc
 
 function ToolCallRow({
   entry,
+  live = false,
   onNavigateSuggestion,
 }: {
   entry: ChatWorkLogEntry;
+  /** The entry's turn still runs. */
+  live?: boolean;
   onNavigateSuggestion?: (suggestion: OperatorNavigationSuggestion) => void;
 }) {
   const navigationSuggestions = useMemo(
@@ -580,7 +585,7 @@ function ToolCallRow({
   const argText = computerUse
     ? computerUseActionText(computerUse)
     : replaceInternalToolNames(entryArgText(entry));
-  const kindTone = workLogEntryKindToneClass(entry);
+  const kindTone = workLogEntryKindToneClass(entry, live);
   const searchResults = webSearchResults(entry);
   const resultCount = webResultCount(entry);
   // Structured results are the richer, deduped surface; fall back to raw action
@@ -609,7 +614,7 @@ function ToolCallRow({
         aria-expanded={open}
         className="flex w-full min-w-0 max-w-full flex-1 items-center gap-2.5 rounded-[6px] px-1.5 py-1 text-left transition-colors hover:bg-fg/[0.025]"
       >
-        {workLogStatusGlyph(entry)}
+        {workLogStatusGlyph(entry, live)}
         {scoutLead ? (
           <ScoutToolRowLead baseName={scoutTool} args={readRecord(entry.args) ?? {}} />
         ) : computerUse ? (
@@ -757,7 +762,7 @@ function ToolCallsPanel({
   const latest = entries[entries.length - 1]!;
   const latestArg = replaceInternalToolNames(entryArgText(latest));
   const latestSlug = workLogEntryKindSlug(latest);
-  const latestTone = workLogEntryKindToneClass(latest);
+  const latestTone = workLogEntryKindToneClass(latest, false);
   const Caret = panelOpen ? CaretDown : CaretRight;
 
   return (
@@ -773,7 +778,7 @@ function ToolCallsPanel({
         <span className="shrink-0 text-[length:calc(var(--chat-font-size)*10/14)] tabular-nums text-fg/30">({entries.length})</span>
         {panelOpen ? null : (
           <span className="ml-1 flex min-w-0 flex-1 items-center gap-1.5">
-            {workLogStatusGlyph(latest)}
+            {workLogStatusGlyph(latest, false)}
             <span className={cn("shrink-0 font-mono text-[length:calc(var(--chat-font-size)*11/14)] font-medium tracking-tight", latestTone)}>
               {latestSlug}
             </span>
@@ -794,6 +799,7 @@ function ToolCallsPanel({
   );
 }
 
+/** The running turn's calls, under its working line. */
 export function ChatToolActivityDetails({
   entries,
   className,
@@ -849,7 +855,7 @@ export function ChatToolActivityDetails({
       ) : null}
       <div className="max-h-72 min-w-0 max-w-full space-y-0.5 overflow-x-hidden overflow-y-auto overscroll-contain pr-1">
         {visibleEntries.map((entry) => (
-          <ToolCallRow key={entry.id} entry={entry} onNavigateSuggestion={onNavigateSuggestion} />
+          <ToolCallRow key={entry.id} entry={entry} live onNavigateSuggestion={onNavigateSuggestion} />
         ))}
       </div>
     </div>
