@@ -88,6 +88,9 @@ test("a helper that a package.json script runs reaches the jobs of that package"
 });
 
 test("the runtime-binaries label keeps the runtime build, whatever changed", () => {
+  for (const helper of ["officialNodeBinary", "lockedPackage"]) {
+    assert.ok(!planFor(`scripts/release-tools/${helper}.mjs`).skip.includes("build-runtime-binaries"));
+  }
   const repo = { files: Object.keys(REPO), read: (file) => REPO[file], durationsOf: () => new Map() };
   const { skip } = plan(["docs/guide.md"], repo, ["runtime-binaries"]);
   assert.ok(!skip.includes("build-runtime-binaries"));

@@ -71,7 +71,11 @@ export const JOBS = {
   build: { checks: shipped("apps/desktop/", "apps/ade-cli/", "scripts/check-brain-start.mjs") },
   "build-webclient": { checks: shipped("apps/desktop/") },
   // The label asks for every target, whatever the pull request changes.
-  "build-runtime-binaries": { label: "runtime-binaries", checks: shipped("apps/ade-cli/", "apps/desktop/scripts/", "apps/desktop/vendor/", "apps/desktop/resources/native/", "scripts/build/") },
+  "build-runtime-binaries": {
+    label: "runtime-binaries",
+    checks: shipped("apps/ade-cli/", "apps/desktop/scripts/", "apps/desktop/vendor/", "apps/desktop/resources/native/", "scripts/build/",
+      "scripts/release-tools/officialNodeBinary.mjs", "scripts/release-tools/lockedPackage.mjs"),
+  },
   // Platform selection uses the diff directly. Skip both jobs for unrelated changes.
   "linux-desktop-driver": { direct: true, checks: under("apps/desktop/native/", "apps/desktop/scripts/") },
   "native-helpers": { direct: true, checks: under("apps/desktop/native/", "apps/desktop/scripts/") },
