@@ -1590,14 +1590,17 @@ export type CloudFreePlan = {
   github?: CloudFreePlanGithub;
 };
 
-/** Days a GitHub account must be old before its ADE account gets free hours (a card with no charge skips the wait). */
+/** Minimum age for a GitHub account to verify a Free account and raise its limits. */
 export const CLOUD_FREE_GITHUB_MIN_AGE_DAYS = 30;
 
 /**
  * The free plan's GitHub rules, on the free plan only (`ok` on a paid plan).
- * - `ok`: nothing is held (the account claimed its GitHub account, or used ADE Cloud before the rules).
- * - `no_github`: no GitHub account is connected (or the connection ended), so no free hours yet.
- * - `too_new`: the GitHub account is younger than 30 days; free hours start at `oldEnoughAt`, or now with a card (no charge).
+ * - `ok`: nothing is held. While admission is open this includes Free accounts
+ *   without GitHub or with a GitHub account younger than 30 days. They keep
+ *   their credits if admission closes.
+ * - `no_github`: admission is closed and there is no usable GitHub account.
+ * - `too_new`: admission is closed and the GitHub account is younger than 30 days.
+ *   Free credits start at `oldEnoughAt` or now with a card (no charge).
  * - `used`: that GitHub account already gives another ADE account its free plan.
  * - `checking`: GitHub couldn't be asked yet; ADE tries again in a few minutes.
  * While not `ok`, the free plan's hours are 0. Paid plans, earned hours and extra hours still work.
@@ -1608,7 +1611,11 @@ export type CloudFreePlanGithub = {
   state: CloudFreePlanGithubState;
   /** When a `too_new` GitHub account turns 30 days old (ms); null otherwise. */
   oldEnoughAt: number | null;
-  /** A card saved with no charge starts the free hours now (`POST /cloud/billing/free-unlock`): only for `too_new`. */
+  /**
+   * Offer a card at no charge (`POST /cloud/billing/free-unlock`). With `ok`
+   * this is optional verification to raise limits on Free. With `too_new`
+   * it also lifts the age hold. Use `state` to tell whether GitHub holds credits.
+   */
   canUnlockWithCard: boolean;
   /** The connected GitHub login, for `too_new` and `used`; null otherwise. */
   githubLogin: string | null;
@@ -6037,6 +6044,8 @@ export type CloudPhoneState = {
    * already-committed slot does not double-count itself). Absent from an older server.
    */
   usageTodayUtc?: { seconds: number; minutes: number; committedSeconds?: number; slotRemainingSeconds?: number };
+  /** Signed App Store / TestFlight cloud builds (`build.release`) work on Free here. Absent from a server from before: Free is refused there (402). */
+  freeSignedRelease?: true;
 };
 
 /**
@@ -6427,9 +6436,9 @@ export type CloudFreeModelsState = {
  */
 export type CloudFreeModelsUsage = { leftPercent: number; resetsAt: number };
 /**
- * Why ADE Free Models are locked for this account, as `CloudFreeModelsState.locked`:
- * the Free plan's GitHub rule (`freePlanGithub.ts`). A card saved with no
- * charge (or a paid plan) unlocks them. The rows stay listed, shown locked.
+ * Why DAEX Free Models are locked for this account (`freePlanGithub.ts`).
+ * An admitted account with a smaller daily limit has no lock. A check retries
+ * on its own. A card (no charge) can lift the other locks.
  */
 export type CloudFreeModelsLock = {
   reason: "no_github" | "too_new" | "used" | "checking";
@@ -6476,8 +6485,8 @@ export type CloudFreeModelsSeenRequest = { chatId: string; device: CloudSponsore
  * - `free_models_no_cards`: used too long with no card on screen (`CloudFreeModelsThrottle` `paused`).
  * - `free_models_no_ads`: Gravity had no ad for this account's last ten card requests, so the models only DAEX's own key
  *   runs wait for a real one. The other models go on. The turn's own ad request still goes: a real ad ends it.
- * - `free_models_connect_github`: an account with neither GitHub nor a card used its smaller day on the models only
- *   DAEX's own key runs, or its network holds too many such accounts. Connecting GitHub lifts it.
+ * - `free_models_connect_github`: an unverified account reached its smaller daily limit on DAEX's own
+ *   key or its network's limit. A GitHub account at least 30 days old or a card raises these limits.
  */
 export type CloudFreeModelsErrorCode =
   | "free_models_off"

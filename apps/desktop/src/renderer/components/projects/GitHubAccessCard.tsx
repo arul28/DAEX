@@ -64,7 +64,7 @@ export function githubAccessCardCopy(input: {
     case "not_connected":
       return {
         title: "Connect GitHub",
-        description: `See your repositories and get your free ${BRAND.CLOUD_NAME} computers.`,
+        description: "Choose which GitHub repositories to share.",
         primary: { label: "Connect GitHub", external: true },
       };
     case "cli_only":

@@ -755,9 +755,13 @@ it.
   - **Watched only.** `useFreeModelViewer` reports the open chat
     (`POST /cloud/free-models/seen`) at once and every 4 minutes while
     visible; a send reports first when the last report is over 8 minutes old.
-  - **Locked (GitHub rule).** While `freeModels.locked` is set (no GitHub,
-    too new, already used, or checking; a card saved with no charge or a
-    paid plan unlocks them), the rows stay listed with a lock. A pick opens
+  - **Locked (GitHub rule).** While `free_github_gate` is `open`, Free accounts
+    with no GitHub or a GitHub account under 30 days old are not locked (they
+    run with the smaller daily limit on DAEX's own key, lifted by connecting an
+    older GitHub account or adding a card with no charge). When
+    `freeModels.locked` is set (a real hold: `used`, `checking`, or `no_github`
+    / `too_new` while the safety switch is closed; a card saved with no charge
+    or a paid plan unlocks them), the rows stay listed with a lock. A pick opens
     `AdeFreeModelsUnlockDialog.tsx` (the shared `CloudFreeGithubHold`):
     **Add a card (no charge)**, **Connect GitHub** when none is connected,
     **Not now**; `checking` offers only **Check again**. It waits for the
@@ -770,7 +774,7 @@ it.
     asks for its ad so the chat can run again (`lastFinishedTurn`).
     `free_models_no_ads` (Terra and Sol on a connection that gets no ads) has
     a **Switch model** button on its row, and `free_models_connect_github`
-    (the smaller day without GitHub) **Connect GitHub** and **Switch model**
+    (the smaller daily limit on an unverified Free account) **Connect GitHub** and **Switch model**
     (`failureActions` in `AgentChatMessageList.tsx`). The
     brain keeps the server's refusal (`adeFreeModelsRefusalOfError` in
     `classifyOpenCodeError`): its sentence is the error event's message and

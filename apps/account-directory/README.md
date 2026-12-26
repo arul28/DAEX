@@ -1033,8 +1033,17 @@ new phones (503 `phone_paused`) while running ones finish. The feature doc is
 
 Anti-spam and fast owner alerts, not usage limits (`src/cloud/blocks.ts`,
 `src/cloud/safety.ts`, migration `0037_cloud_safety.sql`). The free plan is
-50 hours (Medium-hours; Small is unlimited) and 2 computers with the GitHub rules (`freePlanGithub.ts`: a GitHub account at
-least 30 days old, one free plan per GitHub account).
+50 Medium-hours and 2 computers. With `free_github_gate=open`, a DAEX account
+is enough. No GitHub account, a GitHub account younger than 30 days and a
+Clerk profile GitHub can't find all get the same limits. An eligible GitHub
+account is claimed at the first check once it reaches 30 days. One free plan
+per GitHub account and per computer still applies. Blocks still apply.
+
+The owner can close admission (`free_github_gate=on`). The spending backstop
+also closes it at the rolling 24-hour cap. Closing keeps existing admissions
+and their credits. New accounts then need a connected GitHub account for
+free credits. If it's younger than 30 days, a card can lift the wait.
+Reopening clears missing and young GitHub holds on the next check.
 
 - **Kill switch.** `CLOUD_CREATES_PAUSED=1` refuses every new computer, copy
   and launch start with 503 `creates_paused`. Existing computers keep working.
@@ -1091,7 +1100,11 @@ least 30 days old, one free plan per GitHub account).
   (`pending`). `"provider": "nomac" | "revyl" | null` with an add sets that
   tester's provider (null: the server's). See "The ADE Cloud iPhone".
 - **One card, one free unlock** (`cloud_free_card_claims`, unique on the
-  fingerprint). The free-unlock Checkout takes cards only, asks for 3D Secure
+  fingerprint). An unverified Free account can add a card at no charge even
+  without a hold. This raises the daily model limit and lifts network limits
+  specific to unverified accounts. If GitHub verifies the account before
+  completion, Stripe keeps the saved card and DAEX leaves its unlock unused.
+  The free-unlock Checkout takes cards only, asks for 3D Secure
   (`request_three_d_secure=any`), and the webhook reads the fingerprint from
   the SetupIntent. A used or blocked card is refused, detached from the
   customer, and alerts the owner. Paid plans take any card. A completion that
@@ -1426,8 +1439,8 @@ account's bar, kept in `cloud_free_model_spend` with running calls held in
 owner email when it stops a call; until its real cost is in, a call counts at
 what no bill for it can pass: `estimateMicros` in `freeModelsFallback.ts`). Past `free_models_fallback_daily_usd`
 (default $20) the owner gets one email and nothing stops. It is part of the
-month's cost estimate, and the daily report has its own line. An account with
-neither GitHub nor a card may use $0.50 a day of it (a call goes only when a
+month's cost estimate, and the daily report has its own line. An unverified
+Free account has a smaller daily limit (a call goes only when a
 usual answer still fits, so one very long answer can end past it), and ten ad
 requests in a row with no ad to show, a long turn's timed ones too, pause these
 calls for the account until one comes (migration `0156`). Before a rollback to a Worker from before 0156, set

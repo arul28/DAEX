@@ -53,6 +53,7 @@ import {
 } from "../../../shared/applePlan";
 import { isPlaceholderBundleId, type AscAppRecordLookup, type AscSigningQuestion } from "../appStoreConnect/ascAppRecordLookup";
 import { BRAND } from "../../../shared/brand";
+import { CLOUD_BUILD_CONFIGURATION } from "../../../shared/cloudPhone";
 import { quotePrintedWord } from "../../../shared/shell";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { isPathInside } from "../shared/pathCompare";
@@ -186,6 +187,7 @@ export type RawAscFact = {
   defaultTeamName?: string | null;
   role?: string | null;
   storage?: MobilePlanFacts["asc"]["storage"];
+  cloudAllowed?: boolean;
   allowLocalAscLogin?: boolean;
   teams?: Array<{ id: string; name: string | null }>;
 };
@@ -1912,7 +1914,7 @@ export function resolveMobilePlan(input: {
         needs: [
           "Needs a paid Apple account.",
           connected ? "Yours is connected." : "You connect it the first time.",
-          "Apple checks each build: 15–30 min.",
+          "Apple checks each build in about 5–30 min.",
         ],
         ...(off ?? {}),
         steps: connected ? [reviewUpload] : [
@@ -2136,8 +2138,12 @@ export function resolveMobilePlan(input: {
   const nameCounts = new Map<string, number>();
   for (const team of choices) if (team.name) nameCounts.set(team.name, (nameCounts.get(team.name) ?? 0) + 1);
   const shipOptions: MobilePlanOption[] = [];
-  const cloudBuilder = (input.eligibility?.capabilities.signedRelease.eligible ?? facts.cloudIphone.kindB === "ok")
-    && cloudIphoneSupportsAppPlatform(facts.app);
+  // Old probes only report Kind B, which cannot establish Free release support.
+  const cloudBuilder = (input.eligibility?.capabilities.signedRelease.eligible
+    ?? (facts.cloudIphone.planRulesId === "paid" && facts.cloudIphone.kindB === "ok"))
+    && cloudIphoneSupportsAppPlatform(facts.app)
+    // The cloud refuses a configuration name its build command can't carry ("App Store"): a Mac builds it.
+    && (!input.build?.configuration || CLOUD_BUILD_CONFIGURATION.test(input.build.configuration));
   const caveats = [...capsCaveats, "Confirm the app, signing team and TestFlight upload before running release."];
   if (blocked) caveats.unshift("Not while any readiness line is open: nothing uploads until every line is ok.");
   if (releaseBuild.length) {
@@ -2152,12 +2158,18 @@ export function resolveMobilePlan(input: {
   }
   // The cloud release runner shares the XcodeGen step with the unsigned
   // builder. A Mac release still needs an existing project or workspace.
+  // A Mac can archive even when it has no simulator runtime.
+  const cloudMacHost = facts.host.readiness === "cloud-mac" || (facts.host.isCloudHost && facts.host.platform === "darwin");
+  const localMac = canArchive && !xcodeGen
+    ? [{ id: "release-local-mac", name: cloudMacHost ? `${BRAND.CLOUD_NAME} Mac` : facts.host.machineName || "This Mac", machine: null, machineKey: facts.host.machineKey, off: null }]
+    : [];
   const destinations: Array<{ id: string; name: string; machine: string | null; machineKey: string | null; off: { unavailable: string; setup: string[] } | null }> = [
-    ...(canArchive && !xcodeGen ? [{ id: "release-local-mac", name: facts.host.machineName || "This Mac", machine: null, machineKey: facts.host.machineKey, off: null }] : []),
+    ...(cloudBuilder ? [{ id: "release-cloud", name: BRAND.CLOUD_NAME, machine: "cloud", machineKey: null, off: null }] : []),
+    ...(cloudMacHost ? [] : localMac),
     ...(xcodeGen ? [] : facts.fleet.peers.filter((peer) => !peer.isCloudMac)).map((peer) => ({
       id: `release-peer-mac:${peer.machineKey}`, name: peer.name, machine: peer.machineKey, machineKey: peer.machineKey, off: peerUnavailable(peer),
     })),
-    ...(cloudBuilder ? [{ id: "release-cloud", name: BRAND.CLOUD_NAME, machine: "cloud", machineKey: null, off: null }] : []),
+    ...(cloudMacHost ? localMac : []),
   ];
   // The person confirms an upload, so the card names a build that isn't the default one.
   const buildLine = [
@@ -2165,9 +2177,10 @@ export function resolveMobilePlan(input: {
     ...(input.build?.configuration ? [` Configuration: ${input.build.configuration}.`] : []),
   ].join("");
   const cloudNote = "Cloud release uploads the checkout and signs only with the default App Store Connect team in the account vault.";
+  const keyOff = connected && (facts.asc.storage === "device" || facts.asc.cloudAllowed === false);
   for (const team of choices) {
     // Not connected yet: the cloud signs with the default team once there is one.
-    const cloudAllowed = !connected || (facts.asc.storage !== "device" && team.id && team.id === facts.asc.defaultTeamId);
+    const cloudAllowed = !connected || (!keyOff && team.id && team.id === facts.asc.defaultTeamId);
     // Two teams with one name stay apart by their id.
     const teamLabel = team.name
       ? ((nameCounts.get(team.name) ?? 0) > 1 && team.id ? `${team.name} (${team.id})` : team.name)
@@ -2176,9 +2189,24 @@ export function resolveMobilePlan(input: {
       const { machine, name } = destination;
       const cloud = destination.id === "release-cloud";
       const local = destination.id === "release-local-mac";
-      // Another team's cloud row stays, unavailable: the cloud signs with the
-      // default team only, and the person can change which one that is.
-      const teamOff = cloud && !cloudAllowed && multiple && team.id && facts.asc.storage !== "device"
+      const billedMac = local && cloudMacHost;
+      const keyUnavailable = (cloud || billedMac) && keyOff
+        ? { unavailable: "Key unavailable", setup: facts.asc.storage === "device" ? [
+          "Your App Store Connect key is only on this computer.",
+          `Sign in to ${BRAND.NAME}.`,
+          "Open Settings › Integrations.",
+          "Reconnect App Store Connect.",
+          "Then ask me again.",
+        ] : [
+          `App Store Connect is off for ${BRAND.CLOUD_NAME}.`,
+          "Open Settings › Integrations.",
+          "Choose App Store Connect › Computers.",
+          `Allow ${BRAND.CLOUD_NAME}.`,
+          "Then ask me again.",
+        ] }
+        : null;
+      // Another team can become the default in Settings.
+      const teamOff = cloud && !cloudAllowed && multiple && team.id && !keyOff
         ? { unavailable: "Default team only", setup: [
           `${BRAND.CLOUD_NAME} uses your default team.`,
           "Open Settings › Integrations.",
@@ -2186,7 +2214,7 @@ export function resolveMobilePlan(input: {
           "Then ask me again.",
         ] }
         : null;
-      if (cloud && !cloudAllowed && !teamOff) continue;
+      if (cloud && !cloudAllowed && !teamOff && !keyUnavailable) continue;
       // Each team's own app record: one team's record never makes another team's row ready.
       // (The checklist already covers the team it was read for.)
       const signTeam = cloud ? facts.asc.defaultTeamId : team.id;
@@ -2208,19 +2236,25 @@ export function resolveMobilePlan(input: {
         id: multiple ? `${destination.id}:team:${team.id}` : destination.id,
         // (A single team's id stays the destination's, so a saved release host matches; its argv
         // carries --team, and a late answer is refused when that argv changed: `sameRoute`.)
-        label: cloud ? `In ${BRAND.CLOUD_NAME}` : local && !facts.host.machineName ? "On your Mac" : formatOnMachineLabel(name),
-        subtitle: `${cloud ? "Builds in the cloud." : "Builds and uploads. Keep it on."}${buildLine}`,
-        eta: cloud ? "20–40 min" : "15–30 min",
-        needs: cloud ? ["Included in your plan."] : ["About 15–30 minutes.", "Then Apple checks it."],
+        label: cloud ? `${BRAND.NAME} builds it for you` : billedMac ? name : local && !facts.host.machineName ? "On your Mac" : formatOnMachineLabel(name),
+        subtitle: cloud
+          ? `No Mac needed.${buildLine}`
+          : `${billedMac ? "Uses this chat’s Mac." : "Builds and uploads. Keep it on."}${buildLine}`,
+        eta: cloud ? "Under 30 min" : "15–30 min",
+        needs: cloud
+          ? ["Uses your default App Store Connect team.", "Shares the monthly build limit with install links.", "Then Apple checks it."]
+          : ["About 15–30 minutes.", "Then Apple checks it."],
         recommended: false,
-        cost: { kind: "free", label: cloud ? "Included" : "Free", requiresSpendConsent: false },
+        cost: billedMac
+          ? { kind: "credits", label: "Uses credits", requiresSpendConsent: true }
+          : { kind: "free", label: cloud ? "No credits" : "Free", requiresSpendConsent: false },
         publishes: true,
         // The team it signs with: a cloud release's command doesn't name it.
         routeKey: `team:${(cloud ? facts.asc.defaultTeamId : team.id) ?? ""}`,
         // Several teams: the card shows one team's rows at a time, by this.
         ...(multiple && team.id ? { team: { id: team.id, label: teamLabel } } : {}),
         ...(destination.machineKey ? { machineKey: destination.machineKey } : {}),
-        ...(destination.off ?? teamOff ?? recordOff ?? {}),
+        ...(destination.off ?? keyUnavailable ?? teamOff ?? recordOff ?? {}),
         caveats: [...caveats, ...(cloudBuilder && !cloudAllowed ? [cloudNote] : []),
           ...(developerTeam?.source === "app-id-prefix"
             ? [`Team ID ${developerTeam.id} is the bundle ID's App ID prefix. On an older Apple account the two can differ: check developer.apple.com › Membership if signing finds no such team.`] : []),
@@ -2247,13 +2281,11 @@ export function resolveMobilePlan(input: {
       return finalize({ mode: "block", why: message, options: [], rememberSlot: null, supportsSpendConsent: false,
         block: { code: "asc_app_missing", message, nextSteps: ["Create the app record on the team you ship with (daex-asc), then plan again."] } });
     }
-    const paidRequired = facts.cloudIphone.kindB === "plan-refused";
-    const message = cloudBuilder ? cloudNote : paidRequired
-      ? "Shipping without a Mac requires a paid DAEX Cloud plan." : "No verified release host is available.";
+    const message = cloudBuilder ? cloudNote : "Cloud builds aren’t available here right now.";
     return finalize({
       mode: "block", why: message, options: [], rememberSlot: null, supportsSpendConsent: false,
       block: {
-        code: cloudBuilder ? "cloud_default_team_required" : paidRequired ? "cloud_release_plan_required" : "no_release_host",
+        code: cloudBuilder ? "cloud_default_team_required" : "no_release_host",
         message, nextSteps: ["Bring a Mac with Xcode and the correct App Store Connect key online."],
       },
     });
@@ -2276,7 +2308,7 @@ export function resolveMobilePlan(input: {
           : "Confirm where to archive, sign and upload to TestFlight.",
     options,
     rememberSlot,
-    supportsSpendConsent: false,
+    supportsSpendConsent: usable.some((option) => option.cost.requiresSpendConsent),
     ...extras,
   });
 }
@@ -3419,6 +3451,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
         defaultTeamName: ascRaw.defaultTeamName ?? null,
         role: ascRaw.role ?? null,
         storage: ascRaw.storage,
+        cloudAllowed: ascRaw.cloudAllowed,
         ...(ascRaw.allowLocalAscLogin !== undefined ? { allowLocalAscLogin: ascRaw.allowLocalAscLogin } : {}),
         teams: ascRaw.teams,
         multiTeamUnbound: ascRaw.connected && teamCount > 1 && !ascRaw.boundTeamId,

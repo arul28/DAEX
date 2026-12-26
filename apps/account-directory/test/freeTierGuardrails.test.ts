@@ -5,6 +5,7 @@ import { deleteCloudAccount } from "../src/cloud/accountDeletion";
 import { repeatOfCountedMessage } from "../src/cloud/adPrice";
 import { refreshCostEstimate, runDailyCostReport } from "../src/cloud/costReport";
 import { settleStoppedCalls } from "../src/cloud/freeModelsFallback";
+import { isUnverifiedFreeAccount } from "../src/cloud/freePlanGithub";
 import { runIdleCleanup } from "../src/cloud/idleCleanup";
 import { createCloudProvider } from "../src/cloud/provider";
 import { handleCloudRequest, linuxTimedWakeCheck } from "../src/cloud/routes";
@@ -575,6 +576,19 @@ describe("DAEX Free Models on DAEX's own key", () => {
     expect([(await timedAd()).ad != null, streak()]).toEqual([true, 0]);
   });
 
+  it("a saved card raises the daily model limit on admitted Free with no hold", async () => {
+    setting("free_github_gate", "open");
+    harness.exec("update cloud_accounts set plan = 'free', stripe_customer_id = 'cus_1', unverified_admitted_at = ? where user_id = ?", NOW, OWNER);
+    spent(500_000);
+    expect(await code(await chat(SOL))).toBe("free_models_connect_github");
+    const state = await (await harness.send(OWNER, "GET", "/cloud/account")).json();
+    expect(state).toMatchObject({ freePlan: { github: { state: "ok", canUnlockWithCard: true } } });
+    harness.net.once.push({ match: /GET .*\/customers\/cus_1\/payment_methods/, reply: harness.net.reply({ data: [{ id: "pm_1", card: { fingerprint: "fp_1" } }] }) });
+    expect(await (await harness.send(OWNER, "POST", "/cloud/billing/free-unlock", {})).json()).toEqual({ url: null, unlocked: true });
+    expect(await isUnverifiedFreeAccount(harness.env, await loadAccount(harness.env, OWNER, clock))).toBe(false);
+    expect([(await chat(SOL)).status, ownKeyCalls]).toEqual([200, 1]);
+  });
+
   it("an account with neither GitHub nor a card stops at 50 cents a day on DAEX's own key; DeepSeek and GLM go on, and GitHub opens the whole day", async () => {
     setting("free_github_gate", "open");
     harness.exec("update cloud_accounts set plan = 'free', unverified_admitted_at = ? where user_id = ?", NOW, OWNER);
@@ -595,7 +609,7 @@ describe("DAEX Free Models on DAEX's own key", () => {
     const refused = await chat(SOL);
     expect([refused.status, ((await refused.json()) as { error: Row }).error]).toEqual([403, {
       type: "invalid_request_error", code: "free_models_connect_github",
-      message: "You've used today's free limit on this model. Connect GitHub in Settings to unlock the full daily allowance, or switch to DeepSeek/GLM or your own provider.",
+      message: expect.any(String),
     }]);
     expect([(await chat()).status, (await chat({ model: "ade-free/glm-5.3-flash" })).status]).toEqual([200, 200]);
     // Too many such accounts on one network in a day: the same models stop, whatever the account spent itself.

@@ -17,7 +17,7 @@ import { tokenCount } from "./freeModelsStream";
  * percentage and the reset only, never money.
  *
  * Two more limits hold only what DAEX's own key pays, both read in the same
- * write as the bar: a Free account with neither GitHub nor a card may spend
+ * write as the bar: an unverified Free account may spend
  * `UNVERIFIED_OWN_KEY_MICROS` of it a day (Gravity's models go on past that),
  * and every account together `free_models_fallback_hard_daily_usd`.
  *
@@ -35,9 +35,9 @@ const DAY_MS = 24 * 60 * 60_000;
 /** A hold this old belongs to no running call: it counts as spent. */
 const HOLD_STALE_MS = 15 * 60_000;
 
-/** The whole bar of a Free account on a crowded network, or without GitHub right after the unverified spending cap tripped (`freeAccountLimits`'s `tight`). */
+/** The whole bar of a Free account on a crowded network, or an unverified account right after the unverified spending cap tripped (`freeAccountLimits`'s `tight`). */
 const TIGHT_BAR_MICROS = 500_000;
-/** What DAEX's own key may cost a day for a Free account with neither GitHub nor a card. */
+/** What DAEX's own key may cost a day for an unverified Free account. */
 const UNVERIFIED_OWN_KEY_MICROS = 500_000;
 
 /** The percentages of the bar used that are reported once a day per account. */
@@ -77,7 +77,7 @@ export function usageOfBar(bar: FreeModelsBar): CloudFreeModelsUsage {
 
 /**
  * Why DAEX's own key may not take a call now. `bar`: the account's day.
- * `unverified`: the own-key day of an account with neither GitHub nor a card.
+ * `unverified`: the own-key day of an unverified account.
  * `fleet`: every account's day together. `spent`: gone until midnight UTC;
  * false while only calls still running hold the rest, which settle soon.
  */
@@ -103,8 +103,8 @@ const DAY_MONEY_CTE = `
  * another call of the account runs, so many at once can't each cost more than
  * they held. One statement for all three limits, so two calls at once, of one
  * account or of many, never both read the same room. The bar lets the call
- * that crosses it go; the two limits on DAEX's own money don't. The day
- * without GitHub needs room for what the call holds (its own prompt counted):
+ * that crosses it go; the two limits on DAEX's own money don't. An unverified
+ * account needs room for what the call holds (its own prompt counted):
  * one long answer can still end past it, several at once can't. The day of
  * every account together counts each hold at its `ceiling`, so no answer,
  * however long, takes it past the cap.
