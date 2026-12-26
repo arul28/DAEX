@@ -46,9 +46,11 @@ import { capPermissionsForProviderSwitch, sessionPermissionLevel, SESSION_PERMIS
 import { resolveModelDescriptorWithRuntimeCatalog } from "../components/shared/ModelPicker/modelCatalog";
 import {
   cachedActionsSummaryFields,
+  peekCachedChatActions,
+} from "./chatActionsCache";
+import {
   cachedModelFromSessionSummary,
   fallbackSessionSummaryFromDiskCache,
-  peekCachedChatActions,
   peekCloudTranscriptDiskCache,
   updateCloudTranscriptDiskCacheModel,
   writeCloudTranscriptDiskCache,
@@ -175,8 +177,19 @@ export function cloudConnectionMachineKey(machineId: string): string | null {
 
 /** `pinKey\0sessionId` → the saved copy, filled by the sidebar's list read. */
 const locations = new Map<string, SavedChatLocation>();
+/** O(1) index of deleted machine target IDs → account machineKey (`goneSavedChatsMachineKey`). */
+const goneMachineKeyByMachineId = new Map<string, string>();
 const locationKey = (pinKey: string, sessionId: string) => `${pinKey}\0${sessionId}`;
 const locationListeners = new Set<() => void>();
+
+function rebuildGoneMachineIndex(): void {
+  goneMachineKeyByMachineId.clear();
+  for (const location of locations.values()) {
+    if (location.computerGone && !goneMachineKeyByMachineId.has(location.machineId)) {
+      goneMachineKeyByMachineId.set(location.machineId, location.machineKey);
+    }
+  }
+}
 
 /** Calls the listener after each change of where the saved copies are: an open chat can be older than its copy's row. */
 export function subscribeSavedChatLocations(listener: () => void): () => void {
@@ -193,6 +206,7 @@ export function replaceSavedChatLocations(next: Array<{ pinKey: string; location
   for (const { pinKey, location } of next) {
     locations.set(locationKey(pinKey, location.chatId), location.pinKey ? location : { ...location, pinKey });
   }
+  rebuildGoneMachineIndex();
   for (const listener of locationListeners) listener();
 }
 
@@ -208,6 +222,7 @@ export function registerSavedChatLocation(pinKey: string, location: SavedChatLoc
     }
   }
   locations.set(nextKey, location.pinKey ? location : { ...location, pinKey });
+  rebuildGoneMachineIndex();
   for (const listener of locationListeners) listener();
 }
 
@@ -248,6 +263,7 @@ const MAX_ANSWERED_SAVED_COPIES = 200;
 registerAccountOwnedCache("cloud: saved chats locations and picks", () => {
   replaceCloudConnectionTargets([]);
   locations.clear();
+  goneMachineKeyByMachineId.clear();
   answeredSavedCopies.clear();
   queuedChatPicks.clear();
   sentChatPicks.clear();
@@ -284,10 +300,7 @@ export function savedChatLocationForSession(sessionId: string): SavedChatLocatio
 
 /** The account key of a deleted computer whose saved chats show under a connection this window still has. */
 export function goneSavedChatsMachineKey(machineId: string): string | null {
-  for (const location of locations.values()) {
-    if (location.computerGone && location.machineId === machineId) return location.machineKey;
-  }
-  return null;
+  return goneMachineKeyByMachineId.get(machineId) ?? null;
 }
 
 /** The main process's refusal for a pin whose connection this window no longer has. */

@@ -23,7 +23,7 @@ import { extractError } from "../../lib/format";
 import { registerAccountOwnedCache, useAccountOwnedDropEpoch } from "../../state/accountOwnedCaches";
 import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
 import { usePinTargetsTab } from "../../state/crossMachineLanes";
-import { peekCachedChatActions, updateCloudTranscriptDiskCacheActions } from "../../state/cloudTranscriptDiskCache";
+import { peekCachedChatActions, recordChatActionsAccount } from "../../state/chatActionsCache";
 import { withChatPin } from "./chatMachinePin";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { useChatActionsAvailabilityContext } from "./chatActionsCloudState";
@@ -324,14 +324,12 @@ export function ChatAccountNote({
   );
   useEffect(() => {
     if (!scope.isRemote || !sessionId || computerAway || !liveModel) return;
-    updateCloudTranscriptDiskCacheActions(sessionId, {
-      account: {
-        provider,
-        instanceId: instanceId ?? null,
-        credentialId: credentialId ?? null,
-        primary: liveModel.primary,
-        detail: liveModel.detail,
-      },
+    recordChatActionsAccount(sessionId, {
+      provider,
+      instanceId: instanceId ?? null,
+      credentialId: credentialId ?? null,
+      primary: liveModel.primary,
+      detail: liveModel.detail,
     });
   }, [computerAway, credentialId, instanceId, liveModel, provider, scope.isRemote, sessionId]);
   const cachedFallbackModel = useMemo<ChatAccountNoteModel | null>(() => {
@@ -339,7 +337,7 @@ export function ChatAccountNote({
     const cached = peekCachedChatActions(sessionId)?.account ?? null;
     if (!cached || (clean(provider) && cached.provider !== clean(provider))) return null;
     return { family: cached.provider, primary: cached.primary, detail: cached.detail };
-  }, [computerAway, liveModel, provider, sessionId]);
+  }, [accountEpoch, computerAway, liveModel, provider, sessionId]);
   const model = liveModel ?? cachedFallbackModel;
   const current = multi && boundInstanceId ? findInstance(instances, multi, boundInstanceId) : null;
   const targets = useMemo(
@@ -351,6 +349,11 @@ export function ChatAccountNote({
   const [error, setError] = useState<string | null>(null);
   const [usage, setUsage] = useState<UsageSnapshot | null>(null);
   const wakingAccount = availability.isRowWaking("account");
+  useEffect(() => {
+    setOpen(false);
+    setError(null);
+    setUsage(null);
+  }, [accountEpoch]);
 
   if (!model) return null;
   const row = (
@@ -395,11 +398,11 @@ export function ChatAccountNote({
         disabled={wakingAccount}
         onClick={() => {
           const stamp = accountReadStamp();
-          void availability.runOnAwakeComputer("account", async ({ livePin }) => {
+          void availability.runOnAwakeComputer("account", async ({ livePin, isCurrent }) => {
             const targetPin = livePin ?? runtimePin;
             if (multi && window.ade?.providerInstances?.list) {
               const list = await window.ade.providerInstances.list({ provider: multi }, targetPin).catch(() => null);
-              if (list && isAccountReadCurrent(stamp)) {
+              if (list && isCurrent() && isAccountReadCurrent(stamp)) {
                 readCache.set(`accounts|${pinScopeKey(targetPin)}|${multi}`, list);
                 setWokenRegistry({ epoch: accountEpoch, sessionId, pin: targetPin, instances: list });
                 const nextCurrent = boundInstanceId ? findInstance(list, multi, boundInstanceId) : null;
@@ -453,7 +456,10 @@ export function ChatAccountNote({
       onSwitched?.();
     };
     const task = computerAway
-      ? availability.runOnAwakeComputer("account", ({ livePin }) => runSwitch(livePin), { itemId: target.id, onError: setError })
+      ? availability.runOnAwakeComputer("account", ({ livePin, isCurrent }) => {
+          if (!isCurrent()) return;
+          return runSwitch(livePin);
+        }, { itemId: target.id, onError: setError })
       : runSwitch(activeSwitchPin);
     void task
       .catch((cause: unknown) => setError(extractError(cause)))

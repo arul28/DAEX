@@ -21,18 +21,19 @@ import { isAdeAvailable } from "../../lib/adeAvailability";
 import { plainErrorText } from "../../lib/plainError";
 import { useAccountOwnedDropEpoch } from "../../state/accountOwnedCaches";
 import {
-  adeCloudLaneComputerForMachine, adeCloudLaneComputersNow, subscribeAdeCloudLaneComputers,
-  type AdeCloudLaneComputer,
+  adeCloudCloudComputersNow, adeCloudInstanceIdForMachine, adeCloudLaneComputerForMachine,
+  adeCloudLaneComputersNow, subscribeAdeCloudLaneComputers,
+  type AdeCloudComputerId, type AdeCloudLaneComputer,
 } from "../../state/adeCloudLaneIndex";
 import { noteCloudPersonStart } from "../../state/cloudAdsSent";
 import {
-  isSavedChatsMachineId, isSavedChatsPin, savedChatLocationForSession, savedChatSummary, type SavedChatLocation,
+  isSavedChatsPin, savedChatLocationForSession, savedChatSummary, type SavedChatLocation,
 } from "../../state/cloudSavedChats";
 import { awakeSessionPin, cloudComputerGone, cloudMachineKeyAtRest } from "../../state/cloudSavedChatsSync";
 import {
-  cachedActionsFromSessionSummary, cachedActionsSummaryFields, cachedProofArtifactsFromSnapshot,
-  peekCachedChatActions, updateCloudTranscriptDiskCacheActions, type CloudTranscriptCachedActions,
-} from "../../state/cloudTranscriptDiskCache";
+  cachedActionsSummaryFields, peekCachedChatActions, recordChatActionsProof, recordChatActionsSummary,
+  type ChatActionsCachedData,
+} from "../../state/chatActionsCache";
 import { showToast } from "../app/toast/toastStore";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { cloudWakeFailureSentence, useChatMachineWake } from "./useChatMachineWake";
@@ -50,21 +51,30 @@ export function resolveMachineReachState(args: {
   machineId?: string | null;
   laneId?: string | null;
   cloudComputers?: readonly AdeCloudLaneComputer[];
+  bareCloudComputers?: readonly AdeCloudComputerId[];
   scoutRests?: boolean;
-  /** True when `useChatMachineWake` confirmed a non-lane cloud computer is asleep/stopped. */
-  machineResting?: boolean;
+  /** True ONLY when cloud machine facts confirmed sleep/stop (never inferred from a synthetic saved-chat ID). */
+  confirmedAsleep?: boolean;
 }): ChatMachineReachState {
   if (args.computerGone) return "deleted";
   if (args.scoutRests !== undefined) return args.scoutRests ? "asleep" : "awake";
   if (args.online) return "awake";
   const targetId = args.machineId ?? (args.binding?.kind === "remote" ? args.binding.targetId : null);
   const hostname = args.binding?.kind === "remote" ? args.binding.hostname ?? null : null;
-  const cloudLane = (targetId || hostname ? adeCloudLaneComputerForMachine({ hostname, targetId }, args.cloudComputers) : null)
-    ?? (args.laneId ? args.cloudComputers?.find((entry) => entry.laneId === args.laneId) ?? null : null);
-  if (cloudLane?.state === "asleep" || cloudLane?.state === "stopped" || cloudLane?.state === "stopping") return "asleep";
-  if (cloudLane?.state === "running" || cloudLane?.state === "starting") return "disconnected";
-  if (args.machineResting || (targetId && isSavedChatsMachineId(targetId))) return "asleep";
-  return "disconnected";
+  const computers = args.cloudComputers ?? adeCloudLaneComputersNow();
+  const bare = args.bareCloudComputers ?? adeCloudCloudComputersNow();
+  const ref = { hostname, targetId };
+  const laneState = (targetId || hostname ? adeCloudLaneComputerForMachine(ref, computers)?.state : null)
+    ?? (args.laneId ? computers.find((entry) => entry.laneId === args.laneId)?.state : null)
+    ?? null;
+  let cloudState: string | null = laneState;
+  if (!cloudState && (targetId || hostname)) {
+    const instanceId = adeCloudInstanceIdForMachine(ref, { computers, cloudComputers: bare });
+    if (instanceId) cloudState = bare.find((entry) => entry.instanceId === instanceId)?.facts?.state ?? null;
+  }
+  if (cloudState === "asleep" || cloudState === "stopped" || cloudState === "stopping") return "asleep";
+  if (cloudState === "running" || cloudState === "starting") return "disconnected";
+  return args.confirmedAsleep ? "asleep" : "disconnected";
 }
 
 export function awayRunningWorkLabel(state: ChatMachineReachState): "paused" | "last seen running" | "stopped" | null {
@@ -87,7 +97,12 @@ export function liveScheduleMatchesCached(
 }
 
 export type ChatActionWakeRowKey = "goal" | "side-chat" | "fallback-chain" | "account" | "schedule" | "proof";
-export type ChatActionRunContext = { livePin: OpenProjectBinding | null; woke: boolean };
+export type ChatActionRunContext = {
+  livePin: OpenProjectBinding | null;
+  woke: boolean;
+  /** Re-check after every async read/verification before dispatching a mutation or updating state. */
+  isCurrent: () => boolean;
+};
 export type ChatActionRunOptions = { itemId?: string | null; onError?: (message: string) => void; errorTitle?: string };
 
 export type ChatActionsAvailability = {
@@ -102,6 +117,7 @@ export type ChatActionsAvailability = {
   wakingLabel: string;
   isRowWaking: (rowKey: ChatActionWakeRowKey) => boolean;
   isItemWaking: (rowKey: ChatActionWakeRowKey, itemId?: string | null) => boolean;
+  isItemPending: (rowKey: ChatActionWakeRowKey, itemId?: string | null) => boolean;
   blockedReason: string | null;
   blockedTitle: string | null;
   runOnAwakeComputer: <T>(
@@ -117,23 +133,31 @@ const EMPTY_CLOUD_COMPUTERS: readonly AdeCloudLaneComputer[] = [];
 const NO_CLOUD_COMPUTERS = () => EMPTY_CLOUD_COMPUTERS;
 const DEFAULT_AVAILABILITY: ChatActionsAvailability = {
   reachState: "awake", away: false, asleep: false, disconnected: false, gone: false, isMac: false, canWake: false,
-  waking: false, wakingLabel: "Waking…", isRowWaking: NO_FALSE, isItemWaking: NO_FALSE,
+  waking: false, wakingLabel: "Waking…", isRowWaking: NO_FALSE, isItemWaking: NO_FALSE, isItemPending: NO_FALSE,
   blockedReason: null, blockedTitle: null,
-  runOnAwakeComputer: async (_rowKey, action) => await action({ livePin: null, woke: false }),
+  runOnAwakeComputer: async (_rowKey, action) => await action({ livePin: null, woke: false, isCurrent: () => true }),
 };
 
 const ChatActionsAvailabilityContext = createContext<ChatActionsAvailability>(DEFAULT_AVAILABILITY);
 export const useChatActionsAvailabilityContext = () => useContext(ChatActionsAvailabilityContext);
 
 type WakeOutcome = { ok: true; livePin: OpenProjectBinding | null } | { ok: false; error: string };
-type PendingEntry = { rowKey: ChatActionWakeRowKey; itemKey: string; promise: Promise<unknown> };
+type PendingEntry = { rowKey: ChatActionWakeRowKey; itemKey: string; waking: boolean; promise: Promise<unknown> };
 const makeItemKey = (rowKey: ChatActionWakeRowKey, itemId?: string | null) => (itemId ? `${rowKey}\0${itemId}` : rowKey);
+
+function sameSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const k of a) if (!b.has(k)) return false;
+  return true;
+}
 
 export function useChatActionsAvailability(): ChatActionsAvailability {
   const scope = useChatRuntimeScope();
   const machine = useChatMachineWake();
   const accountEpoch = useAccountOwnedDropEpoch();
-  const [pendingItemKeys, setPendingItemKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const [pendingUi, setPendingUi] = useState<{ waking: ReadonlySet<string>; pending: ReadonlySet<string> }>(
+    () => ({ waking: new Set(), pending: new Set() }),
+  );
   const opGenRef = useRef(0);
   const pendingOpsRef = useRef<Map<string, PendingEntry>>(new Map());
   const wakeInFlightRef = useRef<{ gen: number; promise: Promise<WakeOutcome> } | null>(null);
@@ -154,8 +178,13 @@ export function useChatActionsAvailability(): ChatActionsAvailability {
     watchCloudState ? adeCloudLaneComputersNow : NO_CLOUD_COMPUTERS,
   );
   const reachState = resolveMachineReachState({
-    online: scope.online, computerGone: gone, binding: scope.pin ?? scope.binding,
-    laneId: scope.laneId, cloudComputers, scoutRests: scope.scoutRests, machineResting: machine.resting,
+    online: scope.online,
+    computerGone: gone,
+    binding: scope.pin ?? scope.binding,
+    laneId: scope.laneId,
+    cloudComputers,
+    scoutRests: scope.scoutRests,
+    confirmedAsleep: machine.resting && !machine.waking,
   });
   const asleep = reachState === "asleep";
   const disconnected = reachState === "disconnected";
@@ -165,12 +194,21 @@ export function useChatActionsAvailability(): ChatActionsAvailability {
   const wakingLabel = isMac ? "Starting…" : "Waking…";
 
   const syncPendingUi = useCallback(() => {
-    const next = new Set<string>();
+    const nextWaking = new Set<string>();
+    const nextPending = new Set<string>();
     for (const entry of pendingOpsRef.current.values()) {
-      next.add(entry.rowKey);
-      next.add(entry.itemKey);
+      nextPending.add(entry.rowKey);
+      nextPending.add(entry.itemKey);
+      if (entry.waking) {
+        nextWaking.add(entry.rowKey);
+        nextWaking.add(entry.itemKey);
+      }
     }
-    setPendingItemKeys((prev) => (prev.size === next.size && [...prev].every((k) => next.has(k)) ? prev : next));
+    setPendingUi((prev) => (
+      sameSet(prev.waking, nextWaking) && sameSet(prev.pending, nextPending)
+        ? prev
+        : { waking: nextWaking, pending: nextPending }
+    ));
   }, []);
 
   useEffect(() => () => {
@@ -180,7 +218,7 @@ export function useChatActionsAvailability(): ChatActionsAvailability {
     wakeInFlightRef.current = null;
     if (pendingOpsRef.current.size > 0) {
       pendingOpsRef.current.clear();
-      setPendingItemKeys((prev) => (prev.size === 0 ? prev : new Set()));
+      setPendingUi((prev) => (prev.waking.size === 0 && prev.pending.size === 0 ? prev : { waking: new Set(), pending: new Set() }));
     }
   }, [accountEpoch, pinKey, scope.sessionId]);
 
@@ -188,7 +226,7 @@ export function useChatActionsAvailability(): ChatActionsAvailability {
   const hasRemoteConnectApi = isAdeAvailable(window.ade?.remoteRuntime?.connect);
   const cloudKeyAtRest = cloudMachineKeyAtRest(scope.pin) ?? (machine.resting ? (machine.cloudMachineKey ?? null) : null);
   const isCloudWakeTarget = Boolean(cloudKeyAtRest) || machine.cloud === true || isSavedChatsPin(scope.pin);
-  const canWake = asleep && !signedOut && (isCloudWakeTarget ? hasCloudConnectApi : hasRemoteConnectApi);
+  const canWake = (asleep || machine.resting) && !gone && !signedOut && (isCloudWakeTarget ? hasCloudConnectApi : hasRemoteConnectApi);
 
   const [blockedReason, blockedTitle]: [string | null, string | null] = !away || canWake ? [null, null]
     : gone ? ["Deleted", "This computer was deleted, so this chat is read-only."]
@@ -204,65 +242,75 @@ export function useChatActionsAvailability(): ChatActionsAvailability {
     const startGen = opGenRef.current;
     const startSessionId = sessionIdRef.current;
     const currentPin = pinRef.current;
-    if (!away) return Promise.resolve(action({ livePin: currentPin, woke: false }));
-    if (!canWake) return Promise.resolve(undefined);
-
+    const isCurrent = () => opGenRef.current === startGen;
     const itemKey = makeItemKey(rowKey, options?.itemId);
     const opKey = `${accountEpoch}\0${startSessionId ?? ""}\0${itemKey}`;
+
+    // Always dedupe against any in-flight operation FIRST — even if the computer
+    // just flipped online while a previous wake/verification is still running.
     const existingOp = pendingOpsRef.current.get(opKey);
     if (existingOp) return existingOp.promise as Promise<T | undefined>;
+    if (away && !canWake) return Promise.resolve(undefined);
 
     const reportError = (message: string) => {
-      if (opGenRef.current !== startGen) return;
+      if (!isCurrent()) return;
       if (options?.onError) options.onError(message);
       else showToast({ tone: "error", title: options?.errorTitle ?? `Couldn't ${isMac ? "start" : "wake"}`, message });
     };
 
-    let wakePromise = wakeInFlightRef.current?.gen === startGen ? wakeInFlightRef.current.promise : null;
-    if (!wakePromise) {
-      wakePromise = (async (): Promise<WakeOutcome> => {
-        try {
-          let livePin: OpenProjectBinding | null = currentPin;
-          const restingKey = cloudMachineKeyAtRest(currentPin) ?? (machine.resting ? (machine.cloudMachineKey ?? null) : null);
-          if (currentPin && restingKey && startSessionId && hasCloudConnectApi) {
-            await noteCloudPersonStart(null);
-            livePin = await awakeSessionPin(currentPin, startSessionId);
-            if (opGenRef.current === startGen && isSavedChatsPin(currentPin)) {
-              void import("../../lib/otherMachineNavigation").then(({ followSessionToMachine }) => {
-                if (opGenRef.current !== startGen) return;
-                followCancelRef.current?.();
-                followCancelRef.current = followSessionToMachine(startSessionId, restingKey);
-              }).catch(() => undefined);
+    const needsWake = away;
+    let wakePromise: Promise<WakeOutcome> | null = null;
+    if (needsWake) {
+      wakePromise = wakeInFlightRef.current?.gen === startGen ? wakeInFlightRef.current.promise : null;
+      if (!wakePromise) {
+        wakePromise = (async (): Promise<WakeOutcome> => {
+          try {
+            let livePin: OpenProjectBinding | null = currentPin;
+            const restingKey = cloudMachineKeyAtRest(currentPin) ?? (machine.resting ? (machine.cloudMachineKey ?? null) : null);
+            if (currentPin && restingKey && startSessionId && hasCloudConnectApi) {
+              await noteCloudPersonStart(null);
+              livePin = await awakeSessionPin(currentPin, startSessionId);
+              if (isCurrent() && isSavedChatsPin(currentPin)) {
+                void import("../../lib/otherMachineNavigation").then(({ followSessionToMachine }) => {
+                  if (!isCurrent()) return;
+                  followCancelRef.current?.();
+                  followCancelRef.current = followSessionToMachine(startSessionId, restingKey);
+                }).catch(() => undefined);
+              }
+            } else {
+              const woke = await machine.wake({ pressed: true });
+              if (!woke) return { ok: false, error: machineErrorRef.current || cloudWakeFailureSentence(null, isMac) };
+              livePin = pinRef.current;
             }
-          } else {
-            const woke = await machine.wake({ pressed: true });
-            if (!woke) return { ok: false, error: machineErrorRef.current || cloudWakeFailureSentence(null, isMac) };
-            livePin = pinRef.current;
+            return { ok: true, livePin };
+          } catch (error) {
+            return { ok: false, error: cloudWakeFailureSentence(error, isMac) || plainErrorText(error, "Please try again.") };
           }
-          return { ok: true, livePin };
-        } catch (error) {
-          return { ok: false, error: cloudWakeFailureSentence(error, isMac) || plainErrorText(error, "Please try again.") };
-        }
-      })();
-      const wakeSlot = { gen: startGen, promise: wakePromise };
-      wakeInFlightRef.current = wakeSlot;
-      void wakePromise.finally(() => { if (wakeInFlightRef.current === wakeSlot) wakeInFlightRef.current = null; });
+        })();
+        const wakeSlot = { gen: startGen, promise: wakePromise };
+        wakeInFlightRef.current = wakeSlot;
+        void wakePromise.finally(() => { if (wakeInFlightRef.current === wakeSlot) wakeInFlightRef.current = null; });
+      }
     }
 
-    const entry: PendingEntry = { rowKey, itemKey, promise: Promise.resolve(undefined) };
+    const entry: PendingEntry = { rowKey, itemKey, waking: needsWake, promise: Promise.resolve(undefined) };
     const opPromise = (async (): Promise<T | undefined> => {
       try {
-        const wakeResult = await wakePromise;
-        if (opGenRef.current !== startGen) return undefined;
-        if (!wakeResult.ok) { reportError(wakeResult.error); return undefined; }
-        return await action({ livePin: wakeResult.livePin, woke: true });
+        let livePin = currentPin;
+        if (wakePromise) {
+          const wakeResult = await wakePromise;
+          if (!isCurrent()) return undefined;
+          if (!wakeResult.ok) { reportError(wakeResult.error); return undefined; }
+          livePin = wakeResult.livePin;
+        }
+        return await action({ livePin, woke: needsWake, isCurrent });
       } catch (error) {
         reportError(plainErrorText(error, "Please try again."));
         return undefined;
       } finally {
         if (pendingOpsRef.current.get(opKey) === entry) {
           pendingOpsRef.current.delete(opKey);
-          if (opGenRef.current === startGen) syncPendingUi();
+          if (isCurrent()) syncPendingUi();
         }
       }
     })();
@@ -272,20 +320,24 @@ export function useChatActionsAvailability(): ChatActionsAvailability {
     return opPromise;
   }, [accountEpoch, away, canWake, hasCloudConnectApi, isMac, machine, syncPendingUi]);
 
-  const isRowWaking = useCallback((rowKey: ChatActionWakeRowKey) => pendingItemKeys.has(rowKey), [pendingItemKeys]);
+  const isRowWaking = useCallback((rowKey: ChatActionWakeRowKey) => pendingUi.waking.has(rowKey), [pendingUi.waking]);
   const isItemWaking = useCallback(
-    (rowKey: ChatActionWakeRowKey, itemId?: string | null) => pendingItemKeys.has(makeItemKey(rowKey, itemId)),
-    [pendingItemKeys],
+    (rowKey: ChatActionWakeRowKey, itemId?: string | null) => pendingUi.waking.has(makeItemKey(rowKey, itemId)),
+    [pendingUi.waking],
+  );
+  const isItemPending = useCallback(
+    (rowKey: ChatActionWakeRowKey, itemId?: string | null) => pendingUi.pending.has(makeItemKey(rowKey, itemId)),
+    [pendingUi.pending],
   );
 
   return useMemo<ChatActionsAvailability>(() => ({
     reachState, away, asleep, disconnected, gone, isMac, canWake,
-    waking: pendingItemKeys.size > 0 || machine.waking, wakingLabel,
-    isRowWaking, isItemWaking, blockedReason, blockedTitle, runOnAwakeComputer,
+    waking: pendingUi.waking.size > 0 || machine.waking, wakingLabel,
+    isRowWaking, isItemWaking, isItemPending, blockedReason, blockedTitle, runOnAwakeComputer,
   }), [
     asleep, away, blockedReason, blockedTitle, canWake, disconnected, gone,
-    isItemWaking, isMac, isRowWaking, machine.waking, pendingItemKeys.size,
-    reachState, runOnAwakeComputer, wakingLabel,
+    isItemPending, isItemWaking, isMac, isRowWaking, machine.waking,
+    pendingUi.waking.size, reachState, runOnAwakeComputer, wakingLabel,
   ]);
 }
 
@@ -297,7 +349,7 @@ export function ChatActionsAvailabilityProvider({
   return createElement(ChatActionsAvailabilityContext.Provider, { value: availability }, children);
 }
 
-/** Record live Chat Actions metadata into the account-scoped cache for remote chats only. */
+/** Record live Chat Actions metadata into the dedicated actions cache for remote chats only. */
 export function useRecordChatActionsLastKnown(args: {
   sessionId: string | null;
   liveSession: AgentChatSessionSummary | null;
@@ -308,21 +360,14 @@ export function useRecordChatActionsLastKnown(args: {
   const { sessionId, liveSession, liveProofSnapshot, isRemote, computerAway } = args;
   useEffect(() => {
     if (!isRemote || !sessionId || !liveSession || computerAway || liveSession.sessionId !== sessionId) return;
-    const actions = cachedActionsFromSessionSummary(liveSession, { authoritative: true });
-    if (actions) updateCloudTranscriptDiskCacheActions(sessionId, actions);
+    recordChatActionsSummary(sessionId, liveSession);
   }, [
-    computerAway, isRemote, sessionId, liveSession?.sessionId,
-    liveSession?.chatGoal, liveSession?.claudeGoal, liveSession?.codexGoal,
-    liveSession?.credentialId, liveSession?.fallbackChain, liveSession?.fallbackChainState,
-    liveSession?.instanceId, liveSession?.orchestrationParentReachable, liveSession?.orchestrationParentSessionId,
-    liveSession?.parentBotId, liveSession?.parentIdentityKey, liveSession?.scheduledWork,
-    liveSession?.scheduledWorkPaused, liveSession?.sideChatSessionId, liveSession?.sideChatTurnsBehind,
-    liveSession?.spawnKind,
+    computerAway, isRemote, sessionId, liveSession,
   ]);
   useEffect(() => {
     if (!isRemote || !sessionId || !liveProofSnapshot || computerAway) return;
     if (liveProofSnapshot.owner?.kind !== "chat_session" || liveProofSnapshot.owner.id !== sessionId) return;
-    updateCloudTranscriptDiskCacheActions(sessionId, { proofArtifacts: cachedProofArtifactsFromSnapshot(liveProofSnapshot) });
+    recordChatActionsProof(sessionId, liveProofSnapshot);
   }, [computerAway, isRemote, liveProofSnapshot, sessionId]);
 }
 
@@ -331,7 +376,7 @@ export function resolveEffectiveChatSummary(args: {
   sessionId: string | null;
   liveSession: AgentChatSessionSummary | null;
   savedLocation?: SavedChatLocation | null;
-  cachedActions?: CloudTranscriptCachedActions | null;
+  cachedActions?: ChatActionsCachedData | null;
   fallbackRow?: TerminalSessionSummary | null;
   fallbackProvider?: string | null;
   laneId?: string | null;
@@ -381,6 +426,10 @@ export function resolveEffectiveChatSummary(args: {
 
 export const isCitationOnlyProofArtifact = (artifact: ComputerUseArtifactView) =>
   artifact.metadata?.citationOnly === true || artifact.metadata?.fromSavedTranscript === true;
+
+/** True when a cached proof tile cannot be mutated offline (citation-only OR truncated address). */
+export const isReadOnlyCachedProofArtifact = (artifact: ComputerUseArtifactView) =>
+  isCitationOnlyProofArtifact(artifact) || artifact.metadata?.truncatedAddress === true;
 
 const citedProofCacheByEvents = new WeakMap<readonly AgentChatEventEnvelope[], Map<string, ComputerUseArtifactView[]>>();
 

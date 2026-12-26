@@ -325,6 +325,7 @@ import { ChatRuntimeScopeProvider, useChatScopeDerivation } from "./ChatRuntimeS
 import {
   CHANGED_WHILE_ASLEEP_MESSAGE,
   ChatActionsAvailabilityProvider,
+  EMPTY_SAVED_SHELLS,
   liveScheduleMatchesCached,
   resolveEffectiveChatSummary,
   resolveEffectiveProofSnapshot,
@@ -335,6 +336,11 @@ import {
   type ChatActionsAvailability,
   type ChatActionWakeRowKey,
 } from "./chatActionsCloudState";
+import {
+  chatActionsCacheRevision,
+  peekCachedChatActions,
+  subscribeChatActionsCache,
+} from "../../state/chatActionsCache";
 import { ChatPaneRenderBoundary } from "./ChatRenderBoundary";
 import { ChatActionsToggleBadge } from "./ChatActionsToggleBadge";
 import { chatApiPin, chatReadFailure, requireChatPin, withChatPin, type ChatReadFailure } from "./chatMachinePin";
@@ -4278,6 +4284,29 @@ const EMPTY_REFUSED_SENDS: RefusedSend[] = [];
 const NO_REFUSED_SENDS = () => EMPTY_REFUSED_SENDS;
 const NEVER_CHANGES = () => () => {};
 const ALWAYS_TRUE = () => true;
+const ALWAYS_ZERO = () => 0;
+
+/**
+ * Mounted ONLY when an away tab-bound chat has no cross-machine slice, so awake
+ * and local chat panes pay zero `useSessionsForPin` Zustand subscriptions.
+ */
+function AwayBoundShellsBridge({
+  binding,
+  sessionId,
+  onShells,
+}: {
+  binding: OpenProjectBinding;
+  sessionId: string;
+  onShells: (shells: TerminalSessionSummary[]) => void;
+}) {
+  const sessions = useSessionsForPin(binding);
+  const shells = useMemo(() => savedAttachedShellsForChat(sessions, sessionId, true), [sessions, sessionId]);
+  useEffect(() => {
+    onShells(shells);
+    return () => onShells(EMPTY_SAVED_SHELLS);
+  }, [onShells, shells]);
+  return null;
+}
 /** A resting computer with no Work slice here: the menu still asks it nothing. */
 const NO_WORK_SLICE = { sessions: [], lanes: [], prs: [] };
 const EMPTY_REASONING_TIERS: string[] = [];
@@ -7603,10 +7632,7 @@ function AgentChatPaneContent({
     || chatComputerResting
     || (chatRuntimePin?.kind === "remote" && !chatTargetOnline)
     || (chatMachineEntry != null && chatMachineEntry.online === false);
-  // Subscribe to the project session cache ONLY while the chat's computer is away
-  // (fallback for saved attached shells when `chatMachineEntry` is absent); awake
-  // chats must never re-render on unrelated project session updates.
-  const chatMachineSessions = useSessionsForPin(chatActionsAway ? chatEffectiveBinding : null);
+  const [awayBoundShells, setAwayBoundShells] = useState<TerminalSessionSummary[]>(EMPTY_SAVED_SHELLS);
   const actionsAvailabilityRef = useRef<ChatActionsAvailability | null>(null);
   const runActionOnChatComputer = useCallback(<T,>(
     rowKey: ChatActionWakeRowKey,
@@ -7614,9 +7640,9 @@ function AgentChatPaneContent({
     options?: ChatActionRunOptions,
   ): Promise<T | undefined> => {
     const avail = actionsAvailabilityRef.current;
-    return avail?.away
+    return avail
       ? avail.runOnAwakeComputer(rowKey, fn, options)
-      : Promise.resolve(fn({ livePin: chatRuntimePinRef.current, woke: false }));
+      : Promise.resolve(fn({ livePin: chatRuntimePinRef.current, woke: false, isCurrent: () => true }));
   }, []);
   // Read by the @-menu: its rows come from this slice while the computer rests.
   const chatMachineEntryRef = useRef(chatMachineEntry);
@@ -7845,6 +7871,18 @@ function AgentChatPaneContent({
   // (the scope's `machineRests`, below).
   const turnActive = composerSessionId ? (turnActiveBySession[composerSessionId] ?? false) : false;
   const chatConnectionMark = useRemoteConnectionMark(chatRuntimePin?.kind === "remote" ? chatRuntimePin.targetId : null);
+  const chatConnectionMarkRef = useRef(chatConnectionMark);
+  chatConnectionMarkRef.current = chatConnectionMark;
+  const chatActionsAwayRef = useRef(chatActionsAway);
+  chatActionsAwayRef.current = chatActionsAway;
+  const [proofSnapshotFreshKey, setProofSnapshotFreshKey] = useState<string | null>(null);
+  const scheduleNeedsLiveVerifyRef = useRef(chatActionsAway);
+  useEffect(() => {
+    if (chatActionsAway) {
+      setProofSnapshotFreshKey(null);
+      scheduleNeedsLiveVerifyRef.current = true;
+    }
+  }, [chatActionsAway]);
   const threadComments = useThreadComments(
     threadCommentsSessionId,
     isTileVisible && !chatComputerAway && !isAccountAnsweredPin(chatRuntimePin) ? chatRuntimePin : null,
@@ -7922,6 +7960,24 @@ function AgentChatPaneContent({
     ?? (renderedSessionId && isTileActive
       ? peekComputerUseSnapshotCache(renderedChatPinKey, renderedSessionId)
       : null);
+  const chatActionsRev = useSyncExternalStore(
+    chatActionsAway ? subscribeChatActionsCache : NEVER_CHANGES,
+    chatActionsAway ? chatActionsCacheRevision : ALWAYS_ZERO,
+    chatActionsAway ? chatActionsCacheRevision : ALWAYS_ZERO,
+  );
+  const cachedActionsWhileAway = useMemo(
+    () => (chatActionsAway && selectedSessionId ? peekCachedChatActions(selectedSessionId) : null),
+    // `chatActionsRev` re-reads once boot hydration populates the away cache.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [chatActionsAway, chatActionsRev, selectedSessionId],
+  );
+  const readOnlyScheduleIds = useMemo(
+    () => (cachedActionsWhileAway?.truncatedScheduleIds?.length ? new Set(cachedActionsWhileAway.truncatedScheduleIds) : null),
+    [cachedActionsWhileAway?.truncatedScheduleIds],
+  );
+  const proofRequiresLiveVerification = chatActionsAway
+    || !renderedStateSnapshot
+    || proofSnapshotFreshKey !== `${renderedSessionId ?? ""}|${renderedChatPinKey ?? ""}|${chatConnectionMark ?? ""}`;
   useRecordChatActionsLastKnown({
     sessionId: renderedSessionId,
     liveSession: renderedSession,
@@ -7935,12 +7991,13 @@ function AgentChatPaneContent({
       : resolveEffectiveChatSummary({
           sessionId: selectedSessionId,
           liveSession: selectedSession,
+          cachedActions: cachedActionsWhileAway,
           fallbackRow: selectedChatRow,
           fallbackProvider: lockSessionProvider ?? null,
           laneId: chatScopeLaneId,
           computerAway: true,
         })),
-    [chatActionsAway, chatScopeLaneId, launchAwaitingSession, lockSessionProvider, selectedChatRow, selectedSession, selectedSessionId],
+    [cachedActionsWhileAway, chatActionsAway, chatScopeLaneId, launchAwaitingSession, lockSessionProvider, selectedChatRow, selectedSession, selectedSessionId],
   );
   const effectiveRenderedSession = useMemo(
     () => (renderedSessionId === selectedSessionId
@@ -7954,7 +8011,8 @@ function AgentChatPaneContent({
             laneId: chatScopeLaneId,
             computerAway: true,
           })),
-    [chatActionsAway, chatScopeLaneId, effectiveSelectedSession, lockSessionProvider, renderedSession, renderedSessionId, selectedSessionId],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [chatActionsAway, chatActionsRev, chatScopeLaneId, effectiveSelectedSession, lockSessionProvider, renderedSession, renderedSessionId, selectedSessionId],
   );
   // Lifecycle actions must follow the session currently rendered in the pane.
   // Resolve this after the machine pin so foreign chats never send a wake or
@@ -11520,7 +11578,8 @@ function AgentChatPaneContent({
     return true;
   }, []);
 
-  const refreshLockedSessionSummary = useCallback(async (options?: { force?: boolean }) => {
+  const lockedSummaryInFlightRef = useRef<{ sessionId: string; pinKey: string | null; forced: boolean; promise: Promise<AgentChatSessionSummary | null> } | null>(null);
+  const runLockedSessionSummaryRead = useCallback(async (options?: { force?: boolean }) => {
     if (!lockSessionId) {
       setSessions(keepEmptyArray);
       setArchivedSessions(keepEmptyArray);
@@ -11570,6 +11629,9 @@ function AgentChatPaneContent({
     if (summary) {
       resetLockedSummaryRetry();
       rememberLockedSessionSummary(summary);
+      if (!chatActionsAwayRef.current && !isAccountAnsweredPin(chatRuntimePinRef.current)) {
+        scheduleNeedsLiveVerifyRef.current = false;
+      }
     } else if (!keepHeld) {
       lastLockedSessionSummaryById.delete(lockSessionId);
       // Its machine says, past the confirm window, that the chat is gone: a
@@ -11606,6 +11668,19 @@ function AgentChatPaneContent({
     setSelectedSessionId(lockSessionId);
     return summary;
   }, [initialSessionSummary, lockSessionId, resetLockedSummaryRetry, scheduleLockedSummaryRetry, setSelectedSessionId]);
+  const refreshLockedSessionSummary = useCallback((options?: { force?: boolean }) => {
+    if (!lockSessionId || launchAwaitingSessionRef.current) return runLockedSessionSummaryRead(options);
+    const pinKey = chatRuntimePinRef.current?.key ?? null;
+    const inFlight = lockedSummaryInFlightRef.current;
+    if (inFlight?.sessionId === lockSessionId && inFlight.pinKey === pinKey && (!options?.force || inFlight.forced)) {
+      return inFlight.promise;
+    }
+    const promise = runLockedSessionSummaryRead(options).finally(() => {
+      if (lockedSummaryInFlightRef.current?.promise === promise) lockedSummaryInFlightRef.current = null;
+    });
+    lockedSummaryInFlightRef.current = { sessionId: lockSessionId, pinKey, forced: Boolean(options?.force), promise };
+    return promise;
+  }, [lockSessionId, runLockedSessionSummaryRead]);
   const refreshLockedSessionSummaryRef = useRef(refreshLockedSessionSummary);
   refreshLockedSessionSummaryRef.current = refreshLockedSessionSummary;
   // Set during render, so a read in flight across a chat switch is already
@@ -11856,6 +11931,7 @@ function AgentChatPaneContent({
         writeComputerUseSnapshotCache(pinKey, sessionId, snapshot, readSequence);
         // A read that a newer one replaced writes nothing: its data is older.
         if (selectedSessionIdRef.current === sessionId && computerUseSnapshotInFlightRef.current?.promise === request) {
+          setProofSnapshotFreshKey(`${sessionId}|${pinKey ?? ""}|${chatConnectionMarkRef.current ?? ""}`);
           setComputerUseSnapshot((current) => (
             current && current.pinKey === pinKey && isStructurallyEqual(current.snapshot, snapshot)
               ? current
@@ -11894,6 +11970,8 @@ function AgentChatPaneContent({
   useOnAccountOwnedDrop(chatRuntimePinKey, () => {
     computerUseSnapshotInFlightRef.current = null;
     lastComputerUseSnapshotRef.current = null;
+    scheduleNeedsLiveVerifyRef.current = true;
+    setProofSnapshotFreshKey(null);
     setComputerUseSnapshot(null);
   });
 
@@ -14200,14 +14278,15 @@ function AgentChatPaneContent({
         : null;
   // A new connection to the chat's computer (an ADE Cloud computer's new brain
   // after a wake, or a reconnect) OR an away-to-awake transition triggers ONE
-  // coalesced refresh of history, summary, and proof so Chat Actions updates to
-  // live state without firing duplicate reads.
+  // coalesced refresh once the target is usable, deduplicated by connection mark.
   const lastChatLiveStateRef = useRef({
     sessionId: readableSessionId,
     pinKey: chatRuntimePinKey,
     mark: chatConnectionMark,
     away: chatActionsAway,
   });
+  const pendingReconnectRefreshRef = useRef(false);
+  const lastRefreshedConnKeyRef = useRef<string | null>(null);
   useEffect(() => {
     const previous = lastChatLiveStateRef.current;
     lastChatLiveStateRef.current = {
@@ -14222,13 +14301,26 @@ function AgentChatPaneContent({
     const wokeToLive = previous.sessionId === readableSessionId
       && previous.away
       && !chatActionsAway;
-    if (!reconnected && !wokeToLive) return;
-    if (!isTileVisible || !readableSessionId) return;
-    // A read that fails stays due, so the open effect reads on its next run.
-    if (reconnected) historyReadDueRef.current = true;
+    if (previous.sessionId !== readableSessionId || previous.pinKey !== chatRuntimePinKey) {
+      pendingReconnectRefreshRef.current = false;
+    }
+    if (reconnected) {
+      historyReadDueRef.current = true;
+      pendingReconnectRefreshRef.current = true;
+    }
+    if (!isTileVisible || !readableSessionId || chatActionsAway) return;
+    if (!reconnected && !wokeToLive && !pendingReconnectRefreshRef.current) return;
+    const connKey = chatConnectionMark ? `${readableSessionId}|${chatRuntimePinKey ?? ""}|${chatConnectionMark}` : null;
+    if (connKey && lastRefreshedConnKeyRef.current === connKey) {
+      pendingReconnectRefreshRef.current = false;
+      return;
+    }
+    const hadReconnect = reconnected || pendingReconnectRefreshRef.current;
+    pendingReconnectRefreshRef.current = false;
+    if (connKey) lastRefreshedConnKeyRef.current = connKey;
     let cancelled = false;
     void loadHistory(readableSessionId, { force: true, skipIfInFlight: true }).then((read) => {
-      if (reconnected && read && !cancelled) historyReadDueRef.current = false;
+      if (hadReconnect && read && !cancelled) historyReadDueRef.current = false;
     });
     void refreshLockedSessionSummary({ force: true }).catch(() => undefined);
     void refreshComputerUseSnapshot(readableSessionId, { force: true, keepOnError: true });
@@ -27017,8 +27109,10 @@ function AgentChatPaneContent({
   const shellIdsRef = useRef<ReadonlySet<string>>(new Set());
   const shellsAway = Boolean(shellsComputerAway) || chatActionsAway;
   const savedAttachedShells = useMemo(
-    () => savedAttachedShellsForChat(chatMachineEntry?.sessions ?? chatMachineSessions, selectedSessionId, shellsAway),
-    [chatMachineEntry?.sessions, chatMachineSessions, selectedSessionId, shellsAway],
+    () => (shellsAway
+      ? (chatMachineEntry ? savedAttachedShellsForChat(chatMachineEntry.sessions, selectedSessionId, true) : awayBoundShells)
+      : EMPTY_SAVED_SHELLS),
+    [awayBoundShells, chatMachineEntry, selectedSessionId, shellsAway],
   );
   useEffect(() => {
     const sessionId = selectedSessionId?.trim();
@@ -27619,22 +27713,28 @@ function AgentChatPaneContent({
       events={selectedEvents}
       taskList={selectedTaskList}
       scheduleItems={selectedScheduleItems}
+      readOnlyScheduleIds={readOnlyScheduleIds}
       backgroundItems={selectedBackgroundItems}
       schedulesPaused={effectiveSelectedSession?.scheduledWorkPaused === true}
       onToggleSchedulesPaused={selectedSessionId ? () => {
         const paused = effectiveSelectedSession?.scheduledWorkPaused !== true;
-        void runActionOnChatComputer("schedule", async ({ livePin, woke }) => {
+        const needsLiveCheck = scheduleNeedsLiveVerifyRef.current;
+        void runActionOnChatComputer("schedule", async ({ livePin, woke, isCurrent }) => {
           const pin = chatApiPin(livePin, isBoundScopePaneRef.current);
-          if (woke) {
-            const live = await withChatPin(pin, (chatPin) => agentChatApiRef.current.getSummary({ sessionId: selectedSessionId }, chatPin)).catch(() => null);
-            if (!live || (live.scheduledWorkPaused === true) === paused || !(live.scheduledWork?.length)) {
+          if (woke || needsLiveCheck) {
+            const live = await withChatPin(pin, (chatPin) => (isBoundScopePaneRef.current ? agentChatApiRef.current : window.ade?.agentChat)?.getSummary({ sessionId: selectedSessionId }, chatPin) ?? Promise.resolve(null)).catch(() => null);
+            if (!isCurrent()) return;
+            if (!live || (live.scheduledWorkPaused === true) === paused || !live.scheduledWork?.length) {
               if (live) patchSessionSummary(selectedSessionId, { scheduledWork: live.scheduledWork, scheduledWorkPaused: live.scheduledWorkPaused, nextWakeAt: live.nextWakeAt });
               scheduleSessionsRefresh();
               setError(CHANGED_WHILE_ASLEEP_MESSAGE);
               return;
             }
+            scheduleNeedsLiveVerifyRef.current = false;
           }
+          if (!isCurrent()) return;
           const result = await withChatPin(pin, (chatPin) => agentChatApiRef.current.setScheduledWorkPaused({ sessionId: selectedSessionId, paused }, chatPin));
+          if (!isCurrent()) return;
           patchSessionSummary(selectedSessionId, { scheduledWorkPaused: result.paused, nextWakeAt: result.nextWakeAt });
           scheduleSessionsRefresh();
         }, { itemId: "toggle-pause", onError: setError }).catch((pauseError) => {
@@ -27642,11 +27742,14 @@ function AgentChatPaneContent({
         });
       } : undefined}
       onCancelScheduledWork={selectedSessionId ? (schedule) => {
-        void runActionOnChatComputer("schedule", async ({ livePin, woke }) => {
+        if (readOnlyScheduleIds?.has(schedule.id)) return;
+        const needsLiveCheck = scheduleNeedsLiveVerifyRef.current;
+        void runActionOnChatComputer("schedule", async ({ livePin, woke, isCurrent }) => {
           const pin = chatApiPin(livePin, isBoundScopePaneRef.current);
           let baseSchedules = effectiveSelectedSession?.scheduledWork ?? [];
-          if (woke) {
-            const live = await withChatPin(pin, (chatPin) => agentChatApiRef.current.getSummary({ sessionId: selectedSessionId }, chatPin)).catch(() => null);
+          if (woke || needsLiveCheck) {
+            const live = await withChatPin(pin, (chatPin) => (isBoundScopePaneRef.current ? agentChatApiRef.current : window.ade?.agentChat)?.getSummary({ sessionId: selectedSessionId }, chatPin) ?? Promise.resolve(null)).catch(() => null);
+            if (!isCurrent()) return;
             const liveSchedules = live?.scheduledWork ?? [];
             if (!live || !liveScheduleMatchesCached(liveSchedules.find((item) => item.id === schedule.id), schedule)) {
               if (live) patchSessionSummary(selectedSessionId, { scheduledWork: liveSchedules, scheduledWorkPaused: live.scheduledWorkPaused, nextWakeAt: live.nextWakeAt });
@@ -27654,9 +27757,12 @@ function AgentChatPaneContent({
               setError(CHANGED_WHILE_ASLEEP_MESSAGE);
               return;
             }
+            scheduleNeedsLiveVerifyRef.current = false;
             baseSchedules = liveSchedules;
           }
+          if (!isCurrent()) return;
           const result = await withChatPin(pin, (chatPin) => agentChatApiRef.current.cancelScheduledWork({ sessionId: selectedSessionId, scheduleId: schedule.id }, chatPin));
+          if (!isCurrent()) return;
           patchSessionSummary(selectedSessionId, {
             scheduledWork: result.providerCancellationConfirmed || result.schedule.status === "cancelled"
               ? baseSchedules.filter((item) => item.id !== schedule.id)
@@ -27747,6 +27853,7 @@ function AgentChatPaneContent({
         locked: selectedGoalControls.betweenTurns && turnActive,
         controlsLocked: selectedGoalControls.betweenTurns && !selectedGoalControls.controlsDuringTurn && turnActive,
         pending: selectedGoalPending,
+        readOnlyCached: Boolean(chatActionsAway && cachedActionsWhileAway?.goalTruncated),
         onSet: (objective) => { void runGoalAction(selectedSessionId, "set", objective); },
         onEdit: (objective) => { void runGoalAction(selectedSessionId, "edit", objective); },
         onPause: () => { void runGoalAction(selectedSessionId, "pause"); },
@@ -27767,6 +27874,7 @@ function AgentChatPaneContent({
           events={selectedEventsForDisplay}
           onRefresh={() => refreshComputerUseSnapshot(selectedSessionId, { force: true })}
           allowLocalArtifactProtocol={!isRemoteChat}
+          requireLiveVerification={proofRequiresLiveVerification}
           focus={proofFocus}
           onClearFocus={clearProofFocus}
         />
@@ -30120,11 +30228,19 @@ function AgentChatPaneContent({
       home={chatScope?.kind === "bot" ? chatScope.home ?? null : undefined}
       cloudMachine={chatScope?.kind === "bot" ? chatScope.cloudMachine ?? null : undefined}
       scoutRests={chatScope?.kind === "bot" ? scopeComputerResting : undefined}
+      onlineOverride={chatTargetOnline}
     >
     <ChatMachineWakeProvider>
     <ChatActionsAvailabilityProvider availabilityRef={actionsAvailabilityRef}>
     <ChatWorkspacePathProvider value={chatWorkspacePaths}>
     <>
+      {shellsAway && !chatMachineEntry && chatEffectiveBinding && selectedSessionId ? (
+        <AwayBoundShellsBridge
+          binding={chatEffectiveBinding}
+          sessionId={selectedSessionId}
+          onShells={setAwayBoundShells}
+        />
+      ) : null}
       <ComposerDraftPresencePublisher
         draftStore={draftStore}
         sessionId={selectedSessionId}

@@ -33,6 +33,8 @@ export type GoalCardProps = {
   controlsLocked?: boolean;
   /** A change is on its way to the chat's machine. */
   pending?: boolean;
+  /** True when only a shortened cached objective is loaded while away; row stays read-only until awake. */
+  readOnlyCached?: boolean;
   onSet?: (objective: string) => void;
   onEdit?: (objective: string) => void;
   onPause?: () => void;
@@ -264,6 +266,7 @@ export function GoalCard({
   locked = false,
   controlsLocked = locked,
   pending = false,
+  readOnlyCached = false,
   onSet,
   onEdit,
   onPause,
@@ -273,7 +276,12 @@ export function GoalCard({
 }: GoalCardProps) {
   const availability = useChatActionsAvailabilityContext();
   const waking = availability.isRowWaking("goal");
-  const blockedReason = availability.blockedReason;
+  const blockedReason = availability.blockedReason ?? (readOnlyCached ? "Read-only" : null);
+  const blockedTitle = availability.blockedReason
+    ? (availability.blockedTitle ?? availability.blockedReason)
+    : readOnlyCached
+      ? "Goal text is shortened while offline. Wake the computer to edit."
+      : null;
   const objective = goal?.objective.trim() ?? "";
   const [editing, setEditing] = useState(false);
   // A turn starting or a change in flight closes the editor without saving.
@@ -288,7 +296,7 @@ export function GoalCard({
   const busy = locked || pending || waking || Boolean(blockedReason);
   const controlsBusy = controlsLocked || pending || waking || Boolean(blockedReason);
   const lockedTitle = blockedReason
-    ? (availability.blockedTitle ?? blockedReason)
+    ? (blockedTitle ?? blockedReason)
     : `${providerLabel} takes goal changes between turns`;
   const titleFor = (label: string) => (blockedReason || locked ? lockedTitle : label);
   const controlTitleFor = (label: string) => (blockedReason || controlsLocked ? lockedTitle : label);
@@ -352,7 +360,7 @@ export function GoalCard({
           {waking ? (availability.isMac ? "starting" : "waking") : pending ? "updating" : tag.label}
         </span>
         {blockedReason ? (
-          <span className="ml-auto truncate font-sans text-[10px] text-fg/40" title={availability.blockedTitle ?? blockedReason}>
+          <span className="ml-auto truncate font-sans text-[10px] text-fg/40" title={blockedTitle ?? blockedReason}>
             {blockedReason}
           </span>
         ) : !editing ? (
