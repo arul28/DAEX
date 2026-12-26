@@ -34,16 +34,6 @@ jobs:
       actions: write
     steps:
       - uses: actions/checkout@v7
-        with:
-          # The CLI imports desktop code, including renderer helpers. The
-          # native archive also reads desktop assets and Cloud Mac scripts.
-          sparse-checkout: |
-            apps/ade-cli
-            apps/account-directory
-            apps/desktop
-            infra/ade-cloud-mac/drive
-            packages
-            scripts
       - uses: actions/setup-node@v7
         with:
           node-version: 24
