@@ -1072,16 +1072,18 @@ export function cloudAlwaysAllowRulesEqual(
 
 /**
  * True if `next` grants or widens any always-allow rule compared to `previous`
- * (adds any rule id not already present in `previous`). Removing rules is
+ * (adds any rule id not already present in `previous`, or makes one newer, so it
+ * would beat the person's "no"). Removing rules is
  * tightening and returns false.
  */
 export function cloudAlwaysAllowIsWidened(
   previous: readonly CloudAgentAlwaysAllowRule[] | null | undefined,
   next: readonly CloudAgentAlwaysAllowRule[] | null | undefined,
 ): boolean {
-  const prevIds = new Set(normalizeCloudAlwaysAllowRules(previous).map((rule) => rule.id));
+  const savedAt = new Map(normalizeCloudAlwaysAllowRules(previous).map((rule) => [rule.id, rule.createdAt]));
   for (const rule of normalizeCloudAlwaysAllowRules(next)) {
-    if (!prevIds.has(rule.id)) return true;
+    const before = savedAt.get(rule.id);
+    if (before === undefined || rule.createdAt > before) return true;
   }
   return false;
 }

@@ -2234,7 +2234,8 @@ const CHAT_CLOUD_HELP = `    $ daex chat create --machine cloud --size medium --
                                                     --size; only where daex cloud status offers a Mac). With no
                                                     --os it is Linux. An agent's first start asks you once if
                                                     agents can use ${BRAND.CLOUD_NAME}, with its --why "<reason>";
-                                                    a Mac asks each time. Started from a chat, it
+                                                    a Mac asks each time, unless you always allow it.
+                                                    Started from a chat, it
                                                     reports back to that chat. --no-wait answers once it
                                                     started, not once its agent runs. Ctrl-C stops only the waiting; the
                                                     same --launch-id <id> again follows it or goes on from a
@@ -8657,12 +8658,12 @@ const SECRETS_VALUE_FLAGS: ReadonlySet<string> = new Set([
 const CHAT_VALUE_FLAGS: ReadonlySet<string> = new Set([
   "--text", "--prompt", "--note", "--message",
   "--prompt-file", "--text-file",
-  "--question", "--objective", "--goal", "--set", "--title", "--reason", "--steer",
+  "--question", "--objective", "--goal", "--set", "--title", "--reason", "--why", "--steer",
   "--answer", "--option", "--response",
   "--workflow", "--branch", "--run-id", "--sha",
 ]);
 const LANES_VALUE_FLAGS: ReadonlySet<string> = new Set([
-  "--name", "--description", "--desc", "--branch-name", "--linear-issue-json", "--reason",
+  "--name", "--description", "--desc", "--branch-name", "--linear-issue-json", "--reason", "--why",
 ]);
 const INTEGRATIONS_VALUE_FLAGS: ReadonlySet<string> = new Set([
   "--provider", "--reason", "--why", "--message", "--session", "--session-id", "--timeout",
@@ -29831,6 +29832,7 @@ const VALUE_CARRIER_FLAGS: ValueCarrierFlags = new Set([
   "--query",
   "--question",
   "--reason",
+  "--why",
   "--reasoning",
   "--recovery-action",
   "--recent-limit",

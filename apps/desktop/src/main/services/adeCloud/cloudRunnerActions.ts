@@ -471,7 +471,8 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       chatSessionId,
     );
     const summary = summarizeRunner(ready.box, ready.all);
-    const tooSmall = runnerTooSmall(summary, requestedSize);
+    // A size the person picked on the card stands for the one asked for.
+    const tooSmall = runnerTooSmall(summary, yes.size ? null : requestedSize);
     if (tooSmall) throw new AdeExpectedError(tooSmall, "user");
     logger.info?.("cloud.runner_launch_ready", { launchId: recordNow.launchId, instanceId: ready.box.instanceId, machineKey: ready.box.machineKey, created });
     return { ...summary, created, woke: false };

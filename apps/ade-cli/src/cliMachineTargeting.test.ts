@@ -1392,6 +1392,7 @@ describe("daex new chat --machine cloud", () => {
 
   it.each([
     ["new chat", ["new", "chat", "--mode", "chat", "--size", "medium"], { sizeId: "medium" }],
+    ["new chat, with a reason that starts with dashes", ["new", "chat", "--size", "medium", "--why", "--os mac can't run the tests"], { sizeId: "medium" }],
     ["new chat, on a Mac", ["new", "chat", "--os", "mac"], { os: "mac" }],
     ["chat create", ["chat", "create", "--size", "medium"], { sizeId: "medium" }],
     ["new chat, by kind and memory", ["new", "chat", "--type", "container", "--memory", "16"], { sizeId: "standard-16gb" }],

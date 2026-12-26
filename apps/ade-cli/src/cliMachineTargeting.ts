@@ -533,7 +533,13 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
     // The launch is the brain's: answer once it started, for several at once.
     if ((flag === "--no-wait" || flag === "--async") && inline == null && startsCloudLane) { cloudNoWait = true; continue; }
     // Shown on the card, when the person is asked if agents can use DAEX Cloud.
-    if (flag === "--why" && startsCloudLane) { cloudWhy = takeValue(); continue; }
+    // Free text: it may start with dashes.
+    if (flag === "--why" && startsCloudLane) {
+      cloudWhy = (inline ?? command[index + 1])?.trim() || null;
+      if (inline == null) index += 1;
+      if (!cloudWhy) throw new CliUsageError("--why requires a value.");
+      continue;
+    }
     if (flag === "--code" && workCopyVerb) {
       const value = takeValue();
       const sync = workCopySyncFromCode(value);

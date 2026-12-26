@@ -47,6 +47,8 @@ export type CloudUseQuestionDetails = {
   askerChatId: string;
   /** Which start it is for, so "Only this time" covers that one alone, also after a restart. */
   startKey?: string | null;
+  /** Which account it is for (a mark, not its id): an answer under another one is refused. */
+  account?: string | null;
   /** The helper's name, when the card shows in another chat than its own. */
   askerName?: string | null;
   /** The agent's own reason, in its words. */
@@ -110,6 +112,7 @@ function readAgentUse(raw: unknown): CloudUseQuestionDetails | null {
   return {
     askerChatId,
     startKey: line(entry.startKey, 1_000),
+    account: line(entry.account, 64),
     askerName: line(entry.askerName, 120),
     why: line(entry.why, 200),
     task: line(entry.task, 120),

@@ -34486,7 +34486,7 @@ export function createAgentChatService(args: {
           managed.readQueuedSteers.set(steerId, text);
           if (managed.readQueuedSteers.size > 50) managed.readQueuedSteers.delete(managed.readQueuedSteers.keys().next().value!);
         }
-        if (deliveryState === "queued" ? read !== text : read === undefined) notePersonMessage(managed, text);
+        if (deliveryState === "queued" ? read !== text : read === undefined) notePersonMessage(managed, text, isNewWritingOfPerson(storedEvent.metadata));
       }
     }
     const storedEnvelope: AgentChatEventEnvelope = {
@@ -115884,11 +115884,12 @@ ${schedule.prompt}`
   };
 
   /** The person wrote in a chat: it may answer an open device card. Never in the way of the message itself. */
-  const notePersonMessage = (managed: ManagedChatSession, text: string): void => {
+  /** `newWriting`: not a board move, nor the same words sent again. */
+  const notePersonMessage = (managed: ManagedChatSession, text: string, newWriting: boolean): void => {
     const host = devicePickHost;
     const sessionId = managed.session.id;
     if (!text?.trim()) return;
-    cloudUseHost?.onPersonMessage(sessionId, text);
+    if (newWriting) cloudUseHost?.onPersonMessage(sessionId, text);
     if (!host) return;
     queueMicrotask(() => {
       try {

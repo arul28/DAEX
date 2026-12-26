@@ -128,7 +128,7 @@ import type { createCloudMachines } from "./cloudMachines";
 import { CLOUD_PHONE_MODELS, cloudPhoneDeviceOf, isCloudPhoneProviderChoice, type CloudPhoneDevice, type CloudPhoneProviderChoiceAnswer, CLOUD_PHONE_IDLE_MINUTES } from "../../../shared/cloudPhone";
 import { refuseStaleAlwaysAllow, type CloudAlwaysAllowChange, type CloudAlwaysAllowStore } from "./cloudAlwaysAllow";
 import type { CloudUseHost } from "../chat/agentChatService";
-import { CLOUD_USE_NO_MESSAGE, cloudUseQuestionOf, type CloudUseChats } from "./cloudUseQuestion";
+import { CLOUD_USE_NO_MESSAGE, cloudUseAccountMark, cloudUseQuestionOf, type CloudUseChats } from "./cloudUseQuestion";
 import type { CloudExternalApprovalRequester } from "./cloudExternalApprovalBroker";
 import {
   isCloudExternalApprovalChoice,
@@ -603,7 +603,9 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
   ): Promise<CloudSizeId | null> => {
     const { chatSessionId, approvals, caller } = asker;
     const laneStart = card.laneStart!;
-    const question = cloudUse();
+    const scope = deps.accountScope?.() ?? "";
+    const sameAccount = () => (deps.accountScope?.() ?? "") === scope;
+    const question = cloudUseQuestionOf(scope);
     const task = laneStart.task?.trim() || null;
     const key = cloudUseKeyOf(card);
     const pass = question.takePass(chatSessionId, key);
@@ -637,6 +639,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
           agentUse: {
             askerChatId: chatSessionId,
             startKey: key,
+            account: cloudUseAccountMark(scope),
             ...(root !== chatSessionId ? { askerName: caller.label } : {}),
             why: laneStart.why?.trim() || null,
             task,
@@ -678,7 +681,11 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         key,
         chats: approvals.cloudUse ?? NO_CLOUD_USE_CHATS,
         current: saved,
-        read: () => deps.alwaysAllow.read(),
+        read: async () => {
+          if (!sameAccount()) throw new Error("another account is signed in");
+          return await deps.alwaysAllow.read();
+        },
+        sameAccount,
         save: async (answer) => {
           const kept = await saveCloudUse(answer);
           if (!kept) notice(`${BRAND.NAME} couldn't save your answer to your account, so it counts for this start only. You can set it in Settings › ${BRAND.CLOUD_NAME}.`);
@@ -865,7 +872,8 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       // Where the person said this kind of device work runs is their own, narrower answer.
       const picked = work != null && picks?.resolve({ kind: work.kind, chatSessionId, laneId: null })?.place === work.place;
       const askedSince = oneQuestion != null
-        && useQuestion.askedForCloudSince(await (oneQuestion.approvals.cloudUse ?? NO_CLOUD_USE_CHATS).rootOf(oneQuestion.chatSessionId), refusedAt);
+        && (useQuestion.answeredSince(oneQuestion.chatSessionId, cloudUseKeyOf(card), refusedAt)
+          || useQuestion.askedForCloudSince(await (oneQuestion.approvals.cloudUse ?? NO_CLOUD_USE_CHATS).rootOf(oneQuestion.chatSessionId), refusedAt));
       if (!picked && !askedSince) throw new CloudDeclined(`${card.title}: declined. ${CLOUD_USE_NO_MESSAGE}`, { saidNo: true });
     }
     if (work && picks) {
@@ -2096,7 +2104,11 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         if (approval.by !== "person" && cloudAlwaysAllowIsWidened(current.alwaysAllow, rules)) {
           throw new CloudDeclined(`Only your own click in ${BRAND.NAME} can save an always-allow rule. Choose it on a cloud lane approval card, or manage saved rules in Settings › ${BRAND.CLOUD_NAME}.`);
         }
-        if (approval.by !== "person" && cloudAgentUseAnswerOf({ ...current, ...refusal, alwaysAllow: rules }) !== cloudAgentUseAnswerOf(current)) {
+        // The time itself too: an earlier one would bring back a Linux rule from before the no.
+        const refusedAt = normalizeCloudLinuxRefusedAt(current.linuxRefusedAt);
+        const answerChanged = (refusal.linuxRefusedAt !== undefined && refusal.linuxRefusedAt !== refusedAt)
+          || cloudAgentUseAnswerOf({ ...current, ...refusal, alwaysAllow: rules }) !== cloudAgentUseAnswerOf(current);
+        if (approval.by !== "person" && answerChanged) {
           throw new CloudDeclined(`Whether agents can use ${BRAND.CLOUD_NAME} is the person's own answer. They change it in Settings › ${BRAND.CLOUD_NAME}.`);
         }
         return { alwaysAllow: rules, ...refusal };

@@ -11,6 +11,7 @@
  *
  * Process-level state: every project's `cloud` actions in one brain share it.
  */
+import { createHash } from "node:crypto";
 import { APPLE_PLAN_REPLACED } from "../../../shared/applePlan";
 import { cloudAgentUseAnswerOf, normalizeCloudLinuxRefusedAt, type CloudAlwaysAllow } from "../../../shared/adeCloud";
 import { BRAND } from "../../../shared/brand";
@@ -21,6 +22,7 @@ import {
   readCloudLaneApprovalCard,
 } from "../../../shared/cloudLaneApprovalCard";
 import type { PendingInputRequest } from "../../../shared/types/chat";
+import { AdeExpectedError } from "../../../shared/expectedError";
 import { getErrorMessage } from "../shared/utils";
 import type { CloudLogger } from "./cloudProvider";
 
@@ -81,7 +83,7 @@ type Open = {
 };
 type Account = {
   open: Map<string, Open>;
-  passes: Map<string, Array<{ key: string; size: string | null; until: number }>>;
+  passes: Map<string, Array<{ key: string; size: string | null; at: number; until: number }>>;
   /** Conversations whose person closed the card, until when. */
   closed: Map<string, number>;
   /** When the person last wrote about the cloud in a conversation. */
@@ -119,13 +121,16 @@ const NOT_THIS_ONE_MESSAGE =
 const yesMessage = (once: boolean): string =>
   `The person said yes to ${BRAND.CLOUD_NAME}${once ? ", for this one time" : ": agents can use it when they need it"}. Your earlier start did not run. Run its command again if it still helps.`;
 
+/** Which account a card is for, without its id: chats are read by more than their owner. */
+export const cloudUseAccountMark = (scope: string): string => createHash("sha256").update(scope).digest("hex").slice(0, 16);
+
 /** The question for one account. `scope`: the account's id. */
 export function cloudUseQuestionOf(scope: string, now: () => number = Date.now) {
   const account = accountOf(scope);
 
   const addPass = (chatSessionId: string, key: string, size: string | null): void => {
     const kept = (account.passes.get(chatSessionId) ?? []).filter((pass) => pass.until > now() && pass.key !== key);
-    remember(account.passes, chatSessionId, [...kept, { key, size, until: now() + PASS_MS }]);
+    remember(account.passes, chatSessionId, [...kept, { key, size, at: now(), until: now() + PASS_MS }]);
   };
 
   /** Uses up the late answer for this very start (same task, same size), with the size the person picked for it. */
@@ -137,6 +142,10 @@ export function cloudUseQuestionOf(scope: string, now: () => number = Date.now) 
     else account.passes.delete(chatSessionId);
     return pass ? { size: pass.size } : null;
   };
+
+  /** The person answered this very start after `since` (their "no"), and it hasn't run yet. */
+  const answeredSince = (chatSessionId: string, key: string, since: number): boolean =>
+    (account.passes.get(chatSessionId) ?? []).some((pass) => pass.key === key && pass.at > since && pass.until > now());
 
   const tell = async (chats: CloudUseChats, chatSessionId: string, answer: Answer, logger: CloudLogger, covered = true): Promise<void> => {
     try {
@@ -207,6 +216,8 @@ export function cloudUseQuestionOf(scope: string, now: () => number = Date.now) 
     post: (card: { root: string; signal: AbortSignal }) => Promise<CloudUseCardResponse>;
     /** The size on the card: the answer's size counts only when it is another one. */
     size: string | null;
+    /** False once another account is signed in: an answer to this one's card then counts for nobody. */
+    sameAccount: () => boolean;
     logger: CloudLogger;
   }): Promise<CloudUseOutcome> => {
     const { chatSessionId, key, chats, logger } = input;
@@ -246,6 +257,7 @@ export function cloudUseQuestionOf(scope: string, now: () => number = Date.now) 
         if (elsewhere) return { answer: elsewhere, size: null };
         // DAEX is stopping: the card stays open, and its answer is saved after the restart.
         if (response.decision === "none") throw new Error("the chat closed before the card was answered");
+        if (!input.sameAccount()) return { answer: "closed", size: null };
         const settled = readAnswer(response, input.size);
         if (settled.answer === "yes" || settled.answer === "no") {
           const saved = await input.save(settled.answer);
@@ -310,6 +322,10 @@ export function cloudUseQuestionOf(scope: string, now: () => number = Date.now) 
   }): Promise<void> => {
     const use = readCloudLaneApprovalCard(input.request)?.agentUse;
     if (!use) return;
+    if (use.account && use.account !== cloudUseAccountMark(scope)) {
+      if (!input.answers) return;
+      throw new AdeExpectedError(`This question is from another ${BRAND.NAME} account. Sign in to that one to answer it, or close it.`, "user");
+    }
     const settled = readAnswer(
       { decision: input.answers ? "accept" : "cancel", answers: input.answers ?? {}, byPerson: input.byPerson },
       use.size ?? null,
@@ -334,7 +350,7 @@ export function cloudUseQuestionOf(scope: string, now: () => number = Date.now) 
   /** The person asked for the cloud in this conversation after their no. */
   const askedForCloudSince = (root: string, refusedAt: number): boolean => (account.mentioned.get(root) ?? 0) > refusedAt;
 
-  return { ask, takePass, noteAccount, answerAfterRestart, onPersonMessage, askedForCloudSince };
+  return { ask, takePass, answeredSince, noteAccount, answerAfterRestart, onPersonMessage, askedForCloudSince };
 }
 
 /**

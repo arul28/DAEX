@@ -198,7 +198,6 @@ export function createCloudAlwaysAllowStore(deps: {
       const current = await read();
       const next = changed(current, build(current));
       if (!next) return current;
-      const savedHere = keepHere(next);
       const vault = deps.vault();
       const saved = vault
         ? await vault.set(withRules((await readVault()).value, next)).catch((error: unknown) => {
@@ -206,7 +205,8 @@ export function createCloudAlwaysAllowStore(deps: {
           return false;
         })
         : false;
-      if (!saved && !savedHere) throw new Error(`${BRAND.NAME} couldn't save that to your account or this computer. Try again.`);
+      // Signed in, only the account counts: a copy here alone would be lost at the next read of the account.
+      if ((!saved && api) || (!keepHere(next) && !saved)) throw new Error(`${BRAND.NAME} couldn't save that to your ${api ? `${BRAND.NAME} account` : "account or this computer"}. Try again.`);
       return next;
     },
   };

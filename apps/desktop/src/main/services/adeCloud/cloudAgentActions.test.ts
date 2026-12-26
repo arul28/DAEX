@@ -770,6 +770,7 @@ describe("ADE Cloud agent actions: approvals", () => {
 
       // Tightening (removing an existing rule) is allowed, and person callers can save.
       const tighten = setup({ level: "full-auto", alwaysAllow: [allMac] });
+      await expect(tighten.actions.set_limits!({ alwaysAllow: [{ ...allMac, createdAt: allMac.createdAt + 1 }], approval: agent } as never)).rejects.toMatchObject({ code: "cloud_declined" });
       await expect(tighten.actions.set_limits!({ alwaysAllow: [], approval: agent } as never)).resolves.toMatchObject({ alwaysAllow: [] });
     });
 
@@ -957,8 +958,8 @@ describe("ADE Cloud agent actions: approvals", () => {
       for (const approval of [{ by: "agent", chatSessionId: "chat_9" }, { by: "agent", chatSessionId: null, viaAdeMcp: true }]) {
         await expect(env.actions.lane_launch!({ ...laneLaunchArgs, approval } as never)).rejects.toMatchObject({ code: "cloud_declined" });
       }
-      // An agent can't take the no away.
-      await expect(env.actions.set_limits!({ alwaysAllow: [allMac], linuxRefusedAt: null, approval: agent } as never)).rejects.toMatchObject({ code: "cloud_declined" });
+      // An agent can't take the no away, nor make it older than a rule.
+      for (const linuxRefusedAt of [null, 1]) await expect(env.actions.set_limits!({ alwaysAllow: [allMac], linuxRefusedAt, approval: agent } as never)).rejects.toMatchObject({ code: "cloud_declined" });
       // Nor does Settings, when it still shows the list from before the no.
       await expect(env.actions.set_limits!({ alwaysAllow: [chatRule], linuxRefusedAt: null, base: { alwaysAllow: [chatRule, allMac], linuxRefusedAt: null }, approval: person } as never)).rejects.toMatchObject({ code: "limits_changed" });
       expect([env.cards.length, env.ran]).toEqual([1, ["always_allow"]]);
@@ -984,13 +985,12 @@ describe("ADE Cloud agent actions: approvals", () => {
       expect(env.ran).toEqual(["lane_launch", "lane_launch"]);
       env.open[2]!.answer("always_all", false);
       await startAndWait(env, "chat_2");
-      env.open[3]!.answer(null);
-      await vi.advanceTimersByTimeAsync(0);
+      env.open[3]!.answer(null); await vi.advanceTimersByTimeAsync(0);
       expect(await startAndWait(env, "chat_2")).toContain("without an answer");
-      expect(env.getRules()).toEqual([]);
-      expect(env.getRefusedAt()).toBeNull();
-      expect(env.ran).toEqual(["lane_launch", "lane_launch"]);
-      expect(env.cards).toHaveLength(4);
+      // A yes to this account's card is no yes for the account signed in since.
+      await startAndWait(env, "chat_3");
+      env.deps.accountScope = () => "another account"; env.open[4]!.answer("always_all"); await vi.advanceTimersByTimeAsync(0);
+      expect([env.getRules(), env.getRefusedAt(), env.ran, env.cards.length]).toEqual([[], null, ["lane_launch", "lane_launch"], 5]);
     });
   });
 
