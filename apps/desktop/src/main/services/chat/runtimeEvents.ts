@@ -245,6 +245,10 @@ export function buildCanonicalAgentChatRuntimeEvent(event: AgentChatEvent): Agen
   // `subagent_result` at all — nothing here can mint a second end event, rather
   // than minting one and then filtering it back out. `subagent.completed`
   // survives only as an inbound runtime shape and as a legacy transcript type.
+  //
+  // Progress has no mirror either: every reader takes `subagent_progress`, and
+  // the mirror was half of all rows a long workflow saved.
+  if (event.type === "subagent_progress") return null;
   const runtimeEvent = agentChatEventToRuntimeEvent(event);
   if (!runtimeEvent) return null;
   if (!runtimeEvent.type.startsWith("subagent.")) return null;

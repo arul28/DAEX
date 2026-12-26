@@ -31,6 +31,10 @@ import { symlinksSupported } from "../../../test/symlinks";
 import { collapseChatTranscriptEvents } from "../../../renderer/components/chat/chatTranscriptRows";
 import { transcriptEntriesFromEnvelopes } from "./chatTranscriptEntries";
 
+/** Gives a chat this history on disk, read by the real parser. */
+const givenHistory = (sessionId: string, events: AgentChatEventEnvelope[]): void =>
+  (installRealTranscriptParser(), writeTestTranscriptEnvelopes(sessionId, events));
+
 describe("createAgentChatService", () => {
   // --------------------------------------------------------------------------
   // emitAdeCard
@@ -196,7 +200,7 @@ describe("createAgentChatService", () => {
         displayText: "Pearl UI audit handoff",
       });
 
-      vi.mocked(parseAgentChatTranscript).mockReturnValue([envelope]);
+      givenHistory(session.id, [envelope]);
       const transcript = await service.getChatTranscript({ sessionId: session.id });
       expect(transcript.entries[0]).toMatchObject({
         role: "user",
@@ -212,7 +216,7 @@ describe("createAgentChatService", () => {
         provider: "codex",
         model: "gpt-5.4",
       });
-      vi.mocked(parseAgentChatTranscript).mockReturnValue([{
+      givenHistory(session.id, [{
         sessionId: session.id,
         timestamp: "2026-08-01T00:00:00.000Z",
         sequence: 1,
@@ -248,7 +252,7 @@ describe("createAgentChatService", () => {
     ])("reports a missing message ($omittedEventType, $at) as truncated: $truncated", async ({ omittedEventType, at, truncated }) => {
       const { service } = createService();
       const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
-      vi.mocked(parseAgentChatTranscript).mockReturnValue([
+      givenHistory(session.id, [
         { sessionId: session.id, timestamp: "2026-08-01T00:00:01.000Z", sequence: 1, event: { type: "user_message", text: "question" } },
         {
           sessionId: session.id,
@@ -281,7 +285,7 @@ describe("createAgentChatService", () => {
         model: "gpt-5.4",
       });
       const at = (second: number) => `2026-08-01T00:00:${String(second).padStart(2, "0")}.000Z`;
-      vi.mocked(parseAgentChatTranscript).mockReturnValue([
+      givenHistory(session.id, [
         { sessionId: session.id, timestamp: at(1), sequence: 1, event: { type: "user_message", text: "Do the work", turnId: "turn-1" } },
         { sessionId: session.id, timestamp: at(2), sequence: 2, event: { type: "text", text: "Starting.", turnId: "turn-1" } },
         { sessionId: session.id, timestamp: at(3), sequence: 3, event: { type: "error", message: "Provider quota exceeded", detail: "x".repeat(1_000), turnId: "turn-1" } },
@@ -384,8 +388,7 @@ describe("createAgentChatService", () => {
           },
         });
       }
-      fs.writeFileSync(path.join(tmpRoot, "transcripts", `${session.id}.chat.jsonl`), "ignored\n", "utf8");
-      vi.mocked(parseAgentChatTranscript).mockReturnValue(events);
+      givenHistory(session.id, events);
 
       const transcript = await service.getChatTranscript({
         sessionId: session.id,
@@ -450,8 +453,7 @@ describe("createAgentChatService", () => {
           },
         },
       ];
-      fs.writeFileSync(path.join(tmpRoot, "transcripts", `${session.id}.chat.jsonl`), "ignored\n", "utf8");
-      vi.mocked(parseAgentChatTranscript).mockReturnValue(events);
+      givenHistory(session.id, events);
 
       const transcript = await service.getChatTranscript({ sessionId: session.id });
 
@@ -484,8 +486,7 @@ describe("createAgentChatService", () => {
           },
         },
       ];
-      fs.writeFileSync(path.join(tmpRoot, "transcripts", `${session.id}.chat.jsonl`), "ignored\n", "utf8");
-      vi.mocked(parseAgentChatTranscript).mockReturnValue(events);
+      givenHistory(session.id, events);
 
       const transcript = await service.getChatTranscript({ sessionId: session.id });
 
@@ -2395,12 +2396,11 @@ describe("createAgentChatService", () => {
           : []);
       let beforeOffset = history.tailStartOffset!;
       while (beforeOffset > 0) {
-        const parseCallsBeforePage = vi.mocked(parseAgentChatTranscript).mock.calls.length;
+        vi.mocked(parseAgentChatTranscript).mockClear();
         const page = await service.getChatEventHistoryPage(session.id, { beforeOffset, maxBytes });
-        // Candidate ranking reuses both fixed-window cache entries. The only
-        // parse here is the page payload itself, rather than synchronously
-        // re-reading both candidates on every scroll-back request.
-        expect(parseAgentChatTranscript).toHaveBeenCalledTimes(parseCallsBeforePage + 1);
+        // Candidate ranking reuses both fixed-window cache entries, rather than
+        // synchronously re-reading both candidates on every scroll-back request.
+        expect(parseAgentChatTranscript).not.toHaveBeenCalled();
         expect(page.events.some((entry) =>
           entry.event.type === "text" && entry.event.text.startsWith("legacy-"),
         )).toBe(false);
