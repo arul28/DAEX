@@ -359,7 +359,7 @@ export const PLAN_REJECT_VALUE = "reject";
 
 /**
  * The one plan card, for Claude (ExitPlanMode), Codex (its plan item or plan
- * text) and Copilot (exit plan mode). Each provider reads the same answer:
+ * text), Copilot (exit plan mode) and Qwen (`exit_plan_mode`). Each provider reads the same answer:
  * accept with `plan_decision: approve`, or a decline / `reject`.
  */
 export function buildPlanApprovalRequest(input: PlanApprovalRequestInput): PendingInputRequest {

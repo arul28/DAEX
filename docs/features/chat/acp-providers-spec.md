@@ -168,6 +168,22 @@ quirks, cancel/close/usage behavior and the slash-command allowlist.
   (default marked in `_meta.qwenCode/reasoning.defaultEffort`); `default` is
   still accepted to clear. ACP model ids carry an auth-type suffix
   (`gpt-5.5(openai)`) that DAEX strips to match.
+- Plan mode (`ownPlanMode`, checked on 0.32.0): since 0.30.5 Qwen enters `plan`
+  by itself when the scope is unclear (tool `enter_plan_mode`, then
+  `current_mode_update`; in `yolo` only when the person asked). DAEX keeps the
+  person's own mode in the session and sets `acpAgentPlans` beside it, so every
+  client shows Plan and "Planning" until Qwen leaves. A client that sends that
+  "plan" back with another change does not change the person's mode; a mode the
+  person picks ends the planning. A runtime that reopens sets the person's mode
+  and then `plan`. `session/set_config_option` answers with the options and sends
+  no `current_mode_update`, so DAEX records the mode it set.
+- Leaving Plan: `exit_plan_mode` asks through `session/request_permission` with
+  the Markdown in `rawInput.plan`. DAEX shows the shared plan card, also in Full
+  access. Implement answers `restore_previous` (the mode before Plan), or
+  `proceed_once` (Ask) when the person put the chat in Plan, since Qwen's own
+  "previous" there is its broader `auto`; the chat then shows Ask. Keep planning
+  answers `cancel`: Qwen ends the turn and stays in Plan, so words typed on the
+  card go as the next message.
 - Usage: `usage_update { used, size }` is the context meter. Token totals come
   from Qwen's ledger `<runtime dir>/usage/token-usage-YYYY-MM.jsonl`: DAEX reads
   rows appended during the turn (size mark at start, bounded tail, both month

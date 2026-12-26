@@ -3699,6 +3699,8 @@ type PersistedChatState = {
   acpSessionId?: string;
   /** Abstract permission posture the ACP session was opened with. */
   acpPermissionMode?: AgentChatAcpPermissionMode;
+  /** Mirror of `ManagedChatSession.acpAgentPlans`. */
+  acpAgentPlans?: boolean;
   /** A Devin chat's own mode (`AgentChatDevinPermissionMode`). */
   devinPermissionMode?: AgentChatDevinPermissionMode;
   /** Last config-option snapshot the agent reported, for the settings page. */
@@ -7993,6 +7995,13 @@ type ManagedChatSession = {
    * persisted flag so the line stays once per chat across a runtime restart.
    */
   acpSupervisionNoticeShown?: boolean;
+  /**
+   * The ACP agent went into its Plan mode by itself (`AcpDialect.ownPlanMode`)
+   * and has not left it. The session keeps the person's own mode, which the
+   * agent goes back to; clients are shown Plan (`ACP_AGENT_PLANS_FIELDS`).
+   * Persisted, so a runtime that reopens goes back to planning.
+   */
+  acpAgentPlans?: boolean;
   /** True once this chat was told Claude Code refused Full access as root. In memory only. */
   claudeRootBypassNoticeShown?: boolean;
   /** `asked>applied` of the last mode Claude Code applied in place of the one asked for, once told. In memory only. */
@@ -13470,6 +13479,13 @@ function applyLegacyPermissionModeToNativeControls(
   session.opencodePermissionMode = legacyPermissionModeToOpenCodePermissionMode(mode, session.provider);
 }
 
+/** The mode words every client reads as Plan, over the person's own mode (`ManagedChatSession.acpAgentPlans`). */
+const ACP_AGENT_PLANS_FIELDS = {
+  permissionMode: "plan",
+  interactionMode: "plan",
+  opencodePermissionMode: "plan",
+} as const satisfies Partial<AgentChatSession>;
+
 type ClaudePlanModeTransition = "entered_plan_mode" | "exited_plan_mode";
 
 type ClaudePlanModeNoticeDetail = AgentChatNoticeDetail & {
@@ -17274,6 +17290,7 @@ export function createAgentChatService(args: {
     managed.session.codexTokenUsage = null;
     if (!options?.keepParkedThreads) dropParkedProviderThreads(managed, "thread_reset");
     if (options?.dropAcpConfigSnapshot) delete managed.session.acpConfigSnapshot;
+    managed.acpAgentPlans = false;
     delete managed.session.threadId;
     delete managed.session.piSessionId;
     delete managed.session.piSessionFile;
@@ -17339,6 +17356,7 @@ export function createAgentChatService(args: {
       delete next.rewindPointIds;
       delete next.copilotRewindEventIds;
       if (options?.dropAcpConfigSnapshot) delete next.acpConfigSnapshot;
+      delete next.acpAgentPlans;
       fs.mkdirSync(path.dirname(managed.metadataPath), { recursive: true });
       writePersistedStateFile(managed.metadataPath, next, {
         validate: isPersistedChatStateShape,
@@ -28831,6 +28849,7 @@ export function createAgentChatService(args: {
       ...(managed.session.acpPermissionMode
         ? { acpPermissionMode: managed.session.acpPermissionMode }
         : prevPersisted?.acpPermissionMode ? { acpPermissionMode: prevPersisted.acpPermissionMode } : {}),
+      ...(managed.acpAgentPlans ? { acpAgentPlans: true } : {}),
       ...(managed.session.devinPermissionMode ? { devinPermissionMode: managed.session.devinPermissionMode } : {}),
       ...(managed.session.acpConfigSnapshot
         ? { acpConfigSnapshot: managed.session.acpConfigSnapshot }
@@ -29715,6 +29734,7 @@ export function createAgentChatService(args: {
         ...(providerSessionId ? { providerSessionId } : {}),
         ...(acpSessionId ? { acpSessionId } : {}),
         ...(acpPermissionMode ? { acpPermissionMode } : {}),
+        ...(record.acpAgentPlans === true ? { acpAgentPlans: true } : {}),
         ...(devinPermissionMode ? { devinPermissionMode } : {}),
         ...(acpConfigSnapshot ? { acpConfigSnapshot } : {}),
         ...(acpDegradationNotesShown.length ? { acpDegradationNotesShown } : {}),
@@ -34802,6 +34822,10 @@ export function createAgentChatService(args: {
       ...(session.devinPermissionMode !== undefined ? { devinPermissionMode: session.devinPermissionMode } : {}),
       ...(session.cursorModeId != null ? { cursorModeId: session.cursorModeId } : {}),
       ...(session.cursorModeSnapshot ? { cursorModeSnapshot: session.cursorModeSnapshot } : {}),
+      // An ACP session has no interaction mode of its own, so the word that ends the plan is said here.
+      ...(managed.runtime?.kind === "acp" && managed.runtime.dialect.ownPlanMode
+        ? managed.acpAgentPlans ? ACP_AGENT_PLANS_FIELDS : { interactionMode: "default" as const }
+        : {}),
     });
   };
 
@@ -41628,6 +41652,7 @@ export function createAgentChatService(args: {
       answeredPlanApprovalItemIds: new Set<string>(persisted?.answeredPlanApprovalItemIds ?? []),
       codexPlanHandoffs: persisted?.codexPlanHandoffs,
       codexPendingCollaborationMode: persisted?.codexPendingCollaborationMode ?? null,
+      ...(persisted?.acpAgentPlans === true ? { acpAgentPlans: true } : {}),
       unprocessedMessageResolutionReceipts: new Map(
         normalizeUnprocessedMessageResolutionReceipts(
           persisted?.unprocessedMessageResolutionReceipts,
@@ -48530,6 +48555,39 @@ export function createAgentChatService(args: {
     if (emitted || dirty) persistChatState(managed);
   };
 
+  /**
+   * The agent went into, or out of, its own Plan mode (`AcpDialect.ownPlanMode`).
+   *
+   * Into it from the person's mode: only `acpAgentPlans` is set, so the person's
+   * mode stays what the chat reopens in and goes back to. Out of it from a chat
+   * the person put in Plan: that plan is approved, so the chat asks from now on.
+   */
+  const syncAcpOwnPlanMode = (managed: ManagedChatSession, runtime: AcpRuntime, planning: boolean): void => {
+    const pickedByPerson = resolveAcpPermissionMode(managed.session) === "plan";
+    if (planning) {
+      if (pickedByPerson || managed.acpAgentPlans) return;
+      managed.acpAgentPlans = true;
+    } else if (managed.acpAgentPlans) {
+      managed.acpAgentPlans = false;
+    } else if (pickedByPerson && runtime.permissionMode === "plan" && !managed.session.sideChatParentSessionId) {
+      applyLegacyPermissionModeToNativeControls(managed.session, "default");
+      reassertIdentityPermissionMode(managed.session);
+      managed.session.acpPermissionMode = acpPermissionModeFromLegacyPermissionMode(
+        managed.session.permissionMode,
+        managed.session.provider,
+      );
+      // A runtime that left Plan for any other mode is reopened after the turn.
+      if (runtime.currentModeId === managed.session.acpPermissionMode) {
+        runtime.permissionMode = managed.session.acpPermissionMode;
+        runtime.openedModeValue = managed.session.acpPermissionMode;
+      }
+    } else {
+      return;
+    }
+    persistChatState(managed);
+    emitSessionModeMeta(managed);
+  };
+
   /** Fold a config-option report into the session's snapshot and publish it. */
   const applyAcpConfigOptions = (
     managed: ManagedChatSession,
@@ -48541,7 +48599,21 @@ export function createAgentChatService(args: {
     // `config_option_update` carries only the options. Merging rather than
     // replacing keeps whichever half this report did not mention.
     if (snapshot.options.length) runtime.configOptions = snapshot.options;
-    if (snapshot.currentModeId) runtime.currentModeId = snapshot.currentModeId;
+    const ownPlanMode = runtime.dialect.ownPlanMode;
+    if (ownPlanMode) {
+      // Either report names the mode the agent runs in now.
+      const before = runtime.currentModeId;
+      const listed = snapshot.options.find((option) => option.id === "mode")?.value;
+      const current = snapshot.currentModeId ?? (typeof listed === "string" ? listed : null);
+      if (current) {
+        runtime.currentModeId = current;
+        runtime.configOptions = runtime.configOptions.map((option) => (option.id === "mode" ? { ...option, value: current } : option));
+      }
+      const planning = runtime.currentModeId === ownPlanMode.modeId;
+      if (planning !== (before === ownPlanMode.modeId)) syncAcpOwnPlanMode(managed, runtime, planning);
+    } else if (snapshot.currentModeId) {
+      runtime.currentModeId = snapshot.currentModeId;
+    }
 
     const modeOption = runtime.configOptions.find((option) => option.id === "mode");
     const modelOption = runtime.configOptions.find((option) => option.id === "model");
@@ -48745,12 +48817,28 @@ export function createAgentChatService(args: {
       }
     }
     const runtime: AcpRuntime = live;
-    const request = pendingPermissionToInputRequest({
-      pending,
-      source: "acp",
-      providerLabel: runtime.dialect.displayName,
-      decisionReason: runtime.dialect.permissionDecisionReason?.(pending) ?? null,
-    });
+    // The agent asks to leave its Plan mode: the shared plan card, as for Claude and Codex.
+    const plan = runtime.dialect.ownPlanMode?.readPlanExit(pending.toolCall) ?? null;
+    const request = plan
+      ? buildPlanApprovalRequest({
+          itemId: pending.toolCall.toolCallId,
+          source: "acp",
+          planText: plan,
+          turnId: pending.turnId,
+          providerMetadata: { tool: "ExitPlanMode", planContent: plan },
+        })
+      : pendingPermissionToInputRequest({
+          pending,
+          source: "acp",
+          providerLabel: runtime.dialect.displayName,
+          decisionReason: runtime.dialect.permissionDecisionReason?.(pending) ?? null,
+        });
+    /** The option that approves the plan, when the agent offers it. */
+    const planApproval = plan
+      ? pending.options.find((option) => option.optionId === runtime.dialect.ownPlanMode?.approveOptionId({
+          pickedByPerson: runtime.permissionMode === "plan",
+        })) ?? null
+      : null;
     // `emitPendingInputRequest` advertises `itemId ?? requestId` as the card's
     // id, and that is the id every answer path routes on. The waiter map must
     // be keyed by the same value or the answer lands nowhere and the agent
@@ -48797,7 +48885,9 @@ export function createAgentChatService(args: {
     const answeredByPolicy = (policy: AgentChatPermissionPolicy, verdict: PermissionPolicyDecision): boolean => {
       const options = acpProviderOptions(pending);
       // An "always" would outlive the plan, so a read-only chat only ever allows once.
-      const allow = readOnlyPosture ? options.find((option) => option.kind === "allow_once") : fullAccessAllowOption(options);
+      const allow = planApproval
+        ? options.find((option) => option.id === planApproval.optionId)
+        : readOnlyPosture ? options.find((option) => option.kind === "allow_once") : fullAccessAllowOption(options);
       if (verdict === "allow" && allow) pending.select(allow.id);
       // A host that denies by fallback shows no card, also for an "allow" that has no option.
       else if (verdict === "deny" || policy.fallback === "deny") refuse();
@@ -48873,7 +48963,8 @@ export function createAgentChatService(args: {
     // turn with dozens of bare "Accepted" rows (ADE-303). Transcripts saved
     // before this hide those cards (`autoApproved` in chatTranscriptRows.ts).
     // Only an allow is ever sent; a request that offers none still shows its card.
-    if (!hostPolicyRequiresAsk) {
+    // A plan is always shown, as Claude's is in a Bypass chat: it is there to be read.
+    if (!hostPolicyRequiresAsk && !plan) {
       const autoAllow = fullAccessAutoAllow(managed, acpProviderOptions(pending), { acpRuntime: runtime });
       if (autoAllow) {
         pending.select(autoAllow.id);
@@ -48903,7 +48994,7 @@ export function createAgentChatService(args: {
     // the chat waits for a runtime in its new mode, no grant is given or used.
     const runsInChatMode = resolveAcpPermissionMode(managed.session) === runtime.permissionMode
       && (runtime.provider !== "devin" || resolveDevinChatPermissionMode(managed.session) === runtime.openedModeValue);
-    const sessionGrant = runsInChatMode
+    const sessionGrant = runsInChatMode && !plan
       ? acpSessionGrantFor({
           provider: runtime.provider,
           mode: [runtime.permissionMode, runtime.openedModeValue ?? null],
@@ -48923,7 +49014,8 @@ export function createAgentChatService(args: {
       }
     }
     if (sessionGrant) request.providerMetadata = { ...request.providerMetadata, sessionGrant: sessionGrant.scope };
-    const canRememberForChat = sessionGrant !== null || pending.options.some((option) => option.kind === "allow_always");
+    const canRememberForChat = !plan
+      && (sessionGrant !== null || pending.options.some((option) => option.kind === "allow_always"));
 
     runtime.openPermissionIds.add(cardItemId);
     let answered = false;
@@ -48937,25 +49029,42 @@ export function createAgentChatService(args: {
         if (answered) return;
         answered = true;
         runtime.openPermissionIds.delete(cardItemId);
+        if (planApproval && planAnswerApproves(response)) {
+          pending.select(planApproval.optionId);
+          return;
+        }
         // The shared chooser: a decline never selects an allow (`--deny
         // --option 1`), an accept with a reject pick stays a reject, and a
         // decline with no reject offered is a cancel, never a silent approve.
         const option = chooseProviderOption(
           acpProviderOptions(pending),
-          response.decision ?? "decline",
-          pickedOptionCandidates(response),
+          plan && response.decision !== "cancel"
+            ? planAnswerApproves(response) ? "accept" : "decline"
+            : response.decision ?? "decline",
+          plan ? null : pickedOptionCandidates(response),
         );
         if (sessionGrant && response.decision === "accept_for_session" && option?.kind === "allow_once") {
           (managed.sessionApprovalGrants ??= new Set()).add(sessionGrant.key);
         }
         if (option) pending.select(option.id);
         else pending.cancel();
+        // The agent's "keep planning" has no room for words: what the person
+        // wrote on the plan card goes to it as their next message.
+        const feedback = plan && response.decision === "decline" ? response.responseText?.trim() : "";
+        if (feedback) {
+          queueMicrotask(() => {
+            void messageSession({ sessionId: managed.session.id, text: feedback, kind: "auto" }, { sentByUser: true })
+              .catch((error) => {
+                logger.warn("agent_chat.acp_plan_feedback_failed", { sessionId: managed.session.id, error: getErrorMessage(error) });
+              });
+          });
+        }
       },
     });
     emitPendingInputRequest(managed, request, {
       kind: "tool_call",
       description: request.description ?? request.title ?? "Tool call",
-      detail: { acp: true, provider: runtime.provider },
+      detail: { acp: true, provider: runtime.provider, ...(plan ? { planContent: plan } : {}) },
     });
   };
 
@@ -49313,6 +49422,7 @@ export function createAgentChatService(args: {
       nativeModeValue: provider === "devin"
         ? resolveDevinChatPermissionMode(managed.session)
         : acpNativeModeValue(permissionMode),
+      resumeOwnPlanMode: managed.acpAgentPlans === true,
       setResumeCommand: (command) => sessionService.setResumeCommand(managed.session.id, command),
       ...(devinCloud
         ? {
@@ -96603,6 +96713,7 @@ export function createAgentChatService(args: {
       ...(liveSession?.permissionMode || persisted?.permissionMode
         ? { permissionMode: liveSession?.permissionMode ?? persisted?.permissionMode }
         : {}),
+      ...((liveManaged ? liveManaged.acpAgentPlans : persisted?.acpAgentPlans) ? ACP_AGENT_PLANS_FIELDS : {}),
       ...(liveSession?.identityKey || persisted?.identityKey
         ? { identityKey: liveSession?.identityKey ?? persisted?.identityKey }
         : {}),
@@ -97152,7 +97263,9 @@ export function createAgentChatService(args: {
       laneId: row.laneId,
       provider,
       model,
-      interactionMode: liveSession?.interactionMode ?? persisted?.interactionMode ?? null,
+      interactionMode: (liveManaged ? liveManaged.acpAgentPlans : persisted?.acpAgentPlans)
+        ? "plan"
+        : liveSession?.interactionMode ?? persisted?.interactionMode ?? null,
     };
   };
 
@@ -107686,6 +107799,16 @@ export function createAgentChatService(args: {
       const current = withoutNewerFields(update, updateNumber, newest.fields);
       if (current !== update) return applySessionUpdate(current, { ...policy, updateNumber });
     }
+    // While the agent plans by itself, a client's own "plan" is what DAEX showed it, sent back with another
+    // change. It is not a pick, so the person's mode stays. A move to another provider keeps what they saw.
+    if (managed.acpAgentPlans && (!requestedModel || requestedModel.nextProvider === managed.session.provider)) {
+      const echoed = (Object.keys(ACP_AGENT_PLANS_FIELDS) as Array<keyof typeof ACP_AGENT_PLANS_FIELDS>)
+        .filter((field) => update[field] === "plan");
+      if (echoed.length) {
+        const rest = { ...update, ...Object.fromEntries(echoed.map((field) => [field, undefined])) };
+        return applySessionUpdate(rest, { ...policy, updateNumber });
+      }
+    }
     // Read after that wait: another update can have changed these.
     const chatConfig = resolveChatConfig();
     const isIdentitySession = Boolean(managed.session.identityKey);
@@ -107694,6 +107817,7 @@ export function createAgentChatService(args: {
     const previousAcpPermissionMode = isAcpChatProvider(managed.session.provider)
       ? resolveAcpPermissionMode(managed.session)
       : null;
+    const agentPlannedBefore = managed.acpAgentPlans === true;
     const previousDevinChatPermissionMode = managed.session.provider === "devin"
       ? resolveDevinChatPermissionMode(managed.session)
       : null;
@@ -108800,10 +108924,18 @@ export function createAgentChatService(args: {
       }
     }
 
+    // The person picked a mode, so the agent's own Plan ends, also when it is
+    // the mode the agent would have gone back to.
+    if (!permissionsPinned && (permissionMode ?? opencodePermissionMode ?? requestedAcpPermissionMode) !== undefined) {
+      managed.acpAgentPlans = false;
+    }
+    /** By that pick, or by the move to a fresh thread above. */
+    const endsAgentPlan = agentPlannedBefore && !managed.acpAgentPlans;
     // Devin's Plan and Ask share one ladder value, so its own mode is compared too.
     const acpPermissionModeChanged = isAcpChatProvider(managed.session.provider)
       && (
-        previousAcpPermissionMode !== resolveAcpPermissionMode(managed.session)
+        endsAgentPlan
+        || previousAcpPermissionMode !== resolveAcpPermissionMode(managed.session)
         || (managed.session.provider === "devin"
           && previousDevinChatPermissionMode !== resolveDevinChatPermissionMode(managed.session))
       );
@@ -108836,11 +108968,13 @@ export function createAgentChatService(args: {
     // controls immediately. Emitted after the cursor policy sync above so
     // cursorModeSnapshot reflects the recomputed mode. Kept out of the
     // session-list refresh path — this is a direct state patch, not a refetch.
-    if (modeFieldsTouched) {
+    if (modeFieldsTouched || endsAgentPlan) {
       emitTransientChatEnvelope(sessionId, {
         type: "session_meta_updated",
         ...(managed.session.permissionMode !== undefined ? { permissionMode: managed.session.permissionMode } : {}),
-        ...(managed.session.interactionMode !== undefined ? { interactionMode: managed.session.interactionMode } : {}),
+        ...(managed.session.interactionMode !== undefined
+          ? { interactionMode: managed.session.interactionMode }
+          : endsAgentPlan ? { interactionMode: "default" as const } : {}),
         ...(managed.session.claudePermissionMode !== undefined ? { claudePermissionMode: managed.session.claudePermissionMode } : {}),
         ...(managed.session.codexApprovalPolicy !== undefined ? { codexApprovalPolicy: managed.session.codexApprovalPolicy } : {}),
         ...(managed.session.codexSandbox !== undefined ? { codexSandbox: managed.session.codexSandbox } : {}),

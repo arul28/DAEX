@@ -63,6 +63,11 @@
  * and the session stays on its model. The coordinator matches ADE's id against the advertised ids
  * with `qwenModelIdFromAgent`, sends the advertised id, and sends nothing for
  * a model Qwen does not offer. An unknown `reasoning_effort` value is -32602.
+ *
+ * ## Plan mode
+ *
+ * Since 0.30.5 Qwen enters its read-only Plan mode by itself when the scope is
+ * unclear (in Full access only when the person asks for it); see `qwenPlanMode`.
  */
 
 import {
@@ -72,6 +77,7 @@ import {
   type AcpBackgroundReportTurn,
   type AcpGoalControl,
   type AcpGoalStatus,
+  type AcpOwnPlanMode,
   type AcpRewind,
   type AcpStopAllBackground,
   type AcpSubagentStop,
@@ -362,6 +368,29 @@ export const qwenBackgroundReportTurn: AcpBackgroundReportTurn = {
   },
 };
 
+/**
+ * Qwen's own Plan mode (captured live on 0.32.0). Its `enter_plan_mode` tool
+ * switches the session and sends `current_mode_update { currentModeId: "plan" }`.
+ * Its `exit_plan_mode` tool asks through `session/request_permission`: `kind`
+ * `switch_mode`, title "Plan:", `rawInput.plan` the plan in Markdown (`content`
+ * repeats it), `_meta.toolName` `exit_plan_mode`, and the options
+ * `restore_previous` (the mode before Plan), `proceed_always` (auto-edit),
+ * `proceed_once` (default) and `cancel`. An approval sends the next
+ * `current_mode_update`; `cancel` ends the turn and stays in Plan mode.
+ *
+ * A mode set by `session/set_config_option` sends no `current_mode_update`. The
+ * mode "before Plan" of a chat opened in Plan is Qwen's own start mode, `auto`,
+ * which the person never picked: approving there sends `proceed_once`.
+ */
+export const qwenPlanMode: AcpOwnPlanMode = {
+  modeId: "plan",
+  readPlanExit: (toolCall) => {
+    if (asRecord(toolCall._meta)?.toolName !== "exit_plan_mode") return null;
+    return toOptionalString(asRecord(toolCall.rawInput)?.plan);
+  },
+  approveOptionId: ({ pickedByPerson }) => (pickedByPerson ? "proceed_once" : "restore_previous"),
+};
+
 /** Extension notification Qwen sends after the session's model changes. */
 export const QWEN_MODEL_UPDATE_METHOD = "qwen/notify/session/model-update";
 
@@ -445,6 +474,7 @@ export const qwenDialect = defineAcpDialect({
   rewind: qwenRewind,
   goalStatus: qwenGoalStatus,
   goalControl: qwenGoalControl,
+  ownPlanMode: qwenPlanMode,
   subagentTracker: createQwenSubagentTracker,
   subagentStop: qwenSubagentStop,
   stopAllBackground: qwenStopAllBackground,
