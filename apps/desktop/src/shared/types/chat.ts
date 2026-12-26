@@ -1773,6 +1773,8 @@ export type AgentChatEventMetadata = Record<string, unknown> & {
   botReply?: AgentChatBotReplyMetadata;
   /** Marks a synthetic unattended turn started by ADE's durable scheduler. */
   scheduledWake?: AgentChatScheduledWakeMetadata;
+  /** Set only by the host on the queued row of a scheduled wake, which has not started its turn yet (`scheduledWake` marks the turn). */
+  queuedWake?: true;
   /** Rides a `subagent` completion delivery so the renderer can render its
    * typed completion divider whether it steers an active turn or wakes an idle chat. */
   spawnCompletion?: AgentChatSpawnCompletion;
@@ -2868,6 +2870,8 @@ export type AgentChatEvent =
         text: string;
         attachments?: AgentChatFileRef[];
         contextAttachments?: AgentChatContextAttachment[];
+        /** DAEX or another agent wrote it, not the person. */
+        automatic?: true;
       }>;
       turnId?: string;
     }
@@ -3556,8 +3560,8 @@ export type AgentChatEventHistoryPage = {
   /**
    * The chat's `historyGeneration` when this page was read. A page whose
    * generation differs from the client's cached one belongs to a rewritten
-   * history. Omitted by hosts that predate it and for scopes that do not track
-   * one (personal and cross-project quick looks).
+   * history. Omitted by hosts that predate it, and by the quick look at another
+   * project's chat.
    */
   historyGeneration?: number;
   /**
@@ -7944,6 +7948,11 @@ export type AgentChatMoveSteerArgs = {
   steerId: string;
   /** Destination position in the queue, 0 = delivered next. Clamped to the queue. */
   toIndex: number;
+  /**
+   * The queued message whose place it takes. It wins over `toIndex` when the
+   * queue has it: a client may not show, or know, every message in the queue.
+   */
+  inPlaceOfSteerId?: string;
 };
 
 export type AgentChatDispatchSteerArgs = {

@@ -648,7 +648,7 @@ export function collectLeadManagedChildren(args: {
   );
 }
 
-/* ── "Show background activity": the parts of a Lead's thread it keeps quiet about, per chat ── */
+/* ── "Show every step": the parts of a Lead's thread it keeps quiet about, per chat ── */
 
 const BACKGROUND_ACTIVITY_KEY = "ade.lead.showBackgroundActivity.v1";
 const BACKGROUND_ACTIVITY_MAX = 100;

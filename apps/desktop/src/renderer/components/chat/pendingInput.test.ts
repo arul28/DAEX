@@ -5,6 +5,7 @@ import {
   getPendingInputQuestionCount,
   resolvePendingInputs,
 } from "./pendingInput";
+import { trimChatEventHistory } from "./chatHistoryWindow";
 import { readPendingInputRequest } from "../../../shared/pendingInputRequest";
 
 // ---------------------------------------------------------------------------
@@ -1264,5 +1265,44 @@ describe("resolvePendingInputs", () => {
     expect(resolved([oldQuestion, turnCompleted, nextTurnStart])).toEqual([]);
     expect(resolved([oldQuestion, turnCompleted, nextTurnStart], { pendingInputItemId: "ask-old-1" }))
       .toEqual(["ask-old-1"]);
+  });
+
+  it("never opens an answered question again after the row that closed it leaves the window", () => {
+    // Long cloud chat: the window kept the question and dropped its answer, so
+    // the person was asked the same question three times.
+    const at = (event: AgentChatEventEnvelope["event"], minute: number) =>
+      envelope(event, "long-chat", `2026-12-26T18:${String(minute).padStart(2, "0")}:00.000Z`);
+    const ask = (minute: number) => at({
+      type: "approval_request",
+      itemId: "ask-machines",
+      kind: "tool_call",
+      description: "Which machines?",
+      turnId: "turn-1",
+      detail: {
+        request: {
+          requestId: "ask-machines",
+          itemId: "ask-machines",
+          source: "claude",
+          kind: "question",
+          blocking: true,
+          questions: [{ id: "q1", question: "Which machines?" }],
+          turnId: "turn-1",
+        },
+      },
+    }, minute);
+    const steps = Array.from({ length: 40 }, (_, index) =>
+      at({ type: "text", text: `step ${index}`, turnId: "turn-1" }, 11 + index));
+    const answered = at({ type: "pending_input_resolved", itemId: "ask-machines", resolution: "accepted" }, 10);
+    const open = (events: AgentChatEventEnvelope[], itemId: string | null = null) =>
+      visiblePendingInputs(events, { pendingInputItemId: itemId }).map((entry) => entry.itemId);
+
+    expect(open([ask(1)])).toEqual(["ask-machines"]);
+    expect(open([ask(1), answered, ...steps])).toEqual([]);
+    // The answer is gone from the rows, and a late summary still names the card.
+    expect(open([ask(1), ...steps])).toEqual([]);
+    expect(open([ask(1), ...steps], "ask-machines")).toEqual([]);
+    expect(trimChatEventHistory([ask(1), ...steps], 20).some((row) => row.event.type === "approval_request")).toBe(false);
+    // Asked again later: that is a new question.
+    expect(open([ask(55)])).toEqual(["ask-machines"]);
   });
 });

@@ -3229,6 +3229,7 @@ function parseAgentChatMoveSteerArgs(value: Record<string, unknown>): AgentChatM
     sessionId: requireString(value.sessionId, "chat.moveSteer requires sessionId."),
     steerId: requireString(value.steerId, "chat.moveSteer requires steerId."),
     toIndex,
+    ...(typeof value.inPlaceOfSteerId === "string" && value.inPlaceOfSteerId.trim() ? { inPlaceOfSteerId: value.inPlaceOfSteerId.trim() } : {}),
   };
 }
 

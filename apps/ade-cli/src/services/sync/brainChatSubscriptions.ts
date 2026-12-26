@@ -559,6 +559,7 @@ export function createBrainChatSubscriptions(args: {
           transcriptPath,
           subscription.offset,
           subscription.scanOffset,
+          (event) => subscription.sentKeys.has(chatEventDeliveryKey(event)),
         );
         if (!isCurrent()) return;
         if (peer.chatSubscriptions.get(sessionId) !== subscription || subscription.hydrating) continue;

@@ -1,3 +1,6 @@
+import { classifyTurnFoldEvent } from "../../../shared/chatTurnFold";
+import { SPONSORED_PICK_CARD_VARIANT } from "../../../shared/sponsoredPick";
+import { SUBAGENT_ANSWER_UNSENT_NOTICE_STATUS } from "../../../shared/types/chat";
 import type { ChatTranscriptGroupedEnvelope } from "../chat/chatTranscriptRows";
 import { groupedEnvelopeTurnId } from "../chat/chatTranscriptTurnFolds";
 import { isReaderAuthoredMessage } from "../chat/chatUserMinimap.logic";
@@ -10,27 +13,41 @@ function isLeadInternalEvent(event: RowEvent): boolean {
   return event.metadata?.leadInternal === true && event.metadata.leadUserUpdate !== true;
 }
 
-type LeadBackgroundTurns = {
+type LeadTurns = {
   /** Turns the Lead ended with nothing to tell the person (`done.quiet`): hidden whole. */
   quiet: ReadonlySet<string>;
-  /** Turns a background wake ran by itself: nobody wrote in them, so their workings are hidden. */
+  /** Turns a background wake ran by itself: nobody wrote in them, so their end line is hidden too. */
   background: ReadonlySet<string>;
+  /** Each ended turn's last words: its answer, however short. */
+  answers: ReadonlySet<ChatTranscriptGroupedEnvelope>;
 };
 
-function leadBackgroundTurns(rows: readonly ChatTranscriptGroupedEnvelope[]): LeadBackgroundTurns {
+function leadTurns(rows: readonly ChatTranscriptGroupedEnvelope[], live: boolean): LeadTurns {
   const quiet = new Set<string>();
   const background = new Set<string>();
   const personal = new Set<string>();
+  const ended = new Set<string>();
+  const lastText = new Map<string, ChatTranscriptGroupedEnvelope>();
+  let latestTurn: string | null = null;
   for (const row of rows) {
     const { event } = row;
     const turnId = groupedEnvelopeTurnId(row);
     if (!turnId) continue;
-    if (event.type === "done" && event.quiet === true) quiet.add(turnId);
-    else if (isLeadInternalEvent(event)) background.add(turnId);
+    latestTurn = turnId;
+    if (event.type === "done") {
+      ended.add(turnId);
+      if (event.quiet === true) quiet.add(turnId);
+    } else if (isLeadInternalEvent(event) || (event.type === "user_message" && isWakeMessage(event))) background.add(turnId);
     else if (event.type === "user_message" && isReaderAuthoredMessage(event.metadata)) personal.add(turnId);
+    else if (event.type === "text" && event.text.trim()) lastText.set(turnId, row);
   }
   for (const turnId of personal) background.delete(turnId);
-  return { quiet, background };
+  const answers = new Set<ChatTranscriptGroupedEnvelope>();
+  for (const [turnId, row] of lastText) {
+    // A turn a sleeping computer cut off has no end line; a later turn, or a chat at rest, ends it.
+    if (ended.has(turnId) || turnId !== latestTurn || !live) answers.add(row);
+  }
+  return { quiet, background, answers };
 }
 
 /** News of the Lead's crew. The chat actions pane lists every child, live. */
@@ -83,44 +100,90 @@ function isForPerson(event: RowEvent): boolean {
   }
 }
 
-/** The workings of a background turn: what woke it, its steps, and its end when nothing went wrong. */
-function isBackgroundTurnWork(event: RowEvent): boolean {
+/** What woke the Lead, when that was not the person. */
+function isWakeMessage(event: Extract<RowEvent, { type: "user_message" }>): boolean {
+  const { metadata } = event;
+  return event.deliveryState !== "unprocessed" && Boolean(
+    metadata?.scheduledWake || metadata?.prWatchWake || metadata?.terminalWatchWake || metadata?.hostContinuation
+    || metadata?.spawnCompletion || metadata?.agentRelay || metadata?.leadRelay,
+  );
+}
+
+/** From here on a text is something to read, not a line about the next step. */
+const LEAD_ANSWER_CHARS = 280;
+
+function readsAsAnswer(text: string): boolean {
+  const words = text.trim();
+  return words.length >= LEAD_ANSWER_CHARS || /\n\s*\n/.test(words) || /!\[|\]\(cite:/.test(words);
+}
+
+/** Notices the person can act on, though they report no problem. */
+const ACTION_NOTICE_STATUSES: ReadonlySet<string> = new Set([SUBAGENT_ANSWER_UNSENT_NOTICE_STATUS, "reset_credit_available"]);
+
+/** Rows about the conversation itself, or with something to press. */
+function isConversationRow(event: RowEvent): boolean {
   switch (event.type) {
-    case "reasoning":
-    case "work_log_group":
-    case "scheduled_wake_divider":
-    case "turn_details":
+    case "ade_card":
+      return event.variant === SPONSORED_PICK_CARD_VARIANT;
+    case "system_notice":
+      return typeof event.status === "string" && ACTION_NOTICE_STATUSES.has(event.status);
+    case "auto_approval_review":
+      return classifyTurnFoldEvent(event) === "keep";
+    case "context_compact":
+    case "codex_context_compaction":
+      // It says why, and offers Retry.
+      return event.state === "failed";
+    case "completion_report":
+    case "conversation_reset":
+    case "interrupt_receipt":
+    case "model_handoff":
+    case "plan":
+    case "queue_recovery":
+    case "turn_resumable":
+    case "user_message_resolution":
       return true;
-    case "done":
-      return event.status === "completed";
-    case "user_message":
-      return event.deliveryState !== "unprocessed"
-        && Boolean(
-          event.metadata?.scheduledWake
-          || event.metadata?.prWatchWake
-          || event.metadata?.terminalWatchWake
-          || event.metadata?.hostContinuation,
-        );
     default:
       return false;
   }
 }
 
 /**
- * A Lead's thread as the person reads it: their words, the Lead's replies,
- * questions, proof and errors. Crew reports, spawn cards and quiet background
- * turns are left out whole. Returns `rows` itself when nothing is.
+ * A Lead's thread as the person reads it: their words, the Lead's answers,
+ * questions, media and problems. Every turn hides its workings (steps,
+ * thoughts, short lines about the next step, CI, pull request and lane news,
+ * compaction): the status line at the end says what goes on now, and each end
+ * line opens its turn's steps. Crew reports and quiet background turns are
+ * left out whole. "Show every step" in the chat's menu brings all of it back.
+ * Returns `rows` itself when nothing is hidden.
+ *
+ * `live`: a turn runs now, so the newest turn's short last words can still be
+ * a line about the next step. A row, once shown, stays.
  */
-export function leadTranscriptRows(rows: ChatTranscriptGroupedEnvelope[]): ChatTranscriptGroupedEnvelope[] {
-  const turns = leadBackgroundTurns(rows);
+export function leadTranscriptRows(
+  rows: ChatTranscriptGroupedEnvelope[],
+  { live = false }: { live?: boolean } = {},
+): ChatTranscriptGroupedEnvelope[] {
+  const turns = leadTurns(rows, live);
+  // The first words after the person's message answer it, however short.
+  let owesReply = false;
   const shown = rows.filter((row) => {
     const { event } = row;
     if (isCrewRow(event) || isLeadInternalEvent(event)) return false;
-    if (turns.quiet.size === 0 && turns.background.size === 0) return true;
     const turnId = groupedEnvelopeTurnId(row);
-    if (!turnId) return true;
-    if (turns.quiet.has(turnId)) return isForPerson(event);
-    return !turns.background.has(turnId) || !isBackgroundTurnWork(event);
+    if (turnId && turns.quiet.has(turnId)) return isForPerson(event);
+    if (event.type === "user_message") {
+      if (isWakeMessage(event)) return false;
+      owesReply = true;
+      return true;
+    }
+    if (event.type === "text") {
+      if (!event.text.trim()) return false;
+      const repliesNow = owesReply;
+      owesReply = false;
+      return repliesNow || isForPerson(event) || turns.answers.has(row) || readsAsAnswer(event.text);
+    }
+    if (event.type === "done") return event.status !== "completed" || !turnId || !turns.background.has(turnId);
+    return isForPerson(event) || isConversationRow(event);
   });
   return shown.length === rows.length ? rows : shown;
 }

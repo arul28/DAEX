@@ -7300,7 +7300,8 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         droppedOversizedRecordBytes,
         reachedEof,
         readFailed,
-      } = await readChatTranscriptEventsSince(transcriptPath, startOffset, scanOffset);
+      } = await readChatTranscriptEventsSince(transcriptPath, startOffset, scanOffset, (event) =>
+        peer.chatEventIdsSent.get(sessionId)?.has(chatEventDeliveryKey(event)) === true);
       // Guard against concurrent unsubscribe, re-subscribe, or hydration reset
       // while the transcript read was in flight.
       if (

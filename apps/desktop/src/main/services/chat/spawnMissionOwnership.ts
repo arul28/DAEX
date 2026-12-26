@@ -90,6 +90,7 @@ export const formatChildRaisedHandAnnotation = (child: {
  * untrusted-caller strip below. */
 const NON_DIRECTIVE_METADATA_KEYS = [
   "scheduledWake",
+  "queuedWake",
   "spawnCompletion",
   "agentRelay",
   "hostContinuation",

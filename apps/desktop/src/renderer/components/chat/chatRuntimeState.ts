@@ -11,6 +11,7 @@ import type {
 import { foldedOverAppends } from "../../../shared/chatHistoryMerge";
 import { isSettledSteerDeliveryState } from "../../../shared/chatTranscript";
 import { applySteerOrder, steerNoticeMovesSteer, steerNoticeResolvesSteer } from "../../../shared/steerOrder";
+import { isPersonAuthoredUserMessage } from "../../../shared/chatMessageAuthorship";
 import { derivePendingInputRequests, type DerivedPendingInput } from "./pendingInput";
 import { parseThreadReviewBlock, threadReviewCountLabel } from "../../../shared/threadComments";
 
@@ -19,6 +20,12 @@ export type PendingSteerEntry = {
   text: string;
   attachments: AgentChatFileRef[];
   contextAttachments: AgentChatContextAttachment[];
+  /**
+   * DAEX or another agent wrote it (a pull request update, a crew report, a
+   * wake). It waits in the same queue, but it is not the person's message: the
+   * composer does not list it.
+   */
+  automatic?: true;
 };
 
 export function userMessageVisibleText(event: Extract<AgentChatEventEnvelope["event"], { type: "user_message" }>): string {
@@ -125,6 +132,7 @@ function foldRuntimeState(events: AgentChatEventEnvelope[]): DerivedRuntimeState
             text: userMessageVisibleText(event),
             attachments: event.attachments ?? previous?.attachments ?? [],
             contextAttachments: event.contextAttachments ?? previous?.contextAttachments ?? [],
+            ...(!isPersonAuthoredUserMessage(event.metadata) ? { automatic: true as const } : {}),
           });
         }
       } else {
@@ -160,6 +168,7 @@ function foldRuntimeState(events: AgentChatEventEnvelope[]): DerivedRuntimeState
           text: steer.text,
           attachments: steer.attachments ?? [],
           contextAttachments: steer.contextAttachments ?? [],
+          ...(steer.automatic ? { automatic: true as const } : {}),
         });
       }
     }
