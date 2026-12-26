@@ -320,12 +320,17 @@ export async function readSubscribedTranscriptHistoryPage(args: {
 /** How far back a tail that lost its place looks for the newest row it sent. */
 const REWRITTEN_TAIL_MAX_BYTES = 32 * 1024 * 1024;
 
-/** The rows after the newest one that was sent; none when that one is not near the end. */
+/**
+ * The rows after the newest one that was sent. The last rows of the file when
+ * no row is known as sent (another host sent them): the client has or lacks
+ * them, and drops those it has.
+ */
 async function rowsNotSentYet(
   fh: fs.promises.FileHandle,
   size: number,
   wasSent: (event: AgentChatEventEnvelope) => boolean,
 ): Promise<{ events: AgentChatEventEnvelope[]; nextOffset: number }> {
+  let lastRows: { events: AgentChatEventEnvelope[]; nextOffset: number } | null = null;
   for (let window = SYNC_HOST_CHAT_TRANSCRIPT_DELTA_MAX_BYTES; ; window *= 4) {
     const start = Math.max(0, size - window);
     const buffer = Buffer.alloc(size - start);
@@ -339,7 +344,8 @@ async function rowsNotSentYet(
     let newestSent = events.length - 1;
     while (newestSent >= 0 && !wasSent(events[newestSent]!)) newestSent -= 1;
     if (newestSent >= 0) return { events: events.slice(newestSent + 1), nextOffset: start + end };
-    if (start === 0 || window >= REWRITTEN_TAIL_MAX_BYTES) return { events: [], nextOffset: size };
+    lastRows ??= { events, nextOffset: end > 0 ? start + end : size };
+    if (start === 0 || window >= REWRITTEN_TAIL_MAX_BYTES) return lastRows;
   }
 }
 

@@ -12882,14 +12882,15 @@ function AgentChatPaneContent({
       let page = await readPage({ afterOffset: cursor });
       if (!isCurrentRequest()) return;
       const cursorGeneration = newerHistoryGenerationRef.current[sessionId];
-      let rewritten = false;
-      if (cursorGeneration !== undefined && page.historyGeneration !== undefined && page.historyGeneration !== cursorGeneration) {
+      const from = cursorGeneration !== undefined && page.historyGeneration !== undefined && page.historyGeneration !== cursorGeneration
+        ? newestWindowSequence(eventsBySessionRef.current[sessionId] ?? [])
+        : null;
+      if (from != null) {
         // The host rewrote the file, and the cursor is no place in it any more: go on after the newest row held.
-        const from = newestWindowSequence(eventsBySessionRef.current[sessionId] ?? []) ?? 1;
+        // (Rows without a sequence come from before that rewrite existed: their cursor holds.)
         page = await readPage({ aroundSequence: from });
         if (!isCurrentRequest()) return;
         if (isChatHistoryWindowPage(page)) page = { ...page, ...chatHistoryPageAfterSequence(page, from) };
-        rewritten = true;
       }
       if (page.unavailable === true) throw new Error("Chat runtime is temporarily unavailable.");
       if (page.sessionId !== sessionId) throw new Error("Newer-message page did not match this chat.");
@@ -12899,7 +12900,7 @@ function AgentChatPaneContent({
         void loadHistory(sessionId, { force: true, pin });
         return;
       }
-      if (!rewritten && page.hasNewer && page.endOffset <= cursor) throw new Error("Newer-message cursor did not advance.");
+      if (from == null && page.hasNewer && page.endOffset <= cursor) throw new Error("Newer-message cursor did not advance.");
       const { maxEvents, maxBytes } = residentCapsFor(sessionId);
       const next = appendNewerChatHistoryPage({
         page,
