@@ -4356,39 +4356,8 @@ const createAppState: StateCreator<AppState> = (set, get) => {
     // responses from the previous project are discarded immediately.
     ++laneRefreshVersion;
     const frontSwitch = ++frontSwitchGeneration;
-    // The copy the tab leaves: a move to this computer's copy of the same
-    // repository (a Disconnect of the tab's computer) keeps the open chat,
-    // tabs and grid, as a move to a remote copy does.
-    const outgoingBinding = get().projectBinding;
-    // Stash the OUTGOING project's lane/session selection so switching back
-    // restores it instead of falling through to "first lane".
-    const outgoingProjectKey = selectActiveProjectStateKey(get());
-    const outgoingSelection = {
-      laneId: get().selectedLaneId,
-      sessionId: get().focusedSessionId,
-    };
-    const cachedProject = get().projectInfoByRoot[rootPath] ?? null;
-    const isWarmTabSwitch =
-      cachedProject != null && get().openProjectTabRoots.includes(rootPath);
-    // A launch restoring its front tab, with nothing on screen yet: the
-    // folder's Work view shows now, from its saved info and lane cache, and
-    // the open below replaces it with what the brain reports. The open is
-    // started in this same task, before any effect of the view can run, so
-    // main has the folder authorized for this window (as an open in flight)
-    // before the view's first pinned call reaches it; those calls wait in the
-    // runtime pool for the brain. With no saved info this is a normal cold
-    // switch.
-    const cachedViewProject =
-      opts?.showCachedView && !isWarmTabSwitch && !get().project && !get().projectTransition
-        ? readKnownProjectInfo(rootPath)
-        : null;
-    const showsCachedView = cachedViewProject != null;
-    const cachedWarmLanes =
-      cachedProject != null ? get().laneCacheByProject[cachedProject.rootPath] : undefined;
-    const restoredWarmSelection =
-      cachedProject != null
-        ? get().laneSelectionByProject[cachedProject.rootPath] ?? { laneId: null, sessionId: null }
-        : { laneId: null, sessionId: null };
+    let isWarmTabSwitch = false;
+    let showsCachedView = false;
     const finishInFlightSwitch = beginInFlightLocalSwitch(rootPath);
     try {
       // A press here replaces a remote open still on its way (a warm remote tab
@@ -4396,13 +4365,46 @@ const createAppState: StateCreator<AppState> = (set, get) => {
       const supersededRemote = supersedeRemoteProjectSwitch(get(), "switch");
       if (supersededRemote) set(supersededRemote);
       clearStaleLanesLoadErrorForLocalRoot(rootPath);
+      // The copy the tab leaves: a move to this computer's copy of the same
+      // repository (a Disconnect of the tab's computer) keeps the open chat,
+      // tabs and grid, as a move to a remote copy does.
+      const outgoingBinding = get().projectBinding;
+      // Stash the OUTGOING project's lane/session selection so switching back
+      // restores it instead of falling through to "first lane".
+      const outgoingProjectKey = selectActiveProjectStateKey(get());
+      const outgoingSelection = {
+        laneId: get().selectedLaneId,
+        sessionId: get().focusedSessionId,
+      };
+      const cachedProject = get().projectInfoByRoot[rootPath] ?? null;
+      isWarmTabSwitch =
+        cachedProject != null && get().openProjectTabRoots.includes(rootPath);
       if (isWarmTabSwitch && cachedProject) {
         get().setProject(cachedProject, { replaceBinding: true });
         if (opts?.carryWorkView) carryWorkViewToCopy(outgoingBinding, localBindingForCarry(get().projectBinding, cachedProject));
       }
+      // A launch restoring its front tab, with nothing on screen yet: the
+      // folder's Work view shows now, from its saved info and lane cache, and
+      // the open below replaces it with what the brain reports. The open is
+      // started in this same task, before any effect of the view can run, so
+      // main has the folder authorized for this window (as an open in flight)
+      // before the view's first pinned call reaches it; those calls wait in the
+      // runtime pool for the brain. With no saved info this is a normal cold
+      // switch.
+      const cachedViewProject =
+        opts?.showCachedView && !isWarmTabSwitch && !get().project && !get().projectTransition
+          ? readKnownProjectInfo(rootPath)
+          : null;
+      showsCachedView = cachedViewProject != null;
       if (cachedViewProject) {
         get().setProject(cachedViewProject, { replaceBinding: true });
       }
+      const cachedWarmLanes =
+        cachedProject != null ? get().laneCacheByProject[cachedProject.rootPath] : undefined;
+      const restoredWarmSelection =
+        cachedProject != null
+          ? get().laneSelectionByProject[cachedProject.rootPath] ?? { laneId: null, sessionId: null }
+          : { laneId: null, sessionId: null };
       set({
         projectTransition: isWarmTabSwitch || showsCachedView
           ? null
