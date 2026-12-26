@@ -660,7 +660,7 @@ import { useChatCloudLaneJob } from "../cloudLane/cloudLaneStores";
 import { cloudSizeLabel } from "../cloudLane/cloudLaneJobPresentation";
 import { cloudLaneJobIsLive, cloudLaneJobSizes } from "../../../shared/cloudLaneLife";
 import { chatAccountQueueRoute } from "./chatAccountQueueRoute";
-import { CHAT_QUEUE_FULL_MESSAGE } from "../../../shared/chatQueueFull";
+import { assertSendTaken, CHAT_QUEUE_FULL_MESSAGE } from "../../../shared/chatQueueFull";
 import { CloudLaneHeaderButton } from "../cloudLane/CloudLaneHeaderButton";
 import { CloudLaneDeletingSoonBand } from "../cloudLane/CloudLaneDeletingSoonBand";
 import { newerLaunchDefaults, publishLaunchDefaults, readAccountLaunchDefaults } from "./accountLaunchDefaults";
@@ -20950,13 +20950,13 @@ function AgentChatPaneContent({
     const steers = turnActive;
     try {
       touchSession(sessionId);
-      await sendWithCloudWakeMark(sessionId, pin, () => withChatPin(chatApiPin(pin, isBoundScopePaneRef.current), async (chatPin) => {
+      assertSendTaken(await sendWithCloudWakeMark(sessionId, pin, () => withChatPin(chatApiPin(pin, isBoundScopePaneRef.current), async (chatPin) => {
         if (!steers) return await agentChatApiRef.current.send(message, chatPin);
         return await agentChatApiRef.current.steer({
           ...message,
           ...(supportsActiveTurnDispatchMode(provider, "inline") ? { dispatchMode: "inline" as const } : {}),
         }, chatPin);
-      }));
+      })));
       noteCloudAdsSent(proofTargetAtSend, sessionId, clientSendId);
       return null;
     } catch (sendError) {

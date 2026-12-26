@@ -38,19 +38,32 @@ func workReadAgentCardTimeLimit(_ metadata: [String: Any]) -> WorkAgentCardTimeL
 /// What time it is on the computer a chat runs on. Its clock and the phone's
 /// can be minutes apart. Every stamp the host sends is already in the past when
 /// it arrives, so the smallest difference seen is the nearest to the truth.
+/// Either clock can be set while the app is open, so an estimate that nothing
+/// confirmed for a while gives way to the next stamp.
 /// Desktop parity: `hostClock.ts`.
 @MainActor
 @Observable
 final class WorkHostClock {
   static let shared = WorkHostClock()
+  private static let goodFor: TimeInterval = 5 * 60
   private var offsets: [String: TimeInterval] = [:]
+  /// When each estimate was last confirmed, on a clock nobody sets.
+  @ObservationIgnored private var seenAt: [String: TimeInterval] = [:]
 
   func note(sessionId: String, hostTime: String?) {
     guard let host = workParsedDate(hostTime) else { return }
     let offset = Date().timeIntervalSince(host)
-    // A smaller gain is not worth drawing a card again.
-    if let known = offsets[sessionId], known - offset < 0.25 { return }
+    let now = ProcessInfo.processInfo.systemUptime
+    if let known = offsets[sessionId] {
+      // A smaller change is not worth drawing a card again.
+      if abs(known - offset) < 0.25 {
+        seenAt[sessionId] = now
+        return
+      }
+      if offset > known, now - (seenAt[sessionId] ?? 0) < Self.goodFor { return }
+    }
     offsets[sessionId] = offset
+    seenAt[sessionId] = now
   }
 
   /// How far the phone's clock is ahead of the host's. 0 until the host said its time.
@@ -98,7 +111,10 @@ struct WorkTimedOutCardFold {
     case .pendingInputResolved(let itemId, let resolution, _):
       if resolution == "timed_out", askers[itemId] != nil, !itemIds.contains(itemId) { itemIds.append(itemId) }
     case .userMessage:
-      if !envelope.userMessageWrittenByAde, !envelope.userMessageFromSideChat { itemIds.removeAll() }
+      // Another agent's message (`sentBy`) is not the person's either.
+      if !envelope.userMessageWrittenByAde, !envelope.userMessageFromSideChat, envelope.userMessageProvenance == nil {
+        itemIds.removeAll()
+      }
     case .status(let turnStatus, _, _):
       if turnStatus == "started", envelope.statusSilentTurn != true { itemIds.removeAll() }
     case .done:

@@ -103176,7 +103176,11 @@ export function createAgentChatService(args: {
       persistChatState(managed);
       return;
     }
-    if (timedOut) {
+    // The window above holds the newest events only. A card it does not know may
+    // have timed out before them, on a device that was away since.
+    const timedOutEarlier = !request && !resolvedAs && await getChatEventHistory(sessionId)
+      .then((history) => readPendingInputRecord(history.events, itemId).timedOut, () => false);
+    if (timedOut || timedOutEarlier) {
       // The agent went on without this answer, and the card already says so. A
       // late click must not add a second outcome, or read as taken.
       endLoadedWait(managed, itemId);

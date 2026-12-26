@@ -346,6 +346,8 @@ always did.
   `WorkHostClock`) learns it from the live events and from `capturedAt` on a
   history read or a `chat_subscribe` snapshot. So a reload, a second device or
   a computer with a wrong clock still shows the right rest.
+  Either clock can be set meanwhile, so an estimate that nothing confirmed for
+  5 minutes gives way to the next stamp.
 - **While it waits:** a 2 px line in the card's color along the top edge runs
   out, with a clock and `timeWaits` at the end of the buttons. For the last 15
   seconds both turn to the warning color, once, and the note says `timeEnding`.

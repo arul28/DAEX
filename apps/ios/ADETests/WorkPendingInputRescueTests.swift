@@ -102,12 +102,22 @@ final class WorkPendingInputRescueTests: XCTestCase {
       XCTAssertEqual(queue.resolved(hostPendingInputItemId: "child:1"), [])
     }
 
-    transcript.append(WorkChatEnvelope(
-      sessionId: "chat-1",
-      timestamp: "2026-08-25T00:00:03.000Z",
-      sequence: 3,
-      event: .userMessage(text: "Go on", attachments: nil, turnId: "t-1", steerId: nil, deliveryState: nil, processed: nil)
-    ))
+    func message(_ text: String, sequence: Int) -> WorkChatEnvelope {
+      WorkChatEnvelope(
+        sessionId: "chat-1",
+        timestamp: "2026-08-25T00:00:0\(sequence).000Z",
+        sequence: sequence,
+        event: .userMessage(text: text, attachments: nil, turnId: "t-1", steerId: nil, deliveryState: nil, processed: nil)
+      )
+    }
+    // Another agent's message is not the person's: the card stays.
+    var fromScout = message("How far are you?", sequence: 3)
+    fromScout.userMessageProvenance = WorkChatProvenance(metadata: ["sentBy": ["kind": "bot", "botId": "bot-1"]])
+    XCTAssertNotNil(fromScout.userMessageProvenance)
+    transcript.append(fromScout)
+    for queue in queues() { XCTAssertEqual(queue.timedOut.map(\.itemId), ["child:1"]) }
+
+    transcript.append(message("Go on", sequence: 4))
     for queue in queues() { XCTAssertEqual(queue.timedOut, []) }
   }
 

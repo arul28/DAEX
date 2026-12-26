@@ -363,6 +363,7 @@ describe("Antigravity chats", () => {
     const options = [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }];
     const answered: string[] = [];
     let timeOut = () => {};
+    let goOn = () => {};
     const { service, ofType } = open(async (agent, sessionId) => {
       const ask = (toolCallId: string) => agent.callClient("session/request_permission", {
         sessionId, toolCall: { toolCallId, title: "run_command", kind: "execute", rawInput }, options,
@@ -373,6 +374,11 @@ describe("Antigravity chats", () => {
           sessionUpdate: "tool_call_update", toolCallId: childCall, status: "failed",
           content: [{ type: "content", content: { type: "text", text: "Permission prompt timed out waiting for user response after 60s" } }],
         });
+      };
+      goOn = () => {
+        for (let index = 0; index < 600; index += 1) {
+          agent.emitUpdate(sessionId, { sessionUpdate: "tool_call", toolCallId: `later-${index}`, title: "view_file", kind: "read", status: "completed" });
+        }
       };
       void ask(childCall);
       // The same command, asked by the main agent: "Allow for this chat" on the late card must not cover it.
@@ -389,6 +395,9 @@ describe("Antigravity chats", () => {
     const [child, main] = ofType("approval_request").map((event) => event.detail.request);
     expect(child).toMatchObject({ subagent: { key: childCall.split(":")[0] }, providerMetadata: { timeLimit: { waitsMs: 60_000 } } });
     expect([main.subagent, main.providerMetadata?.timeLimit]).toEqual([undefined, undefined]);
+    // The late answer also finds the receipt once newer work has pushed it out of the short history window.
+    goOn();
+    await vi.waitFor(() => expect(ofType("tool_result").length).toBeGreaterThanOrEqual(600));
 
     await expect(service.respondToInput({ sessionId, itemId: childCall, decision: "accept_for_session" })).rejects.toThrow("timed out");
     await service.respondToInput({ sessionId, itemId: "main-call", decision: "decline" });
