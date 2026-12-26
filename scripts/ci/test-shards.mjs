@@ -2,8 +2,8 @@
 //
 // Vitest 0.34 shards by a hash of each file path, so one shard can get twice
 // the work of another. The sequencer here keeps Vitest's own file discovery
-// and changes only which shard runs each file: it weighs each file by its
-// recorded duration and fills the lightest shard first.
+// and weighs each file by its recorded duration. It fills the lightest shard
+// first and starts each shard's longest files while other workers are free.
 //
 // Every shard process computes the whole partition from the same file list
 // and the same durations file, then keeps its own part. The result depends on
@@ -100,15 +100,27 @@ function relativeTestPath(root, file) {
  */
 export function createDurationShardSequencer(BaseSequencer, { durationsFile, perFileMs = 0 }) {
   return class DurationShardSequencer extends BaseSequencer {
+    #weights;
+
     async shard(specs) {
       const { root, shard } = this.ctx.config;
       const files = specs.map(([, file]) => relativeTestPath(root, file));
       const weightOf = weightsFor(files, readDurations(durationsFile), perFileMs);
+      this.#weights = new Map(specs.map(([, file], i) => [file, weightOf(files[i])]));
       // The project name keeps two projects' copies of one file apart.
       const keys = specs.map(([project], i) => `${files[i]}\u0000${project.getName()}`);
-      const fileOf = new Map(keys.map((key, i) => [key, files[i]]));
-      const shardOf = assignShards(keys, shard.count, (key) => weightOf(fileOf.get(key)));
+      const fileOf = new Map(keys.map((key, i) => [key, specs[i][1]]));
+      const shardOf = assignShards(keys, shard.count, (key) => this.#weights.get(fileOf.get(key)));
       return specs.filter((_, i) => shardOf[i] === shard.index - 1);
+    }
+
+    // Vitest 0.34 sorts again after shard(). On a cold runner it uses file
+    // size, which can leave a long test waiting behind many quick ones.
+    // Keep Vitest's order for ties, missing timing data and unsharded runs.
+    async sort(specs) {
+      const ordered = await super.sort(specs);
+      if (!this.ctx.config.shard || !this.#weights) return ordered;
+      return ordered.sort(([, a], [, b]) => this.#weights.get(b) - this.#weights.get(a));
     }
   };
 }
