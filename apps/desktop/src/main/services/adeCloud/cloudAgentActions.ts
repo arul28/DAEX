@@ -114,7 +114,7 @@ import { buildCloudTierRequestActions } from "./cloudTierRequestActions";
 import { buildCloudRunnerActions } from "./cloudRunnerActions";
 import type { CloudLaneLaunchBrainHost } from "./cloudLaneLaunchBrainHost";
 import type { CloudDiskGrowAnswer, CloudDiskGrowHost } from "./cloudDiskGrowHost";
-import { cloudKnownSize, cloudMemoryDownText, cloudNearestTier, cloudOfferedSize, cloudOlderShapeId, cloudSizeFields, cloudSizeIdOf, cloudSizeNoun, cloudSizeOfFields, cloudSizeOfWord, cloudSizeShortLabel, cloudSizeSpecs, cloudTierPriceText, cloudTierRateLabel, cloudTiers, isCloudTierId, type CloudSizeId, type CloudTier } from "../../../shared/cloudTiers";
+import { cloudAllSizes, cloudKnownSize, cloudMemoryDownText, cloudNearestTier, cloudOfferedSize, cloudOlderShapeId, cloudSizeFields, cloudSizeIdOf, cloudSizeNoun, cloudSizeOfFields, cloudSizeOfWord, cloudSizeShortLabel, cloudSizeSpecs, cloudTierPriceText, cloudTierRateLabel, cloudTiers, isCloudTierId, type CloudSizeId, type CloudTier } from "../../../shared/cloudTiers";
 import { cloudCreditScaleOf, cloudUnitWords, type CloudUnitWords } from "../../../shared/cloudUnitWords";
 import { cloudAdsViewOf, cloudPriceNowText, cloudPricingOf } from "../../../shared/cloudAdPriceWords";
 import { CLOUD_MAC_NAME, cloudMacOfferOf, cloudMacProviderRefusal, cloudMacRateText, cloudResizeRefusal, isCloudMacMachine } from "../../../shared/cloudMac";
@@ -343,17 +343,20 @@ export type CloudLaneStartAsk = {
   sizeNote?: string | null;
   task?: string | null;
   why?: string | null;
+  /** What it starts, in the agent's own words (a prompt, a command): never shown, it only tells two starts apart. */
+  runs?: string | null;
 };
 
 /**
- * The same start keeps its key when the agent runs its command again: the
- * task, the repository, the computer it wakes, the size, its price, and the
- * bigger sizes DAEX may move it to by itself (`detailLine`). A yes to one
- * never covers another.
+ * The same start keeps its key when the agent runs its command again: what it
+ * runs, the reason on the card, the task, the repository, the computer it
+ * wakes, the size, its price, and the bigger sizes DAEX may move it to by
+ * itself (`detailLine`). Never a launch id or a time. A yes to one never
+ * covers another.
  */
 const cloudUseKeyOf = ({ title, laneStart }: { title: string; laneStart?: CloudLaneStartAsk }): string =>
   createHash("sha256").update(JSON.stringify([
-    title, laneStart?.task?.trim() ?? "", laneStart?.projectOrigin ?? "", laneStart?.instanceId ?? "", laneStart?.sizeId ?? "", laneStart?.specsLine ?? "", laneStart?.detailLine ?? "",
+    title, laneStart?.runs ?? "", laneStart?.why?.trim() ?? "", laneStart?.task?.trim() ?? "", laneStart?.projectOrigin ?? "", laneStart?.instanceId ?? "", laneStart?.sizeId ?? "", laneStart?.specsLine ?? "", laneStart?.detailLine ?? "",
   ])).digest("hex");
 
 /** An approval card that gives up: nobody watching must never hold an agent. */
@@ -666,6 +669,16 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         .map((size) => ({ id: size.id, label: cloudSizeShortLabel(size), specs: cloudSizeSpecs(size), rate: cloudTierPriceText(size, words) }))
       : [];
     const priceOf = (id: string): string | null => sizes.find((size) => size.id === id)?.rate ?? null;
+    /** The start's price and the bigger sizes it may move up to by itself. A wake or a retry names no size: every price then. */
+    const costIn = (state: CloudAccountState, size: string | null): string => {
+      const id = size ?? laneStart.sizeId;
+      const catalog = cloudCatalogOf(state);
+      const unit = cloudUnitWords(state);
+      return JSON.stringify([
+        cloudAllSizes(catalog).filter((entry) => !id || entry.id === id).map((entry) => [entry.id, cloudTierPriceText(entry, unit)]),
+        !size && laneStart.sizeId && laneStart.sizeNote ? moveUpNote(laneStart.sizeId, catalog, unit) : null,
+      ]);
+    };
     const own = confirmed ? question.claim(chatSessionId, key, lastNoAt, priceOf) : null;
     if (own?.once) return cloudSizeIdOf(own.size);
     const post = ({ root, signal }: { root: string; signal: AbortSignal }) => approvals.requestChatInput({
@@ -744,6 +757,10 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         post,
         size: laneStart.sizeId ?? null,
         priceOf,
+        samePrice: async (size) => {
+          const state = await readAccount();
+          return state && costIn(state, size) === costIn(account, size);
+        },
       }));
     } catch (error) {
       // The chat lives on another DAEX on this computer, or is gone: there is no card to show.
@@ -1284,6 +1301,31 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     throw new AdeExpectedError(`${asked.size.label} is a ${cloudKindLabel(asked.size.type === "vm" ? "vm" : "box")} and this is a ${cloudKindLabel(cloudMachineKindOf(box.type))}. The lane moves to a new computer to change that: pick the size on it in Settings › ${BRAND.CLOUD_NAME}, or an agent asks with --request.`, "user");
   };
 
+  /** The wake of a sleeping Linux computer, for the account's one question. */
+  const linuxWakeAsk = (box: CloudMachine, account: CloudAccountState | null, why: string | null): CloudLaneStartAsk => {
+    const catalog = cloudCatalogOf(account);
+    const words = cloudUnitWords(account);
+    return {
+      os: "linux",
+      instanceId: box.instanceId,
+      // Match project always-allow rules against the lane's own repository,
+      // never the calling brain's project (a scout may wake another repo's lane).
+      projectOrigin: (box as CloudLaneMachine).lane?.projectOrigin ?? null,
+      specsLine: [
+        describeCloudMachineSize(box, catalog),
+        !account ? "" : box.shapeId
+          ? describeCloudHoursUse(cloudMachineKindOf(box.type), box.shapeId, catalog, words)
+          : box.hoursRate != null
+            ? `Uses ${formatCloudHoursRate(box.hoursRate, words)} while awake.`
+            : "",
+      ].filter(Boolean).join(". "),
+      account,
+      task: box.name ?? box.instanceId,
+      why,
+      macOffered: Boolean(cloudMacOfferOf(account)),
+    };
+  };
+
   const noLanes = (): never => {
     throw new AdeExpectedError(`This ${BRAND.NAME} can't reach your ${BRAND.NAME} account's lanes. Sign in to ${BRAND.NAME}, then try again.`, "user");
   };
@@ -1432,7 +1474,6 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       } else {
         const isMac = isCloudMacMachine(box);
         const catalog = cloudCatalogOf(all.account);
-        const words = cloudUnitWords(all.account);
         const kind = cloudMachineKindOf(box.type);
         const free = !isMac && (box.shapeId ? cloudHoursRate(kind, box.shapeId, catalog) === 0 : box.hoursRate === 0);
         if (approval.by === "agent" && !free && cloudOutOfHours(all.account)) {
@@ -1441,21 +1482,14 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         const offer = isMac ? cloudMacOfferOf(all.account) : null;
         // No number the account itself didn't give: a wrong price is worse than none.
         const macRate = offer
-          ? cloudMacRateText(offer, words, cloudAdsViewOf(all.account))
+          ? cloudMacRateText(offer, cloudUnitWords(all.account), cloudAdsViewOf(all.account))
           : all.account ? "5 credits a minute · 4 with ads" : null;
-        const specsLine = isMac
-          ? offer
+        const linux = linuxWakeAsk(box, all.account, text(args, "why"));
+        const specsLine = !isMac
+          ? linux.specsLine
+          : offer
             ? `${offer.cpu} CPU, ${offer.memoryGb} GB, ${offer.driveGb} GB drive · ${macRate}`
-            : [CLOUD_MAC_NAME, macRate].filter(Boolean).join(" · ")
-          : [
-              describeCloudMachineSize(box, catalog),
-              !all.account ? "" : box.shapeId
-                ? describeCloudHoursUse(kind, box.shapeId, catalog, words)
-                : box.hoursRate != null
-                  ? `Uses ${formatCloudHoursRate(box.hoursRate, words)} while awake.`
-                  : "",
-            ].filter(Boolean).join(". ");
-        const boxLane = (box as CloudLaneMachine).lane ?? null;
+            : [CLOUD_MAC_NAME, macRate].filter(Boolean).join(" · ");
         await approve(approval, {
           action: "spend",
           title: isMac ? `Wake "${name}" (${CLOUD_MAC_NAME})` : `Wake "${name}" on ${BRAND.CLOUD_NAME}`,
@@ -1468,22 +1502,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
           ...(free ? { usesHours: false as const } : {}),
           personPlace: `Run it from a ${BRAND.NAME} chat, or wake it from Settings › ${BRAND.CLOUD_NAME}.`,
           // Every Linux computer is under the account's one question, with a lane or without (a chat's borrowed one).
-          ...(boxLane || !isMac
-            ? {
-                laneStart: {
-                  os: isMac ? "mac" : "linux",
-                  instanceId: box.instanceId,
-                  // Match project always-allow rules against the lane's own repository,
-                  // never the calling brain's project (a scout may wake another repo's lane).
-                  projectOrigin: boxLane?.projectOrigin ?? null,
-                  specsLine,
-                  detailLine: null,
-                  account: all.account,
-                  task: name,
-                  macOffered: Boolean(cloudMacOfferOf(all.account)),
-                },
-              }
-            : {}),
+          ...(!isMac ? { laneStart: linux } : (box as CloudLaneMachine).lane ? { laneStart: { ...linux, os: "mac" as const, specsLine } } : {}),
         });
       }
       // An outside agent's wake says so, and the server refuses it on the free plan.
@@ -1801,6 +1820,9 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
           sizeNote: startChoice === "default" && words ? moveUpNote(startSize, catalog, words) : null,
           task: laneLabel ?? repoLabel,
           why: text(args, "why"),
+          runs: JSON.stringify(saved
+            ? [saved.kind, saved.prompt?.text]
+            : [launch.kind, launch.prompt, launch.chat?.message?.text, launch.laneConfig?.branchRef]),
         },
         // A Small lane never uses hours: an unattended agent may start one at 0 hours (Pricing v2).
         // A default Small too: it starts Small, and the server moves it up to Medium only with
@@ -2112,16 +2134,20 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       });
     },
 
-    /** Moves the computer to ADE's current image: it restarts, running work stops. */
+    /** Moves the computer to ADE's current image: it restarts, running work stops. A sleeping one wakes for it. */
     async update(rawArgs?: unknown) {
       const args = record(rawArgs);
-      const { box } = await resolveMachine(text(args, "machine"));
+      const { box, all } = await resolveMachine(text(args, "machine"));
       await hoursCheck();
-      await approve(readApproval(args), {
+      const approval = readApproval(args);
+      const wakesLinux = box.state !== "running" && box.state !== "starting" && !isCloudMacMachine(box);
+      if (wakesLinux) await outsideAgentCheck(approval, all.account);
+      await approve(approval, {
         action: "spend",
         title: `Update "${box.name ?? box.instanceId}"`,
         body: `It restarts on the current ${BRAND.NAME}. Files and repos stay; running chats, terminals and processes stop.`,
         confirm: "Update it",
+        ...(wakesLinux ? { laneStart: { ...linuxWakeAsk(box, all.account, text(args, "why")), task: `Update ${box.name ?? box.instanceId}` } } : {}),
       });
       return await runAction(box, { instanceId: box.instanceId, action: "update" });
     },

@@ -52,6 +52,9 @@ type CardContext = {
   /** The chat runs on a DAEX Cloud computer of its own. */
   onCloud: boolean;
   projectOrigin: string | null;
+  /** The agent's reason, and the command it runs on the computer. */
+  why?: string | null;
+  runs?: string | null;
 };
 
 /** How a card words its rates. On a cloud computer: the full price only, marked as such while the account could have ads. */
@@ -154,7 +157,7 @@ function wakeLinuxCard(box: CloudMachine, context: CardContext): CloudRunnerCard
     confirm: "Wake it",
     ...(free ? { usesHours: false as const } : {}),
     personPlace: RUNNER_PERSON_PLACE,
-    laneStart: { os: "linux", instanceId: box.instanceId, projectOrigin, specsLine, detailLine, account: context.account, macOffered: Boolean(cloudMacOfferOf(context.account)) },
+    laneStart: { os: "linux", instanceId: box.instanceId, projectOrigin, specsLine, detailLine, account: context.account, macOffered: Boolean(cloudMacOfferOf(context.account)), why: context.why, runs: context.runs },
   };
 }
 
@@ -218,6 +221,8 @@ export function startLinuxRunnerCard(tier: CloudTier, context: CardContext): Clo
       detailLine,
       account: context.account,
       macOffered: Boolean(cloudMacOfferOf(context.account)),
+      why: context.why,
+      runs: context.runs,
     },
   };
 }

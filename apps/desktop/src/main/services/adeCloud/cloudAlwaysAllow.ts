@@ -67,9 +67,9 @@ export type CloudAlwaysAllowStore = {
    * Saves what `build` makes of the current rules (null: change nothing).
    * On the account server the save names the revision `build` saw, so a rule
    * another device removed meanwhile is refused (`limits_changed`) instead of
-   * put back. Signed out, only this computer's copy changes. A refusal or a
-   * failure throws the sentence, and nothing is saved. Signed in, it answers
-   * only once the account has the save.
+   * put back, and it answers only once the account has the save. Signed out,
+   * only this computer's copy changes. A refusal or a failure throws the
+   * sentence, and nothing is saved.
    */
   update(build: (current: CloudAlwaysAllow) => CloudAlwaysAllowChange | null, account?: string): Promise<CloudAlwaysAllow>;
 };
@@ -156,87 +156,84 @@ export function createCloudAlwaysAllowStore(deps: {
         return false;
       }
     };
-    /** The vault item: `confirmed` when the account itself said it, else this computer's copy of the vault, which can be old. */
-    const readVault = async (): Promise<{ value: string | null; confirmed: { revision: string } | null }> => {
+    /**
+     * What the account server said, kept here for when it can't answer. Null:
+     * it predates the "no" and leaves it out, so its rules may be from before
+     * one and prove nothing.
+     */
+    const confirmed = (limits: CloudAlwaysAllow): CloudAlwaysAllowValueRead | null => {
+      if (limits.linuxRefusedAt === undefined) return null;
+      const value = valueOf(limits);
+      keepHere(value);
+      return value;
+    };
+    const readVault = async (): Promise<{ ok: boolean; value: string | null }> => {
       try {
-        const now = await vault?.getFromAccount?.();
-        check();
-        if (now?.ok) return { value: now.value, confirmed: { revision: now.revision } };
         const got = await vault?.get();
         check();
-        return { value: got?.ok ? got.value ?? null : null, confirmed: null };
+        return got?.ok ? { ok: true, value: got.value ?? null } : { ok: false, value: null };
       } catch (error) {
         check();
         deps.logger?.warn?.("cloud.always_allow_account_read_failed", { error: getErrorMessage(error) });
-        return { value: null, confirmed: null };
+        return { ok: false, value: null };
       }
     };
-
     /**
-     * An account server that predates the "no" answers without it, but keeps
-     * the stored field: the vault item itself says it. When the account didn't
-     * confirm that item, the answer is this computer's (`fallback`), so a "no"
-     * is not forgotten and an old yes starts nothing.
+     * Without the account server: the vault item, then this computer's copy.
+     * `routeless`: signed out, or a server without the route, so the item is
+     * all there is. Else the server itself says more than this copy.
      */
-    const withNo = async (limits: CloudAlwaysAllow): Promise<CloudAlwaysAllow & CloudAlwaysAllowValueRead> => {
-      if (limits.linuxRefusedAt !== undefined) return valueOf(limits);
+    const readCopy = async (routeless: boolean): Promise<CloudAlwaysAllow & CloudAlwaysAllowValueRead> => {
       const got = await readVault();
-      const agents = storedAgentsOf(got.value);
-      const { linuxRefusedAt, linuxLastNoAt } = agents ? valueOf(agents) : here();
-      return { ...valueOf({ ...limits, linuxRefusedAt, linuxLastNoAt }), ...(got.confirmed ? {} : { fallback: true as const }) };
+      const stored = storedAgentsOf(got.value);
+      const sure = routeless && got.ok && (stored != null || got.value == null);
+      return { ...(stored ? valueOf(stored) : here()), ...(sure ? {} : { fallback: true as const }) };
     };
-    /** The account's own answer; this computer keeps a copy for when the account can't answer. */
-    const answered = (value: CloudAlwaysAllow & CloudAlwaysAllowValueRead): CloudAlwaysAllow => {
-      if (value.fallback !== true) keepHere(valueOf(value));
-      return value;
-    };
-    return { signedOut: !who && !api && !vault, api, vault, check, here, keepHere, readVault, withNo, answered };
+    return { api, vault, check, keepHere, confirmed, readVault, readCopy };
   };
+  const notSaved = () => new AdeExpectedError(`${BRAND.NAME} couldn't save that to your ${BRAND.NAME} account. Try again.`, "network");
 
   return {
     async read(account) {
-      const { api, check, here, readVault, withNo, answered } = begin(account);
+      const { api, check, confirmed, readCopy } = begin(account);
       // The account server first, so a change from Settings, another computer,
-      // the web or the phone counts at once. Then the vault item, then this
-      // computer's copy.
+      // the web or the phone counts at once.
+      let routeless = true;
       if (api) {
         try {
           const answer = await api.alwaysAllow();
           check();
-          if (answer) return answered(await withNo(answer.limits));
+          const value = answer ? confirmed(answer.limits) : null;
+          if (value) return value;
+          routeless = !answer;
         } catch (error) {
           check();
+          routeless = false;
           deps.logger?.warn?.("cloud.always_allow_server_read_failed", { error: getErrorMessage(error) });
         }
       }
-      const got = await readVault();
-      if (got.confirmed) return valueOf(storedAgentsOf(got.value));
-      const stored = storedAgentsOf(got.value);
-      return { ...(stored ? valueOf(stored) : here()), fallback: true };
+      return await readCopy(routeless);
     },
     async update(build, account) {
-      const { signedOut, api, vault, check, here, keepHere, readVault, withNo, answered } = begin(account);
+      const { api, vault, check, keepHere, confirmed, readVault, readCopy } = begin(account);
       if (api) {
         try {
-          const current = await api.alwaysAllow();
+          const now = await api.alwaysAllow();
           check();
-          if (current) {
-            const knowsNo = current.limits.linuxRefusedAt !== undefined;
-            const before = await withNo(current.limits);
+          if (now) {
+            const before = confirmed(now.limits);
+            if (!before) throw notSaved();
             const next = changed(before, build(before));
-            if (!next) return answered(before);
-            // A server that predates the field drops it from a save without a word: that save goes to the vault item below.
-            if (knowsNo || next.linuxRefusedAt === before.linuxRefusedAt) {
-              const saved = await api.saveAlwaysAllow({
-                limits: { alwaysAllow: next.alwaysAllow, ...(knowsNo ? { linuxRefusedAt: next.linuxRefusedAt, linuxLastNoAt: before.linuxLastNoAt } : {}) },
-                ifRevision: current.revision,
-              });
-              check();
-              if (saved) return answered(await withNo(saved.limits));
-            }
+            if (!next) return before;
+            check();
+            const saved = await api.saveAlwaysAllow({ limits: { ...next, linuxLastNoAt: before.linuxLastNoAt }, ifRevision: now.revision });
+            check();
+            const value = saved ? confirmed(saved.limits) : null;
+            if (!value) throw notSaved();
+            return value;
           }
         } catch (error) {
-          // What `build` itself refused, in its own words.
+          // What `build` or this store refused, in its own words.
           if (error instanceof AdeExpectedError) throw error;
           if (error instanceof CloudApiError && error.status >= 400 && error.status < 500 && error.message) {
             // The server's own sentence (`limits_changed`, `limits_unreadable`, a blocked account): no Report.
@@ -246,30 +243,19 @@ export function createCloudAlwaysAllowStore(deps: {
           throw new AdeExpectedError(`${BRAND.NAME} couldn't reach your ${BRAND.NAME} account to save your always-allowed list. Try again.`, "network");
         }
       }
-      if (signedOut) {
-        // Only this computer's copy.
-        const current = { ...here(), fallback: true as const };
-        const next = changed(current, build(current));
-        if (next && !keepHere(next)) throw new Error(`${BRAND.NAME} couldn't save that to this computer. Try again.`);
-        return next ?? current;
-      }
-      // An account server without the route or the field: the vault item, over exactly what was read, and saved only once the account has it.
-      const got = await readVault();
-      const agents = storedAgentsOf(got.value);
-      // An item only a newer DAEX can read is never written over.
-      const current = got.confirmed && (agents || !got.value) ? valueOf(agents) : null;
-      const next = current ? changed(current, build(current)) : null;
-      if (current && !next) return current;
-      check();
-      const saved = got.confirmed && next
-        ? await vault?.setOnAccount?.(withRules(got.value, next), got.confirmed.revision).catch((error: unknown) => {
+      // Signed out, or an account server without the route.
+      const current = await readCopy(true);
+      const next = changed(current, build(current));
+      if (!next) return current;
+      const stored = (await readVault()).value;
+      const savedHere = keepHere(next);
+      const saved = vault
+        ? await vault.set(withRules(stored, next)).catch((error: unknown) => {
           deps.logger?.warn?.("cloud.always_allow_account_write_failed", { error: getErrorMessage(error) });
           return false;
         })
         : false;
-      check();
-      if (!saved || !next) throw new Error(`${BRAND.NAME} couldn't save that to your ${BRAND.NAME} account. Try again.`);
-      keepHere(next);
+      if (!saved && !savedHere) throw new Error(`${BRAND.NAME} couldn't save that to your account or this computer. Try again.`);
       return next;
     },
   };

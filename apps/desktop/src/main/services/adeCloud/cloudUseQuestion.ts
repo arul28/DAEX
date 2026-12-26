@@ -12,7 +12,8 @@
  * "Only this time" is a record (`CloudUseAnswer`), bound to what the person
  * saw: the account, the account's last "no" when the card opened, the exact
  * start, its price, and an end time. A start claims it: one locked step finds,
- * checks and removes it, and with no claim DAEX asks again. A "yes" for every
+ * checks and removes it, and with no claim DAEX asks again. A start that waited
+ * on the card first reads the price once more. A "yes" for every
  * agent is saved only while that last "no" is still the last one, and covers
  * every size: its record only remembers the size the person picked, and the
  * agent hears that size too. A no is always saved.
@@ -32,7 +33,6 @@ import {
 } from "../../../shared/cloudLaneApprovalCard";
 import type { PendingInputRequest } from "../../../shared/types/chat";
 import { AdeExpectedError } from "../../../shared/expectedError";
-import { isCloudTierId } from "../../../shared/cloudTiers";
 import { updateCredentialKeySync, type UpdatableCredentialStore } from "../../../shared/updateCredentialKey";
 import { getErrorMessage } from "../shared/utils";
 import type { CloudLogger } from "./cloudProvider";
@@ -79,7 +79,7 @@ export type CloudUseOutcome =
 export type CloudUseAnswer = {
   /** The account's mark (`cloudUseAccountMark`). */
   account: string;
-  /** The asking chat and its exact start (`cloudUseKeyOf`: task, repository, size, price, sizing policy). */
+  /** The asking chat and its exact start (`cloudUseKeyOf`: what it runs, why, where, its size and price). */
   chat: string;
   key: string;
   /** The size the person picked on the card; null: as asked. */
@@ -183,13 +183,11 @@ const CHANGED_MESSAGE =
   `The person's answer about ${BRAND.CLOUD_NAME} changed somewhere else while this question was open, so nothing started. If it still helps, run the command again and ${BRAND.NAME} asks them.`;
 export const CLOUD_USE_UNCHECKED_MESSAGE =
   `${BRAND.NAME} couldn't check the person's answer on their account just now, so nothing started. Run the command again in a moment.`;
-/** `size`: the one the person picked for this start. "Only this time" is for the same command: another option would be another start. */
-const yesMessage = (once: boolean, size: string | null): string => {
-  const picked = !size ? "" : once
-    ? ` It starts at the size they picked (${size}): leave the command as it was.`
-    : ` They picked another size for it: use ${isCloudTierId(size) ? "--size" : "--shape"} ${size}.`;
-  return `The person said yes to ${BRAND.CLOUD_NAME}${once ? ", for this one time" : ": agents can use it when they need it"}. Your earlier start did not run. Run its command again if it still helps.${picked}`;
-};
+const PRICE_CHANGED_MESSAGE =
+  `The price on ${BRAND.CLOUD_NAME} changed while the question was open, so nothing started. Run the command again and ${BRAND.NAME} asks the person with the new price.`;
+/** `size`: the one the person picked. The answer is for the same command, whatever starts: another option would be another start. */
+const yesMessage = (once: boolean, size: string | null): string =>
+  `The person said yes to ${BRAND.CLOUD_NAME}${once ? ", for this one time" : ": agents can use it when they need it"}. Your earlier start did not run. Run its command again if it still helps.${size ? ` It starts at the size they picked (${size}): leave the command as it was.` : ""}`;
 
 /** Which account a card is for, without its id: chats are read by more than their owner. */
 export const cloudUseAccountMark = (scope: string): string => createHash("sha256").update(scope).digest("hex").slice(0, 16);
@@ -347,8 +345,10 @@ export function cloudUseQuestionOf(scope: string, store: CloudUseAnswerStore | n
     post: (card: { root: string; signal: AbortSignal }) => Promise<CloudUseCardResponse>;
     /** The size on the card: the answer's size counts only when it is another one. */
     size: string | null;
-    /** What a size costs now. */
+    /** What a size costs on the card. */
     priceOf: (size: string) => string | null;
+    /** Whether the start, at the size the person picked, still costs what the card said. Null: the account can't be read. */
+    samePrice: (size: string | null) => Promise<boolean | null>;
     /** False once another account is signed in: an answer to this one's card then counts for nobody. */
     sameAccount: () => boolean;
   }): Promise<CloudUseOutcome> => {
@@ -428,6 +428,11 @@ export function cloudUseQuestionOf(scope: string, store: CloudUseAnswerStore | n
     if (settled.answer === "no") return { state: "no", message: CLOUD_USE_NO_MESSAGE };
     if (settled.answer === "closed") return { state: "closed", message: CLOSED_MESSAGE };
     if (settled.answer === "changed") return { state: "closed", message: CHANGED_MESSAGE };
+    if (settled.answer === "once" && isOwner(entry, chatSessionId, key)) {
+      const same = await input.samePrice(settled.size);
+      if (same == null) return { state: "unchecked", message: CLOUD_USE_UNCHECKED_MESSAGE };
+      if (!same) return { state: "closed", message: PRICE_CHANGED_MESSAGE };
+    }
     // Right before the start: only what the account itself says now lets it go.
     const current = await input.read().catch((error: unknown) => {
       logger.warn?.("cloud.use_answer_check_failed", { error: getErrorMessage(error) });

@@ -2747,6 +2747,8 @@ export async function ensureCloudRunnerTarget(
         os,
         ...(size ? { size } : {}),
         ...(projectOrigin ? { projectOrigin } : {}),
+        // A "yes, only this time" is for this command alone.
+        command: extracted.command.join(" "),
         // Whose pick covers the start: "Where should iPhone work run?" and its siblings.
         ...(deviceKind === "ios" || deviceKind === "android" ? { deviceKind } : os === "mac" && deviceKind ? { deviceKind: "mac" } : {}),
       },

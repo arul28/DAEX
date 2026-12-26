@@ -940,10 +940,11 @@ describe("ADE Cloud agent actions: approvals", () => {
     beforeEach(() => void vi.useFakeTimers());
     afterEach(() => void vi.useRealTimers());
 
-    const from = (chatSessionId: string, laneName = "Fix login") => ({ ...laneLaunchArgs, launch: { ...laneLaunchArgs.launch, laneName }, approval: { by: "agent", chatSessionId } }) as never;
+    const from = (chatSessionId: string, laneName = "Fix login", asks: { prompt?: string; why?: string } = {}) =>
+      ({ ...laneLaunchArgs, why: asks.why, launch: { ...laneLaunchArgs.launch, laneName, prompt: asks.prompt ?? "" }, approval: { by: "agent", chatSessionId } }) as never;
     /** Starts a lane as `chat`'s agent and lets its short wait on the card pass. */
-    const startAndWait = async (env: ReturnType<typeof setup>, chat: string, laneName?: string): Promise<string> => {
-      const start = env.actions.lane_launch!(from(chat, laneName)).then(() => "started", (error: Error) => error.message);
+    const startAndWait = async (env: ReturnType<typeof setup>, chat: string, laneName?: string, asks?: Parameters<typeof from>[2]): Promise<string> => {
+      const start = env.actions.lane_launch!(from(chat, laneName, asks)).then(() => "started", (error: Error) => error.message);
       await vi.advanceTimersByTimeAsync(25_000);
       return await start;
     };
@@ -1001,8 +1002,10 @@ describe("ADE Cloud agent actions: approvals", () => {
       await vi.advanceTimersByTimeAsync(25_000);
       expect((await both).map((start) => start.status).sort()).toEqual(["fulfilled", "rejected"]);
       env.open[1]!.answer("yes"); await vi.advanceTimersByTimeAsync(0);
-      // That late yes is for its own start: another lane asks, and leaves it there.
-      expect(await startAndWait(env, "chat_1", "Other work")).toContain("Nothing started yet");
+      // That late yes is for its own start: another lane, prompt or reason asks, and leaves it there.
+      for (const [laneName, asks] of [["Other work"], [undefined, { prompt: "Other work" }], [undefined, { why: "Another reason" }]] as const) {
+        expect(await startAndWait(env, "chat_1", laneName, asks)).toContain("Nothing started yet");
+      }
       await env.actions.lane_launch!(from("chat_1"));
       expect(env.ran).toEqual(["lane_launch", "lane_launch"]);
       env.open[2]!.answer("always_all", false);
@@ -1071,17 +1074,16 @@ describe("ADE Cloud agent actions: approvals", () => {
     });
 
     it("only what the account itself says starts or saves anything: a copy here asks, and another account gets nothing", async () => {
-      const yes = JSON.stringify({ v: 3, agents: { alwaysAllow: [allLinux], linuxRefusedAt: null } });
-      let account = "a", reaches = false;
+      const yes = { alwaysAllow: [allLinux], linuxRefusedAt: null, linuxLastNoAt: null };
+      // A server that doesn't say the "no" doesn't confirm its yes either.
+      let account = "a", said: CloudAlwaysAllow = { alwaysAllow: [allLinux] };
       const kept = new Map<string, string>();
-      const setOnAccount = vi.fn(async () => reaches);
+      const saveAlwaysAllow = vi.fn(async ({ limits }: { limits: CloudAlwaysAllow }) => ({ limits: { ...said, ...limits, linuxLastNoAt: limits.linuxRefusedAt ?? null }, revision: "2" }));
       const store = createCloudAlwaysAllowStore({
         accountId: () => account,
         machineStore: () => ({ getSync: (key) => kept.get(key) ?? null, setSync: (key, value) => void kept.set(key, value) }),
-        vault: () => ({
-          get: async () => ({ ok: true, value: yes }), set: async () => true, remove: async () => true, setOnAccount,
-          getFromAccount: async () => (reaches ? { ok: true, value: yes, revision: "1" } : { ok: false }),
-        }),
+        vault: () => ({ get: async () => ({ ok: true, value: JSON.stringify({ v: 3, agents: yes }) }), set: async () => true, remove: async () => true }),
+        accountApi: () => ({ alwaysAllow: async () => ({ limits: said, revision: "1" }), saveAlwaysAllow }) as never,
       });
       const env = setup({ level: "full-auto", answer: "yes" });
       env.deps.accountScope = () => account;
@@ -1089,18 +1091,19 @@ describe("ADE Cloud agent actions: approvals", () => {
       expect(await store.read()).toMatchObject({ alwaysAllow: [allLinux], fallback: true });
       expect(await startAndWait(env, "chat_1")).toContain("couldn't check the person's answer");
       expect([env.cards.length, env.ran]).toEqual([1, []]);
+      const no = (value: CloudAlwaysAllow) => withCloudAgentUseAnswer(value, "no", 9);
+      await expect(store.update(no)).rejects.toThrow("couldn't save");
       // Once the account answers, the click on that card still covers its start.
-      reaches = true;
+      said = yes;
       expect(await startAndWait(env, "chat_1")).toBe("started");
       expect([env.cards.length, env.ran]).toEqual([1, ["lane_launch"]]);
       // A save the account never took is no save, and one begun for another account writes nowhere.
-      const no = (value: CloudAlwaysAllow) => withCloudAgentUseAnswer(value, "no", 9);
-      setOnAccount.mockResolvedValueOnce(false);
-      await expect(store.update(no)).rejects.toThrow("couldn't save");
+      saveAlwaysAllow.mockRejectedValueOnce(new Error("offline"));
+      await expect(store.update(no)).rejects.toThrow("couldn't reach");
       expect(await store.update(no)).toMatchObject({ alwaysAllow: [], linuxRefusedAt: 9, linuxLastNoAt: 9 });
-      setOnAccount.mockClear();
+      saveAlwaysAllow.mockClear();
       await expect(store.update((value) => { account = "b"; return no(value); }, "a")).rejects.toMatchObject({ code: "other_account" });
-      expect([setOnAccount.mock.calls, kept.get("cloud.budget.v1")]).toEqual([[], expect.stringContaining('"account":"a"')]);
+      expect([saveAlwaysAllow.mock.calls, kept.get("cloud.budget.v1")]).toEqual([[], expect.stringContaining('"account":"a"')]);
     });
   });
 

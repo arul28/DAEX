@@ -610,7 +610,7 @@ export function registerCloudIpc(args: {
   };
 
   const alwaysAllow = createCloudAlwaysAllowStore({
-    vault: () => (credentials.signedIn() ? cloudVaultFromBridge(args.vaultBridge, CLOUD_ALWAYS_ALLOW_VAULT_KEY, credentials.accountId) : null),
+    vault: () => (credentials.signedIn() ? cloudVaultFromBridge(args.vaultBridge, CLOUD_ALWAYS_ALLOW_VAULT_KEY) : null),
     accountId: credentials.accountId,
     machineStore: getMachineStore,
     accountApi: () => (credentials.signedIn() && directoryBaseUrl() ? accountApi() : null),

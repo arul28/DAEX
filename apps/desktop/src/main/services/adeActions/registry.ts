@@ -6548,7 +6548,7 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): {
       : null;
   };
   const alwaysAllow = createCloudAlwaysAllowStore({
-    vault: () => (signedIn() && runtime.accountVaultStore ? cloudVaultFromStore(runtime.accountVaultStore, CLOUD_ALWAYS_ALLOW_VAULT_KEY, undefined, accountId) : null),
+    vault: () => (signedIn() && runtime.accountVaultStore ? cloudVaultFromStore(runtime.accountVaultStore, CLOUD_ALWAYS_ALLOW_VAULT_KEY) : null),
     accountId,
     machineStore: () => cloudMachineStore(),
     accountApi,

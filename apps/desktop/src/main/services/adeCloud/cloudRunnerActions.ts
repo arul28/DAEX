@@ -282,6 +282,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
     requestedSize: CloudTierId | null,
   ): Promise<CloudRunnerSummary & { created: boolean; woke: boolean }> => {
     const onCloud = adeCloudComputerOs() !== null;
+    const asked = { why: text(args, "why"), runs: text(args, "command") };
     // 1. Check if this chat already owns a live runner computer for this OS (preferring running).
     const before = await deps.readMachines();
     const candidates = before.machines
@@ -329,6 +330,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
         account: before.account,
         onCloud,
         projectOrigin: normalizeOrigin(text(args, "projectOrigin") ?? existing.summary.projectOrigin ?? deps.projectOriginUrl?.() ?? null),
+        ...asked,
       });
       if (approval.by === "agent" && card.usesHours !== false && cloudOutOfHours(before.account)) {
         throw new AdeExpectedError(CLOUD_OUT_OF_HOURS_MESSAGE, "user");
@@ -361,7 +363,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
     // Precheck hours, plan computer limit, and outside-agent rules before any card.
     const account = await deps.newComputerCheck(effectiveSize ?? null, os === "mac" ? "mac" : null);
     await deps.outsideAgentCheck(approval, account);
-    const cardContext = { account, onCloud, projectOrigin };
+    const cardContext = { account, onCloud, projectOrigin, ...asked };
     let card: CloudRunnerCard;
     let shape: CloudComputerShape | null = null;
     if (os === "mac") {
@@ -386,7 +388,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       effectiveSize = tier.id;
       card = startLinuxRunnerCard(tier, cardContext);
     }
-    if (card.laneStart?.os === "linux") card.laneStart = { ...card.laneStart, sizeId: effectiveSize ?? null, why: text(args, "why") };
+    if (card.laneStart?.os === "linux") card.laneStart = { ...card.laneStart, sizeId: effectiveSize ?? null };
     const yes = await deps.approve(approval, { ...card, launchId, deviceWork: deviceWorkOf(args, os, shape, cloudCatalogOf(account)) });
     if (isChatEnded(chatSessionId)) throw chatEndedError();
     if (yes.size) effectiveSize = yes.size;
