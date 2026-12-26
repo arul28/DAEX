@@ -2382,6 +2382,7 @@ enum ADEPreviewScreen: String, CaseIterable {
   case cardAnswerErrorOpen = "card-answer-error-open"
   case cardAnswerErrorClosed = "card-answer-error-closed"
   case settingsIntegrationsMcp = "settings-integrations-mcp"
+  case settingsIntegrationsOffline = "settings-integrations-offline"
   case settingsMcpDetail = "settings-mcp-detail"
   case settingsMcpAdd = "settings-mcp-add"
   /// Settings › Integrations › App Store Connect: a connected key, and no key.
@@ -3069,6 +3070,8 @@ struct ADEPreviewScreenHost: View {
       .environmentObject(WorkPreviewData.dictationController)
     case .settingsIntegrationsMcp:
       SettingsMcpPreviewHost(kind: .integrations)
+    case .settingsIntegrationsOffline:
+      SettingsMcpPreviewHost(kind: .integrationsOffline)
     case .settingsMcpDetail:
       SettingsMcpPreviewHost(kind: .detail)
     case .settingsMcpAdd:

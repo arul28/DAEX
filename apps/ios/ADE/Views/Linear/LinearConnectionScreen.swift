@@ -39,11 +39,12 @@ struct LinearConnectionScreen: View {
   }
 
   private var supportsReconnect: Bool {
-    syncService.supportsRemoteAction("cto.startLinearMobileOAuth")
+    runner.isRunning
+      || (syncService.computerCanChangeConnections && syncService.supportsRemoteAction("cto.startLinearMobileOAuth"))
   }
 
   private var supportsDisconnect: Bool {
-    syncService.supportsViewerRemoteAction("cto.clearLinearToken")
+    syncService.computerCanChangeConnections && syncService.supportsViewerRemoteAction("cto.clearLinearToken")
   }
 
   var body: some View {
@@ -90,7 +91,7 @@ struct LinearConnectionScreen: View {
       }
       Button("Cancel", role: .cancel) {}
     } message: {
-      Text("This clears Linear for the whole machine (\(machineName)). Every \(Brand.name) surface on it will need to reconnect.")
+      Text("This disconnects Linear for this project\(syncService.projectConnectionsAreShared ? " on all your computers" : ""). You can connect again anytime.")
     }
   }
 
@@ -144,28 +145,26 @@ struct LinearConnectionScreen: View {
           .disabled(runner.isRunning || disconnecting)
         }
 
-        if supportsDisconnect {
-          Button(role: .destructive) {
-            showDisconnectConfirm = true
-          } label: {
-            HStack(spacing: 8) {
-              if disconnecting {
-                ProgressView().controlSize(.small)
-              } else {
-                Image(systemName: "link.badge.minus")
-              }
-              Text("Disconnect")
-                .fontWeight(.semibold)
-                .foregroundStyle(ADEColor.dangerText)
+        Button(role: .destructive) {
+          showDisconnectConfirm = true
+        } label: {
+          HStack(spacing: 8) {
+            if disconnecting {
+              ProgressView().controlSize(.small)
+            } else {
+              Image(systemName: "link.badge.minus")
             }
-            .frame(maxWidth: .infinity)
+            Text("Disconnect")
+              .fontWeight(.semibold)
+              .foregroundStyle(ADEColor.dangerText)
           }
-          .buttonStyle(ADEKitButtonStyle(tone: .crit, wide: true))
-          .disabled(runner.isRunning || disconnecting)
+          .frame(maxWidth: .infinity)
         }
+        .buttonStyle(ADEKitButtonStyle(tone: .crit, wide: true))
+        .disabled(!supportsDisconnect || runner.isRunning || disconnecting)
 
-        if !supportsReconnect && !supportsDisconnect {
-          Text("Update \(Brand.name) on your computer to manage Linear connections from your phone.")
+        if !supportsDisconnect {
+          Text(syncService.linearChangeBlockedReason(to: supportsReconnect ? "disconnect" : "change"))
             .font(.footnote)
             .foregroundStyle(ADEColor.textSecondary)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -202,7 +201,7 @@ struct LinearConnectionScreen: View {
           .font(.title.bold())
           .foregroundStyle(ADEColor.textPrimary)
           .accessibilityAddTraits(.isHeader)
-        Text("Browse issues in \(Brand.name), link them to lanes, and launch agents on \(machineName).")
+        Text(linearConnectIntro(shared: syncService.projectConnectionsAreShared))
           .font(.body)
           .lineSpacing(3)
           .foregroundStyle(ADEColor.textSecondary)
@@ -220,8 +219,6 @@ struct LinearConnectionScreen: View {
   }
 
   // MARK: Derived copy
-
-  private var machineName: String { syncService.machineDisplayName }
 
   private var statusLine: String {
     guard let status, status.connected else { return "Not connected" }
@@ -258,18 +255,33 @@ struct LinearConnectionScreen: View {
 
   private func disconnect() async {
     actionError = nil
+    confirmation = nil
     disconnecting = true
     defer { disconnecting = false }
     do {
-      _ = try await syncService.clearLinearToken()
-      ADEHaptics.success()
+      let status = try await syncService.clearLinearToken()
       await store.restartAfterConnectionChange()
+      guard !status.connected else {
+        ADEHaptics.warning()
+        actionError = "Linear is still connected: \(syncService.machineDisplayName) has a Linear key of its own, outside \(Brand.name)."
+        return
+      }
+      ADEHaptics.success()
       dismiss()
     } catch {
       ADEHaptics.warning()
       actionError = SyncUserFacingError.message(for: error)
+      // A computer that answered too late can have done it.
+      await syncService.refreshLinearConnection()
     }
   }
+}
+
+/// What connecting Linear gives, and for what: the project, not the computer
+/// that runs the sign-in.
+func linearConnectIntro(shared: Bool) -> String {
+  "Browse issues, link them to lanes, and start agents on them. "
+    + (shared ? "Linear connects for this project, on all your computers." : "Linear connects for this project.")
 }
 
 // MARK: - Connect actions (shared by the connection screen + disconnected pane)
@@ -293,11 +305,12 @@ struct LinearConnectActions: View {
   private var busy: Bool { runner.isRunning || submitting }
 
   private var supportsOAuth: Bool {
-    syncService.supportsRemoteAction("cto.startLinearMobileOAuth")
+    runner.isRunning
+      || (syncService.computerCanChangeConnections && syncService.supportsRemoteAction("cto.startLinearMobileOAuth"))
   }
 
   private var supportsApiKey: Bool {
-    syncService.supportsViewerRemoteAction("cto.setLinearToken")
+    syncService.computerCanChangeConnections && syncService.supportsViewerRemoteAction("cto.setLinearToken")
   }
 
   var body: some View {
@@ -346,7 +359,7 @@ struct LinearConnectActions: View {
       }
 
       if !supportsOAuth && !supportsApiKey {
-        Text("Update \(Brand.name) on your computer to manage Linear connections from your phone.")
+        Text(syncService.linearChangeBlockedReason())
           .font(.footnote)
           .foregroundStyle(ADEColor.textSecondary)
           .frame(maxWidth: .infinity, alignment: .leading)
@@ -446,6 +459,124 @@ struct LinearConnectActions: View {
     } catch {
       ADEHaptics.warning()
       errorMessage = SyncUserFacingError.message(for: error)
+    }
+  }
+}
+
+// MARK: - Connect card in a chat
+
+/// An agent's connect card for Linear with Linear's own sign-in as its first
+/// choice. The host asks a phone only for an API key, because the card runs a
+/// sign-in itself: it then answers with the method alone, and the computer
+/// checks that Linear is connected before the card closes.
+struct WorkLinearConnectCard: View {
+  /// The question card as the chat made it, with its own actions.
+  let card: WorkStructuredQuestionCard
+  let chatId: String
+  /// Previews only: no computer to ask.
+  static let previewChatId = "preview-linear-connect"
+
+  @StateObject private var runner = LinearOAuthRunner()
+  /// The way that is not a sign-in, once picked: its fields are asked next.
+  @State private var keyMethod: String?
+  @State private var problem: String?
+
+  private var canSignIn: Bool {
+    runner.isRunning || chatId == Self.previewChatId || SyncService.shared?.canSignInToLinear(forChat: chatId) == true
+  }
+
+  /// Where the connection is kept, naming the computer the chat runs on.
+  private var savedWhere: String {
+    guard card.question.connectCard?.staysOnComputer == true else { return "Saved for this project, on all your computers." }
+    return "Saved only on \(SyncService.shared?.chatMachineName(sessionId: chatId) ?? "the chat's computer")."
+  }
+
+  var body: some View {
+    Group {
+      if canSignIn, let method = card.question.questions.first, !method.options.isEmpty {
+        if let keyMethod { keyStep(method, keyMethod: keyMethod) } else { methodStep(method) }
+      } else {
+        // An older computer, or none that answers: the questions as they came.
+        plainCard(card.question)
+      }
+    }
+    // Each step has its own field: a typed key never reaches the other one.
+    .id(keyMethod)
+  }
+
+  private func methodStep(_ method: WorkPendingQuestion) -> some View {
+    let signIn = WorkPendingQuestionOption(
+      label: runner.isRunning ? "Signing in\u{2026}" : "Sign in with Linear",
+      value: "oauth",
+      description: "Opens Linear in your browser. Approve \(Brand.name) and you are done."
+    )
+    var step = card.question
+    step.questions = [WorkPendingQuestion(
+      questionId: method.questionId,
+      question: method.question,
+      options: [signIn] + method.options.map { WorkPendingQuestionOption(label: $0.label, value: $0.value, description: $0.description) },
+      allowsFreeform: false,
+      impact: savedWhere
+    )]
+    var view = plainCard(step, busy: runner.isRunning, onPick: { option in
+      problem = nil
+      if option.value == signIn.value { return await runSignIn(method.questionId) }
+      keyMethod = option.value
+      return false
+    })
+    view.problem = problem
+    view.clearsRefusedPick = true
+    return view
+  }
+
+  private func keyStep(_ method: WorkPendingQuestion, keyMethod: String) -> some View {
+    var step = card.question
+    step.questions = Array(card.question.questions.dropFirst())
+    let only = step.questions.count == 1 ? step.questions.first : nil
+    var view = plainCard(step, onSubmitAll: { answers, freeform in
+      var all = answers
+      all[method.questionId] = .string(keyMethod)
+      if let only, let freeform { all[only.questionId] = .string(freeform) }
+      return await card.onSubmitAll(all, nil)
+    })
+    view.onBack = { self.keyMethod = nil }
+    return view
+  }
+
+  private func plainCard(
+    _ question: WorkPendingQuestionModel,
+    busy: Bool = false,
+    onPick: (@MainActor (WorkPendingQuestionOption) async -> Bool)? = nil,
+    onSubmitAll: (@MainActor ([String: AgentChatInputAnswerValue], String?) async -> Bool)? = nil
+  ) -> WorkStructuredQuestionCard {
+    // With no `linearSignInChatId`: the plain question card.
+    WorkStructuredQuestionCard(
+      question: question,
+      busy: card.busy || busy,
+      onSelectOption: { option, freeform in
+        if let onPick { return await onPick(option) }
+        return await card.onSelectOption(option, freeform)
+      },
+      onSubmitAll: onSubmitAll ?? card.onSubmitAll,
+      onDecline: card.onDecline,
+      onDismiss: card.onDismiss,
+      onFreeformFocusChange: card.onFreeformFocusChange,
+      fallbackProvider: card.fallbackProvider,
+      maxCardHeight: card.maxCardHeight
+    )
+  }
+
+  private func runSignIn(_ methodQuestionId: String) async -> Bool {
+    guard let sync = SyncService.shared else { return false }
+    switch await runner.connect(using: sync, chatSessionId: chatId) {
+    case .connected:
+      return await card.onSubmitAll([methodQuestionId: .string("oauth")], nil)
+    case .canceled:
+      return false
+    case let .failed(message):
+      ADEHaptics.warning()
+      problem = message
+      return false
     }
   }
 }

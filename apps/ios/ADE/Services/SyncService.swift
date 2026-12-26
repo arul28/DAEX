@@ -15805,7 +15805,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     } catch {
       // Older hosts, offline, or a queued command all mean "can't confirm a
       // connection right now" — treat as not connected without logging noise.
-      linearConnectionStatus = LinearConnectionStatus(connected: false)
+      linearConnectionStatus = LinearConnectionStatus(connected: false, checkFailed: true)
     }
   }
 
@@ -16215,23 +16215,49 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   // top-bar entry point and any open pane reflect the change immediately.
 
   /// Begins a worker-bounce OAuth session on the connected desktop and returns
-  /// the Linear authorize URL to open in `ASWebAuthenticationSession`.
-  func startLinearMobileOAuth() async throws -> LinearMobileOAuthSession {
-    try await sendDecodableCommand(
+  /// the Linear authorize URL to open in `ASWebAuthenticationSession`. For a
+  /// chat, it runs on that chat's computer and connects that chat's project.
+  func startLinearMobileOAuth(chatSessionId: String? = nil) async throws -> LinearMobileOAuthSession {
+    let target = linearSignInTarget(chatSessionId: chatSessionId)
+    return try await sendDecodableCommand(
       action: "cto.startLinearMobileOAuth",
+      targetProjectId: target.projectId,
+      targetProjectRootPath: target.rootPath,
       as: LinearMobileOAuthSession.self
     )
+  }
+
+  /// (nil, nil) is the open project.
+  private func linearSignInTarget(chatSessionId: String?) -> (projectId: String?, rootPath: String?) {
+    chatSessionId.map(chatCommandScope(for:)) ?? (nil, nil)
+  }
+
+  /// The computer of a chat can take a Linear sign-in for the chat's project
+  /// now. A projectless chat and a scout's have no project to connect.
+  func canSignInToLinear(forChat sessionId: String) -> Bool {
+    !isPersonalChatScope(sessionId: sessionId) && botChatId(for: sessionId) == nil
+      && canInvokeChatRemoteAction("cto.startLinearMobileOAuth", sessionId: sessionId)
   }
 
   /// Forwards the captured authorization `code` + `state` to the desktop, which
   /// exchanges them (with its stored PKCE verifier) and stores the OAuth token.
   @MainActor
-  func completeLinearMobileOAuth(sessionId: String, code: String, state: String) async throws -> LinearConnectionStatus {
+  func completeLinearMobileOAuth(
+    sessionId: String, code: String, state: String, chatSessionId: String? = nil
+  ) async throws -> LinearConnectionStatus {
+    let target = linearSignInTarget(chatSessionId: chatSessionId)
     let status = try await sendDecodableCommand(
       action: "cto.completeLinearMobileOAuth",
       args: ["sessionId": sessionId, "code": code, "state": state],
+      targetProjectId: target.projectId,
+      targetProjectRootPath: target.rootPath,
       as: LinearConnectionStatus.self
     )
+    guard target.projectId == nil else {
+      // The chat's project can be another one than the open one: ask again.
+      Task { await refreshLinearConnection() }
+      return status
+    }
     linearConnectionStatus = status
     Task { await refreshLinearWorkspaceTeamKeys(force: true) }
     return status
@@ -16255,16 +16281,20 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     return status
   }
 
-  /// Clears the stored Linear credential on the desktop (affects the whole
-  /// machine) and returns the resulting disconnected status.
+  /// Disconnects Linear for the open project (on all its computers, when the
+  /// account keeps the connection) and returns the status after it: a key that
+  /// the computer has outside ADE still connects.
   @MainActor
   func clearLinearToken() async throws -> LinearConnectionStatus {
-    // Same viewer-denied contract as `setLinearToken` above.
+    // The owner's own phone may (`controllerAllowed`), and only live: a late
+    // disconnect could remove a newer connection. Older computers refuse it.
     try requireInvokableRemoteAction("cto.clearLinearToken")
     let status = try await sendDecodableCommand(
       action: "cto.clearLinearToken",
       as: LinearConnectionStatus.self
     )
+    // The account's answers of the last minute are about the old connection.
+    AccountLinearCache.shared.reset()
     linearConnectionStatus = status
     Task { await refreshLinearWorkspaceTeamKeys(force: true) }
     return status

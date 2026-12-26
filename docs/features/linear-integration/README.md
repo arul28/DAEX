@@ -184,6 +184,17 @@ webhook relay's `/linear/oauth/callback` as redirect; the phone opens it in an
 `daex://linear-oauth`, and the computer exchanges and stores it. Verifier and
 token never leave the computer.
 
+- A sign-in from a chat's connect card (`WorkLinearConnectCard`) runs on that
+  chat's computer and connects that chat's project, not the open one.
+- With no computer online for the project, the phone shows the status from the
+  account and says that a change needs a computer
+  (`computerCanChangeConnections`): it has no write path to a project's
+  connection in the account vault.
+- **Disconnect** asks first and names its reach (`credentialStorage`). With no
+  computer online, or an older one, it is greyed with the reason. It is never
+  queued. The screen shows the status that the computer answers: a Linear key in
+  the computer's environment still connects, and the screen says so.
+
 ### Connecting from DAEX Web
 
 "Sign in with Linear" in Settings and in a chat's connect card, while a computer

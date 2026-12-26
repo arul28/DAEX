@@ -1038,6 +1038,14 @@ extension CloudServerClient {
     guard let data = object["data"] as? [String: Any] else { throw Failure.unreadable }
     return CloudLinearAnswer(data: data, authMode: object["authMode"] as? String)
   }
+
+  /// The site of the project's Jira connection, from a search for one issue.
+  func jiraSiteUrl(origin: String) async throws -> String? {
+    let body = try JSONSerialization.data(withJSONObject: [
+      "origin": origin, "jql": "ORDER BY updated DESC", "maxResults": 1, "fields": ["summary"],
+    ])
+    return try jsonObject(try await send("POST", "cloud/integrations/jira/search", body: body, timeout: 20))["siteUrl"] as? String
+  }
 }
 
 // MARK: - Saved models on the phone

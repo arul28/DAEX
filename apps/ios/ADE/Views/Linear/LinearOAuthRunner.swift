@@ -32,14 +32,15 @@ final class LinearOAuthRunner: NSObject, ObservableObject, ASWebAuthenticationPr
   /// Retained for the lifetime of the presentation so the callback fires.
   private var webSession: ASWebAuthenticationSession?
 
-  func connect(using sync: SyncService) async -> LinearOAuthOutcome {
+  /// With a chat, the sign-in is for that chat's project, on its computer.
+  func connect(using sync: SyncService, chatSessionId: String? = nil) async -> LinearOAuthOutcome {
     guard !isRunning else { return .canceled }
     isRunning = true
     defer { isRunning = false }
 
     let session: LinearMobileOAuthSession
     do {
-      session = try await sync.startLinearMobileOAuth()
+      session = try await sync.startLinearMobileOAuth(chatSessionId: chatSessionId)
     } catch {
       return .failed(SyncUserFacingError.message(for: error))
     }
@@ -70,11 +71,14 @@ final class LinearOAuthRunner: NSObject, ObservableObject, ASWebAuthenticationPr
     }
 
     do {
-      let status = try await retryTransientSignInTransport(host: sync) {
+      // A chat's computer can be another one than the focused one, whose link
+      // the wait looks at.
+      let status = try await retryTransientSignInTransport(host: chatSessionId == nil ? sync : nil) {
         try await sync.completeLinearMobileOAuth(
           sessionId: session.sessionId,
           code: code,
-          state: state
+          state: state,
+          chatSessionId: chatSessionId
         )
       }
       // A failed exchange can still come back `connected: true` when a prior

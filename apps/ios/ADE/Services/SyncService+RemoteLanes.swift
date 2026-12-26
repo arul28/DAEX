@@ -488,9 +488,8 @@ extension SyncService {
   func accountCopiesOfActiveProject() -> WorkAccountCopies? {
     guard let project = accountProjectForActiveProject() else { return nil }
     let copies = project.copies
-    let identities = Set(accountProjectGitHubIdentities(project))
     let account = AccountService.shared
-    return WorkAccountCopies(host: project.host, identities: identities) { fleetKey in
+    return WorkAccountCopies(project: project) { fleetKey in
       guard let accountKey = account.machine(forFleetKey: fleetKey)?.machineKey else { return (ids: [], main: nil) }
       let onMachine = copies.filter { $0.machineKey == accountKey }
       return (ids: Set(onMachine.map(\.checkoutId)), main: onMachine.first(where: \.isMain)?.checkoutId)
@@ -543,10 +542,13 @@ extension SyncService {
     )
   }
 
-  private func activeProjectRepoIdentity() -> String? {
+  private func activeProjectRepoIdentity(_ accountProject: AccountProject?) -> String? {
     guard let activeProject else { return nil }
     return workRepoIdentity(owner: activeProject.repoOwner, name: activeProject.repoName)
       ?? workRepoIdentity(originUrl: rosterProject(for: activeProject)?.repoOriginUrl)
+      // A project DAEX hosts has no owner and name, and none of its computers
+      // may be listed.
+      ?? workRepoIdentity(originUrl: accountProject?.canonicalCloudOrigin)
   }
 
   /// Account machine keys that belong to the open project: its account copies
@@ -566,9 +568,9 @@ extension SyncService {
     }
     let cloudKeys = syncActiveProjectAwakeCloudMachineKeys(
       instances: cloudServerInstances,
-      identity: activeProjectRepoIdentity(),
+      identity: activeProjectRepoIdentity(accountProject),
       accountHost: syncActiveProjectRepoHost(
-        accountHost: accountProject?.host,
+        accountHost: workRepoHost(originUrl: accountProject?.canonicalCloudOrigin) ?? accountProject?.host,
         rosterOriginUrl: activeProject.flatMap { rosterProject(for: $0)?.repoOriginUrl }
       )
     )
