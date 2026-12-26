@@ -189,7 +189,7 @@ token never leave the computer.
 - With no computer online for the project, the phone shows the status from the
   account and says that a change needs a computer
   (`computerCanChangeConnections`): it has no write path to a project's
-  connection in the account vault.
+  connection in the account vault. The phone's Jira page follows the same rule.
 - **Disconnect** asks first and names its reach (`credentialStorage`). With no
   computer online, or an older one, it is greyed with the reason. It is never
   queued. The screen shows the status that the computer answers: a Linear key in

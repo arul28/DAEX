@@ -164,7 +164,7 @@ struct LinearConnectionScreen: View {
         .disabled(!supportsDisconnect || runner.isRunning || disconnecting)
 
         if !supportsDisconnect {
-          Text(syncService.linearChangeBlockedReason(to: supportsReconnect ? "disconnect" : "change"))
+          Text(syncService.connectionChangeBlockedReason("Linear", to: supportsReconnect ? "disconnect" : "change"))
             .font(.footnote)
             .foregroundStyle(ADEColor.textSecondary)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -359,7 +359,7 @@ struct LinearConnectActions: View {
       }
 
       if !supportsOAuth && !supportsApiKey {
-        Text(syncService.linearChangeBlockedReason())
+        Text(syncService.connectionChangeBlockedReason("Linear"))
           .font(.footnote)
           .foregroundStyle(ADEColor.textSecondary)
           .frame(maxWidth: .infinity, alignment: .leading)

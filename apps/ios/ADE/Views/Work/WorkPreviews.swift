@@ -2383,6 +2383,9 @@ enum ADEPreviewScreen: String, CaseIterable {
   case cardAnswerErrorClosed = "card-answer-error-closed"
   case settingsIntegrationsMcp = "settings-integrations-mcp"
   case settingsIntegrationsOffline = "settings-integrations-offline"
+  case settingsJiraConnect = "settings-jira-connect"
+  case settingsJiraConnected = "settings-jira-connected"
+  case settingsJiraBroken = "settings-jira-broken"
   case settingsMcpDetail = "settings-mcp-detail"
   case settingsMcpAdd = "settings-mcp-add"
   /// Settings › Integrations › App Store Connect: a connected key, and no key.
@@ -3072,6 +3075,18 @@ struct ADEPreviewScreenHost: View {
       SettingsMcpPreviewHost(kind: .integrations)
     case .settingsIntegrationsOffline:
       SettingsMcpPreviewHost(kind: .integrationsOffline)
+    case .settingsJiraConnect:
+      SettingsMcpPreviewHost(kind: .jira(SettingsJiraStatus(connected: false)))
+    case .settingsJiraConnected:
+      SettingsMcpPreviewHost(kind: .jira(SettingsJiraStatus(
+        connected: true, siteUrl: "https://acme.atlassian.net", email: "sam@example.com",
+        account: .init(displayName: "Sam Rivera"), credentialStorage: .init(storage: "account")
+      )))
+    case .settingsJiraBroken:
+      SettingsMcpPreviewHost(kind: .jira(SettingsJiraStatus(
+        connected: false, siteUrl: "https://acme.atlassian.net", email: "sam@example.com",
+        error: .init(message: "Jira rejected the saved email or API token."), credentialStorage: .init(storage: "account")
+      )))
     case .settingsMcpDetail:
       SettingsMcpPreviewHost(kind: .detail)
     case .settingsMcpAdd:

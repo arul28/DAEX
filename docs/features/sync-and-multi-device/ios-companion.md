@@ -427,7 +427,10 @@ chats, and provider accounts omit individual cloud computers.
 - **CTO, Linear, Settings.** The CTO account copy (`GET /cloud/cto`); Linear via
   `POST /cloud/integrations/linear/query` (2 pages per load, more only to read
   a longer list again; writes need a computer); Settings › Integrations shows the
-  open project's Linear and Jira the same way (`accountJiraStatus`), read-only;
+  open project's Linear and Jira the same way (`accountJiraStatus`), read-only.
+  With a computer online, `SettingsJiraConnectionPage` connects Jira through it
+  (`jira.connect`, `jira.disconnect`: live only, `controllerAllowed`). The Jira
+  projects of a repository are chosen on a computer;
   Settings › DAEX Cloud reads `/cloud/account`, `/cloud/instances`,
   `/cloud/limits` and `/cloud/sign-ins` (status only); Settings › Machines shows
   one DAEX Cloud row.

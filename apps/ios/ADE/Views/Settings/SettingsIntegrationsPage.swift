@@ -84,6 +84,7 @@ struct SettingsIntegrationsPage: View {
     githubAccountCredentials = known.githubAccountCredentials
     githubAuthSource = known.githubAuthSource
     jira = known.jira
+    jiraStatus = nil
     linearChecked = known.linearChecked || syncService.linearConnected
   }
 
@@ -122,6 +123,8 @@ struct SettingsIntegrationsPage: View {
   @State private var githubDisconnecting = false
   @State private var githubRevokeURL: URL?
   @State private var jira: IntegrationSummary = .checking
+  /// The last answer itself, for the Jira page to open on.
+  @State private var jiraStatus: SettingsJiraStatus?
   /// Linear's own status lives on `SyncService` (the Work pane reads it too),
   /// so a connect or disconnect on the pushed screen shows here on return.
   @State private var linearChecked = false
@@ -806,8 +809,17 @@ struct SettingsIntegrationsPage: View {
           Task { await loadJira() }
         })
       }
-      if hasProject, jira == .notConnected {
-        SettingsIconRow("Connect on your computer", hint: "Settings › Integrations › Jira", symbol: "desktopcomputer")
+      if hasProject, jira != .checking {
+        if syncService.supportsViewerRemoteAction("jira.connect") {
+          let title = jira == .notConnected ? "Connect Jira" : "Manage Jira"
+          ADESettingsPageLink(title: title) {
+            SettingsJiraConnectionPage(status: jiraStatus, onStatus: showJira)
+          } label: { _, _ in
+            SettingsIconRow(title: title, symbol: "link", tint: .blue) { ADESettingsChevron() }
+          }
+        } else if jira == .notConnected {
+          SettingsIconRow("Connect on your computer", hint: "Settings › Integrations › Jira", symbol: "desktopcomputer")
+        }
       }
     }
   }
@@ -942,21 +954,23 @@ struct SettingsIntegrationsPage: View {
   }
 
   private func loadJira() async {
-    let throughAccount = readsThroughAccount
-    guard hasConnections, throughAccount || syncService.supportsRemoteAction("jira.getConnectionStatus") else { return }
+    guard hasConnections, readsThroughAccount || syncService.supportsRemoteAction("jira.getConnectionStatus") else { return }
     let scope = syncService.settingsScope
     do {
-      let status = throughAccount
-        ? try await syncService.accountJiraStatus()
-        : try await syncService.fetchJiraSettingsStatus()
+      let status = try await syncService.jiraStatusOfOpenProject()
       guard syncService.settingsScope == scope else { return }
-      jira = IntegrationSummary(jira: status)
-      remember()
+      showJira(status)
     } catch {
       settingsIntegrationsLog.warning("Jira status read failed: \(error.localizedDescription, privacy: .public)")
       guard syncService.settingsScope == scope else { return }
       if jira == .checking { jira = .couldNotCheck }
     }
+  }
+
+  private func showJira(_ status: SettingsJiraStatus) {
+    jiraStatus = status
+    jira = IntegrationSummary(jira: status)
+    remember()
   }
 }
 
@@ -1139,11 +1153,7 @@ struct IntegrationSummary: Equatable {
     if status.error != nil {
       self = .needsAttention
     } else if status.connected {
-      let site = (status.siteUrl ?? "")
-        .replacingOccurrences(of: "https://", with: "")
-        .replacingOccurrences(of: "http://", with: "")
-        .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-      self.init(label: site.isEmpty ? "Connected" : "Connected to \(site)", tone: .ok)
+      self.init(label: status.siteHost.map { "Connected to \($0)" } ?? "Connected", tone: .ok)
     } else {
       self = .notConnected
     }

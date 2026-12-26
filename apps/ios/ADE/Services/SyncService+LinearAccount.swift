@@ -143,22 +143,32 @@ extension SyncService {
   /// The account keeps the open project's Linear connection, so it is on every
   /// computer of the account. The computer says so; for an older one, a
   /// project with a Git address and a signed-in account are the rule.
-  var projectConnectionsAreShared: Bool {
-    if let storage = linearConnectionStatus?.credentialStorage?.storage { return storage == "account" }
+  var projectConnectionsAreShared: Bool { connectionIsShared(linearConnectionStatus?.credentialStorage) }
+
+  func connectionIsShared(_ storage: LinearConnectionStatus.CredentialStorage?) -> Bool {
+    if let storage = storage?.storage { return storage == "account" }
     return AccountService.shared.isSignedIn && cloudProjectOrigin != nil
   }
 
-  /// A computer answers for the open project. A Linear sign-in and an API key
-  /// go through one: the phone never holds the token.
+  /// A computer answers for the open project. A Linear sign-in, a Linear key
+  /// and a Jira token go through one: the phone never keeps them.
   var computerCanChangeConnections: Bool {
     activeProjectId != nil && presentedLink.showsLive
   }
 
-  /// Why the phone can't connect, change or disconnect Linear now.
-  func linearChangeBlockedReason(to change: String = "change") -> String {
+  /// Why the phone can't connect, change or disconnect Linear or Jira now.
+  func connectionChangeBlockedReason(_ service: String, to change: String = "change") -> String {
     computerCanChangeConnections
-      ? "Update \(Brand.name) on \(machineDisplayName) to \(change) Linear from your phone."
-      : "To change Linear here, open this project on a computer that is online."
+      ? "Update \(Brand.name) on \(machineDisplayName) to \(change) \(service) from your phone."
+      : "To change \(service) here, open this project on a computer that is online."
+  }
+
+  /// The project's Jira connection: from its computer, or from the account
+  /// server while none answers.
+  func jiraStatusOfOpenProject() async throws -> SettingsJiraStatus {
+    !computerCanChangeConnections && linearReadsThroughAccount
+      ? try await accountJiraStatus()
+      : try await fetchJiraSettingsStatus()
   }
 
   /// The project's Jira connection as the account server sees it. There is no

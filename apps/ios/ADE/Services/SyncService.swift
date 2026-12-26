@@ -16206,13 +16206,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
 
   // MARK: - Linear credential mutations (mobile connect / manage)
   //
-  // These four commands are CTO-only credential mutations gated on the host
-  // (a read-only/viewer controller cannot invoke them — see Unit A). The token
-  // itself never crosses the wire: OAuth exchange and storage happen on the
-  // desktop; the phone only starts a PKCE-bound session and forwards the
-  // authorization code back. Each command that returns a fresh
-  // `LinearConnectionStatus` also updates the published property so the Work
-  // top-bar entry point and any open pane reflect the change immediately.
+  // The computer lets only the owner's own phone or browser make these four
+  // changes, never a viewer. No token comes to the phone: the exchange of a
+  // sign-in and the storage are on the computer, and a typed API key goes there
+  // once. Each command that returns a fresh `LinearConnectionStatus` also
+  // updates the published property, so that the Work top bar and an open pane
+  // show the change immediately.
 
   /// Begins a worker-bounce OAuth session on the connected desktop and returns
   /// the Linear authorize URL to open in `ASWebAuthenticationSession`. For a
@@ -16255,29 +16254,35 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     )
     guard target.projectId == nil else {
       // The chat's project can be another one than the open one: ask again.
+      AccountLinearCache.shared.reset()
       Task { await refreshLinearConnection() }
       return status
     }
+    linearConnectionChanged(to: status)
+    return status
+  }
+
+  @MainActor
+  private func linearConnectionChanged(to status: LinearConnectionStatus) {
+    // The account's answers of the last minute are about the old connection.
+    AccountLinearCache.shared.reset()
     linearConnectionStatus = status
     Task { await refreshLinearWorkspaceTeamKeys(force: true) }
-    return status
   }
 
   /// Stores a manually-entered Linear API key on the desktop (authMode `manual`)
   /// and returns the recomputed, viewer-validated connection status.
   @MainActor
   func setLinearToken(_ token: String) async throws -> LinearConnectionStatus {
-    // Host-local only on current brains (viewerAllowed: false). Fail here rather
-    // than round-tripping a request the host will reject; older brains that
-    // advertise no policy still pass, keeping limited mode working.
+    // Fail here instead of a request that the computer refuses: for a time,
+    // computers took no key from a phone. One that sends no policy still passes.
     try requireInvokableRemoteAction("cto.setLinearToken")
     let status = try await sendDecodableCommand(
       action: "cto.setLinearToken",
       args: ["token": token],
       as: LinearConnectionStatus.self
     )
-    linearConnectionStatus = status
-    Task { await refreshLinearWorkspaceTeamKeys(force: true) }
+    linearConnectionChanged(to: status)
     return status
   }
 
@@ -16293,10 +16298,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       action: "cto.clearLinearToken",
       as: LinearConnectionStatus.self
     )
-    // The account's answers of the last minute are about the old connection.
-    AccountLinearCache.shared.reset()
-    linearConnectionStatus = status
-    Task { await refreshLinearWorkspaceTeamKeys(force: true) }
+    linearConnectionChanged(to: status)
     return status
   }
 

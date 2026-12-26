@@ -622,6 +622,7 @@
 		C9F0000000000000000B0003 /* SettingsMcpServersSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9F0000000000000000A0003 /* SettingsMcpServersSection.swift */; };
 		C9F0000000000000000B0004 /* SettingsMcpDetailPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9F0000000000000000A0004 /* SettingsMcpDetailPage.swift */; };
 		C9F0000000000000000B0005 /* SettingsMcpPreviews.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9F0000000000000000A0005 /* SettingsMcpPreviews.swift */; };
+		C9F0000000000000000BD261 /* SettingsJiraConnectionPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9F0000000000000000AD261 /* SettingsJiraConnectionPage.swift */; };
 		5E77000000000000000B0006 /* SettingsLanesPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E77000000000000000A0006 /* SettingsLanesPage.swift */; };
 		5E77000000000000000B00F1 /* SettingsSpendCapPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E77000000000000000A00F1 /* SettingsSpendCapPage.swift */; };
 		5E77000000000000000B0007 /* SyncService+SettingsPages.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E77000000000000000A0007 /* SyncService+SettingsPages.swift */; };
@@ -1485,6 +1486,7 @@
 		C9F0000000000000000A0003 /* SettingsMcpServersSection.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsMcpServersSection.swift; path = ADE/Views/Settings/SettingsMcpServersSection.swift; sourceTree = "<group>"; };
 		C9F0000000000000000A0004 /* SettingsMcpDetailPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsMcpDetailPage.swift; path = ADE/Views/Settings/SettingsMcpDetailPage.swift; sourceTree = "<group>"; };
 		C9F0000000000000000A0005 /* SettingsMcpPreviews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsMcpPreviews.swift; path = ADE/Views/Settings/SettingsMcpPreviews.swift; sourceTree = "<group>"; };
+		C9F0000000000000000AD261 /* SettingsJiraConnectionPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsJiraConnectionPage.swift; path = ADE/Views/Settings/SettingsJiraConnectionPage.swift; sourceTree = "<group>"; };
 		5E77000000000000000A0006 /* SettingsLanesPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsLanesPage.swift; path = ADE/Views/Settings/SettingsLanesPage.swift; sourceTree = "<group>"; };
 		5E77000000000000000A00F1 /* SettingsSpendCapPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsSpendCapPage.swift; path = ADE/Views/Settings/SettingsSpendCapPage.swift; sourceTree = "<group>"; };
 		5E77000000000000000A0007 /* SyncService+SettingsPages.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "SyncService+SettingsPages.swift"; path = "ADE/Services/SyncService+SettingsPages.swift"; sourceTree = "<group>"; };
@@ -2372,6 +2374,7 @@
 				C9F0000000000000000A0003 /* SettingsMcpServersSection.swift */,
 				C9F0000000000000000A0004 /* SettingsMcpDetailPage.swift */,
 				C9F0000000000000000A0005 /* SettingsMcpPreviews.swift */,
+				C9F0000000000000000AD261 /* SettingsJiraConnectionPage.swift */,
 				5E77000000000000000A0006 /* SettingsLanesPage.swift */,
 				5E77000000000000000A00F1 /* SettingsSpendCapPage.swift */,
 				D2000000000000000000DE23 /* SettingsDeletedArchivedPage.swift */,
@@ -3444,6 +3447,7 @@
 				C9F0000000000000000B0003 /* SettingsMcpServersSection.swift in Sources */,
 				C9F0000000000000000B0004 /* SettingsMcpDetailPage.swift in Sources */,
 				C9F0000000000000000B0005 /* SettingsMcpPreviews.swift in Sources */,
+				C9F0000000000000000BD261 /* SettingsJiraConnectionPage.swift in Sources */,
 				5E77000000000000000B0006 /* SettingsLanesPage.swift in Sources */,
 				5E77000000000000000B00F1 /* SettingsSpendCapPage.swift in Sources */,
 				5E77000000000000000B0007 /* SyncService+SettingsPages.swift in Sources */,
