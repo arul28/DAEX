@@ -67,6 +67,8 @@ export function LaneBackgroundSetupChip({ setup }: { setup: LaneBackgroundSetupS
       label={label}
       detail={detail ?? undefined}
       tooltip={backgroundSetupTooltip(setup)}
+      // Running, it says what the agent waits for and goes away by itself.
+      hide={running ? undefined : { id: "background-setup", content: `${setup.launchId}:${setup.failedLabel ?? ""}` }}
       testId="lane-background-setup-chip"
       dataAttributes={{ "data-background-setup": setup.state }}
     />

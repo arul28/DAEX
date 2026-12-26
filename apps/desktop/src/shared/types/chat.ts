@@ -25,6 +25,7 @@ import type { AdeCardPayload } from "../adeCard";
 import type { ChatErrorPresentation } from "../chatErrorPresentation";
 import type { ChatThreadComment, ChatThreadCommentSelection } from "../threadComments";
 import type { ClaudePromptCache } from "../claudePromptCache";
+import type { ClaudePluginLoadError } from "../claudeAgentSdkFields";
 import type { ClaudePluginUiSnapshot } from "../claudePluginUi";
 import type { CopilotShellAuthPrompt } from "../copilotShellAuth";
 import type { PrWatchArmedBy, PrWatchMode, PrWatchState, SessionActivePrWatch } from "../prWatch";
@@ -3216,6 +3217,8 @@ export type AgentChatEvent =
       claudeTag?: string | null;
       /** What Claude mods draw for this chat right now, whole. Never stored. */
       claudePluginUi?: ClaudePluginUiSnapshot;
+      /** The plugins Claude left out of this chat, whole; empty when all loaded. Never stored. */
+      claudePluginErrors?: ClaudePluginLoadError[];
       /**
        * The shell password prompts open on this chat right now (what asked,
        * never an answer), whole. Never stored or sent to sync clients.
@@ -4081,6 +4084,8 @@ export type AgentChatSession = PersonalAttachmentRootsField & {
   chatGoal?: ChatGoal | null;
   codexTokenUsage?: CodexThreadTokenUsage | null;
   protocolCapabilities?: string[];
+  /** Plugins the running Claude left out. Live only: each turn's `init` names them again. */
+  claudePluginErrors?: ClaudePluginLoadError[];
   runtimeMode?: AgentChatRuntimeMode;
   status: AgentChatSessionStatus;
   /** Start of the currently active provider turn; live-only and cleared when idle. */
@@ -4357,6 +4362,8 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
   chatGoal?: ChatGoal | null;
   codexTokenUsage?: CodexThreadTokenUsage | null;
   protocolCapabilities?: string[];
+  /** Plugins the running Claude left out. Live only: each turn's `init` names them again. */
+  claudePluginErrors?: ClaudePluginLoadError[];
   status: AgentChatSessionStatus;
   /** Start of the currently active provider turn; null when no turn is running. */
   currentTurnStartedAt?: string | null;

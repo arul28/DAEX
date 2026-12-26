@@ -55,7 +55,7 @@
     "zod": "^4.3.6"
   },
   "devDependencies": {
-    "@muse-code/sdk": "1.4.28",
+    "@muse-code/sdk": "1.5.5",
     "@opencode/client": "2.6.7",
     "@sentry/node": "11.25.0",
     "@types/node": "^24.19.2",

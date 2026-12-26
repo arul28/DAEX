@@ -121,7 +121,7 @@ with the same atomic rename. The disk preflight uses the pinned size plus
 fingerprint differs from the SDK's (read from the SDK's
 `fingerprint.stamped.js`, or `fingerprint.js` on older SDKs). Settings › Providers › Muse Code can
 start the download on the page's machine (`ai.ensureMuseBinary`, returns at
-once) and poll it (`ai.museBinaryStatus`), because 350+ MB must not hold a
+once) and poll it (`ai.museBinaryStatus`), because a 400-600 MB download must not hold a
 remote action open.
 
 ## Cache layout on disk

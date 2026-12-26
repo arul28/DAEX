@@ -795,6 +795,73 @@ describe("Antigravity chats", () => {
   });
 });
 
+describe("Qwen's own Plan mode", () => {
+  it.each([
+    // The plan waits for the person in every mode, Full access too, and
+    // approving it goes back to their mode.
+    ["Full access", "full-auto", "accept", "restore_previous", "yolo", "full-auto"],
+    // Qwen's own "previous mode" would be its broader Auto here.
+    ["Plan the person picked", "plan", "accept", "proceed_always", "auto-edit", "edit"],
+    ["Full access, keep planning", "full-auto", "decline", "cancel", null, "plan"],
+  ] as const)("shows the plan before it is approved: %s", async (_label, permissionMode, decision, optionId, nextMode, shownAfter) => {
+    const agent = createMockAcpAgent();
+    for (const method of ["session/new", "session/load", "session/resume"]) agent.on(method, () => ({ result: { sessionId: "qwen-1" } }));
+    for (const method of ["session/close", "session/set_config_option", "session/cancel"]) agent.on(method, () => ({ result: {} }));
+    const answers: unknown[] = [];
+    const setMode = (sessionId: string, currentModeId: string) =>
+      agent.emitUpdate(sessionId, { sessionUpdate: "current_mode_update", currentModeId });
+    agent.on("session/prompt", async (params) => {
+      const { sessionId } = params as { sessionId: string };
+      if (answers.length) return { result: { stopReason: "end_turn" } };
+      setMode(sessionId, "plan");
+      answers.push(await agent.callClient("session/request_permission", {
+        sessionId,
+        toolCall: { toolCallId: "plan-1", title: "Plan:", kind: "switch_mode", rawInput: { plan: "# The plan" }, _meta: { toolName: "exit_plan_mode" } },
+        options: [
+          { optionId: "restore_previous", name: `Yes, restore previous mode (${permissionMode === "plan" ? "auto" : "yolo"})`, kind: "allow_once" },
+          { optionId: "proceed_always", name: "Yes, and auto-accept edits", kind: "allow_always" },
+          { optionId: "proceed_once", name: "Yes, and manually approve edits", kind: "allow_once" },
+          { optionId: "cancel", name: "No, keep planning", kind: "reject_once" },
+        ],
+      }));
+      if (nextMode) setMode(sessionId, nextMode);
+      return { result: { stopReason: "end_turn" } };
+    });
+    const pool = createAcpSessionPool();
+    const events: Array<Record<string, any>> = [];
+    const { service } = createService({
+      onEvent: ({ event }: AgentChatEventEnvelope) => events.push(event),
+      acpSpawnOverride: () => agent.child,
+      acpSessionPool: pool,
+    });
+    try {
+      const { id: sessionId } = await service.createSession({
+        laneId: "lane-1", provider: "qwen", model: "qwen3-coder-plus", modelId: "qwen/qwen3-coder-plus", permissionMode,
+      });
+      const shownMode = async () => (await service.getSessionSummary(sessionId))?.permissionMode;
+      const cards = () => events.filter((event) => event.type === "approval_request");
+      void service.sendMessage({ sessionId, text: "add a greeting" });
+      await vi.waitFor(() => expect(cards()).toHaveLength(1));
+      expect(cards()[0]!.detail.request).toMatchObject({ kind: "plan_approval", description: "# The plan" });
+      expect(await shownMode()).toBe("plan");
+      // A client that sends back the Plan it was shown does not change the person's mode.
+      await service.updateSession({ sessionId, permissionMode: "plan" });
+
+      await service.respondToInput({
+        sessionId, itemId: cards()[0]!.itemId, decision, ...(decision === "decline" ? { responseText: "Add tests first" } : {}),
+      });
+      await vi.waitFor(() => expect(answers).toEqual([{ outcome: { outcome: "selected", optionId } }]));
+      await vi.waitFor(async () => expect(await shownMode()).toBe(shownAfter));
+      if (decision === "decline") {
+        await vi.waitFor(() => expect(JSON.stringify(agent.received.filter((entry) => entry.method === "session/prompt")[1])).toContain("Add tests first"));
+      }
+    } finally {
+      await pool.disposeAll("test teardown");
+      void service.disposeAll();
+    }
+  });
+});
+
 describe("OpenCode chats in plan mode", () => {
   // OpenCode's ask leaves out every `cd` and the folder of the call.
   it("runs a read without a card only when the whole tool call reads", async () => {

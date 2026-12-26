@@ -581,9 +581,9 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
    * chats were read only up to the page limit, so a lane known only from its
    * older chats can be missing.
    */
-  const lanesComputerDeleted = async (machines: Promise<CloudMachinesResult>): Promise<{ lanes: CloudStatusDeletedLane[]; partial: boolean } | null> => {
+  const lanesComputerDeleted = async (machines: Promise<CloudMachinesResult>): Promise<{ lanes: CloudStatusDeletedLane[]; partial: boolean; chatTitles: ReadonlyMap<string, string> } | null> => {
     try {
-      const { lanes, failed, unread, chatsComplete } = await readLanes({ machines, backups: false });
+      const { lanes, failed, unread, chatsComplete, chatRows } = await readLanes({ machines, backups: false });
       // Either source unread: the list would be short, so status says it couldn't read it.
       if (failed.has("kept") || failed.has("chats")) {
         logger.warn?.("cloud.status_deleted_lanes_unread", { unread });
@@ -599,7 +599,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
           deletedAt: lane.deleted?.at ?? null,
           why: lane.deleted?.sentence ?? "",
         }));
-      return { lanes: gone, partial: !chatsComplete };
+      return { lanes: gone, partial: !chatsComplete, chatTitles: new Map(chatRows.flatMap((chat) => (chat.title ? [[chat.chatId, chat.title] as const] : []))) };
     } catch (error) {
       logger.warn?.("cloud.status_deleted_lanes_failed", { error: getErrorMessage(error) });
       return null;
