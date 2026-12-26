@@ -240,6 +240,7 @@ export function IssueCreateDialog({ request, onClose }: { request: IssueCreateRe
   const [jiraProjectsLoaded, setJiraProjectsLoaded] = useState(false);
   const jiraProjectDefaulted = useRef(false);
   const jiraProjectTouched = useRef(false);
+  const jiraIdentity = jiraConnectionIdentity(jiraConnection.status);
   useEffect(() => {
     const readPin = pinRef.current;
     if (provider !== "jira" || !readPin) return;
@@ -261,31 +262,31 @@ export function IssueCreateDialog({ request, onClose }: { request: IssueCreateRe
   }, [jiraBindingRetry, pinKey, projectRoot, provider]);
   useEffect(() => {
     const siteUrl = jiraConnection.status?.siteUrl;
-    if (provider !== "jira" || !jiraConnection.status?.connected || !siteUrl) {
+    if (provider !== "jira" || jiraIdentity === null || !siteUrl) {
       setJiraProjectsLoaded(false);
       return;
     }
     let cancelled = false;
     setJiraProjectsLoaded(false);
-    void loadJiraProjects(projectRoot, { siteUrl, pin: pinRef.current }).then(() => {
-      if (!cancelled) setJiraProjectsLoaded(true);
-    }).catch(() => {
-      if (!cancelled) setJiraProjectsLoaded(true);
+    void loadJiraProjects(projectRoot, { siteUrl, pin: pinRef.current }).catch(() => undefined).then(() => {
+      if (cancelled) return;
+      // Another connection has other projects, so the default is chosen again.
+      jiraProjectDefaulted.current = false;
+      setJiraProjectsLoaded(true);
     });
     return () => { cancelled = true; };
-  }, [jiraConnection.status?.connected, jiraConnection.status?.siteUrl, pinKey, projectRoot, provider]);
+  }, [jiraConnection.status?.siteUrl, jiraIdentity, pinKey, projectRoot, provider]);
   useEffect(() => {
     if (provider !== "jira" || !jiraProjectsLoaded || !jiraBindingLoaded || jiraProjectDefaulted.current) return;
     jiraProjectDefaulted.current = true;
-    if (jiraProjectTouched.current) return;
-    const boundProjectKey = jiraBoundProjectKeys[0];
     const lastUsedProjectKey = jiraProjects.projects.some((entry) => entry.key === jira.projectKey) ? jira.projectKey : null;
+    if (jiraProjectTouched.current && lastUsedProjectKey) return;
+    const boundProjectKey = jiraBoundProjectKeys[0];
     const projectKey = boundProjectKey ?? lastUsedProjectKey ?? jiraProjects.projects[0]?.key;
     if (projectKey && projectKey !== jira.projectKey) {
       setJira((current) => ({ ...current, projectKey, issueTypeId: "", assigneeAccountId: null, priorityId: null, labels: [] }));
     }
   }, [jira.projectKey, jiraBindingLoaded, jiraBoundProjectKeys, jiraProjects.projects, jiraProjectsLoaded, provider]);
-  const jiraIdentity = jiraConnectionIdentity(jiraConnection.status);
   useEffect(() => {
     if (provider !== "jira" || jiraIdentity === null || !jira.projectKey) {
       setJiraMeta(null);
@@ -305,6 +306,8 @@ export function IssueCreateDialog({ request, onClose }: { request: IssueCreateRe
         const firstSupported = meta?.issueTypes.find((entry) => !entry.fields.some((field) => field.required && !field.supported));
         return { ...current, issueTypeId: firstSupported?.id ?? "" };
       });
+      // A pick that the pickers can't show came from another connection. It is not sent.
+      if (meta) setJira((current) => meta.priorities.some((entry) => entry.id === current.priorityId) ? current : { ...current, priorityId: null });
     }).catch((error: unknown) => {
       if (!cancelled) setJiraMetaError(error instanceof Error ? error.message : "Couldn't load Jira issue types.");
     });
@@ -312,7 +315,15 @@ export function IssueCreateDialog({ request, onClose }: { request: IssueCreateRe
       loadJiraAssignableUsers(projectRoot, { projectKey: jira.projectKey }, pinRef.current),
       loadJiraLabels(projectRoot, "", pinRef.current),
     ]).then(([users, labels]) => {
-      if (!cancelled) { setJiraUsers(users); setJiraLabels(labels); }
+      if (cancelled) return;
+      setJiraUsers(users);
+      setJiraLabels(labels);
+      if (!pinRef.current) return;
+      setJira((current) => ({
+        ...current,
+        assigneeAccountId: users.some((entry) => entry.accountId === current.assigneeAccountId) ? current.assigneeAccountId : null,
+        labels: current.labels.filter((label) => labels.includes(label)),
+      }));
     }).catch((error: unknown) => {
       if (!cancelled) setJiraCatalogError(error instanceof Error ? error.message : "Couldn't load Jira fields.");
     });
