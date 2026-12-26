@@ -65,6 +65,15 @@ export function createRuntimeEventSubscribeRetry() {
       }
     },
 
+    /** Drops one exact `(senderId, requestKey)` entry without prefix matching across paths. */
+    forgetExact(senderId: number, requestKey: string): void {
+      const key = keyOf(senderId, requestKey);
+      const stream = streams.get(key);
+      if (!stream) return;
+      if (stream.timer) clearTimeout(stream.timer);
+      streams.delete(key);
+    },
+
     /** Runs `retry` once, after the wait the failures in a row call for. */
     schedule(senderId: number, requestKey: string, retry: () => void): void {
       const stream = streamOf(keyOf(senderId, requestKey));

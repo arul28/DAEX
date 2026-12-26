@@ -420,6 +420,25 @@ export function createWindowBindingChanges(deps: WindowBindingChangesDeps) {
     return { markDispatched, finish };
   }
 
+  function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T | "aborted"> {
+    if (!signal) return promise;
+    if (signal.aborted) return Promise.resolve("aborted");
+    return new Promise<T | "aborted">((resolve, reject) => {
+      const onAbort = () => resolve("aborted");
+      signal.addEventListener("abort", onAbort, { once: true });
+      promise.then(
+        (value) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        (err) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(err);
+        },
+      );
+    });
+  }
+
   /**
    * Invokes a local-runtime IPC channel for `rootPath`. If main refuses with
    * `LOCAL_RUNTIME_ROOT_REFUSED_MESSAGE` while a local tab switch to that exact
@@ -431,8 +450,9 @@ export function createWindowBindingChanges(deps: WindowBindingChangesDeps) {
     channel: string,
     rootPath: string | null | undefined,
     payload: unknown,
-    options?: { isCancelled?: () => boolean },
+    options?: { isCancelled?: () => boolean; signal?: AbortSignal },
   ): Promise<T> {
+    const isCancelled = () => options?.signal?.aborted === true || options?.isCancelled?.() === true;
     const key = localSwitchKey(rootPath);
     const switchBefore = key ? pendingLocalSwitches.get(key) ?? null : null;
     const wasDispatchedBefore = switchBefore?.dispatched === true;
@@ -440,23 +460,23 @@ export function createWindowBindingChanges(deps: WindowBindingChangesDeps) {
       return (await deps.invoke(channel, payload)) as T;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      if (!key || !isLocalRuntimeRootRefusal(message) || options?.isCancelled?.()) throw error;
+      if (!key || !isLocalRuntimeRootRefusal(message) || isCancelled()) throw error;
       const switchEntry = pendingLocalSwitches.get(key) ?? switchBefore;
       if (!switchEntry) throw error;
       const alreadyDispatchedBeforeCall =
         switchBefore != null && switchEntry === switchBefore && wasDispatchedBefore;
       if (!alreadyDispatchedBeforeCall) {
-        await switchEntry.whenDispatched;
-        if (options?.isCancelled?.()) throw error;
+        const dispatchWait = await raceWithAbort(switchEntry.whenDispatched, options?.signal);
+        if (dispatchWait === "aborted" || isCancelled()) throw error;
         try {
           return (await deps.invoke(channel, payload)) as T;
         } catch (retryError) {
           const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
-          if (!isLocalRuntimeRootRefusal(retryMessage) || options?.isCancelled?.()) throw retryError;
+          if (!isLocalRuntimeRootRefusal(retryMessage) || isCancelled()) throw retryError;
         }
       }
-      const outcome = await switchEntry.settled;
-      if (outcome !== "succeeded" || options?.isCancelled?.()) throw error;
+      const outcome = await raceWithAbort(switchEntry.settled, options?.signal);
+      if (outcome !== "succeeded" || isCancelled()) throw error;
       return (await deps.invoke(channel, payload)) as T;
     }
   }

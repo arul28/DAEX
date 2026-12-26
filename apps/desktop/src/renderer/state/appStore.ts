@@ -4171,24 +4171,32 @@ const createAppState: StateCreator<AppState> = (set, get) => {
             const inFlightWaiter = isLocalRuntimeRootRefusal(rawMessage)
               ? (getInFlightLocalSwitch(projectKey) ?? inFlightWaiterBefore)
               : null;
+            let shouldStoreError = true;
             if (inFlightWaiter && !retriedAfterLocalSwitch) {
               retriedAfterLocalSwitch = true;
               const outcome = await inFlightWaiter.settled;
-              if (outcome === "succeeded") {
+              const stillCurrentAfterWait =
+                activeLaneRefreshToken === laneRefreshVersion &&
+                normalizeProjectKey(selectActiveProjectStateKey(get())) === projectKey &&
+                get().lanes.length === 0;
+              if (outcome === "succeeded" && stillCurrentAfterWait) {
                 if (pendingLaneRefreshRequest) {
                   nextRequest = mergeLaneRefreshRequests(nextRequest, pendingLaneRefreshRequest);
                   pendingLaneRefreshRequest = null;
                 }
                 continue;
               }
+              shouldStoreError = stillCurrentAfterWait;
             }
-            const cleanMessage = ipcErrorMessage(error).trim();
-            set({
-              lanesLoadError: {
-                projectKey,
-                message: cleanMessage || "Couldn't read this project's lanes.",
-              },
-            });
+            if (shouldStoreError) {
+              const cleanMessage = ipcErrorMessage(error).trim();
+              set({
+                lanesLoadError: {
+                  projectKey,
+                  message: cleanMessage || "Couldn't read this project's lanes.",
+                },
+              });
+            }
           }
           // A read queued behind this one (a lane lifecycle event's fresh
           // read) still runs: its lanes may be what this one could not see.

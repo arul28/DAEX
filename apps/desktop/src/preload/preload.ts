@@ -2999,7 +2999,7 @@ const invokeLocalRuntime = <T>(
   channel: string,
   rootPath: string | null | undefined,
   payload: unknown,
-  options?: { isCancelled?: () => boolean },
+  options?: { isCancelled?: () => boolean; signal?: AbortSignal },
 ): Promise<T> => windowBindingChanges.invokeLocalRuntime<T>(channel, rootPath, payload, options);
 
 async function callLocalProjectActionIfBound<T>(
@@ -4715,6 +4715,7 @@ const startPinnedRuntimeEventPump =
 // list then instead of waiting for the window to become visible again.
 const activeRuntimeEventResyncListeners = new Set<() => void>();
 let remoteRuntimeEventPollFailed = false;
+let activeRuntimeEventPollAbort: AbortController | null = null;
 
 function notifyActiveRuntimeEventResync(): void {
   for (const listener of [...activeRuntimeEventResyncListeners]) {
@@ -4734,6 +4735,8 @@ function subscribeActiveRuntimeEventResync(listener: () => void): () => void {
 }
 
 function clearPendingRemoteRuntimeEventPoll(): void {
+  activeRuntimeEventPollAbort?.abort();
+  activeRuntimeEventPollAbort = null;
   if (!remoteRuntimeEventTimer) return;
   clearTimeout(remoteRuntimeEventTimer);
   remoteRuntimeEventTimer = null;
@@ -4877,6 +4880,7 @@ async function pollRemoteRuntimeEvents(): Promise<void> {
   let nextDelayMs: number | null = null;
   let pollingBindingKey: string | null = null;
   let pollingGeneration = projectBindingGeneration;
+  let pollAbort: AbortController | null = null;
   try {
     const binding = await getProjectRuntimeBinding();
     if (!binding) {
@@ -4933,27 +4937,39 @@ async function pollRemoteRuntimeEvents(): Promise<void> {
     } satisfies RemoteRuntimeStreamEventsRequest;
     const suppressingInitialRemoteReplay =
       binding.kind === "remote" && request.replay === false;
-    const batch =
-      binding.kind === "remote"
-        ? ((await ipcRenderer.invoke(IPC.remoteRuntimeStreamEvents, {
-            id: binding.targetId,
-            projectId: binding.projectId,
-            request,
-            ...(remoteRuntimeEventCatchUpInProgress ? { forceResync: true } : {}),
-          })) as RemoteRuntimeStreamEventsResult)
-        : await invokeLocalRuntime<RemoteRuntimeStreamEventsResult>(
-            IPC.localRuntimeStreamEvents,
-            binding.rootPath,
-            {
-              rootPath: binding.rootPath,
-              request,
-            },
-          );
-
-    if (
+    const isStaleActivePoll = (): boolean =>
       currentProjectBinding?.key !== pollingBindingKey ||
-      projectBindingGeneration !== pollingGeneration
-    ) {
+      projectBindingGeneration !== pollingGeneration;
+    let batch: RemoteRuntimeStreamEventsResult;
+    if (binding.kind === "remote") {
+      batch = (await ipcRenderer.invoke(IPC.remoteRuntimeStreamEvents, {
+        id: binding.targetId,
+        projectId: binding.projectId,
+        request,
+        ...(remoteRuntimeEventCatchUpInProgress ? { forceResync: true } : {}),
+      })) as RemoteRuntimeStreamEventsResult;
+    } else {
+      pollAbort = new AbortController();
+      activeRuntimeEventPollAbort = pollAbort;
+      if (isStaleActivePoll()) pollAbort.abort();
+      batch = await invokeLocalRuntime<RemoteRuntimeStreamEventsResult>(
+        IPC.localRuntimeStreamEvents,
+        binding.rootPath,
+        {
+          rootPath: binding.rootPath,
+          request,
+        },
+        {
+          isCancelled: isStaleActivePoll,
+          signal: pollAbort.signal,
+        },
+      );
+    }
+
+    if (isStaleActivePoll()) {
+      if (binding.kind === "local" && currentProjectBinding?.key !== binding.key) {
+        pinnedRuntimeEvents.releaseRuntimeEventSubscriptionIfUnpinned(binding);
+      }
       nextDelayMs = 0;
       return;
     }
@@ -5034,6 +5050,9 @@ async function pollRemoteRuntimeEvents(): Promise<void> {
       nextDelayMs = 2_000;
     }
   } finally {
+    if (pollAbort && activeRuntimeEventPollAbort === pollAbort) {
+      activeRuntimeEventPollAbort = null;
+    }
     remoteRuntimeEventInFlight = false;
     if (remoteRuntimeEventRepollWhenDone) {
       remoteRuntimeEventRepollWhenDone = false;
