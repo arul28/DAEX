@@ -386,10 +386,11 @@ describe("appStore", () => {
 
     it("awaits in-flight local switch across surface stores without sticking lanesLoadError and strips Electron IPC wrapper on real errors", async () => {
       const repoB: ProjectInfo = { rootPath: "/local/repo-b", displayName: "Repo B", baseRef: "main" };
-      const bindingB = { kind: "local" as const, key: `local:${repoB.rootPath}`, rootPath: repoB.rootPath, displayName: repoB.displayName };
-      const surface = createProjectAppStore(repoB, bindingB);
+      const surfaceRoot = `${repoB.rootPath}/`;
+      const bindingB = { kind: "local" as const, key: `local:${surfaceRoot}`, rootPath: surfaceRoot, displayName: repoB.displayName };
+      const surface = createProjectAppStore({ ...repoB, rootPath: surfaceRoot }, bindingB);
       try {
-        surface.setState({ lanes: [], laneSnapshots: [], lanesLoadError: { projectKey: repoB.rootPath, message: "stale error" } });
+        surface.setState({ lanes: [], laneSnapshots: [], lanesLoadError: { projectKey: surfaceRoot, message: LOCAL_RUNTIME_ROOT_REFUSED_MESSAGE } });
         useAppStore.setState({
           openProjectTabRoots: [repoB.rootPath],
           projectInfoByRoot: { [repoB.rootPath]: repoB },
@@ -402,8 +403,9 @@ describe("appStore", () => {
         const switchDeferred = new Promise<ProjectInfo>((resolve) => { resolveSwitch = resolve; });
         vi.mocked(window.ade.project.switchToPath).mockReturnValueOnce(switchDeferred);
 
-        // 1) Starting a warm local tab switch on rootAppStore clears stale surface lanesLoadError immediately.
-        const switching = useAppStore.getState().switchProjectToPath(`${repoB.rootPath}/`, { skipWorktreeGate: true });
+        // 1) Starting a warm local tab switch on rootAppStore clears stale refusal lanesLoadError on matching surface store.
+        const switching = useAppStore.getState().switchProjectToPath(repoB.rootPath, { skipWorktreeGate: true });
+        expect(useAppStore.getState().projectTransition).toBeNull();
         expect(selectLanesLoadError(surface.getState())).toBeNull();
 
         // 2) Surface refreshLanes hitting a transient refusal during the switch awaits switch settlement in-loop,

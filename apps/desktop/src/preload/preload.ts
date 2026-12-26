@@ -2999,7 +2999,8 @@ const invokeLocalRuntime = <T>(
   channel: string,
   rootPath: string | null | undefined,
   payload: unknown,
-): Promise<T> => windowBindingChanges.invokeLocalRuntime<T>(channel, rootPath, payload);
+  options?: { isCancelled?: () => boolean },
+): Promise<T> => windowBindingChanges.invokeLocalRuntime<T>(channel, rootPath, payload, options);
 
 async function callLocalProjectActionIfBound<T>(
   domain: string,

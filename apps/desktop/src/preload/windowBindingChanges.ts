@@ -45,6 +45,13 @@ type PendingLocalSwitch = {
 function localSwitchKey(rootPath: string | null | undefined): string {
   const trimmed = typeof rootPath === "string" ? rootPath.trim() : "";
   if (!trimmed) return "";
+  // On POSIX, backslashes are literal filename characters (not path separators),
+  // so avoid normalizeSeparators rewriting `\` -> `/` when a POSIX path contains `\`.
+  if (process.platform !== "win32" && trimmed.includes("\\")) {
+    const collapsed = trimmed.replace(/\/+/g, "/");
+    const withoutTrailing = collapsed.length > 1 ? collapsed.replace(/\/+$/g, "") : collapsed;
+    return process.platform === "darwin" ? withoutTrailing.toLowerCase() : withoutTrailing;
+  }
   return normalizePathForComparison(trimmed, process.platform);
 }
 
@@ -424,6 +431,7 @@ export function createWindowBindingChanges(deps: WindowBindingChangesDeps) {
     channel: string,
     rootPath: string | null | undefined,
     payload: unknown,
+    options?: { isCancelled?: () => boolean },
   ): Promise<T> {
     const key = localSwitchKey(rootPath);
     const switchBefore = key ? pendingLocalSwitches.get(key) ?? null : null;
@@ -432,22 +440,23 @@ export function createWindowBindingChanges(deps: WindowBindingChangesDeps) {
       return (await deps.invoke(channel, payload)) as T;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      if (!key || !isLocalRuntimeRootRefusal(message)) throw error;
+      if (!key || !isLocalRuntimeRootRefusal(message) || options?.isCancelled?.()) throw error;
       const switchEntry = pendingLocalSwitches.get(key) ?? switchBefore;
       if (!switchEntry) throw error;
       const alreadyDispatchedBeforeCall =
         switchBefore != null && switchEntry === switchBefore && wasDispatchedBefore;
       if (!alreadyDispatchedBeforeCall) {
         await switchEntry.whenDispatched;
+        if (options?.isCancelled?.()) throw error;
         try {
           return (await deps.invoke(channel, payload)) as T;
         } catch (retryError) {
           const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
-          if (!isLocalRuntimeRootRefusal(retryMessage)) throw retryError;
+          if (!isLocalRuntimeRootRefusal(retryMessage) || options?.isCancelled?.()) throw retryError;
         }
       }
       const outcome = await switchEntry.settled;
-      if (outcome !== "succeeded") throw error;
+      if (outcome !== "succeeded" || options?.isCancelled?.()) throw error;
       return (await deps.invoke(channel, payload)) as T;
     }
   }

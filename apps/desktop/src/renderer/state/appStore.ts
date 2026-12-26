@@ -2651,7 +2651,7 @@ function getInFlightLocalSwitch(projectKey: string): LocalSwitchWaiter | null {
 function clearStaleLanesLoadErrorForLocalRoot(rootPath: string): void {
   for (const store of new Set<AppStoreApi>([rootAppStore, ...openSurfaceStores()])) {
     const failed = store.getState().lanesLoadError;
-    if (failed && sameLocalPath(failed.projectKey, rootPath)) {
+    if (failed && isLocalRuntimeRootRefusal(failed.message) && sameLocalPath(failed.projectKey, rootPath)) {
       store.setState({ lanesLoadError: null });
     }
   }
