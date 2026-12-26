@@ -1889,6 +1889,7 @@ import {
   parseAgentChatTranscript,
   parseAgentChatTranscriptAsync,
   readSteerQueueStanding,
+  retractedMessageIds,
   steerReachedModel,
   type UserMessageChatEvent,
 } from "../../../shared/chatTranscript";
@@ -23598,7 +23599,9 @@ export function createAgentChatService(args: {
     // covers through it covers all of it.
     const fromTranscript: Array<SessionMetadataConversationEntry & { displayText?: string; turnId?: string; messageId?: string; at?: string }> = [];
     try {
-      for (const { event, timestamp } of readRecentTranscriptEnvelopes(managed)) {
+      const envelopes = readRecentTranscriptEnvelopes(managed);
+      const retracted = retractedMessageIds(envelopes);
+      for (const { event, timestamp } of envelopes) {
         if (sinceIso && timestamp < sinceIso) continue;
         if (isCtoReviewMessage(event)) continue;
         if (event.type === "user_message") {
@@ -23606,6 +23609,7 @@ export function createAgentChatService(args: {
           const displayText = event.displayText?.trim();
           if (text) fromTranscript.push({ role: "user", text, at: timestamp, ...(displayText ? { displayText } : {}) });
         } else if (event.type === "text") {
+          if (retracted.has(event.messageId?.trim() ?? "")) continue;
           const last = fromTranscript[fromTranscript.length - 1];
           if (last?.role === "assistant" && last.turnId === event.turnId) {
             last.text = joinAssistantChunk(last, event);

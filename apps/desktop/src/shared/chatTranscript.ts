@@ -551,9 +551,10 @@ export function canonicalSteerRows(
 }
 
 /**
- * The replies a transcript took back (`transcript_retraction`: a Claude message
- * another supersedes, a refusal fallback, a reply Copilot starts again). A
- * reader of the text skips them; the retraction can come after the text.
+ * The replies a transcript took back (`transcript_retraction`: a reply Copilot
+ * starts again). A reader of the text skips them; the retraction can come after
+ * the text. Claude's retractions match no text yet: they name the SDK's own
+ * uuids, and the text is stored under the API's message id.
  */
 export function retractedMessageIds(envelopes: readonly AgentChatEventEnvelope[]): ReadonlySet<string> {
   const ids = new Set<string>();

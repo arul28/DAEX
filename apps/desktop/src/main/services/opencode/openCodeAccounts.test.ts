@@ -16,6 +16,7 @@ import { resolveAdeOpenCodeStoreDir } from "../../../shared/opencodeDataHome";
 
 const server = vi.hoisted(() => ({
   failRemoves: 0,
+  onRemove: () => {},
   connects: [] as Array<{ integrationID: string; methodID: string }>,
   revoked: [] as string[],
   client: null as unknown,
@@ -94,6 +95,7 @@ function fakeOpenCodeClient() {
         }
       },
       remove: async ({ credentialID }: { credentialID: string }) => {
+        server.onRemove();
         if (server.failRemoves > 0) {
           server.failRemoves -= 1;
           throw new Error("database is locked");
@@ -169,6 +171,7 @@ beforeEach(() => {
   process.env.ADE_HOME = path.join(root, "home");
   process.env.ADE_OPENCODE_XDG_ROOT = path.join(root, "xdg");
   server.failRemoves = 0;
+  server.onRemove = () => {};
   server.connects = [];
   server.revoked = [];
   server.client = fakeOpenCodeClient();
@@ -232,7 +235,14 @@ describe("OpenCode accounts", () => {
     ["a copy that moves away", 0, carryRemove],
     ["a copy OpenCode fails to remove", 1, carryRemove],
   ])("%s takes the opencode.ai login off this computer without revoking it", async (_label, failRemoves, remove) => {
-    const { readOpenCodeCredentials } = await import("./openCodeCredentials");
+    const { readOpenCodeCarryCredential, readOpenCodeCredentials, resolveAdeOpenCodeDbPath } = await import("./openCodeCredentials");
+    const { OPENCODE_DB_REL, carryRow } = await import("../providerLogins/providerLoginCarry");
+    // What the account would take if the removal stopped here.
+    const halfway: unknown[] = [];
+    server.onRemove = () => {
+      const row = Buffer.from(JSON.stringify(readOpenCodeCarryCredential(resolveAdeOpenCodeDbPath())));
+      halfway.push(carryRow("opencode").parse!({} as never, new Map([[OPENCODE_DB_REL, row]]), {} as never));
+    };
     insertCredential({
       id: "zen",
       integration: "opencode",
@@ -246,6 +256,7 @@ describe("OpenCode accounts", () => {
 
     expect(readOpenCodeCredentials()).toEqual([]);
     expect(server.revoked).toEqual([]);
+    expect(halfway).toEqual([{ logins: [], skipped: [] }]);
   });
 
   it("keeps a synced cloud login signed in when the ADE account cannot be updated", async () => {

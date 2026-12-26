@@ -4,6 +4,7 @@ import {
   flushAllQueuedTranscriptWrites,
   fs,
   mockState,
+  parseAgentChatTranscript,
   path,
   readPersistedChatState,
   writePersistedChatState,
@@ -959,6 +960,17 @@ describe("copilot chat runtime", () => {
       entries?.filter((entry) => entry.role === "assistant").map((entry) => entry.text);
     expect(replies((await harness.service.getChatTranscript({ sessionId: session.id })).entries)).toEqual(shown);
     expect(replies(readPersistedChatState(session.id).recentConversationEntries)).toEqual(shown);
+    // And a new Copilot session after a restart, which gets the end of the chat from its transcript.
+    const { parseAgentChatTranscript: parse } = await vi.importActual<typeof import("../../../shared/chatTranscript")>("../../../shared/chatTranscript");
+    vi.mocked(parseAgentChatTranscript).mockImplementation(parse);
+    await flushAllQueuedTranscriptWrites();
+    harness.service.forceDisposeAll();
+    const { service: reopened } = createService();
+    mockState.copilotPooled.send.mockClear();
+    await reopened.resumeSession({ sessionId: session.id });
+    await reopened.sendMessage({ sessionId: session.id, text: "and now?" });
+    await waitFor(() => mockState.copilotPooled.send.mock.calls.length > 0);
+    expect(String(mockState.copilotPooled.send.mock.calls[0]?.[1])).toContain(`User: hi\nAssistant: ${shown[0]}\n\nand now?`);
   });
 
   // Which Copilot failures reach Sentry as issues, and what they carry. The
