@@ -8,6 +8,7 @@
 import type { AgentChatScheduledWorkIdentity } from "./types/chat";
 
 export const CHANGED_WHILE_ASLEEP_MESSAGE = "This changed while the computer slept. Look again.";
+export const CHANGED_WHILE_WAKING_MESSAGE = "This changed while the computer woke up. Look again.";
 
 /** The identity a request carries, or undefined when it carries none. */
 export function readScheduledWorkIdentity(value: unknown): AgentChatScheduledWorkIdentity | undefined {

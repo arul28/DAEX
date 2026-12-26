@@ -126,6 +126,14 @@ describe("chatActionsCache", () => {
       expect(await windows[1]!.proofIds("chat-1")).toBeNull();
       expect(await windows[1]!.proofIds("chat-29")).not.toBeNull();
       expect(db.stores.parts!.size).toBe(db.stores.uses!.size);
+
+      // A chat with no proof leaves only a time, and these records count too.
+      for (let index = 0; index < 40; index += 1) {
+        vi.setSystemTime(2_000 + index);
+        await windows[0]!.answered(`${"none".repeat(5_000)}-${index}`, 2_000 + index, []);
+      }
+      const kept = [...db.stores.uses!.values()] as Array<{ key: string; chars: number }>;
+      expect(kept.reduce((sum, use) => sum + use.key.length + use.chars, 0)).toBeLessThanOrEqual(512 * 1024);
     } finally {
       vi.useRealTimers();
     }

@@ -222,9 +222,11 @@ function pinScopeKey(pin: OpenProjectBinding | null): string {
 function useCachedRead<T>(
   cacheKey: string | null,
   read: () => Promise<T> | null,
-  options: { rereadToken?: string | null; once?: boolean; enabled?: boolean } = {},
+  /** `remote`: another computer answers, so the answer goes when the DAEX account changes. */
+  options: { remote: boolean; rereadToken?: string | null; once?: boolean; enabled?: boolean },
 ): T | null {
-  const accountEpoch = useAccountOwnedDropEpoch();
+  const { remote } = options;
+  const accountEpoch = useAccountOwnedDropEpoch(remote);
   const [answer, setAnswer] = useState<{ epoch: number; key: string; value: T } | null>(null);
   const enabled = options.enabled !== false;
   useEffect(() => {
@@ -234,7 +236,7 @@ function useCachedRead<T>(
     if (!pending) return;
     let cancelled = false;
     pending.then((value) => {
-      if (cancelled || !isAccountReadCurrent(stamp)) return;
+      if (cancelled || (remote && !isAccountReadCurrent(stamp))) return;
       readCache.set(cacheKey, value);
       setAnswer({ epoch: accountEpoch, key: cacheKey, value });
     }).catch(() => undefined);
@@ -243,7 +245,7 @@ function useCachedRead<T>(
     };
     // `read` is rebuilt each render; the key, account epoch, enabled flag and token say when to call it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [accountEpoch, cacheKey, enabled, options.rereadToken]);
+  }, [accountEpoch, cacheKey, enabled, options.rereadToken, remote]);
   if (!cacheKey) return null;
   if (answer?.epoch === accountEpoch && answer.key === cacheKey) return answer.value;
   return (readCache.get(cacheKey) as T | undefined) ?? null;
@@ -283,7 +285,7 @@ export function ChatAccountNote({
   const turnAccount = useMemo(() => latestTurnAccount(events), [events]);
   const multi = isProviderInstanceProvider(provider) ? provider : null;
   const boundInstanceId = multi ? (clean(instanceId) ?? multi) : null;
-  const accountEpoch = useAccountOwnedDropEpoch();
+  const accountEpoch = useAccountOwnedDropEpoch(scope.isRemote);
   const [wokenRegistry, setWokenRegistry] = useState<{
     epoch: number;
     sessionId: string;
@@ -293,7 +295,7 @@ export function ChatAccountNote({
   const liveInstances = useCachedRead<ProviderInstance[]>(
     multi ? `accounts|${pinScopeKey(runtimePin)}|${multi}` : null,
     () => (multi ? window.ade?.providerInstances?.list({ provider: multi }, runtimePin) ?? null : null),
-    { rereadToken: `${boundInstanceId ?? ""}|${computerAway ? "away" : "live"}`, enabled: !computerAway },
+    { remote: scope.isRemote, rereadToken: `${boundInstanceId ?? ""}|${computerAway ? "away" : "live"}`, enabled: !computerAway },
   );
   const instances = liveInstances
     ?? (wokenRegistry?.epoch === accountEpoch && wokenRegistry.sessionId === sessionId ? wokenRegistry.instances : null);
@@ -307,7 +309,7 @@ export function ChatAccountNote({
       ? window.ade.apiCredentials.list({}, runtimePin)
         .then((rows) => clean(rows.find((row) => row.credentialId === keyId)?.label))
       : null,
-    { once: true, enabled: !computerAway },
+    { remote: scope.isRemote, once: true, enabled: !computerAway },
   );
   const liveModel = useMemo(
     () => resolveChatAccountNote({

@@ -100496,18 +100496,18 @@ export function createAgentChatService(args: {
         ? CHANGED_WHILE_ASLEEP_MESSAGE
         : `Scheduled work '${normalizedScheduleId}' was not found in chat '${normalizedSessionId}'.`, "user");
     }
-    const check: ChatScheduledWorkCheck | undefined = ifUnchanged && ((current) => {
-      if (!isScheduledWorkUnchanged(toScheduledWorkItem(current), ifUnchanged)) {
+    // The scheduler runs this in the step that cancels, so a refused cancel leaves no note behind.
+    let noted = false;
+    const check: ChatScheduledWorkCheck = (current) => {
+      if (ifUnchanged && !isScheduledWorkUnchanged(toScheduledWorkItem(current), ifUnchanged)) {
         throw new AdeExpectedError(CHANGED_WHILE_ASLEEP_MESSAGE, "user");
       }
-    });
-    // Before the notes below; the scheduler runs it again in the step that cancels.
-    check?.(existing);
-    if (isAutoResumeScheduledWork(existing)) {
-      autoResume.noteScheduleDismissed(normalizedSessionId);
-    }
-    // The transcript must read this as the user's cancel, never as a delivery.
-    userCancelledScheduleIds.add(existing.id);
+      if (noted) return;
+      noted = true;
+      if (isAutoResumeScheduledWork(current)) autoResume.noteScheduleDismissed(normalizedSessionId);
+      // The transcript must read this as the user's cancel, never as a delivery.
+      userCancelledScheduleIds.add(current.id);
+    };
     if (existing.provider === "claude") {
       const cancellation = await requestClaudeScheduledWorkCancellation(
         [existing],

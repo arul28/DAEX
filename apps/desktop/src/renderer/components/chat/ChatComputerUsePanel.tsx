@@ -642,7 +642,7 @@ export function ChatComputerUsePanel({
       setError(null);
       setBusyIds((current) => new Set([...current, ...targets.map((target) => target.id)]));
       try {
-        await availability.runOnAwakeComputer("proof", async ({ livePin, woke, isCurrent }) => {
+        await availability.runOnAwakeComputer("proof", async ({ livePin, woke, isCurrent, assertCheckCurrent }) => {
           const pin = requireChatPin(livePin ?? scope.pin);
           if (woke || listIsSaved) {
             const live = await onRefresh(pin);
@@ -657,6 +657,7 @@ export function ChatComputerUsePanel({
               return;
             }
           }
+          assertCheckCurrent();
           try {
             await change(pin);
           } finally {

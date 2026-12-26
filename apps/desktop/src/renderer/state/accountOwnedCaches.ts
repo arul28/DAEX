@@ -129,8 +129,7 @@ export function useAccountOwnedDropEpoch(owned = true): number {
  * effect that lists it runs again exactly when its copy's data was dropped.
  */
 export function useAccountOwnedReadEpoch(copyKey: string | null | undefined): number {
-  const epoch = useAccountOwnedDropEpoch();
-  return isAccountOwnedCopyKey(copyKey) ? epoch : 0;
+  return useAccountOwnedDropEpoch(isAccountOwnedCopyKey(copyKey));
 }
 
 /**
@@ -139,13 +138,15 @@ export function useAccountOwnedReadEpoch(copyKey: string | null | undefined): nu
  * reads key on `useAccountOwnedReadEpoch` to run again.
  */
 export function useOnAccountOwnedDrop(copyKey: string | null | undefined, reset: () => void): void {
-  const epoch = useAccountOwnedDropEpoch();
-  const seenRef = useRef(epoch);
+  // This computer's own copy drops nothing, so it does not subscribe.
+  const owned = isAccountOwnedCopyKey(copyKey);
+  const epoch = useAccountOwnedDropEpoch(owned);
+  const seenRef = useRef(owned ? epoch : null);
   const resetRef = useRef(reset);
   resetRef.current = reset;
   useEffect(() => {
-    if (seenRef.current === epoch) return;
-    seenRef.current = epoch;
-    if (isAccountOwnedCopyKey(copyKey)) resetRef.current();
-  }, [copyKey, epoch]);
+    const seen = seenRef.current;
+    seenRef.current = owned ? epoch : null;
+    if (owned && seen !== null && seen !== epoch) resetRef.current();
+  }, [epoch, owned]);
 }

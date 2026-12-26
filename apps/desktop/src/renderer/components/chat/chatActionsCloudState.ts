@@ -8,6 +8,7 @@ import {
   type MutableRefObject, type ReactNode,
 } from "react";
 import { BRAND } from "../../../shared/brand";
+import { CHANGED_WHILE_WAKING_MESSAGE } from "../../../shared/chatActionsGuard";
 import { parseProofCitationUrl, proofCompareBlocks } from "../../../shared/proofCitation";
 import { readChatTurns } from "../../../shared/proofDrawerModel";
 import { attachedShellNestParentId } from "../../../shared/sessionSpawnNesting";
@@ -31,7 +32,9 @@ import {
   cloudConnectionMachineKey, isSavedChatsPin, savedChatLocationForSession, savedChatSummary,
 } from "../../state/cloudSavedChats";
 import { savedChatsMachineKey } from "../../../shared/cloudSavedChats";
-import { awakeSessionPin, cloudComputerGone, cloudMachineKeyAtRest } from "../../state/cloudSavedChatsSync";
+import {
+  awakeSessionPin, cloudComputerGone, cloudMachineKeyAtRest, machineOnline, subscribeCloudConnectionOnline,
+} from "../../state/cloudSavedChatsSync";
 import { showToast } from "../app/toast/toastStore";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { cloudWakeFailureSentence, useChatMachineWake } from "./useChatMachineWake";
@@ -139,6 +142,13 @@ export type ChatActionRunContext = {
   woke: boolean;
   /** Re-check after every async read/verification before dispatching a mutation or updating state. */
   isCurrent: () => boolean;
+  /**
+   * Call right before a change is sent. It throws, and so nothing changes and
+   * the row shows why, when the check that allowed the change is old: the
+   * computer went away after the check started, or a newer read answered
+   * before it (`newest` false).
+   */
+  assertCheckCurrent: (newest?: boolean) => void;
 };
 export type ChatActionRunOptions = { itemId?: string | null; onError?: (message: string) => void; errorTitle?: string };
 
@@ -172,7 +182,9 @@ const DEFAULT_AVAILABILITY: ChatActionsAvailability = {
   reachState: "awake", away: false, asleep: false, disconnected: false, gone: false, isMac: false, canWake: false,
   waking: false, wakingLabel: "Waking…", isRowWaking: NO_FALSE, isItemWaking: NO_FALSE, isItemPending: NO_FALSE,
   blockedReason: null, blockedTitle: null,
-  runOnAwakeComputer: async (_rowKey, action) => await action({ livePin: null, woke: false, isCurrent: () => true }),
+  runOnAwakeComputer: async (_rowKey, action) => await action({
+    livePin: null, woke: false, isCurrent: () => true, assertCheckCurrent: () => undefined,
+  }),
 };
 
 const ChatActionsAvailabilityContext = createContext<ChatActionsAvailability>(DEFAULT_AVAILABILITY);
@@ -191,12 +203,28 @@ function sameSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
   return true;
 }
 
-export function useChatActionsAvailability(): ChatActionsAvailability {
+/** Sees the computer behind `pin` go away, also while the pane still shows the saved pin of that computer. */
+function watchComputerGoingAway(pin: OpenProjectBinding | null): { wentAway: () => boolean; stop: () => void } {
+  if (pin?.kind !== "remote") return { wentAway: NO_FALSE, stop: () => undefined };
+  let online = machineOnline(pin.targetId);
+  let wentAway = false;
+  const stop = subscribeCloudConnectionOnline(() => {
+    const now = machineOnline(pin.targetId);
+    if (online && !now) wentAway = true;
+    online = now;
+  });
+  return { wentAway: () => wentAway, stop };
+}
+
+/** `wakeGeneration`: the pane's `useChatListGeneration`. */
+export function useChatActionsAvailability(wakeGeneration: number): ChatActionsAvailability {
   const scope = useChatRuntimeScope();
   const machine = useChatMachineWake();
   const accountEpoch = useAccountOwnedDropEpoch(scope.isRemote);
   const [pendingUi, setPendingUi] = useState(NOTHING_PENDING);
   const opGenRef = useRef(0);
+  const wakeGenerationRef = useRef(wakeGeneration);
+  wakeGenerationRef.current = wakeGeneration;
   /** Made at the first click. */
   const pendingOpsRef = useRef<Map<string, PendingEntry> | null>(null);
   const wakeInFlightRef = useRef<{ isCurrent: () => boolean; promise: Promise<WakeOutcome> } | null>(null);
@@ -342,7 +370,20 @@ export function useChatActionsAvailability(): ChatActionsAvailability {
           if (!wakeResult.ok) { reportError(wakeResult.error); return undefined; }
           livePin = wakeResult.livePin;
         }
-        return await action({ livePin, woke: needsWake, isCurrent });
+        const checkGeneration = wakeGenerationRef.current;
+        const watch = watchComputerGoingAway(livePin);
+        try {
+          return await action({
+            livePin, woke: needsWake, isCurrent,
+            assertCheckCurrent: (newest = true) => {
+              if (!newest || wakeGenerationRef.current !== checkGeneration || watch.wentAway()) {
+                throw new Error(CHANGED_WHILE_WAKING_MESSAGE);
+              }
+            },
+          });
+        } finally {
+          watch.stop();
+        }
       } catch (error) {
         reportError(plainErrorText(error, "Please try again."));
         return undefined;
@@ -390,9 +431,9 @@ export function useChatActionsAvailability(): ChatActionsAvailability {
 }
 
 export function ChatActionsAvailabilityProvider({
-  availabilityRef, children,
-}: { availabilityRef?: MutableRefObject<ChatActionsAvailability | null>; children: ReactNode }) {
-  const availability = useChatActionsAvailability();
+  availabilityRef, wakeGeneration, children,
+}: { availabilityRef?: MutableRefObject<ChatActionsAvailability | null>; wakeGeneration: number; children: ReactNode }) {
+  const availability = useChatActionsAvailability(wakeGeneration);
   if (availabilityRef) availabilityRef.current = availability;
   return createElement(ChatActionsAvailabilityContext.Provider, { value: availability }, children);
 }

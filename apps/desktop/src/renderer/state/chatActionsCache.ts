@@ -10,7 +10,7 @@
  *   whichever window made it. The window itself remembers nothing.
  * - Nothing is mirrored in memory. `useSavedChatPart` reads one part of one
  *   chat, only while the pane needs it.
- * - The size limit is enforced in the write transaction, over every record,
+ * - The size limit, in characters, is enforced in the write transaction, over every record,
  *   oldest use first. `uses` holds the sizes, so no other part is read for it.
  */
 
@@ -186,9 +186,11 @@ function writePart(account: string, sessionId: string, part: Part, text: string 
       if (mine.result && mine.result.readAtMs > readAtMs && mine.result.readAtMs <= now) return;
       // A delete leaves its time behind (no text), so an older read cannot bring the part back.
       uses.put({ key, chars: text?.length ?? 0, usedAtMs: now, readAtMs } satisfies Use);
-      if ((held.result ?? null) === text) return;
-      if (text == null) { parts.delete(key); return; }
-      parts.put(text, key);
+      const same = (held.result ?? null) === text;
+      if (same && mine.result) return;
+      if (!same && text == null) parts.delete(key);
+      else if (!same) parts.put(text, key);
+      // A record was added or changed; one that holds only a time counts by its key.
       const all: IDBRequest<Use[]> = uses.getAll();
       all.onsuccess = () => {
         let total = all.result.reduce((sum, use) => sum + use.chars + use.key.length, 0);

@@ -7639,7 +7639,9 @@ function AgentChatPaneContent({
     const avail = actionsAvailabilityRef.current;
     return avail
       ? avail.runOnAwakeComputer(rowKey, fn, options)
-      : Promise.resolve(fn({ livePin: chatRuntimePinRef.current, woke: false, isCurrent: () => true }));
+      : Promise.resolve(fn({
+        livePin: chatRuntimePinRef.current, woke: false, isCurrent: () => true, assertCheckCurrent: () => undefined,
+      }));
   }, []);
   // Read by the @-menu: its rows come from this slice while the computer rests.
   const chatMachineEntryRef = useRef(chatMachineEntry);
@@ -9553,15 +9555,17 @@ function AgentChatPaneContent({
     sessionId: string,
     unchanged: (live: AgentChatSessionSummary) => boolean,
     change: (pin: OpenProjectBinding) => Promise<unknown>,
-  ) => runActionOnChatComputer(rowKey, async ({ livePin, woke, isCurrent }) => {
+  ) => runActionOnChatComputer(rowKey, async ({ livePin, woke, isCurrent, assertCheckCurrent }) => {
     await withChatPin(chatApiPin(livePin, isBoundScopePaneRef.current), async (pin) => {
+      let newest = true;
       if (woke || summaryNotReadRef.current) {
         const read = { ...beginListRead(), away: false };
         const api = isBoundScopePaneRef.current ? agentChatApiRef.current : window.ade.agentChat;
         const live = await api.getSummary({ sessionId }, pin);
         if (!isCurrent()) return;
         if (!live) throw new Error(`${BRAND.NAME} couldn't read this chat from its computer. Try again.`);
-        if (takeSummaryRead(sessionId, read, true)) {
+        newest = takeSummaryRead(sessionId, read, true);
+        if (newest) {
           // A list read before this one must not come back from its cache.
           invalidateAgentChatSessionListCache(live.laneId ? { laneId: live.laneId } : undefined);
           setSessions((prev) => (prev.some((session) => session.sessionId === sessionId)
@@ -9574,6 +9578,7 @@ function AgentChatPaneContent({
           return;
         }
       }
+      assertCheckCurrent(newest);
       await change(pin);
     });
   }, { itemId, onError: setError }).catch((changeError) => setError(errorMessage(changeError))), [beginListRead, noteLiveSummary, runActionOnChatComputer, takeSummaryRead]);
@@ -11757,7 +11762,7 @@ function AgentChatPaneContent({
       chatRuntimePinRef.current,
     );
     const rows = allRows.filter((session) => !session.archivedAt);
-    const openRow = rows.find((row) => row.sessionId === selectedSessionIdRef.current);
+    const openRow = read.tracked ? rows.find((row) => row.sessionId === selectedSessionIdRef.current) : undefined;
     const openRowIsOld = openRow != null && !takeSummaryRead(openRow.sessionId, read, options?.force === true);
     if (openRow && !openRowIsOld && options?.force) noteLiveSummary(openRow, read);
     const nextArchived = sortSessionSummariesByRecency(
@@ -30234,7 +30239,7 @@ function AgentChatPaneContent({
       onlineOverride={chatTargetOnline}
     >
     <ChatMachineWakeProvider>
-    <ChatActionsAvailabilityProvider availabilityRef={actionsAvailabilityRef}>
+    <ChatActionsAvailabilityProvider availabilityRef={actionsAvailabilityRef} wakeGeneration={listGeneration}>
     <ChatWorkspacePathProvider value={chatWorkspacePaths}>
     <>
       {shellsAway && !chatMachineEntry && chatEffectiveBinding && selectedSessionId ? (
