@@ -14803,7 +14803,7 @@ export type DevicePickHost = {
   /** The person switched a tool to another computer: that is their pick for this chat. */
   personChose(args: ChatSetDeviceSourceArgs): void;
   /** An agent chose a place for a tool: throws when the person's pick is another one. */
-  refuseAgainstPick(args: ChatSetDeviceSourceArgs): void;
+  refuseAgainstPick(args: ChatSetDeviceSourceArgs): Promise<void>;
 };
 
 /** What a caller hands `requestChatInput` to raise a blocking pending-input card in a chat. */
@@ -116188,8 +116188,8 @@ ${schedule.prompt}`
       devicePickHost?.personChose({ ...args, sessionId: deviceSourcesSession(args?.sessionId).session.id });
     },
     /** Before `setDeviceSource` for an agent (`daex devices use`): throws when the person picked another place for this kind. */
-    refuseDeviceChoiceAgainstPick(args: ChatSetDeviceSourceArgs): void {
-      devicePickHost?.refuseAgainstPick({ ...args, sessionId: deviceSourcesSession(args?.sessionId).session.id });
+    async refuseDeviceChoiceAgainstPick(args: ChatSetDeviceSourceArgs): Promise<void> {
+      await devicePickHost?.refuseAgainstPick({ ...args, sessionId: deviceSourcesSession(args?.sessionId).session.id });
     },
     async getDevicePick(args: { sessionId?: string; kind?: DevicePickKind } | null | undefined): Promise<DevicePickPanel> {
       const { sessionId, kind, host } = devicePickCall(args);

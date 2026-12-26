@@ -222,8 +222,8 @@ describe("the person's device pick", () => {
     }
     // `daex devices use` hears the same no at once; the picked place itself is fine.
     const choose = (source: ChatSetDeviceSourceArgs["source"]) => () => at.service.host.refuseAgainstPick({ sessionId: "main", kind: "ios", source });
-    expect(choose({ kind: "cloud", os: "mac" })).toThrow(/picked Mac Studio/);
-    expect(choose({ kind: "machine", machineKey: STUDIO, machineName: "Mac Studio" })).not.toThrow();
+    await expect(choose({ kind: "cloud", os: "mac" })()).rejects.toThrow(/picked Mac Studio/);
+    await expect(choose({ kind: "machine", machineKey: STUDIO, machineName: "Mac Studio" })()).resolves.toBeUndefined();
     // Kept for this chat only: the lane's next chat isn't bound by it.
     await expect(at.use("next", "here")).resolves.toBe("runs");
   });
@@ -254,6 +254,11 @@ describe("the person's device pick", () => {
     await change.answer(null);
     await expect(changeAsk).resolves.toMatchObject({ state: "no" });
     await expect(at.use("main", `machine:${STUDIO}`)).resolves.toBe("device_pick_no");
+    // A No comes before the saved pick for `daex devices use` too, and an automation run is free of both.
+    const useHere = () => at.service.host.refuseAgainstPick({ sessionId: "main", kind: "ios", source: { kind: "here" } });
+    await expect(useHere()).rejects.toMatchObject({ code: "device_pick_no" });
+    at.automations.add("main");
+    await expect(useHere()).resolves.toBeUndefined();
   });
 
   it("an answer that comes after the agent moved on, or was stopped, still reaches it", async () => {

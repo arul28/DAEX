@@ -593,11 +593,14 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
   };
 
   /** The usable place an agent names in `--recommend`: by its name, by `here`, or by `cloud`. A wrong name is refused with the right ones. */
-  const recommendedPlace = (places: readonly WherePlace[], named: string): DevicePlaceId => {
-    const word = named.trim().toLowerCase();
+  const recommendedPlace = (places: readonly WherePlace[], wanted: string): DevicePlaceId => {
+    const word = wanted.trim().toLowerCase();
     const usable = places.filter((entry) => !entry.option.unavailable && entry.option.id !== "check-again");
-    const found = usable.find((entry) => entry.option.label.toLowerCase() === word || entry.place.toLowerCase() === word)
-      ?? (word === "cloud" ? usable.find((entry) => entry.place.startsWith("cloud-")) : undefined);
+    const exact = usable.find((entry) => entry.place.toLowerCase() === word);
+    if (exact) return exact.place;
+    const named = usable.filter((entry) => entry.option.label.toLowerCase() === word);
+    if (named.length > 1) throw new AdeExpectedError(`More than one place is called ${named[0]!.option.label}. Use one of these with --recommend: ${named.map((entry) => entry.place).join(", ")}.`, "user");
+    const found = named[0] ?? (word === "cloud" ? usable.find((entry) => entry.place.startsWith("cloud-")) : undefined);
     if (found) return found.place;
     const names = usable.map((entry) => entry.option.label).join(", ");
     throw new AdeExpectedError(`--recommend takes a place this work can run now${names ? `: ${names}` : ", and there is none"}.`, "user");
@@ -803,9 +806,13 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     return kind === "ios" ? DEVICE_PLACE_CLOUD_IPHONE : DEVICE_PLACE_CLOUD_LINUX;
   };
 
-  const refuseAgainstPick: DevicePickHost["refuseAgainstPick"] = ({ sessionId, kind, source }) => {
+  /** The same order as `authorize`: an automation run is free of the pick, and a No comes before it. */
+  const refuseAgainstPick: DevicePickHost["refuseAgainstPick"] = async ({ sessionId, kind, source }) => {
     const place = source ? placeOfSource({ kind, source }) : null;
     if (!place || (kind !== "ios" && kind !== "android")) return;
+    if (await chats.isAutomationRun(sessionId).catch(() => false)) return;
+    const held = heldAnswer(store.rootOf(sessionId), kind);
+    if (held) throw refusal(heldOutcome(kind, held.state));
     const pick = store.resolve(targetOf(sessionId, kind));
     // Expo Go on the person's phone is a preview; the work behind it stays where it is.
     if (!pick || pick.place === DEVICE_PLACE_EXPO_GO || sameDevicePlace(pick.place, place)) return;

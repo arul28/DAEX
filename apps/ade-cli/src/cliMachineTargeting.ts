@@ -2831,9 +2831,10 @@ async function localWorkLeftBehind(folder: string): Promise<string | null> {
   });
   const [status, ahead, branch] = await Promise.all([
     git("status", "--porcelain"),
-    // What no remote branch has. Not `@{u}..HEAD`: a branch moved up to the
+    // What no branch of origin has: the cloud lane clones origin, so a commit
+    // on a fork stays behind too. Not `@{u}..HEAD`: a branch moved up to the
     // newest main counts main's own pushed commits there.
-    git("rev-list", "--count", "HEAD", "--not", "--remotes"),
+    git("rev-list", "--count", "HEAD", "--not", "--remotes=origin"),
     git("rev-parse", "--abbrev-ref", "HEAD"),
   ]);
   const files = status ? status.split("\n").length : 0;

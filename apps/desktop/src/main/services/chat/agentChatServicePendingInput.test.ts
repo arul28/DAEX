@@ -829,7 +829,7 @@ describe("createAgentChatService", () => {
 
     it("keeps a device card over a restart, takes one answer to it, and reads only the person's own messages", async () => {
       const events: AgentChatEventEnvelope[] = [];
-      const host = () => ({ pickFor: () => null, onPersonMessage: vi.fn(), answerAfterRestart: vi.fn(async () => {}), panel: vi.fn(), set: vi.fn(), askNow: vi.fn(), personChose: vi.fn(), refuseAgainstPick: vi.fn() });
+      const host = () => ({ pickFor: () => null, onPersonMessage: vi.fn(), answerAfterRestart: vi.fn(async () => {}), panel: vi.fn(), set: vi.fn(), askNow: vi.fn(), personChose: vi.fn(), refuseAgainstPick: vi.fn(async () => {}) });
       const first = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
       const session = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
       void first.service.requestChatInput({

@@ -9500,7 +9500,7 @@ async function runTool(args: {
     } else if (domain === "chat" && action === "setDeviceSource" && !dispatchArgsList && !hasScalarArg) {
       // An agent's choice never wins over the person's pick, so it hears that
       // here, not from the next command it runs.
-      runtime.agentChatService?.refuseDeviceChoiceAgainstPick(scopedObjectArgs as unknown as ChatSetDeviceSourceArgs);
+      await runtime.agentChatService?.refuseDeviceChoiceAgainstPick(scopedObjectArgs as unknown as ChatSetDeviceSourceArgs);
     }
     // The person picked another computer for this kind of work: it doesn't run
     // here. A call from another computer's chat was checked by its own brain.

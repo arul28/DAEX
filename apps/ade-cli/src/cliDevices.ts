@@ -1108,6 +1108,8 @@ export async function runDevicesCommand(parsed: ParsedCli): Promise<{ output: st
   const { sub, first, rest, kind, os, size, why, change, recommend, otherFlags } = devicesSubcommand(parsed.command.slice(1));
   if (otherFlags.length) throw new CliUsageError(`daex devices does not take ${otherFlags[0]}. daex devices --help shows its options.`);
   const print = (value: unknown, text: string) => (options.text ? `${text.endsWith("\n") ? text : `${text}\n`}` : formatOutput(value, options, undefined));
+  // Before any command runs: `use` changes the chat's choice.
+  if (sub !== "ask" && (change || why != null || recommend != null)) throw new CliUsageError("--change, --why and --recommend apply only to daex devices ask <kind>.");
   if (sub === "use") {
     if (kind) throw new CliUsageError("daex devices use takes one device id, e.g. daex devices use android@here.");
     const result = await useDevice(options, rest.join(" "), { os, size });
@@ -1130,7 +1132,6 @@ export async function runDevicesCommand(parsed: ParsedCli): Promise<{ output: st
     // As `daex apple plan --ask`: 3 while nobody answered, never a refusal.
     return { output: print(value, asString(answer.message) ?? "No answer."), exitCode: answer.state === "waiting" || answer.state === "closed" ? 3 : 0 };
   }
-  if (change || why != null || recommend != null) throw new CliUsageError("--change, --why and --recommend apply only to daex devices ask <kind>.");
   if (os != null || size != null) throw new CliUsageError("--os and --size apply only to daex devices use <kind>@cloud.");
   if (sub === "current") {
     const result = await currentDevices(options);
