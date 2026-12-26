@@ -1,5 +1,5 @@
 import { isProfileProvider } from "../../../shared/providerCapabilities";
-import { parseGenerateLeadAvatarArgs, parseSetSessionLeadArgs } from "../../../shared/lead";
+import { isAutomationChat, parseGenerateLeadAvatarArgs, parseSetSessionLeadArgs } from "../../../shared/lead";
 import { ACCOUNT_SCOPE_ALL, splitAccountDeviceSettingKey } from "../../../shared/accountSettingsScope";
 import {
   askBeforeSettingChange,
@@ -6306,6 +6306,24 @@ async function requireChatHolding(
   return holder;
 }
 
+/**
+ * Whether an automation runs this chat, whoever saved its rule: not a word on
+ * whether the run may spend (`isTrustedAutomationRun`). A chat that can't be
+ * read counts as one.
+ */
+export async function chatRunsInAutomation(
+  runtime: Parameters<typeof localChatHolding>[0] & Pick<AccountDomainRuntime, "logger">,
+  chatSessionId: string,
+): Promise<boolean> {
+  try {
+    const holder = await resolveChatHolding(chatSessionId, localChatHolding(runtime), runtime.logger);
+    return isAutomationChat(await holder?.chat.getSessionSummary(chatSessionId));
+  } catch (error) {
+    runtime.logger.warn("chat.automation_check_failed", { chatSessionId, error: getErrorMessage(error) });
+    return true;
+  }
+}
+
 export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudChatApprovals | null {
   const local = localChatHolding(runtime);
   const localHasCards = Boolean(local && typeof local.chat.requestChatInput === "function");
@@ -6361,6 +6379,7 @@ export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudCha
       const automations = (runtime as Partial<AdeRuntime>).automationService;
       return automations ? automations.isTrustedAutomationRun(runId) : Boolean((process.env.DAEX_CLOUD_INSTANCE_ID || process.env.ADE_CLOUD_INSTANCE_ID)?.trim());
     },
+    runsInAutomation: (chatSessionId) => chatRunsInAutomation(runtime, chatSessionId),
     isSubagentChat: async (chatSessionId) => {
       const holder = await chatHolding(chatSessionId);
       if (!holder) return false;

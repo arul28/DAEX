@@ -479,10 +479,15 @@ export function leadMadeByAgent(raw: unknown): SessionLeadConfig | null {
   };
 }
 
-/** Create args whose `lead` is an agent's to ask for (`leadMadeByAgent`); an unusable one is dropped. */
-export function withAgentMadeLead<T extends { lead?: unknown }>(create: T): Omit<T, "lead"> & { lead?: SessionLeadConfig } {
+/** A chat that an automation runs, whoever saved its rule: only a person makes a Lead of it. */
+export function isAutomationChat(chat: { surface?: unknown; automationRunId?: unknown } | null | undefined): boolean {
+  return chat?.surface === "automation" || Boolean(chat?.automationRunId);
+}
+
+/** Create args whose `lead` is an agent's to ask for (`leadMadeByAgent`); an unusable one, or one for an automation's chat, is dropped. */
+export function withAgentMadeLead<T extends { lead?: unknown; surface?: unknown; automationRunId?: unknown }>(create: T): Omit<T, "lead"> & { lead?: SessionLeadConfig } {
   const { lead: raw, ...rest } = create;
-  const lead = raw == null ? null : leadMadeByAgent(raw);
+  const lead = raw == null || isAutomationChat(create) ? null : leadMadeByAgent(raw);
   return lead ? { ...rest, lead } : rest;
 }
 

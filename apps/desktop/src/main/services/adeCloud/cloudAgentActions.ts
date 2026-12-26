@@ -188,7 +188,10 @@ export type CloudChatApprovals = {
    * the chat service can't tell (falls back to `{ kind: "chat", id: chatSessionId }`).
    */
   callerIdentity?: (chatSessionId: string) => Promise<CloudCallerIdentity | null>;
+  /** An automation that the person saved runs the chat, so it may spend without a card. */
   isAutomationRun(chatSessionId: string): Promise<boolean>;
+  /** Any automation runs the chat, also one that an agent saved, or the chat can't be read. */
+  runsInAutomation(chatSessionId: string): Promise<boolean>;
   /** The chat is a subagent's (ADE started it under another chat). Unset where the chat service can't tell. */
   isSubagentChat?: (chatSessionId: string) => Promise<boolean>;
   /**
@@ -1303,13 +1306,10 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const approval = readApproval(args);
       const chatSessionId = approval.by === "agent" ? approval.chatSessionId : null;
       const callerLevel = chatSessionId ? (await deps.approvals?.permissionLevel(chatSessionId)) ?? null : null;
-      // A chat's own command does not say that an automation runs it. Unread, it gets no Lead.
+      // A chat's own command does not say that an automation runs it.
       const byAutomation = approval.by === "agent" && (approval.automation
         || (chatSessionId != null && asked.chat?.create?.lead != null && deps.approvals != null
-          && await deps.approvals.isAutomationRun(chatSessionId).catch((error: unknown) => {
-            logger.warn?.("cloud.lane_launch_automation_check_failed", { chatSessionId, error: getErrorMessage(error) });
-            return true;
-          })));
+          && await deps.approvals.runsInAutomation(chatSessionId)));
       const createWorkGroup = asked.chat?.create
         ? readCloudLaunchCreateWorkGroup(asked.chat.create, {
           leadBy: approval.by === "person" ? "person" : byAutomation ? "automation" : "agent",

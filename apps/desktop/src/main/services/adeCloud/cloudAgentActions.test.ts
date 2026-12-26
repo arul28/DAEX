@@ -27,6 +27,8 @@ describe("ADE Cloud agent actions: approvals", () => {
   function setup(options: {
     level?: PermissionLevel | null;
     automation?: boolean;
+    /** An automation that an agent saved runs the chat. */
+    untrustedAutomation?: boolean;
     madeBy?: string;
     answer?: "yes" | "no" | "alternative" | "always_agent" | "always_project" | "always_all";
     /** Whether the person clicked the card (`byPerson: true` by default in tests when answering always-allow). */
@@ -181,6 +183,7 @@ describe("ADE Cloud agent actions: approvals", () => {
         },
         callerIdentity: async (chatSessionId: string) => options.callerIdentity?.(chatSessionId) ?? { kind: "chat", id: chatSessionId, label: "Fix login chat" },
         isAutomationRun: async () => options.automation ?? false,
+        runsInAutomation: async () => Boolean(options.automation || options.untrustedAutomation),
         planWorkGroup: async (chatSessionId: string, opts: { originUrl: string | null }) => {
           workGroupPlanCalls.push({ chatSessionId, originUrl: opts.originUrl });
           return options.plannedWorkGroup ?? null;
@@ -408,6 +411,11 @@ describe("ADE Cloud agent actions: approvals", () => {
       if (nonPerson === rule) expect(lead).toBeUndefined();
       else expect(lead?.avatar).toMatchObject({ autoUpgradedAt: expect.any(String) });
     }
+    // Nor is one from the chat of an automation that an agent saved, though its spending is an agent's.
+    const untrusted = setup({ level: "full-auto", answer: "yes", untrustedAutomation: true });
+    await untrusted.actions.lane_launch!({ ...makeLaunch(), approval: agent } as never);
+    expect(untrusted.cards).toHaveLength(1);
+    expect(untrusted.starts[0]!.args.chat?.create).not.toHaveProperty("lead");
 
     // `requestedAt` is stamped BEFORE async pre-start awaits (permissionLevel / approval card / planWorkGroup).
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -1297,6 +1305,7 @@ describe("ADE Cloud agent actions: approvals", () => {
         requestChatInput: async () => ({ decision: "decline", answers: {} }),
         permissionLevel: () => null,
         isAutomationRun: async () => false,
+        runsInAutomation: async () => false,
         notice: (_id, message) => { notices.push(message); },
         noteForNextTurn: vi.fn(async (_id: string, note: string) => { notes.push(note); }).mockRejectedValueOnce(new Error("The chat can't be reached.")),
         readCards: async () => [{ card: storedCard, personWroteSince }],
@@ -1361,6 +1370,7 @@ describe("ADE Cloud agent actions: approvals", () => {
         requestChatInput: async () => ({ decision: "decline", answers: {} }),
         permissionLevel: () => null,
         isAutomationRun: async () => false,
+        runsInAutomation: async () => false,
         notice: () => undefined,
         readCards: async () => [...transcript.values()],
         postCard,

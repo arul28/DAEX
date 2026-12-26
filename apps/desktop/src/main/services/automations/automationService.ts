@@ -992,6 +992,15 @@ export function scopeAutomationAdeActionArgs(
   personSaved = true,
 ): void {
   const candidates = Array.isArray(resolvedArgs) ? resolvedArgs : [resolvedArgs];
+  if (domain === "chat" || domain === "cloud") {
+    // An automation never makes a Lead: the args of a new chat, alone, with a message or in a launch.
+    for (const candidate of candidates) {
+      if (!isRecord(candidate)) continue;
+      for (const create of [candidate, candidate.create, isRecord(candidate.chat) ? candidate.chat.create : null]) {
+        if (isRecord(create)) delete create.lead;
+      }
+    }
+  }
   if (domain === "automations" && AUTOMATION_START_ACTIONS.has(action ?? "")) {
     // A step that starts a rule is an agent asking, whatever its args say: a
     // forged `{ by: "person" }` would skip the runaway guards and limits.
