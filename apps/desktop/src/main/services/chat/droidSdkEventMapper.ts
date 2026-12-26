@@ -4,6 +4,7 @@ import type {
   AgentChatMissionProgressEntry,
 } from "../../../shared/types";
 import { detectCompactionSignalText } from "../../../shared/contextCompaction";
+import { readRecord } from "../../../shared/guards";
 import { parseMcpToolName } from "../../../shared/permissionPolicy";
 import { contextPercentage, liveContextUsageEvent } from "./liveContextUsageEvent";
 import { droidWebToolSourceRefs, isWebFetchToolName, isWebSearchToolName } from "./chatSourceAdapters";
@@ -468,9 +469,12 @@ export function mapDroidSdkMessageToChatEvents(
           status: "running",
         }];
       }
-      // A subagent's update can name only the tool it uses now.
-      const usedTool = readString((record.update as { toolName?: unknown } | null | undefined)?.toolName);
-      const progress = said ?? (usedTool ? `Using ${usedTool}` : null);
+      // The SDK leaves `content` empty when the update has only an error, or
+      // (for a subagent) only the tool it uses now.
+      const update = readRecord(record.update);
+      const usedTool = readString(update?.toolName);
+      const progress = said ?? readString(update?.status) ?? readString(update?.details) ?? readString(update?.error)
+        ?? (usedTool ? `Using ${usedTool}` : null);
       if (!progress) return [];
       const mcp = parseMcpToolName(tool);
       return [{
