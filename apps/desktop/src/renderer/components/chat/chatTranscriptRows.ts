@@ -2195,6 +2195,8 @@ function isNonBlockingInterveningRow(row: ChatTranscriptRenderEnvelope): boolean
     type === "subagent_spawn_anchor"
     || type === "subagent_result_card"
     || type === "background_job_line"
+    || type === "scheduled_work_update"
+    || (type === "context_usage" && !rowDrawsVisibleItem(row))
     || type === "approval_request"
     || type === "system_notice"
     || type === "team_start"
@@ -2205,14 +2207,11 @@ function isNonBlockingInterveningRow(row: ChatTranscriptRenderEnvelope): boolean
   return isLeakedChildWorkLogRow(row);
 }
 
-/** True when two fragments under one `messageId` broke straight mid-word (e.g. `**ro` + `uted**`). */
-function isMidWordContinuation(previousText: string, nextText: string): boolean {
-  return /\p{L}$/u.test(previousText) && /^(?:\n\n)?\p{Ll}/u.test(nextText);
-}
-
-/** True when two fragments under one `messageId` broke between two words of a sentence (`errors in test` + ` files that`). */
+/** A capital after a visible card may start a new sentence. Only join it
+ * when the two fragments complete a bold identifier, e.g. **Type + Script**. */
 function isMidSentenceContinuation(previousText: string, nextText: string): boolean {
-  return /[\p{L}\p{N},] ?$/u.test(previousText) && /^ ?\p{Ll}/u.test(nextText);
+  return (/[\p{L}\p{N},] ?$/u.test(previousText) && /^ ?\p{Ll}/u.test(nextText))
+    || (/\*\*[\p{L}\p{N}_]+$/u.test(previousText) && /^[\p{L}\p{N}_]*\*\*/u.test(nextText));
 }
 
 /** Key of the newest blocking (non-async) row at or before the end of `rows`, for continuation watermarks. */
@@ -2317,6 +2316,9 @@ function continuedTextRowIndex(
     const candidate = row.event;
     if (candidate.type === "user_message" || candidate.type === "done") return -1;
     if (candidate.type !== "text") {
+      // Automatic usage samples draw nothing. Preserve the same message
+      // across them even when the next delta begins a new paragraph.
+      if (candidate.type === "context_usage" && !rowDrawsVisibleItem(row)) continue;
       interveningCount += 1;
       if (isLeakedChildWorkLogRow(row)) {
         hasLeakedChildIntervening = true;
@@ -2334,6 +2336,7 @@ function continuedTextRowIndex(
     if (candidate.itemId && event.itemId && candidate.itemId !== event.itemId && !samePhasedTextItem(candidate, event)) {
       return -1;
     }
+    if (interveningCount === 0) return index;
     // Never cross a real parent tool row except for phased items, open code
     // spans, or an already-watermarked continuation. Across non-blocking rows:
     // - Leaked Antigravity `<uuid>:<callId>` child rows always stitch their
@@ -2341,12 +2344,8 @@ function continuedTextRowIndex(
     // - Other async rows (e.g. `subagent_spawn_anchor`, `approval_request`)
     //   only stitch a word or a sentence they cut, without a leading `\n\n`,
     //   so post-anchor/post-approval paragraphs stay below those rows.
-    const stitchedAcrossLeakedChild = interveningCount > 0 && allInterveningNonBlocking && hasLeakedChildIntervening;
-    const cutAcrossAsync =
-      interveningCount > 0
-      && allInterveningNonBlocking
-      && !/^\n\n/.test(event.text)
-      && (isMidWordContinuation(candidate.text, event.text) || isMidSentenceContinuation(candidate.text, event.text));
+    const stitchedAcrossLeakedChild = allInterveningNonBlocking && hasLeakedChildIntervening;
+    const cutAcrossAsync = allInterveningNonBlocking && isMidSentenceContinuation(candidate.text, event.text);
     if (
       samePhasedTextItem(candidate, event)
       || markdownEndsInsideCode(candidate.text)
@@ -4321,8 +4320,11 @@ export function appendCollapsedChatTranscriptEvent(
     if (continuedIndex >= 0) {
       const target = rows[continuedIndex]!;
       if (target.event.type === "text") {
-        context?.continuedTextRowWatermarks.set(target.key, lastBlockingRowKey(rows));
         const interveningRows = rows.slice(continuedIndex + 1);
+        // A hidden usage sample alone must not let later text jump over a new approval.
+        if (interveningRows.some(rowDrawsVisibleItem)) {
+          context?.continuedTextRowWatermarks.set(target.key, lastBlockingRowKey(rows));
+        }
         rows[continuedIndex] = {
           ...target,
           event: {

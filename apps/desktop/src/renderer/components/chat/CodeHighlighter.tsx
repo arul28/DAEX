@@ -20,7 +20,14 @@ import { CODE_BLOCK_ACTION_BUTTON_CLASS, CODE_BLOCK_ACTION_BUTTON_STYLE } from "
 /* ── LRU cache for highlighted HTML ── */
 
 const highlightCache = new LRUCache<string, string>(300);
-registerChatCacheCompactor(() => highlightCache.trimTo(32));
+type CodeHighlight = { code: string; language: string; themeKey: string; html: string | null };
+// Closing a fence remounts the block. Keep just the latest streamed prefix
+// for that handoff so partial versions never fill the settled cache.
+let lastStreamingHighlight: CodeHighlight | null = null;
+registerChatCacheCompactor(() => {
+  highlightCache.trimTo(32);
+  lastStreamingHighlight = null;
+});
 
 /**
  * The colours a block is highlighted with. Stock dark keeps Shiki's
@@ -409,12 +416,13 @@ function HighlightedCodeInner({
   // A cache hit renders highlighted on the first frame: a remounted row (a
   // virtualized row scrolling back in, a reopened chat) must not flash plain
   // code and then re-highlight at a different height.
-  const [state, setState] = useState<{ code: string; language: string; themeKey: string; html: string | null }>(() => ({
-    code,
-    language,
-    themeKey: codeTheme.key,
-    html: readCachedHighlight(code, language, codeTheme.key) ?? null,
-  }));
+  const [state, setState] = useState<CodeHighlight>(() => {
+    const html = readCachedHighlight(code, language, codeTheme.key);
+    const prefix = lastStreamingHighlight;
+    if (html === undefined && !streaming && prefix && prefix.language === language
+      && prefix.themeKey === codeTheme.key && code.slice(0, prefix.code.length) === prefix.code) return prefix;
+    return { code, language, themeKey: codeTheme.key, html: html ?? null };
+  });
   const mountedRef = useRef(true);
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -489,13 +497,15 @@ function HighlightedCodeInner({
       lastHighlightAtRef.current = Date.now();
       void highlightCode(reqCode, reqLang, reqTheme, { skipCacheWrite }).then((result) => {
         if (!mountedRef.current || requestSeqRef.current !== seq) return;
+        const next = { code: reqCode, language: reqLang, themeKey: reqTheme.key, html: result || null };
+        if (skipCacheWrite && result) lastStreamingHighlight = next;
         setState((previous) => (
           previous.code === reqCode
           && previous.language === reqLang
           && previous.themeKey === reqTheme.key
           && previous.html === (result || null)
             ? previous
-            : { code: reqCode, language: reqLang, themeKey: reqTheme.key, html: result || null }
+            : next
         ));
       });
     };

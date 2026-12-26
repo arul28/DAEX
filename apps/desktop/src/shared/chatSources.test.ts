@@ -492,7 +492,25 @@ describe("deriveChatSources", () => {
     expect(deriveSettledQueueRecoveryIdsIncremental(events, emptySet).has("rec-1")).toBe(true);
   });
 
-  it("stitches same-messageId fragments across leaked Antigravity child rows without merging across completed parent tool splits", () => {
+  it("stitches same-messageId fragments across async updates and leaked child rows but respects parent tools", () => {
+    // A usage sample must not split an answer or make a later approval transparent.
+    const reply = { type: "text", turnId: "build", messageId: "answer" } as const;
+    const sample: AgentChatEvent = { type: "context_usage", turnId: "build", origin: "live", usage: {
+      categories: [], totalTokens: 100, maxTokens: 1000, percentage: 10,
+    } };
+    const buildRows = collapseChatTranscriptEvents([
+      envelope({ ...reply, text: "**Type" }, 1),
+      envelope(sample, 2),
+      envelope({ ...reply, text: "Script** passed." }, 3),
+      envelope(sample, 4),
+      envelope({ ...reply, text: "\n\nPlease approve" }, 5),
+      envelope({ type: "approval_request", turnId: "build", itemId: "apr", kind: "command", description: "Run deploy" }, 6),
+      envelope({ ...reply, text: "All done." }, 7),
+      envelope({ type: "done", turnId: "build", status: "completed" }, 8),
+    ]);
+    expect(buildRows.flatMap(({ event }) => event.type === "text" ? [event.text] : []))
+      .toEqual(["**TypeScript** passed.\n\nPlease approve", "All done."]);
+
     const childToolId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb:call_42";
     const swarmRows = collapseChatTranscriptEvents([
       envelope({ type: "user_message", turnId: "t-swarm", text: "/swarm audit" }, 1),
