@@ -76,9 +76,12 @@ export type AnchoredActionMenu = ReturnType<typeof useAnchoredActionMenu>;
 export function MachineActionsMenu({
   label,
   actions,
+  facts,
 }: {
   label: string;
   actions: MachineAction[];
+  /** What the menu is about, above its actions (a computer's size, disk and price). */
+  facts?: ReactNode;
 }) {
   const menu = useAnchoredActionMenu();
   if (actions.length === 0) return null;
@@ -122,6 +125,7 @@ export function MachineActionsMenu({
         onKeyDown={menu.closeOnEscape}
       >
         <div ref={menu.menuRef} style={{ display: "contents" }}>
+        {facts ? <div className="ade-cx-menu-facts" role="presentation">{facts}</div> : null}
         {safe.map(item)}
         {safe.length > 0 && danger.length > 0 ? <div className="ade-cx-menu-rule" /> : null}
         {danger.map(item)}

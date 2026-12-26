@@ -879,6 +879,8 @@ export type CloudLaneWork = {
   checkedAt: number;
   unpushed: boolean;
   prState: "draft" | "open" | "merged" | "closed" | null;
+  /** That pull request's number. Older computers and servers leave it out. */
+  prNumber?: number;
 };
 
 /** What a part of a computer's disk holds. `caches` and `docker` can be cleared from ADE. */

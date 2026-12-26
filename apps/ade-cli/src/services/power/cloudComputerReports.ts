@@ -108,11 +108,11 @@ export function createCloudComputerReports(deps: {
       const runtimes = await bootedRuntimes();
       if (!runtimes.length) return null;
       let unpushed = false;
-      let prState: "draft" | "open" | "merged" | "closed" | null = null;
+      let pr: { state: "draft" | "open" | "merged" | "closed"; githubPrNumber: number } | null = null;
       for (const runtime of runtimes) {
         const lanes = await runtime.laneService.list({ includeArchived: true, includeStatus: false });
         for (const lane of lanes) {
-          if (lane.laneType !== "primary") prState ??= runtime.prService?.getForLane(lane.id)?.state ?? null;
+          if (lane.laneType !== "primary") pr ??= runtime.prService?.getForLane(lane.id) ?? null;
           if (unpushed) continue;
           try {
             const work = await runtime.laneService.readUnsavedWork(lane.id);
@@ -131,7 +131,7 @@ export function createCloudComputerReports(deps: {
           deps.logger?.warn("cloud.branch_work_unreadable", { error: error instanceof Error ? error.message : String(error) });
         }
       }
-      return { checkedAt: Date.now(), unpushed, prState };
+      return { checkedAt: Date.now(), unpushed, prState: pr?.state ?? null, ...(pr ? { prNumber: pr.githubPrNumber } : {}) };
     },
     /**
      * Every lane's files git ignores, archived lanes included (their worktrees

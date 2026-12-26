@@ -24,6 +24,7 @@ import {
   cloudPriceNowText,
   cloudPricingOf,
   cloudRateText,
+  cloudTierRateNowMilli,
   cloudTierRatePair,
 } from "../../../../shared/cloudAdPriceWords";
 import { formatAgo } from "../../../lib/format";
@@ -73,6 +74,8 @@ export type DashLane = {
    */
   /** `full`: it has the full price now (its reason reads as a warning); false for the ad price or a size's two prices. */
   price: { text: string; reason: string | null; full: boolean } | null;
+  /** What it costs an hour while it runs, in thousandths of a Medium-hour; null when the account doesn't say. */
+  rateMilli: number | null;
   /** The disk it holds against the plan (its size), or 0 for a lane without a computer. */
   diskGb: number;
   state: DashLaneState;
@@ -172,6 +175,17 @@ export function dashLanes(input: {
     if (mac) return macOffer ? { text: cloudMacRateText(macOffer, words, view), reason: null, full: false } : null;
     return tier ? { text: cloudRateText(cloudTierRatePair(tier), view, words), reason: null, full: false } : null;
   };
+  const rateOf = (machine: CloudLaneMachine, tier: CloudTier | null, mac: boolean): number | null => {
+    const listed = priced ? cloudComputerPriceOf(input.account, machine.instanceId) : null;
+    if (listed) return listed.rateMilli;
+    if (mac) {
+      if (!macOffer) return null;
+      const ad = view?.available && view.on ? macOffer.adCreditMilliPerMinute ?? null : null;
+      return (ad ?? macOffer.creditMilliPerMinute) * 60;
+    }
+    if (tier) return cloudTierRateNowMilli(tier, priced ? view : null);
+    return machine.hoursRate != null ? machine.hoursRate * 1000 : null;
+  };
   // Every computer the account pays for: a lane's own, and one that holds no lane.
   const withComputer = input.machines
     .map((machine): DashLane => {
@@ -189,6 +203,7 @@ export function dashLanes(input: {
           : mac ? macOffer ? cloudMacRateText(macOffer, words) : null
           : rateLabelOf(tier ? tier.multiplierMilli / 1000 : machine.hoursRate ?? null, words),
         price: priceOf(machine, tier, mac != null),
+        rateMilli: rateOf(machine, tier, mac != null),
         // A Mac's drive isn't plan disk (the server counts it apart).
         diskGb: mac ? 0 : machine.resources?.diskGb ?? 0,
         state: mac ? MAC_DOT[cloudMacPhaseTone(mac.phase)] : stateOf(machine),
@@ -220,6 +235,7 @@ export function dashLanes(input: {
         // No computer, so nothing uses credits: the size is the one its next computer starts at.
         rateLabel: null,
         price: null,
+        rateMilli: null,
         diskGb: 0,
         state: "none",
         lastActiveAt: null,
@@ -358,11 +374,11 @@ export function lastRunText(lane: DashLane, now: number): string {
   }
   if (lane.state === "awake") return "Running now";
   if (lane.lastActiveAt == null) return "Not used yet";
-  return `Ran ${formatAgo(lane.lastActiveAt, now)}`;
+  return `Used ${formatAgo(lane.lastActiveAt, now)}`;
 }
 
 export const STATE_LABEL: Record<DashLaneState, string> = {
-  awake: "Awake",
+  awake: "Running",
   asleep: "Asleep",
   updating: "Updating",
   starting: "Changing",

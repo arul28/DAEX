@@ -59,7 +59,8 @@ function laneWorkOf(raw: unknown, now: number): CloudLaneWork | null {
   const checkedAt = timeOf(record.checkedAt, now);
   if (checkedAt == null || typeof record.unpushed !== "boolean") return null;
   const prState = (PR_STATES as readonly unknown[]).includes(record.prState) ? record.prState as CloudLaneWork["prState"] : null;
-  return { checkedAt, unpushed: record.unpushed, prState };
+  const prNumber = prState && Number.isSafeInteger(record.prNumber) && (record.prNumber as number) > 0 ? record.prNumber as number : null;
+  return { checkedAt, unpushed: record.unpushed, prState, ...(prNumber != null ? { prNumber } : {}) };
 }
 
 /** The body the computer sends, checked; null when it can't be read. */
