@@ -158,14 +158,13 @@ function isImportableDroidStart(first: Record<string, unknown>): boolean {
  */
 export function droidSessionAfterClears(args: {
   sessionId: string;
-  cwd: string;
   /** When the terminal ended, epoch ms; null when unknown. */
   endedAtMs: number | null;
   excludedIds: ReadonlySet<string>;
 }): string {
-  const slug = droidSlugForComparison(droidProjectSlugForCwd(args.cwd));
+  // By id, not by the terminal's folder: it may have started in a subfolder of its lane.
   const folders = droidSessionStores({}).flatMap(({ sessionsDir, configHome }) => safeReadDir(sessionsDir)
-    .filter((entry) => entry.isDirectory() && droidSlugForComparison(entry.name) === slug)
+    .filter((entry) => entry.isDirectory())
     .map((entry) => ({ dir: path.join(sessionsDir, entry.name), configHome }))
     .filter(({ dir }) => fs.existsSync(path.join(dir, `${args.sessionId}.jsonl`))));
   if (folders.length !== 1) return args.sessionId;
@@ -189,7 +188,8 @@ export function droidSessionAfterClears(args: {
     current = next;
     const candidate = sessionFileCandidate(path.join(dir, `${next}.jsonl`), { inRequestedScope: true, configHome });
     const record = candidate ? readDroidSession(candidate, undefined) : null;
-    if (!record?.preview) continue;
+    // Not `preview`: that drops a prompt as short as "ok". No count: too long a file to be empty.
+    if (!record || record.messageCount === 0) continue;
     if (args.endedAtMs != null && record.createdAt != null && record.createdAt > args.endedAtMs) return newest;
     newest = next;
   }

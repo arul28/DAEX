@@ -3,12 +3,17 @@ import {
   type ChatScheduledWorkRecord,
   createScheduledWorkDb,
   createService,
+  fs,
   mockState,
+  path,
   readPersistedChatState,
   SCHEDULE_TEST_START,
+  tmpRoot,
+  waitForFakeTimerCondition,
   writePersistedChatState,
 } from "./agentChatService.testHarness";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { claudeSessionPath } from "../externalSessions/discoverClaude";
 import { shutdownOpenCodeServers } from "../opencode/openCodeServer";
 
 const FREE_MODEL_ID = "opencode/ade-free/deepseek-v4.1-flash";
@@ -213,4 +218,63 @@ it("keeps a child's report for the next start when the database closes between t
   // "parent_gone" would drop the report. A throw past the delivery was an
   // unhandled rejection, and left the outbox without an answer.
   expect(result).toBe("failed");
+});
+
+it("runs a Claude CLI's own wakes only in the conversation that made them, and no expired job", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(SCHEDULE_TEST_START);
+  const configDir = path.join(tmpRoot, "claude-cli-config");
+  vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+  const at = (ms: number) => new Date(SCHEDULE_TEST_START + ms).toISOString();
+  const call = (id: string, name: string, stamp: string, input: unknown, toolUseResult: unknown) => [
+    { type: "assistant", timestamp: stamp, message: { content: [{ type: "tool_use", id, name, input }] } },
+    { type: "user", timestamp: stamp, message: { content: [{ type: "tool_result", tool_use_id: id }] }, toolUseResult },
+  ];
+  const scheduledWork = createScheduledWorkDb();
+  const sendToSession = vi.fn(async () => ({
+    ptyId: "pty-2", sessionId: "cli-cleared", pid: 42, session: null, resumed: false, reusedExistingRuntime: false,
+  }));
+  let exited: (event: { sessionId: string }) => void = () => {};
+  const { service, sessionService, laneService } = createService({
+    db: scheduledWork.db,
+    ptyService: {
+      create: vi.fn(),
+      canAcceptScheduledTurn: () => true,
+      canTakeTypedMessage: () => true,
+      enrichSessions: (rows: Array<Record<string, unknown>>) => rows,
+      hasLivePty: () => false,
+      onExit: (listener: typeof exited) => { exited = listener; return () => {}; },
+      sendToSession,
+    },
+  });
+  const cwd = laneService.getLaneBaseAndBranch("lane-1").worktreePath;
+  const file = claudeSessionPath({ sessionId: "conversation-a", cwd, configDir });
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, [
+    ...call("old-cron", "CronCreate", at(-60 * 24 * 60 * 60_000), { cron: "* * * * *", prompt: "Expired job." }, { id: "cron-1", recurring: true }),
+    ...call("wake-1", "ScheduleWakeup", at(-1_000), { prompt: "First wake." }, { scheduledFor: SCHEDULE_TEST_START + 60_000 }),
+    ...call("wake-2", "ScheduleWakeup", at(-1_000), { prompt: "Second wake." }, { scheduledFor: SCHEDULE_TEST_START + 600_000 }),
+  ].map((row) => JSON.stringify(row)).join("\n") + "\n");
+  sessionService.create({ sessionId: "cli-cleared", laneId: "lane-1", ptyId: "pty-1", toolType: "claude" });
+  const openConversation = (targetId: string) => {
+    mockState.sessions.get("cli-cleared")!.resumeMetadata = { provider: "claude", targetKind: "session", targetId, launch: {} };
+  };
+
+  openConversation("conversation-a");
+  exited({ sessionId: "cli-cleared" });
+  await waitForFakeTimerCondition(() => scheduledWork.readState()?.schedules.length === 2, "both wakes saved");
+  expect(scheduledWork.readState()?.schedules.map((schedule) => schedule.prompt)).toEqual(["First wake.", "Second wake."]);
+
+  // The person typed /clear and went on in another conversation.
+  openConversation("conversation-b");
+  // DAEX leaves Claude 90 s to run it first.
+  await vi.advanceTimersByTimeAsync(200_000);
+  expect(scheduledWork.readState()?.schedules.find((schedule) => schedule.prompt === "First wake.")?.status).toBe("done");
+  expect(sendToSession).not.toHaveBeenCalled();
+
+  openConversation("conversation-a");
+  await vi.advanceTimersByTimeAsync(600_000);
+  expect(sendToSession.mock.calls).toEqual([[{ sessionId: "cli-cleared", text: "Second wake." }]]);
+  service.forceDisposeAll();
+  vi.unstubAllEnvs();
 });

@@ -6208,7 +6208,7 @@ export function createPtyService({
       if (isClaudeTrackedCliToolType(effectiveToolType) && cwd) {
         scheduleClaudeRuntimeTitleCaptureBestEffort(sessionId, existingTargetId, cwd);
       }
-      if (effectiveToolType === "droid") followDroidClears(session, existingTargetId, cwd);
+      if (effectiveToolType === "droid") followDroidClears(sessionId);
       return true;
     }
     const recentMissing = missingResumeTargetBackfillFailures.get(sessionId);
@@ -6239,6 +6239,7 @@ export function createPtyService({
       missingResumeTargetBackfillFailures.delete(sessionId);
       sessionService.setResumeCommand(sessionId, detected);
       logger.info("pty.resume_target_backfilled", { sessionId, toolType: effectiveToolType, reason, source: "transcript" });
+      if (effectiveToolType === "droid") followDroidClears(sessionId);
       return true;
     }
 
@@ -6299,6 +6300,7 @@ export function createPtyService({
         missingResumeTargetBackfillFailures.delete(sessionId);
         sessionService.setResumeCommand(sessionId, resumeCmd);
         logger.info("pty.resume_target_backfilled", { sessionId, toolType: effectiveToolType, reason, source: "droid-storage", droidSessionId });
+        followDroidClears(sessionId);
         return true;
       }
     }
@@ -6566,8 +6568,10 @@ export function createPtyService({
       if (!session) return;
       const previousId = resumeTargetIdForProvider(session, provider);
       entry.cliConversationAt = conversation.at;
+      // The hook is exact: a screen scan still waiting must not put an older id back.
+      clearResumeScanTimer(entry);
+      entry.resumeScanBuffer = "";
       if (previousId === conversation.id) return;
-      // The hook is exact, so the launch's screen scan stops here.
       entry.resumeCommand = provider === "codex" ? `codex resume ${conversation.id}` : `claude --resume ${conversation.id}`;
       entry.resumeCommandIsFallback = false;
       sessionService.setResumeCommand(entry.sessionId, entry.resumeCommand);
@@ -6583,24 +6587,25 @@ export function createPtyService({
 
   /**
    * Droid has no hook here, so its `/clear` is read from its session files
-   * once the terminal ended (`droidSessionAfterClears`): the stored session
-   * moves to the one the person went on in.
+   * (`droidSessionAfterClears`) when the stored session is looked up: it moves
+   * to the one the person went on in.
    */
-  const followDroidClears = (session: TerminalSessionSummary, storedId: string, cwd: string | null): void => {
-    if (!cwd) return;
+  const followDroidClears = (sessionId: string): void => {
     try {
+      const session = sessionService.get(sessionId);
+      const storedId = session ? resumeTargetIdForProvider(session, "droid") : null;
+      if (!session || !storedId) return;
       const nextId = droidSessionAfterClears({
         sessionId: storedId,
-        cwd,
         endedAtMs: session.endedAt ? Date.parse(session.endedAt) : null,
-        excludedIds: listOtherAdoptedTargetIds(session.id, "droid"),
+        excludedIds: listOtherAdoptedTargetIds(sessionId, "droid"),
       });
       if (nextId === storedId) return;
-      sessionService.setResumeCommand(session.id, `droid --resume ${nextId}`);
-      logger.info("pty.resume_target_followed", { sessionId: session.id, provider: "droid", previousId: storedId, conversationId: nextId });
+      sessionService.setResumeCommand(sessionId, `droid --resume ${nextId}`);
+      logger.info("pty.resume_target_followed", { sessionId, provider: "droid", previousId: storedId, conversationId: nextId });
     } catch (error) {
       logger.warn("pty.resume_target_follow_failed", {
-        sessionId: session.id,
+        sessionId,
         provider: "droid",
         error: error instanceof Error ? error.message : String(error),
       });

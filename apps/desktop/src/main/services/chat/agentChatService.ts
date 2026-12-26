@@ -114066,6 +114066,12 @@ export function createAgentChatService(args: {
         if (nativeOwnerPtyId && row.ptyId === nativeOwnerPtyId && ptyService.hasLivePty?.(schedule.sessionId)) {
           return { complete: true, outcomeSummary: "Run by the Claude CLI's own scheduler." };
         }
+        // After `/clear` the terminal reopens another conversation, which never asked for this wake.
+        const openConversationId = row.resumeMetadata?.targetId;
+        if (nativeOwnerPtyId && schedule.providerSessionId && openConversationId
+          && schedule.providerSessionId !== openConversationId) {
+          return { complete: true, outcomeSummary: "Not run: this terminal is now in another conversation." };
+        }
         try {
           const sent = await ptyService.sendToSession({
             sessionId: schedule.sessionId,

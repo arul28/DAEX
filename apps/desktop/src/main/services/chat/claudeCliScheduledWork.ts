@@ -286,6 +286,8 @@ export function createClaudeCliScheduleMirror(deps: {
     expiresAtBase?: number;
     /** A recurring job's lifetime from `expiresAtBase`; null: it never ends; absent: the default. */
     maxAgeMs?: number | null;
+    /** The conversation that made it: the wake is for that one only. */
+    providerSessionId?: string;
     providerScheduleId?: string;
   }) => ChatScheduledWorkUpsert;
   isLoopPrompt: (prompt: string | undefined) => boolean;
@@ -364,13 +366,23 @@ export function createClaudeCliScheduleMirror(deps: {
           ...(event.reason ? { reason: event.reason } : {}),
           fireAt: event.fireAt,
           recurring: false,
+          ...(targetId ? { providerSessionId: targetId } : {}),
         }));
       } else if (event.kind === "wakeup_stop") {
         await Promise.all(scheduler.list(sessionId)
           .filter((schedule) => ours(schedule) && active(schedule) && (schedule.kind === "wakeup" || schedule.kind === "loop"))
           .map((schedule) => scheduler.cancel(schedule.id)));
       } else if (event.kind === "cron") {
-        const createdAt = Date.now();
+        // Dated by the call, not by this read: a conversation the person went
+        // back to holds old jobs, and Claude counts their lifetime from then.
+        const now = Date.now();
+        const createdAt = Date.parse(event.at) || now;
+        if (event.recurring && event.maxAgeMs != null && createdAt + event.maxAgeMs <= now) continue;
+        let fireAt = event.nextFireAt ?? nextChatScheduledCronFireAt(event.cron, createdAt) ?? undefined;
+        if (event.recurring && fireAt != null && fireAt <= now) {
+          fireAt = nextChatScheduledCronFireAt(event.cron, now) ?? undefined;
+        }
+        if (!event.recurring && fireAt != null && lastRecordMs != null && lastRecordMs >= fireAt) continue;
         const kind: "cron" | "wakeup" | "loop" = event.recurring
           ? "cron"
           : deps.isLoopPrompt(event.prompt) ? "loop" : "wakeup";
@@ -380,11 +392,12 @@ export function createClaudeCliScheduleMirror(deps: {
           kind,
           prompt: event.prompt,
           cron: event.cron,
-          fireAt: event.nextFireAt ?? nextChatScheduledCronFireAt(event.cron, createdAt) ?? undefined,
+          fireAt,
           createdAt,
           recurring: event.recurring,
           expiresAtBase: createdAt,
           maxAgeMs: event.maxAgeMs,
+          ...(targetId ? { providerSessionId: targetId } : {}),
           providerScheduleId: event.cronId,
         }));
       } else {

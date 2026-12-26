@@ -483,6 +483,9 @@ restart reopens the conversation the person was last in.
   when the terminal ends, resumes or is handed off. A `/clear` fork names its `parent` and has
   `forkedAtMessageId: null`. Any doubt keeps the stored id.
 - The other CLIs keep the id they started with.
+- **Claude's own wakes** (`chat/claudeCliScheduledWork.ts`) stay with the
+  conversation that made them: DAEX does not send one while the terminal is in
+  another conversation, and an expired job in an old one is not armed again.
 
 **Handle ownership.** `inspectLiveProviderSessions` finds which process holds
 each session file. The holder is usually a PTY descendant, so handles carry

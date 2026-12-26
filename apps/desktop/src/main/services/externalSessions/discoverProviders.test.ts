@@ -503,12 +503,11 @@ describe("external session provider discovery", () => {
     const dir = path.join(root, "droid-clear-home", ".factory", "sessions", droidProjectSlugForCwd(cwd));
     const session = (id: string, start: Record<string, unknown>, at: string | null) => writeJsonl(path.join(dir, `${id}.jsonl`), [
       { type: "session_start", id, title: id, version: 2, cwd, ...start },
-      ...(at ? [{ type: "message", timestamp: at, message: { role: "user", content: [{ type: "text", text: `Prompt ${id}` }] } }] : []),
+      ...(at ? [{ type: "message", timestamp: at, message: { role: "user", content: [{ type: "text", text: "ok" }] } }] : []),
     ]);
     const cleared = (parent: string) => ({ parent, forkedAtMessageId: null });
     const after = (sessionId: string, options: { endedAtMs?: number; excluded?: string[] } = {}) => droidSessionAfterClears({
       sessionId,
-      cwd,
       endedAtMs: options.endedAtMs ?? null,
       excludedIds: new Set(options.excluded ?? []),
     });
