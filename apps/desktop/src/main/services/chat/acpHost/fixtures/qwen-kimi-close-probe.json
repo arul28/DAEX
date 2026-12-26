@@ -5,23 +5,19 @@
       {
         "step": "initialize",
         "ok": true,
-        "closeAdvertised": false,
+        "closeAdvertised": true,
         "sessionCapabilities": {
+          "delete": {},
+          "close": {},
+          "fork": {},
           "list": {},
           "resume": {}
         }
       },
       {
         "step": "session/close dummy id",
-        "ok": false,
-        "message": "\"Method not found\": session/close",
-        "rpc": {
-          "code": -32601,
-          "message": "\"Method not found\": session/close",
-          "data": {
-            "method": "session/close"
-          }
-        }
+        "ok": true,
+        "unexpected": {}
       },
       {
         "step": "authenticate openai",

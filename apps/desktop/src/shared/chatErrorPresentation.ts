@@ -381,14 +381,15 @@ function isCursorProviderLabel(label: string | undefined): boolean {
  * rather than guessing. Raw text lands only in `technicalDetail`.
  */
 /**
- * Qwen Code 0.29.1 refuses to start while its settings turn on
- * `tools.executionSandbox` and the launch uses ACP, MCP servers or `-i`
- * (`loadCliConfig`: "tools.executionSandbox does not yet support …, ACP,
- * worktree management, MCP, extensions or provisional workspaces."), and it
- * prints only that line. DAEX chats always use ACP, and its terminals pass
- * MCP servers and the first message that way.
+ * Qwen Code refuses DAEX's launches while its settings turn on
+ * `tools.executionSandbox`, each time with one line. At startup: "does not yet
+ * support …, MCP, extensions or provisional workspaces." (0.29.x also named
+ * ACP there), and off Linux "requires Linux with a compatible bwrap or Landlock
+ * backend.". From 0.30.8 a chat starts, and `session/new` with MCP servers
+ * answers "does not support MCP servers in ACP sessions." DAEX's chats and
+ * terminals both pass MCP servers.
  */
-const QWEN_EXECUTION_SANDBOX_REFUSAL = /tools\.executionSandbox does not yet support\b/u;
+const QWEN_EXECUTION_SANDBOX_REFUSAL = /tools\.executionSandbox (?:does not (?:yet )?support|requires Linux)\b/u;
 
 /** The line that explains Qwen's sandbox refusal on `surface`, or null when `text` is not that refusal. */
 export function qwenExecutionSandboxRefusal(
@@ -397,7 +398,7 @@ export function qwenExecutionSandboxRefusal(
 ): string | null {
   if (!text || !QWEN_EXECUTION_SANDBOX_REFUSAL.test(text)) return null;
   return surface === "chat"
-    ? `Qwen Code won't start ${BRAND.NAME} chats while tools.executionSandbox is set in its settings.json: Qwen doesn't support that sandbox with chats (ACP) or MCP servers yet. Remove tools.executionSandbox from Qwen's settings, then send again.`
+    ? `Qwen Code can't run ${BRAND.NAME} chats while tools.executionSandbox is set in its settings.json: that sandbox works only on Linux, and not with ${BRAND.NAME}'s MCP servers. Remove tools.executionSandbox from Qwen's settings, then send again.`
     : `Qwen Code won't start with ${BRAND.NAME}'s MCP servers or a first message while tools.executionSandbox is set in its settings.json. Remove tools.executionSandbox from Qwen's settings, then start it again.`;
 }
 
@@ -442,7 +443,7 @@ export function presentChatFailure(args: {
   // sentence tells the user to edit `local.sandboxOptions` /
   // `~/.cursor/sandbox.json`, which is never card copy.
   const hostBody = kind === "configuration" ? undefined : message;
-  // Qwen's one-line refusal names ACP and LSP, not the setting's fix.
+  // Qwen's one-line refusal names the setting, not the fix.
   const qwenSandbox = qwenExecutionSandboxRefusal([args.stderrTail, message, detail].filter(Boolean).join("\n"), "chat");
   return {
     title: copy.title,

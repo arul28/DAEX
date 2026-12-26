@@ -279,9 +279,9 @@
         "darwin-arm64": {
           "format": "npm-tarball",
           "package": "@xai-official/grok-darwin-arm64",
-          "version": "1.0.112",
-          "tarball": "https://registry.npmjs.org/@xai-official/grok-darwin-arm64/-/grok-darwin-arm64-1.0.112.tgz",
-          "integrity": "sha512-puiw+zmtQmxPM22Rs/plpa+XsjnXaI3jOx78nn0YIl4TtrREpr83IyvsuKJ3YC6wnB3QkqTT42Z6X+W3LMTZTQ==",
+          "version": "1.0.116",
+          "tarball": "https://registry.npmjs.org/@xai-official/grok-darwin-arm64/-/grok-darwin-arm64-1.0.116.tgz",
+          "integrity": "sha512-isDYq1P4d5a2CV6TDopOmMgZgdidFuiaXBDl3FReqamtb+hvuYUK+y6JM0bjT0oscCOdtajUhh9fFXYSTXcUcA==",
           "decompress": [
             {
               "algorithm": "brotli",
@@ -293,9 +293,9 @@
         "darwin-x64": {
           "format": "npm-tarball",
           "package": "@xai-official/grok-darwin-x64",
-          "version": "1.0.112",
-          "tarball": "https://registry.npmjs.org/@xai-official/grok-darwin-x64/-/grok-darwin-x64-1.0.112.tgz",
-          "integrity": "sha512-SePaMRZDW05Kq109Nzl7gBT22cyVFMQSLjvOrT0aKqJEVQvrESEJxiaLiONc0Bjj/5cEFg4qDDZgCmxq4E6/Cg==",
+          "version": "1.0.116",
+          "tarball": "https://registry.npmjs.org/@xai-official/grok-darwin-x64/-/grok-darwin-x64-1.0.116.tgz",
+          "integrity": "sha512-dhLwzg3HOFYAHhjFL/9SuDGNCUifUOhQ0I9kCH7JC80b/53DAc/mbQg8HVr79724bgeFlG/eP01l6jkmi8oAPA==",
           "decompress": [
             {
               "algorithm": "brotli",
@@ -307,9 +307,9 @@
         "linux-arm64": {
           "format": "npm-tarball",
           "package": "@xai-official/grok-linux-arm64",
-          "version": "1.0.112",
-          "tarball": "https://registry.npmjs.org/@xai-official/grok-linux-arm64/-/grok-linux-arm64-1.0.112.tgz",
-          "integrity": "sha512-lj3UxzzAGOtnpsr0s8ntjgmRzlJjyd5uTSUxQryQVc4YQorvGeAljDjZh68C5BcN6CY3GNDX6WdV5BLdh4ObaA==",
+          "version": "1.0.116",
+          "tarball": "https://registry.npmjs.org/@xai-official/grok-linux-arm64/-/grok-linux-arm64-1.0.116.tgz",
+          "integrity": "sha512-8cCntNoZHX5oiHnFOH8KkylyhGpKen5xsvfCsL0p4LJ88nvGjZrs0QmtSCrTJCvqlXFOt+w2jUiFfv6Qlb1Z4g==",
           "decompress": [
             {
               "algorithm": "brotli",
@@ -321,9 +321,9 @@
         "linux-x64": {
           "format": "npm-tarball",
           "package": "@xai-official/grok-linux-x64",
-          "version": "1.0.112",
-          "tarball": "https://registry.npmjs.org/@xai-official/grok-linux-x64/-/grok-linux-x64-1.0.112.tgz",
-          "integrity": "sha512-9FQNq6CW/OLjnAho9XJ9ttJpCgkuGuI+1s4vL8topM1tZ9Q3HVnqrEqtGuB4GTeYJfqDoTwD8ZrLsYbUNQl9OQ==",
+          "version": "1.0.116",
+          "tarball": "https://registry.npmjs.org/@xai-official/grok-linux-x64/-/grok-linux-x64-1.0.116.tgz",
+          "integrity": "sha512-8paGAxVrCWlR55W7hWKl+uMabl7Bm2xYzYaXfhyF1+mP8voIyXHtFFA78tYCivpu78TBcPdb9H1Lr1BSCzFD2Q==",
           "decompress": [
             {
               "algorithm": "brotli",
@@ -335,9 +335,9 @@
         "win32-x64": {
           "format": "npm-tarball",
           "package": "@xai-official/grok-win32-x64",
-          "version": "1.0.112",
-          "tarball": "https://registry.npmjs.org/@xai-official/grok-win32-x64/-/grok-win32-x64-1.0.112.tgz",
-          "integrity": "sha512-p4Osj3bBGpW5Pr9VQoyZamwcenXMlTQit4mN7szez1LauNRHO9MhiDvDl7e5RPCRVjssgAuxhPK/S5b0rcj65g==",
+          "version": "1.0.116",
+          "tarball": "https://registry.npmjs.org/@xai-official/grok-win32-x64/-/grok-win32-x64-1.0.116.tgz",
+          "integrity": "sha512-qZn3wngNubyUaeZa1+y1Bn/c3xCMEG/d38bCvhcp7l8jJwOAWLyUTj99Jv7LPBZ5k594ptCpjluh+1y7+ZkaDw==",
           "decompress": [
             {
               "algorithm": "brotli",
@@ -365,52 +365,52 @@
         "darwin-arm64": {
           "format": "archive",
           "package": "qwen-code-darwin-arm64",
-          "version": "0.29.10",
-          "url": "https://github.com/QwenLM/qwen-code/releases/download/v0.29.10/qwen-code-darwin-arm64.tar.gz",
+          "version": "0.32.0",
+          "url": "https://github.com/QwenLM/qwen-code/releases/download/v0.32.0/qwen-code-darwin-arm64.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 1,
-          "sha256": "5da77ab38cce5dd5e969272fd4d221d656c6bdda01a0abc88be6cfb34f881b1a",
-          "size": 80455794
+          "sha256": "7b3f21b20ee97f049ef675fbad8efa29b42a4867f979189705dd76a1b4c71508",
+          "size": 103221889
         },
         "darwin-x64": {
           "format": "archive",
           "package": "qwen-code-darwin-x64",
-          "version": "0.29.10",
-          "url": "https://github.com/QwenLM/qwen-code/releases/download/v0.29.10/qwen-code-darwin-x64.tar.gz",
+          "version": "0.32.0",
+          "url": "https://github.com/QwenLM/qwen-code/releases/download/v0.32.0/qwen-code-darwin-x64.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 1,
-          "sha256": "0045ef19cd996bfd33b35e8a5b86b57eeade5f403ca611d639a4d68be10dd6de",
-          "size": 81277081
+          "sha256": "b2ff82e0a8a0c113d3b9f6ad33de1a3ff8b938b7e4c8a02852b70fcafd809465",
+          "size": 104820730
         },
         "linux-arm64": {
           "format": "archive",
           "package": "qwen-code-linux-arm64",
-          "version": "0.29.10",
-          "url": "https://github.com/QwenLM/qwen-code/releases/download/v0.29.10/qwen-code-linux-arm64.tar.gz",
+          "version": "0.32.0",
+          "url": "https://github.com/QwenLM/qwen-code/releases/download/v0.32.0/qwen-code-linux-arm64.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 1,
-          "sha256": "c176716bd15c6f1fa232f3aeb16fadc7a9a5990aaa463c9b53dcf9f187af3662",
-          "size": 87558255
+          "sha256": "76300cf838f98e03bd571a1d8c0242b93bcf2dec730ab279ac0abd3389fd52e1",
+          "size": 110321051
         },
         "linux-x64": {
           "format": "archive",
           "package": "qwen-code-linux-x64",
-          "version": "0.29.10",
-          "url": "https://github.com/QwenLM/qwen-code/releases/download/v0.29.10/qwen-code-linux-x64.tar.gz",
+          "version": "0.32.0",
+          "url": "https://github.com/QwenLM/qwen-code/releases/download/v0.32.0/qwen-code-linux-x64.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 1,
-          "sha256": "43cd2a53840f35d941f0e6e721e24936c5af88cf4dbe3b6a3f545b388f3b1081",
-          "size": 88112627
+          "sha256": "63816fd306f81058df8b97a91362ee8457829c5ee3ea2e01f1fc853196611e1b",
+          "size": 110986211
         },
         "win32-x64": {
           "format": "archive",
           "package": "qwen-code-win32-x64",
-          "version": "0.29.10",
-          "url": "https://github.com/QwenLM/qwen-code/releases/download/v0.29.10/qwen-code-win-x64.zip",
+          "version": "0.32.0",
+          "url": "https://github.com/QwenLM/qwen-code/releases/download/v0.32.0/qwen-code-win-x64.zip",
           "archive": "zip",
           "stripComponents": 1,
-          "sha256": "08e34552d925f9b845ff0df3806f93fe04e205cedd271058957e3c4cf9ef1aea",
-          "size": 68688270
+          "sha256": "9a4a3e797eb23f89f5904880d33d5c46c8a67187678a79638dfa533e1091ba40",
+          "size": 92191442
         }
       }
     },
@@ -548,52 +548,52 @@
         "darwin-arm64": {
           "format": "archive",
           "package": "antigravity-cli-darwin-arm64",
-          "version": "1.5.32",
-          "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.32/agy_cli_mac_arm64.tar.gz",
+          "version": "1.6.4",
+          "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.4/agy_cli_mac_arm64.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 0,
-          "sha256": "635d63a0ef40890a9f5ed2079278925e3de568ae543e777309ead23b33699c82",
-          "size": 102872311
+          "sha256": "3efb2d78bd8f0d22fa8114b04c915b242511fe7c857ebba16ab70a7126fa5ad8",
+          "size": 113847356
         },
         "darwin-x64": {
           "format": "archive",
           "package": "antigravity-cli-darwin-x64",
-          "version": "1.5.32",
-          "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.32/agy_cli_mac_x64.tar.gz",
+          "version": "1.6.4",
+          "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.4/agy_cli_mac_x64.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 0,
-          "sha256": "788ffe1d0044d2b927a3764d51abbc60d2a03cb45882489d4f149dfd473db992",
-          "size": 110043302
+          "sha256": "9429e0cc40d6c7cca1318101afb1896cfd5ac841b27ae7100b5293fa034ef5d7",
+          "size": 122288085
         },
         "linux-arm64": {
           "format": "archive",
           "package": "antigravity-cli-linux-arm64",
-          "version": "1.5.32",
-          "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.32/agy_cli_linux_arm64.tar.gz",
+          "version": "1.6.4",
+          "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.4/agy_cli_linux_arm64.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 0,
-          "sha256": "81645d3773b58e47a172b714110cc86ac98ff3533d60bd6169b736234817fa32",
-          "size": 115834273
+          "sha256": "eeade1b2b4f13bb950c1eceea202ba3ed3476ddc09a356ee442c711293361564",
+          "size": 122308845
         },
         "linux-x64": {
           "format": "archive",
           "package": "antigravity-cli-linux-x64",
-          "version": "1.5.32",
-          "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.32/agy_cli_linux_x64.tar.gz",
+          "version": "1.6.4",
+          "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.4/agy_cli_linux_x64.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 0,
-          "sha256": "e27ebe5049e0dd31d5d7340ac02375e15cacc892e879050343ad2446ffb35a5b",
-          "size": 126349382
+          "sha256": "67034c90fbd89a50bf474a1031c2aef8a4af9233ee9bab085a103636cd417ff0",
+          "size": 133361554
         },
         "win32-x64": {
           "format": "archive",
           "package": "antigravity-cli-win32-x64",
-          "version": "1.5.32",
-          "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.32/agy_cli_windows_x64.zip",
+          "version": "1.6.4",
+          "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.4/agy_cli_windows_x64.zip",
           "archive": "zip",
           "stripComponents": 0,
-          "sha256": "cfeab00c4eea88fb5fbb96e5c74bf8c55aabe5059833376b2e35decdfeba4570",
-          "size": 104903416
+          "sha256": "a8b1416142140342d262122c5047fc48a34d7dd8f9f0eb13f7454a5f528b1883",
+          "size": 113176339
         }
       }
     },

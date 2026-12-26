@@ -49832,12 +49832,22 @@ export function createAgentChatService(args: {
     const providerLabel = providerDisplayLabel(managed.session.provider, String(managed.session.provider));
     const usageLimit = failure.kind === "usage_limit";
     runtime.usageLimitResetAt = usageLimit ? failure.resetAt : null;
-    const presented = presentChatFailure({
-      kind: usageLimit ? "rate_limit" : "unknown",
-      message: failure.message,
-      errorCode: failure.code,
-      provider: providerLabel,
-    });
+    // This error brings its own card, which skips the shared plan and model
+    // cards, so those refusals are read here.
+    const refusal = usageLimit ? null : classifyProviderAccountRefusal(failure.message, failure.code);
+    const presented = refusal === "plan" || refusal === "model"
+      ? presentProviderAccountRefusal({
+        refusal,
+        provider: providerLabel,
+        message: failure.message,
+        detail: failure.code,
+      })
+      : presentChatFailure({
+        kind: usageLimit ? "rate_limit" : "unknown",
+        message: failure.message,
+        errorCode: failure.code,
+        provider: providerLabel,
+      });
     emitChatEvent(managed, {
       type: "error",
       message: presented.body,
@@ -50048,7 +50058,8 @@ export function createAgentChatService(args: {
         && expectedErrorKind(error) !== "user"
         && !(error instanceof AcpConnectionClosedError && error.intentional)
       ) {
-        reportChatProviderFailure(managed, provider, qwenExecutionSandboxRefusal(stderrTail, "chat") ?? acpAgentErrorText(message));
+        const sandboxRefusal = qwenExecutionSandboxRefusal([stderrTail, message].filter(Boolean).join("\n"), "chat");
+        reportChatProviderFailure(managed, provider, sandboxRefusal ?? acpAgentErrorText(message));
       }
       emitAcpTurnFailure(managed, turnId, message, stderrTail);
       emitChatEvent(managed, { type: "status", turnStatus: "failed", turnId });
@@ -50212,8 +50223,8 @@ export function createAgentChatService(args: {
       // The agent answered the turn as finished, but it failed upstream (a
       // quota, an API error the agent only wrote as text).
       const upstreamFailure = interrupted ? null : outcome.failure ?? null;
-      // A turn the agent ended because its sign-in was refused (Kimi writes
-      // that to its wire log and answers `end_turn`) proves the opposite of
+      // A turn the agent ended because its sign-in was refused (Kimi 2.8.1
+      // wrote that to its wire log and answered `end_turn`) proves the opposite of
       // ready: the provider reads "Sign in needed" until a sign-in or a turn
       // that works. Any other upstream failure still means the agent runs.
       if (upstreamFailure && upstreamFailure.kind !== "usage_limit"
