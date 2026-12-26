@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import react from "@vitejs/plugin-react";
-import type { Plugin, PluginOption } from "vite";
+import type { Plugin, PluginOption, Rolldown } from "vite";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKER_SCRIPT = path.resolve(__dirname, "vite.reactCompilerWorker.mjs");
@@ -35,8 +35,9 @@ function compilerCache(file: string, root: string) {
   let hits = 0;
   try {
     const snapshot = fs.readFileSync(file, "utf8");
-    const payload = snapshot.slice(65);
-    if (createHash("sha256").update(payload).digest("hex") === snapshot.slice(0, 64)) {
+    const separator = snapshot.indexOf("\n");
+    const payload = snapshot.slice(separator + 1);
+    if (separator > 0 && createHash("sha256").update(payload).digest("hex") === snapshot.slice(0, separator)) {
       cached = new Map(JSON.parse(payload));
     }
   } catch {
@@ -69,7 +70,7 @@ function compilerCache(file: string, root: string) {
 
 type PendingJob = {
   cacheKey?: string;
-  resolve: (value: { code: string; map: unknown } | null) => void;
+  resolve: (value: { code: string; map: Rolldown.SourceMapInput } | null) => void;
   reject: (reason: unknown) => void;
 };
 
@@ -96,7 +97,7 @@ function parallelReactCompilerPlugin(): Plugin {
       const worker = new Worker(WORKER_SCRIPT);
       worker.unref();
       const slot: WorkerSlot = { worker, inflight: 0 };
-      worker.on("message", (msg: { id: number; code?: string | null; map?: unknown; error?: { message: string; stack?: string } }) => {
+      worker.on("message", (msg: { id: number; code?: string | null; map?: Rolldown.SourceMapInput; error?: { message: string; stack?: string } }) => {
         slot.inflight = Math.max(0, slot.inflight - 1);
         const job = pending.get(msg.id);
         if (!job) return;
