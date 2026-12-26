@@ -21,6 +21,7 @@ on:
     paths:
       - "apps/web/**"
       - "scripts/posthog/publicPostHogToken.ts"
+      - "apps/desktop/package.json"
       - "apps/desktop/src/renderer/**"
       - "apps/desktop/src/shared/**"
       # Desktop and CLI service files that a surface below bundles.
@@ -134,6 +135,9 @@ jobs:
             website:
               - "apps/web/**"
               - "scripts/posthog/publicPostHogToken.ts"
+              # Vite resolves shared modules using each package's metadata.
+              - "apps/account-directory/package.json"
+              - "apps/desktop/package.json"
               - "apps/account-directory/src/cloud/billingPaths.ts"
               - "apps/account-directory/src/cloud/contract.ts"
               - "apps/account-directory/src/cloud/errorCodes.ts"
