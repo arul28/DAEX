@@ -3203,10 +3203,10 @@ export const CLOUD_BACKUP_ACCOUNT_FULL_SENTENCE = `This account's saved lane wor
  */
 export const CLOUD_BACKUP_ABOUT_SENTENCES: readonly string[] = [
   "Before a DAEX Cloud computer rests, DAEX saves each lane's unpushed commits, uncommitted changes and new files that git doesn't ignore.",
-  "Files git ignores, such as an ignored .env, are not saved.",
+  `Small files git ignores, such as an ignored .env, are saved too: up to ${CLOUD_IGNORED_FILE_MAX_BYTES / (1024 * 1024)} MB each and ${CLOUD_IGNORED_FILES_MAX_BYTES / (1024 * 1024)} MB together. Dependency and build folders, such as node_modules, are not.`,
   "Saved work is kept in DAEX's storage, encrypted at rest. It is not end-to-end encrypted: DAEX's servers can open it so they can give it back to you.",
   `Each lane can save up to ${CLOUD_BACKUP_MAX_BYTES / (1024 * 1024)} MB, and your account up to ${CLOUD_BACKUP_MAX_ACCOUNT_BYTES / (1024 * 1024 * 1024)} GB. Work over that is not saved, and its computer is kept instead.`,
-  "DAEX keeps the backup until you push all your work to the repository, delete the backup or delete the lane.",
+  "DAEX keeps the backup until you push all your work to the repository or delete the backup. After you delete the lane, DAEX keeps its work for 30 more days so you can undo it, but not the files git ignores.",
 ];
 /** The one sentence a cleanup gives when a lane has no current backup. */
 export const CLOUD_BACKUP_NOT_SAVED_SENTENCE = "DAEX couldn't save this lane's work.";

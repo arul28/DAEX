@@ -187,7 +187,8 @@ export async function deleteCloudLaneWithCheck(input: CloudLaneDeleteOptions & {
       restedAt = work.restedAt;
       saveFirst = false;
       if (work.unpushed === false) break;
-      const undo = await cloudLaneUndoKept();
+      // Only a lane has the undo: a computer with none keeps no copy.
+      const undo = !noLane && await cloudLaneUndoKept();
       saveFirst = undo && work.restedAt == null;
       dismissToast(toastId);
       let pushFirst = false;

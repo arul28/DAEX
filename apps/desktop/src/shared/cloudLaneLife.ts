@@ -633,6 +633,8 @@ export type CloudLaneEntry = {
   } | null;
   /** Why and when its computer went, for `computer_deleted`; `sentence` is the one line people read. */
   deleted: { at: string | null; fate: CloudComputerFate; sentence: string } | null;
+  /** When the person archived it (ISO). Only for a lane with no computer: one on a computer is archived there. */
+  archivedAt?: string;
   /** Saved chats of this lane on ADE Cloud (the account's newest, so a large account may count fewer). */
   chats: number;
   /** Its newest lane backup: the work not on GitHub that ADE saved at rest. */

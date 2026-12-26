@@ -741,6 +741,7 @@ account bearer. The plan rules, hours, disk and cleanups are in
 | `POST /cloud/billing/{checkout,portal,extra-hours,plan-cleanup,free-unlock}` | [Payments](#payments) |
 | `GET /cloud/referrals`, `POST /cloud/referrals/redeem` | Referral summary and code redeem: a friend's invite or a promo code, one per account (entering the code the account already has answers `accepted` and writes nothing) |
 | `GET /cloud/lanes/without-computer`, `POST /cloud/projects/computers/delete`, `/cloud/automations…` | Kept lanes, a project's computers (with `dryRun`), automations whose home is ADE Cloud |
+| `POST /cloud/lanes/archived/:lane`, `POST /cloud/runner-chat/archived` (`laneArchive.ts`), `GET /cloud/lanes/deleted`, `POST …/:lane/restore`, `DELETE …/:lane` (`deletedLanes.ts`) | Archive a lane whose computer rests (409 `computer_awake` else) and what its chats borrowed; the 30-day undo of deleted lanes |
 
 - `cloud_computers` records each computer's owner. A call for another
   account's or an unknown instance id is 404.
@@ -1250,8 +1251,9 @@ copy says nothing of one either, as its computer.
 
 Deleting a computer keeps its copies. Deleting a chat removes its parts,
 messages and capsule. Deleting a lane removes its sessions, capsules, Git
-summaries and its computer's saved `@` menu, and its backups (`DELETE /cloud/instances/:id` with no `keepLane`,
-or `DELETE /cloud/lanes/without-computer/:lane`). A computer deletes the
+summaries and its computer's saved `@` menu (`DELETE /cloud/instances/:id` with no `keepLane`,
+or `DELETE /cloud/lanes/without-computer/:lane`); its backups stay 30 days for the undo, except
+the files git ignored. A computer deletes the
 backup of a lane whose work is all on GitHub, with every backup of that lane
 it restored. Deleting the account (Clerk `user.deleted`) removes the R2
 prefixes, the rows and the user key.

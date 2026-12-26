@@ -334,6 +334,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
         state: "computer_deleted",
         computer: null,
         deleted: { at: iso(lane.since), fate, sentence: cloudComputerFateSentence(fate, dayOf(lane.since)) },
+        ...(lane.archivedAt != null ? { archivedAt: iso(lane.archivedAt)! } : {}),
         chats: chatCount(lane.laneId),
         backup: backupOf(lane.laneId),
         machineKeys: keysOf(lane.laneId, [lane.formerMachineKey]),

@@ -529,6 +529,8 @@ async function handleForget(env: CloudEnv, userId: string, machineKey: string, l
     .bind(userId, machineKey).first<{ n: number }>();
   if (live) return fail("backup_computer_live", "This lane's computer still has its work. Delete the lane or its computer instead.", 409);
   if (!await deleteBackup(env, row)) return backupStays();
+  // The files git ignored are saved work of the lane too, and no list shows them.
+  await deleteBackupsWhere(env, userId, { sql: "machine_key = ? and lane_id = ?", binds: [machineKey, (await copyIdsOf(laneId)).ignored] });
   logCloud("cloud.backup_deleted", { userId, reason: "forgot", count: 1 });
   return json({ deleted: 1 });
 }
@@ -670,6 +672,11 @@ async function handleList(url: URL, env: CloudEnv, userId: string, now: number):
   if (machineKey) {
     where.push("(machine_key = ? or restored_by_machine_key = ?)");
     binds.push(machineKey, machineKey);
+  }
+  // A person's list names work; the files git ignores come and go with their lane.
+  if (!laneId && !machineKey) {
+    where.push("substr(lane_id, 1, ?) <> ?");
+    binds.push(IGNORED_FILES_ID_PREFIX.length, IGNORED_FILES_ID_PREFIX);
   }
   const before = Number(url.searchParams.get("before"));
   if (before > 0) {

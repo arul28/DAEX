@@ -7732,7 +7732,7 @@ describe("ADE Cloud lane backups", () => {
     expect([prepareStopBackupReportId(stdout), prepareStopBackupReportId(stdout.replace('"current"', '"failed"'))]).toEqual([expected, null]);
   });
 
-  it("the lane's delete and the account's delete remove its backups; a delete that keeps the lane keeps them", async () => {
+  it("the lane's delete and the account's delete take its backups off the lane, for the 30-day undo or for good; a delete that keeps the lane keeps them", async () => {
     harness.exec("update cloud_computers set lane_id = ? where instance_id = ?", LANE, INSTANCE);
     await saveBackup();
     seedComputer(harness, { instance_id: SECOND, machine_key: "key-b", lane_id: LANE, lane_name: "pricing" });
@@ -7766,8 +7766,11 @@ describe("ADE Cloud lane backups", () => {
     harness.exec("update earlier set machine_key = 'key-b'");
     harness.exec("insert into cloud_lane_backups select * from earlier");
     harness.exec("drop table earlier");
-    // The person deletes the lane (its computer, no lane kept): every backup of it goes.
+    // The person deletes the lane (its computer, no lane kept): every backup of it stays for the undo only, until "remove now".
     expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${INSTANCE}`, {})).status).toBe(200);
+    expect(harness.rows("select machine_key, deleted_lane_id from cloud_lane_backups order by machine_key")).toEqual([{ machine_key: "key-a", deleted_lane_id: LANE }, { machine_key: "key-b", deleted_lane_id: LANE }]);
+    expect([await listedFor("key-a"), await listedFor("key-b")]).toEqual([[], []]);
+    expect((await harness.send(OWNER, "DELETE", `/cloud/lanes/deleted/${LANE}`)).status).toBe(200);
     expect([harness.rows("select lane_id from cloud_lane_backups"), await objects()]).toEqual([[], []]);
 
     // The account's delete: every object under backups/<user>/ and every row.
@@ -7782,8 +7785,10 @@ describe("ADE Cloud lane backups", () => {
     expect((await forget({ origin: "https://app.ade.test" })).status).toBe(200);
     delete harness.env.WEB_CLIENT_ORIGIN;
     expect([harness.rows("select lane_id from cloud_lane_backups"), await objects()]).toEqual([[], []]);
-    harness.exec("update cloud_computers set deleted_at = null where instance_id = ?", INSTANCE);
+    harness.exec("update cloud_computers set deleted_at = null, idle_deleting_at = null, lane_id = ? where instance_id = ?", LANE, INSTANCE);
     await saveBackup();
+    // A deleted lane's kept copies go with the account too.
+    expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${INSTANCE}`, {})).status).toBe(200);
     expect((await objects()).length).toBeGreaterThan(0);
     await deleteAllAccountChats(harness.env, OWNER);
     expect([harness.rows("select lane_id from cloud_lane_backups where user_id = ?", OWNER), await objects()]).toEqual([[], []]);
@@ -15213,9 +15218,9 @@ describe("Pricing v3's ad price", () => {
       let label: { status: number; code?: string };
       let labelDeletes = 0;
       const sweep = async () => { await failUnjoinedLaunches(harness.env, { provider: createComputerProvider(harness.env), now: clock }); };
-      /** The lane's saved work on the account (two backups) and the Mac's saved @ menu. */
+      /** The lane's saved work on the account (two backups, but not a deleted lane's, kept for the undo) and the Mac's saved @ menu. */
       const saved = () => ({
-        backups: harness.rows("select machine_key from cloud_lane_backups where user_id = ? order by machine_key", OWNER),
+        backups: harness.rows("select machine_key from cloud_lane_backups where user_id = ? and deleted_lane_id is null order by machine_key", OWNER),
         menus: harness.rows("select machine_key from cloud_mention_snapshots where user_id = ?", OWNER),
       });
       beforeEach(() => {

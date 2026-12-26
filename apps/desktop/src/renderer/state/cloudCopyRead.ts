@@ -43,10 +43,9 @@ export function useCloudCopyRead<T>(read: (origin: string) => Promise<T>): { clo
     return () => { seq.current += 1; };
   }, [reload]);
 
-  const pin = React.useMemo(() => (origin ? adeCloudBinding({ accountProjectId: origin, displayName: origin, gitOriginUrl: origin }) : null), [origin]);
-  const cloud = React.useMemo(
-    () => (pin && answer && answer.origin === origin ? { pin, machineName: pin.runtimeName, value: answer.value, error: answer.error, done: true } : null),
-    [answer, origin, pin],
-  );
+  const cloud = React.useMemo(() => {
+    const pin = origin ? adeCloudBinding({ accountProjectId: origin, displayName: origin, gitOriginUrl: origin }) : null;
+    return pin && answer && answer.origin === origin ? { pin, machineName: pin.runtimeName, value: answer.value, error: answer.error, done: true } : null;
+  }, [answer, origin]);
   return { cloud, reload };
 }

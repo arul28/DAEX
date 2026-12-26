@@ -6171,7 +6171,9 @@ ${ASC_HELP}`,
                                                     cleanup, biggest disk first. --deleted, --project <origin>
     $ daex cloud lanes <lane> --text              One lane and its saved chats (<lane>: name, id, branch or link)
     $ daex cloud lanes delete <lane>              Delete the lane, its computer and its saved chats.
-                                                    ${BRAND.NAME} checks its work first; the card also offers Keep for later
+                                                    ${BRAND.NAME} checks its work first; the card also offers Keep for later.
+                                                    Work that isn't on GitHub is kept 30 days (Settings, Recently
+                                                    deleted). --without-copy: delete it for good
     $ daex cloud lanes free <lane>                Keep for later: push its work, remove its computer, keep the lane
     $ daex cloud lanes start <lane> [--size medium | --type standard --memory 16]
                                                     A new computer for a lane whose computer was deleted, on its branch

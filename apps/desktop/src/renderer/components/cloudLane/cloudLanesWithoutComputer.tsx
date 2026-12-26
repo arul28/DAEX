@@ -24,7 +24,7 @@ import { CloudMark } from "../remoteTargets/cloudBrand";
 import { confirmDialog } from "../ui/dialog";
 import { readBorrowedComputersAgain, readWarningForLaneWithoutComputer } from "./cloudRunnerDeleteNotice";
 import { borrowedLead } from "./borrowedLead";
-import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneLifeAvailable, forgetCloudLaneWithoutComputer } from "./cloudLaneActions";
+import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneLifeAvailable, cloudLaneUndoKept, forgetCloudLaneWithoutComputer } from "./cloudLaneActions";
 import { dropCloudLaneWithoutComputer, refreshCloudLanesWithoutComputer, useCloudLanesWithoutComputer } from "./cloudLaneStores";
 import { captureError } from "../../../shared/sentry/capture";
 import { BRAND } from "../../../shared/brand";
@@ -480,6 +480,9 @@ export function canDeleteCloudLaneWithoutComputer(row: Pick<CloudLaneWithoutComp
 /** The row's Delete, as its button and its confirm both say it: whatever is left of the lane goes. */
 export const CLOUD_LANE_WITHOUT_COMPUTER_DELETE_LABEL = "Delete lane";
 
+/** What becomes of a deleted lane's saved work, where the server keeps it (`cloudLaneUndoKept`). */
+export const KEPT_LANE_UNDO_SENTENCE = `If it has work that isn't on GitHub, ${BRAND.NAME} keeps a copy for 30 days in Settings, under Recently deleted.`;
+
 /** "Only its 2 saved chats are left.": a lane with no kept record is only its chats. */
 export function onlyChatsLeftSentence(count: number): string {
   return count === 1 ? "Only its saved chat is left." : `Only its ${count} saved chats are left.`;
@@ -495,7 +498,8 @@ const askingAbout = new Set<string>();
 export async function deleteCloudLaneWithoutComputer(row: CloudLaneWithoutComputerRow): Promise<void> {
   if (askingAbout.has(row.laneId)) return;
   askingAbout.add(row.laneId);
-  const runnerWarning = await readWarningForLaneWithoutComputer(row.laneId, row.sessions).finally(() => askingAbout.delete(row.laneId));
+  const [runnerWarning, undo] = await Promise.all([readWarningForLaneWithoutComputer(row.laneId, row.sessions), cloudLaneUndoKept()])
+    .finally(() => askingAbout.delete(row.laneId));
   const count = row.sessions.length;
   const chats = count === 1 ? "its chat" : count > 1 ? `its ${count} chats` : null;
   const ok = await confirmDialog({
@@ -503,7 +507,7 @@ export async function deleteCloudLaneWithoutComputer(row: CloudLaneWithoutComput
     message: borrowedLead(
       runnerWarning,
       row.kept
-        ? `Deletes ${chats ?? "any saved chats it has"} and its saved work that isn't on GitHub. Download that work first if you need it. Its branch stays.`
+        ? `Deletes ${chats ?? "any saved chats it has"}${undo ? `. ${KEPT_LANE_UNDO_SENTENCE}` : " and its saved work that isn't on GitHub. Download that work first if you need it."} Its branch stays.`
         : `${count > 0 ? `${onlyChatsLeftSentence(count)} ` : ""}${BRAND.NAME} deletes ${count === 1 ? "it" : count > 1 ? "them" : "its saved chats"} from ${BRAND.CLOUD_NAME}, and the lane leaves your lists. Work it pushed stays on GitHub.`,
     ),
     icon: <CloudMark size={16} brand />,
