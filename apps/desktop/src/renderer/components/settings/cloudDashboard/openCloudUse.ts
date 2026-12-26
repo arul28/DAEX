@@ -1,5 +1,6 @@
 import { githubRepoOf } from "../../../../shared/cloudLaneLaunch";
 import { buildDeeplink, type DeeplinkEnvelope } from "../../../../shared/deeplinks";
+import { sameMachineKey } from "../../../../shared/machineAddress";
 import { captureError } from "../../../../shared/sentry/capture";
 import { navigateToAppTarget, openAdeDeeplink } from "../../../lib/openExternal";
 import { readAccountProjectList, thisMachineKeyNow } from "../../../state/accountProjectListStore";
@@ -19,8 +20,9 @@ function envelopeOf(origin: string | null): DeeplinkEnvelope | undefined {
  * - a chat with a saved copy opens from it on its repository (in place when
  *   the tab shows it, else on the repository's DAEX Cloud tab), awake, asleep
  *   or gone;
- * - a chat on one of the person's own computers opens there: that computer
- *   says which project holds it;
+ * - a chat on a computer this window knows opens there: that computer says
+ *   which project holds it. One whose computer is not known is looked up, never
+ *   assumed to be on this one;
  * - a lane opens on its newest saved chat, else as a lane link.
  */
 export async function openCloudUse(target: CloudUseTarget): Promise<void> {
@@ -29,7 +31,7 @@ export async function openCloudUse(target: CloudUseTarget): Promise<void> {
     return;
   }
   if (target.kind === "lane") {
-    const chat = await newestSavedChatOfLane(target.laneId, target.machineKey);
+    const chat = await newestSavedChatOfLane(target.laneId, target.machineKeys);
     if (chat && openSavedChat({ chatId: chat.chatId, laneId: target.laneId, projectOrigin: chat.projectKey ?? target.projectOrigin, machineKey: chat.machineKey })) return;
     navigateToAppTarget({ kind: "lane", laneId: target.laneId, envelope: envelopeOf(target.projectOrigin) ?? null });
     return;
@@ -40,8 +42,7 @@ export async function openCloudUse(target: CloudUseTarget): Promise<void> {
     if (!openSavedChat(target)) navigateToAppTarget({ kind: "work", sessionId: target.chatId, laneId: target.laneId, envelope: envelope ?? null, accountMachineKey: target.machineKey });
     return;
   }
-  // A chat this window has not listed is most likely in another project of this computer.
-  const machineKey = target.machineKey ?? thisMachineKeyNow();
+  const machineKey = target.machineKey ?? (target.here ? thisMachineKeyNow() : null);
   if (machineKey) {
     // No lane in the link: the chat names it, and a link refuses a lane id that is not a UUID.
     openAdeDeeplink(buildDeeplink({
@@ -73,13 +74,18 @@ function openSavedChat(chat: { chatId: string; laneId: string | null; projectOri
   return true;
 }
 
-async function newestSavedChatOfLane(laneId: string, machineKey: string | null) {
+/** Only on the lane's own computers (`machineKeys`, the one it is on now first): another one can have a lane with the same id. */
+async function newestSavedChatOfLane(laneId: string, machineKeys: readonly string[]) {
   const list = window.ade.cloud?.savedChats?.list;
   if (typeof list !== "function") return null;
   try {
-    // An older server ignores `laneId` and answers every lane's.
-    const answer = await list({ machineKey, laneId, limit: 20 });
-    return answer?.chats.find((chat) => chat.laneId === laneId) ?? null;
+    for (const machineKey of machineKeys) {
+      // An older server ignores `laneId` and answers every lane's.
+      const answer = await list({ machineKey, laneId, limit: 20 });
+      const chat = answer?.chats.find((entry) => entry.laneId === laneId && sameMachineKey(entry.machineKey, machineKey));
+      if (chat) return chat;
+    }
+    return null;
   } catch (error) {
     captureError(error, { fingerprint: ["cloud-dashboard", "lane-chat-lookup"], level: "warning", handled: true });
     return null;

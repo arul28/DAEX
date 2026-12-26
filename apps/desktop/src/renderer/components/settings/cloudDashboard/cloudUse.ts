@@ -1,12 +1,14 @@
 import { accountProjectOrigins, type AccountProjectView } from "../../../../shared/accountProject";
 import type { CloudLaneWork } from "../../../../shared/adeCloud";
 import { repositoryLabel } from "../../../../shared/codeHost";
+import { cloudStatusCharged } from "../../../../shared/adeCloud";
 import { normalizeGitRemoteIdentity } from "../../../../shared/crossMachineHandoff";
 import { laneDisplayName } from "../../../../shared/laneDisplayName";
 import type { SessionLeadConfig } from "../../../../shared/lead";
+import { sameMachineKey } from "../../../../shared/machineAddress";
 import { unwrapParentSessionId } from "../../../../shared/sessionSpawnNesting";
 import type { ChatLaunchSnapshot } from "../../../../shared/types/chatLaunch";
-import type { DashLane } from "./cloudDashboardModel";
+import { reportedPrOf, type DashLane } from "./cloudDashboardModel";
 
 /**
  * What uses each computer of the plan (Settings › DAEX Cloud): the Lead, the
@@ -24,17 +26,21 @@ export type CloudChatFact = {
   /** A thread another chat started for itself: a lane opens on its own chat before one of these. */
   subagent: boolean;
   updatedAtMs: number;
-  /** The account key of the computer that holds it. */
+  /** The account key of the computer that holds it; null when the window doesn't know which. */
   machineKey: string | null;
+  /** It is listed by this very computer (whose own key can still be unread). */
+  here: boolean;
   projectOrigin: string | null;
   /** Its history is saved in DAEX Cloud, so it opens with its computer asleep or gone. */
   saved: boolean;
 };
 
 export type CloudLanePr = { number: number; state: NonNullable<CloudLaneWork["prState"]> };
+/** The pull request of a lane's current branch, on the computer that listed it. */
+export type CloudLanePrFact = CloudLanePr & { laneId: string; machineKey: string | null; projectOrigin: string | null };
 
 /** A lane's current pull request: an open one before a finished one, then the newest. Never the last touched: a comment on an old merged one changes that. */
-export function currentPr(a: CloudLanePr | null | undefined, b: CloudLanePr): CloudLanePr {
+function currentPr(a: CloudLanePr | null | undefined, b: CloudLanePr): CloudLanePr {
   const open = (pr: CloudLanePr) => pr.state === "open" || pr.state === "draft";
   if (!a) return b;
   if (open(a) !== open(b)) return open(a) ? a : b;
@@ -42,18 +48,19 @@ export function currentPr(a: CloudLanePr | null | undefined, b: CloudLanePr): Cl
 }
 
 export type CloudUsers = {
-  chats: ReadonlyMap<string, CloudChatFact>;
-  /** A lane's newest pull request, where a computer's list in this window has it. */
-  prs: ReadonlyMap<string, CloudLanePr>;
+  /** One for each chat and computer (a chat that moved has two), the freshest list first. */
+  chats: readonly CloudChatFact[];
+  /** Where a computer's list in this window has them. */
+  prs: readonly CloudLanePrFact[];
   launches: readonly ChatLaunchSnapshot[];
   projects: readonly AccountProjectView[];
 };
 
 /** Where a name or an Open button goes (`openCloudUse`). */
 export type CloudUseTarget =
-  | { kind: "chat"; chatId: string; laneId: string | null; projectOrigin: string | null; machineKey: string | null; saved: boolean }
+  | { kind: "chat"; chatId: string; laneId: string | null; projectOrigin: string | null; machineKey: string | null; here: boolean; saved: boolean }
   /** A lane none of whose chats this window knows: its newest saved chat is looked up on the click. */
-  | { kind: "lane"; laneId: string; machineKey: string | null; projectOrigin: string | null }
+  | { kind: "lane"; laneId: string; machineKeys: readonly string[]; projectOrigin: string | null }
   | { kind: "scout"; botId: string };
 
 export type CloudUseRow = {
@@ -63,7 +70,7 @@ export type CloudUseRow = {
   what: string;
   /** Its state of work: "PR #18 open", "work not on GitHub yet", "safe to delete". */
   work: { text: string; tone: "ok" | "warn" | null } | null;
-  /** Its work is merged and saved, so its button is Delete. */
+  /** A fresh check says a delete loses nothing, so its button is Delete. */
   safe: boolean;
   target: CloudUseTarget | null;
   /** Its computer, or the lane kept without one; null while a lane's computer is still being made. */
@@ -82,10 +89,34 @@ export type CloudUseGroup = {
 
 const PARENT_STEPS_MAX = 16;
 
-export const chatKeyOf = (chatId: string): string => chatId.toLowerCase();
+const chatKeyOf = (chatId: string): string => chatId.toLowerCase();
+
+type ChatsById = ReadonlyMap<string, CloudChatFact>;
+
+/**
+ * Each chat once, as its freshest list has it, with what that one leaves out
+ * from the others. Where it opens stays the first one's: a saved copy counts
+ * only on the same computer.
+ */
+function mergeChats(facts: readonly CloudChatFact[]): Map<string, CloudChatFact> {
+  const chats = new Map<string, CloudChatFact>();
+  for (const chat of facts) {
+    const key = chatKeyOf(chat.chatId);
+    const known = chats.get(key);
+    chats.set(key, known ? {
+      ...known,
+      title: known.title ?? chat.title,
+      parentChatId: known.parentChatId ?? chat.parentChatId,
+      lead: known.lead ?? chat.lead,
+      updatedAtMs: Math.max(known.updatedAtMs, chat.updatedAtMs),
+      saved: known.saved || (chat.saved && sameMachineKey(known.machineKey, chat.machineKey)),
+    } : chat);
+  }
+  return chats;
+}
 
 /** The Lead a chat works for: itself, or the nearest one up its line of parents. */
-function leadOf(chatId: string | null | undefined, chats: CloudUsers["chats"]): CloudChatFact | null {
+function leadOf(chatId: string | null | undefined, chats: ChatsById): CloudChatFact | null {
   let id = unwrapParentSessionId(chatId);
   for (let step = 0; id && step < PARENT_STEPS_MAX; step += 1) {
     const chat = chats.get(chatKeyOf(id));
@@ -101,6 +132,15 @@ export function accountProjectOfOrigin(origin: string | null | undefined, projec
   return key ? projects.find((project) => accountProjectOrigins(project).includes(key)) ?? null : null;
 }
 
+/** Whether two origins can be one repository: a side that doesn't say, the same one, or two names of one account project. */
+function sameRepository(a: string | null | undefined, b: string | null | undefined, projects: readonly AccountProjectView[]): boolean {
+  const left = normalizeGitRemoteIdentity(a ?? null);
+  const right = normalizeGitRemoteIdentity(b ?? null);
+  if (!left || !right || left === right) return true;
+  const project = accountProjectOfOrigin(left, projects);
+  return project != null && accountProjectOrigins(project).includes(right);
+}
+
 /** The project as a person knows it: its name in the account, else its repository. */
 function projectName(origin: string | null | undefined, projects: readonly AccountProjectView[]): string | null {
   const project = accountProjectOfOrigin(origin, projects);
@@ -113,6 +153,7 @@ const chatTarget = (chat: CloudChatFact): CloudUseTarget => ({
   laneId: chat.laneId,
   projectOrigin: chat.projectOrigin,
   machineKey: chat.machineKey,
+  here: chat.here,
   saved: chat.saved,
 });
 
@@ -122,12 +163,14 @@ function launchParentOf(launch: ChatLaunchSnapshot): string | null {
   return typeof parent === "string" ? unwrapParentSessionId(parent) : null;
 }
 
-/** Merged with nothing unpushed, as the computer last read it, and no newer pull request open on the lane. */
-const safeToDelete = (lane: DashLane, pr: CloudLanePr | null): boolean => lane.safe === true && (pr == null || pr.state === "merged");
+/** Proven by its computer's own check (`DashLane.safe`), and no list here shows another pull request on the lane's branch. */
+const safeToDelete = (lane: DashLane, pr: CloudLanePr | null): boolean => lane.safe && (pr == null || pr.state === "merged");
 
 function workOf(lane: DashLane, pr: CloudLanePr | null): CloudUseRow["work"] {
-  const state = pr?.state ?? lane.work?.prState ?? null;
-  const number = pr?.number ?? lane.work?.prNumber ?? null;
+  const reported = pr ?? reportedPrOf(lane.work, lane.machine?.lane?.laneId);
+  // A computer on an older DAEX says only the state.
+  const state = reported === undefined ? lane.work?.prState ?? null : reported?.state ?? null;
+  const number = reported?.number ?? null;
   const prText = state ? `PR ${number ? `#${number} ` : ""}${state}` : null;
   if (safeToDelete(lane, pr)) return { text: `${prText ?? "PR merged"}, safe to delete`, tone: "ok" };
   if (lane.work?.unpushed) return { text: `${prText ? `${prText}, ` : ""}work not on GitHub yet`, tone: null };
@@ -146,25 +189,27 @@ const GROUP_TITLE: Record<Placed["group"], string> = {
 
 /** Every computer and lane of the account under what uses it: each Lead, lanes on their own, borrowed ones, then the rest. */
 export function cloudUseGroups(lanes: readonly DashLane[], users: CloudUsers): CloudUseGroup[] {
-  const { chats, launches, projects } = users;
-  const byLane = new Map<string, CloudChatFact[]>();
-  for (const chat of chats.values()) {
-    if (!chat.laneId) continue;
-    const list = byLane.get(chat.laneId);
-    if (list) list.push(chat);
-    else byLane.set(chat.laneId, [chat]);
-  }
-  for (const list of byLane.values()) list.sort((a, b) => Number(a.subagent) - Number(b.subagent) || b.updatedAtMs - a.updatedAtMs);
+  const { launches, projects } = users;
+  const chats = mergeChats(users.chats);
+  // A lane's id is its own only on its computer: a fact is a lane's when the computer (or the one a move
+  // replaced with it), the lane and the repository all agree.
+  type LaneAt = { laneId: string; machineKeys: readonly string[]; origin: string | null };
+  const factsOf = <Fact extends { laneId: string | null; machineKey: string | null; projectOrigin: string | null }>(facts: readonly Fact[], at: LaneAt): Fact[] =>
+    at.machineKeys.flatMap((key) => facts.filter((fact) => fact.laneId === at.laneId && sameMachineKey(fact.machineKey, key) && sameRepository(fact.projectOrigin, at.origin, projects)));
+  const chatsOf = (at: LaneAt): CloudChatFact[] => [...mergeChats(factsOf(users.chats, at)).values()]
+    .sort((a, b) => Number(a.subagent) - Number(b.subagent) || b.updatedAtMs - a.updatedAtMs);
+  const prOf = (at: LaneAt): CloudLanePr | null => factsOf(users.prs, at).reduce<CloudLanePr | null>(currentPr, null);
+  const machineKeyOfComputer = new Map(lanes.flatMap((lane) => (lane.instanceId ? [[lane.instanceId, lane.machine?.machineKey ?? null] as const] : [])));
   const launchOfComputer = new Map(launches.flatMap((launch) => (launch.cloud?.instanceId ? [[launch.cloud.instanceId, launch] as const] : [])));
-  const shownLanes = new Set<string>();
+  const shownLanes: Array<{ laneId: string; origin: string | null }> = [];
   const shownLaunches = new Set<string>();
 
   const setupTarget = (launch: ChatLaunchSnapshot): CloudUseTarget => launch.sessionId
-    ? { kind: "chat", chatId: launch.sessionId, laneId: launch.laneId, projectOrigin: launch.cloud?.projectOrigin ?? null, machineKey: launch.cloud?.machineKey ?? null, saved: false }
-    : { kind: "lane", laneId: launch.laneId, machineKey: launch.cloud?.machineKey ?? null, projectOrigin: launch.cloud?.projectOrigin ?? null };
+    ? { kind: "chat", chatId: launch.sessionId, laneId: launch.laneId, projectOrigin: launch.cloud?.projectOrigin ?? null, machineKey: launch.cloud?.machineKey ?? null, here: false, saved: false }
+    : { kind: "lane", laneId: launch.laneId, machineKeys: launch.cloud?.machineKey ? [launch.cloud.machineKey] : [], projectOrigin: launch.cloud?.projectOrigin ?? null };
   const setupRow = (launch: ChatLaunchSnapshot, lane: DashLane | null): Placed => {
     shownLaunches.add(launch.launchId);
-    shownLanes.add(launch.laneId);
+    shownLanes.push({ laneId: launch.laneId, origin: launch.cloud?.projectOrigin ?? null });
     const project = projectName(launch.cloud?.projectOrigin, projects);
     const failed = launch.phase === "failed";
     return {
@@ -189,20 +234,26 @@ export function cloudUseGroups(lanes: readonly DashLane[], users: CloudUsers): C
     if (laneRef || lane.without) {
       const laneId = laneRef?.laneId ?? lane.without!.laneId;
       const origin = laneRef?.projectOrigin ?? lane.without?.projectOrigin ?? null;
-      const own = byLane.get(laneId) ?? [];
+      const at: LaneAt = {
+        laneId,
+        origin,
+        machineKeys: [machine ? machine.machineKey : lane.without?.formerMachineKey, ...(machine?.formerMachineKeys ?? [])].filter((key): key is string => Boolean(key)),
+      };
+      const own = chatsOf(at);
+      const pr = lane.without ? null : prOf(at);
       const newest = own[0] ?? null;
       const project = projectName(origin ?? newest?.projectOrigin, projects);
-      shownLanes.add(laneId);
+      shownLanes.push({ laneId, origin });
       return {
         row: {
           key: lane.key,
           name: laneDisplayName(lane),
           what: project ? `Lane in ${project}` : "Lane",
-          work: lane.without ? null : workOf(lane, users.prs.get(laneId) ?? null),
-          safe: lane.instanceId != null && safeToDelete(lane, users.prs.get(laneId) ?? null),
+          work: lane.without ? null : workOf(lane, pr),
+          safe: lane.instanceId != null && safeToDelete(lane, pr),
           target: newest
             ? { ...chatTarget(newest), projectOrigin: newest.projectOrigin ?? origin } as CloudUseTarget
-            : { kind: "lane", laneId, machineKey: machine?.machineKey ?? null, projectOrigin: origin },
+            : { kind: "lane", laneId, machineKeys: at.machineKeys, projectOrigin: origin },
           lane,
           setup: null,
         },
@@ -227,8 +278,17 @@ export function cloudUseGroups(lanes: readonly DashLane[], users: CloudUsers): C
           safe: false,
           target: chat
             ? { ...chatTarget(chat), projectOrigin: origin } as CloudUseTarget
-            // A chat that lives on a cloud computer has its saved copy; one of the person's own computers is found there.
-            : { kind: "chat", chatId: machine.runnerChatId, laneId: null, projectOrigin: origin, machineKey: null, saved: Boolean(machine.runnerChatInstanceIds?.length) },
+            // The server names the cloud computer the chat lives on, which has its saved copy. One of the person's own is
+            // not named: the app looks it up.
+            : {
+              kind: "chat",
+              chatId: machine.runnerChatId,
+              laneId: null,
+              projectOrigin: origin,
+              machineKey: machine.runnerChatInstanceIds?.map((id) => machineKeyOfComputer.get(id)).find(Boolean) ?? null,
+              here: false,
+              saved: Boolean(machine.runnerChatInstanceIds?.length),
+            },
           lane,
           setup: null,
         },
@@ -259,7 +319,10 @@ export function cloudUseGroups(lanes: readonly DashLane[], users: CloudUsers): C
     };
   });
   for (const launch of launches) {
-    if (shownLaunches.has(launch.launchId) || shownLanes.has(launch.laneId)) continue;
+    if (shownLaunches.has(launch.launchId)) continue;
+    // Its computer is listed as its lane's already, or its lane is (kept, or on the computer before this one).
+    if (launch.cloud?.instanceId && machineKeyOfComputer.has(launch.cloud.instanceId)) continue;
+    if (shownLanes.some((lane) => lane.laneId === launch.laneId && sameRepository(lane.origin, launch.cloud?.projectOrigin, projects))) continue;
     placed.push(setupRow(launch, null));
   }
 
@@ -298,16 +361,28 @@ const rank = (row: CloudUseRow): number => (row.lane?.idle ? 0 : rowRuns(row) ? 
 /** One place of the plan, as the strip draws it. */
 export type CloudPlace = { key: string | null; state: "running" | "asleep" | "busy" | "failed" | "free"; warn: boolean };
 
+/** Whether its computer uses credits now, whatever else happens to it (a size change that waits, an update). */
+export const laneCharged = (lane: DashLane): boolean => lane.machine != null && cloudStatusCharged(lane.machine.status);
+
 /**
- * The plan's places in the rows' own order, then the free ones. A computer the
- * list can't name still takes its place: `awake` is the account's own count of
- * the ones that run.
+ * The plan's places in the rows' own order, then the free ones. The server
+ * decides how many are taken (`total`): it counts a move once, so the computer
+ * being replaced gives up its place, and one the list can't name still takes
+ * its own. `awake` is the account's count of the ones that use credits.
  */
 export function cloudPlaces(groups: readonly CloudUseGroup[], total: number, limit: number, awake: number): CloudPlace[] {
-  const taken = groups.flatMap((group) => group.rows).flatMap(({ key, lane }): CloudPlace[] => (lane?.instanceId
-    ? [{ key, state: lane.state === "awake" ? "running" : lane.state === "asleep" ? "asleep" : lane.state === "failed" ? "failed" : "busy", warn: lane.idle != null }]
-    : []));
-  let unnamedAwake = awake - taken.filter((place) => place.state === "running" || place.state === "busy").length;
+  const lanes = groups.flatMap((group) => group.rows).flatMap(({ key, lane }) => (lane?.instanceId ? [{ key, lane }] : []));
+  const replaced = new Set(lanes.map(({ lane }) => lane.machine?.replacesInstanceId).filter(Boolean));
+  const taken: CloudPlace[] = [];
+  let extra = lanes.length - total;
+  for (const { key, lane } of lanes) {
+    if (extra > 0 && replaced.has(lane.instanceId!)) {
+      extra -= 1;
+      continue;
+    }
+    taken.push({ key, state: lane.state === "awake" ? "running" : lane.state === "asleep" ? "asleep" : lane.state === "failed" ? "failed" : "busy", warn: lane.idle != null });
+  }
+  let unnamedAwake = awake - lanes.filter(({ lane }) => laneCharged(lane)).length;
   while (taken.length < total) taken.push({ key: null, state: unnamedAwake-- > 0 ? "running" : "asleep", warn: false });
   while (taken.length < limit) taken.push({ key: null, state: "free", warn: false });
   return taken;

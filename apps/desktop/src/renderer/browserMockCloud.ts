@@ -189,6 +189,8 @@ export type LaneSpec = {
   unpushed?: boolean;
   pr?: "open" | "merged" | null;
   prNumber?: number;
+  /** Nothing on it would be lost, as it checked when it went to sleep: with a merged pull request it is safe to delete. */
+  clean?: boolean;
   /** The chat that borrowed it (no lane), and whether it is a Mac. */
   runner?: { chatId: string; mac?: boolean };
   /** The scout it was made for. */
@@ -263,6 +265,8 @@ function mockTierJob(machines: readonly CloudLaneMachine[], args: CloudLaneChang
 }
 
 function machine(spec: LaneSpec, now: number): CloudLaneMachine {
+  const restedAt = spec.state === "asleep" ? now - (spec.lastActiveAgoMs ?? 0) + 3 * 60_000 : null;
+  const checkedAt = (restedAt ?? now - 3 * HOUR) - 5_000;
   const shape = SHAPES[spec.tier];
   const repo = Math.min(spec.diskGb, Math.max(0.4, spec.diskGb * 0.18));
   const deps = Math.max(0, spec.diskGb * 0.42);
@@ -297,11 +301,18 @@ function machine(spec: LaneSpec, now: number): CloudLaneMachine {
         { kind: "other", label: "Other", gb: round(shape.type === "vm" ? rest * 0.3 : rest), clearable: false },
       ],
     },
-    laneWork: { checkedAt: now - 3 * HOUR, unpushed: spec.unpushed ?? false, prState: spec.pr ?? null, ...(spec.prNumber ? { prNumber: spec.prNumber } : {}) },
+    laneWork: {
+      checkedAt,
+      unpushed: spec.unpushed ?? false,
+      prState: spec.pr ?? null,
+      ...(spec.prNumber || !spec.pr ? { prs: spec.prNumber && spec.pr ? [{ laneId: mockLaneIdOf(spec), state: spec.pr, number: spec.prNumber }] : [] } : {}),
+      dockerData: shape.type === "vm",
+    },
+    backups: { saved: restedAt != null, problems: [], restedAt, savedAt: checkedAt - 5_000 },
     // The files git ignores that a delete would lose (a `.env`, a local database), as the card's amber line shows them.
-    ignoredFiles: { checkedAt: now - 3 * HOUR, paths: [".env", "prisma/dev.db"], more: 0, rebuildable: 2 },
+    ignoredFiles: { checkedAt, paths: spec.clean ? [] : [".env", "prisma/dev.db"], more: 0, rebuildable: 2 },
     update: { channel: "stable", image: "ade@42", target: "ade@42", auto: true, state: "auto", error: null, updatedAtMs: now - 2 * DAY },
-    lane: spec.lane ? { laneId: mockLaneIdOf(spec), laneName: spec.lane, projectOrigin: "github.com/acme/web" } : null,
+    lane: spec.lane ? { laneId: mockLaneIdOf(spec), laneName: spec.lane, projectOrigin: MOCK_LEAD_LANES.includes(spec) ? "github.com/acme-labs/browser-preview" : "github.com/acme/web" } : null,
     ...(spec.botId ? { botId: spec.botId } : {}),
     // `&mockCloudSignedOut=k3j9x0a1`: this computer runs, but lost its sign-in.
     ...(param("mockCloudSignedOut") === spec.id ? { signedOut: true } : {}),

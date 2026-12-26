@@ -77,11 +77,14 @@ export function MachineActionsMenu({
   label,
   actions,
   facts,
+  cell,
 }: {
   label: string;
   actions: MachineAction[];
   /** What the menu is about, above its actions (a computer's size, disk and price). */
   facts?: ReactNode;
+  /** The button's column (`data-cell`) in a list whose arrow keys move down one. */
+  cell?: string;
 }) {
   const menu = useAnchoredActionMenu();
   if (actions.length === 0) return null;
@@ -108,6 +111,7 @@ export function MachineActionsMenu({
         {...menu.triggerProps}
         type="button"
         className="ade-cx-kebab"
+        data-cell={cell}
         aria-label={label}
         title="More"
       >

@@ -87,8 +87,8 @@ import { cloudLaneJobIsLive, type CloudLaneJobSnapshot } from "../../../../share
 import { CloudLaneWithoutComputerNotice } from "../../cloudLane/CloudLaneWithoutComputer";
 import { CloudSavedLaneWorkCard } from "../../cloudLane/CloudLaneSavedWork";
 import { CloudTierChangeDialog, type CloudSizeDialogMode } from "../../cloudLane/CloudTierChangeDialog";
-import { sleepLaneComputer } from "../../cloudLane/CloudLaneHeaderButton";
-import { laneRunningChatCountNow } from "../../cloudLane/CloudLaneComputerPanel";
+import { sleepLaneComputer, sleepRunnerComputer } from "../../cloudLane/CloudLaneHeaderButton";
+import { runningChatsOf } from "./runningChatsOf";
 import { cloudLanePendingPower, useCloudLanePendingVersion } from "../../cloudLane/cloudLanePendingPower";
 import { signInCloudComputerAgain } from "../../cloudLane/cloudSignInAgain";
 import { BRAND } from "../../../../shared/brand";
@@ -312,6 +312,16 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
     }
   };
 
+  /** A Mac's Stop now: it asks first while a chat runs, and while the window can't tell. */
+  const stopMac = async (lane: DashLane) => {
+    const { instanceId, machine } = lane;
+    if (!instanceId || !machine) return;
+    setBusyKey(lane.key);
+    const running = await runningChatsOf(machine).finally(() => setBusyKey(null));
+    if (machine.runnerChatId) await sleepRunnerComputer(instanceId, "this borrowed Mac", running, "chats", true);
+    else await sleepLaneComputer(instanceId, laneDisplayName(lane), running, "chats", true);
+  };
+
   // The free plan's GitHub hold: the hero's line and the plan card's notice say it, with what to do.
   const accountBanner = cloudAccountBanner(account);
   const banner = accountBanner?.id === CLOUD_FREE_GITHUB_BANNER_ID || accountBanner?.id === CLOUD_FREE_REFUSED_BANNER_ID ? null : accountBanner;
@@ -407,10 +417,7 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
                   onGrowDisk: () => setSizing({ lane, mode: "disk" }),
                   onFree: () => void freeLane(lane),
                   onDelete: () => void deleteLane(lane),
-                  onStop: () => {
-                    const laneId = lane.machine?.lane?.laneId ?? null;
-                    if (lane.instanceId) void sleepLaneComputer(lane.instanceId, laneDisplayName(lane), laneId ? laneRunningChatCountNow(laneId) : 0, "chats", true);
-                  },
+                  onStop: () => void stopMac(lane),
                 });
               }}
             />

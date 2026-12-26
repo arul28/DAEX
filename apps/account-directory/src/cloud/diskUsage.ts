@@ -2,12 +2,14 @@ import { isMacRow, macStateForClient, unsupportedActionsOf, type MacFactsRow } f
 import {
   CLOUD_DISK_USAGE_KINDS,
   CLOUD_DISK_USAGE_MAX_ITEMS,
+  CLOUD_LANE_WORK_MAX_PRS,
   type CloudDiskUsage,
   type CloudDiskUsageItem,
   type CloudDiskUsageKind,
   type CloudDiskUsageReport,
   type CloudInstance,
   type CloudLaneWork,
+  type CloudLaneWorkPr,
 } from "./contract";
 import { listShownComputers, liveMilli, reportCloudFailure, withBotLinks, type CloudEnv, type ComputerRow } from "./store";
 import { backupProblemsOf } from "./laneBackups";
@@ -53,14 +55,27 @@ function itemOf(raw: unknown): CloudDiskUsageItem | null {
 
 const PR_STATES = ["draft", "open", "merged", "closed"] as const;
 
+function laneWorkPrOf(raw: unknown): CloudLaneWorkPr[] {
+  if (!raw || typeof raw !== "object") return [];
+  const { laneId, state, number } = raw as Record<string, unknown>;
+  if (typeof laneId !== "string" || !laneId || laneId.length > 100 || !(PR_STATES as readonly unknown[]).includes(state)) return [];
+  if (!Number.isSafeInteger(number) || (number as number) <= 0) return [];
+  return [{ laneId, state: state as CloudLaneWorkPr["state"], number: number as number }];
+}
+
 function laneWorkOf(raw: unknown, now: number): CloudLaneWork | null {
   if (!raw || typeof raw !== "object") return null;
   const record = raw as Record<string, unknown>;
   const checkedAt = timeOf(record.checkedAt, now);
   if (checkedAt == null || typeof record.unpushed !== "boolean") return null;
   const prState = (PR_STATES as readonly unknown[]).includes(record.prState) ? record.prState as CloudLaneWork["prState"] : null;
-  const prNumber = prState && Number.isSafeInteger(record.prNumber) && (record.prNumber as number) > 0 ? record.prNumber as number : null;
-  return { checkedAt, unpushed: record.unpushed, prState, ...(prNumber != null ? { prNumber } : {}) };
+  return {
+    checkedAt,
+    unpushed: record.unpushed,
+    prState,
+    ...(Array.isArray(record.prs) ? { prs: record.prs.slice(0, CLOUD_LANE_WORK_MAX_PRS).flatMap(laneWorkPrOf) } : {}),
+    ...(typeof record.dockerData === "boolean" ? { dockerData: record.dockerData } : {}),
+  };
 }
 
 /** The body the computer sends, checked; null when it can't be read. */
@@ -106,7 +121,7 @@ export async function recordDiskUsage(env: CloudEnv, computer: ComputerRow, repo
 }
 
 type UseRow = Pick<ComputerRow, "disk_usage_json" | "disk_measured_at" | "last_active_at" | "lane_work_json" | "last_awake_at" | "awake_since" | "idle_claimed_at"
-  | "backup_report_state" | "backup_rest_at" | "backup_problems_json" | "status" | "status_changed_at" | "ignored_files_json"> & MacFactsRow
+  | "backup_report_state" | "backup_report_at" | "backup_rest_at" | "backup_problems_json" | "status" | "status_changed_at" | "ignored_files_json"> & MacFactsRow
   & Partial<Pick<ComputerRow, "bot_id" | "runner_chat_id" | "runner_project_origin">>;
 
 /** The saved measure, or null before the first one (or a row the code can't read). */
@@ -152,7 +167,7 @@ export function withUseFacts(instance: CloudInstance, computer: UseRow | null | 
     idleSaving: computer.idle_claimed_at != null,
     backups: computer.backup_report_state == null && computer.backup_rest_at == null && !computer.backup_problems_json
       ? null
-      : { saved: computer.backup_rest_at != null, problems: backupProblemsOf(computer), restedAt: computer.backup_rest_at ?? null },
+      : { saved: computer.backup_rest_at != null, problems: backupProblemsOf(computer), restedAt: computer.backup_rest_at ?? null, savedAt: computer.backup_report_at ?? null },
     ignoredFiles: ignoredFilesOf(computer),
     deleteOnlyIfSaved: true,
     // The bot it is home to (migration 0096); null for any other computer.

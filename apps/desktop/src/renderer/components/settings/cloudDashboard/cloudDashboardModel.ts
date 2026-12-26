@@ -10,6 +10,7 @@ import {
   type CloudDiskUsage,
   type CloudIdleCleanupEntry,
   type CloudLaneWork,
+  type CloudLaneWorkPr,
   type CloudMachine,
 } from "../../../../shared/adeCloud";
 import { borrowedComputerName } from "../../../../shared/cloudRunnerDeleteWords";
@@ -82,8 +83,8 @@ export type DashLane = {
   old: boolean;
   usage: CloudDiskUsage | null;
   work: CloudLaneWork | null;
-  /** Pull request merged and nothing unpushed, as the computer last read it; null when it hasn't said. */
-  safe: boolean | null;
+  /** A check from this very rest says a delete loses nothing (`provenSafe`). False is "no proof", never "not safe": it shows no advice. */
+  safe: boolean;
   machine: CloudLaneMachine | null;
   without: CloudLaneWithoutComputer | null;
   /** A computer the account pays for that holds no lane (made before lanes had their own computer). */
@@ -140,10 +141,28 @@ function stateOf(machine: CloudMachine): DashLaneState {
   }
 }
 
-/** Safe to delete: the pull request is merged and nothing is only on the computer. */
-function laneSafety(work: CloudLaneWork | null | undefined): boolean | null {
-  if (!work) return null;
-  return work.prState === "merged" && !work.unpushed;
+/** The pull request of a lane's current branch as its computer last read it; undefined from a computer that doesn't say which lane it is of. */
+export function reportedPrOf(work: CloudLaneWork | null | undefined, laneId: string | null | undefined): CloudLaneWorkPr | null | undefined {
+  return work?.prs ? work.prs.find((pr) => pr.laneId === laneId) ?? null : undefined;
+}
+
+/** The server's and the computer's clocks can differ by this much. Two idle steps are further apart. */
+const REST_CHECK_SLACK_MS = 30_000;
+
+/**
+ * Safe to delete: the lane's pull request is merged, and checks made as this
+ * very rest began say that nothing is only on the computer: every lane is
+ * saved and on GitHub, no file git ignores would be lost, and Docker holds
+ * nothing. Awake, an older check, an incomplete one or none at all is no proof.
+ */
+function provenSafe(machine: CloudLaneMachine): boolean {
+  const { backups, laneWork: work, ignoredFiles: ignored } = machine;
+  if (!machine.lane || (machine.state !== "asleep" && machine.state !== "stopped")) return false;
+  if (!backups?.saved || backups.problems.length || backups.restedAt == null || backups.savedAt == null) return false;
+  const since = backups.savedAt - REST_CHECK_SLACK_MS;
+  return work != null && work.checkedAt >= since && !work.unpushed && work.dockerData === false
+    && reportedPrOf(work, machine.lane.laneId)?.state === "merged"
+    && ignored != null && ignored.checkedAt >= since && !ignored.incomplete && !ignored.paths.length && !ignored.more;
 }
 
 /** Every cloud lane: the lane computers first, then the lanes kept without one. */
@@ -207,7 +226,7 @@ export function dashLanes(input: {
         old: lastActiveAt != null ? input.now - lastActiveAt >= CLOUD_LANE_OLD_MS : machine.createdAtMs != null && input.now - machine.createdAtMs >= CLOUD_LANE_OLD_MS,
         usage: machine.diskUsage ?? null,
         work: machine.laneWork ?? null,
-        safe: laneSafety(machine.laneWork),
+        safe: provenSafe(machine),
         machine,
         without: null,
         noLane: !machine.lane,
@@ -238,7 +257,7 @@ export function dashLanes(input: {
         old: false,
         usage: null,
         work: null,
-        safe: null,
+        safe: false,
         machine: null,
         without: lane,
         noLane: false,

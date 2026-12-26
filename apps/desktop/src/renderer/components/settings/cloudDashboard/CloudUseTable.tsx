@@ -10,7 +10,7 @@ import { CloudMark, CloudSizeIcon } from "../../remoteTargets/cloudBrand";
 import { MachineActionsMenu, type MachineAction } from "../../remoteTargets/MachineActionsMenu";
 import { CloudMacRowNote } from "./CloudMacRowNote";
 import { STATE_LABEL, lastRunText, prefersReducedMotion, removedReasonText, type DashLane } from "./cloudDashboardModel";
-import { cloudPlaces, type CloudPlace, type CloudUseGroup, type CloudUseRow, type CloudUseTarget } from "./cloudUse";
+import { cloudPlaces, laneCharged, type CloudPlace, type CloudUseGroup, type CloudUseRow, type CloudUseTarget } from "./cloudUse";
 import "./cloudUse.css";
 
 /** What a row says while its lane changes size, stops, starts or is deleted. */
@@ -26,12 +26,6 @@ export function revealCloudRow(key: string): void {
   const row = document.getElementById(rowElementId(key));
   row?.scrollIntoView({ block: "nearest", behavior: prefersReducedMotion() ? "auto" : "smooth" });
   row?.querySelector<HTMLElement>("[data-cell]")?.focus({ preventScroll: true });
-}
-
-/** A computer that costs credits now: awake, and not on its way to a stop. */
-function costNow(lane: DashLane, status: RowStatus | null): number | null {
-  if (lane.state !== "awake" || lane.unavailable || (status && status.state !== "awake")) return null;
-  return lane.rateMilli;
 }
 
 /**
@@ -77,12 +71,12 @@ export function CloudUseTable({
   const total = Math.max(0, counted.total - hidden);
   const places = useMemo(() => cloudPlaces(groups, total, counted.limit, account.computers.awake), [account.computers.awake, counted.limit, groups, total]);
   const lanes = groups.flatMap((group) => group.rows).flatMap((row) => (row.lane ? [row.lane] : []));
-  const costs = lanes.flatMap((lane) => costNow(lane, rowStatus(lane)) ?? []);
   const running = places.filter((place) => place.state === "running").length;
-  const costMilli = costs.reduce((sum, milli) => sum + milli, 0);
-  // A sum that misses a running computer would read as the whole cost.
-  const costKnown = !places.some((place) => place.key == null && place.state === "running")
-    && !lanes.some((lane) => lane.state === "awake" && !lane.unavailable && lane.rateMilli == null);
+  // What uses credits is the computer's own status, not what the row says of its size change, restart or update.
+  const charged = lanes.filter(laneCharged);
+  const costMilli = charged.reduce((sum, lane) => sum + (lane.rateMilli ?? 0), 0);
+  // A sum that misses a computer would read as the whole cost.
+  const costKnown = charged.length > 0 && charged.every((lane) => lane.rateMilli != null) && !places.some((place) => place.key == null && place.state === "running");
   const due = lanes.filter((lane) => lane.idle);
 
   // Up and Down move along one column (names, buttons or menus); Tab goes through a row.
@@ -112,8 +106,8 @@ export function CloudUseTable({
         ) : null}
         {total > 0 ? (
           <p className="adecu-now">
-            {running ? `${running} running` : "None running"}
-            {running && costKnown ? <span>{costMilli > 0 ? `${words.count(costMilli / 1000)} an hour` : "no credits used"}</span> : null}
+            {running ? `${running} running` : charged.length ? null : "None running"}
+            {costKnown ? <span>{costMilli > 0 ? `${words.count(costMilli / 1000)} an hour` : "no credits used"}</span> : null}
           </p>
         ) : null}
       </div>
@@ -257,7 +251,7 @@ function UseRow({
           ) : null}
         </span>
         <span className="adecu-more">
-          <MachineActionsMenu label={`More for ${row.name}`} actions={actions} facts={lane ? menuFacts(lane) : null} />
+          <MachineActionsMenu cell="more" label={`More for ${row.name}`} actions={actions} facts={lane ? menuFacts(lane) : null} />
         </span>
       </div>
       {lane?.unavailable && !status ? <p className="adecu-note" data-tone="warn">{lane.unavailable}</p> : null}

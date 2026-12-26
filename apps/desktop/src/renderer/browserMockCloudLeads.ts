@@ -18,7 +18,7 @@ export const MOCK_LEAD_LANES: LaneSpec[] = [
   { id: "ld5e2g7v", lane: "android-push", tier: "xlarge", diskGb: 10, state: "running", lastActiveAgoMs: 0, createdAgoMs: 3 * DAY, pr: "open", prNumber: 421 },
   { id: "ld6f3h8u", lane: null, tier: "medium", diskGb: 20, state: "running", lastActiveAgoMs: 0, createdAgoMs: 2 * HOUR, runner: { chatId: "lead-chat-ios-build", mac: true } },
   { id: "ld7k2m9q", lane: "pricing-page", tier: "small", diskGb: 4, state: "asleep", lastActiveAgoMs: 8 * DAY, createdAgoMs: 14 * DAY, unpushed: true },
-  { id: "ld8h5j1s", lane: "docs-site", tier: "small", diskGb: 3, state: "asleep", lastActiveAgoMs: 2 * DAY, createdAgoMs: 8 * DAY, pr: "merged", prNumber: 396 },
+  { id: "ld8h5j1s", lane: "docs-site", tier: "small", diskGb: 3, state: "asleep", lastActiveAgoMs: 2 * DAY, createdAgoMs: 8 * DAY, pr: "merged", prNumber: 396, clean: true },
   { id: "ld9j6k2r", lane: null, tier: "medium", diskGb: 8, state: "asleep", lastActiveAgoMs: 26 * HOUR, createdAgoMs: 3 * DAY, runner: { chatId: "lead-chat-tax" } },
 ];
 
