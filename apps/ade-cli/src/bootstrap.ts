@@ -2695,6 +2695,19 @@ export async function createAdeRuntime(args: {
     // The CTO acting on the account's other machines, for this project's
     // repository there. Built when the CTO's tools are, and reads nothing from
     // the account until one of them reaches another machine.
+    let ctoCloudBrainAccess: Promise<import("../../desktop/src/main/services/adeCloud/cloudBrainAccess").CloudBrainAccess> | null = null;
+    const getCtoCloudBrainAccess = () => {
+      ctoCloudBrainAccess ??= Promise.all([
+        import("../../desktop/src/main/services/adeCloud/cloudBrainAccess"),
+        import("../../desktop/src/main/services/adeCloud/cloudAccess"),
+      ]).then(([{ createCloudBrainAccess }, { cloudAccessDepsFor }]) => createCloudBrainAccess(cloudAccessDepsFor({
+        account: () => accountAuthService,
+        directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
+        runningVersion: () => ctoAppVersion,
+        logger,
+      })));
+      return ctoCloudBrainAccess;
+    };
     let ctoCrossMachine: ReturnType<typeof createCtoCrossMachineBridge> | null = null;
     const getCtoCrossMachine = () => {
       ctoCrossMachine ??= createCtoCrossMachineBridge({
@@ -2705,6 +2718,72 @@ export async function createAdeRuntime(args: {
         getAccess: () => ctoStateService.getCrossMachineAccess(),
         getLinkedRemoteChats: () => ctoMemoryService.listLinkedRemoteChats(),
         accountProjects: () => accountProjectsOnThisComputer(accountAuthService.getStatus().userId ?? null),
+        checkRemoteWorkTarget: async (machine, callerChatSessionId) =>
+          (await getCtoCloudBrainAccess()).checkRemoteWorkTarget(machine, callerChatSessionId),
+        authorizeDeviceWork: async (target) => {
+          const runtime = runtimeForCtoActions;
+          const chatSessionId = target.callerChatSessionId?.trim() || null;
+          if (!runtime || !chatSessionId) {
+            throw new Error("DAEX couldn't verify where this chat's device work is allowed to run. Ask the person first.");
+          }
+          const [
+            { deviceWorkFor, readRegisteredPeerHealth },
+            { devicePickKindOfAction, devicePickReasonOfAction },
+            { DEVICE_PLACE_CLOUD_LINUX, DEVICE_PLACE_CLOUD_MAC, DEVICE_PLACE_HERE, machinePlace },
+            { isAdeCloudComputer },
+            { evaluatePeerAutoChecks, isAutoAllowedChecksDomain, readHydratedMachineChecksSetting },
+          ] = await Promise.all([
+            import("../../desktop/src/main/services/adeActions/registry"),
+            import("../../desktop/src/main/services/devicePicks/devicePickActions"),
+            import("../../desktop/src/shared/devicePicks"),
+            import("../../desktop/src/main/services/adeCloud/cloudComputerRules"),
+            import("../../desktop/src/shared/machineChecksTrust"),
+          ]);
+          const kind = devicePickKindOfAction(target.domain, target.action, target.onMac);
+          if (!kind) return;
+          if (target.isThisMachine) {
+            await deviceWorkFor(runtime).picks.authorize({
+              kind,
+              chatSessionId,
+              laneId: null,
+              target: DEVICE_PLACE_HERE,
+            });
+            return;
+          }
+          const eligibleForAutoChecks = !target.ownRunner
+            && !target.isCloud
+            && !isAdeCloudComputer()
+            && isAutoAllowedChecksDomain(target.domain, kind);
+          const autoAllowChecks = async () => {
+            const [setting, health] = await Promise.all([
+              readHydratedMachineChecksSetting(runtime.accountSettingsStore, target.machineKey, { logger }),
+              readRegisteredPeerHealth(target.machineKey, 2_500),
+            ]);
+            return evaluatePeerAutoChecks({
+              verifiedOwn: target.verifiedOwn,
+              isCloud: target.isCloud,
+              ownRunner: target.ownRunner,
+              hostIsCloud: isAdeCloudComputer(),
+              domain: target.domain,
+              kind,
+              machineName: target.machineName,
+              setting,
+              health,
+            });
+          };
+          await deviceWorkFor(runtime).picks.authorize({
+            kind,
+            chatSessionId,
+            laneId: null,
+            target: target.ownRunner
+              ? (target.onMac ? DEVICE_PLACE_CLOUD_MAC : DEVICE_PLACE_CLOUD_LINUX)
+              : machinePlace(target.machineKey),
+            targetLabel: target.ownRunner ? undefined : target.machineName,
+            why: devicePickReasonOfAction(target.action),
+            approved: target.ownRunner,
+            alwaysAllowed: eligibleForAutoChecks ? autoAllowChecks : null,
+          });
+        },
         // Another project open on this machine, reached through the brain.
         callInProject: scoutsArgs
           ? (project, call) => {

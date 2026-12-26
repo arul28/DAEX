@@ -3838,6 +3838,7 @@ async function prepareCallerWorkCopy(
     answer = await workCopiesFor(runtime).prepareWithin(owner, {
       head: asOptionalTrimmedString(remoteWork.head) ?? "",
       fetchRef: asOptionalTrimmedString(remoteWork.fetchRef),
+      bundleBase64: typeof remoteWork.bundleBase64 === "string" ? remoteWork.bundleBase64 : null,
       patchBase64: typeof remoteWork.patchBase64 === "string" ? remoteWork.patchBase64 : null,
       branch: asOptionalTrimmedString(remoteWork.branch),
       machineName,
