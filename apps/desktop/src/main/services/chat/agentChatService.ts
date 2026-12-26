@@ -817,8 +817,10 @@ import { assembleAdeChatContextParts, type AdeChatContextPart, type AdeChatConte
 import { codexConfiguredMcpServers, codexHomeDir } from "../mcp/codexMcpOff";
 import { providerOwnMcpServerNames } from "../mcp/mcpProviderConfigScan";
 import {
+  mcpOAuthVaultKey,
   mcpRegistrySignInGap,
   mcpRegistryState,
+  parseMcpOAuthToken,
   sameMcpServerUrl,
   type McpRegistryServer,
   type McpRegistryState,
@@ -1328,6 +1330,7 @@ import {
   parseClaudeResourceLinks,
   parseClaudeToolCallNotification,
   parseMcpResultResourceLinks,
+  readClaudePluginErrors,
   readClaudeSpawnDepth,
 } from "../../../shared/claudeAgentSdkFields";
 import {
@@ -15910,6 +15913,23 @@ export function createAgentChatService(args: {
   };
 
   /**
+   * Which sign-in of each server is missing or refused, as an opaque key: a new
+   * sign-in, or another URL under the name, changes it. A hidden "needs
+   * sign-in" chip stays hidden for the same key only.
+   */
+  const mcpSignInKeys = (names: readonly string[]): Record<string, string> => {
+    const adeHome = args.machineAdeHome?.trim();
+    if (!adeHome || !names.length) return {};
+    const servers = readCachedMcpRegistry(adeHome, args.projectRoot).cached?.servers ?? [];
+    return Object.fromEntries(names.map((name) => {
+      const server = servers.find((entry) => entry.name === name);
+      const token = parseMcpOAuthToken(args.readAccountSecret?.(mcpOAuthVaultKey(name)));
+      const signIn = token && token.url === server?.url ? token.signedInAt ?? token.clientId : null;
+      return [name, createHash("sha256").update(JSON.stringify([server?.url ?? null, signIn])).digest("hex").slice(0, 16)];
+    }));
+  };
+
+  /**
    * Registry servers on for this chat now that its running agent did not
    * start with (new, or edited to reach another URL or command), minus the
    * ones the provider's own config already runs (`missing`; `changed` names
@@ -15922,7 +15942,7 @@ export function createAgentChatService(args: {
    * list as it is) or is a chat the registry does not reach. Reads files only;
    * never restarts.
    */
-  const mcpRegistryChatStatus = (sessionId: string): { missing: string[]; changed: string[]; removed: string[]; needsSignIn: string[] } => {
+  const mcpRegistryChatStatus = (sessionId: string): { missing: string[]; changed: string[]; removed: string[]; needsSignIn: string[]; signInKeys?: Record<string, string> } => {
     const none = { missing: [], changed: [], removed: [], needsSignIn: [] };
     const managed = managedSessions.get(sessionId);
     if (!managed || !managed.runtime) return none;
@@ -15959,7 +15979,7 @@ export function createAgentChatService(args: {
     const leftOut = chatUserMcp.registryServersLeftToProvider(target, added);
     const missing = [...new Set([...Object.keys(added).filter((name) => !leftOut.has(name)), ...switchedOn])]
       .filter((name) => !callerOwns(name)).sort();
-    return { missing, changed: missing.filter((name) => launched.targets.has(name)), removed, needsSignIn };
+    return { missing, changed: missing.filter((name) => launched.targets.has(name)), removed, needsSignIn, signInKeys: mcpSignInKeys(needsSignIn) };
   };
 
   /**
@@ -36471,6 +36491,14 @@ export function createAgentChatService(args: {
     managed.session.protocolCapabilities = capabilities;
   };
 
+  /** The plugins the running Claude left out, for the composer's pill. Each turn's `init` names them again. */
+  const applyClaudePluginErrors = (managed: ManagedChatSession, init: unknown): void => {
+    const errors = readClaudePluginErrors(init);
+    if (JSON.stringify(errors) === JSON.stringify(managed.session.claudePluginErrors ?? [])) return;
+    managed.session.claudePluginErrors = errors;
+    emitTransientChatEnvelope(managed.session.id, { type: "session_meta_updated", claudePluginErrors: errors });
+  };
+
   const emitClaudeApiRetry = (
     managed: ManagedChatSession,
     record: Record<string, unknown>,
@@ -44356,6 +44384,7 @@ export function createAgentChatService(args: {
       const initCommands = Array.isArray(record.slash_commands) ? record.slash_commands : [];
       if (initCommands.length) applyClaudeSlashCommands(runtime, initCommands as any[]);
       applyClaudeProtocolCapabilities(managed, record.capabilities);
+      applyClaudePluginErrors(managed, record);
       persistChatState(managed);
       void refreshClaudeContextUsageSnapshot(managed, runtime, "snapshot", state.turnId ?? undefined);
       return;
@@ -46051,6 +46080,7 @@ export function createAgentChatService(args: {
             applyClaudeSlashCommands(runtime, initMsg.slash_commands);
           }
           applyClaudeProtocolCapabilities(managed, initMsg.capabilities);
+          applyClaudePluginErrors(managed, initMsg);
           try {
             const control = getClaudeQueryControl(runtime.query);
             if (typeof control.supportedCommands === "function") {
@@ -96653,6 +96683,9 @@ export function createAgentChatService(args: {
       codexTokenUsage: liveSession?.codexTokenUsage ?? persisted?.codexTokenUsage ?? null,
       ...(liveSession?.protocolCapabilities || persisted?.protocolCapabilities
         ? { protocolCapabilities: liveSession?.protocolCapabilities ?? persisted?.protocolCapabilities }
+        : {}),
+      ...(provider === "claude" && liveSession?.claudePluginErrors?.length
+        ? { claudePluginErrors: liveSession.claudePluginErrors }
         : {}),
       ...(liveSession?.importedFrom || persisted?.importedFrom
         ? { importedFrom: liveSession?.importedFrom ?? persisted?.importedFrom }

@@ -6371,6 +6371,13 @@ function setMockFallbackChain(args: any = {}): any {
   return mockFallbackChainView(sessionId, notes);
 }
 
+/** As Claude Code 2.1.354 words them. */
+const MOCK_PLUGIN_ERRORS = [
+  { plugin: "deploy-tools@acme", reason: "Dependency \"release-notes@acme\" is not installed — run `claude plugin install release-notes@acme`, or check that its marketplace is added" },
+  { plugin: "db-helpers@acme", reason: "Dependency \"sql-format@acme\" is disabled — enable it or remove the dependency" },
+  { plugin: "house-style", reason: "Path not found: /Users/ada/plugins/house-style" },
+];
+
 /** Fixed on the first read, so the pause chip counts down to one reset. */
 let mockUsageLimitResetAt: string | null = null;
 
@@ -6465,6 +6472,10 @@ function mockAgentChatSummaryFromSession(session: any): any | null {
     requestedCwd: session.resumeMetadata?.requestedCwd ?? null,
     orchestrationParentSessionId: session.orchestrationParentSessionId ?? undefined,
     spawnKind: session.spawnKind ?? undefined,
+    // `?mockPluginErrors=3`: Claude left out that many plugins (1 with no number).
+    ...(provider === "claude" && browserMockFlag("mockPluginErrors")
+      ? { claudePluginErrors: MOCK_PLUGIN_ERRORS.slice(0, Number(new URLSearchParams(window.location.search).get("mockPluginErrors")) || 1) }
+      : {}),
     fallbackChain: MOCK_FALLBACK_CHAINS.get(String(session.id))?.chain ?? null,
     fallbackChainState: MOCK_FALLBACK_CHAINS.get(String(session.id))?.state ?? null,
     usageLimitResume: mockUsageLimitResume(String(session.id)),
@@ -9371,7 +9382,19 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           ];
       return {
         // `?mockNewIntegration`: every chat's agent started before this integration was added.
-        chatStatus: async () => ({ missing: browserMockFlag("mockNewIntegration") ? ["Notion"] : [], changed: [], removed: [] }),
+        // `?mockMcpSignIn=HIGGSFIELD,linear`: these servers need a sign-in in every chat;
+        // another `mockMcpSignInKey` is a later sign-in that ended, so a hidden chip is back.
+        chatStatus: async () => {
+          const params = new URLSearchParams(window.location.search);
+          const needsSignIn = (params.get("mockMcpSignIn") ?? "").split(",").filter(Boolean);
+          return {
+            missing: browserMockFlag("mockNewIntegration") ? ["Notion"] : [],
+            changed: [],
+            removed: [],
+            needsSignIn,
+            signInKeys: Object.fromEntries(needsSignIn.map((name) => [name, params.get("mockMcpSignInKey") ?? ""])),
+          };
+        },
         context: async () => ({
           deviceOffKey: "device.browser-mock.mcp.off",
           machineKey: "mk_studio",

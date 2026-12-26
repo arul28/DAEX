@@ -8,6 +8,46 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+/** A plugin Claude left out of a chat, with Claude's own reason. Plain text, cut to size. */
+export type ClaudePluginLoadError = { plugin: string; reason: string };
+
+const MAX_PLUGIN_ERRORS = 20;
+const MAX_PLUGIN_NAME_CHARS = 120;
+const MAX_PLUGIN_REASON_CHARS = 400;
+
+function plainLine(value: unknown, max: number): string {
+  if (typeof value !== "string") return "";
+  // Control characters, and the bidi marks that can disguise a name.
+  const line = value.replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, " ").replace(/\s+/g, " ").trim();
+  return line.length > max ? `${line.slice(0, max - 1)}…` : line;
+}
+
+/**
+ * The plugins an `init` message says did not load (`plugin_errors`), one entry
+ * per plugin. A plugin that loaded without one of its parts has an entry there
+ * too, and also its row in `plugins`: that one is not left out.
+ */
+export function readClaudePluginErrors(init: unknown): ClaudePluginLoadError[] {
+  const record = asRecord(init);
+  if (!Array.isArray(record?.plugin_errors)) return [];
+  const loaded = new Set((Array.isArray(record.plugins) ? record.plugins : []).map((entry) => asRecord(entry)?.source));
+  const reasons = new Map<string, string>();
+  for (const raw of record.plugin_errors) {
+    const entry = asRecord(raw);
+    if (!entry || loaded.has(entry.plugin)) continue;
+    // A plugin from a folder is `name@inline`, or `inline[0]` when it failed
+    // before it had a name; then its path names it.
+    const folder = typeof entry.path === "string" ? entry.path.split(/[\\/]/).filter(Boolean).pop() : undefined;
+    const plugin = plainLine(folder ?? entry.plugin, MAX_PLUGIN_NAME_CHARS).replace(/@inline$/, "");
+    if (!plugin || (!reasons.has(plugin) && reasons.size >= MAX_PLUGIN_ERRORS)) continue;
+    const reason = plainLine(entry.message, MAX_PLUGIN_REASON_CHARS) || "Claude gave no reason.";
+    const before = reasons.get(plugin);
+    if (before?.split("\n").includes(reason)) continue;
+    reasons.set(plugin, (before ? `${before}\n${reason}` : reason).slice(0, MAX_PLUGIN_REASON_CHARS * 2));
+  }
+  return [...reasons].map(([plugin, reason]) => ({ plugin, reason }));
+}
+
 /** Housekeeping Claude tasks must never surface or count as activity. */
 export function isClaudeHousekeepingTask(value: unknown): boolean {
   const record = asRecord(value);
