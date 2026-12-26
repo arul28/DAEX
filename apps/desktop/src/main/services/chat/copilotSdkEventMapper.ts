@@ -653,7 +653,8 @@ export function mapCopilotSdkEvent(event: unknown, args: { turnId: string; state
 /**
  * A retried reply repeats what Copilot kept of the one it gave up on, under a
  * new message id (SDK 2.0.15), so the old text is taken back. Not before the
- * retry writes: if that fails too, the person keeps the words they saw.
+ * retry writes text: if it fails too, or only calls a tool, the person keeps
+ * the words they saw.
  */
 function takeAbandonedReply(state: CopilotSdkEventMapperState, id: string | null, turnId: string): AgentChatEvent[] {
   const abandoned = state.abandonedReplyId;
@@ -702,7 +703,7 @@ function mapCopilotSdkEventRows(event: unknown, args: { turnId: string; state: C
       if (content && (record(data.fusion) || state.fusionUsage)) state.fusionReplyShown = true;
       // Each reply names the model that wrote it. Auto's own resolution event
       // can arrive while the session reopens, before any turn is listening.
-      const notice = [...takeAbandonedReply(state, id, turnId), ...servedModelNotice(state, text(data.model), turnId)];
+      const notice = [...(content ? takeAbandonedReply(state, id, turnId) : []), ...servedModelNotice(state, text(data.model), turnId)];
       if (id && state.openReplyId === id) state.openReplyId = null;
       if (id && state.streamedMessages.has(id)) return notice;
       return content ? [...notice, { type: "text", text: content, turnId, itemId: id ?? undefined, ...(id ? { messageId: id } : {}) }] : notice;

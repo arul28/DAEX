@@ -945,6 +945,7 @@ describe("copilot chat runtime", () => {
   it.each([
     ["once when the retry writes it again", ["Hello ", "world"], ["Hello world"]],
     ["as far as it came when the retry writes nothing", [], ["Hello wor"]],
+    ["as far as it came when the retry only calls a tool", [""], ["Hello wor"]],
   ])("shows a reply %s", async (_label, retried, shown) => {
     const delta = (messageId: string, deltaContent: string) => ({ type: "assistant.message_delta", data: { messageId, deltaContent } });
     mockState.copilotSendEvents = [
