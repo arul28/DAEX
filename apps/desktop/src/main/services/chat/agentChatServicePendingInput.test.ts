@@ -860,7 +860,7 @@ describe("createAgentChatService", () => {
       expect(restarted.openDeviceCards(session.id)).toHaveLength(1);
       await restarted.respondToDaexCard({ ...answer, decision: "decline" });
       await restarted.respondToInput({ ...answer, decision: "accept", answers: { apple_plan_option: ["machine:57d1000000000000"] } });
-      expect(picks.answerAfterRestart.mock.calls).toEqual([[session.id, expect.objectContaining({ itemId: card.event.itemId }), "no"]]);
+      expect(picks.answerAfterRestart.mock.calls).toEqual([[session.id, expect.objectContaining({ itemId: card.event.itemId }), "no", true]]);
       expect(restarted.openDeviceCards(session.id)).toEqual([]);
       restarted.forceDisposeAll();
       first.service.forceDisposeAll();

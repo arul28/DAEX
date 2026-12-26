@@ -13,6 +13,7 @@
 import { CloudApiError, type CloudApiClient } from "../../../shared/cloudApiClient";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import {
+  CLOUD_ALWAYS_ALLOW_CHANGED_SENTENCE,
   cloudAlwaysAllowRulesEqual,
   normalizeCloudAlwaysAllowRules,
   normalizeCloudLinuxRefusedAt,
@@ -59,6 +60,18 @@ function valueOf(agents: Record<string, unknown> | null | undefined): CloudAlway
   return { alwaysAllow: normalizeCloudAlwaysAllowRules(agents?.alwaysAllow), linuxRefusedAt: normalizeCloudLinuxRefusedAt(agents?.linuxRefusedAt) };
 }
 type CloudAlwaysAllowValueRead = { alwaysAllow: CloudAgentAlwaysAllowRule[]; linuxRefusedAt: number | null };
+
+/**
+ * Refuses a save made from an older list: a rule or a "no" another device
+ * saved meanwhile stays. `base`: the list the person saw; an older app sends none.
+ */
+export function refuseStaleAlwaysAllow(base: unknown, current: CloudAlwaysAllow): void {
+  if (!base || typeof base !== "object") return;
+  const seen = base as Partial<CloudAlwaysAllow>;
+  if (cloudAlwaysAllowRulesEqual(seen.alwaysAllow, current.alwaysAllow)
+    && normalizeCloudLinuxRefusedAt(seen.linuxRefusedAt) === normalizeCloudLinuxRefusedAt(current.linuxRefusedAt)) return;
+  throw Object.assign(new AdeExpectedError(CLOUD_ALWAYS_ALLOW_CHANGED_SENTENCE, "user"), { code: "limits_changed" });
+}
 
 /** What the store holds after `change`, or null when that is what it holds already. */
 function changed(current: CloudAlwaysAllow, change: CloudAlwaysAllowChange | null): CloudAlwaysAllowValueRead | null {
@@ -171,6 +184,8 @@ export function createCloudAlwaysAllowStore(deps: {
             }
           }
         } catch (error) {
+          // What `build` itself refused, in its own words.
+          if (error instanceof AdeExpectedError) throw error;
           if (error instanceof CloudApiError && error.status >= 400 && error.status < 500 && error.message) {
             // The server's own sentence (`limits_changed`, `limits_unreadable`, a blocked account): no Report.
             throw Object.assign(new AdeExpectedError(error.message, "user"), { code: error.code || null });

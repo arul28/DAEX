@@ -45,6 +45,8 @@ export type CloudUseSize = { id: string; label: string; specs: string; rate: str
 export type CloudUseQuestionDetails = {
   /** The chat whose agent asked: a helper's question shows in its Lead's chat. */
   askerChatId: string;
+  /** Which start it is for, so "Only this time" covers that one alone, also after a restart. */
+  startKey?: string | null;
   /** The helper's name, when the card shows in another chat than its own. */
   askerName?: string | null;
   /** The agent's own reason, in its words. */
@@ -56,6 +58,8 @@ export type CloudUseQuestionDetails = {
   sizes: CloudUseSize[];
   /** The size it starts at, one of `sizes`. */
   size?: string | null;
+  /** The bigger sizes that start may move to by itself, with their rates. Not for a size the person picks. */
+  sizeNote?: string | null;
 };
 
 export type CloudLaneApprovalCardMetadata = {
@@ -105,12 +109,14 @@ function readAgentUse(raw: unknown): CloudUseQuestionDetails | null {
   }
   return {
     askerChatId,
+    startKey: line(entry.startKey, 1_000),
     askerName: line(entry.askerName, 120),
     why: line(entry.why, 200),
     task: line(entry.task, 120),
     creditsLeft: line(entry.creditsLeft, 60),
     sizes,
     size: sizes.find((size) => size.id === entry.size)?.id ?? sizes[0]?.id ?? null,
+    sizeNote: line(entry.sizeNote, 300),
   };
 }
 

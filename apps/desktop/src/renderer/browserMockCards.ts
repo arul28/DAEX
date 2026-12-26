@@ -36,6 +36,7 @@ const cloudUse = (more: Record<string, unknown> = {}) => ({
     agentUse: {
       askerChatId: "mock", why: "Your Mac Studio runs four builds, and these tests need Docker.", task: "Checkout tests",
       creditsLeft: "4,180 credits left", size: "small",
+      sizeNote: "If the setup needs more memory, DAEX moves it up to Medium (20 credits an hour) or Large (40 credits an hour).",
       sizes: [
         { id: "small", label: "Small", specs: "2 CPU, 4 GB", rate: "10 credits an hour" },
         { id: "medium", label: "Medium", specs: "4 CPU, 8 GB", rate: "20 credits an hour" },

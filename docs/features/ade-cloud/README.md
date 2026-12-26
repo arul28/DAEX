@@ -2664,8 +2664,10 @@ A chat can keep its agent where it runs while offloading heavy tools (`app-contr
   20 seconds the start returns "the question is open", nothing has started, and
   the answer comes to each asker as a steer.
   - **Yes** is the `all:linux` rule, the same rule as before.
-  - **Only this time** saves nothing: the waiting starts of that root pass for
-    an hour.
+  - **Only this time** saves nothing and covers the one start on the card (same
+    task, repository and size), for an hour. The other starts ask again.
+  - The card names the bigger sizes a default size may move up to, with their
+    rates. A size the person picks stays.
   - **No** saves `linuxRefusedAt` beside the rules and removes the Linux rules,
     so an app that doesn't know the field reads "no rule" and asks, never
     "allowed". A Linux rule newer than the no wins. After a no an agent is
@@ -2674,8 +2676,9 @@ A chat can keep its agent where it runs while offloading heavy tools (`app-contr
   - Closing the card saves nothing and holds the question for that root for ten
     minutes, or until the person writes there.
   - Settings › DAEX Cloud › Can agents use DAEX Cloud? changes the answer. A
-    server that doesn't keep the field answers without it, and the card then
-    says the answer isn't saved.
+    save names the list it was made from, so an older window can't undo a newer
+    no. A server that doesn't keep the field answers without it, and the card
+    then reads the answer through a computer.
   - Not covered: Macs, the iPhone, limit cards, terminal and DAEX MCP callers
     (a saved no refuses an MCP start) and automations.
 - **What a Lead's computers cost** shows as one chip on its chat's status row

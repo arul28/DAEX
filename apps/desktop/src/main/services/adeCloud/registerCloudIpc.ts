@@ -81,7 +81,7 @@ import { setCloudDesktopActions } from "./cloudDesktopActions";
 import { effectiveAppVersion } from "../updates/effectiveAppVersion";
 import type { CloudCopyDeps } from "./cloudMachineCopy";
 import { sendToAllWindows } from "./broadcast";
-import { CLOUD_ALWAYS_ALLOW_VAULT_KEY, createCloudAlwaysAllowStore } from "./cloudAlwaysAllow";
+import { CLOUD_ALWAYS_ALLOW_VAULT_KEY, createCloudAlwaysAllowStore, refuseStaleAlwaysAllow } from "./cloudAlwaysAllow";
 import {
   cloudInstanceForMachine,
   wakeCloudMachineForUse,
@@ -819,15 +819,18 @@ export function registerCloudIpc(args: {
     return await alwaysAllow.read();
   });
 
-  ipcMain.handle(IPC.cloudSetAgentLimits, async (event, arg: { limits?: Partial<CloudAlwaysAllow> }): Promise<CloudAlwaysAllow | null> => {
+  ipcMain.handle(IPC.cloudSetAgentLimits, async (event, arg: { limits?: Partial<CloudAlwaysAllow>; base?: Partial<CloudAlwaysAllow> }): Promise<CloudAlwaysAllow | null> => {
     if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudSetAgentLimits)) return null;
     const rules = parseCloudAlwaysAllowRulesStrict(arg?.limits?.alwaysAllow);
     if (!rules) throw new Error(`${BRAND.NAME} couldn't read the always-allowed list to save.`);
     const refusedAt = arg?.limits?.linuxRefusedAt;
-    const answer = await alwaysAllow.update(() => ({
-      alwaysAllow: rules,
-      ...(refusedAt !== undefined ? { linuxRefusedAt: normalizeCloudLinuxRefusedAt(refusedAt) } : {}),
-    })).catch((error: unknown) => {
+    const answer = await alwaysAllow.update((current) => {
+      refuseStaleAlwaysAllow(arg.base, current);
+      return {
+        alwaysAllow: rules,
+        ...(refusedAt !== undefined ? { linuxRefusedAt: normalizeCloudLinuxRefusedAt(refusedAt) } : {}),
+      };
+    }).catch((error: unknown) => {
       // IPC keeps only the message: a refusal carries a code, so the card shows it with no Report.
       if (error instanceof AdeExpectedError && error.adeExpected === "user") {
         throw new AdeExpectedError(encodeCodedErrorMessage("limits_refused", error.message), "user");

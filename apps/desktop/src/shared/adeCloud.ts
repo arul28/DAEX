@@ -987,6 +987,11 @@ export function normalizeCloudAlwaysAllowRules(raw: unknown): CloudAgentAlwaysAl
   return Array.from(byId.values());
 }
 
+/** A save made from an older list: another device saved first. */
+export const CLOUD_ALWAYS_ALLOW_CHANGED_SENTENCE = `Your list changed on another device. ${BRAND.NAME} loaded the new one.`;
+/** A "yes" with no room: Mac and iPhone rules fill the list. */
+export const CLOUD_ALWAYS_ALLOW_FULL_SENTENCE = "Your list is full. Remove a rule first, then try again.";
+
 /** Strict parser for writes: returns null when any item is invalid or the list exceeds the cap. */
 export function parseCloudAlwaysAllowRulesStrict(raw: unknown): CloudAgentAlwaysAllowRule[] | null {
   if (!Array.isArray(raw) || raw.length > CLOUD_ALWAYS_ALLOW_MAX_RULES) return null;

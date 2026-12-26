@@ -2,7 +2,8 @@
  * The account's one question: "Can agents use DAEX Cloud?" (Linux computers).
  *
  * One card per conversation: a helper's ask shows in its Lead's chat, and a
- * second ask joins the open card. A start waits a moment for the answer, then
+ * second ask joins the open card. "Only this time" covers the one start on the
+ * card; the others ask again. A start waits a moment for the answer, then
  * the agent goes on with other work and hears the answer when it comes. "Yes"
  * and "no" are the account's (`cloudAlwaysAllow.ts`), so they close the same
  * question in every chat, also when they were given on another device. A
@@ -67,8 +68,10 @@ type Open = {
   openedAt: number;
   /** The account's "no" when it opened: only a newer one answers it. */
   refusedAt: number | null;
-  /** The start the card's size belongs to. */
+  /** The start on the card: its size and "Only this time" are for this one alone. */
   owner: { chatSessionId: string; key: string };
+  /** "Only this time" is used up. */
+  onceUsed: boolean;
   askers: Map<string, Map<string, Start>>;
   chats: CloudUseChats;
   logger: CloudLogger;
@@ -111,6 +114,8 @@ const CLOSED_MESSAGE =
   `The person closed the question about ${BRAND.CLOUD_NAME} without an answer, so nothing started. Go on with the person's own computers or other work, and don't ask again until they write.`;
 const waitingMessage = (told: boolean): string =>
   `Nothing started yet: ${BRAND.NAME} asked the person if agents can use ${BRAND.CLOUD_NAME}, and the question is open. Don't wait for it. Go on with the person's own computers or other work. ${told ? `${BRAND.NAME} tells you the answer.` : "Run the command again later to read the answer."}`;
+const NOT_THIS_ONE_MESSAGE =
+  `The person said yes to one other start on ${BRAND.CLOUD_NAME}, only that time, so yours did not run. If it still helps, run its command again and ${BRAND.NAME} asks them.`;
 const yesMessage = (once: boolean): string =>
   `The person said yes to ${BRAND.CLOUD_NAME}${once ? ", for this one time" : ": agents can use it when they need it"}. Your earlier start did not run. Run its command again if it still helps.`;
 
@@ -123,31 +128,28 @@ export function cloudUseQuestionOf(scope: string, now: () => number = Date.now) 
     remember(account.passes, chatSessionId, [...kept, { key, size, until: now() + PASS_MS }]);
   };
 
-  /**
-   * Uses up one "Only this time" for this start: its own, else another one of
-   * this chat without that one's size. `ownOnly`: only the size the person
-   * picked for this very start, when the account already says yes.
-   */
-  const takePass = (chatSessionId: string, key: string, ownOnly = false): { size: string | null } | null => {
+  /** Uses up the late answer for this very start (same task, same size), with the size the person picked for it. */
+  const takePass = (chatSessionId: string, key: string): { size: string | null } | null => {
     const left = (account.passes.get(chatSessionId) ?? []).filter((pass) => pass.until > now());
-    // A pass a restart left has no key: it is its asker's.
-    const own = left.find((entry) => entry.key === key) ?? left.find((entry) => entry.key === "") ?? null;
-    const pass = own ?? (ownOnly ? null : left[0] ?? null);
+    const pass = left.find((entry) => entry.key === key) ?? null;
     if (pass) left.splice(left.indexOf(pass), 1);
     if (left.length) account.passes.set(chatSessionId, left);
     else account.passes.delete(chatSessionId);
-    return pass ? { size: pass === own ? pass.size : null } : null;
+    return pass ? { size: pass.size } : null;
   };
 
-  const tell = async (chats: CloudUseChats, chatSessionId: string, answer: Answer, logger: CloudLogger): Promise<void> => {
+  const tell = async (chats: CloudUseChats, chatSessionId: string, answer: Answer, logger: CloudLogger, covered = true): Promise<void> => {
     try {
       if (!(await chats.canTell(chatSessionId))) return;
       if (answer === "closed") await chats.note(chatSessionId, CLOSED_MESSAGE);
-      else await chats.tell(chatSessionId, answer === "no" ? CLOUD_USE_NO_MESSAGE : yesMessage(answer === "once"));
+      else await chats.tell(chatSessionId, answer === "no" ? CLOUD_USE_NO_MESSAGE : covered ? yesMessage(answer === "once") : NOT_THIS_ONE_MESSAGE);
     } catch (error) {
       logger.warn?.("cloud.use_question_tell_failed", { chatSessionId, error: getErrorMessage(error) });
     }
   };
+
+  const isOwner = (entry: Open, chatSessionId: string, key: string): boolean =>
+    entry.owner.chatSessionId === chatSessionId && entry.owner.key === key;
 
   /** Hands the answer to every start nobody waits on any more. */
   const settle = (entry: Open, settled: Settled): void => {
@@ -161,11 +163,9 @@ export function cloudUseQuestionOf(scope: string, now: () => number = Date.now) 
         const turn = await entry.chats.turnOf(chatSessionId);
         // A turn the person stopped, or that ended, left its command with nobody to read it.
         const unread = asked.filter((start) => !start.waited || start.turn !== turn);
-        for (const { key } of unread) {
-          const size = entry.owner.chatSessionId === chatSessionId && entry.owner.key === key ? settled.size : null;
-          if (settled.answer === "once" || (settled.answer === "yes" && size)) addPass(chatSessionId, key, size);
-        }
-        if (unread.length) await tell(entry.chats, chatSessionId, settled.answer, entry.logger);
+        const own = unread.some(({ key }) => isOwner(entry, chatSessionId, key));
+        if (own && (settled.answer === "once" || (settled.answer === "yes" && settled.size))) addPass(chatSessionId, entry.owner.key, settled.size);
+        if (unread.length) await tell(entry.chats, chatSessionId, settled.answer, entry.logger, settled.answer !== "once" || own);
       })();
     }
   };
@@ -228,6 +228,7 @@ export function cloudUseQuestionOf(scope: string, now: () => number = Date.now) 
         openedAt: now(),
         refusedAt: normalizeCloudLinuxRefusedAt(input.current?.linuxRefusedAt),
         owner: { chatSessionId, key },
+        onceUsed: false,
         askers: new Map(),
         chats,
         logger,
@@ -288,7 +289,12 @@ export function cloudUseQuestionOf(scope: string, now: () => number = Date.now) 
     if (!settled || (await chats.turnOf(chatSessionId)) !== turn) return { state: "waiting", message: waitingMessage(told) };
     if (settled.answer === "no") return { state: "no", message: CLOUD_USE_NO_MESSAGE };
     if (settled.answer === "closed") return { state: "closed", message: CLOSED_MESSAGE };
-    const mine = entry.owner.chatSessionId === chatSessionId && entry.owner.key === key;
+    const mine = isOwner(entry, chatSessionId, key);
+    if (settled.answer === "once") {
+      // The card showed one start and its price: every other one asks for itself.
+      if (!mine || entry.onceUsed) return await ask(input);
+      entry.onceUsed = true;
+    }
     return { state: "go", size: mine ? settled.size : null };
   };
 
@@ -312,7 +318,10 @@ export function cloudUseQuestionOf(scope: string, now: () => number = Date.now) 
       throw new Error(`${BRAND.NAME} couldn't save your answer to your account. Try again.`);
     }
     if (settled.answer === "closed") remember(account.closed, input.sessionId, now() + CLOSED_HOLD_MS);
-    if (settled.answer === "once" || (settled.answer === "yes" && settled.size)) addPass(use.askerChatId, "", settled.size);
+    if (settled.answer === "once" || (settled.answer === "yes" && settled.size)) {
+      // A card with no start key names no start: that one asks again.
+      if (use.startKey) addPass(use.askerChatId, use.startKey, settled.size);
+    }
     await tell(input.chats, use.askerChatId, settled.answer, input.logger);
   };
 

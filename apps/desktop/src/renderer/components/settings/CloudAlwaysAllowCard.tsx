@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ChatCircle, GitBranch, Globe, Robot } from "@phosphor-icons/react";
 import {
+  CLOUD_ALWAYS_ALLOW_CHANGED_SENTENCE,
+  CLOUD_ALWAYS_ALLOW_FULL_SENTENCE,
+  CLOUD_ALWAYS_ALLOW_MAX_RULES,
   activeCloudAlwaysAllowRules,
   cloudAgentUseAnswerOf,
   describeCloudAlwaysAllowRule,
@@ -27,9 +30,6 @@ const ANSWERS: ReadonlyArray<{ value: CloudAgentUseAnswer; label: string }> = [
   { value: "ask", label: "Ask me each time" },
   { value: "no", label: CLOUD_USE_NO },
 ];
-
-/** A save that named an older revision: another device saved first. */
-const LIST_CHANGED_SENTENCE = `Your list changed on another device. ${BRAND.NAME} loaded the new one.`;
 
 class ListRouteMissing extends Error {}
 /** The account answered with its own sentence (a refusal, a conflict): news for the person, not an ADE bug. */
@@ -88,11 +88,17 @@ export function CloudAlwaysAllowCard() {
     if (!answer) return null;
     if (!answer.ok) throw accountFailure(answer);
     if (!answer.result) throw new ListRouteMissing("limits route missing");
+    // A server that predates the "no" can't say whether one is saved. A computer can.
+    if (answer.result.limits.linuxRefusedAt === undefined) throw new ListRouteMissing("limits without the answer");
     revisionRef.current = answer.result.revision;
     return answer.result.limits;
   }, []);
 
-  const readComputer = useCallback(async (): Promise<Limits | null> => await bridge?.getAgentLimits?.() ?? null, [bridge]);
+  const readComputer = useCallback(async (): Promise<Limits | null> => {
+    const next = await bridge?.getAgentLimits?.() ?? null;
+    // An older DAEX on that computer can't say it either: no answer beats a wrong one.
+    return next?.linuxRefusedAt === undefined ? null : next;
+  }, [bridge]);
 
   const load = useCallback(async () => {
     if (!viaAccount && !bridge?.getAgentLimits) return;
@@ -127,7 +133,7 @@ export function CloudAlwaysAllowCard() {
           return null;
         });
         if (fresh) setLimits(fresh);
-        throw new ListRefused(LIST_CHANGED_SENTENCE);
+        throw new ListRefused(CLOUD_ALWAYS_ALLOW_CHANGED_SENTENCE);
       }
       throw accountFailure(answer);
     }
@@ -136,7 +142,7 @@ export function CloudAlwaysAllowCard() {
     return answer.result.limits;
   }, [readAccount]);
 
-  const writeComputer = useCallback(async (next: Limits): Promise<Limits | null> => await bridge?.setAgentLimits?.(next) ?? null, [bridge]);
+  const writeComputer = useCallback(async (next: Limits, seen: Limits | null): Promise<Limits | null> => await bridge?.setAgentLimits?.(next, seen ?? undefined) ?? null, [bridge]);
 
   useEffect(() => {
     void load();
@@ -147,6 +153,10 @@ export function CloudAlwaysAllowCard() {
   if (!viaAccount && !(bridge?.getAgentLimits && bridge.setAgentLimits)) return null;
 
   const save = async (next: Limits) => {
+    if (next.alwaysAllow.length > CLOUD_ALWAYS_ALLOW_MAX_RULES) {
+      setError({ refused: true, text: CLOUD_ALWAYS_ALLOW_FULL_SENTENCE });
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -158,22 +168,23 @@ export function CloudAlwaysAllowCard() {
         } catch (writeError) {
           if (writeError instanceof ListRouteMissing && bridge?.setAgentLimits) {
             setViaAccount(false);
-            saved = await writeComputer(next);
+            saved = await writeComputer(next, limits);
           } else {
             throw writeError;
           }
         }
       } else {
-        saved = await writeComputer(next);
+        saved = await writeComputer(next, limits);
       }
-      // A server from before the "no" drops it: a computer on this DAEX saves it another way.
-      if (viaAccount && saved && cloudAgentUseAnswerOf(saved) !== wanted) saved = await writeComputer(next) ?? saved;
       if (saved) setLimits(saved);
       if (saved && cloudAgentUseAnswerOf(saved) !== wanted) {
         setError({ refused: true, text: `That answer isn't saved yet. Update ${BRAND.NAME} on your computer and try again.` });
       }
     } catch (saveError) {
-      setError(noticeOf(saveError, "Couldn't save that."));
+      const notice = noticeOf(saveError, "Couldn't save that.");
+      // A refused save through a computer: show what the account holds now.
+      if (notice.refused && !viaAccount) await load();
+      setError(notice);
     } finally {
       setBusy(false);
     }
@@ -240,7 +251,7 @@ export function CloudAlwaysAllowCard() {
             layout="inline"
             model={{
               id: "cloud-always-allow-error",
-              tone: error.text === LIST_CHANGED_SENTENCE ? "info" : error.refused ? "warning" : "error",
+              tone: error.text === CLOUD_ALWAYS_ALLOW_CHANGED_SENTENCE ? "info" : error.refused ? "warning" : "error",
               title: error.text,
               dismiss: { onDismiss: () => setError(null) },
               ...(error.refused ? { report: false as const } : {}),

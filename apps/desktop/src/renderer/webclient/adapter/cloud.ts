@@ -826,9 +826,9 @@ export function createWebCloudNamespace(
       if (!answer.ok) throw new Error(answer.message);
       return (answer.result as CloudAlwaysAllowState | null)?.limits ?? null;
     },
-    setAgentLimits: async (limits) => {
+    setAgentLimits: async (limits, base) => {
       if (commands.hasAction("cloud.write")) {
-        return await commands.call<CloudAlwaysAllow | null>("cloud.write", { action: "set_limits", args: limits }, { idempotent: false });
+        return await commands.call<CloudAlwaysAllow | null>("cloud.write", { action: "set_limits", args: { ...limits, ...(base ? { base } : {}) } }, { idempotent: false });
       }
       const answer = await runAdeCloudAccountCall(webAccountCloudApi(accountClient), { call: "saveLimits", update: { limits } });
       if (!answer.ok) throw new Error(answer.message);

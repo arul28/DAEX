@@ -44,6 +44,7 @@ import {
   CLOUD_OUT_OF_HOURS_MESSAGE,
   CLOUD_OUTSIDE_AGENT_FREE_CODE,
   CLOUD_OUTSIDE_AGENT_FREE_MESSAGE,
+  CLOUD_ALWAYS_ALLOW_FULL_SENTENCE,
   activeCloudAlwaysAllowRules,
   cloudAgentUseAnswerOf,
   cloudAlwaysAllowIsWidened,
@@ -125,7 +126,7 @@ import { buildCloudAccountStatus, type CloudAccountStatus } from "./cloudAccount
 import { captureCloudLaneAnalytics, type CloudLaneAnalyticsCapture } from "./cloudLaneAnalytics";
 import type { createCloudMachines } from "./cloudMachines";
 import { CLOUD_PHONE_MODELS, cloudPhoneDeviceOf, isCloudPhoneProviderChoice, type CloudPhoneDevice, type CloudPhoneProviderChoiceAnswer, CLOUD_PHONE_IDLE_MINUTES } from "../../../shared/cloudPhone";
-import type { CloudAlwaysAllowChange, CloudAlwaysAllowStore } from "./cloudAlwaysAllow";
+import { refuseStaleAlwaysAllow, type CloudAlwaysAllowChange, type CloudAlwaysAllowStore } from "./cloudAlwaysAllow";
 import type { CloudUseHost } from "../chat/agentChatService";
 import { CLOUD_USE_NO_MESSAGE, cloudUseQuestionOf, type CloudUseChats } from "./cloudUseQuestion";
 import type { CloudExternalApprovalRequester } from "./cloudExternalApprovalBroker";
@@ -317,12 +318,15 @@ export type CloudLaneStartAsk = {
   macOffered?: boolean;
   /** For the account's one question: the size it starts at (the person may change it), the lane or task, and the agent's reason. */
   sizeId?: CloudSizeId | null;
+  /** The bigger sizes that start may move to by itself, with their rates. */
+  sizeNote?: string | null;
   task?: string | null;
   why?: string | null;
 };
 
-/** The same start keeps its key when the agent runs its command again. */
-const cloudUseKeyOf = (card: { title: string; laneStart?: CloudLaneStartAsk }): string => `${card.title}\u0000${card.laneStart?.task?.trim() ?? ""}`;
+/** The same start (task, repository and size) keeps its key when the agent runs its command again. */
+const cloudUseKeyOf = ({ title, laneStart }: { title: string; laneStart?: CloudLaneStartAsk }): string =>
+  JSON.stringify([title, laneStart?.task?.trim().slice(0, 200) ?? "", laneStart?.projectOrigin?.slice(0, 200) ?? "", laneStart?.sizeId ?? ""]);
 
 /** An approval card that gives up: nobody watching must never hold an agent. */
 const APPROVAL_TIMEOUT_MS = 5 * 60_000;
@@ -369,6 +373,17 @@ function moveUpWords(startSize: CloudSizeId, catalog: CloudCatalog, words: Cloud
   });
   const [first, ...later] = said;
   return `If this repository's setup needs more than ${first!.step.fromMemoryGb} GB, ${BRAND.NAME} uses ${first!.name} instead${later.map(({ step, name }) => `, or ${name} if it needs more than ${step.fromMemoryGb} GB`).join("")}`;
+}
+
+/** The same steps, short, for the account's one question; null when the size stays. */
+function moveUpNote(startSize: CloudSizeId, catalog: CloudCatalog, words: CloudUnitWords): string | null {
+  const at = CLOUD_AUTO_SIZE_STEPS.findIndex((step) => step.from === startSize);
+  if (at < 0) return null;
+  const sizes = CLOUD_AUTO_SIZE_STEPS.slice(at).map((step) => {
+    const size = cloudKnownSize(catalog, step.to);
+    return `${size ? cloudSizeShortLabel(size) : step.toLabel} (${size ? words.hourly(size.multiplierMilli / 1000) : "more credits"})`;
+  });
+  return `If the setup needs more memory, ${BRAND.NAME} moves it up to ${sizes.join(" or ")}.`;
 }
 
 /**
@@ -564,7 +579,12 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
 
   /** Keeps the person's own click on the one question: "Yes, when they need it" or "No, only my computers". */
   const saveCloudUse = async (answer: "yes" | "no"): Promise<boolean> => {
-    const saved = await saveAlwaysAllow((current) => withCloudAgentUseAnswer(current, answer, Date.now()));
+    const saved = await saveAlwaysAllow((current) => {
+      const next = withCloudAgentUseAnswer(current, answer, Date.now());
+      // Mac and iPhone rules alone fill the list: a yes has no room, and none of them goes for it.
+      if (next.alwaysAllow.length > CLOUD_ALWAYS_ALLOW_MAX_RULES) throw new AdeExpectedError(CLOUD_ALWAYS_ALLOW_FULL_SENTENCE, "user");
+      return next;
+    });
     captureCloudLaneAnalytics(deps.analytics, "api", "cloud_agent_use", !saved ? "failed" : answer === "yes" ? "completed" : "denied");
     return saved;
   };
@@ -610,17 +630,20 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
           os: "linux",
           question: CLOUD_USE_QUESTION,
           specsLine: laneStart.specsLine,
+          ...(laneStart.detailLine ? { detailLine: laneStart.detailLine } : {}),
           confirmLabel: CLOUD_USE_ONCE,
           alwaysAllowOptions: [{ value: "always_all", label: CLOUD_USE_YES }],
           alwaysAllowNote: "Covers Linux computers. Macs and iPhones ask on their own.",
           agentUse: {
             askerChatId: chatSessionId,
+            startKey: key,
             ...(root !== chatSessionId ? { askerName: caller.label } : {}),
             why: laneStart.why?.trim() || null,
             task,
             creditsLeft: account ? `${words.milli(cloudHoursLeftMilli(account))} left` : null,
             sizes,
             size: laneStart.sizeId ?? null,
+            sizeNote: laneStart.sizeNote ?? null,
           },
         } satisfies CloudLaneApprovalCardMetadata,
       },
@@ -914,7 +937,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
             notice(`${BRAND.NAME} approved "${card.title}" for ${where}.`);
           }
           // A yes that came after this command had ended may have named another size for it.
-          const size = oneQuestion && matchedAlwaysAllow ? cloudSizeIdOf(useQuestion.takePass(oneQuestion.chatSessionId, cloudUseKeyOf(card), true)?.size) : null;
+          const size = oneQuestion && matchedAlwaysAllow ? cloudSizeIdOf(useQuestion.takePass(oneQuestion.chatSessionId, cloudUseKeyOf(card))?.size) : null;
           return { maker, choice: "confirm", size };
         }
         // Credits it couldn't read: a person may still decide; with nobody here it is a no.
@@ -1678,6 +1701,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
           macOffered: Boolean(cloudMacOfferOf(account)),
           // A retry starts again at its own size.
           ...(saved ? {} : { sizeId: startSize }),
+          sizeNote: startChoice === "default" ? moveUpNote(startSize, catalog, words) : null,
           task: laneLabel ?? repoLabel,
           why: text(args, "why"),
         },
@@ -2068,6 +2092,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       if (!rules) throw new AdeExpectedError("alwaysAllow must be a valid list of always-allow rules.", "user");
       const refusal = args.linuxRefusedAt === undefined ? {} : { linuxRefusedAt: normalizeCloudLinuxRefusedAt(args.linuxRefusedAt) };
       const value = await deps.alwaysAllow.update((current) => {
+        refuseStaleAlwaysAllow(args.base, current);
         if (approval.by !== "person" && cloudAlwaysAllowIsWidened(current.alwaysAllow, rules)) {
           throw new CloudDeclined(`Only your own click in ${BRAND.NAME} can save an always-allow rule. Choose it on a cloud lane approval card, or manage saved rules in Settings › ${BRAND.CLOUD_NAME}.`);
         }

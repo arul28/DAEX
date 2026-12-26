@@ -112,6 +112,8 @@ function CloudUseQuestionComposer({ request, card, use, responding, error, onAns
   const asker = use.askerName ? { ...chatAsker, name: use.askerName } : chatAsker;
   const [sizeId, setSizeId] = useState(use.size ?? null);
   const size = use.sizes.find((entry) => entry.id === sizeId) ?? null;
+  // A size the person picks stays; the one it came with may move up by itself.
+  const sizeNote = use.sizeNote ? (sizeId === (use.size ?? null) ? use.sizeNote : null) : card.detailLine;
   const choose = (value: CloudLaneApprovalOptionValue) => {
     if (responding) return;
     onAnswer({ [CLOUD_LANE_APPROVAL_QUESTION_ID]: value, ...(size ? { [CLOUD_USE_SIZE_QUESTION_ID]: size.id } : {}) });
@@ -153,6 +155,7 @@ function CloudUseQuestionComposer({ request, card, use, responding, error, onAns
           <span>{[size.specs, size.rate].filter(Boolean).join(", ")}</span>
         </div>
       ) : card.specsLine ? <PromptCardFact>{card.specsLine}</PromptCardFact> : null}
+      {sizeNote ? <PromptCardFact testId="cloud-use-size-note">{sizeNote}</PromptCardFact> : null}
       <div className="ade-pc-actions">
         <button type="button" className="ade-pc-btn" data-kind="primary" disabled={responding} data-testid="cloud-use-yes" onClick={() => choose("always_all")}>
           {responding ? <SpinnerGap size={13} weight="bold" className="motion-safe:animate-spin" /> : null}
