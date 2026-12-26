@@ -5865,27 +5865,29 @@ private struct WorkAgentCardPreviewGallery: View {
   )
   private let approve = WorkAgentCardModel(
     kind: .approve,
-    headline: "Allow create_issue?",
+    headline: "Codex wants to use create_issue in Linear",
     detail: "The agent wants to file an issue in Linear.",
     serverName: "linear",
     subjectVerbatim: "create_issue {\"title\": \"Fix login\", \"team\": \"ENG\"}",
-    allowForChatLabel: "Allow for this chat"
+    allowForChatLabel: "Allow for this chat",
+    about: WorkApprovalAbout(kind: .app)
   )
 
   private let command = WorkAgentCardModel(
     kind: .approve,
-    headline: "Allow Bash?",
+    headline: "Claude wants to run a command that deletes files",
     detail: nil,
     serverName: nil,
     subjectVerbatim: "npm test -- --watch=false\rrm -rf build",
     allowForChatLabel: "Allow this command for this chat",
-    subjectLabel: "npm test -- --watch=false rm -rf build"
+    subjectLabel: "npm test -- --watch=false rm -rf build",
+    about: WorkApprovalAbout(kind: .delete)
   )
 
   /// Copilot explains a long command itself (`commandSummary`).
   private let copilotSummary = WorkAgentCardModel(
     kind: .approve,
-    headline: "Copilot shell permission",
+    headline: "Copilot wants to run a command that deletes files",
     detail: nil,
     serverName: nil,
     subjectVerbatim: "rm -rf dist coverage .turbo && npm ci --prefer-offline --no-audit && NODE_ENV=production npm run build -- --mode staging && find dist -name '*.map' -delete && aws s3 sync dist s3://acme-staging-web --delete",
@@ -5895,38 +5897,59 @@ private struct WorkAgentCardPreviewGallery: View {
     summary: WorkAgentCardCommandSummary(
       label: "Copilot's summary",
       text: "Deletes the build and coverage folders, installs the packages again, then builds the app and uploads it to the staging bucket."
-    )
+    ),
+    about: WorkApprovalAbout(kind: .delete)
   )
 
   /// Claude's approval: Deny takes a typed reason.
   private let claudeDeny = WorkAgentCardModel(
     kind: .approve,
-    headline: "Allow Bash?",
+    headline: "Claude wants to run a command that deletes files",
     detail: nil,
     serverName: nil,
     subjectVerbatim: "rm -rf build",
     allowForChatLabel: "Allow this command for this chat",
     subjectLabel: "rm -rf build",
     choices: [],
-    denyNote: true
+    denyNote: true,
+    about: WorkApprovalAbout(kind: .delete)
   )
 
   /// An ACP agent's own extra choice (Reject always) beside the plain answers.
   private let acpChoices = WorkAgentCardModel(
     kind: .approve,
-    headline: "Allow Write src/index.ts?",
+    headline: "Grok wants to change a file",
     detail: nil,
     serverName: nil,
     subjectVerbatim: "src/index.ts",
     allowForChatLabel: "Allow edit for this chat",
     subjectLabel: "src/index.ts",
     choices: [WorkAgentCardChoice(label: "Reject always", value: "reject-always", decision: .decline)],
-    choiceQuestionId: "decision"
+    choiceQuestionId: "decision",
+    about: WorkApprovalAbout(kind: .edit, label: "index.ts")
   )
+
+  /// The other drawings, one short card each.
+  private static func short(_ headline: String, _ kind: WorkApprovalAbout.Kind, _ label: String? = nil, server: String? = nil, subject: String? = nil) -> WorkAgentCardModel {
+    WorkAgentCardModel(kind: .approve, headline: headline, detail: nil, serverName: server, subjectVerbatim: subject, about: WorkApprovalAbout(kind: kind, label: label))
+  }
+  private let shorts: [(provider: String, card: WorkAgentCardModel)] = [
+    ("copilot", short("Copilot wants to run a command", .command, "npm", subject: "npm test")),
+    ("claude", short("Claude wants to use create_issue in Linear", .app, server: "linear", subject: "Checkout fails on Safari")),
+    ("opencode", short("OpenCode wants to work in another folder", .folder, "Designs", subject: "/Users/sam/Designs")),
+    ("claude", short("Claude wants to open a web page", .web, "docs.stripe.com", subject: "https://docs.stripe.com/payments/checkout")),
+    ("cursor", short("Cursor wants to delete a file", .delete, "old-cart.ts", subject: "src/checkout/old-cart.ts")),
+    ("copilot", short("Copilot wants to read a file", .read, "notes.md", subject: "/Users/sam/notes.md")),
+    ("codex", short("Codex wants to control your computer", .screen, server: "computer_use", subject: "Click Save in Figma.")),
+    ("devin", short("Devin needs your OK", .agent, subject: "Restart the preview server")),
+  ]
 
   var body: some View {
     ScrollView {
       VStack(spacing: 14) {
+        ForEach(Array(shorts.enumerated()), id: \.offset) { index, entry in
+          WorkAgentCardStrip(itemId: "short-\(index)", card: entry.card, busy: false, fallbackProvider: entry.provider) { _ in }
+        }
         WorkAgentCardStrip(
           itemId: "copilot-summary",
           card: copilotSummary,
@@ -5971,16 +5994,17 @@ private struct WorkAgentCardPreviewGallery: View {
 #if DEBUG
 /// `-adePreviewScreen agent-cards-contrast`: one approve card per provider
 /// accent, in light then dark, so a pale or near-black accent's buttons are
-/// checked in both (`ADEColor.readableAccentFill`).
+/// checked in both (`WorkAgentCardColor`).
 private struct WorkAgentCardContrastGallery: View {
   private let card = WorkAgentCardModel(
     kind: .approve,
-    headline: "Allow Bash?",
+    headline: "Codex wants to run a command",
     detail: nil,
     serverName: nil,
     subjectVerbatim: "npm test",
     allowForChatLabel: "Allow this command for this chat",
-    subjectLabel: "npm test"
+    subjectLabel: "npm test",
+    about: WorkApprovalAbout(kind: .command, label: "npm")
   )
 
   private func cards(_ scheme: ColorScheme) -> some View {
