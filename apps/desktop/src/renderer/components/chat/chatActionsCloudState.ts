@@ -39,8 +39,6 @@ import { showToast } from "../app/toast/toastStore";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { cloudWakeFailureSentence, useChatMachineWake } from "./useChatMachineWake";
 
-/** Exact copy shown when a destructive action finds the live item changed during sleep. */
-
 /** The four distinct states of a chat's computer (never conflate asleep and disconnected). */
 export type ChatMachineReachState = "awake" | "asleep" | "disconnected" | "deleted";
 
