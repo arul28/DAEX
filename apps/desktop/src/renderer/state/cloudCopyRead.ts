@@ -16,7 +16,7 @@ import type { CopyRead } from "./everyCopyRead";
  * account's (`isAdeCloudBinding`). Null while DAEX Cloud is off, for a project
  * with no remote, and until the first answer when there is nothing to show.
  */
-export function useCloudCopyRead<T>(read: (origin: string) => Promise<T>): { cloud: CopyRead<T> | null; reload: () => void } {
+function useCloudCopyRead<T>(read: (origin: string) => Promise<T>): { cloud: CopyRead<T> | null; reload: () => void } {
   const enabled = useAdeCloudEnabled();
   const binding = useAppStore((state) => state.projectBinding);
   const origin = enabled && cloudLaneLifeAvailable() ? normalizeGitRemoteIdentity(originUrlForBinding(binding)) : null;
@@ -48,4 +48,17 @@ export function useCloudCopyRead<T>(read: (origin: string) => Promise<T>): { clo
     return pin && answer && answer.origin === origin ? { pin, machineName: pin.runtimeName, value: answer.value, error: answer.error, done: true } : null;
   }, [answer, origin]);
   return { cloud, reload };
+}
+
+type CopyReads<T> = { machines: Array<CopyRead<T>>; reload: (pinKey?: string) => void };
+
+/** `useEveryCopyRead`'s answer with DAEX Cloud's part (`cloud`) as one more machine, which `reload` reaches by its pin key too. */
+export function useWithCloudCopy<T>({ machines, reload: reloadCopies }: CopyReads<T>, read: (origin: string) => Promise<T>): CopyReads<T> & { cloud: CopyRead<T> | null } {
+  const { cloud, reload: reloadCloud } = useCloudCopyRead(read);
+  const cloudKey = cloud?.pin.key;
+  const reload = React.useCallback((pinKey?: string) => {
+    if (!pinKey || pinKey === cloudKey) reloadCloud();
+    if (pinKey !== cloudKey || !pinKey) reloadCopies(pinKey);
+  }, [cloudKey, reloadCloud, reloadCopies]);
+  return { machines: React.useMemo(() => (cloud ? [...machines, cloud] : machines), [cloud, machines]), cloud, reload };
 }

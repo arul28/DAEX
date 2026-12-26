@@ -12,7 +12,7 @@ import { deleteCloudLaneWithCheck } from "../cloudLane/deleteCloudLane";
 
 /**
  * The DAEX Cloud lanes of Settings › Deleted & Archived, in the shapes a
- * computer's own lists have (`useCloudCopyRead`). Account level: no pin, and
+ * computer's own lists have (`useWithCloudCopy`). Account level: no pin, and
  * nothing wakes to list, restore or delete one.
  */
 

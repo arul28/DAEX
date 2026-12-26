@@ -15,7 +15,7 @@ import { navigateToAppTarget } from "../../lib/openExternal";
 import { openChatInWork } from "../../lib/workSessionRequests";
 import { isAdeCloudLaneComputerMachine } from "../../state/adeCloudLaneIndex";
 import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
-import { useCloudCopyRead } from "../../state/cloudCopyRead";
+import { useWithCloudCopy } from "../../state/cloudCopyRead";
 import { useEveryCopyRead, type CopyRead } from "../../state/everyCopyRead";
 import { removeDeletedCloudLane, restoreDeletedCloudLane } from "../cloudLane/cloudLaneActions";
 import { DELETED_CLOUD_COMPUTER_MACHINE_ID } from "../cloudLane/cloudLanesWithoutComputer";
@@ -502,15 +502,8 @@ function DeletedChatDialog({
 
 export function RecentlyDeletedSection() {
   const copies = useEveryCopyRead(readDeleted, DELETED_READ_TIMEOUT_MS);
-  const { cloud, reload: reloadCloud } = useCloudCopyRead(readCloudDeleted);
-  const { reload: reloadCopies } = copies;
-  const machines = React.useMemo(() => (cloud ? [...copies.machines, cloud] : copies.machines), [cloud, copies.machines]);
+  const { machines, cloud, reload } = useWithCloudCopy(copies, readCloudDeleted);
   const noCopy = copies.noCopy && !cloud?.value?.lanes.length;
-  const cloudKey = cloud?.pin.key;
-  const reload = React.useCallback((pinKey?: string) => {
-    if (!pinKey || pinKey === cloudKey) reloadCloud();
-    if (pinKey !== cloudKey) reloadCopies(pinKey);
-  }, [cloudKey, reloadCloud, reloadCopies]);
   const [query, setQuery] = React.useState("");
   const [kind, setKind] = React.useState<KindFilter>("all");
   const [shownRows, setShownRows] = React.useState(PAGE_ROWS);

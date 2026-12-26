@@ -114,6 +114,9 @@ function placeOf(root: string, file: string): string | null {
   const segments = file.split("/");
   if (segments.some((segment) => !segment || segment === "." || segment === ".." || segment.includes("\\") || (process.platform === "win32" && segment.includes(":")))
     || ignoredEntryKind(file) !== "theirs") return null;
+  // A Mac or Windows disk reads these names as git's or DAEX's own folder too.
+  const first = segments[0]!.replace(/[. ]+$/, "").toLowerCase();
+  if (first === "git~1" || ignoredEntryKind(`${first}/`) === "not_theirs") return null;
   let at = root;
   for (const segment of segments.slice(0, -1)) {
     at = path.join(at, segment);

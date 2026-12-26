@@ -22,7 +22,7 @@ import "./machineSettings.css";
 import { groupByMachine } from "../../state/repositoryScope";
 import type { OpenProjectBinding } from "../../../shared/types";
 import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
-import { useCloudCopyRead } from "../../state/cloudCopyRead";
+import { useWithCloudCopy } from "../../state/cloudCopyRead";
 import { useEveryCopyRead } from "../../state/everyCopyRead";
 import { deleteArchivedCloudLanes, readArchivedCloudLanes, restoreArchivedCloudLanes } from "./cloudLaneLists";
 import { CopyReadErrors, CopyReadsPending, KindFilterSearchBar, LaneColorMark, machineHint } from "./EveryCopyList";
@@ -333,15 +333,8 @@ async function onEachMachine(
  */
 export function ArchiveSection() {
   const copies = useEveryCopyRead(readArchive, ARCHIVE_READ_TIMEOUT_MS);
-  const { cloud, reload: reloadCloud } = useCloudCopyRead(readCloudArchive);
-  const { reload: reloadCopies } = copies;
-  const machines = React.useMemo(() => (cloud ? [...copies.machines, cloud] : copies.machines), [cloud, copies.machines]);
+  const { machines, cloud, reload } = useWithCloudCopy(copies, readCloudArchive);
   const noCopy = copies.noCopy && !cloud?.value?.items.length;
-  const cloudKey = cloud?.pin.key;
-  const reload = React.useCallback((pinKey?: string) => {
-    if (!pinKey || pinKey === cloudKey) reloadCloud();
-    if (pinKey !== cloudKey) reloadCopies(pinKey);
-  }, [cloudKey, reloadCloud, reloadCopies]);
   const [filter, setFilter] = React.useState<KindFilter>("all");
   const [query, setQuery] = React.useState("");
   const [selected, setSelected] = React.useState<Set<string>>(() => new Set());
