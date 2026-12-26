@@ -148,7 +148,7 @@ describe("a project's connections with no computer that has it on", () => {
     expect(JSON.stringify([second, ended])).not.toContain("secret");
   });
 
-  it("does not save a sign-in that ends after another account signed in, or after a cancel", async () => {
+  it("does not save a sign-in that ends after another account signed in, after a cancel, or after a disconnect", async () => {
     linear.mockImplementation(async () => ({ ok: true, status: 200, json: async () => ({ access_token: "secret-access" }) }));
     const switched = await call("ap_hosted", "linear_oauth.startSession");
     account.userId = "user_eve";
@@ -160,6 +160,12 @@ describe("a project's connections with no computer that has it on", () => {
     expect(await call("ap_hosted", "linear_oauth.cancelSession", { args: { sessionId: cancelled.sessionId } })).toMatchObject({ status: "expired" });
     expect(await approve(cancelled)).toBe(0);
     expect(items.size).toBe(0);
+
+    const disconnected = await call("ap_hosted", "linear_oauth.startSession");
+    await call("ap_hosted", "linear_credentials.clearToken");
+    await approve(disconnected);
+    expect(saved("linear")).toEqual({});
+    expect((await call("ap_hosted", "linear_oauth.getSession", { arg: disconnected.sessionId })).status).not.toBe("completed");
   });
 
   it("connects Jira after Jira took the token, and answers without it", async () => {
@@ -186,7 +192,7 @@ describe("a project's connections with no computer that has it on", () => {
     expect(saved("jira")).toEqual({});
   });
 
-  it("asks for the Linear agent with the project's own sign-in, and never renews one that ended", async () => {
+  it("asks for the Linear agent with the project's own sign-in, never renews one that ended, and changes nothing with an unchecked one", async () => {
     linear.mockImplementation(async () => Response.json({ ok: true, installed: false }));
     const grant = (expiresAt: string) => ({ value: JSON.stringify({ v: 1, authMode: "oauth", token: "secret-access", refreshToken: "secret-refresh", expiresAt }) });
     settingRows.push(settingRow(CURRENT, "automations.rule.r1", { name: "Bugs", triggers: [{ type: "linear.agent_delegated" }] }));
@@ -200,6 +206,14 @@ describe("a project's connections with no computer that has it on", () => {
     expect(overview).toMatchObject({ available: true, status: { installed: false } });
     expect(new Headers(linear.mock.calls[0]![1]?.headers).get("authorization")).toBe("Bearer secret-access");
     expect(JSON.stringify(overview)).not.toContain("secret");
+
+    // Another computer can have connected another workspace since the last sync.
+    linear.mockClear();
+    account.isOnline = false;
+    for (const change of ["registerMember", "unregisterMember", "updateSettings", "uninstall"]) {
+      await expect(call("ap_github", `linear_agent.${change}`)).rejects.toThrow("could not reach your account");
+    }
+    expect(linear).not.toHaveBeenCalled();
   });
 
   it("adds a GitHub link to the project's own repository, not to one that the caller names", async () => {

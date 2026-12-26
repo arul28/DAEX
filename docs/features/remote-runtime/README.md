@@ -31,6 +31,7 @@ See also [internal architecture](internal-architecture.md) and
   preview port forwards.
 - `remoteSignIns.ts` (which runtime actions start a provider's browser sign-in),
   `signInCallbackBridge.ts` (its callback port on this computer),
+  `main/services/shared/signInReturnPage.ts` (the page it answers the browser with),
   `shared/signInReach.ts` (where a sign-in can be finished from).
 - `syncPairedMachineStore.ts` — paired credentials and endpoint history; only
   `forgetEndpoint` removes an address (one that answered as another host).

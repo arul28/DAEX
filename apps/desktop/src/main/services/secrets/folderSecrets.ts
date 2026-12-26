@@ -36,14 +36,19 @@ export function createFolderSecrets({ projectRoot, getPasswordService, passwords
   const folderScope = `path:${path.resolve(projectRoot)}`;
   const folderMarkPath = (): string => path.join(resolveAdeLayout(projectRoot).secretsDir, FOLDER_MARK_FILE);
   let folderMark: { read: FolderMark | null; at: number } | null = null;
+  let isUnreadableNoted = false;
   const readFolderMark = (): FolderMark | null => {
     if (folderMark && Date.now() - folderMark.at < FOLDER_MARK_RECHECK_MS) return folderMark.read;
     let read: FolderMark | null = null;
     try {
       const parsed = JSON.parse(fs.readFileSync(folderMarkPath(), "utf8")) as { accounts?: unknown };
       read = { accounts: Array.isArray(parsed?.accounts) ? parsed.accounts.filter((id): id is string => typeof id === "string") : [] };
-    } catch {
+    } catch (error) {
       // No mark, or one that can't be read: the folder's secrets stay under its path.
+      if ((error as NodeJS.ErrnoException | null)?.code !== "ENOENT" && !isUnreadableNoted) {
+        isUnreadableNoted = true;
+        logger?.warn?.("project_secret.folder_mark_unreadable", { error: errorMessage(error) });
+      }
     }
     folderMark = { read, at: Date.now() };
     return read;
