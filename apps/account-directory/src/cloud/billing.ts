@@ -5,7 +5,7 @@ import { unsettledPhoneMilli, unsettledPhoneMilliByUser } from "./credits";
 import { trustedHttpsOrigin } from "../trustedOrigin";
 import { captureCloudAction, captureCloudFreePlan, type CloudActionOrigin, type CloudWaitUntil } from "./analytics";
 import { CLOUD_WEB_BILLING_RETURN_PARAM, type CloudBillingReturnOutcome, type CloudCheckoutResult, type CloudFreeUnlockResult, type CloudPlanCleanupPick } from "./contract";
-import { freeModelsHoldOf, unlockFreePlanWithCard } from "./freePlanGithub";
+import { canUnlockFreeWithCard, unlockFreePlanWithCard } from "./freePlanGithub";
 import { claimCardForFreeUnlock, isCloudBlocked, sendOwnerAlert } from "./blocks";
 import { ACCOUNT_DELETED_MESSAGE, deletionRecorded } from "./deletedAccount";
 import { accountEmail, sendCloudEmail } from "./email";
@@ -376,14 +376,12 @@ async function detachRefusedCard(env: CloudEnv, userId: string, paymentMethodId:
   }
 }
 
-const CARD_USED_MESSAGE = "This card already unlocked free credits on another DAEX account. Pick a plan, or wait until your GitHub account is 30 days old.";
-const CARD_REFUSED_MESSAGE = "This card can't unlock free credits. Pick a plan, or wait until your GitHub account is 30 days old.";
+const CARD_USED_MESSAGE = "This card already verified another DAEX account. Try a different card.";
+const CARD_REFUSED_MESSAGE = "This card can't verify your DAEX account. Try a different card.";
 
 /**
- * `POST /cloud/billing/free-unlock`: a card saved with no charge starts the
- * free hours of a GitHub account younger than 30 days (`freePlanGithub.ts`),
- * and unlocks ADE Free Models for any GitHub hold but a check still running
- * (no GitHub, or one another ADE account used: the free hours stay held then).
+ * `POST /cloud/billing/free-unlock`: a card raises limits on unverified Free
+ * accounts. It also unlocks held models and lifts a GitHub age hold.
  * A card already on file unlocks at once; otherwise this answers a Stripe
  * Checkout in setup mode (nothing is charged), and its
  * `checkout.session.completed` unlocks.
@@ -392,9 +390,7 @@ export async function createFreeUnlockUrl(env: CloudEnv, userId: string, back: B
   const waitUntil: CloudWaitUntil = ctx.waitUntil ?? ((promise) => { void promise; });
   const account = await loadLiveAccount(env, userId, ctx.now);
   if (account.free_card_unlocked_at != null) return { url: null, unlocked: true };
-  // `freeModelsHoldOf`: on a Free account with no card on file; a check still running clears on its own.
-  const hold = freeModelsHoldOf(account);
-  if (!hold || hold === "github_checking") {
+  if (!await canUnlockFreeWithCard(env, account)) {
     throw new CloudBillingError("nothing_to_unlock", "Your free credits don't need a card.", 409);
   }
   if (!env.STRIPE_SECRET_KEY?.trim()) {
@@ -432,7 +428,7 @@ export async function createFreeUnlockUrl(env: CloudEnv, userId: string, back: B
       // Stripe 2026-09-30.endive replaced `payment_method_types` with `allowed_payment_method_types`.
       "allowed_payment_method_types[0]": "card",
       "payment_method_options[card][request_three_d_secure]": "any",
-      "custom_text[submit][message]": "$0.00 — you won't be charged. This is a one-time check to unlock free DAEX Cloud hours.",
+      "custom_text[submit][message]": "Save a card to verify your DAEX account. You won't be charged.",
       success_url: back("card"),
       cancel_url: back("card_cancelled"),
     });
@@ -471,7 +467,7 @@ const REFUSED_TOLD = "free_unlock_refused";
 /** Emails why the card was refused. A send that failed leaves the row as it is, so the backstop's next look tries again, under one key so it arrives once. */
 async function tellCardRefused(env: CloudEnv, userId: string, refusedKey: string, taken: boolean): Promise<void> {
   // Told why only when the card is another account's: a blocked card is never named as blocked.
-  const result = await sendCloudEmail(env, { userId, subject: "Your card didn't unlock DAEX Cloud free credits", text: taken ? CARD_USED_MESSAGE : CARD_REFUSED_MESSAGE, idempotencyKey: refusedKey });
+  const result = await sendCloudEmail(env, { userId, subject: "Your card didn't verify your DAEX account", text: taken ? CARD_USED_MESSAGE : CARD_REFUSED_MESSAGE, idempotencyKey: refusedKey });
   if (result !== "failed") await env.DB.prepare("update cloud_owner_alerts set kind = ? where alert_key = ?").bind(REFUSED_TOLD, refusedKey).run();
 }
 
@@ -491,7 +487,7 @@ export async function freeUnlockSessionsOf(env: CloudEnv, customerId: string, us
 
 /**
  * A setup-mode Checkout finished: the card is saved (its SetupIntent
- * succeeded), so the free hours unlock, if the card's fingerprint isn't
+ * succeeded), so the account can be verified if the card's fingerprint isn't
  * already another account's free unlock or on the block list. The webhook and
  * the backstop both call it, so it may run again for one session: the unlock
  * and the card's claim are once-only in SQL, an account already unlocked
@@ -505,8 +501,8 @@ export async function onFreeUnlockCompleted(env: CloudEnv, session: StripeObject
   const metadata = objectOf(session.metadata);
   const userId = textOf(session.client_reference_id) ?? textOf(metadata?.ade_user_id);
   if (!userId) return false;
-  const live = await env.DB.prepare(`select free_card_unlocked_at from cloud_accounts where user_id = ?1 and deleted_at is null
-    and not exists (select 1 from account_erasures where user_id = ?1)`).bind(userId).first<{ free_card_unlocked_at: number | null }>();
+  const live = await env.DB.prepare(`select * from cloud_accounts where user_id = ?1 and deleted_at is null
+    and not exists (select 1 from account_erasures where user_id = ?1)`).bind(userId).first<AccountRow>();
   if (!live) {
     logCloud("cloud.free_unlock_no_account", { status: textOf(session.status) });
     return false;
@@ -523,7 +519,9 @@ export async function onFreeUnlockCompleted(env: CloudEnv, session: StripeObject
     reportCloudFailure("cloud.free_unlock_no_setup_intent", { userId });
     return false;
   }
-  if (live.free_card_unlocked_at != null) return false;
+  // GitHub may have verified the account while Checkout was open. Leave
+  // the saved payment method alone and don't spend its one free unlock.
+  if (!await canUnlockFreeWithCard(env, live)) return false;
   const refusedKey = await refusedUnlockKey(textOf(session.id) ?? setupIntentId);
   const refused = await env.DB.prepare("select kind from cloud_owner_alerts where alert_key = ?").bind(refusedKey).first<{ kind: string }>();
   if (refused) {

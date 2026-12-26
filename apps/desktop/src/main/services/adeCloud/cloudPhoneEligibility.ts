@@ -88,7 +88,7 @@ export type CloudPhoneEligibilityFacts = {
     expoCompile: CloudPhoneCapabilityVerdict;
     /** XCTest suites for native Xcode projects (supported on Free & Paid when `tests` ability is available). */
     xcTest: CloudPhoneCapabilityVerdict;
-    /** Signed App Store / TestFlight cloud release (0 phone minutes, Paid plan only). */
+    /** Signed App Store / TestFlight cloud release (0 phone minutes, Free & Paid). */
     signedRelease: CloudPhoneCapabilityVerdict;
     /** Unsigned ARM64 `.ipa` runner build for AppDrop / local install (0 phone minutes, Free & Paid). */
     unsignedIpa: CloudPhoneCapabilityVerdict;
@@ -194,7 +194,7 @@ export function measureAuthoritativeCloudIphoneMinutesTodayUtc(
  * Key invariants (Squad 4 H7 / H11):
  * - Ordinary SwiftUI / Xcode builds (`nativeCompile`) and XCTest (`xcTest`) work on Free AND Paid plans
  *   whenever the phone is available, has credits, is not held by another chat/human, and has the needed ability.
- * - Expo native compilation (`expoCompile`) and signed releases (`signedRelease`) require a confirmed `"paid"` plan
+ * - Expo native compilation on the phone (`expoCompile`) requires a confirmed `"paid"` plan
  *   (unknown subscription status `planRulesId === null` fails closed as `"unknown_plan"`, never treated as paid!).
  * - Unsigned ARM64 `.ipa` runner builds (`unsignedIpa`) spend 0 Cloud iPhone minutes and work on Free & Paid plans.
  * - Active session provenance distinguishes known holders from unknown-provenance sessions started elsewhere.
@@ -313,14 +313,12 @@ export function computeCloudPhoneEligibility(
       ? { eligible: false, reason: "lacks_ability", missingAbility: "tests" }
       : { eligible: true, reason: "ok" };
 
-  // Signed App Store release runs on cloud build runners (0 phone minutes, Paid plan only; fail closed on unknown plan).
-  const signedRelease: CloudPhoneCapabilityVerdict = !available
+  // No phone or credits needed. Older servers refuse Free before accepting the source.
+  const signedRelease: CloudPhoneCapabilityVerdict = !available || (planRulesId === "free" && phoneStatus?.freeSignedRelease !== true)
     ? { eligible: false, reason: "unavailable" }
-    : planRulesId === "free"
-      ? { eligible: false, reason: "plan_required" }
-      : planRulesId !== "paid"
-        ? { eligible: false, reason: "unknown_plan" }
-        : { eligible: true, reason: "ok" };
+    : planRulesId === "free" || planRulesId === "paid"
+      ? { eligible: true, reason: "ok" }
+      : { eligible: false, reason: "unknown_plan" };
 
   // Unsigned ARM64 `.ipa` runner spends 0 phone minutes and is available on Free & Paid plans.
   const unsignedIpa: CloudPhoneCapabilityVerdict = !available
@@ -368,7 +366,7 @@ export function computeCloudPhoneEligibility(
 /**
  * Evaluates whether a specific Apple planning operation can run on the DAEX Cloud iPhone,
  * separating ordinary SwiftUI compilation/XCTest (Kind A, Free + Paid) from Expo compilation
- * and signed releases (Paid only), and excluding Expo XCTest where the backend refuses it.
+ * on the phone (Paid only), and excluding Expo XCTest where the backend refuses it.
  */
 export function evaluateCloudPhoneOperationEligibility(
   facts: CloudPhoneEligibilityFacts,
@@ -402,7 +400,7 @@ export function evaluateCloudPhoneOperationEligibility(
       verdict = facts.capabilities.nativeCompile;
     }
   } else {
-    // `share` / `my-iphone`: unsigned IPA route is available on Free & Paid; signed release requires Paid.
+    // `share` / `my-iphone`: unsigned IPA route is available on Free & Paid.
     verdict = facts.capabilities.unsignedIpa;
   }
 

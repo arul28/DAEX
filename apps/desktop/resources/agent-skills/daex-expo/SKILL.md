@@ -122,10 +122,10 @@ automatically.
   and Fast Refresh over a tunnel on both kinds of phone. Install dependencies
   locally first. Omit Mac-only `--install` on cloud. Check `daex expo status
   --machine cloud`, close with `daex expo stop --machine cloud`, and stop the
-  phone with `daex apple stop --machine cloud` when done. For custom native code,
-  `plan` routes to `daex apple launch --machine cloud --configuration Release`
-  (paid plan). See **daex-apple** (`references/cloud-iphone.md`) for live rates,
-  timers, and tunnels.
+  phone with `daex apple stop --machine cloud` when done. Custom native code on
+  the cloud iPhone needs `daex apple launch --machine cloud --configuration
+  Release` (paid; install links & TestFlight work on Free). See **daex-apple**
+  (`references/cloud-iphone.md`).
 - **Another Mac:** `--machine "<Mac>"` syncs your code and runs Metro beside
   that Mac's simulator (add `--install` the first time). For the person's own
   folder (`--project-root <folder>`, no repo needed) only changed files are
@@ -167,11 +167,10 @@ Name an app with `daex expo skills apps/mobile --text` or `--path`.
 
 ## Release to TestFlight or the App Store (no Expo account)
 
-Run `"$DAEX_CLI_PATH" expo plan ship --ask --text` to pick the right build host
-and App Store Connect team. Confirm before upload. Use `daex apple release`
-on a Mac, add `--machine "<Mac>"` for a peer or use
-`daex apple release --machine cloud` on a paid plan with the default team.
-See **daex-asc** for tester groups and submission.
+Run `"$DAEX_CLI_PATH" expo plan ship --ask --text` first; confirm before
+upload. Use `daex apple release` (Mac or `--machine "<Mac>"`) or
+`daex apple release --machine cloud` (Free & paid, no credits, monthly build
+limit; default team enabled for DAEX Cloud). See **daex-asc**.
 
 ## Optional: Expo's hosted services
 

@@ -19,17 +19,17 @@ import { PAID_RULES_SQL, accountRules, isProduction, loadAccount, logCloud, repo
  * The GitHub rules of the free plan (README, "Referrals and the free plan"),
  * beside one free plan per computer (`freePlan.ts`):
  *
- * - Free hours need a connected GitHub account at least
- *   {@link CLOUD_FREE_GITHUB_MIN_AGE_DAYS} days old. ADE Cloud needs GitHub
- *   to clone anyway. No GitHub connected: no free hours yet.
+ * - While admission is open, missing and young GitHub accounts get Free
+ *   with smaller limits. Only an old enough account can be claimed. Closing
+ *   admission leaves previously admitted accounts' credits in place.
  * - One free plan per GitHub account. `cloud_free_github_claims` has both
  *   keys unique, like the computer claims: a GitHub account gives its free
  *   plan to one ADE account, and an ADE account claims one GitHub account, so
  *   connecting another GitHub account later changes nothing (the first stays
  *   claimed, the second stays free for someone else).
  * - A card saved with no charge (`billing.ts` `createFreeUnlockUrl`)
- *   unlocks the hours early for a GitHub account that is too new. A paid plan
- *   before (a subscription on file) counts as a card.
+ *   raises limits without a GitHub claim. It also lifts a young account's
+ *   hold when admission is closed. A prior subscription counts as a card.
  *
  * While a rule fails, the account's `free_github_hold` names it and the free
  * plan's hours are 0 (paid plans, earned hours and extra hours are untouched),
@@ -383,25 +383,26 @@ async function fetchGithubAge(env: CloudEnv, userId: string, facts: Facts, now: 
  *
  * On a 404 (deleted account, or an Enterprise Managed User whose profile is
  * hidden from unauthenticated lookups), records retry backoff so repeated
- * account reads don't hammer GitHub and returns `"not_found"` so the user gets
- * the Connect GitHub path (which calls authenticated `GET /user`).
+ * account reads don't hammer GitHub and returns `"not_found"` to apply
+ * the same admission rules as a missing GitHub account.
  */
 async function fetchPublicGithubAge(
   env: CloudEnv,
-  userId: string,
+  account: AccountRow,
   githubUserId: number,
   nextCheckAt: number | null,
   previousFailures: number | null,
-  currentHold: string | null,
   now: number,
 ): Promise<number | null | "not_found"> {
   if (nextCheckAt != null && nextCheckAt > now) {
-    // Keep a prior `no_github` hold (e.g. hidden EMU profile / 404) instead of
-    // oscillating back to `github_checking` while backoff suppresses retries.
-    return currentHold === "no_github" ? "not_found" : null;
+    // A 404 leaves either a missing-profile hold or an admission. A failed
+    // check leaves github_checking, which still waits for its own retry.
+    return account.free_github_hold === "no_github" || (account.free_github_hold == null && account.unverified_admitted_at != null)
+      ? "not_found" : null;
   }
   const runtime = await githubAppRuntime(env as unknown as GithubAppEnv);
   if (!runtime) return null;
+  const userId = account.user_id;
   const read = await readPublicGithubUser(runtime.config, githubUserId);
   if (read.ok && read.user.createdAt != null) {
     await recordGithubAccountCreated(env.DB, read.user, now);
@@ -448,6 +449,7 @@ async function claimGithub(env: CloudEnv, account: AccountRow, githubUserId: num
   `).bind(githubUserId, account.user_id, ctx.now).run();
   const holder = await env.DB.prepare("select user_id from cloud_free_github_claims where github_user_id = ?").bind(githubUserId).first<{ user_id: string }>();
   const won = holder?.user_id === account.user_id;
+  if (won) settledCardOffer.set(account, false);
   if (won && (inserted.meta.changes ?? 0) === 1) {
     logCloud("cloud.free_plan.github_claimed", { userId: account.user_id });
     captureCloudFreePlan(env, ctx.waitUntil, account.user_id, "github_claimed", null, ctx.now);
@@ -525,10 +527,21 @@ export function unverifiedFreeAccountCheck(env: CloudEnv, userIds: readonly stri
   return async (account) => verifiedByClaimOnly(account) && !(await (claims ??= readClaims())).has(account.user_id);
 }
 
-async function withoutGithub(env: CloudEnv, account: AccountRow, ctx: Ctx): Promise<boolean> {
+/** Reuse the settle's answer for the dashboard only. Billing always checks fresh. */
+const settledCardOffer = new WeakMap<AccountRow, boolean>();
+
+/** Free with a real hold or smaller limits. A pending GitHub check settles on its own. */
+export async function canUnlockFreeWithCard(env: CloudEnv, account: AccountRow): Promise<boolean> {
+  return account.free_github_hold !== "github_checking" && await isUnverifiedFreeAccount(env, account)
+    && !await isCloudBlocked(env, account.user_id);
+}
+
+async function withoutGithub(env: CloudEnv, account: AccountRow, ctx: Ctx, hold: "no_github" | "github_too_new" = "no_github"): Promise<boolean> {
+  if (account.free_github_exempt === 1) return applyHold(env, account, null, ctx);
   if (account.free_github_hold === "github_used") return false;
   if (account.free_refused_at == null && (await readCloudSettings(env)).free_github_gate === "open"
       && !await isCloudBlocked(env, account.user_id)) {
+    settledCardOffer.set(account, verifiedByClaimOnly(account));
     if (account.unverified_admitted_at == null) {
       const admitted = await env.DB.prepare("update cloud_accounts set unverified_admitted_at = ? where user_id = ? and unverified_admitted_at is null")
         .bind(ctx.now, account.user_id).run();
@@ -539,9 +552,11 @@ async function withoutGithub(env: CloudEnv, account: AccountRow, ctx: Ctx): Prom
     }
     return applyHold(env, account, null, ctx);
   }
+  // A card lifts the age hold even with admission closed, without claiming a young identity.
+  if (hold === "github_too_new" && cardOnFile(account)) return applyHold(env, account, null, ctx);
   // Closing admission cannot zero a running computer's hours. New creates recheck the switch.
   if (account.unverified_admitted_at != null && account.free_github_hold == null) return false;
-  return applyHold(env, account, "no_github", ctx);
+  return applyHold(env, account, hold, ctx);
 }
 
 async function settle(env: CloudEnv, account: AccountRow, ctx: Ctx): Promise<boolean> {
@@ -563,62 +578,53 @@ async function settle(env: CloudEnv, account: AccountRow, ctx: Ctx): Promise<boo
   if (rules === "broken") return holdUnsettled(env, account, ctx);
   const facts = await readFacts(env, account.user_id);
   if (facts.blocked_github_id != null) return handleBlockedGithub(env, account, facts.blocked_github_id, ctx);
-  if (facts.own != null) return applyHold(env, account, null, ctx);
-  if (account.free_github_exempt === 1) {
-    // Grandfathered: keeps its hours, and claims its GitHub account when free (App grant or Clerk verified),
-    // so that GitHub identity can't feed a second free plan on another account.
-    if (facts.github_user_id != null) {
-      if (facts.holder == null) await claimGithub(env, account, facts.github_user_id, ctx);
-    } else {
-      const clerk = await resolveClerkGithub(env, account, ctx.now, false);
-      if (clerk.kind === "found") {
-        const idFacts = await readGithubIdFacts(env.DB, clerk.github.id);
-        if (idFacts.blocked_github_id != null) return handleBlockedGithub(env, account, idFacts.blocked_github_id, ctx);
-        if (idFacts.holder == null) await claimGithub(env, account, clerk.github.id, ctx);
-      }
-    }
+  if (facts.own != null) {
+    settledCardOffer.set(account, false);
     return applyHold(env, account, null, ctx);
   }
+  // Exempt accounts still claim old enough identities, but keep their credits
+  // if a claim isn't possible. An explicit block above or below still wins.
+  const exempt = account.free_github_exempt === 1;
+  const unavailable = (reason: "github_used" | "github_checking") => applyHold(env, account, exempt ? null : reason, ctx);
   if (facts.grant_state === "active" && facts.github_user_id != null) {
-    if (facts.holder != null && facts.holder !== account.user_id) return applyHold(env, account, "github_used", ctx);
+    if (facts.holder != null && facts.holder !== account.user_id) return unavailable("github_used");
     let createdAt: number | null | "disconnected" = facts.github_created_at;
     if (createdAt == null) createdAt = await fetchGithubAge(env, account.user_id, facts, ctx.now);
     if (createdAt === "disconnected") return withoutGithub(env, account, ctx);
-    if (createdAt == null) return applyHold(env, account, "github_checking", ctx);
-    if (ctx.now - createdAt < CLOUD_FREE_GITHUB_MIN_AGE_MS && !cardOnFile(account)) return applyHold(env, account, "github_too_new", ctx);
+    if (createdAt == null) return unavailable("github_checking");
+    if (ctx.now - createdAt < CLOUD_FREE_GITHUB_MIN_AGE_MS) return withoutGithub(env, account, ctx, "github_too_new");
     // A stored age outlives the connection: before the claim, the GitHub account must still be connected (not revoked or deleted).
     const live = await githubConnected(env, account.user_id, ctx.now);
     if (live === "disconnected") return withoutGithub(env, account, ctx);
-    if (live === "unknown") return applyHold(env, account, "github_checking", ctx);
-    // Old enough (or unlocked by a card): claim. Lost a race to another account at the same moment: refused.
-    if (!(await claimGithub(env, account, facts.github_user_id, ctx))) return applyHold(env, account, "github_used", ctx);
+    if (live === "unknown") return unavailable("github_checking");
+    // Another account can win the claim between the read and the insert.
+    if (!(await claimGithub(env, account, facts.github_user_id, ctx))) return unavailable("github_used");
     return applyHold(env, account, null, ctx);
   }
   // Identity and repo access are separate: when there is no active GitHub App grant yet,
   // a verified `oauth_github` external account in Clerk still satisfies the free-plan identity rule.
-  const clerk = await resolveClerkGithub(env, account, ctx.now, true);
+  const clerk = await resolveClerkGithub(env, account, ctx.now, !exempt);
   if (clerk.kind === "unavailable") return holdUnsettled(env, account, ctx);
   if (clerk.kind === "none") return withoutGithub(env, account, ctx);
   const idFacts = await readGithubIdFacts(env.DB, clerk.github.id);
   if (idFacts.blocked_github_id != null) return handleBlockedGithub(env, account, idFacts.blocked_github_id, ctx);
-  if (idFacts.holder != null && idFacts.holder !== account.user_id) return applyHold(env, account, "github_used", ctx);
+  if (idFacts.holder != null && idFacts.holder !== account.user_id) return unavailable("github_used");
   if (idFacts.github_created_at == null && await githubIdProvenOldEnough(env.DB, clerk.github.id, ctx.now)) {
     logCloud("cloud.free_plan.github_age_proven", { userId: account.user_id });
   } else {
     const createdAt = idFacts.github_created_at ?? await fetchPublicGithubAge(
       env,
-      account.user_id,
+      account,
       clerk.github.id,
       idFacts.next_check_at,
       idFacts.failures,
-      account.free_github_hold,
       ctx.now,
     );
-    if (createdAt === "not_found") return applyHold(env, account, "no_github", ctx);
-    if (createdAt == null) return applyHold(env, account, "github_checking", ctx);
-    if (ctx.now - createdAt < CLOUD_FREE_GITHUB_MIN_AGE_MS && !cardOnFile(account)) return applyHold(env, account, "github_too_new", ctx);
+    if (createdAt === "not_found") return withoutGithub(env, account, ctx);
+    if (createdAt == null) return unavailable("github_checking");
+    if (ctx.now - createdAt < CLOUD_FREE_GITHUB_MIN_AGE_MS) return withoutGithub(env, account, ctx, "github_too_new");
   }
-  if (!(await claimGithub(env, account, clerk.github.id, ctx))) return applyHold(env, account, "github_used", ctx);
+  if (!(await claimGithub(env, account, clerk.github.id, ctx))) return unavailable("github_used");
   return applyHold(env, account, null, ctx);
 }
 
@@ -669,12 +675,14 @@ async function readHoldDetails(env: CloudEnv, account: AccountRow): Promise<{ gi
 /**
  * The dashboard's view of the GitHub rules, from what is stored (no GitHub
  * call). `ok` for a paid plan (as the person sees it: the account test tool's
- * plan too, `shownRulesOf`), an exempt account, and one that claimed.
+ * plan too, `shownRulesOf`), an exempt account, or one admitted or verified.
  */
 export async function freePlanGithubOf(env: CloudEnv, account: AccountRow): Promise<CloudFreePlanGithub> {
   const hold = holdOf(account);
   if (!hold || shownRulesOf(account) !== "free") {
-    return { state: "ok", oldEnoughAt: null, canUnlockWithCard: false, githubLogin: null, sentence: null };
+    const canUnlockWithCard = !hold && shownRulesOf(account) === "free"
+      && (settledCardOffer.get(account) ?? await canUnlockFreeWithCard(env, account));
+    return { state: "ok", oldEnoughAt: null, canUnlockWithCard, githubLogin: null, sentence: null };
   }
   const state = STATE_OF[hold];
   const facts = state === "too_new" || state === "used" ? await readHoldDetails(env, account) : null;
@@ -724,11 +732,11 @@ export function freeModelsHoldOf(account: FreeModelsLockFields): FreeGithubHold 
 /**
  * Settles the GitHub rules where ADE Free Models are used (their answer and
  * "this chat is open" notes), so an account that never read its state is
- * held as well. Only an account the rules can lock: a paid plan or a card on
- * file skips it. The settle's own backoff keeps GitHub calls rare.
+ * held as well. A paid plan skips it. A card skips it unless there's still
+ * an age hold to release. The settle's own backoff keeps GitHub calls rare.
  */
 export async function settleForFreeModels(env: CloudEnv, account: AccountRow, ctx: Ctx): Promise<void> {
-  if (accountRules(account) !== "free" || cardOnFile(account)) return;
+  if (accountRules(account) !== "free" || (cardOnFile(account) && account.free_github_hold !== "github_too_new")) return;
   await settleFreePlanGithub(env, account, ctx);
 }
 

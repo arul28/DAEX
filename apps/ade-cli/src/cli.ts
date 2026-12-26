@@ -4490,7 +4490,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   Signed App Store / TestFlight release (local Mac, peer Mac, or Cloud):
     $ daex apple release --text                  Archive, sign (vaulted ASC key), and upload to TestFlight on this Mac
     $ daex apple release --machine "<Mac>"       Same on a paired Mac (syncs your checkout automatically)
-    $ daex apple release --machine cloud         Paid plan, default account ASC team only
+    $ daex apple release --machine cloud --upload  No Mac or credits needed. Uses your default ASC team.
     $ daex apple release --export-only --text    Export signed .ipa locally without uploading
     $ daex apple release --dry-run --text        Full preflight checklist (Xcode, App Store Connect, scheme, bundle id, version, team, icon, export compliance); builds nothing
 
@@ -6251,8 +6251,9 @@ ${ASC_HELP}`,
   A friend's invite or a promo code is entered at the top of Settings, within ${CLOUD_REFERRAL_ENTER_DAYS} days of signing up.
   An account takes one of either; a promo code's credits arrive when it first uses ${BRAND.CLOUD_NAME}.
   Credits from invites and promo codes never expire; they are used after the plan's credits and before
-  extra credits. The free plan is given once per computer and once per GitHub
-  account, which must be at least 30 days old (or add a card, no charge).
+  extra credits. Free needs only a ${BRAND.NAME} account. One free plan per computer
+  and per GitHub account. For a higher daily limit on Free Models, connect a
+  GitHub account at least 30 days old or add a card in Settings (no charge).
 
   Plans: Free, Plus, Pro and Max. \`daex cloud status\` lists each with its price,
   cloud computers and credits, from ${BRAND.CLOUD_NAME} itself. Change it in Settings › ${BRAND.CLOUD_NAME} › Plans.

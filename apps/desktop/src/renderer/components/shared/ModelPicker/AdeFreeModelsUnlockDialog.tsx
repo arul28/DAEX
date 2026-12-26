@@ -146,7 +146,6 @@ function AdeFreeModelsUnlockDialog({ onDone }: { onDone: (state: CloudFreeModels
       size="md"
       icon={<LockSimple size={16} weight="duotone" />}
       title={`Unlock ${BRAND.NAME} Free Models`}
-      description={`They're free to use. ${BRAND.NAME} asks for GitHub or a payment card so each person gets one free account.`}
       onOpenChange={(open) => {
         if (!open) finish(null);
       }}

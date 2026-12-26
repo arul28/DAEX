@@ -1,4 +1,4 @@
-import type { WhereScope } from "./whereScope";
+import { normalizeWhereScope, whereAllowsMachine, type WhereScope } from "./whereScope";
 
 /**
  * App Store Connect: one team API key (`.p8`) for the whole DAEX account.
@@ -790,6 +790,11 @@ export function bundleToTeamSummaries(bundle: AppStoreConnectVaultBundle): AppSt
     verifiedAt: team.verifiedAt ?? null,
     isDefault: team.id === bundle.defaultTeamId,
   }));
+}
+
+/** Cloud builds use the account key only on computers allowed by its scope. */
+export function appStoreConnectAllowsCloud(status: { storage?: unknown; where?: unknown }): boolean {
+  return status.storage !== "device" && whereAllowsMachine(normalizeWhereScope(status.where), null, true);
 }
 
 /** What Settings, the phone and `daex integrations status` show. Never the key. */

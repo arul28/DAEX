@@ -3,7 +3,7 @@
  * brain's `cloud_phone.release`): the uploaded source archived for a device,
  * signed by Xcode's automatic signing through the account's App Store Connect
  * key, and sent to App Store Connect. A release is the account's one build
- * at a time (`claimBuild` in `phoneRevylBuild.ts`), counted in the paid
+ * at a time (`claimBuild` in `phoneRevylBuild.ts`), counted in the
  * plan's Revyl limit like any build; it starts no phone and spends no credits.
  */
 
@@ -260,10 +260,10 @@ function resultIdOf(body: Record<string, unknown> | null): string | null {
 
 /**
  * `build.release`: one signed release of the uploaded source, as the
- * account's one build. `refusal`: why a release may not run here (`phones.ts`:
- * the pause, a paid plan, the plan's Revyl limit); the key is read only after
- * it, and before any claim, so an account with no key spends nothing. The key
- * goes to Revyl only as a build secret named for this claim
+ * account's one build. The caller checked the shared build allowance and
+ * supplied its time limit. The key is read before any claim, so an account
+ * with no key spends nothing. The key goes to Revyl only as a build
+ * secret named for this claim
  * (`releaseSecretName`), made once the claim is held. It is deleted when the
  * build ends (`endBuild`), at once when Revyl refuses the start, and at the
  * account's next build otherwise (`dropEndedReleaseSecrets`: a refused start
@@ -278,11 +278,9 @@ export async function routeRevylRelease(
   userId: string,
   body: Record<string, unknown>,
   now: number,
-  { refusal, authorization, onEnded }: { refusal: () => Promise<Response | null>; authorization: string | null; onEnded: (end: RevylBuildEnd, job: string) => Promise<void> },
+  { timeoutSeconds, authorization, onEnded }: { timeoutSeconds: number; authorization: string | null; onEnded: (end: RevylBuildEnd, job: string) => Promise<void> },
 ): Promise<Response> {
   const { args } = callParts(body);
-  const refused = await refusal();
-  if (refused) return refused;
   const place = await revylBuildWorkspace(env, userId, now);
   if (place instanceof Response) return place;
   const { workspace, app } = place;
@@ -299,7 +297,7 @@ export async function routeRevylRelease(
   if (key instanceof Response) return key;
   const value = releaseSecretValue(key);
   if (!value) return fail("appstore_key_invalid", "The App Store Connect key on this account can't be read as one. Connect it again with daex integrations connect appstore.", 409);
-  const claim = await claimBuild(env, workspace, null, now, onEnded);
+  const claim = await claimBuild(env, workspace, null, now, onEnded, timeoutSeconds);
   if (!claim) return buildRunning();
   await sweepReleaseSecrets(env, workspace);
   const secret = releaseSecretName(claim);
@@ -315,7 +313,7 @@ export async function routeRevylRelease(
     return fail("phone_unavailable", "The release couldn't start right now. Try again in a moment.", 502);
   }
   await env.DB.prepare("update cloud_phone_builds set secret_ref = ? where id = ?").bind(secretId, claim).run();
-  const started = await startOnRunner(env, workspace, claim, revylReleaseRecipe(app, input(secret)), build.sourceKey);
+  const started = await startOnRunner(env, workspace, claim, revylReleaseRecipe(app, input(secret)), build.sourceKey, { timeoutSeconds });
   const { answer } = started;
   if (started.refused) {
     // Nothing runs, so the key leaves at once with the claim. A delete that failed ends the claim instead, so the

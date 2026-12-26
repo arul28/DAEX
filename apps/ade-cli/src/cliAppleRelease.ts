@@ -2,7 +2,7 @@ import path from "node:path";
 import { BRAND } from "../../desktop/src/shared/brand";
 import type { AppleLocalReleaseResult } from "../../desktop/src/shared/types/iosSimulator";
 import { APPLE_LOCAL_RELEASE_NOT_MAC_MESSAGE } from "../../desktop/src/main/services/apple/appleLocalRelease";
-import { normalizeAppStoreConnectProjectKey } from "../../desktop/src/shared/appStoreConnect";
+import { appStoreConnectAllowsCloud, normalizeAppStoreConnectProjectKey } from "../../desktop/src/shared/appStoreConnect";
 import { parseStrictFlags } from "./cliStrictFlags";
 import { CLOUD_RELEASE_ARGS } from "../../account-directory/src/cloud/contract";
 import { CLOUD_BUILD_CONFIGURATION, CLOUD_XCODE_VERSION } from "../../desktop/src/shared/cloudPhone";
@@ -424,13 +424,16 @@ export function cloudReleaseTeamRefusal(status: unknown, projectKeys: readonly s
   if (!status || typeof status !== "object") {
     return `Couldn't read which App Store Connect team this project uses, so nothing was uploaded. Try again, or release on a Mac with --machine "<Mac>".`;
   }
-  const record = status as { connected?: unknown; offHere?: unknown; teams?: unknown; projectTeams?: unknown };
+  const record = status as { connected?: unknown; offHere?: unknown; storage?: unknown; where?: unknown; teams?: unknown; projectTeams?: unknown };
   // Unconfirmed is refused, never assumed fine: a status that can't be read
   // here (withheld, unreadable teams) says nothing about which key the cloud
   // would sign with.
   if (record.connected !== true && record.offHere !== true) {
     return `${BRAND.NAME} couldn't confirm your App Store Connect connection and teams on this computer, so nothing was uploaded. `
       + `Connect it (${BRAND.CLI} integrations connect appstore), or release on a Mac with --machine "<Mac>".`;
+  }
+  if (!appStoreConnectAllowsCloud(record)) {
+    return `Your App Store Connect key isn't available on ${BRAND.CLOUD_NAME}. Check Settings › Integrations › App Store Connect › Computers. Nothing was uploaded.`;
   }
   // No readable team list (App Store Connect off on this computer, or an older
   // status): the project's binding can't be checked, so the release can't go.

@@ -107,24 +107,12 @@ export async function routeRevylUnsignedIpa(
   userId: string,
   body: Record<string, unknown>,
   now: number,
-  { allowance, refusal, maxSeconds, onEnded }: {
-    allowance?: () => Promise<{ refusal: Response; maxSeconds?: undefined } | { refusal: null; maxSeconds: number }>;
-    refusal?: () => Promise<Response | null>;
-    maxSeconds?: () => Promise<number | undefined>;
+  { timeoutSeconds, onEnded }: {
+    timeoutSeconds: number;
     onEnded: (end: RevylBuildEnd, job: string) => Promise<void>;
   },
 ): Promise<Response> {
   const { args } = callParts(body);
-  let timeoutSeconds: number | undefined;
-  if (allowance) {
-    const decision = await allowance();
-    if (decision.refusal) return decision.refusal;
-    timeoutSeconds = decision.maxSeconds;
-  } else {
-    const refused = refusal ? await refusal() : null;
-    if (refused) return refused;
-    timeoutSeconds = maxSeconds ? await maxSeconds() : undefined;
-  }
   const place = await revylBuildWorkspace(env, userId, now);
   if (place instanceof Response) return place;
   const { workspace, app } = place;
@@ -144,7 +132,7 @@ export async function routeRevylUnsignedIpa(
   if (!claim) return buildRunning();
   const started = await startOnRunner(env, workspace, claim, revylUnsignedIpaRecipe(app, input), build.sourceKey, {
     clean: build.clean,
-    ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
+    timeoutSeconds,
   });
   if (started.refused) await unclaimBuild(env, claim);
   const { answer } = started;

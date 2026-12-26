@@ -13,7 +13,7 @@ import { logCloud, type CloudEnv } from "./store";
 
 /**
  * A build runs at most this long on Revyl's runners (they bill by the
- * second): it is also the most one build counts in the paid plan's Revyl
+ * second): it is also the most one build counts in the plan's Revyl
  * limit (`revylSpentMicros`), however long its claim stays open
  * (`CLOUD_PHONE_RUNNER_BUILD_MAX_SECONDS`, which the brain's wait follows).
  */
@@ -775,7 +775,7 @@ export async function revylBuildWorkspace(env: CloudEnv, userId: string, now: nu
 }
 
 /** Said when the account's one build is taken. */
-export const buildRunning = (): Response => fail("build_running", "A build is already running for your DAEX Cloud iPhone. Wait for it to finish, then try again.", 409);
+export const buildRunning = (): Response => fail("build_running", "A DAEX Cloud build is already running. Wait for it to finish, then try again.", 409);
 
 /**
  * `POST /cloud/phone/call` for a build action (`isRevylBuildAction`; a
@@ -785,8 +785,8 @@ export const buildRunning = (): Response => fail("build_running", "A build is al
  * or null: `phones.ts` holds it to what a phone start is held to, and to a
  * route whose first stop is Revyl. It holds every action that makes or reads
  * the account's builds by its own choice (`build.upload_url`, `build.start`,
- * `build.app_*`); a release's upload (`build.upload_url` with `release`) is
- * held to `mayRelease` instead, never to a phone's route. Following a build
+ * `build.app_*`). Uploads for install links and signed releases use
+ * `mayUploadDeviceBuild` independently of phone routing. Following a build
  * it started (`build.status`, `build.logs`) needs only the workspace.
  */
 export async function routeRevylBuild(
@@ -794,11 +794,10 @@ export async function routeRevylBuild(
   userId: string,
   body: Record<string, unknown>,
   now: number,
-  { phoneId, mayBuild, mayRelease, mayUnsignedIpa, onEnded }: {
+  { phoneId, mayBuild, mayUploadDeviceBuild, onEnded }: {
     phoneId: string | null;
     mayBuild: () => Promise<Response | null>;
-    mayRelease: () => Promise<Response | null>;
-    mayUnsignedIpa?: () => Promise<Response | null>;
+    mayUploadDeviceBuild: () => Promise<Response | null>;
     onEnded: (end: RevylBuildEnd, job: string) => Promise<void>;
   },
 ): Promise<Response> {
@@ -817,11 +816,9 @@ export async function routeRevylBuild(
     return json(answer.body ?? {}, answer.status);
   }
   if (action !== "build.upload_url" && action !== "build.start" && !APP_ACTIONS.has(action)) return fail("bad_request", `${action || "That"} isn't a cloud iPhone action.`, 400);
-  const refused = action === "build.upload_url" && args.release === true
-    ? await mayRelease()
-    : action === "build.upload_url" && args.unsigned_ipa === true && mayUnsignedIpa
-      ? await mayUnsignedIpa()
-      : await mayBuild();
+  const refused = action === "build.upload_url" && (args.release === true || args.unsigned_ipa === true)
+    ? await mayUploadDeviceBuild()
+    : await mayBuild();
   if (refused) return refused;
   const place = await revylBuildWorkspace(env, userId, now);
   if (place instanceof Response) return place;
