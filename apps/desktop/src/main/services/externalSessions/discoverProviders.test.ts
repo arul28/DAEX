@@ -11,7 +11,7 @@ import { discoverAntigravitySessions } from "./discoverAntigravity";
 import { discoverClaudeSessions } from "./discoverClaude";
 import { discoverCodexSessions } from "./discoverCodex";
 import { loadWholeExternalSessionHistory } from "./events";
-import { discoverDroidSessions, droidProjectSlugForCwd } from "./discoverDroid";
+import { discoverDroidSessions, droidProjectSlugForCwd, droidSessionAfterClears } from "./discoverDroid";
 import { discoverOpenCodeSessions } from "./discoverOpenCode";
 import { claudeProjectSlugForCwd, closeExternalSessionDb, openExternalSessionDb } from "./discoveryUtils";
 
@@ -494,6 +494,42 @@ describe("external session provider discovery", () => {
     });
     expect(rewound.events.flatMap(({ event }) => (event.type === "user_message" ? [event.text] : [])))
       .toEqual(["turn first", "turn live-0", "turn live-1", "turn live-2", "turn live-3", "turn live-4"]);
+  });
+
+  // Line 1 as Droid 1.42.0 writes it (`exec --fork`), with the null that its schema gives a `/clear`.
+  it("follows a Droid /clear to the newest session with a message, and stays where it is not sure", () => {
+    vi.stubEnv("FACTORY_HOME_OVERRIDE", path.join(root, "droid-clear-home"));
+    const cwd = path.join(root, "droid-clear-repo");
+    const dir = path.join(root, "droid-clear-home", ".factory", "sessions", droidProjectSlugForCwd(cwd));
+    const session = (id: string, start: Record<string, unknown>, at: string | null) => writeJsonl(path.join(dir, `${id}.jsonl`), [
+      { type: "session_start", id, title: id, version: 2, cwd, ...start },
+      ...(at ? [{ type: "message", timestamp: at, message: { role: "user", content: [{ type: "text", text: `Prompt ${id}` }] } }] : []),
+    ]);
+    const cleared = (parent: string) => ({ parent, forkedAtMessageId: null });
+    const after = (sessionId: string, options: { endedAtMs?: number; excluded?: string[] } = {}) => droidSessionAfterClears({
+      sessionId,
+      cwd,
+      endedAtMs: options.endedAtMs ?? null,
+      excludedIds: new Set(options.excluded ?? []),
+    });
+    try {
+      session("one", {}, "2026-12-01T10:00:00.000Z");
+      session("fork", { parent: "one", forkedAtMessageId: "message-1" }, "2026-12-01T10:30:00.000Z");
+      session("task", { ...cleared("one"), callingSessionId: "one" }, "2026-12-01T10:30:00.000Z");
+      expect(after("one"), "a fork the person made and a subagent are not a /clear").toBe("one");
+
+      session("two", cleared("one"), "2026-12-01T11:00:00.000Z");
+      session("three", cleared("two"), null);
+      expect(after("one"), "the newest is still empty").toBe("two");
+      session("three", cleared("two"), "2026-12-01T12:00:00.000Z");
+      expect(after("one")).toBe("three");
+      expect(after("one", { endedAtMs: Date.parse("2026-12-01T11:30:00.000Z") }), "cleared after this terminal ended").toBe("two");
+      expect(after("one", { excluded: ["three"] }), "another terminal's").toBe("two");
+      session("other-three", cleared("two"), "2026-12-01T12:00:00.000Z");
+      expect(after("one"), "two successors").toBe("two");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("scopes Droid session directories before the recent-session cut", async () => {

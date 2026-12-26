@@ -1,7 +1,8 @@
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   claimCliReopen,
   countCliCrashReopen,
@@ -12,6 +13,23 @@ import {
   takeCliSessionsToReopen,
 } from "./cliReopenAfterRestart";
 import { resolveAdeLayout } from "../../../shared/adeLayout";
+import { openFreshKvDb } from "../../../test/freshKvDb";
+import { createSessionService } from "../sessions/sessionService";
+import { cliHookConversationSummary } from "./cliTurnSignals";
+import { createPtyService } from "./ptyService";
+
+// The CLIs' own copies and logins are this machine's; the launch line is not.
+vi.mock("./pinnedProviderCli", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./pinnedProviderCli")>()),
+  pinnedProviderCliState: (provider: string) => ({
+    kind: "ready",
+    cli: { provider, command: path.resolve(`/ade-test/${provider}`), leadingArgs: [], env: {} },
+  }),
+}));
+vi.mock("./cliSignInGate", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./cliSignInGate")>()),
+  readCliLaunchSignIn: async () => "unknown",
+}));
 
 const DAY_MS = 24 * 60 * 60_000;
 const HOUR_MS = 60 * 60_000;
@@ -155,5 +173,104 @@ describe("CLI reopen after restart", () => {
     // Forgetting the project drops its claims with its lists.
     forgetCliSessionsToReopen(root);
     expect(claimCliReopen(root, owner)).toBe(true);
+  });
+});
+
+const quietLogger = { debug() {}, info() {}, warn() {}, error() {} };
+const conversationCleanups: Array<() => void> = [];
+afterEach(() => {
+  while (conversationCleanups.length) conversationCleanups.pop()!();
+  vi.unstubAllEnvs();
+});
+
+// Losing this loses the person's conversation: after `/clear` (Codex: `/new`)
+// a terminal that kept its first id reopened the one they had left. Payloads
+// as Claude Code 2.1.358 and Codex 0.180.0 sent them.
+describe("a Claude or Codex terminal after /clear", () => {
+  it.each(["claude", "codex"] as const)("reopens the %s conversation the person was last in", async (provider) => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ade-pty-conversation-")));
+    conversationCleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+    for (const key of ["HOME", "USERPROFILE", "ADE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"]) vi.stubEnv(key, path.join(root, "home"));
+    const db = await openFreshKvDb(path.join(root, "ade.db"), quietLogger as never);
+    conversationCleanups.push(() => db.close());
+    const now = new Date().toISOString();
+    db.run(
+      "insert into projects(id, root_path, display_name, default_base_ref, created_at, last_opened_at) values ('project-1', ?, 'P', 'main', ?, ?)",
+      [root, now, now],
+    );
+    db.run(
+      `insert into lanes(id, project_id, name, lane_type, base_ref, branch_ref, worktree_path, is_edit_protected, status, created_at)
+       values ('lane-1', 'project-1', 'Lane', 'worktree', 'main', 'lane', ?, 0, 'active', ?)`,
+      [root, now],
+    );
+    const sessionService = createSessionService({ db });
+    const lane = { id: "lane-1", name: "Lane", worktreePath: root, laneType: "worktree", baseBranch: "main", branch: "lane" };
+    const spawn = vi.fn((_file: string, _args: string[] | string, _options: { env?: NodeJS.ProcessEnv }) => {
+      const events = new EventEmitter();
+      const on = (name: string) => (listener: (value: unknown) => void) => {
+        events.on(name, listener);
+        return { dispose: () => { events.off(name, listener); } };
+      };
+      return {
+        pid: undefined, cols: 80, rows: 24, process: provider, handleFlowControl: false,
+        onData: on("data"), onExit: on("exit"),
+        write() {}, resize() {}, clear() {}, pause() {}, resume() {},
+        kill: () => { events.emit("exit", { exitCode: 0 }); },
+      };
+    });
+    const service = createPtyService({
+      projectRoot: root,
+      transcriptsDir: path.join(root, "transcripts"),
+      laneService: { get: () => lane, getLaneBaseAndBranch: () => lane, list: async () => [lane] } as never,
+      sessionService,
+      logger: quietLogger as never,
+      broadcastData: () => {},
+      broadcastExit: () => {},
+      runtimeSocketPath: path.join(root, "runtime.sock"),
+      getAdeCliAgentEnv: (env) => ({ ...env, ADE_CLI_PATH: path.resolve("/ade-test/ade") }),
+      loadPty: () => ({ spawn }) as never,
+    });
+    const { ptyId, sessionId } = await service.create({
+      laneId: "lane-1", title: "CLI", cols: 80, rows: 24, toolType: provider,
+      runtimeCliLaunch: { provider, permissionMode: "default" },
+    });
+    const token = spawn.mock.calls.at(-1)?.[2].env?.ADE_CLI_TURN_HOOK_TOKEN ?? "";
+
+    /** The hook the CLI runs for a prompt sent `atMs` in this session. */
+    const hook = (session_id: string, atMs: number, other: { agent_id?: string; background?: true; side?: true } = {}) => {
+      const hex = atMs.toString(16).padStart(12, "0");
+      const payload = {
+        hook_event_name: provider === "claude" ? "UserPromptSubmit" : "Stop",
+        session_id,
+        ...(provider === "codex" ? { turn_id: `${hex.slice(0, 8)}-${hex.slice(8)}-7000-8000-000000000000` } : {}),
+        ...(other.agent_id ? { agent_id: other.agent_id } : {}),
+      };
+      const conversation = cliHookConversationSummary({
+        provider,
+        payload,
+        env: other.background ? { CLAUDE_JOB_DIR: "/tmp/job" } : {},
+        hookStartedAtMs: atMs,
+        readCodexSessionMeta: () => ({ type: "session_meta", payload: { thread_source: other.side ? "tui_side_chat" : "user" } }),
+      });
+      expect(service.reportCliTurnHookEvent({ sessionId, provider, token, payload: { ...payload, ...conversation } })).toBe(true);
+    };
+    const [first, second, stranger] = ["1", "2", "3"].map((n) => `${n.repeat(8)}-aaaa-4aaa-8aaa-aaaaaaaaaaaa`) as [string, string, string];
+    const start = Date.now();
+    hook(first, start);
+    hook(second, start + 2_000);
+    // A turn of the old conversation that reports late, a subagent, and a
+    // session beside this one (Claude's agents view, Codex's /side).
+    hook(first, start + 1_000);
+    hook(stranger, start + 3_000, { agent_id: "agent-1" });
+    hook(stranger, start + 3_000, provider === "claude" ? { background: true } : { side: true });
+    expect(sessionService.get(sessionId)?.resumeMetadata?.targetId).toBe(second);
+
+    service.dispose({ ptyId, sessionId });
+    await service.resumeSession({ sessionId });
+    const reopened = JSON.stringify(spawn.mock.calls.at(-1)?.slice(0, 2));
+    expect(spawn).toHaveBeenCalledTimes(2);
+    expect(reopened).toContain(second);
+    expect(reopened).not.toContain(first);
+    service.disposeAll();
   });
 });

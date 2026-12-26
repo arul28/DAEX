@@ -468,6 +468,22 @@ captured: a wrong resume is worse than none.
 **Cursor, Pi and Muse** resume only by a captured id; "most recent" can be
 another terminal's.
 
+**After `/clear`.** The CLI goes on under a new session id (Codex: `/new` too;
+an in-app `/resume` or fork the same), and the stored id follows it, so a
+restart reopens the conversation the person was last in.
+
+- **Claude and Codex** (`pty/turnSignals/cliConversation.ts`): from the hooks
+  DAEX already adds, once the new conversation holds a message: Claude's
+  `UserPromptSubmit`, Codex's `Stop`. So a Codex terminal moves when the first
+  turn after `/new` ends. Never followed: a report with an `agent_id` (a
+  subagent; its `session_id` is the parent's), a Claude background session
+  (`CLAUDE_JOB_DIR`), a Codex side chat (`thread_source` in its rollout), and a
+  report older than the last one taken.
+- **Droid** (`droidSessionAfterClears`): no hook, so its session files are read
+  when the terminal ends or resumes. A `/clear` fork names its `parent` and has
+  `forkedAtMessageId: null`. Any doubt keeps the stored id.
+- The other CLIs keep the id they started with.
+
 **Handle ownership.** `inspectLiveProviderSessions` finds which process holds
 each session file. The holder is usually a PTY descendant, so handles carry
 `trackedRootPid` and `handleIsOwnedByTrackedPty` decides; never compare

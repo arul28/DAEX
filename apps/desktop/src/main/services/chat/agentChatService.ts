@@ -69983,9 +69983,13 @@ export function createAgentChatService(args: {
     },
     configHome: trackedCliConfigHome,
     readMark: (key) => {
-      const stored = db?.getJson<{ at?: string; offset?: number }>(key);
+      const stored = db?.getJson<{ at?: string; offset?: number; targetId?: string }>(key);
       return stored
-        ? { at: stored.at ?? null, offset: typeof stored.offset === "number" ? stored.offset : null }
+        ? {
+          at: stored.at ?? null,
+          offset: typeof stored.offset === "number" ? stored.offset : null,
+          targetId: stored.targetId ?? null,
+        }
         : null;
     },
     writeMark: (key, mark) => db?.setJson(key, mark),

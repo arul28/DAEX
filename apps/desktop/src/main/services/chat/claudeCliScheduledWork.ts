@@ -270,9 +270,9 @@ export function createClaudeCliScheduleMirror(deps: {
   laneWorktreePath: (laneId: string) => string | null;
   /** The account config home the CLI runs under, where its JSONL lives. */
   configHome: (row: TerminalSessionSummary) => string | null;
-  /** Where the last mirror stopped: the newest record time it took, and the file offset it read to. */
-  readMark: (key: string) => { at: string | null; offset: number | null } | null;
-  writeMark: (key: string, mark: { at: string | null; offset: number | null }) => void;
+  /** Where the last mirror stopped: the newest record time it took, and the offset it read to in which conversation's file. */
+  readMark: (key: string) => { at: string | null; offset: number | null; targetId: string | null } | null;
+  writeMark: (key: string, mark: { at: string | null; offset: number | null; targetId: string | null }) => void;
   buildUpsert: (input: {
     id: string;
     sessionId: string;
@@ -314,18 +314,21 @@ export function createClaudeCliScheduleMirror(deps: {
     const saved = deps.readMark(markKey);
     // Read on from where the last mirror stopped, so a long turn's output
     // cannot push a scheduling call out of a fixed-size tail.
+    // `/clear` moves the CLI to another file, where the old offset means nothing.
+    const targetId = row.resumeMetadata?.targetId ?? null;
+    const savedOffset = saved?.targetId === targetId ? saved?.offset ?? null : null;
     const { lines, endOffset } = await readClaudeCliSessionTail({
-      targetId: row.resumeMetadata?.targetId ?? null,
+      targetId,
       cwd,
       configDir: deps.configHome(row),
-      fromOffset: saved?.offset ?? null,
+      fromOffset: savedOffset,
     });
     const mark = saved?.at ?? null;
     // A call still waiting on its result keeps the position here, so the
     // next read sees the call and its result together (`mark` dedups the rest).
-    const nextOffset = hasPendingClaudeCliScheduleCall(lines) ? saved?.offset ?? null : endOffset;
+    const nextOffset = hasPendingClaudeCliScheduleCall(lines) ? savedOffset : endOffset;
     const keepOffset = () => {
-      if (nextOffset != null && nextOffset !== saved?.offset) deps.writeMark(markKey, { at: mark, offset: nextOffset });
+      if (nextOffset != null && nextOffset !== savedOffset) deps.writeMark(markKey, { at: mark, offset: nextOffset, targetId });
     };
     if (!lines.length) {
       keepOffset();
@@ -388,7 +391,7 @@ export function createClaudeCliScheduleMirror(deps: {
           .map((schedule) => scheduler.cancel(schedule.id)));
       }
     }
-    deps.writeMark(markKey, { at: newestAt || mark, offset: nextOffset ?? saved?.offset ?? null });
+    deps.writeMark(markKey, { at: newestAt || mark, offset: nextOffset ?? savedOffset, targetId });
     deps.logger.info("agent_chat.claude_cli_scheduled_work_mirrored", { sessionId, events: events.length });
   };
 
