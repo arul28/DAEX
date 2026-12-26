@@ -321,7 +321,9 @@ export function savedChatSession(row: CloudSavedChatRow, computerGone = false, c
     // row reads Stopped (the stopped phase), as that turn reads in the chat,
     // not Done.
     status: stopped ? "disposed" : "completed",
-    startedAt: activity,
+    // Its own start, so it keeps its place in the list; an older computer didn't save it.
+    startedAt: row.startedAt ?? activity,
+    ...(row.statusNote ? { statusNote: row.statusNote } : {}),
     endedAt: activity,
     exitCode: null,
     transcriptPath: "",
@@ -346,6 +348,7 @@ export function savedChatSession(row: CloudSavedChatRow, computerGone = false, c
     // A chat another chat started nests under it in Work, as it does live.
     ...(row.parentChatId && row.parentChatId !== row.chatId ? { orchestrationParentSessionId: row.parentChatId } : {}),
     ...(row.spawnKind === "subagent" || row.spawnKind === "peer" ? { spawnKind: row.spawnKind } : {}),
+    ...(row.spawnKind === "peer" && row.reportingTakenOver !== undefined ? { reportingTakenOver: row.reportingTakenOver } : {}),
   };
 }
 
@@ -364,7 +367,8 @@ export function savedChatLane(row: CloudSavedChatRow): LaneSummary {
     color: cloudLaneColorOf(row.laneColor),
     icon: null,
     tags: [],
-    createdAt: row.lastActivityAt ?? new Date(row.updatedAt).toISOString(),
+    // No copy says when its lane was made: a chat's start is the closest, and it does not move.
+    createdAt: row.startedAt ?? row.lastActivityAt ?? new Date(row.updatedAt).toISOString(),
   };
 }
 

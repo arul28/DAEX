@@ -24,11 +24,14 @@ import { isBackgroundShellCommand } from "../../../shared/chatSubagents";
 import { paneRowChildSessionId, resolveSubagentDisplayStatus, selfHealSubagentSnapshots } from "./chatPaneSelfHeal";
 import { useChatMachineLanes, useChatRuntimeScope } from "./ChatRuntimeScope";
 import {
+  childIndexOfSessions,
+  crewOf,
   resolveEffectiveLead,
   useActiveTabBoundMachineSlice,
   useOptimisticLeadVersion,
   type LeadCrossMachineSlice,
 } from "../leads/leadApi";
+import { useLaunchingLeadSlices } from "../leads/leadLaunches";
 
 /**
  * What the actions pane reads about a chat's child chats from the sessions of
@@ -173,6 +176,24 @@ export function buildChatChildRoster(
     machineId: slice?.machineId ?? null,
     machineName: slice?.machineName ?? null,
   });
+  const localBindingKey = options?.localBinding?.key ?? null;
+  // Never the Lead's own machine again: a pulled-up same-lane child would be
+  // misclassified as cross-machine.
+  const otherSlices = Object.values((options?.isLead && options.crossMachineSlices) || {}).filter((slice) =>
+    !(localBindingKey && slice.binding?.key === localBindingKey)
+    && !slice.sessions.some((session) => session.id === id || savedTerminalAddress(session.id)?.sessionId === id));
+  // A Lead lists its whole crew, at any depth; any other chat what reports straight to it.
+  const crewIds = options?.isLead
+    ? new Set(crewOf(id, [
+        childIndexOfSessions(safeSessions),
+        ...otherSlices.map((slice) => childIndexOfSessions(slice.sessions)),
+      ]).map((session) => session.id))
+    : null;
+  const listsChild = (session: TerminalSessionSummary): boolean => (crewIds
+    ? crewIds.has(session.id)
+    : !session.archivedAt
+      && session.spawnKind === "subagent"
+      && unwrapParentSessionId(session.orchestrationParentSessionId) === id);
   const filedRaw = filedSubagentsOf(safeSessions, id, nowMs);
   const filed: ChildChat[] = [];
   const managed: ChildChat[] = [];
@@ -193,10 +214,8 @@ export function buildChatChildRoster(
   // `filedSubagentsOf` so a Lead never vanishes transiently mid-demotion.
   if (parentLaneId) {
     const reporting = safeSessions.filter((session) => session.id !== id
-      && !session.archivedAt
-      && session.spawnKind === "subagent"
-      && unwrapParentSessionId(session.orchestrationParentSessionId) === id
-      && (inOtherLane(session, null) || isLeadSession(session))
+      && listsChild(session)
+      && (crewIds != null || inOtherLane(session, null) || isLeadSession(session))
       && !byId.has(session.id));
     for (const session of reporting.sort(compareStartedAt)) {
       const child = toChild(session);
@@ -210,15 +229,8 @@ export function buildChatChildRoster(
   }
   // For DAEX Leads, also scan `crossMachineLanesByMachineId` (store read only,
   // zero polling) so cross-machine and DAEX Cloud managed lanes appear right
-  // inside Chat Actions -> Managing. Never re-scan the Lead's own machine
-  // slice or sessions already present locally, or a pulled-up same-lane child
-  // would be misclassified as cross-machine.
-  const localBindingKey = options?.localBinding?.key ?? null;
-  const isOwnSlice = (slice: LeadCrossMachineSlice): boolean => {
-    if (localBindingKey && slice.binding?.key && slice.binding.key === localBindingKey) return true;
-    return slice.sessions.some((session) => session.id === id || savedTerminalAddress(session.id)?.sessionId === id);
-  };
-  if (hasCrossMachine && options?.crossMachineSlices) {
+  // inside Chat Actions -> Managing.
+  if (otherSlices.length > 0) {
     const localSessionIds = new Set<string>();
     for (const session of safeSessions) {
       localSessionIds.add(session.id);
@@ -226,16 +238,13 @@ export function buildChatChildRoster(
       if (rawId) localSessionIds.add(rawId);
     }
     const crossMatches: ChildChat[] = [];
-    for (const slice of Object.values(options.crossMachineSlices)) {
-      if (isOwnSlice(slice)) continue;
+    for (const slice of otherSlices) {
       const sliceLaneById = new Map<string, LaneSummary>();
       for (const lane of slice.lanes) sliceLaneById.set(lane.id, lane);
       for (const session of slice.sessions) {
-        if (session.id === id || session.archivedAt || byId.has(session.id) || localSessionIds.has(session.id)) continue;
+        if (!listsChild(session) || byId.has(session.id) || localSessionIds.has(session.id)) continue;
         const rawId = savedTerminalAddress(session.id)?.sessionId;
         if (rawId && (byId.has(rawId) || localSessionIds.has(rawId))) continue;
-        if (session.spawnKind !== "subagent") continue;
-        if (unwrapParentSessionId(session.orchestrationParentSessionId) !== id) continue;
         const child = toChild(session, slice, sliceLaneById);
         byId.set(session.id, child);
         if (rawId && !byId.has(rawId)) byId.set(rawId, child);
@@ -268,10 +277,9 @@ export function buildChatChildRoster(
       if (!byId.has(namedId)) byId.set(namedId, child);
       if (!byId.has(session.id)) byId.set(session.id, child);
     }
-    if (missingNamedIds.length > 0 && options?.isLead && options.crossMachineSlices) {
+    if (missingNamedIds.length > 0 && otherSlices.length > 0) {
       const missingSet = new Set(missingNamedIds);
-      for (const slice of Object.values(options.crossMachineSlices)) {
-        if (isOwnSlice(slice)) continue;
+      for (const slice of otherSlices) {
         let sliceLaneById: Map<string, LaneSummary> | null = null;
         for (const session of slice.sessions) {
           const rawId = savedTerminalAddress(session.id)?.sessionId;
@@ -402,18 +410,21 @@ export function useChatChildRoster(
   // active tab's bound machine as a foreign slice so children running there
   // stay visible in Managing.
   const boundSlice = useActiveTabBoundMachineSlice(parentIsLead && !scope.isActiveBinding);
+  // Lanes it started that are still in setup: listed by no machine yet.
+  const launchingSlices = useLaunchingLeadSlices(parentIsLead ? trimmedParentId : null, true);
   const effectiveCrossMachineSlices = useMemo<Readonly<Record<string, LeadCrossMachineSlice>> | null>(() => {
     if (!parentIsLead) return null;
-    if (!boundSlice) return crossMachineSlices;
-    const boundKey = boundSlice.binding?.key ?? null;
-    if (boundKey && crossMachineSlices && Object.values(crossMachineSlices).some((slice) => slice.binding?.key === boundKey)) {
-      return crossMachineSlices;
-    }
+    const boundKey = boundSlice?.binding?.key ?? null;
+    const addsBound = boundSlice != null
+      && !(boundKey && crossMachineSlices && Object.values(crossMachineSlices).some((slice) => slice.binding?.key === boundKey));
+    if (!addsBound && Object.keys(launchingSlices).length === 0) return crossMachineSlices;
     return {
       ...(crossMachineSlices ?? {}),
-      [`__bound__:${boundSlice.machineId}`]: boundSlice,
+      ...(addsBound ? { [`__bound__:${boundSlice.machineId}`]: boundSlice } : {}),
+      // Last: a machine that lists the chat wins over its stand-in.
+      ...launchingSlices,
     };
-  }, [boundSlice, crossMachineSlices, parentIsLead]);
+  }, [boundSlice, crossMachineSlices, launchingSlices, parentIsLead]);
 
   useEffect(() => {
     if (!laneFetchKey || !resolvedLaneId || !targetPin) {
@@ -525,8 +536,13 @@ export function useChatChildRoster(
     });
     const rows = missing.length === 0 ? remappedSnapshots : [...remappedSnapshots, ...missing.map(filedSubagentRow)];
     // Only children that report back are this chat's subagents. A chat that
-    // does not report back is a normal chat, listed in Work, not here.
-    const reporting = rows.filter((row) => !childDoesNotReport(row, roster.byId));
+    // does not report back is a normal chat, listed in Work, not here, unless
+    // it belongs to this Lead's crew.
+    const listed = new Set([...roster.filed, ...roster.managed]);
+    const reporting = rows.filter((row) => {
+      const child = roster.byId.get(paneRowChildSessionId(row) ?? "");
+      return (child != null && listed.has(child)) || !childDoesNotReport(row, roster.byId);
+    });
     const remapped = remappedSnapshots.some((row, index) => row !== snapshots[index]);
     return !remapped && reporting.length === snapshots.length && missing.length === 0 ? snapshots : reporting;
   }, [namedChildIds, roster, snapshots]);

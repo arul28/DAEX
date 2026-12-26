@@ -9,7 +9,7 @@ import {
 import { machineIdForBinding } from "../../../shared/machineIdentity";
 import { isSessionSnoozed } from "../../../shared/sessionCanonicalState";
 import { scheduledWakeState } from "../../../shared/sessionStatusPresentation";
-import { subagentKeepsParentBusy, unwrapParentSessionId } from "../../../shared/sessionSpawnNesting";
+import { staysWithSpawner, subagentKeepsParentBusy, unwrapParentSessionId } from "../../../shared/sessionSpawnNesting";
 import type {
   LaneSummary,
   OpenProjectBinding,
@@ -30,6 +30,7 @@ import {
   projectStateKeyForBinding,
   useAppStore,
 } from "../../state/appStore";
+import { savedTerminalAddress } from "../../state/cloudSavedTerminals";
 import { showToast } from "../app/toast/toastStore";
 
 export type LeadCrossMachineSlice = {
@@ -354,14 +355,14 @@ export async function generateSessionLeadAvatar(
 
 /* ── How a Lead and its crew are doing ── */
 
-/** Every chat's managed children, by the chat they report to. Read once per list, not once per Lead. */
-export function managedChildrenByParent(
-  sessions: Iterable<TerminalSessionSummary>,
-): ReadonlyMap<string, readonly TerminalSessionSummary[]> {
+type ChildIndex = ReadonlyMap<string, readonly TerminalSessionSummary[]>;
+
+/** Every listed session still with the chat that started it, by that chat. Read once per list, not once per Lead. */
+export function managedChildrenByParent(sessions: Iterable<TerminalSessionSummary>): ChildIndex {
   const byParent = new Map<string, TerminalSessionSummary[]>();
   const seen = new Set<string>();
   for (const session of sessions) {
-    if (session.spawnKind !== "subagent" || session.archivedAt || seen.has(session.id)) continue;
+    if (!staysWithSpawner(session) || session.archivedAt || seen.has(session.id)) continue;
     const parentId = unwrapParentSessionId(session.orchestrationParentSessionId);
     if (!parentId || parentId === session.id) continue;
     seen.add(session.id);
@@ -372,13 +373,37 @@ export function managedChildrenByParent(
   return byParent;
 }
 
+/**
+ * Everything a Lead runs, across every list given: its threads, and what they
+ * started in turn, at any depth. The same crew Work files under it
+ * (`crewLeadIdOf`): a Lead in it keeps its own, and a list earlier in `indexes`
+ * wins when two name the same session. A chat that is no Lead (`isLead: false`)
+ * has only the subagents that report straight to it.
+ */
+export function crewOf(leadId: string | null | undefined, indexes: readonly ChildIndex[], isLead = true): readonly TerminalSessionSummary[] {
+  if (!leadId) return NO_CHILDREN;
+  const crew: TerminalSessionSummary[] = [];
+  const seen = new Set<string>([leadId]);
+  const parents = [leadId];
+  for (let next = 0; next < parents.length; next += 1) {
+    for (const index of indexes) {
+      for (const child of index.get(parents[next]!) ?? NO_CHILDREN) {
+        // A sleeping CLI is listed by its saved copy's id; what it started names its own.
+        const rawId = savedTerminalAddress(child.id)?.sessionId ?? child.id;
+        if (seen.has(child.id) || seen.has(rawId) || (!isLead && child.spawnKind !== "subagent")) continue;
+        seen.add(child.id).add(rawId);
+        crew.push(child);
+        if (isLead && !isEffectiveLeadSession(child)) parents.push(rawId);
+      }
+    }
+  }
+  return crew.length > 0 ? crew : NO_CHILDREN;
+}
+
 const NO_CHILDREN: readonly TerminalSessionSummary[] = [];
 const NO_LANES: readonly LaneSummary[] = [];
-const childrenBySessions = new WeakMap<
-  readonly TerminalSessionSummary[],
-  ReadonlyMap<string, readonly TerminalSessionSummary[]>
->();
-const childrenBySlices = new WeakMap<object, ReadonlyMap<string, readonly TerminalSessionSummary[]>>();
+const childrenBySessions = new WeakMap<readonly TerminalSessionSummary[], ChildIndex>();
+const childrenBySlices = new WeakMap<object, ChildIndex>();
 
 /**
  * The active tab's effective project binding and state key (`null` when `enabled` is false).
@@ -450,32 +475,21 @@ export function useActiveTabBoundMachineSlice(enabled: boolean): LeadCrossMachin
   }, [binding, enabled, lanes, machineName, sessions]);
 }
 
-/** A chat's managed children inside one session list, WeakMap-cached per list reference. */
-export function managedChildrenInSessions(
-  sessions: readonly TerminalSessionSummary[] | null | undefined,
-  parentSessionId: string | null | undefined,
-): readonly TerminalSessionSummary[] {
-  if (!parentSessionId || !sessions?.length) return NO_CHILDREN;
+const NO_INDEX: ChildIndex = new Map();
+
+/** {@link managedChildrenByParent} of one session list, cached per list reference. */
+export function childIndexOfSessions(sessions: readonly TerminalSessionSummary[] | null | undefined): ChildIndex {
+  if (!sessions?.length) return NO_INDEX;
   let index = childrenBySessions.get(sessions);
-  if (!index) {
-    index = managedChildrenByParent(sessions);
-    childrenBySessions.set(sessions, index);
-  }
-  return index.get(parentSessionId) ?? NO_CHILDREN;
+  if (!index) childrenBySessions.set(sessions, index = managedChildrenByParent(sessions));
+  return index;
 }
 
-/** A chat's managed children on other machines. Every open chat asks, so each store update is indexed once. */
-export function managedChildrenOnOtherMachines(
-  slices: Readonly<Record<string, Pick<LeadCrossMachineSlice, "sessions">>>,
-  parentSessionId: string | null | undefined,
-): readonly TerminalSessionSummary[] {
-  if (!parentSessionId) return NO_CHILDREN;
+/** The same over the other machines' lists. Every open chat asks, so each store update is indexed once. */
+export function childIndexOfMachines(slices: Readonly<Record<string, Pick<LeadCrossMachineSlice, "sessions">>>): ChildIndex {
   let index = childrenBySlices.get(slices);
-  if (!index) {
-    index = managedChildrenByParent(Object.values(slices).flatMap((slice) => slice.sessions));
-    childrenBySlices.set(slices, index);
-  }
-  return index.get(parentSessionId) ?? NO_CHILDREN;
+  if (!index) childrenBySlices.set(slices, index = managedChildrenByParent(Object.values(slices).flatMap((slice) => slice.sessions)));
+  return index;
 }
 
 export type LeadCrewSummary = {

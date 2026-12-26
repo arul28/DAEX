@@ -57,6 +57,9 @@ export type CloudChatRestoreDeps = {
     workGroup?: SessionWorkGroup | null;
     /** The Lead role its saved copy has; null or undefined: none that is known. */
     lead?: SessionLeadConfig | null;
+    /** When the chat first started, and its status note: it keeps its place and its line in the lists. */
+    startedAt?: string | null;
+    statusNote?: string | null;
     /** The chat it was started by, and whether it reports there. */
     parentChatId?: string | null;
     spawnKind?: string | null;
@@ -413,6 +416,8 @@ async function restoreSaved(deps: CloudChatRestoreDeps, args: CloudChatRestoreAr
       title: saved.chat.title ?? null,
       workGroup: saved.chat.workGroup,
       lead: saved.chat.lead,
+      startedAt: saved.chat.startedAt,
+      statusNote: saved.chat.statusNote,
       parentChatId: saved.chat.parentChatId,
       spawnKind: saved.chat.spawnKind,
       envelopes,

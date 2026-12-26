@@ -13,6 +13,7 @@ import type {
 } from "../../shared/types";
 import { chatLaunchErrorMessage, chatLaunchStatusLine, createChatLaunchSnapshot, isChatLaunchPending, isChatLaunchSucceeded, mergeChatLaunchSnapshot } from "../../shared/chatLaunch";
 import type { SessionWorkGroup } from "../../shared/workGroups";
+import { unwrapParentSessionId } from "../../shared/sessionSpawnNesting";
 import { summarizeBackgroundSetup } from "../../shared/laneSetupBackground";
 import type { DraftLaunchSnapshot, NewDraftRequestMark } from "../lib/draftLaunchJobs";
 import type { WorkPtyLaunchArgs } from "../components/terminals/cliLaunch";
@@ -1496,6 +1497,9 @@ function rowSignature(source: ChatLaunchRowSource): string {
     s.modelId ?? "",
     wg ? `${wg.id}\u0002${wg.name}\u0002${wg.icon ?? ""}\u0002${wg.color ?? ""}` : "",
     source.pendingWorkGroup ? "pending-wg" : "",
+    s.orchestrationParentSessionId ?? "",
+    s.spawnKind ?? "",
+    s.orchestrationParentSessionId && (s.cloud?.signIn || s.cloud?.approvalUrl) ? "asks" : "",
     s.startedAt,
     // What decides whether the roster lists a stand-in row (`shouldListChatLaunchRow`,
     // `chatLaunchAwaitsHostRow`) and its failed vs running status.
@@ -1510,6 +1514,8 @@ function rowSignature(source: ChatLaunchRowSource): string {
   ].join("\u0001");
 }
 
+const NO_ROW_SOURCES: ChatLaunchRowSource[] = [];
+
 function sameRowSources(a: ChatLaunchRowSource[], b: ChatLaunchRowSource[]): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i += 1) {
@@ -1521,6 +1527,23 @@ function sameRowSources(a: ChatLaunchRowSource[], b: ChatLaunchRowSource[]): boo
 /** Launches as the Work roster needs them: identity, lane, title — not stage ticks. */
 export function useChatLaunchRowSources(): ChatLaunchRowSource[] {
   return useChatLaunchSelector((state) => chatLaunchRowSourcesNow(state), sameRowSources);
+}
+
+/**
+ * Launches a chat may show as its own threads in setup, as
+ * {@link useChatLaunchRowSources} gives them: the ones that report to it, or
+ * for a Lead every one an agent started (`crewOf` picks its crew from them).
+ */
+export function useManagedChatLaunchSources(sessionId: string | null | undefined, isLead: boolean): ChatLaunchRowSource[] {
+  return useChatLaunchSelector((state) => {
+    const mayShow = ({ snapshot }: { snapshot: ChatLaunchSnapshot }) => {
+      const parentId = unwrapParentSessionId(snapshot.orchestrationParentSessionId);
+      return isLead ? parentId != null : parentId === sessionId && snapshot.spawnKind === "subagent";
+    };
+    // Every open chat asks: most have no such launch, and build no rows.
+    if (!sessionId || !Object.values(state.entries).some(mayShow)) return NO_ROW_SOURCES;
+    return chatLaunchRowSourcesNow(state).filter(mayShow);
+  }, sameRowSources);
 }
 
 function samePaneSnapshot(a: ChatLaunchSnapshot | null, b: ChatLaunchSnapshot | null): boolean {

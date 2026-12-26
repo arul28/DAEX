@@ -466,8 +466,13 @@ export function adoptBrainLaunchSnapshot(
   const contextAttachments = next.prompt.contextAttachments ?? local.prompt.contextAttachments;
   // An older ADE on the computer has no workGroup on its launch snapshot: keep this launch's.
   const workGroup = next.workGroup !== undefined ? next.workGroup : local.workGroup;
+  // Nor whose chat this is. The parent goes with its kind, so both come from one side.
+  const lineage = next.orchestrationParentSessionId !== undefined ? next : local;
   return {
     ...next,
+    ...(lineage.orchestrationParentSessionId !== undefined
+      ? { orchestrationParentSessionId: lineage.orchestrationParentSessionId, spawnKind: lineage.spawnKind ?? null }
+      : {}),
     prompt: { ...next.prompt, ...(contextAttachments?.length ? { contextAttachments } : {}) },
     ...(workGroup !== undefined ? { workGroup } : {}),
     // An older ADE on the computer has no picked settings to show: keep this launch's.
