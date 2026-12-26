@@ -347,7 +347,9 @@ function ApproveSubject({ request, card }: { request: PendingInputRequest; card:
   const summary = card.body.kind === "approve" ? card.body.summary : null;
   const words = request.description ?? request.questions[0]?.question ?? null;
   // The asker's own title, or an MCP server's words, stand over the request's.
-  const rawProse = card.detail && words && !words.includes(card.detail) && !card.detail.includes(words) ? `${card.detail}\n${words}` : card.detail ?? words;
+  const rawProse = card.detail && words && !card.detail.includes(words)
+    ? words.includes(card.detail) ? words : `${card.detail}\n${words}`
+    : card.detail ?? words;
   const prose = approvalDescriptionText(rawProse);
   const showProse = Boolean(prose && prose.trim() !== card.headline.trim());
   // The request's own arguments first: they keep every character as sent

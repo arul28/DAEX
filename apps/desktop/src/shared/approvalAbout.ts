@@ -8,7 +8,9 @@
  *
  * It is only shown. Nothing is allowed, denied or remembered from it.
  */
+import { cutTextAtCodePoint } from "./codePointText";
 import { mcpCatalogueEntry } from "./mcpCatalogue";
+import { redactCommandLine } from "./secretRedaction";
 
 /** The drawing: a terminal, a page over a bin, a page and a pencil, a page, a folder, a browser, an app, a screen, or who asks. */
 export const APPROVAL_ABOUT_KINDS = ["command", "delete", "edit", "read", "folder", "web", "app", "screen", "agent"] as const;
@@ -29,7 +31,8 @@ export type ApprovalSubject = {
 
 type Known = { kind: ApprovalAboutKind; wants: string | ((files: number) => string) };
 
-const files = (verb: string) => (count: number): string => (count > 1 ? `wants to ${verb} ${count} files` : `wants to ${verb} a file`);
+/** Zero: the request does not say how many. */
+const files = (verb: string) => (count: number): string => `wants to ${verb} ${count === 1 ? "a file" : count ? `${count} files` : "files"}`;
 const COMMAND: Known = { kind: "command", wants: "wants to run a command" };
 const DELETE: Known = { kind: "delete", wants: files("delete") };
 const EDIT: Known = { kind: "edit", wants: files("change") };
@@ -72,14 +75,104 @@ function mcpTool(name: string | null): { server: string | null; tool: string } |
   return alone ? { server: null, tool: alone[1]! } : null;
 }
 
-/** A command as its parts run: what a shell gets with `-c` is opened; any other quoted words, and the text of a `<<EOF`, are left out. */
-function commandParts(command: string): string[] {
-  const open: string[] = [];
-  const bare = command.replace(/<<-?\s*(["']?)(\w+)\1[\s\S]*?\n[ \t]*\2(?=\s|$)/g, "").replace(/"((?:[^"\\]|\\.)*)"|'([^']*)'/g, (_whole, double: string | undefined, single: string | undefined, at: number, all: string) => {
-    if (/(?:^|\s)[-/](?:[a-z]*c|command)\s*$/i.test(all.slice(Math.max(0, at - 40), at))) open.push(double ?? single ?? "");
-    return "''";
-  });
-  return [...open.flatMap(commandParts), ...bare.split(/&&|\|\||[;|&\n()`]/)];
+/** What gets a command as one quoted word: `bash -lc`, `cmd /c`, `powershell -Command`, `su -c`. */
+const OPENS_NEXT_WORD = /(?:^|[\s\\/])(?:(?:ba|z|da|k|fi)?sh|su|cmd|powershell|pwsh)(?:\.exe)?\s(?:.*\s)?[-/](?:[a-z]*c|command)\s*$/i;
+const SHELL_PATH = /[\\/]((?:ba|z|da|k|fi)?sh|cmd|powershell|pwsh)(?:\.exe)?$/i;
+
+/** A command without the text of its `<<EOF`: that is what a program reads, not what runs. */
+function withoutHeredocs(command: string): string {
+  if (!command.includes("<<")) return command;
+  const lines = command.split("\n");
+  const firstWord = (line: string): string => line.trimStart().match(/^\w+(?=\s|$)/)?.[0] ?? "";
+  const lastAt = new Map(lines.map((line, at) => [firstWord(line), at]));
+  let end: string | null = null;
+  return lines.filter((line, at) => {
+    if (end !== null) {
+      if (firstWord(line) === end) end = null;
+      return false;
+    }
+    const word = line.match(/(?<!<)<<-?\s*(["']?)(\w+)\1/)?.[2];
+    if (word && (lastAt.get(word) ?? -1) > at) end = word;
+    return true;
+  }).join("\n");
+}
+
+/** Where the `)` of a `$(` is, or -1. */
+function closingParen(command: string, from: number): number {
+  let open = 1;
+  for (let at = from; at < command.length; at += 1) {
+    const char = command[at];
+    if (char === "\\") at += 1;
+    else if (char === "(") open += 1;
+    else if (char === ")" && (open -= 1) === 0) return at;
+  }
+  return -1;
+}
+
+/**
+ * A command as its parts run, read once from left to right. What a shell gets
+ * with `-c`, and a `$(...)` in double quotes, are parts too; any other quoted
+ * words are left out.
+ */
+function commandParts(command: string, depth = 0): string[] {
+  const text = withoutHeredocs(command);
+  const parts: string[] = [];
+  let part = "";
+  // The end of the part, kept short: it is looked at before each quoted word.
+  let near = "";
+  const add = (words: string): void => {
+    part += words;
+    near = (near + words).slice(-300);
+  };
+  const endPart = (): void => {
+    parts.push(part);
+    part = near = "";
+  };
+  // What stands in a `$(...)` comes last: the first part names the program.
+  const inside: string[] = [];
+  const open = (inner: string, to: string[]): void => {
+    if (depth < 5) to.push(...commandParts(inner, depth + 1));
+  };
+  // A quote or a `$(` that never closes is only looked for once.
+  let quotes = "\"'";
+  let substitutions = true;
+  for (let at = 0; at < text.length; at += 1) {
+    const char = text[at]!;
+    if (char === "\\") {
+      const goesOn = /^\r?\n/.exec(text.slice(at + 1, at + 3))?.[0];
+      add(goesOn ? " " : text.slice(at, at + 2));
+      at += goesOn?.length ?? 1;
+    } else if (quotes.includes(char)) {
+      let end = at + 1;
+      const run: string[] = [];
+      while (end < text.length && text[end] !== char) {
+        if (char === '"' && text[end] === "\\") end += 1;
+        else if (char === '"' && substitutions && (text[end] === "`" || text.startsWith("$(", end))) {
+          const from = text[end] === "`" ? end + 1 : end + 2;
+          const close = text[end] === "`" ? text.indexOf("`", from) : closingParen(text, from);
+          if (close < 0) substitutions = false;
+          else {
+            run.push(text.slice(from, close));
+            end = close;
+          }
+        }
+        end += 1;
+      }
+      if (end >= text.length) {
+        quotes = quotes.replace(char, "");
+        add(char);
+        continue;
+      }
+      const words = text.slice(at + 1, end);
+      if (OPENS_NEXT_WORD.test(near)) open(words, parts);
+      else for (const inner of run) open(inner, inside);
+      add(words.slice(-40).match(SHELL_PATH)?.[1] ?? "''");
+      at = end;
+    } else if (/[;|&\n()`]/.test(char)) endPart();
+    else add(char);
+  }
+  endPart();
+  return [...parts, ...inside];
 }
 
 /** Enough of a command to say what it is about; the card itself shows all of it. */
@@ -92,7 +185,9 @@ const BEFORE_PROGRAM = /^\s*(?:(?:[a-z_]\w*=\S*|sudo(?:\s+-[ugh]\s+[^-\s]\S*|\s+
 function deletesFiles(parts: readonly string[]): boolean {
   return parts.some((part) => {
     const run = part.replace(BEFORE_PROGRAM, "");
-    return /^(?:\S*[\\/])?(?:rm|rmdir|rd|unlink|shred|del|erase|remove-item|ri)(?:\.exe)?(?:\s|$)/i.test(run)
+    return /^(?:\S*[\\/])?(?:rm|rmdir|rd|unlink|shred|del|erase)(?:\.exe)?(?:\s|$)/i.test(run)
+      // PowerShell's own, but not with `-WhatIf`, which only says what it would do.
+      || (/^(?:remove-item|ri)(?:\s|$)/i.test(run) && !/\s-(?:wh(?:a(?:t(?:if?)?)?)?|wi)(?=\s|$)/i.test(run))
       || /^(?:\S*\/)?find\s.*(?:\s-delete\b|-exec\s+(?:\S*\/)?rm\s)/i.test(run)
       || gitDeletes(run);
   });
@@ -103,7 +198,9 @@ function gitDeletes(run: string): boolean {
   const options = run.match(/^git(?:\.exe)?\s+(?:-(?:c|-git-dir|-work-tree)\s+[^-\s]\S*\s+|-\S+\s+)*(?:clean|rm)(?=\s|$)(.*)/is)?.[1];
   if (options === undefined) return false;
   const own = options.split(/\s--(?=\s|$)/)[0]!.replace(/\s(?:-[a-z]*e|--exclude)\s+\S+/gi, "");
-  return !/\s(?:--dry-run|-[dfiqrx]*n[dfinqrx]*)(?=\s|$)/i.test(own) || /\s--no-dry-run\b/.test(own);
+  // The last one counts.
+  const dryRun = own.match(/\s(?:--(?:no-)?dry-run|-[dfiqrxX]*n[dfinqrxX]*)(?=\s|$)/g)?.pop();
+  return !dryRun || dryRun.includes("--no-");
 }
 
 /** The program a command runs first, for the terminal's one line. */
@@ -125,8 +222,20 @@ function hostOf(url: string | null): string | null {
   }
 }
 
-/** The title and the drawing of an approval, from the request's own metadata and what the card already read from it. */
-export function approvalSubject(meta: Record<string, unknown> | undefined, read: { command: string | null; paths: readonly string[]; tool: string | null; words?: string | null }): ApprovalSubject {
+/** What a card has already read from its request. */
+type Read = { command: string | null; paths: readonly string[]; tool: string | null; words?: string | null };
+
+/** The title and the drawing of an approval, from the request's own metadata and what the card already read from it. Masked, as every line of a card is. */
+export function approvalSubject(meta: Record<string, unknown> | undefined, read: Read): ApprovalSubject {
+  const { about, wants, serverName } = readSubject(meta, read);
+  return {
+    about: about.label ? { ...about, label: cutTextAtCodePoint(redactCommandLine(about.label), 80) } : about,
+    wants: wants && redactCommandLine(wants),
+    serverName,
+  };
+}
+
+function readSubject(meta: Record<string, unknown> | undefined, read: Read): ApprovalSubject {
   // Where each provider keeps what its call was given: Claude and the ACP agents, Cursor and Droid, Copilot, Muse.
   const given = [meta?.input, meta?.toolInput, meta?.request, meta?.subject].flatMap((value) => record(value) ?? []);
   const field = (...names: string[]): string | null => {
@@ -165,7 +274,8 @@ export function approvalSubject(meta: Record<string, unknown> | undefined, read:
   }
 
   const one = field("file_path", "filePath", "path", "fileName", "notebook_path") ?? (held && !/^\{|\n/.test(held) ? held : null);
-  const paths = read.paths.length ? read.paths : one ? [one] : resources;
+  // Codex says when it does not know every file: then none is named or counted.
+  const paths = meta?.pathsComplete === false ? [] : read.paths.length ? read.paths : one ? [one] : resources;
   // Codex names no tool for a file change: its request carries the folder it asks for.
   const found = what ?? (meta && "grantRoot" in meta ? EDIT : null);
   if (found) {
@@ -174,7 +284,7 @@ export function approvalSubject(meta: Record<string, unknown> | undefined, read:
       ? hostOf(field("url") ?? resources[0] ?? null) ?? field("host")
       : about.kind === "agent" || about.kind === "command" || paths.length !== 1 ? null : baseName(paths[0]!);
     return {
-      about: { kind: about.kind, ...(label ? { label: label.slice(0, 80) } : {}) },
+      about: { kind: about.kind, ...(label ? { label } : {}) },
       wants: typeof about.wants === "string" ? about.wants : about.wants(paths.length),
       serverName: null,
     };

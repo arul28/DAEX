@@ -7,6 +7,7 @@
 import { useId, type CSSProperties, type ReactNode } from "react";
 import { Plugs, Robot } from "@phosphor-icons/react";
 import type { ApprovalAbout } from "../../../shared/approvalAbout";
+import { cutTextAtCodePoint } from "../../../shared/codePointText";
 import { COMPOSIO_CURATED_APPS } from "../../../shared/composioConnections";
 import { MCP_CATALOGUE, mcpCatalogueEntry, type McpCatalogueEntry } from "../../../shared/mcpCatalogue";
 import tuxArt from "../../assets/os-marks/tux.webp";
@@ -333,7 +334,7 @@ function Pointer({ fill }: { fill: string }) {
   return <svg className="ade-pc-pointer" width="18" height="25" viewBox="-1 -1 18 25"><path d={POINTER} fill={fill} stroke="#fff" strokeWidth="1.6" strokeLinejoin="round" /></svg>;
 }
 
-const cut = (words: string, most: number) => (words.length > most ? `${words.slice(0, most - 1)}…` : words);
+const cut = (words: string, most: number) => (words.length > most ? `${cutTextAtCodePoint(words, most - 1)}…` : words);
 
 /** A small terminal with the program that is about to run. */
 function TerminalArt({ program }: { program: string | null }) {
