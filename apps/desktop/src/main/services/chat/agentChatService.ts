@@ -5697,6 +5697,8 @@ type MuseRuntime = {
   hostKey: string;
   /** `hostKey` without the access flags: equal when only the permission mode changed. */
   hostBaseKey: string;
+  /** The chat's own flags the host started with (`museChatServeArgsFor`). */
+  chatServeArgs: string;
   /** The host started without Muse's file-writing and shell tools (`museAccessServeArgs`). */
   toolsOff: boolean;
   /** An access change replaces the host and keeps the queue (`cancelQueuedSteers`). */
@@ -51826,11 +51828,11 @@ export function createAgentChatService(args: {
     const carriedSteers: QueuedSteer[] = [];
     try {
       for (;;) {
-        const access = museChatServeArgsFor(managed, forUserCommand).join(" ");
         const runtime = await ensureMuseRuntimeOnce(managed, forUserCommand, carriedSteers);
         // The mode changed during the start (the person, or Muse's own settings
-        // refused it): no turn starts on a host with the old mode's tools.
-        if (runtime.busy || access === museChatServeArgsFor(managed, forUserCommand).join(" ")) return runtime;
+        // refused it), or the turn that kept its host just ended: no turn starts
+        // on a host with another mode's tools.
+        if (runtime.busy || runtime.chatServeArgs === museChatServeArgsFor(managed, forUserCommand).join(" ")) return runtime;
       }
     } catch (error) {
       settleCancelledQueuedSteers(managed, carriedSteers.splice(0), "failed", null);
@@ -51862,7 +51864,9 @@ export function createAgentChatService(args: {
     }
     void ensureMuseRuntime(managed).catch((error) => {
       logger.warn("agent_chat.muse_read_only_host_failed", { sessionId: managed.session.id, error: describeMuseError(error) });
-      if (managed.runtime === runtime) teardownRuntime(managed, "restart");
+      if (managed.runtime !== runtime) return;
+      host.killNow();
+      teardownRuntime(managed, "restart");
     });
   };
 
@@ -51873,10 +51877,11 @@ export function createAgentChatService(args: {
   ): Promise<MuseRuntime> => {
     // The launch is resolved before any host starts: the binary path is part
     // of the reuse key, so a running host is kept only when it matches.
+    const chatServeArgs = museChatServeArgsFor(managed, forUserCommand);
     const launch = await resolvePinnedMuseLaunch({
       baseEnv: buildAgentRuntimeEnv(managed),
       credentialId: managed.session.credentialId,
-      extraServeArgs: museChatServeArgsFor(managed, forUserCommand),
+      extraServeArgs: chatServeArgs,
     });
     const hostKeyFor = (serveArgs: string[]) => JSON.stringify([launch.musePath, managed.laneWorktreePath, serveArgs, managed.session.credentialId ?? null]);
     const hostKey = hostKeyFor(launch.serveArgs);
@@ -52041,6 +52046,7 @@ export function createAgentChatService(args: {
         host,
         hostKey,
         hostBaseKey,
+        chatServeArgs: chatServeArgs.join(" "),
         toolsOff: launch.serveArgs.includes("--disable-shell"),
         museSessionId,
         unsubscribe: () => {
