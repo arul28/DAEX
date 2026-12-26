@@ -595,8 +595,10 @@ type LaneList = {
   missing?: string[];
   /** Each project's main folder and the stored ref of every lane it has: its other local branches are saved too. */
   projects?: Array<{ rootPath: string; projectKey: string | null; laneRefs: Array<string | null> }>;
-  /** When the last of the computer's lanes was archived, in ms; null while one is in use, or when that is not known for sure. */
+  /** When the last of the computer's lanes was archived, in ms; null while one is in use. Left out when that is not known for sure. */
   archivedAt?: number | null;
+  /** Archives the lanes in use: the person archived this computer's lane while it slept. */
+  archiveLanes?: () => Promise<void>;
 };
 
 /**
@@ -1022,16 +1024,21 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
     { laneId: "too-many", state: "failed" as const, reason: `This computer has ${named.length} lanes and branches with work to name, and ${BRAND.NAME} can name ${CLOUD_BACKUP_MAX_REPORT_LANES}. Push or delete the ones you don't need.` },
     ...named.slice(0, CLOUD_BACKUP_MAX_REPORT_LANES - 1),
   ];
-  const told = { instanceId, reportId, complete: complete && lanes === named, lanes };
+  let { archivedAt } = listed;
+  const told = { instanceId, reportId, complete: complete && lanes === named, lanes, ...(archivedAt !== undefined ? { archivedAt } : {}) };
   try {
     const answer = await twice(() => api.reportLaneBackups(told));
     if (answer) {
       summary.reportId = reportId;
       summary.state = answer.state;
-      const { archivedAt } = listed;
+      if (answer.archiveLanes && archivedAt === null && listed.archiveLanes) {
+        await listed.archiveLanes();
+        archivedAt = Date.now();
+        await twice(() => api.reportLaneBackups({ ...told, archivedAt }));
+      }
       if (archivedAt && answer.state === "current") {
         deps.onArchived?.(async () => {
-          await twice(() => api.reportLaneBackups({ ...told, archivedAt }));
+          await twice(() => api.reportLaneBackups({ ...told, archivedAt, archivedSaved: true }));
         });
       }
     }
@@ -1158,7 +1165,7 @@ export async function restoreLaneBackupIfNeeded(args: {
 
 type LaneListRuntime = {
   projectRoot: string;
-  laneService: { list: (args: { includeArchived: boolean; includeStatus: boolean }) => Promise<Array<{ id: string; name: string; worktreePath: string; branchRef: string; laneType?: string; archivedAt?: string | null }>> };
+  laneService: { archive?: (args: { laneId: string }) => Promise<void>; list: (args: { includeArchived: boolean; includeStatus: boolean }) => Promise<Array<{ id: string; name: string; worktreePath: string; branchRef: string; laneType?: string; archivedAt?: string | null }>> };
 };
 
 /** `archivedAt`: null for a lane in use; left out for the main folder, which has no archive. A list from before it was kept says nothing. */
@@ -1217,7 +1224,7 @@ export function createBackupLaneLister(deps: {
     const listedProjects: NonNullable<LaneList["projects"]> = [];
     let complete = true;
     const archivedAt: number[] = [];
-    let inUse = false;
+    const inUse: Array<{ laneId: string; open: () => Promise<LaneListRuntime> }> = [];
     for (const project of deps.projects()) {
       try {
         let runtime = await project.booted();
@@ -1240,7 +1247,7 @@ export function createBackupLaneLister(deps: {
           if (!row.primary) {
             const at = row.archivedAt ? Date.parse(row.archivedAt) : Number.NaN;
             if (Number.isFinite(at)) archivedAt.push(at);
-            else inUse = true;
+            else inUse.push({ laneId: row.laneId, open: async () => await project.booted() ?? await project.open() });
           }
           if (!row.worktreePath || surelyGone(row.worktreePath)) {
             if (row.branch && fs.existsSync(project.rootPath)) {
@@ -1266,7 +1273,12 @@ export function createBackupLaneLister(deps: {
       }
     }
     writeCache(next);
-    return { complete, lanes, missing, projects: listedProjects, archivedAt: complete && !inUse && archivedAt.length ? Math.max(...archivedAt) : null };
+    return { complete, lanes, missing, projects: listedProjects,
+      ...(complete ? { archivedAt: !inUse.length && archivedAt.length ? Math.max(...archivedAt) : null } : {}),
+      archiveLanes: async () => {
+        for (const { laneId, open } of inUse) await (await open()).laneService.archive?.({ laneId });
+      },
+    };
   };
 }
 

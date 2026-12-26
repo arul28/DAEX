@@ -24,8 +24,8 @@ const provider = {
 
 const report = async (reportId: string, archivedAt: number | null, lanes: unknown[] = [{ laneId: "lane-1", state: "clean" }]) => {
   const url = new URL("https://directory.test/cloud/backups/report");
-  const body = JSON.stringify({ instanceId: "abcde12345", reportId, complete: true, lanes, archivedAt });
-  await routeLaneBackups(new Request(url, { method: "POST", body }), url, url.pathname, env, "user-1", NOW);
+  const body = JSON.stringify({ instanceId: "abcde12345", reportId, complete: true, lanes, archivedAt, archivedSaved: archivedAt != null });
+  return await (await routeLaneBackups(new Request(url, { method: "POST", body }), url, url.pathname, env, "user-1", NOW)).json();
 };
 const rest = async (reportId: string) => {
   exec("update cloud_computers set status = 'sleeping'");
@@ -96,7 +96,13 @@ it("archives a sleeping lane at once, and its computer goes only with everything
   exec("update cloud_lane_archives set next_at = 0");
   await tick();
   expect(deleted).toEqual([]);
-  await report(NEXT_REPORT, null);
+  // Its brain hears of the archive when it is next awake, and until it says so the lane stays archived.
+  const listed = async () => (await env.DB.prepare("select count(*) as n from cloud_lane_archives").first<{ n: number }>())?.n;
+  expect(await report(NEXT_REPORT, null)).toEqual({ state: "current", archiveLanes: true });
+  expect(await listed()).toBe(1);
+  expect(await report(NEXT_REPORT, NOW)).toEqual({ state: "current" });
+  expect(await report(NEXT_REPORT, null)).toEqual({ state: "current" });
+  expect(await listed()).toBe(0);
   await rest(NEXT_REPORT);
   expect(await archive("lane-1", true)).toBe(200);
   expect(deleted, "a save from a DAEX that leaves out files git ignores").toEqual([]);

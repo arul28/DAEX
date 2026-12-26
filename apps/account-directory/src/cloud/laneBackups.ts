@@ -12,6 +12,7 @@ import {
   type CloudBackupLaneReport,
   type CloudBackupLaneState,
   type CloudBackupProblem,
+  type CloudBackupReportAnswer,
   type CloudLaneBackup,
   type CloudLaneBackupFacts,
 } from "./contract";
@@ -531,6 +532,7 @@ async function handleForget(env: CloudEnv, userId: string, machineKey: string, l
   if (!await deleteBackup(env, row)) return backupStays();
   // The files git ignored are saved work of the lane too, and no list shows them.
   await deleteBackupsWhere(env, userId, { sql: "machine_key = ? and lane_id = ?", binds: [machineKey, (await copyIdsOf(laneId)).ignored] });
+  await deleteIgnoredCopiesOf(env, userId, laneId, [machineKey]);
   logCloud("cloud.backup_deleted", { userId, reason: "forgot", count: 1 });
   return json({ deleted: 1 });
 }
@@ -607,20 +609,24 @@ async function handleReport(request: Request, env: CloudEnv, userId: string, now
     problems.push({ laneId: lane.laneId, laneName: lane.laneName ?? null, reason });
   }
   const state = body.complete && problems.length === 0 ? "current" : "failed";
-  if (!body.complete && problems.length === 0) {
+  // Beside the others too: a delete that may leave out the files git ignores must not take this for one of them.
+  if (!body.complete) {
     problems.push({ laneId: "", laneName: null, reason: "DAEX couldn't read every project on this computer, so it couldn't save every lane." });
   }
   const archivedAt = typeof body.archivedAt === "number" && Number.isFinite(body.archivedAt) && body.archivedAt > 0 ? Math.min(body.archivedAt, now) : null;
   // A report comes from a computer that is awake: it no longer rests with any earlier report.
-  await env.DB.batch([
+  const [, , asked] = await env.DB.batch<{ asked: number }>([
     env.DB.prepare(`
       update cloud_computers set backup_report_id = ?, backup_report_state = ?, backup_report_at = ?, backup_problems_json = ?, backup_rest_at = null
       where instance_id = ? and deleted_at is null
     `).bind(reportId, state, now, problems.length ? JSON.stringify(problems.slice(0, BACKUP_MAX_PROBLEMS)) : null, computer.instance_id),
-    laneArchiveStatement(env, computer, reportId, archivedAt, now),
+    // Not known (a project that couldn't be read): what it said last stays, for a save that is over.
+    ...(body.archivedAt === undefined ? [env.DB.prepare("update cloud_lane_archives set report_id = '' where instance_id = ? and lane_id <> ''").bind(computer.instance_id)]
+      : [laneArchiveStatement(env, computer, { reportId: body.archivedSaved === true ? reportId : "", archivedAt, nextAt: now })]),
+    env.DB.prepare("select asked from cloud_lane_archives where instance_id = ? and asked = 1").bind(computer.instance_id),
   ]);
   logCloud("cloud.backup_report", { userId, instanceId: computer.instance_id, state, lanes: lanes.length, problems: problems.length });
-  return json({ state });
+  return json({ state, ...(asked?.results?.length ? { archiveLanes: true } : {}) } satisfies CloudBackupReportAnswer);
 }
 
 /**
@@ -804,7 +810,25 @@ export async function keepBackupsOfDeletedLane(env: CloudEnv, lane: DeletedLaneF
 /** A lane that moved to the person's own machine: its backups on every machine key go. A staged version that is still here is one that machine couldn't take: it stays. */
 export async function deleteBackupsOfMovedLane(env: CloudEnv, userId: string, laneId: string): Promise<void> {
   const ids = await copyIdsOf(laneId);
+  const keys = (await env.DB.prepare(`
+    select machine_key from cloud_lane_backups where user_id = ?1 and lane_id in (?2, ?3)
+    union select former_machine_key from cloud_lanes_without_computer where user_id = ?1 and lane_id = ?2 and former_machine_key is not null
+  `).bind(userId, ids.lane, ids.ignored).all<{ machine_key: string }>()).results ?? [];
+  await deleteIgnoredCopiesOf(env, userId, laneId, keys.map((row) => row.machine_key));
   await deleteBackupsWhere(env, userId, { sql: "lane_id in (?, ?)", binds: [ids.lane, ids.ignored] });
+}
+
+/**
+ * The files git ignores of the main folders on these machine keys, whose copies are named after the project and not the
+ * lane: they go with the lane, unless a live computer or another lane without one still has that key.
+ */
+async function deleteIgnoredCopiesOf(env: CloudEnv, userId: string, laneId: string, machineKeys: readonly string[]): Promise<void> {
+  await deleteBackupsWhere(env, userId, {
+    sql: `machine_key in (select value from json_each(?)) and substr(lane_id, 1, ?) = ? and deleted_lane_id is null
+      and not exists (select 1 from cloud_computers c where c.user_id = cloud_lane_backups.user_id and c.machine_key = cloud_lane_backups.machine_key and c.deleted_at is null)
+      and not exists (select 1 from cloud_lanes_without_computer l where l.user_id = cloud_lane_backups.user_id and l.former_machine_key = cloud_lane_backups.machine_key and l.lane_id <> ?)`,
+    binds: [JSON.stringify(machineKeys), IGNORED_FILES_ID_PREFIX.length, IGNORED_FILES_ID_PREFIX, laneId],
+  });
 }
 
 export const deleteBackupsOfDeletedLane = (env: CloudEnv, userId: string, laneId: string): Promise<void> =>

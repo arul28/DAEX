@@ -67,7 +67,7 @@ import {
   type CloudComputerStatus,
   type CloudBackupKind,
   type CloudBackupReport,
-  type CloudBackupReportState,
+  type CloudBackupReportAnswer,
   type CloudBackupUploadCommit,
   type CloudBackupUploadStart,
   type CloudBackupUploadStarted,
@@ -1110,7 +1110,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       request<{ deleted: number }>("POST", cloudBackupPath(machineKey, laneId, "forget"), { body: {} }),
     /** From a cloud computer: the state of every lane after a save. Null from an older server. */
     reportLaneBackups: (report: CloudBackupReport) =>
-      orNullOn404(() => request<{ state: CloudBackupReportState }>("POST", `${CLOUD_PATHS.backups}/report`, { body: report })),
+      orNullOn404(() => request<CloudBackupReportAnswer>("POST", `${CLOUD_PATHS.backups}/report`, { body: report })),
     /** Moves a restored chat's saved copy to this computer's machine key, with its full history. */
     moveSavedChat: (fromMachineKey: string, chatId: string, move: CloudChatMoveRequest) =>
       request<CloudChatMoveResult>("POST", cloudChatMovePath(fromMachineKey, chatId), { body: move }),

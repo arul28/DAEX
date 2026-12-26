@@ -81,6 +81,8 @@ describe("a backup delete that an upload overtakes", () => {
     seedBackup("key-b", null);
     expect([await ask("POST", "key-b/lane-1/forget"), await left()]).toEqual([[503, "backup_changed"], ["key-b"]]);
     uploading = false;
+    // The main folder's ignored files are named after the project: they go too, and those of a computer that lives stay.
+    exec("insert into cloud_lane_backups (user_id, machine_key, lane_id, upload_id, updated_at) values ('user-1', 'key-b', 'ignored:main', 'upload', 1)");
     expect([await ask("POST", "key-b/lane-1/forget"), await left()]).toEqual([[200, "done"], []]);
   });
 

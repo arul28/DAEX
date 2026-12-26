@@ -3527,7 +3527,7 @@ describe("ADE Cloud plan cleanup", () => {
    * Its save posts its backup report (`lanes`) as the real computer does,
    * before the exec answers; `lanes` null is an ADE older than lane backups.
    */
-  function answerExecs(prepare: string, lanes: Row[] | null): void {
+  function answerExecs(prepare: string, lanes: Row[] | null, complete = true): void {
     harness.net.once.push({ match: new RegExp(`POST .*/instances/${INSTANCE}/exec$`), reply: harness.net.reply({ exit_code: 0, stdout: prepare, stderr: "" }) });
     if (!lanes) {
       harness.net.once.push({ match: new RegExp(`POST .*/instances/${INSTANCE}/exec$`), reply: harness.net.reply(OLD_ADE_EXEC) });
@@ -3542,7 +3542,7 @@ describe("ADE Cloud plan cleanup", () => {
         harness.net.after.push({
           match: new RegExp(`POST .*/instances/${INSTANCE}/exec$`),
           run: async () => {
-            const sent = await harness.send(OWNER, "POST", "/cloud/backups/report", { instanceId: INSTANCE, reportId: REPORT, complete: true, lanes });
+            const sent = await harness.send(OWNER, "POST", "/cloud/backups/report", { instanceId: INSTANCE, reportId: REPORT, complete, lanes });
             expect(sent.status).toBe(200);
           },
         });
@@ -3612,6 +3612,21 @@ describe("ADE Cloud plan cleanup", () => {
       const done = JSON.parse(String(harness.row("select plan_cleanup_result_json from cloud_accounts where user_id = ?", OWNER).plan_cleanup_result_json)) as { kept: Array<{ reason: string }> };
       expect(done.kept[0]!.reason).toContain(keptReason);
     }
+  });
+
+  // Files git ignores go with a deleted lane, so ones too large to save don't keep it. Anything else unsaved does.
+  it.each<[string, Row[], boolean, boolean]>([
+    ["only files git ignores were too large to save", [cleanLane, { laneId: "ignored:1", state: "too_large" }], true, true],
+    ["those, and a project it couldn't read", [cleanLane, { laneId: "ignored:1", state: "too_large" }], false, false],
+    ["a lane's work was too large to save", [{ laneId: "lane_main", state: "too_large" }], true, false],
+  ])("a lane's delete that saves first: %s", async (_label, lanes, complete, goes) => {
+    seedOverFreePlan();
+    answerExecs(quiet, lanes, complete);
+    const answer = await harness.send(OWNER, "DELETE", `/cloud/instances/${INSTANCE}`, { reason: "user", saveFirst: true });
+    expect([answer.status, computer(harness).deleted_at != null]).toEqual([goes ? 200 : 409, goes]);
+    // Nothing is written between the save and the delete: only a computer that stays takes work again.
+    const commands = providerCalls(harness, /POST .*\/exec$/).map((call) => String(call.body?.command));
+    expect(commands.filter((command) => command.includes("ade cloud unfreeze"))).toHaveLength(goes ? 0 : 1);
   });
 
   it("a downgrade's pick is checked before Stripe is asked, then only the picked computers are freed, each saved before its delete", async () => {

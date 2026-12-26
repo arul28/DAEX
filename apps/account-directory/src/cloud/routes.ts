@@ -139,7 +139,7 @@ import {
   IGNORED_FILES_ID_PREFIX,
 } from "./contract";
 import { commandWith, overPlanInForce, readPlanCleanupChoiceIds, readPlanCleanupPick, readResult, restingBackupState, saveBeforeDelete, unfreezeComputer } from "./planCleanup";
-import { BACKUP_MAX_PROBLEMS, backupProblemsOf, deleteBackupsOfMovedLane, markRestedWithBackups, routeLaneBackups } from "./laneBackups";
+import { deleteBackupsOfMovedLane, markRestedWithBackups, routeLaneBackups } from "./laneBackups";
 import { keepForgottenLaneBackups, routeDeletedLanes } from "./deletedLanes";
 import { routeLaneArchive, routeRunnerChatsArchived } from "./laneArchive";
 import { afterComputerDeleted, afterDeleteOptionsFor, deleteSavedDataWithComputer, runAfterSteps, scheduleAfterDeleteRetry } from "./computerDeleteAfter";
@@ -2778,18 +2778,6 @@ async function claimSavedDelete(env: CloudEnv, computer: ComputerRow, now: numbe
 /** A delete whose work check read a rest that has ended since: someone used the computer after the check. */
 const WORK_CHANGED_MESSAGE = "This computer was used after DAEX checked its work, so it wasn't deleted. Check again, then delete.";
 
-/**
- * Whether the save before a lane's delete only lacks files that git ignores (too large to save). A delete takes those
- * anyway, so they are no reason to refuse it.
- */
-async function onlyIgnoredFilesUnsaved(env: CloudEnv, instanceId: string, code: string): Promise<boolean> {
-  if (code !== "backup_not_current") return false;
-  const row = await env.DB.prepare("select backup_problems_json from cloud_computers where instance_id = ?").bind(instanceId).first<Pick<ComputerRow, "backup_problems_json">>();
-  const problems = row ? backupProblemsOf(row) : [];
-  // A full list may leave others out.
-  return problems.length > 0 && problems.length < BACKUP_MAX_PROBLEMS && problems.every((problem) => problem.laneId.startsWith(IGNORED_FILES_ID_PREFIX));
-}
-
 /** A failed launch's computer someone used: the sweeps keep it (`launchComputerInUse`), with its `request_id`. */
 async function keptByFailedLaunch(env: CloudEnv, computer: ComputerRow): Promise<boolean> {
   const row = await env.DB.prepare(`
@@ -2903,8 +2891,8 @@ export async function deleteComputerAsAsked(
   let frozen = false;
   if (body.saveFirst === true && !onlyIfSaved && !keepLane) {
     const saved = await saveBeforeDelete(env, provider, computer, "lane_delete");
-    if (!saved.ok && !await onlyIgnoredFilesUnsaved(env, computer.instance_id, saved.code)) return fail(CLOUD_WORK_NOT_SAVED_CODE, saved.reason, 409);
-    frozen = saved.ok && !saved.resting;
+    if (!saved.ok) return fail(CLOUD_WORK_NOT_SAVED_CODE, saved.reason, 409);
+    frozen = !saved.resting;
   }
   if (onlyIfSaved) {
     const rests = await refuseUnlessRestsSaved(env, provider, computer);

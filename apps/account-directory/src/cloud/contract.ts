@@ -3285,9 +3285,13 @@ export type CloudBackupReport = {
   reportId: string;
   complete: boolean;
   lanes: CloudBackupLaneReport[];
-  /** Every lane on this computer is archived, since then (ms): it goes once it rests with this save (`laneArchive.ts`). */
+  /** Every lane on this computer is archived, since then (ms); null: one is in use. Left out when it is not known, and by an older DAEX. */
   archivedAt?: number | null;
+  /** With `archivedAt`: the chats and copies are saved too, so the computer goes once it rests with this save (`laneArchive.ts`). */
+  archivedSaved?: boolean;
 };
+/** `archiveLanes`: the person archived this computer's lane while it slept, so its brain archives its lanes and reports again. */
+export type CloudBackupReportAnswer = { state: CloudBackupReportState; archiveLanes?: true };
 /** `current`: every lane is clean or has its backup on the server. */
 export type CloudBackupReportState = "current" | "failed";
 export type CloudBackupSaveSummary = {

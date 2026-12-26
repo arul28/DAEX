@@ -181,16 +181,19 @@ export function keepLaneStatement(env: CloudDb, instanceId: string, now: number)
   `).bind(now, instanceId);
 }
 
-/** What a backup report said: this computer's lane is archived (`archivedAt`), or it isn't (`laneArchive.ts`). */
-export function laneArchiveStatement(env: CloudDb, computer: Pick<ComputerRow, "instance_id" | "user_id" | "lane_id">, reportId: string, archivedAt: number | null, now: number): D1PreparedStatement {
+/**
+ * This computer's lane is archived (`archivedAt`), or it isn't (`laneArchive.ts`). `reportId`: the save the computer may
+ * go with, '' for none. `asked`: the person archived it here, and its brain is still to hear of it.
+ */
+export function laneArchiveStatement(env: CloudDb, computer: Pick<ComputerRow, "instance_id" | "user_id" | "lane_id">, { reportId, archivedAt, asked = false, nextAt }: { reportId: string; archivedAt: number | null; asked?: boolean; nextAt: number }): D1PreparedStatement {
   if (archivedAt == null || !computer.lane_id) {
-    // Not the row of a computer an archived chat borrowed: that one's brain knows of no archive.
-    return env.DB.prepare("delete from cloud_lane_archives where instance_id = ? and lane_id <> ''").bind(computer.instance_id);
+    // Not the row of a computer an archived chat borrowed: that one's brain knows of no archive. Nor what the brain hasn't heard of.
+    return env.DB.prepare("delete from cloud_lane_archives where instance_id = ? and lane_id <> '' and asked = 0").bind(computer.instance_id);
   }
   return env.DB.prepare(`
-    insert into cloud_lane_archives (instance_id, user_id, lane_id, report_id, archived_at, next_at) values (?, ?, ?, ?, ?, ?)
-    on conflict (instance_id) do update set lane_id = excluded.lane_id, report_id = excluded.report_id, archived_at = excluded.archived_at, next_at = excluded.next_at
-  `).bind(computer.instance_id, computer.user_id, computer.lane_id, reportId, archivedAt, now);
+    insert into cloud_lane_archives (instance_id, user_id, lane_id, report_id, archived_at, asked, next_at) values (?, ?, ?, ?, ?, ?, ?)
+    on conflict (instance_id) do update set lane_id = excluded.lane_id, report_id = excluded.report_id, archived_at = excluded.archived_at, asked = excluded.asked, next_at = excluded.next_at
+  `).bind(computer.instance_id, computer.user_id, computer.lane_id, reportId, archivedAt, asked ? 1 : 0, nextAt);
 }
 
 /** A computer for the lane again: its row here ends. Null when there is no lane. */

@@ -28,15 +28,18 @@ create index if not exists cloud_deleted_lanes_at on cloud_deleted_lanes (delete
 alter table cloud_lane_backups add column deleted_lane_id text;
 create index if not exists cloud_lane_backups_deleted on cloud_lane_backups (user_id, deleted_lane_id) where deleted_lane_id is not null;
 
--- A computer whose lane is archived, as its brain said with the backup report
--- `report_id`. For a computer that an archived chat borrowed, `lane_id` is ''
--- and `report_id` is that chat. Beside `cloud_computers`, which is at D1's column limit.
+-- A computer whose lane is archived. `report_id`: the backup report its brain
+-- said that all is saved with, so the computer may go; '' before that. For a
+-- computer that an archived chat borrowed, `lane_id` is '' and `report_id` is
+-- that chat. Beside `cloud_computers`, which is at D1's column limit.
 create table if not exists cloud_lane_archives (
   instance_id text primary key,
   user_id text not null,
   lane_id text not null,
   report_id text not null,
   archived_at integer not null,
+  -- 1: archived while the computer slept, and its brain hasn't heard of it yet.
+  asked integer not null default 0,
   -- When the minute cron may try again to free it.
   next_at integer not null
 );

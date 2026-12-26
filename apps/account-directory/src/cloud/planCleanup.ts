@@ -11,8 +11,8 @@ import {
   type CloudLaneWithoutComputer,
   type CloudPlanId,
 } from "./contract";
-import { CLOUD_BACKUP_NEVER_SAVED_SENTENCE, CLOUD_COMPUTER_COMMANDS, CLOUD_SAVE_ADE_TOO_OLD_SENTENCE, CLOUD_SAVE_PREPARE_FAILED_SENTENCE, type CloudSaveForRestReport } from "./contract";
-import { backupNotSavedReason } from "./laneBackups";
+import { IGNORED_FILES_ID_PREFIX, CLOUD_BACKUP_NEVER_SAVED_SENTENCE, CLOUD_COMPUTER_COMMANDS, CLOUD_SAVE_ADE_TOO_OLD_SENTENCE, CLOUD_SAVE_PREPARE_FAILED_SENTENCE, type CloudSaveForRestReport } from "./contract";
+import { BACKUP_MAX_PROBLEMS, backupNotSavedReason, backupProblemsOf } from "./laneBackups";
 import { sendCloudEmail } from "./email";
 import { isCloudBlocked, notBlockedSql } from "./blocks";
 import { claimComputerDelete, cleanupBusy, deleteClaimCutoff, notDeletingSql, unclaimComputerDelete } from "./jobs";
@@ -777,13 +777,15 @@ export type SaveBeforeDeleteOutcome =
  * agents, saves its chats (`prepare-stop`), then saves fork capsules, copies
  * and every lane's backup (`save-for-rest --capsules`), and goes only when
  * that save's report is current. Nothing is committed or pushed. Provider
- * errors are thrown.
+ * errors are thrown. A `lane_delete` takes the files that git ignores with it,
+ * so ones that don't fit are no reason to keep the computer.
  */
 export async function saveBeforeDelete(env: CloudEnv, provider: CloudProvider, computer: ComputerRow, reason: string): Promise<SaveBeforeDeleteOutcome> {
+  const goesWithIgnoredFiles = (row: Awaited<ReturnType<typeof backupRestRow>>) => reason === "lane_delete" && row != null && onlyIgnoredFilesUnsaved(row);
   const instance = await provider.getInstance(computer.instance_id);
   if (!isMeteredStatus(instance.status)) {
     const saved = await restingBackupState(env, computer.instance_id);
-    if (saved.ok) return { ok: true, metadata: instance.metadata, resting: true };
+    if (saved.ok || goesWithIgnoredFiles(await backupRestRow(env, computer.instance_id))) return { ok: true, metadata: instance.metadata, resting: true };
     logCloud("cloud.save_before_delete_not_current", { instanceId: computer.instance_id, reason, reported: saved.code !== BACKUP_NEVER_SAVED_CODE });
     return saved;
   }
@@ -821,7 +823,7 @@ export async function saveBeforeDelete(env: CloudEnv, provider: CloudProvider, c
   });
   if (!reportId) return await kept({ ok: false, reason: CLOUD_SAVE_ADE_TOO_OLD_SENTENCE, code: "backup_unsupported" });
   const row = await backupRestRow(env, computer.instance_id);
-  if (row?.backup_report_id === reportId && row.backup_report_state === "current") return { ok: true, metadata: instance.metadata, resting: false };
+  if (row?.backup_report_id === reportId && (row.backup_report_state === "current" || goesWithIgnoredFiles(row))) return { ok: true, metadata: instance.metadata, resting: false };
   return await kept({ ok: false, reason: backupNotSavedReason(row ?? {}), code: "backup_not_current" });
 }
 
@@ -874,6 +876,13 @@ export async function unfreezeComputer(env: CloudEnv, provider: CloudProvider, i
     // The freeze ends on its own.
     logCloud("cloud.delete_freeze_end_failed", { instanceId, code: error instanceof CloudProviderError ? error.code : "unknown" });
   }
+}
+
+/** Whether the last save only lacks files that git ignores, too large to save. */
+function onlyIgnoredFilesUnsaved(row: Pick<ComputerRow, "backup_report_state" | "backup_problems_json">): boolean {
+  const problems = backupProblemsOf(row);
+  // A full list may leave others out.
+  return row.backup_report_state === "failed" && problems.length > 0 && problems.length < BACKUP_MAX_PROBLEMS && problems.every((problem) => problem.laneId.startsWith(IGNORED_FILES_ID_PREFIX));
 }
 
 async function backupRestRow(env: CloudEnv, instanceId: string): Promise<Pick<ComputerRow, "backup_rest_at" | "backup_report_id" | "backup_report_state" | "backup_problems_json"> | null> {

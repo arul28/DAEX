@@ -723,6 +723,37 @@ describe("lane backups", () => {
     expect(JSON.stringify(server.reports)).not.toMatch(/sqlite|\.env/);
   }, TEST_TIMEOUT_MS);
 
+  it("says that its lane is archived even when a save fails, frees nothing then, and hears of an archive made while it slept", async () => {
+    const { source } = seedOrigin();
+    const server = fakeServer();
+    const tells: Array<() => Promise<void>> = [];
+    let archivedAt: number | null = 5;
+    let folder = source;
+    const run = () => runLaneBackups({
+      api: server.api, instanceId: "box", machineKey: "key-old", logger, mayGoOn: () => true, retryPauseMs: 0, onArchived: (tell) => tells.push(tell),
+      lanes: async () => ({ ...await backupLanes(folder)(), archivedAt, archiveLanes: async () => { archivedAt = 9; } }),
+    });
+    const told = () => server.reports.splice(0).map((report) => [report.archivedAt != null, report.archivedSaved === true]);
+
+    folder = path.join(root, "not-a-repository");
+    fs.mkdirSync(folder);
+    expect(await run()).toMatchObject({ state: "failed" });
+    expect([told(), tells.length]).toEqual([[[true, false]], 0]);
+
+    folder = source;
+    archivedAt = null;
+    await run();
+    expect([told(), tells.length]).toEqual([[[false, false]], 0]);
+
+    const report = server.api.reportLaneBackups;
+    server.api.reportLaneBackups = async (sent) => ({ ...(await report(sent))!, ...(sent.archivedAt == null ? { archiveLanes: true as const } : {}) });
+    await run();
+    expect([archivedAt, told(), tells.length]).toEqual([9, [[false, false], [true, false]], 1]);
+    // The caller tells once the chats are saved too.
+    await tells[0]!();
+    expect(told()).toEqual([[true, true]]);
+  }, TEST_TIMEOUT_MS);
+
   it("a push counts the stashes and fails when they were not saved, so a free keeps the computer", async () => {
     const { source } = seedOrigin();
     write(source, "README.md", "an idea\n");

@@ -5,12 +5,13 @@
  * chats. A new message on the lane, or Unarchive and a message, makes a new
  * computer with the work, as for every lane without one.
  *
- * - The brain says that its lane is archived with the backup report before a
- *   rest (`CloudBackupReport.archivedAt`): one row in `cloud_lane_archives`, for
- *   that report. The next report replaces it, or removes it when the lane was
- *   unarchived.
+ * - The brain says that its lane is archived with each backup report
+ *   (`CloudBackupReport.archivedAt`): one row in `cloud_lane_archives`. The last
+ *   report before a rest names the save that the computer may go with
+ *   (`archivedSaved`). A report after an unarchive removes the row.
  * - A lane whose computer sleeps already is archived here, with no wake
- *   (`routeLaneArchive`).
+ *   (`routeLaneArchive`). Its brain hears of it with its next report (`asked`)
+ *   and archives the lane there too.
  * - A computer that an archived chat borrowed goes too (`archiveRunners`), but
  *   only with no saved work at all: it has no lane that could get it back.
  * - Nothing goes while anything is in doubt: a save that failed or didn't fit,
@@ -187,7 +188,7 @@ export async function routeLaneArchive(request: Request, path: string, env: Clou
   if (computer.status !== "sleeping" && computer.status !== "stopped") return fail("computer_awake", "This lane is in use. Archive it there.", 409);
   // For the save it rests with: anyone who uses the computer after this makes another, and then it never goes for this archive.
   // A save without the files git ignores isn't the whole of it, so it frees nothing.
-  await laneArchiveStatement(env, computer, ignoredFilesOf(computer)?.copied ? computer.backup_report_id ?? "" : "", now, now + RETRY_MS).run();
+  await laneArchiveStatement(env, computer, { reportId: ignoredFilesOf(computer)?.copied ? computer.backup_report_id ?? "" : "", archivedAt: now, asked: true, nextAt: now + RETRY_MS }).run();
   await alsoBorrowed();
   if (provider) await freeArchivedComputer(env, provider, computer.instance_id);
   return json({ ok: true });

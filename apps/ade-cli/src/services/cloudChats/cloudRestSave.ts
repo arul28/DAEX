@@ -1167,7 +1167,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
 
     // 1. The chats' last parts, before anything else: they are what a person reads first.
     const flushMs = Math.max(2_000, Math.min(45_000, Math.floor((deadline - Date.now()) / 3)));
-    /** Every chat, CLI and shell copy is on the account: an archived lane's computer goes only then. */
+    /** Every chat, its subagents and history, and every CLI and shell copy is on the account: an archived lane's computer goes only then. */
     let copiesSaved = false;
     if (!options.backupsOnly) {
       const flushed = await deps.flushChats(flushMs).catch((error: unknown) => {
@@ -1266,6 +1266,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     }
     const activity = (row: TerminalSessionSummary) => Date.parse(row.lastActivityAt ?? row.startedAt) || 0;
     terminals.sort((a, b) => activity(b.row) - activity(a.row));
+    if (terminals.length > CLOUD_SESSION_MAX_PER_COMPUTER) copiesSaved = false;
     const sessionTasks = terminals.slice(0, CLOUD_SESSION_MAX_PER_COMPUTER).map(({ runtime, row }) => async () => {
       if (!idle()) return;
       try {
@@ -1287,7 +1288,10 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         // waits for a rest that can read the lanes, since the server replaces the summary it holds.
         const knownColor = await laneColorOf(runtime, row.laneId);
         const previousMark = state.sessions[row.id];
-        if (knownColor === undefined && previousMark === undefined) return;
+        if (knownColor === undefined && previousMark === undefined) {
+          copiesSaved = false;
+          return;
+        }
         const laneColor = knownColor !== undefined ? knownColor : /\|(#[0-9a-f]{6})$/.exec(previousMark ?? "")?.[1] ?? null;
         // A session in the main checkout is saved under the lane this computer holds.
         const shownLane = cloudLaneOfMainCheckout(runtime.laneService, row.laneId);
@@ -1490,6 +1494,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
       try {
         rows = sessionsToSave(runtime, 500);
       } catch (error) {
+        copiesSaved = false;
         logger.warn("cloud.rest_save_sessions_read_failed", { error: errorText(error) });
       }
       for (const row of rows) {
@@ -1522,7 +1527,10 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
             // The preparation can't be stopped once it runs, so it starts only with time left, and the
             // save waits for it no longer than its own end: a late one is tried again at the next save.
             const left = deadline - Date.now();
-            if (left < CAPSULE_PREPARE_MIN_MS) return;
+            if (left < CAPSULE_PREPARE_MIN_MS) {
+              copiesSaved = false;
+              return;
+            }
             // History only: the lane's code is in its backup, so unpushed or uncommitted work is fine here.
             const prepared = await withinMs(chat.prepareCloudRestCapsule({
               sourceSessionId: row.id,
@@ -1530,6 +1538,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
               targetModelId: modelId,
             }), left);
             if (!prepared) {
+              copiesSaved = false;
               report.skipped += 1;
               logger.warn("cloud.rest_capsule_prepare_late", { sessionId: row.id });
               return;
@@ -1552,6 +1561,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
               idle() && Date.now() < deadline ? await redactCapsuleHistory(raw) : undefined
             ));
             if (kept === undefined) {
+              copiesSaved = false;
               report.skipped += 1;
               return;
             }
@@ -1574,7 +1584,10 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
             // The capsule saved before stays readable until this one commits (`forkCapsules.ts`), and a
             // restore reads it only when it is not older than the saved transcript. Every request ends by
             // the save's own end: an upload stopped there never commits, and the next save starts it again.
-            if (!idle() || Date.now() >= deadline) return;
+            if (!idle() || Date.now() >= deadline) {
+              copiesSaved = false;
+              return;
+            }
             const timeLeft = () => deadline - Date.now();
             // The upload part 1 started; an older server answers none and the parts go without it.
             let uploadId: string | null = null;
@@ -1598,6 +1611,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
             report.capsules += 1;
           } catch (error) {
             // A chat with a turn running, a server that refused: tried again at the next save.
+            copiesSaved = false;
             report.skipped += 1;
             logger.warn("cloud.rest_capsule_failed", { sessionId: row.id, error: errorText(error) });
           }
@@ -1618,6 +1632,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         try {
           rows = sessionsToSave(runtime, 200);
         } catch (error) {
+          copiesSaved = false;
           logger.warn("cloud.rest_save_sessions_read_failed", { error: errorText(error) });
         }
         for (const row of rows) {
@@ -1627,18 +1642,24 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
             try {
               const summary = await chat.getSessionSummary(row.id);
               if (!summary || !SUBAGENT_COPY_PROVIDERS.has(summary.provider)) return;
-              // OpenCode's subagents are read through its server; the idle step never starts one.
-              if (summary.provider === "opencode" && options.reason === "idle") return;
               const scanMark = summary.lastActivityAt ?? "";
               if (state.subagentScans![row.id] === scanMark) return;
               const spawned = readNativeSubagents(path.join(runtime.paths.chatTranscriptsDir, `${row.id}.jsonl`));
+              // OpenCode's subagents are read through its server; the idle step never starts one.
+              if (summary.provider === "opencode" && options.reason === "idle") {
+                if (spawned.length) copiesSaved = false;
+                return;
+              }
               let complete = true;
               for (const sub of spawned) {
                 if (!idle() || Date.now() >= deadline) {
                   complete = false;
                   break;
                 }
-                const messages = await chat.getSubagentTranscript({ sessionId: row.id, agentId: sub.agentId, ...(sub.taskId ? { taskId: sub.taskId } : {}) }).catch(() => null);
+                const messages = await chat.getSubagentTranscript({ sessionId: row.id, agentId: sub.agentId, ...(sub.taskId ? { taskId: sub.taskId } : {}) }).catch(() => {
+                  copiesSaved = false;
+                  return null;
+                });
                 if (!messages?.length) continue;
                 const chatId = nativeSubagentCopyId(row.id, sub.agentId);
                 const mark = `${messages.length}|${messages[messages.length - 1]?.uuid ?? ""}`;
@@ -1652,7 +1673,9 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
                 }
               }
               if (complete) state.subagentScans![row.id] = scanMark;
+              else copiesSaved = false;
             } catch (error) {
+              copiesSaved = false;
               logger.warn("cloud.rest_save_subagents_failed", { sessionId: row.id, error: errorText(error) });
             }
           });
