@@ -77,12 +77,6 @@ export function pendingInputClosedSince(
   return entry.sweptAtMs !== null && raisedAtMs < entry.sweptAtMs ? { receipt: null } : null;
 }
 
-/** Whether `envelope` raised a card that is over, also when no loaded row says so. */
-export function isClosedPendingInput({ event, sessionId, timestamp }: AgentChatEventEnvelope): boolean {
-  if (event.type !== "approval_request" && event.type !== "structured_question") return false;
-  return pendingInputClosedSince(sessionId, event.itemId, timestamp) !== null;
-}
-
 /** The receipt of the card `envelope` raised, also when no loaded row holds it. */
 export function pendingInputReceiptOf(envelope: AgentChatEventEnvelope): PendingInputReceipt | null {
   const { event } = envelope;

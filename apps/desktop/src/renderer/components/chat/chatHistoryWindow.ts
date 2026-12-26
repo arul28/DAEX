@@ -20,7 +20,7 @@ import { steerNoticeResolvesSteer } from "../../../shared/steerOrder";
 import { isParentVisibleTranscriptEnvelope, isSteerDeliveringNotice } from "../../../shared/chatTranscript";
 import { isQueuedSteer } from "../../../shared/chatUserMessageStatus";
 import type { DerivedRuntimeState } from "./chatRuntimeState";
-import { isClosedPendingInput } from "./closedPendingInputs";
+import { pendingInputReceiptOf } from "./closedPendingInputs";
 
 // Older hosts may still return private rows. Keep the common streaming path
 // proportional to the append and preserve array identity for unchanged windows.
@@ -228,8 +228,10 @@ export function residentChatEventBytes(events: AgentChatEventEnvelope[]): number
 }
 
 /**
- * `retainUnresolvedApprovalRequests`, without a card that this app read as
- * over: the row that says so can be in rows an earlier trim dropped.
+ * `retainUnresolvedApprovalRequests`, without a card whose receipt this app
+ * has read: the receipt can be in rows an earlier trim dropped. A card that a
+ * row only implied to be over stays: `resolvePendingInputs` hides it, and
+ * needs it when the host still names it as the open one.
  */
 function retainOpenCards(
   source: AgentChatEventEnvelope[],
@@ -238,7 +240,7 @@ function retainOpenCards(
   const retained = retainUnresolvedApprovalRequests(source, windowed);
   if (retained.length === windowed.length) return retained;
   const inWindow = new Set(windowed);
-  return retained.filter((entry) => inWindow.has(entry) || !isClosedPendingInput(entry));
+  return retained.filter((entry) => inWindow.has(entry) || !pendingInputReceiptOf(entry));
 }
 
 /**
