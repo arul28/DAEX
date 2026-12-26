@@ -190,6 +190,7 @@ import {
   ChatTurnWorkSummary,
   countChatTurnChangedFiles,
   dedupeChatToolActivityEntries,
+  runningToolProgress,
 } from "./ChatWorkLogBlock";
 import { ChatStatusGlyph } from "./chatStatusVisuals";
 import { ChatComputerUseActionRun } from "./ChatComputerUseActions";
@@ -2450,6 +2451,7 @@ function WorkingIndicator({
     if (replyWritesScene) return null;
     return latestScenePreviewOutput(toolEntries);
   }, [toolEntries, replyWritesScene]);
+  const progress = runningToolProgress(toolEntries.findLast((entry) => entry.status === "running"));
   const status = (
     <span className="inline-flex min-w-0 items-center gap-2 font-sans text-[length:calc(var(--chat-font-size)*12/14)]">
       <ThinkingIndicator
@@ -2457,6 +2459,12 @@ function WorkingIndicator({
         activity={steadyStatus.kind}
         className="text-violet-300/80"
       />
+      {progress ? (
+        <>
+          <span className="shrink-0 text-fg/28" aria-hidden>·</span>
+          <span className="min-w-0 truncate text-fg/55">{progress}</span>
+        </>
+      ) : null}
       <span className="shrink-0 text-fg/28" aria-hidden>·</span>
       <span className="shrink-0 text-fg/38">
         working for <span ref={attachTimer} className="tabular-nums">0s</span>
