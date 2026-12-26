@@ -94,8 +94,15 @@ building, running and testing (`shared/devicePicks.ts`,
 - **When it asks again.** The picked place can't do it, is off or gone, its price went up, or
   the person pressed Change. Restarts and lower prices don't ask. Closing the
   card is not a No; only No is, and it holds until the person writes again.
-- **When it doesn't ask.** An automation, an always-allowed cloud computer, or
-  work on the chat's own computer with nothing picked.
+- **When it doesn't ask.** An automation, an always-allowed cloud computer,
+  work on the chat's own computer with nothing picked, or iOS Simulator /
+  Android Emulator checks on a verified non-Cloud local computer that has
+  healthy live headroom (`machine.health`: memory `ok`, CPU `< 85%`, `< 2`
+  active builds, not low battery/disk) and has *"Let agents run checks here
+  without asking"* (`machine.checks-allowed.<machineKey>`, default ON, person-only
+  in Settings › Your computers) enabled — unless the person already picked
+  another place or clicked No. Mac app work (`mac_desktop`, `app_control`),
+  busy/stressed local computers, and DAEX Cloud always ask.
 - **The small line.** "iPhone work runs on Mac Studio · your pick for this
   lane · Change" (`ade_card` variant `device_pick`), one per kind, only when
   there was another place to run. "Switch now" moves the chat and tells the
@@ -110,7 +117,7 @@ App Control on another Windows or Linux computer.
 
 | Flag | Means |
 |---|---|
-| (none) | `--code synced`: before a build the copy matches your checkout, uncommitted changes included; your commit must be pushed. |
+| (none) | `--code synced`: before a build the copy matches your checkout, including uncommitted changes and unpushed commits (bundled automatically up to a shared 16 MiB raw cap on your own computers; `--machine cloud` still requires pushing). |
 | `--code as-is` | Use the copy as it is (was `--no-sync`): whatever commit it is on, not your files. Prints that commit and your HEAD; warns on stderr when they differ. |
 | `--code fresh` | Discard changes made there first (was `--discard`). |
 | `--clone` | Clone the repository there first. |

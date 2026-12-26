@@ -3387,6 +3387,7 @@ export function createAppControlLaneController(context: AppControlLaneController
 
   const agentActions = createAppControlAgentActions({
     logger: args.logger,
+    paintHiddenWindow: true,
     resolveProjectRoot: (sessionProjectRoot) => normalizeProjectRoot(sessionProjectRoot, args.projectRoot),
     getActiveSession: () => activeSession,
     updateSession,

@@ -4,18 +4,9 @@ You can use any device on any of the person's machines: an iPhone simulator,
 an Android emulator, a screen (Mac, Windows or Linux Desktop), an app under
 App Control.
 
-**iPhone, Android and Mac app work:** DAEX asks the person itself, on one card
-("Where should iPhone work run?"), and remembers the answer for you and your
-helpers. Just run the command; don't suggest a computer in chat. A refusal
-names the place they picked: use it. If it can't do the job, ask once with
-`daex devices ask ios --change --why "<reason>"` (or `android`, `mac`);
-`--recommend "<machine>"` highlights the place you suggest. While
-the card is open, leave that work alone and carry on with everything else.
+**iPhone and Android checks on your own local computers ($0):** When an online local computer owned by the person has healthy headroom (`healthy`, `checks: auto` in `daex machines list` / `daex devices`), DAEX lets iOS Simulator and Android Emulator checks run there automatically without nagging with an approval card (and leaves a quiet one-line notice with **Change** in chat). DAEX automatically asks with a card ("Where should iPhone/Android work run?") if that computer is `busy` (low memory, high CPU, >= 2 active builds, low battery, low disk), if the person turned off *"Let agents run checks here without asking"* in Settings › Your computers, if Mac desktop / App Control is involved, or if paid DAEX Cloud is needed. Just run the command (or `daex apple plan preview --ask`); don't nag in chat when a healthy own local computer fits. A refusal names the place they picked: use it. If it can't do the job, ask once with `daex devices ask ios --change --why "<reason>"` (or `android`, `mac`); `--recommend "<machine>"` highlights the place you suggest. While a card is open, leave that work alone and carry on with everything else.
 
-**Anything else on another machine:** ask the person first; say which and why.
-Ask once (`daex chat ask`), and put any step that needs their hands there
-(see **Limits** below) in the same question. Once they say yes, do the work
-there yourself.
+**Remote shells (`daex shell start --machine`) and other actions:** Check `daex machines list --projects --text` first. When an own local computer already has this project, is `healthy`, and the command is a normal, non-invasive check (unit tests, typecheck, build verification), run it there directly without nagging and briefly say what ran where. **Ask the person first** (quoting the live load or trade-off, and offering alternatives like another local computer or DAEX Cloud) when the computer is `busy` / low on memory / low battery, does not have the project checked out yet (needs `--clone`), when the job itself is heavy or disruptive (huge clean rebuild, long stress test), when it opens windows on their desktop (App Control — let the picker card ask rather than asking twice), or whenever paid DAEX Cloud is needed. Put any step that needs their hands there (see **Limits** below) in the same question.
 
 ## Find a device, pick it once
 
@@ -75,10 +66,12 @@ emulator, by name; it does not take an id.)
 ## Your code there
 
 A device on another machine runs your code from a copy DAEX keeps there,
-made on first use. Push your commit first. A build (`daex apple launch`,
-`daex android install --gradle`, `daex app-control launch`) brings that copy up
-to your checkout, uncommitted changes included. Taps, screenshots and status
-reads use it as it is.
+made on first use. Unpushed commits travel automatically in a single-head Git
+bundle alongside uncommitted changes (shared 16 MiB raw cap; push first only
+when over 16 MiB, in a shallow clone, with submodules/LFS, or on `--machine cloud`).
+A build (`daex apple launch`, `daex android install --gradle`, `daex app-control launch`)
+brings that copy up to your checkout, uncommitted changes included. Taps,
+screenshots and status reads use it as it is.
 
 | Flag | Means |
 |---|---|

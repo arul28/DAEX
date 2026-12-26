@@ -137,6 +137,7 @@ enum WorkSettingsCatalog {
     "advanced.database-copies": Setting(path: "Repair & reset › Database copies", locked: false),
     "general.reset": Setting(path: "Repair & reset › Reset or uninstall DAEX", locked: true),
     "machines.list": Setting(path: "Your computers", locked: true),
+    "machines.checks-allowed": Setting(path: "Your computers › Let agents run checks here without asking", locked: true),
     "machines.memory": Setting(path: "Repair & reset › Memory", locked: false),
     "general.keep-awake": Setting(path: "Your computers › Keep awake while agents work", locked: true),
     "behaviour.terminal-shell": Setting(path: "Your computers › Terminal shell", locked: false),

@@ -55,6 +55,10 @@ jobs:
           # The PR merge commit and its base parent.
           fetch-depth: 2
           persist-credentials: false
+          # Pushes run every check and only need scripts/ci. Keep the full
+          # checkout on PRs and dispatches. Files missing from disk would
+          # disappear from the import graph and could silently skip tests.
+          sparse-checkout: ${{ github.event_name == 'push' && 'scripts/ci' || '' }}
       # The runner image's own Node: the script uses only node: built-ins.
       - name: Pick the checks this change needs
         id: scope
@@ -105,6 +109,33 @@ jobs:
             entries=('{"platform":"none","os":"ubuntu-latest"}')
           fi
           echo "matrix={\"include\":[$(IFS=,; echo "${entries[*]}")]}" | tee -a "$GITHUB_OUTPUT"
+
+      # Dependabot can bump Vite and its React plugin in separate PRs. A
+      # peer conflict would fail packages after all the shards had started.
+      - uses: actions/setup-node@v7
+        id: web_node
+        if: github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]' && startsWith(github.head_ref, 'dependabot/npm_and_yarn/')
+        continue-on-error: true
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Check npm can resolve the website update before starting the matrix
+        if: steps.web_node.outcome == 'success'
+        working-directory: apps/web
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- package.json package-lock.json; then exit 0; fi
+          # Only a confirmed dependency conflict stops CI. Network errors,
+          # timeouts and any other result leave the real install in charge.
+          log="$RUNNER_TEMP/web-install-plan.log"
+          result=0
+          timeout -k 5s 30s npm ci --dry-run --ignore-scripts --no-audit --no-fund --fetch-retries=0 --color=false >"$log" 2>&1 || result=$?
+          if [[ "$result" == 1 ]] && grep -qx 'npm error code ERESOLVE' "$log"; then
+            cat "$log"
+            echo "::error file=apps/web/package.json::Website dependencies conflict. Resolve them together before running the rest of CI."
+            exit 1
+          elif [[ "$result" != 0 ]]; then
+            echo "::notice::Could not verify npm dependencies early. Continuing with the usual checks."
+          fi
 
   install:
     needs: scope
@@ -216,8 +247,6 @@ jobs:
           KEY: ${{ steps.cache_core.outputs.key }}
         run: |
           scripts/ci/prune-cache-entries.sh "nm-core-v4-${RUNNER_OS}-" "$KEY"
-          scripts/ci/prune-cache-entries.sh "nm-core-v3-${RUNNER_OS}-" "nm-core-v3-${RUNNER_OS}-none" || true
-          scripts/ci/prune-cache-entries.sh "nm-core-v2-${RUNNER_OS}-" "nm-core-v2-${RUNNER_OS}-none" || true
 
       - name: Save core node_modules cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache_core.outputs.cache-hit != 'true' && steps.prune_core.outputs.save != 'false'
@@ -872,6 +901,11 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
+          # The gate compares commit trees, including paths outside this checkout.
+          sparse-checkout: |
+            scripts/ci
+            apps/desktop/scripts
+            apps/desktop/native/ADEDesktopDriverLinux
 
       # A push to main always builds it. A pull request and a dispatch on a
       # pins/* branch build it only when their diff touches it; any other
@@ -959,6 +993,12 @@ jobs:
         if: matrix.platform != 'none'
         with:
           persist-credentials: false
+          # The Windows music host embeds build/icon.ico. Cone mode includes
+          # the parent package.json files for npm run.
+          sparse-checkout: |
+            apps/desktop/build
+            apps/desktop/scripts
+            apps/desktop/native
 
       - uses: actions/setup-node@v7
         if: matrix.platform != 'none'
@@ -1049,8 +1089,8 @@ jobs:
             echo "::error::ci-pass could not read any job results from needs"
             exit 1
           fi
-          # The jobs scope chose to skip. Empty when scope itself failed, so
-          # everything it would have started then counts as a failure.
+          # Only explicit skips count. A failure in scope itself always fails
+          # this gate, even if it already wrote its list.
           scoped_out="$(printf '%s' "$NEEDS_JSON" | jq -r '(.scope.outputs.skip // "[]") | fromjson | .[]')"
           failed=0
           while IFS='=' read -r job result; do

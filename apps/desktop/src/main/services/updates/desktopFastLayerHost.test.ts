@@ -63,7 +63,9 @@ async function restartMacBrain(brain: { onSigterm: "exits" | "respawned" | "hang
         return { status: 0, stdout: "", stderr: "" };
       },
       terminateDeps: {
-        graceTimeoutMs: 1,
+        // A 1 ms deadline can expire before the first liveness check. Keep
+        // the short grace only for the hung process, which always needs SIGKILL.
+        ...(brain.onSigterm === "hangs" ? { graceTimeoutMs: 1 } : {}),
         pidAlive: (pid) => pid === jobPid,
         onForcedStop: () => {},
         kill: (_pid, signal) => {

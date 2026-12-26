@@ -238,10 +238,20 @@ import {
   isRemoteBrainCallerClientName,
   parseForeignCallerSessionId,
 } from "../../desktop/src/shared/runtimeClientNames";
-import type { AgentMachineBridge, MachineCallRequest } from "./services/account/agentMachineBridge";
+import {
+  readLocalMachineHealthSnapshot,
+  type AgentMachineBridge,
+  type MachineCallRequest,
+} from "./services/account/agentMachineBridge";
 import { errorMessage } from "./services/account/machineBridge";
 import { DEVICE_PLACE_CLOUD_LINUX, DEVICE_PLACE_CLOUD_MAC, machinePlace } from "../../desktop/src/shared/devicePicks";
 import { devicePickKindOfAction, devicePickReasonOfAction, isDevicePickDomain } from "../../desktop/src/main/services/devicePicks/devicePickActions";
+import { isAdeCloudComputer } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import {
+  assessMachineLoad,
+  evaluatePeerAutoChecks,
+  type PeerHealthProbeResult,
+} from "../../desktop/src/shared/machineChecksTrust";
 import { mayDeleteRemoteWorkCopy, parentSessionLookup, REMOTE_WORK_COPY_NOT_YOURS, remoteWorkCopyDeleteRequest } from "./services/account/remoteWorkCopyDelete";
 import type { CrossScopeChats } from "./services/chat/crossScopeChats";
 import {
@@ -458,7 +468,7 @@ export type MultiProjectRpcHandlerOptions = {
    * account's other machines. Absent on embedded and test runtimes, which then
    * refuse both methods.
    */
-  agentMachineBridge?: (Pick<AgentMachineBridge, "call" | "listMachines"> & Partial<Pick<AgentMachineBridge, "listAccountMachines">> & {
+  agentMachineBridge?: (Pick<AgentMachineBridge, "call" | "listMachines"> & Partial<Pick<AgentMachineBridge, "listAccountMachines" | "readMachineHealth">> & {
     localMachineKey?: () => string | null | Promise<string | null>;
   }) | null;
   /**
@@ -605,6 +615,12 @@ export type MultiProjectRpcHandlerOptions = {
    * with sync off, whose project runtimes have neither.
    */
   machineScopeAccountStores?: (() => MachineScopeAccountStores) | null;
+  /**
+   * Direct read-only handle to the machine's real `AccountSettingsStore` (with
+   * `hasRelay()` + `health()` + `sync()`), so `machines.list` hydrates account
+   * settings directly instead of calling the public domain action wrapper.
+   */
+  getMachineAccountSettingsStore?: (() => MachineScopeAccountStores["settings"] | null) | null;
   /**
    * The machine scope's Android settings (the SDK, its install, the machine
    * preferences): built once per machine-owned runtime, its events sent to
@@ -1143,6 +1159,7 @@ const RUNTIME_METHODS = new Set([
   "botsRegistry.call",
   "machineInfo.get",
   "machine.bootIdentity",
+  "machine.health",
   "machine.diagnostics",
   "machine.updateAndRestart",
   "machine.switchUpdateTrack",
@@ -4147,6 +4164,11 @@ export function createMultiProjectRpcRequestHandler(
           // `terminal.watch` accepts verified cross-machine watches and delivers
           // structured wakes back via `machines.deliverWake`.
           remoteTerminalWatch: true,
+          // `remoteWork.bundleBase64` unpacks unpushed local commits into the
+          // work copy when `HEAD` is not on `origin` yet.
+          remoteWorkGitBundle: true,
+          // `machine.health` returns compact, privacy-safe CPU/memory/build load.
+          machineHealth: true,
           // A call naming `EXPECTED_REPOSITORY_PARAM` runs only in a checkout
           // this machine proves is that repository (a rename).
           expectedRepositoryCheck: true,
@@ -4264,6 +4286,14 @@ export function createMultiProjectRpcRequestHandler(
         platform: process.platform,
         readAt: Date.now(),
       };
+    }
+
+    // Privacy-safe live load snapshot (CPU, memory stress, disk, battery, build
+    // tool counts) so peer brains and agents can tell whether this computer has
+    // comfortable headroom for automatic checks without waking anything or
+    // leaking paths, projects, or user process names.
+    if (method === "machine.health") {
+      return await readLocalMachineHealthSnapshot(machineProjectLogger);
     }
 
     // Compact, already-redacted diagnostic report from this brain for another
@@ -5716,10 +5746,42 @@ export function createMultiProjectRpcRequestHandler(
         );
       }
       if (method === "machines.list") {
-        return await bridge.listMachines({
+        const roster = await bridge.listMachines({
           includeProjects: params.includeProjects === true,
+          includeHealth: params.includeHealth === true,
           ...(typeof params.projectsBudgetMs === "number" ? { projectsBudgetMs: params.projectsBudgetMs } : {}),
         });
+        // Attach fail-closed `checksAllowed` & `loadStatus` per local machine when requested or available.
+        if (roster.state === "ok" && Array.isArray(roster.machines)) {
+          const { readHydratedMachineChecksSetting } = await import("../../desktop/src/shared/machineChecksTrust");
+          let settingsStore: Parameters<typeof readHydratedMachineChecksSetting>[0] = null;
+          try {
+            settingsStore = options.getMachineAccountSettingsStore?.()
+              ?? options.machineScopeAccountStores?.().settings
+              ?? null;
+          } catch (error: unknown) {
+            machineProjectLogger.warn("machines_list.account_settings_unavailable", { error: errorMessage(error) });
+            settingsStore = null;
+          }
+          return {
+            ...roster,
+            machines: await Promise.all(roster.machines.map(async (entry) => {
+              const load = entry.health ? assessMachineLoad(entry.health) : null;
+              const isCloud = entry.cloud === true;
+              const setting = !isCloud && settingsStore
+                ? await readHydratedMachineChecksSetting(settingsStore, entry.machineKey, { logger: machineProjectLogger })
+                : null;
+              return {
+                ...entry,
+                ...(load ? { loadStatus: load.status, loadSummary: load.summary } : {}),
+                // Cloud computers NEVER auto-allow checks; local computers report their setting (fail closed when unread/cold).
+                checksAllowed: isCloud ? false : (setting && setting.loaded ? setting.allowed : null),
+                ...(setting && setting.loaded && setting.explicit ? { checksAllowedExplicit: true } : {}),
+              };
+            })),
+          };
+        }
+        return roster;
       }
       const machine = typeof params.machine === "string" ? params.machine.trim() : "";
       const requestParams = isRecord(params.request) ? params.request : {};
@@ -5785,14 +5847,48 @@ export function createMultiProjectRpcRequestHandler(
           if (!located) {
             throw new Error("DAEX couldn't verify where this chat's device work is allowed to run. Ask the person first.");
           }
-          const deviceWorkFor = await loadDeviceWorkFor();
+          const [{ deviceWorkFor }, { isAutoAllowedChecksDomain, readHydratedMachineChecksSetting }] = await Promise.all([
+            import("../../desktop/src/main/services/adeActions/registry"),
+            import("../../desktop/src/shared/machineChecksTrust"),
+          ]);
+          const eligibleForAutoChecks = !target.ownRunner
+            && !target.isCloud
+            && !isAdeCloudComputer()
+            && isAutoAllowedChecksDomain(work.domain, kind);
+          const autoAllowChecks = async () => {
+            const [setting, health]: [
+              Awaited<ReturnType<typeof readHydratedMachineChecksSetting>>,
+              PeerHealthProbeResult,
+            ] = await Promise.all([
+              readHydratedMachineChecksSetting(located!.runtime.accountSettingsStore, target.machineKey, { logger: machineProjectLogger }),
+              bridge.readMachineHealth
+                ? bridge.readMachineHealth(target.machineKey, 2_500).catch((error: unknown): PeerHealthProbeResult => {
+                    machineProjectLogger.warn("device_pick.peer_health_failed", { machineKey: target.machineKey, error: errorMessage(error) });
+                    return { status: "unavailable", reason: errorMessage(error) };
+                  })
+                : Promise.resolve<PeerHealthProbeResult>({ status: "unavailable", reason: "no_health_reader" }),
+            ]);
+            return evaluatePeerAutoChecks({
+              verifiedOwn: target.verifiedOwn,
+              isCloud: target.isCloud,
+              ownRunner: target.ownRunner,
+              hostIsCloud: isAdeCloudComputer(),
+              domain: work.domain,
+              kind,
+              machineName: target.machineName,
+              setting,
+              health,
+            });
+          };
           await deviceWorkFor(located.runtime).picks.authorize({
             kind,
             chatSessionId: callerChat,
             laneId: null,
             target: target.ownRunner ? (target.onMac ? DEVICE_PLACE_CLOUD_MAC : DEVICE_PLACE_CLOUD_LINUX) : machinePlace(target.machineKey),
+            targetLabel: target.ownRunner ? undefined : target.machineName,
             why: devicePickReasonOfAction(work.action),
             approved: target.ownRunner,
+            alwaysAllowed: eligibleForAutoChecks ? autoAllowChecks : null,
           });
         }
         : undefined;
