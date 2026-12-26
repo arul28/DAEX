@@ -6,10 +6,14 @@ import test from "node:test";
 
 import { createDurationShardSequencer } from "./test-shards.mjs";
 
-// Stands in for Vitest's BaseSequencer: it only stores the context.
+// Stand in for the order Vitest would choose without recorded timings.
 class FakeBaseSequencer {
   constructor(ctx) {
     this.ctx = ctx;
+  }
+
+  async sort(specs) {
+    return [...specs].reverse();
   }
 }
 
@@ -39,7 +43,7 @@ async function runAllShards(count, durationsFile) {
   const parts = [];
   for (let index = 1; index <= count; index += 1) {
     const sequencer = new Sequencer({ config: { root: ROOT, shard: { index, count } } });
-    parts.push(await sequencer.shard(reordered(allSpecs(), index)));
+    parts.push(await sequencer.sort(await sequencer.shard(reordered(allSpecs(), index))));
   }
   return parts;
 }
@@ -80,12 +84,17 @@ for (const [name, content] of [
   });
 }
 
-test("recorded durations make the shards about equal", async () => {
+test("recorded durations balance shards and start their longest files first", async () => {
   const durationsFile = durationsFileWith(
     JSON.stringify({ files: Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`src/file${i}.test.ts`, (i + 1) * 1000])) }),
   );
   const msOf = ([, file]) => (Number(/file(\d+)/.exec(file)[1]) + 1) * 1000;
-  const loads = (await runAllShards(4, durationsFile)).map((part) => part.reduce((sum, spec) => sum + msOf(spec), 0));
+  const parts = await runAllShards(4, durationsFile);
+  for (const part of parts) {
+    const times = part.map(msOf);
+    assert.deepEqual(times, [...times].sort((a, b) => b - a));
+  }
+  const loads = parts.map((part) => part.reduce((sum, spec) => sum + msOf(spec), 0));
   const total = loads.reduce((a, b) => a + b, 0);
   // A split by count alone puts 10 files in each shard and can differ by far
   // more; the heaviest file here is 40 s of a 835 s total.
