@@ -121,6 +121,7 @@ import {
   type CloudEnv,
   type ComputerRow,
 } from "./store";
+import { passFor } from "./deleteGate";
 import { createAnswerOf, type CreateComputerExtras, type CreateComputerOutcome } from "./createOutcome";
 import { accountOnBeta, channelTemplate, launchChannel, readUpdateChannel, readUpdateTargets } from "./updates";
 import { repoSnapshotsEnabled, resolveLaunchSnapshot } from "./repoSnapshots";
@@ -2787,7 +2788,7 @@ async function deleteLaunchComputer(
   }
   const laneMarked = await markContinuedLaneKept(env, row, computer);
   try {
-    await deleteComputer(env, provider, computer, why, now);
+    await deleteComputer(env, provider, passFor(computer, "unused"), why, now);
     return "deleted";
   } catch (error) {
     // A Mac whose drive NoMac still saves can't be deleted yet: it is marked, holds no place and meters
@@ -2947,7 +2948,7 @@ async function deleteOwedComputers(env: CloudEnv, provider: CloudProvider, now: 
       continue;
     }
     try {
-      await deleteComputer(env, provider, computer, args, now);
+      await deleteComputer(env, provider, passFor(computer, "decided"), args, now);
       if (after) await runAfterSteps(env, provider, computer, after, now, why?.reason);
     } catch (error) {
       if (error instanceof CloudProviderError && error.code === TRY_AGAIN_CODE) {
@@ -3846,7 +3847,7 @@ export async function failUnjoinedLaunches(
       const computer = await ownedComputer(env, row.user_id, row.instance_id!);
       if (!computer) continue;
       await markContinuedLaneKept(env, row, computer);
-      await deleteComputer(env, provider, computer, { who: "launch_continue", reason: "launch_continue_failed" }, now);
+      await deleteComputer(env, provider, passFor(computer, "unused"), { who: "launch_continue", reason: "launch_continue_failed" }, now);
       logCloud("cloud.launch_continue_failed_lane_kept", { userId: row.user_id, launchId: row.launch_id, instanceId: row.instance_id });
     } catch (error) {
       reportCloudFailure("cloud.launch_continue_failed_end_failed", { launchId: row.launch_id, code: error instanceof CloudProviderError ? error.code : "unknown" });

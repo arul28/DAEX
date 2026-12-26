@@ -904,8 +904,9 @@ for the current branch tips.
   `setAside`) until the lane gets them back or the 30 days end.
 - **A local branch that no lane names** (made by hand, or kept when its lane was
   deleted) is work too, while it has commits that no branch or pull request on
-  GitHub, no lane's own branch and no squash merge holds (`unownedBranches.ts`,
-  a fixed number of git calls a round). The save makes one more entry for it,
+  GitHub and no lane's own branch holds (`unownedBranches.ts`,
+  a fixed number of git calls a round). Files that look the same on GitHub are
+  no proof: a commit and its revert give the base's files. The save makes one more entry for it,
   `branch:<hash>`, after the lanes: the time can end during a long list of old
   branches. The work check (`cloudPushWork.ts`) and the
   dashboard name it; a free never pushes it. When GitHub doesn't say which pull
@@ -952,13 +953,31 @@ for the current branch tips.
   build and cache folders are left out (`REBUILDABLE`, `cloudIgnoredFiles.ts`). A file outside
   them that doesn't fit fails the save, so the computer stays. No name reaches
   the server: the disk report has counts only, and `copied` is the server's own
-  record of the last save (`cloud_computer_saves`). A file that can't go back
-  (another one is there, or a link on Windows) leaves its copy stored, and
-  the person is told how many (`savedWorkLeftSentence`).
+  record of the last save (`cloud_computer_saves`). Migration 0163 removes the
+  names that older reports left there. A file that can't go back
+  (another one is there, or a link on Windows) leaves every copy that has it
+  stored, the lane's and the main folder's, and the person is told how many
+  (`savedWorkLeftSentence`).
 - After each save, `POST /cloud/backups/report` names every lane and those branches; it is
   `current` only when each is clean or saved. A report holds 200 lines: above
   that, saved branches are left out first, then clean lanes. The sleep request names the report,
   then `backup_rest_at` is set; any start clears it.
+- **One gate for every delete** (`deleteGate.ts`): `deleteComputer` takes a
+  `DeletePass`, and only the gate makes one, for a lane delete, a scout's, an
+  archive, the idle cleanup, a plan change, a free, a move and the retry job. It takes
+  the delete's claim first, then reads the computer (`getInstance`: only that
+  read says "gone", never a 404 of a command) and the reason again. The reasons:
+  - the last save holds everything: it is the very report, and the very rest,
+    that this delete counts on, and it says `ignored_saved = 1`. A count of
+    zero files from an older report proves nothing;
+  - a person said to delete it without a copy (`withoutCopy`: "Delete without a
+    copy", "Delete anyway"). No cleanup has this reason: it keeps the computer
+    and says why;
+  - another computer took its place, with its files.
+- **A stored copy goes by one function** (`removeCopies`, `laneBackups.ts`): when
+  the person deletes it, when its computer went and nobody can want it back, or
+  when the client says that it has it. A client names the git copy and the
+  `ignored:` copy apart, so one that doesn't know the second leaves it stored.
 - Every cleanup uses `saveBeforeDelete`. Non-idle cleanups first run
   `prepare-stop --for-delete`, which freezes new turns and terminals
   (`cloudDeleteFreeze.ts`) so nothing is written after the save.
@@ -984,13 +1003,15 @@ for the current branch tips.
 - **A deleted lane's copies stay 30 days** (`deletedLanes.ts`,
   `CLOUD_DELETED_LANE_KEEP_MS`), as a local lane's do, listed in Settings ›
   Deleted & Archived › Recently deleted (`GET /cloud/lanes/deleted`), with the
-  files git ignores. The server makes the last save itself (`finalLaneSave`,
-  `routes.ts`) for every lane delete, also from an older app, and deletes only
-  the computer that still rests from exactly that save. 409 `work_not_saved` or
+  files git ignores. The server makes the last save itself (`groundOfAskedDelete`,
+  `routes.ts`) for every delete of a computer that DAEX ran on, also from an
+  older app, and deletes only while that save is still the last word. 409 `work_not_saved` or
   `work_changed` deletes nothing; `withoutCopy` ("Delete without a copy") is the
   person's way past it. Restore makes it a lane without a computer again, until
   the 30 days end. A removal claims its lane first (`removing_at`), so a restore
-  and a cleanup never both win. When the account's 1 GB is full, the oldest
+  and a cleanup never both win, and a delete cleans up only what it kept itself
+  (`deleted_at`): a lane restored while its delete still runs keeps its copies.
+  When the account's 1 GB is full, the oldest
   deleted lane goes first. An account delete removes all at once.
 - **An archived lane keeps no computer** (`laneArchive.ts`). Every report before a
   rest says whether the lane is archived (`archivedAt`, null when it is in use)
@@ -3110,7 +3131,7 @@ never a pin.
   wake): its warning shows that read's work, Delete waits for the read, and
   it sends that read's stamp the same way.
   The server deletes only while the computer still rests from that same
-  rest, in the claim's one write (`claimSavedDelete`); a start since, from
+  rest, read again under the claim (`passDeleteGate`); a start since, from
   any device, refuses it with `409 work_changed` or `computer_awake`, nothing
   is deleted, and the person checks again (a notice, not a failure).
 - **Keep the lane on a fresh computer**: push first, then the server deletes the

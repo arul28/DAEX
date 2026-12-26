@@ -3,7 +3,6 @@ import path from "node:path";
 import { FIRST_COMMIT } from "../../../../../account-directory/src/artifacts/contract";
 import { BRAND } from "../../../shared/brand";
 import { localBranchNamesOfLaneRef } from "../../../shared/laneBaseResolution";
-import { changesAlreadyIn } from "./branchSafety";
 import { runGit } from "./git";
 import { GIT_ENGLISH_MESSAGES_ENV, GIT_NO_LAZY_FETCH_ENV } from "./gitReadEnv";
 import { readGithubTips } from "./savedOnGithub";
@@ -27,9 +26,6 @@ export type UnownedBranch = {
 
 const READ_TIMEOUT_MS = 60_000;
 const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
-/** Each squash-merge check is a few git calls, so only the newest branches get one. The rest count as not saved. */
-const SQUASH_CHECKS = 20;
-const SQUASH_CHECK_TIMEOUT_MS = 10_000;
 const READ_ENV: NodeJS.ProcessEnv = { GIT_TERMINAL_PROMPT: "0", ...GIT_ENGLISH_MESSAGES_ENV, ...GIT_NO_LAZY_FETCH_ENV };
 const DEFAULT_BRANCH_REFS = ["refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master"];
 
@@ -63,7 +59,7 @@ async function wholeAnswer(cwd: string, args: string[], stdin?: string): Promise
  * The number of git calls is fixed, whatever the number of branches: the
  * branches, and the commits GitHub lacks with their parents; what each branch
  * holds is worked out from those. Only when a branch is left after that comes
- * the question about pull requests, and the squash-merge check of the newest.
+ * the question about pull requests, which keep a squash-merged branch's commits.
  */
 export async function readUnownedBranches(args: {
   cwd: string;
@@ -71,8 +67,6 @@ export async function readUnownedBranches(args: {
   laneRefs: ReadonlyArray<string | null | undefined>;
   /** The commits GitHub's branches are at, as asked just now (all here). Without it, origin's remote-tracking refs say: right after a fetch with prune, or for display. */
   onGithub?: readonly string[];
-  /** False once the caller's time is up: the branches not checked for a squash merge by then count as not saved. */
-  mayGoOn?: () => boolean;
 }): Promise<UnownedBranch[]> {
   const { cwd } = args;
   const listed = await wholeAnswer(cwd, ["for-each-ref", "--sort=-committerdate", "--format=%(objectname) %(refname)", "refs/heads", ...(args.onGithub ? DEFAULT_BRANCH_REFS : ["refs/remotes/origin"])]);
@@ -118,20 +112,5 @@ export async function readUnownedBranches(args: {
   // GitHub keeps a pull request's commits after its branch is gone too. No answer: these count as not saved.
   const github = await readGithubTips(cwd);
   if (github.ok) branches = left(branches, missingFrom([...lanesHold, ...github.tips]));
-
-  // Squash-merged: its changes are in the default branch, as far as GitHub has that one.
-  const base = defaultBranch && !missing.has(defaultBranch) ? defaultBranch : null;
-  const merged = new Set<(typeof branches)[number]>();
-  // Following renames takes seconds on an old branch that conflicts, so a merge without them rules those out first.
-  const conflicts = async (sha: string) =>
-    (await runGit(["-c", "merge.renames=false", "merge-tree", "--write-tree", base!, sha], { cwd, timeoutMs: SQUASH_CHECK_TIMEOUT_MS, env: READ_ENV })).exitCode !== 0;
-  // A branch that ends where it started (a commit and its revert) would read as merged, and nothing has its commits.
-  const changesFiles = async (sha: string) =>
-    (await runGit(["diff", "--quiet", "--no-ext-diff", "--no-renames", "--ignore-submodules=none", `${base!}...${sha}`], { cwd, timeoutMs: SQUASH_CHECK_TIMEOUT_MS, env: READ_ENV })).exitCode === 1;
-  for (const branch of base ? branches.slice(0, SQUASH_CHECKS) : []) {
-    const { sha } = branch;
-    if (args.mayGoOn?.() === false) break;
-    if (!(await conflicts(sha)) && await changesFiles(sha) && await changesAlreadyIn(cwd, base!, sha, SQUASH_CHECK_TIMEOUT_MS)) merged.add(branch);
-  }
-  return branches.filter((branch) => !merged.has(branch)).map(({ name, sha }) => ({ name, tip: sha, ahead: missingFrom([sha]).size, offGithub: (commit) => missing.has(commit), ...(github.ok ? {} : { unchecked: true as const }) }));
+  return branches.map(({ name, sha }) => ({ name, tip: sha, ahead: missingFrom([sha]).size, offGithub: (commit) => missing.has(commit), ...(github.ok ? {} : { unchecked: true as const }) }));
 }

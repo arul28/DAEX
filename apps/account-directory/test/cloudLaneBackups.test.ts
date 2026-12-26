@@ -1,6 +1,8 @@
+import fs from "node:fs";
+import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { afterComputerDeleted } from "../src/cloud/computerDeleteAfter";
-import { deleteBackupsOfMovedLane, routeLaneBackups } from "../src/cloud/laneBackups";
+import { removeCopiesOfMovedLane, routeLaneBackups } from "../src/cloud/laneBackups";
 import { CLOUD_BACKUP_MAX_ACCOUNT_BYTES, CLOUD_DELETED_LANE_KEEP_MS } from "../src/cloud/contract";
 import { pruneDeletedLanes, routeDeletedLanes } from "../src/cloud/deletedLanes";
 import { listLanesWithoutComputer } from "../src/cloud/lanesWithoutComputer";
@@ -97,8 +99,34 @@ describe("a backup delete that an upload overtakes", () => {
   it("a lane that moved to the person's own machine leaves the copies that machine couldn't take, and every other lane's", async () => {
     uploading = false;
     for (const laneId of ["lane-1", stagedVersionId("lane-1"), stagedVersionId("lane-2"), unownedBranchId("/w/web", "old")]) seedCopy("key-b", laneId);
-    await deleteBackupsOfMovedLane(env, "user-1", "lane-1");
+    await removeCopiesOfMovedLane(env, "user-1", "lane-1", NOW);
     expect(await lanes()).toEqual([stagedVersionId("lane-1"), unownedBranchId("/w/web", "old"), stagedVersionId("lane-2")].sort());
+  });
+
+  it("keeps the files git ignored until an app names that very copy, and an older app's move leaves them to the 30-day undo", async () => {
+    uploading = false;
+    const ignored = ignoredCopyId("lane-1");
+    for (const laneId of ["lane-1", ignored, "ignored:main", unownedBranchId("/w/web", "old")]) seedCopy("key-b", laneId);
+    // The branch is back on the person's machine: nothing else is said.
+    expect(await ask("POST", `key-b/${unownedBranchId("/w/web", "old")}/forget`)).toEqual([200, "done"]);
+    expect(await lanes()).toEqual([ignored, "ignored:main", "lane-1"].sort());
+    expect(await ask("POST", "key-b/ignored:main/forget")).toEqual([200, "done"]);
+    // It says that the lane's Git work is there, and doesn't know of the rest.
+    await removeCopiesOfMovedLane(env, "user-1", "lane-1", NOW);
+    expect(await lanes()).toEqual([ignored]);
+    expect((await env.DB.prepare("select lane_id, deleted_at from cloud_deleted_lanes").all()).results).toEqual([{ lane_id: "lane-1", deleted_at: NOW }]);
+  });
+
+  it("no name of a file git ignores stays on the server", async () => {
+    const stored = async (json: string) => {
+      exec("update cloud_computers set ignored_files_json = ?", json);
+      const sql = fs.readFileSync(path.join(__dirname, "../migrations/0163_deleted_and_archived_cloud_lanes.sql"), "utf8");
+      exec(sql.slice(sql.indexOf("update cloud_computers set ignored_files_json = json_remove("), sql.indexOf("update cloud_computers set ignored_files_json = null")));
+      exec(sql.slice(sql.indexOf("update cloud_computers set ignored_files_json = null")));
+      return (await env.DB.prepare("select ignored_files_json as json from cloud_computers").first<{ json: string | null }>())!.json;
+    };
+    expect(JSON.parse((await stored(JSON.stringify({ checkedAt: 5, paths: [".env", "a/.env"], more: 1, rebuildable: 2, copied: true })))!)).toEqual({ checkedAt: 5, paths: [], more: 3, rebuildable: 2 });
+    expect(await stored("{.env")).toBeNull();
   });
 });
 
@@ -107,9 +135,9 @@ describe("a deleted lane's 30-day undo", () => {
     const response = await routeDeletedLanes(new Request(`https://directory.test/cloud/lanes/deleted${path}`, { method }), `/cloud/lanes/deleted${path}`, env, "user-1", NOW);
     return [response.status, ((await response.json()) as { lanes?: { laneId: string }[] }).lanes?.map((lane) => lane.laneId) ?? "done"];
   };
-  const deleteLane = async () => {
-    exec("update cloud_computers set deleted_at = ? where instance_id = ?", NOW, COMPUTER.instance_id);
-    return await afterComputerDeleted(env, { ...COMPUTER, lane_name: "Fix login", lane_project_origin: "github.com/acme/web", lane_branch: "fix-login" }, true);
+  const deleteLane = async (at = NOW) => {
+    exec("update cloud_computers set deleted_at = ? where instance_id = ?", at, COMPUTER.instance_id);
+    return await afterComputerDeleted(env, { ...COMPUTER, deleted_at: at, lane_name: "Fix login", lane_project_origin: "github.com/acme/web", lane_branch: "fix-login" }, true);
   };
   const readable = async () => {
     const url = new URL("https://directory.test/cloud/backups/key-b/lane-1");
@@ -139,6 +167,32 @@ describe("a deleted lane's 30-day undo", () => {
     expect(await deleteLane()).toBe(true);
     expect(await lanes()).toEqual(all);
     expect(await deletedLanes("GET")).toEqual([200, []]);
+  });
+
+  it("a restore right after the delete was written, and a late try of an older delete, take nothing of the lane", async () => {
+    uploading = false;
+    const all = ["lane-1", ignoredCopyId("lane-1"), unownedBranchId("/w/web", "old")].sort();
+    for (const laneId of all) seedCopy("key-a", laneId);
+    const DB = env.DB;
+    let restored = false;
+    env.DB = Object.assign(Object.create(DB) as D1Database, { batch: async (statements: D1PreparedStatement[]) => {
+      const results = await DB.batch(statements);
+      if (!restored) {
+        restored = true;
+        expect(await deletedLanes("POST", "/lane-1/restore")).toEqual([200, "done"]);
+      }
+      return results;
+    } });
+    expect([await deleteLane(), restored]).toEqual([true, true]);
+    env.DB = DB;
+    expect(await lanes()).toEqual(all);
+    expect((await listLanesWithoutComputer(env, "user-1")).map((lane) => lane.laneId)).toEqual(["lane-1"]);
+
+    // Deleted again since, and its removal began: the older delete neither stops that nor moves its time.
+    exec("delete from cloud_lanes_without_computer");
+    exec("insert into cloud_deleted_lanes (user_id, lane_id, lane_name, type, cpu, memory_gb, former_instance_id, deleted_at, removing_at) values ('user-1', 'lane-1', 'x', 'default', 2, 4, 'gone', ?, 1)", NOW + 1);
+    await deleteLane();
+    expect((await env.DB.prepare("select deleted_at, removing_at from cloud_deleted_lanes").all()).results).toEqual([{ deleted_at: NOW + 1, removing_at: 1 }]);
   });
 
   it("a lane whose only work is files git ignores has an undo too", async () => {

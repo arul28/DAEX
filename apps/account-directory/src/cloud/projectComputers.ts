@@ -9,9 +9,10 @@ import {
 import { launchOriginOf, UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, fail, json, readJson } from "./http";
 import { projectKeysOf } from "./repositoryAddresses";
 import { laneWorkOfRow } from "./diskUsage";
-import { claimComputerDelete, cleanupBusy } from "./jobs";
+import { deleteThroughGate } from "./deleteGate";
+import { cleanupBusy } from "./jobs";
 import { laneFactsOfRow } from "./lanesWithoutComputer";
-import { deleteClaimedComputer, saveBeforeDelete, stillRestsWithBackups, unfreezeComputer } from "./planCleanup";
+import { saveBeforeDelete } from "./planCleanup";
 import { cloudSizeFor, isMeteredStatus, tierOf } from "./plans";
 import { CloudProviderError, isGoneError, type CloudProvider } from "./provider";
 import { listComputers, logCloud, ownedComputer, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
@@ -158,16 +159,10 @@ async function runOne(env: CloudEnv, provider: CloudProvider, row: JobRow): Prom
       logCloud("cloud.project_delete_computer_kept", { instanceId: computer.instance_id, code: work.code });
       return settle(env, row, "kept", work.reason);
     }
-    // A start since the check takes it out of rest: its lanes may have changed.
-    if (work.resting && !(await stillRestsWithBackups(env, computer.instance_id))) return settle(env, row, "kept", "Someone started this computer while DAEX saved it.");
-    // The save took minutes, so a move may have begun meanwhile.
-    const now = Date.now();
-    const held = await claimComputerDelete(env, computer.instance_id, now, { waits: true });
-    if (held) {
-      if (!work.resting) await unfreezeComputer(env, provider, computer.instance_id);
-      return await (held.code === "computer_deleting" ? wait(env, row) : settle(env, row, "kept", held.message));
-    }
-    await deleteClaimedComputer(env, provider, computer, { who: "project_delete", reason: "project_delete" }, { claimedAt: now, frozen: !work.resting });
+    // The save took minutes, so a move may have begun meanwhile, or someone may have used it.
+    const gone = await deleteThroughGate(env, provider, computer, { who: "project_delete", reason: "project_delete" },
+      { ground: { kind: "saved", saved: work.saved }, claim: { at: Date.now(), waits: true }, frozen: !work.resting });
+    if (!gone.ok) return await (gone.code === "computer_deleting" ? wait(env, row) : settle(env, row, "kept", gone.reason));
     logCloud("cloud.project_delete_computer_deleted", { instanceId: computer.instance_id });
     return settle(env, row, "deleted", null);
   } catch (error) {

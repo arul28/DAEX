@@ -12,6 +12,8 @@ import {
   idleCleanupSaveSentence,
   idleCleanupWhen,
   idleHeldKindOf,
+  CLOUD_SAVE_CHATS_LEFT_SENTENCE,
+  CLOUD_SAVE_FILES_LEFT_SENTENCE,
   idleHeldReasonNow,
   idleHeldWords,
   idleSoonerSentence,
@@ -25,7 +27,8 @@ import { isCloudBlocked, notBlockedSql } from "./blocks";
 import { laneFactsOf, laneFactsOfRow, mergeLaneFacts, namesLane } from "./lanesWithoutComputer";
 import { borrowerPhrase, borrowingChatTitle } from "./runnerComputers";
 import { cloudSizeFor, isRestingStatus, tierOf } from "./plans";
-import { BACKUP_NEVER_SAVED_CODE, BACKUP_STATE_CODES, deleteClaimedComputer, saveBeforeDelete } from "./planCleanup";
+import { BACKUP_NEVER_SAVED_CODE, BACKUP_STATE_CODES, deleteThroughGate } from "./deleteGate";
+import { saveBeforeDelete } from "./planCleanup";
 import { IGNORED_FILES_COPIED_SQL } from "./laneBackups";
 import { CloudProviderError, isGoneError, type CloudProvider } from "./provider";
 import {
@@ -302,7 +305,8 @@ export function idleStateOf(computer: IdleColumns, account: AccountRow, liveUsed
   const emailedForDelete = announced && emailed != null
     && emailed >= lastEmailDue - EMAIL_SLACK_MS && now - emailed >= rule.afterLastEmailMs;
   // A held computer whose lanes aren't saved cannot be deleted yet: never send false delete warnings while unsaved.
-  const unsaved = held != null && (computer.backup_rest_at == null || computer.backup_report_state !== "current");
+  const unsaved = held != null && (computer.backup_rest_at == null || computer.backup_report_state !== "current"
+    || held.reason === CLOUD_SAVE_FILES_LEFT_SENTENCE || held.reason === CLOUD_SAVE_CHATS_LEFT_SENTENCE);
   const needsWarning = !unsaved && !announced && now >= targetDeletesAt - rule.leadMs;
   const needsEmail = !unsaved && announced && now >= emailRetryAt && (!held || now >= held.retryAt - rule.leadMs)
     && (emailed == null || (emailed < lastEmailDue - EMAIL_SLACK_MS && now >= nextEmailAt(lastEmailDue, emailed, rule.daily)));
@@ -1025,8 +1029,12 @@ async function saveAndDelete(env: CloudEnv, provider: CloudProvider, waitUntil: 
     const lane = mergeLaneFacts(laneFactsOfRow(computer), laneFactsOf(work.metadata));
     const laneKept = namesLane(lane);
     try {
-      await deleteClaimedComputer(env, provider, computer, { who: "system", reason: "idle_cleanup", powerReason: `idle_cleanup_day_${fresh.state.rule.days}` },
-        { claimedAt: now, keepLane: laneKept ? { lane, reason: "idle_cleanup" } : null });
+      const gone = await deleteThroughGate(env, provider, computer, { who: "system", reason: "idle_cleanup", powerReason: `idle_cleanup_day_${fresh.state.rule.days}` },
+        { ground: { kind: "saved", saved: work.saved }, claim: { heldAt: now }, keepLane: laneKept ? { lane, reason: "idle_cleanup" } : null });
+      if (!gone.ok) {
+        logCloud("cloud.idle_cleanup_came_back", { instanceId: computer.instance_id, how: gone.code });
+        return;
+      }
     } catch (error) {
       // Its work is saved; the delete is tried again after a wait, never every minute.
       reportCloudFailure("cloud.idle_cleanup_delete_failed", { instanceId: computer.instance_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
@@ -1072,7 +1080,8 @@ async function hold(env: CloudEnv, waitUntil: CloudWaitUntil, fresh: Fresh, reas
   // its next rest without an email. A borrowed one has no lane whose next message
   // wakes it, and a sleep the server made (no check-in, no sign-in) leaves no
   // report either: its person is told once, or it holds a place for good.
-  const untold = code === BACKUP_NEVER_SAVED_CODE && !computer.runner_chat_id;
+  // Nor did it when an older DAEX saved it, which never says that it has the files git ignores.
+  const untold = (code === BACKUP_NEVER_SAVED_CODE || reason === CLOUD_SAVE_FILES_LEFT_SENTENCE) && !computer.runner_chat_id;
   if (BACKUP_STATE_CODES.has(code)) {
     // Expected backup-state hold (`backup_not_current` / `backup_never_saved`): the guard
     // held deletion safely; keep the structured log and drop the noisy Sentry alert.

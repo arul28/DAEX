@@ -17,6 +17,7 @@ import {
   type AccountRow,
   type CloudEnv,
 } from "./store";
+import { passFor } from "./deleteGate";
 
 /**
  * Everything ADE Cloud holds for an account being deleted (Clerk `user.deleted`):
@@ -44,7 +45,7 @@ export async function deleteCloudAccount(
     const provider = createComputerProvider(env as CloudEnv);
     if (!provider) throw new Error("no_provider_key");
     for (const computer of real) {
-      await deleteComputer(env, provider, computer, { who: "system", reason: "account_deleted" }, now);
+      await deleteComputer(env, provider, passFor(computer, "decided"), { who: "system", reason: "account_deleted" }, now);
     }
   }
   // Any Mac drive still kept under the account's label (a Mac closed earlier whose drive delete failed).

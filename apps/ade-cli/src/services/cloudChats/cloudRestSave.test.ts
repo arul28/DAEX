@@ -130,6 +130,27 @@ describe("createCloudRestSave capsules", () => {
     };
   };
 
+  // A delete and an archive take the computer on that word: a save that couldn't read an archived lane's sessions never says it.
+  it.each([["reads every lane", true], ["can't read the lanes after their code is saved", false]])("says that all is saved only when it %s", async (_label, readable) => {
+    const told: unknown[] = [];
+    const runtime = {
+      projectId: "project-1", projectRoot: "/nowhere", sessionService: { list: () => [] }, agentChatService: {},
+      laneService: { list: async () => { if (!readable) throw new Error("database is locked"); return []; } },
+    } as unknown as AdeRuntime;
+    const saver = createCloudRestSave({
+      adeHome: fs.mkdtempSync(path.join(os.tmpdir(), "ade-rest-save-")), instanceId: "instance-1", logger: { info: () => {}, warn: () => {} }, machineKey: () => "machine-1",
+      api: async () => ({
+        laneBackups: async () => [], putEventWakes: async () => null, setPrWakes: async () => null,
+        reportLaneBackups: async (report: { allSaved?: boolean }) => { told.push(report.allSaved === true); return { state: "current" }; },
+      }) as unknown as CloudApiClient,
+      openRuntimes: async () => [{ projectId: "project-1", runtime }], accountUserId: () => null,
+      flushChats: async () => ({ remaining: 0, timedOut: false }) as CloudChatUploadPendingResult,
+      backupLanes: async () => ({ complete: true, lanes: [], archivedAt: 5, lanesInUse: [] }),
+    });
+    expect((await saver.save({ budgetMs: 60_000, reason: "idle", stillIdle: () => true })).backups).toMatchObject({ state: "current" });
+    expect(told).toEqual(readable ? [false, true] : [false]);
+  });
+
   it("the idle step saves a changed chat's history once, and again only after the chat changes", async () => {
     const rest = setup();
     expect((await rest.idleSave()).capsules).toBe(1);

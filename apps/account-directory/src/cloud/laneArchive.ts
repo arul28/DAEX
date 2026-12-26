@@ -25,10 +25,9 @@
 import { isCloudBlocked } from "./blocks";
 import { fail, json, readJson, UNREADABLE_REQUEST_MESSAGE } from "./http";
 import { CLOUD_PATHS, type CloudLaneArchiveAsks } from "./contract";
-import { claimComputerDelete, cleanupBusy, unclaimComputerDelete } from "./jobs";
+import { deleteThroughGate, lastSave, readInstance } from "./deleteGate";
+import { cleanupBusy } from "./jobs";
 import { laneArchiveStatement, laneFactsOf, laneFactsOfRow, mergeLaneFacts, namesLane } from "./lanesWithoutComputer";
-import { deleteClaimedComputer } from "./planCleanup";
-import { isMeteredStatus } from "./plans";
 import { SAVED_RUNNER_OWNERS_SQL } from "./runnerComputers";
 import { callingComputer } from "./sessionCopies";
 import { CloudProviderError, type CloudProvider } from "./provider";
@@ -72,31 +71,20 @@ async function freeArchivedComputer(env: CloudEnv, provider: CloudProvider, inst
   if (!computer) return "not_resting";
   if (await isCloudBlocked(env, computer.user_id)) return "blocked";
   if (await cleanupBusy(env, instanceId)) return "busy";
-  const now = Date.now();
-  // From here no wake goes through. One that passed before the claim cleared the rest, so it is read again.
-  if (await claimComputerDelete(env, instanceId, now, { waits: true })) return "busy";
   try {
-    const instance = await provider.getInstance(instanceId).catch((error: unknown) => {
-      // Gone at the provider already (a close that failed): only the row is left to close.
-      if (error instanceof CloudProviderError && error.status === 404) return null;
-      throw error;
-    });
-    if ((instance && isMeteredStatus(instance.status)) || !await freeable()) {
-      await unclaimComputerDelete(env, instanceId, now);
-      return "not_resting";
-    }
+    const save = await lastSave(env, instanceId, { chats: true, restingOnly: true });
+    if (!save.ok) return "not_resting";
     const borrowed = await env.DB.prepare("select 1 from cloud_chat_runners where instance_id = ?").bind(instanceId).first() != null;
-    const lane = mergeLaneFacts(laneFactsOfRow(computer), laneFactsOf(instance?.metadata));
+    const lane = mergeLaneFacts(laneFactsOfRow(computer), laneFactsOf((await readInstance(provider, instanceId))?.metadata));
     // Without a name the lane could not be listed, and would be lost.
-    if (!borrowed && !namesLane(lane)) {
-      await unclaimComputerDelete(env, instanceId, now);
-      return "failed";
-    }
-    await deleteClaimedComputer(env, provider, computer, { who: "archive", reason: borrowed ? "chat_archived" : "lane_archived" }, { claimedAt: now, keepLane: borrowed ? null : { lane, reason: "freed" } });
+    if (!borrowed && !namesLane(lane)) return "failed";
+    // `stands`: what else an archive asks (no other lane in use there, no message or wake that waits), read again under the claim.
+    const gone = await deleteThroughGate(env, provider, computer, { who: "archive", reason: borrowed ? "chat_archived" : "lane_archived" },
+      { ground: { kind: "saved", saved: save.saved, stands: async () => await freeable() != null }, claim: { at: Date.now(), waits: true }, keepLane: borrowed ? null : { lane, reason: "freed" } });
+    if (!gone.ok) return gone.code === "computer_busy" || gone.code === "computer_deleting" ? "busy" : "not_resting";
     logCloud("cloud.lane_archive_freed", { userId: computer.user_id, instanceId });
     return "freed";
   } catch (error) {
-    await unclaimComputerDelete(env, instanceId, now);
     // A Mac whose drive still saves refuses for now: the next try gets it.
     reportCloudFailure("cloud.lane_archive_free_failed", { instanceId, code: error instanceof CloudProviderError ? error.code : "unknown" });
     return "failed";

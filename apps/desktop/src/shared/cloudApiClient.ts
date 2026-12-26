@@ -699,8 +699,8 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       instanceId: string,
       args: { who?: string | null; reason?: string | null; keepLane?: { branchRef: string | null; onlyIfSaved?: boolean }; keepChats?: boolean; onlyIfRestedAt?: number; withoutCopy?: boolean } = {},
     ) =>
-      // The server saves a lane's work before a person's delete. `saveFirst` says that this app asks the person when it can't.
-      request<{ deleted: true }>("DELETE", instancePath(instanceId), args.reason === "user" && !args.withoutCopy
+      // The server saves what is on a computer before every delete. `saveFirst` says that this app asks the person when it can't.
+      request<{ deleted: true }>("DELETE", instancePath(instanceId), !args.withoutCopy
         ? { body: { ...args, saveFirst: true }, timeoutMs: CLOUD_SAVE_FIRST_TIMEOUT_MS }
         : { body: args }),
     /** Runs a shell command on the computer; set `onlyIfRunning` to fail with 409 `computer_asleep` instead of waking a resting box. */

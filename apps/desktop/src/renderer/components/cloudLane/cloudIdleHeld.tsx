@@ -48,7 +48,7 @@ export async function deleteIdleComputerAnyway(entry: HeldIdleEntry): Promise<bo
   const subject = entry.laneName ? `${entry.laneName}'s computer` : entry.borrowed || entry.name || "the computer";
   try {
     // A computer with no lane has no lane to keep (the server refuses `keepLane` there): a plain delete that keeps its saved chats.
-    const done = await deleteCloudLane(entry.instanceId, entry.laneName ? { skipCheck: true, keepLane: true } : { skipCheck: true, keepChats: true });
+    const done = await deleteCloudLane(entry.instanceId, { skipCheck: true, withoutCopy: true, ...(entry.laneName ? { keepLane: true } : { keepChats: true }) });
     showToast(done.ok
       ? { tone: "success", title: `Deleted ${subject}`, message: entry.laneName ? "The lane and its chats stay. Your next message makes a new computer." : undefined }
       : { tone: "error", title: `Couldn't delete ${subject}`, message: done.message || "Try again in a moment.", durationMs: READABLE_TOAST_DURATION_MS });

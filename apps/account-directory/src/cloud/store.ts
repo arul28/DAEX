@@ -24,6 +24,7 @@ import {
   type CloudPaidPlanId,
 } from "./plans";
 import { CloudProviderError, isTransientProviderError, TRY_AGAIN_CODE, type CloudProvider } from "./provider";
+import type { DeletePass } from "./deleteGate";
 import { deletedAccountKey } from "./deletedAccount";
 import { keepLaneStatement, laneFactsOf } from "./lanesWithoutComputer";
 import { machineCopiesGoneStatements } from "../accountProjects/store";
@@ -1412,7 +1413,7 @@ export function powerLogStatement(env: CloudEnv, computer: Pick<ComputerRow, "in
 export const SAVED_DELETE_CLAIM_STALE_MS = 20 * 60_000;
 
 /**
- * A wake's side of the delete claim (`claimSavedDelete`, the idle cleanup's
+ * A wake's side of the delete claim (`claimComputerDelete`, the idle cleanup's
  * `claimDelete`): one conditional write, read fresh in D1, that holds only
  * while no delete claims the row or is owed, and that clears the backups it rested with,
  * which every delete claim needs. Of a wake and a delete claim at once,
@@ -1809,7 +1810,7 @@ export class ComputerCloseError extends Error {
 }
 
 /**
- * Deletes a computer on the provider, then logs it and closes its row. Its events
+ * Deletes a computer that passed the gate (`deleteGate.ts`) on the provider, then logs it and closes its row. Its events
  * go with it, so they're read first. Already gone counts as deleted; any other
  * provider failure throws, with the row left open. A close that fails after
  * the provider's delete throws `ComputerCloseError`.
@@ -1817,7 +1818,7 @@ export class ComputerCloseError extends Error {
 export async function deleteComputer(
   env: CloudDb,
   provider: Pick<CloudProvider, "instanceEvents" | "deleteInstance">,
-  computer: ComputerRow,
+  { computer }: DeletePass,
   args: DeleteArgs,
   now: number,
 ): Promise<void> {

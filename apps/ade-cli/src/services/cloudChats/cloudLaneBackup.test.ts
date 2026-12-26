@@ -12,7 +12,9 @@ import { windowsScaledTimeout } from "../../../vitest.timeouts";
 import { removeDeletedLaneSnapshot, saveDeletedLaneSnapshot } from "../../../../desktop/src/main/services/lanes/deletedLaneSnapshots";
 import { unownedBranchId } from "../../../../desktop/src/main/services/git/unownedBranches";
 import { putBackRestoredFiles } from "../../../../desktop/src/main/services/git/setupFiles";
-import { ignoredCopyId } from "./cloudIgnoredCopy";
+import { ignoredCopyId, mainFolderIgnoredCopyId } from "./cloudIgnoredCopy";
+import { readGitOriginUrl } from "../../../../desktop/src/main/services/projects/recentProjectSummary";
+import { normalizeGitRemoteIdentity } from "../../../../desktop/src/shared/crossMachineHandoff";
 import { createBackupLaneLister, prepareLaneBranchFromBackup, restoreLaneBackupIfNeeded, restoreUnownedBranches, runLaneBackups } from "./cloudLaneBackup";
 import { symlinksSupported } from "../../test/symlinks";
 import { FIRST_COMMIT } from "../../../../account-directory/src/artifacts/contract";
@@ -733,6 +735,21 @@ describe("lane backups", () => {
     fs.rmSync(path.join(mac, ".env"));
     expect([await onMac(), server.rows.size]).toEqual([{ files: 0, failed: false }, 0]);
     expect(fs.readFileSync(path.join(mac, ".env"), "utf8")).toBe("TOKEN=mine\n");
+
+    // The lane and its old computer's main folder each have their own, and here they go to one folder: no copy goes while a file of either isn't back.
+    const mainId = mainFolderIgnoredCopyId(normalizeGitRemoteIdentity(readGitOriginUrl(mac)) || null, mac);
+    await save(server, source);
+    write(source, ".env", "TOKEN=main\n");
+    await save(server, source, "key-main");
+    const ofMain = [...server.rows.values()].find((row) => row.machineKey === "key-main")!;
+    server.rows.clear();
+    write(source, ".env", "TOKEN=mine\n");
+    await save(server, source);
+    server.rows.set(`key-old/${mainId}`, { ...ofMain, machineKey: "key-old", laneId: mainId });
+    fs.rmSync(path.join(mac, ".env"));
+    expect([await onMac(), server.rows.size]).toEqual([{ files: 1, failed: false }, 2]);
+    expect(fs.readFileSync(path.join(mac, ".env"), "utf8")).toBe("TOKEN=mine\n");
+    server.rows.delete(`key-old/${mainId}`);
 
     write(source, "config/data.sqlite", Buffer.alloc(3 * 1024 * 1024));
     expect(await save(server, source)).toMatchObject({ state: "failed", ignoredFilesLeft: true });

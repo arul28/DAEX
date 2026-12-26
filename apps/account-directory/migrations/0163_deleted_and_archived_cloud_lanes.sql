@@ -67,3 +67,13 @@ create index if not exists cloud_computer_saves_user on cloud_computer_saves (us
 
 -- The person archived the lane: its row is listed with the archived lanes.
 alter table cloud_lanes_without_computer add column archived_at integer;
+
+-- The names of files git ignores that computers sent so far. From here on the row says only how many there are
+-- (`ignoredFilesOf` in src/cloud/idleCleanup.ts): a name can say what the work is.
+update cloud_computers set ignored_files_json = json_remove(
+  json_set(ignored_files_json,
+    '$.more', coalesce(json_extract(ignored_files_json, '$.more'), 0) + coalesce(json_array_length(ignored_files_json, '$.paths'), 0),
+    '$.paths', json('[]')),
+  '$.copied')
+where json_valid(ignored_files_json) and json_type(ignored_files_json) = 'object';
+update cloud_computers set ignored_files_json = null where ignored_files_json is not null and not json_valid(ignored_files_json);

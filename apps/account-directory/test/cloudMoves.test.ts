@@ -12,7 +12,7 @@ import { MOVE_HOLDS_MESSAGES_SQL, runCloudMoves } from "../src/cloud/moves";
 import { runPlanCleanupPicks } from "../src/cloud/planCleanup";
 import { createCloudProvider } from "../src/cloud/provider";
 import { createComputer } from "../src/cloud/routes";
-import { buildCloudHarness, computer, DAY, HOUR, INSTANCE, MINUTE, NOW, OWNER, provide, providerCalls, seedAccount, seedComputer, type Harness, type Row } from "./cloudAccountHarness";
+import { buildCloudHarness, computer, DAY, HOUR, INSTANCE, MINUTE, NOW, OWNER, provide, providerCalls, savedAll, seedAccount, seedComputer, type Harness, type Row } from "./cloudAccountHarness";
 import { mintToken } from "./jwks";
 import { memoryBucket } from "./memoryBucket";
 import { cloudMovedFilesGb, cloudMoveFit } from "../../desktop/src/shared/cloudMoveFit";
@@ -68,6 +68,8 @@ beforeEach(async () => {
   harness.net.hooks.exec = (id, command) => {
     ran.push({ id, command });
     const say = (stdout: string) => ({ exit_code: 0, stdout });
+    // The save before a person's delete is the harness's (`hooks.brain`).
+    if (command.includes("--for-delete") || /ade cloud save-for-rest[^\n]*$/.test(command) && !command.includes("/tmp/ade-move")) return null;
     if (command === moveFitReadCommand(MOVE)) return say(id === INSTANCE ? shell.moved : "");
     if (command === MOVE_ROOM_COMMAND) return say(id === TARGET ? shell.room : "");
     if (command === MOVE_SERVED_COMMAND && shell.served != null) return say(shell.served);
@@ -319,7 +321,7 @@ describe("a move's copy", () => {
     clock = Date.parse("2026-11-10T02:05:00Z");
     const [made, until] = [Date.parse("2026-11-09T23:30:00Z"), Date.parse("2026-11-10T02:30:00Z")];
     seedLarge(10, clock - HOUR);
-    seedComputer(harness, { instance_id: TARGET, cpu: 4, memory_gb: 8, multiplier_milli: 1000, created_at: made, status_changed_at: made, moving_from: INSTANCE, awake_since: until, free_wake_started_at: made, free_wake_until: until });
+    seedComputer(harness, { instance_id: TARGET, machine_key: "mk_target", cpu: 4, memory_gb: 8, multiplier_milli: 1000, created_at: made, status_changed_at: made, moving_from: INSTANCE, awake_since: until, free_wake_started_at: made, free_wake_until: until });
     provide(harness, TARGET);
     harness.insert("cloud_jobs", {
       job_id: MOVE, kind: "move", user_id: OWNER, source_instance_id: INSTANCE, source_name: "Widgets", target_instance_id: TARGET, state: "finishing", step: "delete_source", params_json: '{"to":"standard"}', facts_json: "{}",
@@ -841,7 +843,8 @@ describe("one thing at a time on a computer", () => {
 
   /** The delete of a lane's move from its saved copy: only while the computer rests with every lane saved. */
   const deleteSaved = () => {
-    harness.exec("update cloud_computers set status = 'sleeping', awake_since = null, backup_rest_at = ?, backup_report_state = 'current' where instance_id = ?", NOW - HOUR, INSTANCE);
+    harness.exec("update cloud_computers set status = 'sleeping', awake_since = null, backup_rest_at = ?, backup_report_id = 'saved', backup_report_state = 'current' where instance_id = ?", NOW - HOUR, INSTANCE);
+    savedAll(harness);
     harness.net.instances.get(INSTANCE)!.status = "sleeping";
     return ask("delete", { onlyIfRestedAt: NOW - HOUR, withoutCopy: true });
   };

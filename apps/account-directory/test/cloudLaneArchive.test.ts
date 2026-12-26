@@ -3,7 +3,7 @@ import { CLOUD_INSTANCE_HEADER } from "../src/cloud/contract";
 import { routeLaneArchive, routeLaneArchiveAsks, routeRunnerChatsArchived, runLaneArchives } from "../src/cloud/laneArchive";
 import { markRestedWithBackups, routeLaneBackups } from "../src/cloud/laneBackups";
 import { listLanesWithoutComputer } from "../src/cloud/lanesWithoutComputer";
-import type { CloudProvider } from "../src/cloud/provider";
+import { CloudProviderError, type CloudProvider } from "../src/cloud/provider";
 import { deleteComputerAsAsked } from "../src/cloud/routes";
 import type { CloudEnv, ComputerRow } from "../src/cloud/store";
 import { sqliteD1 } from "./sqliteD1";
@@ -146,14 +146,14 @@ it("tells the computer at its next wake what the person did to its lane while it
 });
 
 /** A person's delete of the lane, as an app sends it: an older one sends no word about a save. */
-const deleteLane = async ({ status, ...saves }: Told & { status?: string }, body: Record<string, unknown> = {}) => {
+const deleteLane = async ({ status, box: other, ...saves }: Told & { status?: string; box?: Partial<CloudProvider> }, body: Record<string, unknown> = {}) => {
   const commands: string[] = [];
   providerStatus = status ?? "running";
   const box = { ...provider, exec: async (_id: string, command: string) => {
     commands.push(command.includes("save-for-rest") ? "save" : command.includes("unfreeze") ? "unfreeze" : "other");
     if (command.includes("save-for-rest")) await report(REPORT, null, saves);
     return { exitCode: 0, stdout: JSON.stringify({ result: { stillRunning: 0, chatsNotUploaded: 0, timedOut: false, frozen: true, backups: { reportId: REPORT } } }), stderr: "" };
-  } } as unknown as CloudProvider;
+  }, ...other } as unknown as CloudProvider;
   const computer = (await env.DB.prepare("select * from cloud_computers").first<ComputerRow>())!;
   const response = await deleteComputerAsAsked(env, computer, box, body, { now: NOW, waitUntil: undefined });
   const code = ((await response.json()) as { error?: { code: string } }).error?.code ?? "deleted";
@@ -174,6 +174,42 @@ it.each<[string, Parameters<typeof deleteLane>[0], Record<string, unknown>, stri
   expect(commands.includes("save")).toBe(body.withoutCopy !== true);
   // Nothing is written between the save and the delete: only a computer that stays takes work again.
   expect(commands.includes("unfreeze")).toBe(outcome !== "deleted");
+});
+
+const GONE = async (): Promise<never> => {
+  throw new CloudProviderError("Not found", "not_found", 404);
+};
+
+it("never takes an older report's count of ignored files, or a command's 404, for proof", async () => {
+  exec("update cloud_computers set ignored_files_json = ?", JSON.stringify({ checkedAt: NOW, paths: [], more: 0, rebuildable: 0 }));
+  expect((await deleteLane({ ignoredSaved: undefined })).code).toBe("work_not_saved");
+  // The endpoint for commands answers 404 for a computer that is there.
+  expect((await deleteLane({ box: { exec: GONE } })).code).toBe("work_not_saved");
+  // Really gone: nothing is left to lose, and its row closes.
+  expect((await deleteLane({ box: { exec: GONE, getInstance: GONE } })).code).toBe("deleted");
+});
+
+// An older app reserves the new computer first and copies later; another device can delete the old one in between.
+it.each<[string, { machine_key: string | null }, Record<string, unknown>, boolean]>([
+  ["a person's delete while the new one may still lack the files", { machine_key: "key-b" }, {}, true],
+  ["the app's word, and the new one never started", { machine_key: null }, { reason: "moved" }, true],
+  ["the app's word, and the new one is there", { machine_key: "key-b" }, { reason: "moved" }, false],
+])("saves the old computer of an app's size change unless its copy is confirmed: %s", async (_label, { machine_key }, body, saves) => {
+  exec(
+    `insert into cloud_computers (instance_id, user_id, machine_key, lane_id, moving_from, name, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at)
+     values ('fghij67890', 'user-1', ?, 'lane-1', 'abcde12345', 'New box', 'default', 2, 4, 20, 1000, 'running', ?, ?)`,
+    machine_key, NOW, NOW,
+  );
+  expect((await deleteLane({ ignoredSaved: false }, body)).code).toBe(saves ? "work_not_saved" : "deleted");
+});
+
+it("takes an older app's \"Delete anyway\" for the person's word only on a computer DAEX says it couldn't save", async () => {
+  const anyway = { reason: "freed", keepLane: { branchRef: null } };
+  expect((await deleteLane({ allSaved: false }, anyway)).code).toBe("work_not_saved");
+  exec("update cloud_computers set idle_held_at = 1");
+  // A free on the same computer names the branch it pushed: that is no such word.
+  expect((await deleteLane({ allSaved: false }, { reason: "freed", keepLane: { branchRef: "fix-login" } })).code).toBe("work_not_saved");
+  expect((await deleteLane({ allSaved: false }, anyway)).code).toBe("deleted");
 });
 
 /** Something else gets in between the save and the delete's claim. */

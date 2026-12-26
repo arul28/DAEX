@@ -1247,7 +1247,10 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     // Unarchive brings them back. A session archived on its own before that is not.
     const archivedLanesOf = new Map<AdeRuntime, RuntimeLanes>();
     await Promise.all(runtimes.map(async (runtime) => {
-      archivedLanesOf.set(runtime, (await runtimeLanes(runtime))?.filter((lane) => lane.archivedAt) ?? []);
+      const lanes = await runtimeLanes(runtime);
+      // Not known which sessions an archived lane has: they are left out, so this save doesn't say that it has everything.
+      if (!lanes) copiesSaved = false;
+      archivedLanesOf.set(runtime, lanes?.filter((lane) => lane.archivedAt) ?? []);
     }));
     const sessionsToSave = (runtime: AdeRuntime, limit: number): TerminalSessionSummary[] => [
       ...runtime.sessionService.list({ limit, includeArchived: false }),

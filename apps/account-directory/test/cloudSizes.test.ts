@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CLOUD_PRICING_HEADER, CLOUD_PRICING_VERSION, type CloudAccountState } from "../src/cloud/contract";
 import { runIdleCleanup } from "../src/cloud/idleCleanup";
 import { createCloudProvider } from "../src/cloud/provider";
-import { buildCloudHarness, computer, DAY, HOUR, INSTANCE, NOW, OTHER, OWNER, provide, providerCalls, seedAccount, seedComputer, type Harness, type Row } from "./cloudAccountHarness";
+import { buildCloudHarness, computer, DAY, HOUR, INSTANCE, landBeforeIn, NOW, OTHER, OWNER, provide, providerCalls, savedAll, seedAccount, seedComputer, type Harness, type Row } from "./cloudAccountHarness";
 import { mintToken } from "./jwks";
 import { memoryBucket } from "./memoryBucket";
 
@@ -392,7 +392,8 @@ describe("DAEX Cloud big disks, asleep", () => {
     harness.net.after.push({
       match: new RegExp(`GET .*/instances/${INSTANCE}$`),
       run: () => {
-        harness.exec("update cloud_computers set backup_rest_at = ?, backup_report_state = 'current' where instance_id = ?", clock, INSTANCE);
+        harness.exec("update cloud_computers set backup_rest_at = ?, backup_report_id = 'saved', backup_report_state = 'current' where instance_id = ?", clock, INSTANCE);
+        savedAll(harness);
       },
     });
     await run();
@@ -410,6 +411,19 @@ describe("DAEX Cloud big disks, asleep", () => {
     clock += 6 * HOUR;
     await run();
     expect(deletes()).toBe(1);
+  });
+
+  it.each<[string, () => void]>([
+    ["an older DAEX saved it, which says nothing of the files git ignores", () => harness.exec("update cloud_computer_saves set ignored_saved = 0")],
+    ["a chat didn't reach the account", () => harness.exec("update cloud_computer_saves set all_saved = 0")],
+    // Another device wakes it and it rests again, after the save was read.
+    ["it was used between the check and the delete's claim", () => landBeforeIn(harness, /set idle_deleting_at = \?/, async () => harness.exec("update cloud_computers set backup_report_id = 'later'"))],
+  ])("never deletes a big disk's computer whose time is up when %s", async (_label, arrange) => {
+    seedAccount(harness, OWNER, PRO);
+    seedIdle(6 * DAY, { disk_gb: 100, idle_warned_at: NOW - DAY, idle_deletes_at: NOW, idle_emailed_at: NOW - 6 * HOUR });
+    arrange();
+    await run();
+    expect([deletes(), computer(harness).idle_deleting_at]).toEqual([0, null]);
   });
 
   it("claimDelete refuses a delete when idle_emailed_at is cleared during the provider read", async () => {

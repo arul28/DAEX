@@ -506,7 +506,7 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
             const keepLane = args.keepLane ? { branchRef: args.keepLane.branchRef ?? null } : null;
             await client.deleteInstance(instanceId, {
               who: args.who ?? null,
-              reason: keepLane ? "freed" : "user",
+              reason: keepLane ? "freed" : args.moved ? "moved" : "user",
               ...(keepLane ? { keepLane } : {}),
               ...(args.keepChats ? { keepChats: true } : {}),
               ...(typeof args.onlyIfRestedAt === "number" ? { onlyIfRestedAt: args.onlyIfRestedAt } : {}),

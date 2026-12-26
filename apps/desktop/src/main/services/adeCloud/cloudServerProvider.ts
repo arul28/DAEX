@@ -460,7 +460,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
 
     async deleteInstance(id: string, context?: CloudDeleteContext): Promise<void> {
       const reason = context?.reason ?? "user";
-      const saves = reason === "user" && !context?.withoutCopy;
+      const saves = reason !== "moved" && !context?.withoutCopy;
       await request("DELETE", instancePath(id), {
         body: {
           who: context?.who ?? deps.deviceName?.() ?? null,

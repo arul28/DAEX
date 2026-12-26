@@ -29,6 +29,7 @@ import { bindCopyLaunchStatement, launchCodeStillJoins, machineLaunchMinVersion,
 import { askedSize, cloudSizeFor, cloudSizeForTier, sizeFactsOf, type CloudSize } from "./plans";
 import { CloudProviderError } from "./provider";
 import { deleteComputer, isPendingId, logCloud, ownedComputer, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
+import { passFor } from "./deleteGate";
 import { PRODUCT_NAME_PATTERN } from "../../../desktop/src/shared/brandNames";
 
 /**
@@ -404,7 +405,7 @@ async function undoCopy(env: CloudEnv, job: JobRow, ctx: JobContext, why: "faile
   const target = await ownedComputer(env, job.user_id, targetId);
   if (!target) return true;
   try {
-    await deleteComputer(env, ctx.provider, target, { who: "copy", reason: why === "cancelled" ? "copy_cancelled" : "copy_failed" }, ctx.now);
+    await deleteComputer(env, ctx.provider, passFor(target, "unused"), { who: "copy", reason: why === "cancelled" ? "copy_cancelled" : "copy_failed" }, ctx.now);
     return true;
   } catch (error) {
     logCloud("cloud.copy_target_delete_failed", { jobId: job.job_id, code: error instanceof CloudProviderError ? error.code : "unknown" });

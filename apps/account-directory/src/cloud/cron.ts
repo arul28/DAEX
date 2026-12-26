@@ -77,6 +77,7 @@ import {
   type CloudEnv,
   type ComputerRow,
 } from "./store";
+import { passFor } from "./deleteGate";
 
 /**
  * The minute cron for ADE Cloud (README, "ADE Cloud account"). One provider
@@ -465,7 +466,7 @@ async function settleAccounts(env: CloudEnv, provider: CloudProvider, computers:
       if (row.deleted_at != null) {
         // A create that was still running when the account was deleted lands here once adopted.
         for (const computer of byUser.get(row.user_id) ?? []) {
-          await deleteComputer(env, provider, computer, { who: "system", reason: "account_deleted" }, now);
+          await deleteComputer(env, provider, passFor(computer, "decided"), { who: "system", reason: "account_deleted" }, now);
         }
         await forgetDeletedAccountComputers(env, row.user_id);
         return;

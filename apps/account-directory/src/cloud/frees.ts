@@ -11,13 +11,15 @@ import {
 } from "./computerCommands";
 import { notMarkerSql } from "./adPrice";
 import { SAVED_STASHES_LINE_ID, type CloudFreeRecord, type CloudFreeState } from "./contract";
+import { NOTHING_SAVED, deleteThroughGate } from "./deleteGate";
 import { UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, fail, json, readJson } from "./http";
-import { COMPUTER_RESIZING_MESSAGE, JOB_RECORD_TTL_MS, claimComputerDelete, deleteClaimCutoff, jobMayStartSql, jobStartRefusal, nudgeJob, readJob, registerJobKind, runJob, unclaimComputerDelete, type CloudJobDeps, type JobContext, type JobRow, type StepResult } from "./jobs";
-import { laneFactsOf, laneFactsOfRow, markKeepLaneStatement, mergeLaneFacts, namesLane, unmarkKeepLaneStatement } from "./lanesWithoutComputer";
+import { COMPUTER_RESIZING_MESSAGE, JOB_RECORD_TTL_MS, deleteClaimCutoff, jobMayStartSql, jobStartRefusal, nudgeJob, readJob, registerJobKind, runJob, type CloudJobDeps, type JobContext, type JobRow, type StepResult } from "./jobs";
+import { laneFactsOf, laneFactsOfRow, mergeLaneFacts, namesLane, unmarkKeepLaneStatement } from "./lanesWithoutComputer";
 import { IDLE_BUSY_RECENT_MS, type IdleBusyCause } from "./idleSleep";
-import { isMacRow, markMacDeleteAfterSave } from "./macProvider";
-import { CloudProviderError } from "./provider";
-import { ComputerCloseError, deleteComputer, logCloud, ownedComputer, statusChangeStatements, takeFromDeletes, type CloudEnv, type ComputerRow } from "./store";
+import { isMacRow } from "./macProvider";
+import { saveBeforeDelete } from "./planCleanup";
+import { CloudProviderError, isGoneError } from "./provider";
+import { logCloud, ownedComputer, statusChangeStatements, takeFromDeletes, type CloudEnv, type ComputerRow } from "./store";
 
 /**
  * "Free the computer, keep the lane", run by the server (a `cloud_jobs` kind,
@@ -30,11 +32,12 @@ import { ComputerCloseError, deleteComputer, logCloud, ownedComputer, statusChan
  *   push    `ade cloud push-work` on the computer: every lane's work is
  *           committed and pushed to its branch;
  *   recheck `ade cloud work-state`: anything new or unknown keeps the computer;
- *   delete  marks the lane kept (`lanesWithoutComputer.ts`) on the branch the
- *           push named, then deletes the computer. The next message on that
+ *   delete  saves what no push holds (the chats, the files git ignores), marks
+ *           the lane kept (`lanesWithoutComputer.ts`) on the branch the push
+ *           named, then deletes the computer (`deleteGate.ts`). The next message on that
  *           lane makes a new computer on the same branch.
  *
- * Nothing is deleted until the work has been pushed. A failure or a cancel
+ * Nothing is deleted until the work has been pushed and saved. A failure or a cancel
  * before the delete leaves the computer as it was: a lane mark is taken back,
  * and a computer this free woke goes back to rest (`putBackToRest`), so a
  * failed free never leaves it on, using credits.
@@ -297,20 +300,19 @@ async function remove(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<Step
   const lane = mergeLaneFacts(laneFactsOfRow(computer), laneFactsOf((await ctx.provider.getInstance(computer.instance_id).catch(() => null))?.metadata));
   if (facts.branchRef) lane.branch = facts.branchRef;
   if (!namesLane(lane)) return { kind: "fail", error: "DAEX Cloud doesn't know a lane on this computer, so there is no lane to keep. Nothing was deleted." };
-  // As every delete: nothing starts on it from here on. One on its way already ends by itself, or lets go.
-  const held = await claimComputerDelete(env, computer.instance_id, ctx.now, { ownJob: job.job_id });
-  if (held) return held.code === "computer_deleting" ? { kind: "wait", delayMs: DELETE_CONFIRM_POLL_MS } : { kind: "fail", error: `${held.message} Nothing was deleted.`, refused: true };
-  try {
-    await ctx.save({ facts_json: withFacts(job, { laneMarked: true }) });
-    await markKeepLaneStatement(env, computer, lane, "freed").run();
-    await deleteComputer(env, ctx.provider, computer, { who: "free", reason: "freed" }, ctx.now);
-  } catch (error) {
-    // The step runs again, with a claim of its own. Deleted with only its row still open: held until the tick closes it.
-    // A Mac is listed from that row, so no tick finds it gone: the sweep closes it, and this job waits for that.
-    if (!(error instanceof ComputerCloseError)) await unclaimComputerDelete(env, computer.instance_id, ctx.now);
-    if (!(error instanceof ComputerCloseError) || !isMacRow(computer)) throw error;
-    await markMacDeleteAfterSave(env, computer, { who: "free", reason: "freed" }, ctx.now);
-  }
+  // A delete on its way already ends by itself, or lets go; a save now would find it half gone.
+  if ((computer.idle_deleting_at ?? 0) >= deleteClaimCutoff(ctx.now)) return { kind: "wait", delayMs: DELETE_CONFIRM_POLL_MS };
+  // The push holds the commits only: the chats and the files git ignores are in the save.
+  const save = await saveBeforeDelete(env, ctx.provider, computer, "freed").catch((error: unknown) => {
+    if (isGoneError(error)) return null;
+    throw error;
+  });
+  if (save && !save.ok) return { kind: "fail", error: `${save.reason} Nothing was deleted.`, refused: true };
+  await ctx.save({ facts_json: withFacts(job, { laneMarked: true }) });
+  const gone = await deleteThroughGate(env, ctx.provider, computer, { who: "free", reason: "freed" }, {
+    ground: { kind: "saved", saved: save?.saved ?? NOTHING_SAVED }, claim: { at: Date.now(), ownJob: job.job_id }, keepLane: { lane, reason: "freed" }, frozen: save != null && !save.resting,
+  });
+  if (!gone.ok) return gone.code === "computer_deleting" ? { kind: "wait", delayMs: DELETE_CONFIRM_POLL_MS } : { kind: "fail", error: `${gone.reason} Nothing was deleted.`, refused: true };
   return { kind: "next", step: "confirm_delete", patch: { source_deleted: 1, facts_json: withFacts(job, { laneMarked: true }) } };
 }
 
@@ -330,11 +332,11 @@ async function confirmDelete(env: CloudEnv, job: JobRow, ctx: JobContext): Promi
   }
   const facts = factsOf(job);
   const kept = facts.laneId
-    // A lane whose computer the sweep still has to close is kept at that close.
+    // A lane whose computer is deleted with its row still open is kept at that close.
     ? await env.DB.prepare(`
         select 1 as kept from cloud_lanes_without_computer where user_id = ?1 and lane_id = ?2
         union all select 1 from cloud_computers where user_id = ?1 and lane_id = ?2 and instance_id = ?3
-          and deleted_at is null and mac_delete_after_save_at is not null and lane_keep_reason is not null
+          and deleted_at is null and lane_keep_reason is not null
         limit 1
       `).bind(job.user_id, facts.laneId, job.source_instance_id).first<{ kept: number }>()
     : null;

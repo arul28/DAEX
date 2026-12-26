@@ -64,6 +64,7 @@ import {
   type JobRow,
   type StepResult,
   tryExecIfRunning,
+  unclaimComputerDelete,
 } from "./jobs";
 import { BOT_COMPUTER_BUSY_MESSAGE, MOVE_UNDONE_DELETE_REASON, liveBotLaunchSql, machineLaunchMinVersion, markDeleteOwed, readLaunch, startMachineLaunch } from "./launches";
 import { deleteBackupsWithComputer } from "./laneBackups";
@@ -88,6 +89,7 @@ import {
   type CloudEnv,
   type ComputerRow,
 } from "./store";
+import { passDeleteGate, passFor } from "./deleteGate";
 import { BRAND } from "../../../desktop/src/shared/brand";
 import { isUpdateOrRollbackInFlight, readUpdateChannel } from "./updates";
 import { PRODUCT_NAME_PATTERN } from "../../../desktop/src/shared/brandNames";
@@ -1107,8 +1109,11 @@ async function deleteSource(env: CloudEnv, job: JobRow, ctx: JobContext, params:
   const waits = await bringLateScouts(env, job, ctx, params);
   if (waits) return waits;
   try {
-    await deleteComputer(env, ctx.provider, source, { who: "move", reason: "moved" }, ctx.now);
+    const gate = await passDeleteGate(env, ctx.provider, source, { kind: "moved" }, { at: ctx.now, ownJob: job.job_id });
+    if (!gate.ok) throw new CloudProviderError(gate.reason, gate.code, 409);
+    await deleteComputer(env, ctx.provider, gate.pass, { who: "move", reason: "moved" }, ctx.now);
   } catch (error) {
+    await unclaimComputerDelete(env, source.instance_id, ctx.now);
     const tries = (facts.deleteTries ?? 0) + 1;
     logCloud("cloud.move_source_delete_failed", { jobId: job.job_id, tries, code: error instanceof CloudProviderError ? error.code : "unknown" });
     if (tries >= DELETE_TRIES) return await keepSource(env, job, ctx, params);
@@ -1336,7 +1341,7 @@ async function undoMove(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<bo
   if (!target) return true;
   const why = { who: "move", reason: MOVE_UNDONE_DELETE_REASON };
   try {
-    await deleteComputer(env, ctx.provider, target, why, ctx.now);
+    await deleteComputer(env, ctx.provider, passFor(target, "unused"), why, ctx.now);
   } catch (error) {
     if (!job.target_launch_id) throw error;
     await markDeleteOwed(env, ctx.provider, { launch_id: job.target_launch_id, user_id: job.user_id }, target, why, ctx.now, error);

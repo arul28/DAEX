@@ -6,8 +6,9 @@
  *
  * A commit is saved when any branch or any pull request on GitHub holds it.
  * GitHub keeps a pull request's last commit as `refs/pull/<n>/head` for good,
- * also after its branch is deleted. A merge that conflicts today says nothing
- * about that: the base branch may have changed the same lines since.
+ * also after its branch is deleted: that is how a squash merge counts. That the
+ * base branch has the same files says nothing about the commits: a commit and
+ * its revert change no file, and GitHub has neither.
  *
  * GitHub itself is asked each time; lanes read at the same moment share one
  * request per repository. What this clone remembers of GitHub (its
@@ -17,7 +18,6 @@
  */
 import path from "node:path";
 import { FIRST_COMMIT } from "../../../../../account-directory/src/artifacts/contract";
-import { changesAlreadyIn } from "./branchSafety";
 import { runGit } from "./git";
 import { GIT_ENGLISH_MESSAGES_ENV, GIT_NO_LAZY_FETCH_ENV } from "./gitReadEnv";
 import { runGitWithGithubAuthFallback } from "./gitTransportAuth";
@@ -129,7 +129,7 @@ type SavedAsk = {
   cwd: string;
   /** What to look for: a branch by its full ref, HEAD, or a commit. */
   ref: string;
-  /** The branch the lane started from, for the squash-merge look; null when unknown. */
+  /** The branch the lane started from, where its commits can be merged; null when unknown. */
   baseBranch: string | null;
   pullRequests: readonly LanePullRequestHead[];
   timeoutMs: number;
@@ -172,10 +172,6 @@ async function compareWith(github: GithubTips, tip: string, args: SavedAsk): Pro
     if (left === 0) return saved;
   }
   if (left == null) return { count: 0, unchecked: true };
-  // Squash-merged: the changes are in the base branch as GitHub has it now.
-  for (const base of new Set([github.head, baseBranch ? github.heads.get(baseBranch) : null])) {
-    if (base && await changesAlreadyIn(cwd, base, tip, timeoutMs)) return saved;
-  }
   return { count: left, unchecked: !complete };
 }
 

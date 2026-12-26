@@ -81,9 +81,7 @@ import {
   landBeforeIn, providerCalls,
   RESEND,
   SANDBOX,
-  SECOND,
-  seedAccount,
-  seedComputer,
+  savedAll, SECOND, seedAccount, seedComputer,
   STRIPE,
   WEBHOOK_SECRET,
   type Harness,
@@ -3527,7 +3525,7 @@ describe("ADE Cloud plan cleanup", () => {
    * Its save posts its backup report (`lanes`) as the real computer does,
    * before the exec answers; `lanes` null is an ADE older than lane backups.
    */
-  function answerExecs(prepare: string, lanes: Row[] | null): void {
+  function answerExecs(prepare: string, lanes: Row[] | null, told: Row = { allSaved: true, ignoredSaved: true }): void {
     harness.net.once.push({ match: new RegExp(`POST .*/instances/${INSTANCE}/exec$`), reply: harness.net.reply({ exit_code: 0, stdout: prepare, stderr: "" }) });
     if (!lanes) {
       harness.net.once.push({ match: new RegExp(`POST .*/instances/${INSTANCE}/exec$`), reply: harness.net.reply(OLD_ADE_EXEC) });
@@ -3542,7 +3540,7 @@ describe("ADE Cloud plan cleanup", () => {
         harness.net.after.push({
           match: new RegExp(`POST .*/instances/${INSTANCE}/exec$`),
           run: async () => {
-            const sent = await harness.send(OWNER, "POST", "/cloud/backups/report", { instanceId: INSTANCE, reportId: REPORT, complete: true, lanes });
+            const sent = await harness.send(OWNER, "POST", "/cloud/backups/report", { instanceId: INSTANCE, reportId: REPORT, complete: true, lanes, ...told });
             expect(sent.status).toBe(200);
           },
         });
@@ -3559,6 +3557,8 @@ describe("ADE Cloud plan cleanup", () => {
     ["awake, every lane saved in place: freed", () => answerExecs(quiet, [cleanLane, { laneId: "lane_x", state: "clean" }]), true, false],
     ["awake, a lane too large to save: kept with the sentence", () => answerExecs(quiet, [{ laneId: "lane_x", laneName: "big", state: "too_large" }]), false, true],
     ["awake, an ADE older than lane backups: kept", () => answerExecs(quiet, null), false, true],
+    ["awake, an older DAEX whose save says nothing of the files git ignores: kept", () => answerExecs(quiet, [cleanLane], {}), false, true],
+    ["awake, a save without all its chats: kept", () => answerExecs(quiet, [cleanLane], { ignoredSaved: true }), false, true],
     // Not confirmed: the computer ends its own freeze.
     ["agents still running after prepare-stop: kept", () => answerExecs(JSON.stringify({ result: { stillRunning: 1, chatsNotUploaded: 0, timedOut: true } }), [cleanLane]), false, false],
     ["the person bought Plus while it saved, so the pick no longer applies: not freed", () => {
@@ -3574,7 +3574,7 @@ describe("ADE Cloud plan cleanup", () => {
       harness.net.after.push({ match: new RegExp(`GET .*/instances/${INSTANCE}$`), run: () => { harness.exec("update cloud_computers set idle_deleting_at = ? where instance_id = ?", NOW, INSTANCE); } });
     }, false, false],
     ["asleep, rested with every lane saved: freed with no start and no command", () => {
-      harness.exec("update cloud_computers set status = 'sleeping', awake_since = null, backup_rest_at = ? where instance_id = ?", NOW - HOUR, INSTANCE);
+      harness.exec("update cloud_computers set status = 'sleeping', awake_since = null, backup_rest_at = ?, backup_report_id = ?, backup_report_state = 'current' where instance_id = ?", NOW - HOUR, REPORT, INSTANCE); savedAll(harness);
       harness.net.instances.get(INSTANCE)!.status = "sleeping";
     }, true, false],
     ["asleep, its last save failed: kept, never woken", () => {
@@ -3797,7 +3797,7 @@ describe("ADE Cloud idle cleanup", () => {
       expect([deletes(), wakes(), execs()]).toEqual([[], [], []]);
       expect(emails()).toHaveLength(1);
       // Once it rests with its lanes saved (its next real use), the next read deletes it, still with no wake.
-      harness.exec("update cloud_computers set backup_rest_at = ?, backup_report_state = 'current', backup_problems_json = null where instance_id = ?", clock, INSTANCE);
+      harness.exec("update cloud_computers set backup_rest_at = ?, backup_report_state = 'current', backup_problems_json = null where instance_id = ?", clock, INSTANCE); savedAll(harness);
       clock = NOW + 3 * DAY + HOUR;
       await run();
       expect(wakes()).toEqual([]);
@@ -17039,7 +17039,7 @@ describe("deleted DAEX Cloud computer saved data cleanup and overview filtering"
     seedComputer(harness, {
       instance_id: MAC_BOX, machine_key: "mk-mac-move", lane_id: MAC_LANE, lane_name: "Mac Scout", lane_project_origin: ORIGIN, bot_id: BOT_LOCAL,
       type: "mac", os: "mac", provider: "nomac", status: "stopped", awake_since: null, mac_state: "stopped", mac_session_id: null, mac_label: `adem:${MAC_BOX}`,
-    });
+      backup_rest_at: NOW, backup_report_id: "saved", backup_report_state: "current" });
     harness.exec("update cloud_bot_computers set launched = 1 where instance_id = ?", MAC_BOX);
     await seedSavedChat(MAC_BOX, "mk-mac-move", "chat-mac-move", MAC_LANE, "Mac scout chat");
     await seedBackup(MAC_BOX, "mk-mac-move", MAC_LANE, "macmove");

@@ -40,7 +40,9 @@ export function fakeNetwork() {
   /** A computer's shell, when a test gives it one: what each command prints (else exit 0, nothing). */
   // Both ends of a move count the same files, unless a test's shell says otherwise.
   const MOVE_COUNTS: Record<string, string> = { [MOVE_SERVED_COMMAND]: '{"entries":3,"code":0,"errors":[]}', [MOVE_RECEIVED_COMMAND]: "3" };
-  const hooks: { exec: ((id: string, command: string) => { exit_code: number; stdout: string } | null) | null } = { exec: null };
+  type Shell = (id: string, command: string) => { exit_code: number; stdout: string } | null;
+  /** `brain`: what the DAEX on a computer does when a test's own shell doesn't say (`buildCloudHarness`). */
+  const hooks: { exec: Shell | null; brain: Shell | null } = { exec: null, brain: null };
 
   const instanceJson = (instance: FakeInstance) => ({ ...instance, resources: instance.resources ?? { cpu: 2, memory: 4, disk: 4 } });
   const reply = (body: unknown, status = 200) => new Response(body === null ? null : JSON.stringify(body), { status });
@@ -111,7 +113,7 @@ export function fakeNetwork() {
       instances.delete(id);
       return reply(null, 204);
     }
-    if (method === "POST" && action === "exec") return reply({ stderr: "", ...(hooks.exec?.(id, String(body?.command ?? "")) ?? { exit_code: 0, stdout: MOVE_COUNTS[String(body?.command)] ?? "" }) });
+    if (method === "POST" && action === "exec") return reply({ stderr: "", ...(hooks.exec?.(id, String(body?.command ?? "")) ?? hooks.brain?.(id, String(body?.command ?? "")) ?? { exit_code: 0, stdout: MOVE_COUNTS[String(body?.command)] ?? "" }) });
     if (method === "POST" && action === "signed-url") return reply({ url: `https://serve-${id}.test/?sig=secret-link`, expires_at: null });
     if (method === "POST" && action) {
       const next = ({ sleep: "sleeping", stop: "stopped", start: "running" } as Record<string, string>)[action] ?? instance.status;
@@ -173,6 +175,15 @@ export function buildCloudHarness(options: {
     STRIPE_PLAN_PRICE_ID: "price_plan",
     STRIPE_EXTRA_PRICE_ID: "price_extra",
   } as CloudEnv;
+  // The save before a delete, by a DAEX of today: everything on the computer is saved, and its report says so.
+  net.hooks.brain = (id, command) => {
+    if (command.includes("ade cloud prepare-stop") && command.includes("--for-delete")) return { exit_code: 0, stdout: JSON.stringify({ result: { stillRunning: 0, chatsNotUploaded: 0, timedOut: false, frozen: true } }) };
+    if (!command.includes("ade cloud save-for-rest")) return null;
+    const reportId = "5a".repeat(16);
+    data.exec("update cloud_computers set backup_report_id = ?, backup_report_state = 'current', backup_rest_at = null where instance_id = ?", reportId, id);
+    savedAll(data, id);
+    return { exit_code: 0, stdout: JSON.stringify({ result: { ok: true, backups: { reportId, state: "current" } } }) };
+  };
   return {
     ...data,
     env,
@@ -225,8 +236,15 @@ export function seedComputer(data: Harness, { bot_id: botId, bot_project_origin:
     created_at: NOW - 40 * DAY,
     ...overrides,
   });
+  if (overrides.backup_report_id && overrides.backup_report_state === "current") savedAll(data, String(overrides.instance_id ?? INSTANCE));
   if (botId) linkBot(data, String(overrides.instance_id ?? INSTANCE), String(botId), (botProjectOrigin as string | undefined) ?? null);
 }
+
+/** The computer's last report says that it holds everything, as a DAEX of today says it: what every delete counts on. */
+export const savedAll = (data: Pick<Harness, "exec">, id = INSTANCE): void => {
+  data.exec(`insert or replace into cloud_computer_saves (instance_id, user_id, report_id, all_saved, ignored_saved)
+    select instance_id, user_id, backup_report_id, 1, 1 from cloud_computers where instance_id = ?`, id);
+};
 
 export function provide(data: Harness, id = INSTANCE, status = "running", metadata: Record<string, string> = {}): FakeInstance {
   const instance = { id, status, type: "default", metadata };

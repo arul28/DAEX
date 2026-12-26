@@ -24,8 +24,10 @@ export function afterDeleteOptionsFor(
   reason: string | null | undefined,
   explicit: { keepChats?: unknown; keepBackups?: unknown; botDeleted?: unknown } = {},
 ): AfterDeleteOptions {
-  const keepChats = explicit.keepChats === true || reason === "moved" || reason === "bot_moved";
-  const keepBackups = explicit.keepBackups === true || reason === "bot_moved";
+  // An app's own cleanup of a computer it made: nobody said that the work on one that was used may go.
+  const cleanup = reason === "cleanup" || reason === "create_failed";
+  const keepChats = explicit.keepChats === true || reason === "moved" || reason === "bot_moved" || cleanup;
+  const keepBackups = explicit.keepBackups === true || reason === "bot_moved" || cleanup;
   const botDeleted = !keepChats && !keepBackups && (explicit.botDeleted === true || reason === "bot_deleted");
   return {
     ...(keepChats ? { keepChats: true } : {}),

@@ -1538,6 +1538,8 @@ export type CloudMachineActionArgs = {
   onlyIfRestedAt?: number;
   /** For `delete`: with no new copy of the lane's work (`CloudLaneDeleteOptions.withoutCopy`). */
   withoutCopy?: boolean;
+  /** For `delete`: the end of a size change this app ran. The new computer has everything; the server checks that it is there. */
+  moved?: boolean;
 };
 
 export type CloudMachineActionResult = {

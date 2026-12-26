@@ -87,7 +87,8 @@ import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shar
 import { FIRST_COMMIT } from "../../../../account-directory/src/artifacts/contract";
 import { hasNoCommitYet, startBranchAtFirstCommit, writeFirstCommit } from "../../../../desktop/src/main/services/git/firstCommit";
 import { runGit } from "../../../../desktop/src/main/services/git/git";
-import { changesAlreadyIn, hasLocalBranch } from "../../../../desktop/src/main/services/git/branchSafety";
+import { hasLocalBranch } from "../../../../desktop/src/main/services/git/branchSafety";
+import { commitsNotOnGithub } from "../../../../desktop/src/main/services/git/savedOnGithub";
 import { STAGED_VERSION_ID_PREFIX, UNOWNED_BRANCH_ID_PREFIX, isUnreadableName, readUnownedBranches, stagedVersionId, unownedBranchId, type UnownedBranch } from "../../../../desktop/src/main/services/git/unownedBranches";
 import { listFreedLaneSaves } from "../../../../desktop/src/main/services/lanes/deletedLaneSnapshots";
 import { GIT_NO_LAZY_FETCH_ENV } from "../../../../desktop/src/main/services/git/gitReadEnv";
@@ -414,10 +415,9 @@ async function readLane(lane: BackupLane, base: GithubBase): Promise<{ read: Lan
   const carries = async (commit: string): Promise<boolean> =>
     (read != null && (await isAncestor(cwd, commit, read.tip)) === true) || (await countNotOnGithub(cwd, commit, base)) === 0;
   if (branch && read !== branch && !(await carries(branch.tip))) {
-    const defaultHead = await resolveCommit(cwd, "refs/remotes/origin/HEAD");
-    // A squash-merged branch that GitHub deleted: its changes are in the default branch GitHub has now.
-    const merged = defaultHead != null && (await countNotOnGithub(cwd, defaultHead, base)) === 0 && (await changesAlreadyIn(cwd, defaultHead, branch.tip, GIT_TIMEOUT_MS));
-    if (!merged) return { read, staged, leftOut: WORK_ON_TWO_BRANCHES_SENTENCE };
+    // A squash-merged branch that GitHub deleted: its pull request still has the commits.
+    const left = await commitsNotOnGithub({ cwd, ref: branch.tip, baseBranch: null, pullRequests: [], timeoutMs: GIT_TIMEOUT_MS });
+    if (left.unchecked || left.count > 0) return { read, staged, leftOut: WORK_ON_TWO_BRANCHES_SENTENCE };
   }
   for (const save of setAside) {
     const files = save.uncommitted && (await savedFilesOf(cwd, save)) !== read?.workingTree;
@@ -696,7 +696,7 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
         const base = await baseOf(project.rootPath);
         // GitHub didn't answer: nothing can say what a branch holds. The lanes say why, and every copy of a local branch stays.
         if (!base.verified) throw new Error(CLOUD_BACKUP_GITHUB_UNREACHABLE_SENTENCE);
-        const found = await readUnownedBranches({ cwd: project.rootPath, laneRefs: project.laneRefs, onGithub: base.shas, mayGoOn: deps.mayGoOn });
+        const found = await readUnownedBranches({ cwd: project.rootPath, laneRefs: project.laneRefs, onGithub: base.shas });
         const atRisk = new Set([...found.map(({ name }) => name), ...laneBranches]);
         settled.set(await commonDirOf(project.rootPath), (name) => !atRisk.has(name));
         // The oldest stash first: they come back in the order they were saved in.
@@ -1390,7 +1390,8 @@ async function readPartsPatiently(api: CloudApiClient, backup: CloudLaneBackup):
  * computer, put back. The main folder's go to the main folder of a cloud
  * computer; on the person's own machine that folder is theirs, so they go to
  * the lane, where the lane's own file wins. An entry with a file that couldn't
- * go back stays stored, and counts in the answer.
+ * go back stays stored, and counts in the answer. There both entries stay while
+ * one file of either isn't back: the file in the way can be the other one's.
  */
 async function restoreIgnoredOf(args: Parameters<typeof restoreUnownedBranches>[0], oldKey: string): Promise<SavedWorkLeft> {
   const { api, laneId, logger } = args;
@@ -1405,14 +1406,14 @@ async function restoreIgnoredOf(args: Parameters<typeof restoreUnownedBranches>[
       const cwd = await git(folder, ["rev-parse", "--show-toplevel"]);
       const put = await restoreIgnoredFiles(cwd, await readPartsPatiently(api, backup));
       if (backup === ofLane) holdRestoredFiles(cwd, put.putBack);
-      // Two folders in one: the lane's own file is the one in the way.
-      const left = put.failed + (backup === ofMain && ofLane && !args.instanceId ? 0 : put.left);
+      const left = put.failed + put.left;
       logger.info("cloud.ignored_files_restored", { laneId, files: put.files, left });
       result.files += left;
-      if (left > 0) continue;
-      if (args.instanceId) await api.markLaneBackupRestored(backup.machineKey, backup.laneId, args.instanceId, backup.fingerprint);
-      else await api.forgetLaneBackup(backup.machineKey, backup.laneId);
+      if (left > 0 || !args.instanceId) continue;
+      await api.markLaneBackupRestored(backup.machineKey, backup.laneId, args.instanceId, backup.fingerprint);
     }
+    // By its own name: the server lets go of a copy of ignored files only for an app that says it has that very one.
+    if (!args.instanceId && result.files === 0) for (const backup of [ofLane, ofMain]) if (backup) await api.forgetLaneBackup(backup.machineKey, backup.laneId);
   } catch (error) {
     logger.warn("cloud.ignored_files_restore_failed", { laneId, error: errorText(error).slice(0, 200) });
     result.failed = true;

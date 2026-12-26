@@ -129,7 +129,23 @@ async function setupRunnerHarness(options: { macEnabled?: boolean } = {}) {
       if (inst) (inst as unknown as { status: string }).status = "stopped";
       return jsonRes({ status: "stopped" });
     }
+    const execMatch = /^\/instances\/([^/]+)\/exec$/.exec(pathname);
+    if (method === "POST" && execMatch) {
+      // The save before a delete, by a DAEX of today: everything is saved, and its report says so.
+      const result = (value: unknown) => jsonRes({ exit_code: 0, stderr: "", stdout: JSON.stringify({ result: value }) });
+      const command = String(body.command ?? "");
+      if (command.includes("ade cloud prepare-stop")) return result({ stillRunning: 0, chatsNotUploaded: 0, timedOut: false, frozen: true });
+      if (!command.includes("ade cloud save-for-rest")) return jsonRes({ exit_code: 0, stderr: "", stdout: "" });
+      const reportId = "5a".repeat(16);
+      await db.DB.prepare("update cloud_computers set backup_report_id = ?, backup_report_state = 'current', backup_rest_at = null where instance_id = ?").bind(reportId, execMatch[1]!).run();
+      await db.DB.prepare("insert or replace into cloud_computer_saves (instance_id, user_id, report_id, all_saved, ignored_saved) values (?, ?, ?, 1, 1)").bind(execMatch[1]!, OWNER, reportId).run();
+      return result({ ok: true, backups: { reportId, state: "current" } });
+    }
     const delMatch = /^\/instances\/([^/]+)$/.exec(pathname);
+    if (method === "GET" && delMatch) {
+      const inst = instances.get(delMatch[1]!);
+      return inst ? jsonRes(inst) : jsonRes({ error: { code: "not_found" } }, 404);
+    }
     if (method === "DELETE" && delMatch) {
       const id = delMatch[1]!;
       if (refuseDelete.has(id)) {

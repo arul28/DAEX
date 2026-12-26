@@ -128,10 +128,11 @@ import type { CloudPlanId } from "./billingPaths";
  * `{ onlyIfRestedAt }` (the `backups.restedAt` a work check read the lane's
  * work from): the same guard for any delete, and the rest must still be that
  * one; else 409 `work_changed` (or the codes above), and nothing is deleted.
- * A person's delete of a lane saves its work first, whatever the client sends, for the 30-day undo (`CloudDeletedLane`):
- * 409 `work_not_saved` with the reason when not all of it could be saved, and nothing is deleted. `{ saveFirst: true }`:
- * the client then asks the person itself. `{ withoutCopy: true }`: they said to delete it without a new copy. An older
- * server ignores both and saves nothing.
+ * Every delete of a computer that DAEX ran on saves its work first, whatever the client sends (a person's lane, for the
+ * 30-day undo, `CloudDeletedLane`): 409 `work_not_saved` with the reason when not all of it could be saved, and nothing
+ * is deleted. `{ saveFirst: true }`: the client then asks the person itself. `{ withoutCopy: true }`, with or without
+ * `keepLane`: the person said to delete it without a new copy. `reason: "moved"` skips the save only when the server
+ * sees the computer that took its place. An older server ignores `saveFirst` and `withoutCopy` and saves nothing.
  * `POST /cloud/instances` with `{ moveFromInstanceId }` gives the new computer
  * that computer's disk (a move). A move never counts against the computer
  * limit (its computer replaces the old one).
@@ -526,7 +527,9 @@ export const CLOUD_KEPT_LANE_MACHINE_KEY_METADATA = "ade_kept_lane_machine_key";
  * the person's own machine (`toMachineKey`). The record goes, and so does the
  * lane's data under every other machine key; what moved to `toMachineKey`
  * stays. `keepBackups`: the lane there has other work than its backup, so the
- * backup stays for the person.
+ * backup stays for the person. Without it only the git copy goes: this never
+ * removes the copy of the files git ignores, which the client forgets by its
+ * own id once they are back.
  */
 export type CloudLaneMovedRequest = { toMachineKey: string; keepBackups: boolean };
 
@@ -1979,6 +1982,9 @@ export const CLOUD_BACKUP_UNTIL_THEN_SUFFIX = `${BRAND.NAME} can't save this lan
 // The reasons the server's own save check stops (`saveBeforeDelete`, the idle cleanup).
 export const CLOUD_SAVE_PREPARE_FAILED_SENTENCE = `${BRAND.NAME} on the computer couldn't stop its agents and save its chats.`;
 export const CLOUD_SAVE_ADE_TOO_OLD_SENTENCE = `This computer's ${BRAND.NAME} is too old to save its lanes' work. It saves them after it updates, the next time it rests.`;
+// The save worked, but doesn't say that it has everything (`deleteGate.ts`).
+export const CLOUD_SAVE_FILES_LEFT_SENTENCE = `The last save doesn't include the files that Git ignores, such as .env. ${BRAND.NAME} saves them after it updates, the next time this is used and rests.`;
+export const CLOUD_SAVE_CHATS_LEFT_SENTENCE = `The last save doesn't include every chat. ${BRAND.NAME} saves them the next time this is used and rests.`;
 export const CLOUD_SAVE_UNREACHABLE_SENTENCE = `${BRAND.CLOUD_NAME} couldn't reach the computer to check its saved work.`;
 
 /**
@@ -2003,7 +2009,7 @@ const knownSentencesNow = (): ReadonlyArray<readonly [RegExp, string]> => (known
   CLOUD_BACKUP_NOT_SAVED_SENTENCE, CLOUD_BACKUP_NEVER_SAVED_SENTENCE, CLOUD_BACKUP_TOO_LARGE_SENTENCE, CLOUD_BACKUP_ACCOUNT_FULL_SENTENCE,
   CLOUD_BACKUP_STAGED_ONLY_SENTENCE, CLOUD_BACKUP_SUBMODULE_SENTENCE, CLOUD_BACKUP_NO_COMMIT_SENTENCE, CLOUD_BACKUP_GITHUB_UNREACHABLE_SENTENCE,
   CLOUD_BACKUP_MISSING_FOLDER_SENTENCE, CLOUD_BACKUP_SAVE_STOPPED_SENTENCE, CLOUD_BACKUP_UNTIL_THEN_SUFFIX, CLOUD_SAVE_PREPARE_FAILED_SENTENCE,
-  CLOUD_SAVE_ADE_TOO_OLD_SENTENCE, CLOUD_SAVE_UNREACHABLE_SENTENCE,
+  CLOUD_SAVE_ADE_TOO_OLD_SENTENCE, CLOUD_SAVE_UNREACHABLE_SENTENCE, CLOUD_SAVE_FILES_LEFT_SENTENCE, CLOUD_SAVE_CHATS_LEFT_SENTENCE,
 ].map((sentence) => [new RegExp(underEitherName(sentence), "g"), sentence] as const));
 
 /** A stored reason in today's words: each sentence DAEX stored under the old name reads with the current one. */

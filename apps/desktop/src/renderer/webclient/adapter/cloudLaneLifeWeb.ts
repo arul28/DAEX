@@ -172,7 +172,7 @@ async function deleteComputerConfirmed(
 ): Promise<boolean> {
   try {
     await api.deleteComputer(instanceId, keepLane
-      ? { keepLane: { branchRef: null } }
+      ? { keepLane: { branchRef: null }, ...(withoutCopy ? { withoutCopy: true } : {}) }
       : { reason: "user", ...(keepChats ? { keepChats: true } : {}), ...(typeof onlyIfRestedAt === "number" ? { onlyIfRestedAt } : {}), ...(withoutCopy ? { withoutCopy: true } : {}) });
   } catch (error) {
     // A computer already gone is what a delete wants.

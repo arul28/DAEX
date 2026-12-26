@@ -13,6 +13,7 @@ import { isMacRow, macStoppedForDelete, type MacDeleteAfterSave } from "./macPro
 import { isRestingStatus } from "./plans";
 import { CloudProviderError, TRY_AGAIN_CODE, type CloudProvider } from "./provider";
 import { ComputerCloseError, deleteComputer, deleteOwedMeterStatements, logCloud, reportCloudFailure, statusChangeStatements, type CloudEnv, type ComputerRow } from "./store";
+import { passFor } from "./deleteGate";
 
 /** Failed tries after which an owed delete is reported, then every `DELETE_OWED_REPORT_EVERY` more (one try a tick, a minute). */
 const DELETE_OWED_REPORT_AFTER = 10;
@@ -75,7 +76,7 @@ export async function tryOwedDelete(env: CloudEnv, provider: CloudProvider, comp
     if (computer.awake_since != null && computer.awake_since <= now) {
       await env.DB.batch(deleteOwedMeterStatements(env, computer, Math.max(computer.awake_since, computer.mac_delete_after_save_at ?? now)));
     }
-    await deleteComputer(env, provider, computer, why, now);
+    await deleteComputer(env, provider, passFor(computer, "decided"), why, now);
     logCloud("cloud.delete_owed_done", facts);
     return true;
   } catch (error) {

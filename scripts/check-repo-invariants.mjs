@@ -53,6 +53,9 @@
  *      that is not packaged can turn it on.
  *  18. Copilot chats keep MCP sign-ins in memory. Left out, the SDK saves them
  *      in `~/.copilot` for every Copilot on the computer, with no visible sign.
+ *  19. A cloud computer is deleted at its provider only through the delete gate
+ *      (`deleteGate.ts` gives `deleteComputer` its pass). Any other call can
+ *      delete the only copy of someone's work.
  */
 import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -1946,6 +1949,22 @@ export function checkUnderscoreFunctionsHaveCallers(root = DEFAULT_ROOT) {
   return findUncalledUnderscoreFunctions(declared, mentionLines);
 }
 
+/** The files that ask a provider to delete, with how many times: `store.ts` behind the gate, a snapshot's own fork, and the last step of a free and of a move, both after the gate. */
+const PROVIDER_DELETE_CALLS = { "store.ts": 1, "repoSnapshotJob.ts": 1, "frees.ts": 1, "moves.ts": 1, "computerProvider.ts": 1 };
+
+export function checkCloudDeletesPassTheGate(root = DEFAULT_ROOT, { cache = null } = {}) {
+  const dir = path.join(root, "apps/account-directory/src");
+  if (!fs.existsSync(dir)) return [];
+  return readSources(dir, cache).flatMap(({ file, text }) => {
+    const calls = text.match(/\.deleteInstance\(/g)?.length ?? 0;
+    const allowed = PROVIDER_DELETE_CALLS[path.basename(file)] ?? 0;
+    return calls <= allowed ? [] : [
+      `${path.relative(root, file).split(path.sep).join("/")}: \`deleteInstance\` is called outside the delete gate. ` +
+        "Use `deleteThroughGate` (`cloud/deleteGate.ts`), which checks that the computer's work is saved.",
+    ];
+  });
+}
+
 export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
   const prefetched = options.prefetched ?? null;
   const cache = prefetched?.cache ?? createRunCache();
@@ -1979,6 +1998,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkAppVersionReads(root, { cache }),
     ...checkAccountAddressSource(root, { cache }),
     ...checkCopilotMcpSignInsInMemory(root, { cache }),
+    ...checkCloudDeletesPassTheGate(root, { cache }),
     ...checkBrainServicesWithoutElectron(root, { cache }),
     ...checkDevHarnessGuards(root, { cache }),
     ...checkProjectFlowNoRawHex(root),

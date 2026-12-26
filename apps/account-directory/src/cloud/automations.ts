@@ -28,8 +28,9 @@ import { accountTokenStaleResponse } from "../machineGrants";
 import { isCloudBlocked } from "./blocks";
 import { startServerLaunch, type LaunchRouteDeps, type ParsedLaunchRequest } from "./launches";
 import { laneFactsOf, laneFactsOfRow, mergeLaneFacts, namesLane } from "./lanesWithoutComputer";
-import { claimComputerDelete, cleanupBusy } from "./jobs";
-import { deleteClaimedComputer, saveBeforeDelete, stillRestsWithBackups, unfreezeComputer } from "./planCleanup";
+import { deleteThroughGate } from "./deleteGate";
+import { cleanupBusy } from "./jobs";
+import { saveBeforeDelete } from "./planCleanup";
 import { askedSize, isLegacySize, launchSizeFields } from "./plans";
 import { CloudProviderError, isGoneError, type CloudProvider } from "./provider";
 import { logCloud, ownedComputer, reportCloudFailure } from "./store";
@@ -936,17 +937,12 @@ async function finishRun(env: RelayEnv, provider: CloudProvider, run: RunRow): P
     if (await cleanupBusy(env, computer.instance_id)) return await wait();
     const saved = await saveBeforeDelete(env, provider, computer, "automation_run");
     if (!saved.ok) return end("kept", `Its computer stays: ${saved.reason}`);
-    if (saved.resting && !(await stillRestsWithBackups(env, computer.instance_id))) return end("kept", "Its computer stays: someone started it while DAEX saved it.");
     const lane = mergeLaneFacts(laneFactsOfRow(computer), laneFactsOf(saved.metadata));
     const laneKept = namesLane(lane);
     // As every delete: what began on it during the save is asked in the same write, and nothing starts on it from here on.
-    const now = Date.now();
-    if (await claimComputerDelete(env, computer.instance_id, now, { waits: true })) {
-      if (!saved.resting) await unfreezeComputer(env, provider, computer.instance_id);
-      return await wait();
-    }
-    await deleteClaimedComputer(env, provider, computer, { who: "automation", reason: "automation_run_done" },
-      { claimedAt: now, keepLane: laneKept ? { lane, reason: "freed" } : null, frozen: !saved.resting });
+    const gone = await deleteThroughGate(env, provider, computer, { who: "automation", reason: "automation_run_done" },
+      { ground: { kind: "saved", saved: saved.saved }, claim: { at: Date.now(), waits: true }, keepLane: laneKept ? { lane, reason: "freed" } : null, frozen: !saved.resting });
+    if (!gone.ok) return gone.code === "computer_busy" || gone.code === "computer_deleting" ? await wait() : end("kept", "Its computer stays: someone used it while DAEX saved it.");
     logCloud("cloud.automation_run_freed", { runId: run.run_id, instanceId: computer.instance_id, keptLane: laneKept });
     return end("freed", null);
   } catch (error) {

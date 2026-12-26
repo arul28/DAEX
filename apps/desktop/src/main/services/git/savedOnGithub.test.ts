@@ -67,7 +67,7 @@ it("never says saved for commits that only another remote has, or while GitHub d
   expect(await ask()).toEqual({ count: 0, unchecked: true });
 }, 60_000);
 
-it("finds the commits where GitHub has them now: a branch or pull request that went on, and a squash merge", async () => {
+it("finds the commits where GitHub has them now: a branch or pull request that went on, and never by the files alone", async () => {
   git(clone, "push", "-q", "origin", "lane");
   const elsewhere = path.join(root, "elsewhere");
   git(root, "clone", "-q", origin, elsewhere);
@@ -89,5 +89,13 @@ it("finds the commits where GitHub has them now: a branch or pull request that w
   git(elsewhere, "commit", "-q", "-m", "squash");
   commit(elsewhere, "later");
   git(elsewhere, "push", "-q", "origin", "main");
+  // The same files are on main, and GitHub has none of the commits; a merged pull request has them for good.
+  expect(await ask()).toEqual({ count: 3, unchecked: false });
+  git(clone, "push", "-q", "origin", "lane:refs/pull/8/head");
   expect(await ask()).toEqual({ count: 0, unchecked: false });
+
+  // A commit and its revert change no file, and nothing else has them.
+  commit(clone, "five");
+  git(clone, "revert", "--no-edit", "HEAD");
+  expect(await ask()).toEqual({ count: 2, unchecked: false });
 }, 60_000);

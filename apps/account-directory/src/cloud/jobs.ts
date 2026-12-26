@@ -494,24 +494,26 @@ export async function cleanupBusy(env: CloudEnv, instanceId: string, now = Date.
  * the job that deletes it, which is no reason to say no. `waits`: nobody asks
  * for this delete just now (a cleanup, the end of an automation's run), so it
  * waits for a resize, an update and an app's move too; a person's own delete
- * goes over those.
+ * goes over those. `notUpdating`: the delete counts on the computer's rest, and
+ * an update boots it.
  */
 export async function claimComputerDelete(
   env: CloudEnv,
   instanceId: string,
   now: number,
-  { claimed: held = false, ownJob = null, waits = false }: { claimed?: boolean; ownJob?: string | null; waits?: boolean } = {},
-): Promise<{ code: "computer_busy" | "computer_deleting"; message: string } | null> {
+  { claimed: held = false, ownJob = null, waits = false, notUpdating = false }: { claimed?: boolean; ownJob?: string | null; waits?: boolean; notUpdating?: boolean } = {},
+): Promise<{ code: "computer_busy" | "computer_deleting" | "update_in_progress"; message: string } | null> {
   const claimed = await env.DB.prepare(`
     update cloud_computers set idle_deleting_at = ?
     where instance_id = ? and deleted_at is null and (${notDeletingSql("cloud_computers")} or idle_deleting_at = ?)
-      and ${notHeldByJobSql("cloud_computers", HOLDS_COMPUTER, "and jb.job_id is not ?")}${waits ? ` and ${notChangingSql("cloud_computers")}` : ""}
+      and ${notHeldByJobSql("cloud_computers", HOLDS_COMPUTER, "and jb.job_id is not ?")}${waits ? ` and ${notChangingSql("cloud_computers")}` : ""}${notUpdating ? ` and ${notUpdatingSql("cloud_computers")}` : ""}
   `).bind(now, instanceId, deleteClaimCutoff(now), held ? now : null, ownJob).run();
   if (claimed.meta.changes === 1) return null;
   const busy = await serverJobHolds(env, instanceId, null, ownJob) ?? (waits ? await workInFlight(env, instanceId) : null);
   if (busy) return { code: "computer_busy", message: busy };
   // Closed already: nothing to claim, and the delete finishes what is left.
-  const open = await env.DB.prepare("select 1 from cloud_computers where instance_id = ? and deleted_at is null").bind(instanceId).first();
+  const open = await env.DB.prepare(`select ${notUpdatingSql("cloud_computers")} as steady from cloud_computers where instance_id = ? and deleted_at is null`).bind(instanceId).first<{ steady: number }>();
+  if (notUpdating && open?.steady === 0) return { code: "update_in_progress", message: COMPUTER_UPDATING_MESSAGE };
   return open ? { code: "computer_deleting", message: COMPUTER_ALREADY_DELETING_MESSAGE } : null;
 }
 
