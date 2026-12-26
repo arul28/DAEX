@@ -8,7 +8,8 @@ App Control.
 ("Where should iPhone work run?"), and remembers the answer for you and your
 helpers. Just run the command; don't suggest a computer in chat. A refusal
 names the place they picked: use it. If it can't do the job, ask once with
-`daex devices ask ios --change --why "<reason>"` (or `android`, `mac`). While
+`daex devices ask ios --change --why "<reason>"` (or `android`, `mac`);
+`--recommend "<machine>"` highlights the place you suggest. While
 the card is open, leave that work alone and carry on with everything else.
 
 **Anything else on another machine:** ask the person first; say which and why.
