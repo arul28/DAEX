@@ -469,17 +469,23 @@ function toolOf(meta: Record<string, unknown> | undefined): string | null {
 /** A summary is a few lines; a longer one is cut, never the command. */
 const COMMAND_SUMMARY_MAX_CHARS = 1_000;
 
+/** The words DAEX or an agent puts straight before a command it repeats ("Run command: npm test", "Allow Copilot to run:"). */
+const COMMAND_LEAD_IN = /^(?:(?:run command|run|command|execute|bash|shell|allow copilot to run):?\s*)?[`"']?$/i;
+
 /**
- * True when the request's words are only the command after a short lead-in
- * ("Run command: npm test"), whole or cut. The command has its own box.
+ * True when the request's words are only the command, whole or cut with an
+ * ellipsis, after a plain lead-in. The command has its own box. Any other word
+ * is a reason or a warning the card must show.
  */
 function onlyRepeatsCommand(words: string, command: string, summary: string): boolean {
   // The words may be masked, and the command is not.
   return [command, redactCommandLine(command)].some((form) => {
     const at = words.indexOf(form.slice(0, 100));
-    if (at < 0 || at > 24) return false;
-    if (!words.includes(form)) return true;
-    return !/[\p{L}\p{N}]/u.test(words.slice(at + form.length).replace(summary, ""));
+    if (at < 0 || !COMMAND_LEAD_IN.test(words.slice(0, at))) return false;
+    const rest = words.slice(at);
+    if (rest.startsWith(form)) return !/[\p{L}\p{N}]/u.test(rest.slice(form.length).replace(summary, ""));
+    const cut = rest.match(/^(.*?)(?:…|\.\.\.)$/s)?.[1];
+    return cut != null && form.startsWith(cut);
   });
 }
 
@@ -501,7 +507,7 @@ function commandSummaryOf(request: ToolApprovalAgentCardInput["request"], comman
     : words && words !== text && !onlyRepeatsCommand(words, command, text) ? words : null;
   return {
     label: own ? AGENT_CARD_LABELS.commandSummary(asker) : AGENT_CARD_LABELS.commandDescription(asker),
-    text: cutTextAtCodePoint(text, COMMAND_SUMMARY_MAX_CHARS),
+    text: text.length > COMMAND_SUMMARY_MAX_CHARS ? `${cutTextAtCodePoint(text, COMMAND_SUMMARY_MAX_CHARS)}…` : text,
     note: note === text ? null : note,
   };
 }
