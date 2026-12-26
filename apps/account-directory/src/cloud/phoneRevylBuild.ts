@@ -258,11 +258,12 @@ function expoSteps(): string[] {
  * names, the workspace or project (`xcodeFindSteps`, or an Expo app's own
  * after `expoSteps`), `"$@"` set to it, and `SCHEME` (the first, unless
  * named; an Expo app's is its workspace's name). `ROOT` is the upload's top.
+ * `installed`: an earlier step (`expoPackagesCommand`) installed an Expo app's packages.
  */
-export function projectSteps(input: Pick<RevylBuildInput, "sub" | "scheme" | "expo">): string[] {
+export function projectSteps(input: Pick<RevylBuildInput, "sub" | "scheme" | "expo">, { installed = false }: { installed?: boolean } = {}): string[] {
   // A `path` that names the project or workspace itself builds that one, from its folder.
   const { folder, named } = buildFolderOf(input.sub);
-  const find = input.expo ? expoSteps() : xcodeFindSteps(named);
+  const find = input.expo ? (installed ? expoNativeSteps() : expoSteps()) : xcodeFindSteps(named);
   // An Expo workspace lists every pod's scheme too: its app's scheme is the workspace's own name.
   const defaultScheme = input.expo
     ? "if [ -z \"$SCHEME\" ]; then if [ -n \"$WS\" ]; then SCHEME=$(basename \"$WS\" .xcworkspace); else SCHEME=$(basename \"$PJ\" .xcodeproj); fi; fi"
@@ -435,6 +436,16 @@ function expoSetupCommand(sub: string, startedInSubdir: boolean): string {
   return [
     ...SCRIPT_START,
     ...expoDirectorySteps(folder, startedInSubdir),
+    ...expoInstallSteps(),
+  ].join("\n");
+}
+
+/** An Expo app's packages as a step of their own, with the build secret `hidden` out of the environment first: no install script inherits it. */
+export function expoPackagesCommand(sub: string, hidden: string): string {
+  return [
+    ...SCRIPT_START,
+    `unset ${hidden}`,
+    ...expoDirectorySteps(buildFolderOf(sub).folder, false),
     ...expoInstallSteps(),
   ].join("\n");
 }
