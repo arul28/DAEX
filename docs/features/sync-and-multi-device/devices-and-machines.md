@@ -76,7 +76,8 @@ building, running and testing (`shared/devicePicks.ts`,
 - **Who picks.** Only a person: on the card, on the small line's Change, by
   switching a tool to another computer in the app, or by typing the answer
   while the card is open (a typed yes counts for the price the card shows).
-  An agent can only ask: `daex devices ask <ios|android|mac> [--change --why "<reason>"]`.
+  An agent can only ask: `daex devices ask <ios|android|mac> [--change --why "<reason>"] [--recommend <machine|here|cloud>]`.
+  Its own `daex devices use` is refused when the person picked another place.
 - **How far it reaches.** This chat, this lane, this project or everywhere;
   the nearest one wins. The default is the lane, and the chat for Mac apps. A
   helper follows the chat that started it. Kept in the chat's file, in the

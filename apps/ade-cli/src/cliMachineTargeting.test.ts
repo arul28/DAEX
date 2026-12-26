@@ -1045,11 +1045,11 @@ describe("refuses borrowing another DAEX Cloud lane's computer for remote work",
       await expect(connection.request("ade/actions/call", {
         name: "run_ade_action",
         arguments: { domain: "app_control", action: "status", args: {} },
-      })).rejects.toThrow(/DAEX Cloud lane's own computer/);
+      })).rejects.toThrow(/private DAEX Cloud computer/);
       await expect(connection.request("ade/actions/call", {
         name: "run_ade_action",
         arguments: { domain: "pty", action: "create", args: { command: "echo hi" } },
-      })).rejects.toThrow(/DAEX Cloud lane's own computer/);
+      })).rejects.toThrow(/private DAEX Cloud computer/);
       await expect(connection.request("ade/actions/call", {
         name: "run_ade_action",
         arguments: { domain: "chat", action: "listSessions", args: {} },

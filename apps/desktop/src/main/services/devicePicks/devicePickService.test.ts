@@ -20,6 +20,7 @@ import {
 } from "../../../shared/applePlan";
 import type { DevicePick, DevicePickHold, DevicePickKind } from "../../../shared/devicePicks";
 import type { PendingInputRequest } from "../../../shared/types/chat";
+import type { ChatSetDeviceSourceArgs } from "../../../shared/types/deviceSources";
 import { isUserOnlyConsentCard } from "../../../shared/types/macDesktop";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import { createApplePlanPrefsStore } from "../apple/applePlanPrefs";
@@ -219,6 +220,10 @@ describe("the person's device pick", () => {
       await expect(at.use(chat, "here")).resolves.toBe("device_pick_elsewhere");
       await expect(at.use(chat, "cloud-iphone", { approved: true })).resolves.toBe("device_pick_elsewhere");
     }
+    // `daex devices use` hears the same no at once; the picked place itself is fine.
+    const choose = (source: ChatSetDeviceSourceArgs["source"]) => () => at.service.host.refuseAgainstPick({ sessionId: "main", kind: "ios", source });
+    expect(choose({ kind: "cloud", os: "mac" })).toThrow(/picked Mac Studio/);
+    expect(choose({ kind: "machine", machineKey: STUDIO, machineName: "Mac Studio" })).not.toThrow();
     // Kept for this chat only: the lane's next chat isn't bound by it.
     await expect(at.use("next", "here")).resolves.toBe("runs");
   });
@@ -242,8 +247,11 @@ describe("the person's device pick", () => {
     await expect(at.use("main", `machine:${STUDIO}`)).resolves.toBe("runs");
     expect(at.cards).toHaveLength(2);
     // Asking to change and getting a No holds even the old saved place until the person writes again.
-    const changeAsk = at.service.host.askNow({ sessionId: "main", kind: "ios", change: true, why: "Xcode too old" });
-    await (await at.card()).answer(null);
+    await expect(at.service.host.askNow({ sessionId: "main", kind: "ios", change: true, why: "Xcode too old", recommend: "Old Mac" })).rejects.toThrow(/Mac Studio/);
+    const changeAsk = at.service.host.askNow({ sessionId: "main", kind: "ios", change: true, why: "Xcode too old", recommend: "cloud" });
+    const change = await at.card();
+    expect(readApplePlanCard(change.request)?.options.filter((option) => option.recommended).map((option) => option.place)).toEqual(["cloud-iphone"]);
+    await change.answer(null);
     await expect(changeAsk).resolves.toMatchObject({ state: "no" });
     await expect(at.use("main", `machine:${STUDIO}`)).resolves.toBe("device_pick_no");
   });

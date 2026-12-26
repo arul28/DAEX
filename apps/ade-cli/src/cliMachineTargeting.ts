@@ -1075,7 +1075,7 @@ export async function createMachineRemoteConnection(
         if ([...cloudCheck.keys].some((cloudKey) => cloudKey.toLowerCase() === key)) {
           const label = selected.name?.trim() || machine;
           throw new CliUsageError(
-            `${label} is a ${BRAND.CLOUD_NAME} lane's own computer. Remote shells, screens, App Control, simulators, emulators and file sync run on your own machines or via --machine cloud (this chat's own runner), not inside another cloud lane's computer.`,
+            `${label} is a private ${BRAND.CLOUD_NAME} computer: it belongs to one lane, or to the chat that borrowed it. Remote shells, screens, App Control, simulators, emulators and file sync run on your own machines or via --machine cloud (the computer this chat borrows).`,
           );
         }
       })();
@@ -2831,8 +2831,9 @@ async function localWorkLeftBehind(folder: string): Promise<string | null> {
   });
   const [status, ahead, branch] = await Promise.all([
     git("status", "--porcelain"),
-    // A branch with no upstream counts what no remote has.
-    git("rev-list", "--count", "@{u}..HEAD").then((count) => count ?? git("rev-list", "--count", "HEAD", "--not", "--remotes")),
+    // What no remote branch has. Not `@{u}..HEAD`: a branch moved up to the
+    // newest main counts main's own pushed commits there.
+    git("rev-list", "--count", "HEAD", "--not", "--remotes"),
     git("rev-parse", "--abbrev-ref", "HEAD"),
   ]);
   const files = status ? status.split("\n").length : 0;

@@ -1045,7 +1045,7 @@ async function useDevice(
         throw new CliUsageError(
           isAdeCloudComputer()
             ? `${machine.name} is another ${BRAND.CLOUD_NAME} computer. A chat on ${BRAND.CLOUD_NAME} uses its own computer (daex devices use ${kind}@here) or one of your own machines.`
-            : `${machine.name} is a ${BRAND.CLOUD_NAME} lane's own computer. Each cloud lane's computer is private to that lane; pick one of your own machines instead.`,
+            : `${machine.name} is a private ${BRAND.CLOUD_NAME} computer: it belongs to one lane, or to the chat that borrowed it. Pick one of your own machines, or daex devices use ${kind}@cloud for a computer of this chat's own.`,
         );
       }
       target = machine;
@@ -1105,7 +1105,7 @@ export async function runDevicesCommand(parsed: ParsedCli): Promise<{ output: st
     throw new CliUsageError("daex devices already lists every machine; leave out --machine.");
   }
   // Global flags are already out of the command here.
-  const { sub, first, rest, kind, os, size, why, change, otherFlags } = devicesSubcommand(parsed.command.slice(1));
+  const { sub, first, rest, kind, os, size, why, change, recommend, otherFlags } = devicesSubcommand(parsed.command.slice(1));
   if (otherFlags.length) throw new CliUsageError(`daex devices does not take ${otherFlags[0]}. daex devices --help shows its options.`);
   const print = (value: unknown, text: string) => (options.text ? `${text.endsWith("\n") ? text : `${text}\n`}` : formatOutput(value, options, undefined));
   if (sub === "use") {
@@ -1121,7 +1121,7 @@ export async function runDevicesCommand(parsed: ParsedCli): Promise<{ output: st
     const plan: CliPlan & { kind: "execute" } = {
       kind: "execute",
       label: "devices ask",
-      steps: [actionStep("result", "chat", "askDevicePick", { sessionId: chat, kind: work, ...(change ? { change } : {}), ...(why?.trim() ? { why: why.trim() } : {}) })],
+      steps: [actionStep("result", "chat", "askDevicePick", { sessionId: chat, kind: work, ...(change ? { change } : {}), ...(why?.trim() ? { why: why.trim() } : {}), ...(recommend?.trim() ? { recommend: recommend.trim() } : {}) })],
       needsLiveRuntime: "a card in this chat",
       shapeResult: (values) => values.result,
     };
@@ -1130,7 +1130,7 @@ export async function runDevicesCommand(parsed: ParsedCli): Promise<{ output: st
     // As `daex apple plan --ask`: 3 while nobody answered, never a refusal.
     return { output: print(value, asString(answer.message) ?? "No answer."), exitCode: answer.state === "waiting" || answer.state === "closed" ? 3 : 0 };
   }
-  if (change || why != null) throw new CliUsageError("--change and --why apply only to daex devices ask <kind>.");
+  if (change || why != null || recommend != null) throw new CliUsageError("--change, --why and --recommend apply only to daex devices ask <kind>.");
   if (os != null || size != null) throw new CliUsageError("--os and --size apply only to daex devices use <kind>@cloud.");
   if (sub === "current") {
     const result = await currentDevices(options);
