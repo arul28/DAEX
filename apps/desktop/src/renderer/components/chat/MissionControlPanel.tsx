@@ -6,6 +6,7 @@ import {
   Circle,
   CircleHalf,
   CircleNotch,
+  Pause,
   Prohibit,
   Rocket,
   X,
@@ -17,6 +18,7 @@ import type {
 } from "../../../shared/types";
 import type { MissionSnapshot } from "./chatMission";
 import { missionFeatureCounts, orderMissionFeatures } from "./chatMission";
+import { useChatRuntimeScope } from "./ChatRuntimeScope";
 
 /* ── Mission state chip ── */
 
@@ -38,11 +40,13 @@ const MISSION_STATE_TONE: Record<string, string> = {
   completed: "text-emerald-200/90 bg-emerald-400/10 ring-emerald-300/20",
 };
 
-function MissionStateChip({ state }: { state: AgentChatMissionState | null }) {
-  const key = state ?? "";
+function MissionStateChip({ state, pausedBySleep = false }: { state: AgentChatMissionState | null; pausedBySleep?: boolean }) {
+  const rawKey = state ?? "";
+  const isLiveState = rawKey === "running" || rawKey === "orchestrator_turn" || rawKey === "initializing";
+  const key = pausedBySleep && isLiveState ? "paused" : rawKey;
   const label = MISSION_STATE_LABEL[key] ?? (state ? state.replace(/_/g, " ") : "Idle");
   const tone = MISSION_STATE_TONE[key] ?? "text-fg/60 bg-fg/[0.05] ring-fg/10";
-  const live = key === "running" || key === "orchestrator_turn";
+  const live = !pausedBySleep && (key === "running" || key === "orchestrator_turn");
   return (
     <span className={cn("inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[10.5px] font-medium ring-1 ring-inset", tone)}>
       {live ? (
@@ -55,11 +59,14 @@ function MissionStateChip({ state }: { state: AgentChatMissionState | null }) {
 
 /* ── Feature status glyph ── */
 
-function FeatureGlyph({ status }: { status: string }) {
+function FeatureGlyph({ status, pausedBySleep = false }: { status: string; pausedBySleep?: boolean }) {
   if (status === "completed") {
     return <Check aria-hidden size={14} weight="bold" className="text-emerald-300/90" />;
   }
   if (status === "in_progress") {
+    if (pausedBySleep) {
+      return <Pause aria-hidden size={12} weight="fill" className="text-amber-300/75" />;
+    }
     return <CircleHalf aria-hidden size={14} weight="fill" className="text-[color:var(--color-accent,#A78BFA)] motion-safe:ade-glow-pulse" />;
   }
   if (status === "cancelled") {
@@ -72,19 +79,21 @@ function FeatureGlyph({ status }: { status: string }) {
 
 function FeatureRow({
   feature,
+  pausedBySleep = false,
   onKillWorker,
   killing,
 }: {
   feature: AgentChatMissionFeature;
+  pausedBySleep?: boolean;
   onKillWorker?: (workerSessionId: string) => void;
   killing: boolean;
 }) {
   const worker = feature.currentWorkerSessionId?.trim() || null;
-  const canKill = feature.status === "in_progress" && Boolean(worker) && Boolean(onKillWorker);
+  const canKill = !pausedBySleep && feature.status === "in_progress" && Boolean(worker) && Boolean(onKillWorker);
   return (
     <div className="group flex items-start gap-2.5 rounded-md px-2 py-1.5 transition-colors hover:bg-fg/[0.03]">
       <span className="mt-[1px] flex h-3.5 w-3.5 shrink-0 items-center justify-center">
-        <FeatureGlyph status={feature.status} />
+        <FeatureGlyph status={feature.status} pausedBySleep={pausedBySleep} />
       </span>
       <div className="min-w-0 flex-1">
         <div
@@ -187,6 +196,8 @@ export function MissionControlPanel({
   killingWorkerIds?: ReadonlySet<string>;
   className?: string;
 }) {
+  const scope = useChatRuntimeScope();
+  const pausedBySleep = scope.computerGone || scope.machineRests || !scope.online;
   const features = useMemo(() => orderMissionFeatures(mission.features), [mission.features]);
   const counts = useMemo(() => missionFeatureCounts(mission.features), [mission.features]);
   const hasFeatures = features.length > 0;
@@ -199,7 +210,7 @@ export function MissionControlPanel({
           <Rocket aria-hidden size={15} weight="duotone" className="text-[color:var(--color-accent,#A78BFA)]" />
           Mission
         </span>
-        <MissionStateChip state={mission.state} />
+        <MissionStateChip state={mission.state} pausedBySleep={pausedBySleep} />
       </div>
 
       {/* Feature checklist — absent until Droid proposes features. */}
@@ -209,7 +220,7 @@ export function MissionControlPanel({
             <span className="font-sans text-[10px] font-medium uppercase tracking-[0.06em] text-fg/45">Features</span>
             <span className="font-sans text-[10.5px] tabular-nums text-fg/35">
               {counts.completed}/{counts.total}
-              {counts.inProgress ? ` · ${counts.inProgress} active` : ""}
+              {counts.inProgress ? (pausedBySleep ? ` · ${counts.inProgress} paused` : ` · ${counts.inProgress} active`) : ""}
             </span>
           </div>
           <div className="space-y-px px-2 pb-1">
@@ -217,6 +228,7 @@ export function MissionControlPanel({
               <FeatureRow
                 key={feature.id}
                 feature={feature}
+                pausedBySleep={pausedBySleep}
                 onKillWorker={onKillWorker}
                 killing={Boolean(feature.currentWorkerSessionId && killingWorkerIds?.has(feature.currentWorkerSessionId))}
               />

@@ -47,6 +47,7 @@ import { resolveModelDescriptorWithRuntimeCatalog } from "../components/shared/M
 import {
   cachedModelFromSessionSummary,
   fallbackSessionSummaryFromDiskCache,
+  peekCachedChatActions,
   peekCloudTranscriptDiskCache,
   updateCloudTranscriptDiskCacheModel,
   writeCloudTranscriptDiskCache,
@@ -445,6 +446,7 @@ function launchedChatFields(launch: ChatLaunchSnapshot | null | undefined, scope
 export function savedChatSummary(location: SavedChatLocation): AgentChatSessionSummary {
   const row = location.row;
   const picks = shownChatPicks(location);
+  const cached = peekCachedChatActions(location.chatId);
   const fields: Partial<AgentChatSessionSummary> = { ...savedChatSettingsSummaryFields(row) };
   if (picks.modelId) fields.modelId = picks.modelId;
   // A null preset pick leaves the preset: the saved one must not show beside the new model.
@@ -454,8 +456,32 @@ export function savedChatSummary(location: SavedChatLocation): AgentChatSessionS
   if (picks.fastMode !== undefined) fields.fastMode = picks.fastMode;
   if (picks.fastTier !== undefined) fields.fastTier = picks.fastTier;
   Object.assign(fields, controlPicksOf(picks));
+  const parentId = (row.parentChatId && row.parentChatId !== location.chatId ? row.parentChatId : null)
+    ?? (cached?.orchestrationParentSessionId && cached.orchestrationParentSessionId !== location.chatId
+      ? cached.orchestrationParentSessionId
+      : null);
+  const spawnKind = (row.spawnKind === "subagent" || row.spawnKind === "peer" ? row.spawnKind : null)
+    ?? (cached?.spawnKind === "subagent" || cached?.spawnKind === "peer" ? cached.spawnKind : null);
   return {
     ...fields,
+    ...(parentId ? { orchestrationParentSessionId: parentId } : {}),
+    ...(typeof cached?.orchestrationParentReachable === "boolean"
+      ? { orchestrationParentReachable: cached.orchestrationParentReachable }
+      : {}),
+    ...(spawnKind ? { spawnKind } : {}),
+    ...(cached?.parentIdentityKey ? { parentIdentityKey: cached.parentIdentityKey } : {}),
+    ...(cached?.parentBotId ? { parentBotId: cached.parentBotId } : {}),
+    ...(cached?.fallbackChain !== undefined ? { fallbackChain: cached.fallbackChain } : {}),
+    ...(cached?.fallbackChainState !== undefined ? { fallbackChainState: cached.fallbackChainState } : {}),
+    ...(cached?.sideChatSessionId ? { sideChatSessionId: cached.sideChatSessionId } : {}),
+    ...(typeof cached?.sideChatTurnsBehind === "number" ? { sideChatTurnsBehind: cached.sideChatTurnsBehind } : {}),
+    ...(cached?.instanceId ? { instanceId: cached.instanceId } : {}),
+    ...(cached?.credentialId ? { credentialId: cached.credentialId } : {}),
+    ...(cached?.codexGoal !== undefined ? { codexGoal: cached.codexGoal } : {}),
+    ...(cached?.claudeGoal !== undefined ? { claudeGoal: cached.claudeGoal } : {}),
+    ...(cached?.chatGoal !== undefined ? { chatGoal: cached.chatGoal } : {}),
+    ...(cached?.scheduledWork ? { scheduledWork: cached.scheduledWork } : {}),
+    ...(typeof cached?.scheduledWorkPaused === "boolean" ? { scheduledWorkPaused: cached.scheduledWorkPaused } : {}),
     sessionId: location.chatId,
     laneId: row.laneId ?? "unknown",
     // A picked model of another agent moves the chat there (the computer
@@ -464,6 +490,7 @@ export function savedChatSummary(location: SavedChatLocation): AgentChatSessionS
     model: picks.modelId ?? row.model ?? "",
     title: row.title,
     status: "idle",
+    sideChatAnswering: false,
     startedAt: row.lastActivityAt ?? "",
     lastActivityAt: row.lastActivityAt ?? "",
     endedAt: null,

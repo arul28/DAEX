@@ -30,12 +30,16 @@ import {
   projectStateKeyForBinding,
   useAppStore,
 } from "../../state/appStore";
+import { isSavedChatsMachineId } from "../../state/cloudSavedChats";
+import { cloudComputerGone, machineOnline } from "../../state/cloudSavedChatsSync";
 import { showToast } from "../app/toast/toastStore";
 
 export type LeadCrossMachineSlice = {
   machineId: string;
   machineName: string;
   binding?: OpenProjectBinding | null;
+  online?: boolean;
+  computerGone?: boolean;
   lanes: readonly LaneSummary[];
   sessions: readonly TerminalSessionSummary[];
 };
@@ -440,10 +444,17 @@ export function useActiveTabBoundMachineSlice(enabled: boolean): LeadCrossMachin
   const machineName = useMachineLabelForBinding(binding);
   return useMemo<LeadCrossMachineSlice | null>(() => {
     if (!enabled || !sessions?.length) return null;
+    const isRemote = binding?.kind === "remote";
+    const gone = isRemote ? cloudComputerGone(binding) : false;
+    const online = isRemote
+      ? (!gone && !isSavedChatsMachineId(binding.targetId) && machineOnline(binding.targetId))
+      : true;
     return {
       machineId: machineIdForBinding(binding),
       machineName,
       binding,
+      online,
+      computerGone: gone,
       lanes,
       sessions,
     };

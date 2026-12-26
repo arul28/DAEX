@@ -31,9 +31,13 @@ export function ChatActionsToggleBadge({
   runtimeAlive: boolean | undefined;
   taskProgress: { done: number; total: number } | null | undefined;
 }) {
-  const { machineRests } = useChatRuntimeScope();
-  const { rows } = useChatSubagentRows(sessionId, snapshots, childChatStatuses, runtimeAlive, parentLaneId);
-  const runningCount = useMemo(() => runningSubagentRowCount(rows, { machineRests }), [machineRests, rows]);
+  const { machineRests, online, computerGone } = useChatRuntimeScope();
+  const { rows, childById } = useChatSubagentRows(sessionId, snapshots, childChatStatuses, runtimeAlive, parentLaneId);
+  const resting = !computerGone && (machineRests || !online);
+  const runningCount = useMemo(
+    () => runningSubagentRowCount(rows, { machineRests: resting, computerGone, childById }),
+    [childById, computerGone, resting, rows],
+  );
   if (proofArtifactCount > 0) {
     return (
       <span className="absolute -right-1 -top-1 inline-flex h-[13px] min-w-[13px] items-center justify-center rounded-full border border-black/30 bg-emerald-500/80 px-0.5 font-mono text-[8px] font-bold text-black">

@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useMemo } from "react";
+import React, { createContext, useContext, useMemo, useSyncExternalStore } from "react";
 
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import type { LaneSummary } from "../../../shared/types/lanes";
@@ -9,6 +9,8 @@ import {
   useLanesForPin,
   useMachineEntryForBinding,
 } from "../../state/crossMachineLanes";
+import { isSavedChatsMachineId } from "../../state/cloudSavedChats";
+import { machineOnline, subscribeCloudConnectionOnline } from "../../state/cloudSavedChatsSync";
 import { selectActiveProjectRoot, useAppStore } from "../../state/appStore";
 import { isActiveBindingPin } from "../../lib/chatMachineRouting";
 
@@ -173,11 +175,25 @@ export function useChatRuntimeScopeForPin(
   const boundBinding = useAppStore((state) => state.projectBinding);
   // An ADE Cloud computer reads "ADE Cloud", never its generated name.
   const { computers: cloudComputers } = useAdeCloudLaneComputers();
+  const resolvedBinding = bindingOverride !== undefined ? bindingOverride : (pin ?? boundBinding ?? null);
+  const remoteTargetId = resolvedBinding?.kind === "remote" ? resolvedBinding.targetId : null;
+  const syncedOnline = useSyncExternalStore(
+    subscribeCloudConnectionOnline,
+    () => (remoteTargetId ? machineOnline(remoteTargetId) : true),
+    () => (remoteTargetId ? machineOnline(remoteTargetId) : true),
+  );
 
   return useMemo<ChatMachineScope>(() => {
-    const binding = bindingOverride !== undefined ? bindingOverride : (pin ?? boundBinding ?? null);
+    const binding = resolvedBinding;
     const lane = laneId ? lanes.find((entry) => entry.id === laneId) ?? null : null;
     const isActiveBinding = !pin || isActiveBindingPin(pin, boundBinding);
+    const online = binding?.kind !== "remote"
+      ? true
+      : isSavedChatsMachineId(binding.targetId)
+        ? false
+        : isActiveBinding
+          ? syncedOnline
+          : (pinnedMachine ? pinnedMachine.online !== false : syncedOnline);
     return {
       pin,
       isActiveBinding,
@@ -188,12 +204,9 @@ export function useChatRuntimeScopeForPin(
       rootPath: pin && !isActiveBinding ? pin.rootPath : boundProjectRoot,
       isRemote: binding?.kind === "remote",
       machineName: machineLabelForBinding(binding, cloudComputers),
-      // Only another machine can be known-offline. The bound machine's own
-      // liveness is the window's problem, not this chat's.
-      online: isActiveBinding || pinnedMachine?.online !== false,
+      online,
     };
   }, [
-    bindingOverride,
     boundBinding,
     boundProjectRoot,
     cloudComputers,
@@ -201,6 +214,8 @@ export function useChatRuntimeScopeForPin(
     lanes,
     pin,
     pinnedMachine,
+    resolvedBinding,
+    syncedOnline,
   ]);
 }
 

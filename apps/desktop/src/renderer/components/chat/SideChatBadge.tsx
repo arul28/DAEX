@@ -4,6 +4,8 @@ import { cn } from "../ui/cn";
 import { WORK_HEADER_ICON_BUTTON_CLASS } from "../work/WorkHeaderPaneToggles";
 import { SIDE_CHAT_TOOL_COLOR } from "../terminals/workTools";
 import { ChatActionsFooterRow } from "./ChatActionsDrawerPanel";
+import { useChatRuntimeScope } from "./ChatRuntimeScope";
+import { useChatActionsAvailabilityContext } from "./chatActionsCloudState";
 import { useSideChatStatus, useSideChatView, type SideChatRowStatus } from "./sideChatState";
 
 /** One sentence, everywhere the mark appears. */
@@ -65,20 +67,23 @@ export function SideChatHeaderButton({
   rowStatus?: SideChatRowStatus | null;
   onClick: () => void;
 }) {
+  const scope = useChatRuntimeScope();
   const view = useSideChatView(mainSessionId, rowSideChatSessionId);
   const { answering } = useSideChatStatus(mainSessionId, rowStatus);
   if (view.kind === "none") return null;
+  const computerAway = scope.computerGone || scope.machineRests || !scope.online;
+  const liveAnswering = answering && !computerAway;
   return (
     <button
       type="button"
       data-testid="side-chat-presence"
       className={WORK_HEADER_ICON_BUTTON_CLASS}
-      title={answering ? SIDE_CHAT_ANSWERING_LABEL : SIDE_CHAT_PRESENCE_LABEL}
+      title={liveAnswering ? SIDE_CHAT_ANSWERING_LABEL : SIDE_CHAT_PRESENCE_LABEL}
       aria-label="Open side chat"
       onClick={onClick}
     >
-      <span className="inline-flex" style={answering ? { color: SIDE_CHAT_TOOL_COLOR } : undefined}>
-        <SideChatGlyph answering={answering} size={16} />
+      <span className="inline-flex" style={liveAnswering ? { color: SIDE_CHAT_TOOL_COLOR } : undefined}>
+        <SideChatGlyph answering={liveAnswering} size={16} />
       </span>
     </button>
   );
@@ -100,21 +105,34 @@ export function SideChatDrawerRow({
   rowStatus?: SideChatRowStatus | null;
   onOpen: () => void;
 }) {
+  const scope = useChatRuntimeScope();
+  const availability = useChatActionsAvailabilityContext();
   const view = useSideChatView(mainSessionId, rowSideChatSessionId);
   const { answering, turnsBehind } = useSideChatStatus(mainSessionId, rowStatus);
+  const computerAway = scope.computerGone || scope.machineRests || !scope.online;
+  const waking = availability.wakingRow === "side-chat";
+  const blockedReason = availability.blockedReason;
   const exists = view.kind !== "none";
-  let status = sideChatMenuStatus({ exists, answering, turnsBehind });
+  const liveAnswering = exists && answering && !computerAway;
+  let status = exists && answering && computerAway
+    ? "Paused"
+    : sideChatMenuStatus({ exists, answering: liveAnswering, turnsBehind });
   if (view.kind === "starting") status = view.error ? "Couldn't open" : "Opening…";
+  if (waking) status = availability.wakingLabel;
+  else if (blockedReason) status = blockedReason;
   return (
     <ChatActionsFooterRow
       onClick={onOpen}
+      disabled={waking || Boolean(blockedReason)}
       testId="side-chat-drawer-row"
-      title={exists
-        ? "Open the side chat: a read-only helper that knows this conversation."
-        : "Open a side chat: a read-only helper that knows this conversation. Same as /side."}
+      title={blockedReason
+        ? (availability.blockedTitle ?? blockedReason)
+        : exists
+          ? "Open the side chat: a read-only helper that knows this conversation."
+          : "Open a side chat: a read-only helper that knows this conversation. Same as /side."}
       icon={(
         <span className="inline-flex shrink-0" style={{ color: SIDE_CHAT_TOOL_COLOR }}>
-          <SideChatGlyph answering={exists && answering} size={12} />
+          <SideChatGlyph answering={waking || liveAnswering} size={12} />
         </span>
       )}
       label="Side chat"

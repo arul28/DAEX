@@ -88,11 +88,14 @@ export const ManagedChildRow = React.memo(function ManagedChildRow({
     standby: snapshot.standby,
     childSessionId: session.id,
     childMachineName: child.machineName ?? snapshot.childMachineName,
+    childMachineRests: child.machineRests,
+    childComputerGone: child.computerGone,
     runtimeAlive: scope.runtimeAlive,
-    machineRests: scope.machineRests,
+    machineRests: !scope.computerGone && (scope.machineRests || !scope.online),
     computerGone: scope.computerGone,
   });
   const isRunning = displayStatus === "running";
+  const isPaused = displayStatus === "paused";
   const isFailed = displayStatus === "failed";
   const isDone = displayStatus === "completed" || displayStatus === "stopped";
 
@@ -105,14 +108,19 @@ export const ManagedChildRow = React.memo(function ManagedChildRow({
 
   const cloud = useMemo(() => {
     const cloudRef = cloudLaneComputerOfLane(childBinding, session.laneId, cloudComputers);
-    if (!cloudRef) return null;
+    if (!cloudRef) {
+      if (child.session.cloudSavedCopy === true && child.machineRests) {
+        return { instanceId: null as string | null, awake: false, mac: false };
+      }
+      return null;
+    }
     const cloudComputer = cloudComputers.find((c) => c.instanceId === cloudRef.instanceId) ?? null;
     return {
       instanceId: cloudRef.instanceId,
-      awake: cloudComputer?.state === "running",
+      awake: cloudComputer?.state === "running" && child.machineRests !== true,
       mac: cloudComputer?.os === "mac",
     };
-  }, [childBinding, cloudComputers, session.laneId]);
+  }, [child.machineRests, child.session.cloudSavedCopy, childBinding, cloudComputers, session.laneId]);
 
   const statusNote = session.statusNote?.trim() || null;
 
@@ -175,21 +183,21 @@ export const ManagedChildRow = React.memo(function ManagedChildRow({
     },
     ...(isRunning ? [{ kind: "item" as const, key: "stop", label: "Stop", icon: Square, onSelect: stop }] : []),
     { kind: "separator", key: "delete-separator" },
-    ...(cloud?.awake ? [{
+    ...(cloud?.awake && cloud.instanceId ? [{
       kind: "item" as const,
       key: "sleep-cloud",
       label: "Put Cloud computer to sleep",
       icon: Moon,
-      onSelect: () => void sleepLaneComputer(cloud.instanceId, laneName || title, isRunning ? 1 : 0, "chats", cloud.mac),
+      onSelect: () => void sleepLaneComputer(cloud.instanceId!, laneName || title, isRunning ? 1 : 0, "chats", cloud.mac),
     }] : []),
     { kind: "item", key: "delete-thread", label: "Delete thread", icon: Trash, danger: true, onSelect: () => void deleteThread() },
-    ...(laneMayGo ? [cloud ? {
+    ...(laneMayGo ? [cloud?.instanceId ? {
       kind: "item" as const,
       key: "delete-cloud",
       label: "Delete Cloud lane",
       icon: Trash,
       danger: true,
-      onSelect: () => void deleteCloudLaneWithCheck({ instanceId: cloud.instanceId, laneName: laneName || title, askFirst: true }),
+      onSelect: () => void deleteCloudLaneWithCheck({ instanceId: cloud.instanceId!, laneName: laneName || title, askFirst: true }),
     } : {
       kind: "item" as const,
       key: "delete-lane",
@@ -253,11 +261,17 @@ export const ManagedChildRow = React.memo(function ManagedChildRow({
             >
               {title}
             </span>
-            <span className="shrink-0 font-mono text-[10px] tabular-nums">
+            <span
+              data-subagent-status={needsYou ? "needs_you" : displayStatus}
+              className="shrink-0 font-mono text-[10px] tabular-nums"
+              title={isPaused ? "Paused while computer is asleep" : undefined}
+            >
               {needsYou ? (
                 <span className="text-amber-300/90">needs you</span>
               ) : isFailed ? (
                 <span className="text-rose-300/85">failed</span>
+              ) : isPaused ? (
+                <span className="text-amber-300/75">paused</span>
               ) : elapsed ? (
                 <span className={cn(isRunning ? "text-[color:var(--color-accent,#A78BFA)]/85" : "text-fg/35")}>
                   {elapsed}

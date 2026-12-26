@@ -43,8 +43,10 @@ import {
 } from "../../../shared/proofDrawerModel";
 import { Banner } from "../ui/notice/Banner";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
+import { useChatActionsAvailabilityContext } from "./chatActionsCloudState";
 import { useChatLinkOpener } from "./useChatLinkOpener";
 import { ProofVideoPoster } from "./ProofVideoPoster";
+import { useHelperSavedProof, useSavedChatProof } from "./SavedChatProof";
 import {
   externalArtifactUrl,
   isBrokenArtifact,
@@ -53,6 +55,7 @@ import {
   recoverableArtifactSource,
   useArtifactPreview,
 } from "./useArtifactPreview";
+import { useChatMachineWake } from "./useChatMachineWake";
 import { useProofFileSource } from "./proofFileSource";
 import { runFileCopy } from "../files/v2/fileTransfer";
 import { isAdeAvailable } from "../../lib/adeAvailability";
@@ -203,27 +206,53 @@ function DrawerProofTile({
   onDelete: (artifact: ComputerUseArtifactView) => void;
   onRecover: (artifact: ComputerUseArtifactView) => void;
 }) {
+  const scope = useChatRuntimeScope();
+  const machine = useChatMachineWake();
+  const availability = useChatActionsAvailabilityContext();
+  const computerAway = scope.computerGone || scope.machineRests || !scope.online;
+  const image = isImageArtifact(artifact);
+  const video = isVideoArtifact(artifact);
+  const wantSaved = (image || video) && !isBrokenArtifact(artifact);
+  const savedProof = useSavedChatProof(artifact.id, wantSaved);
+  const helperProof = useHelperSavedProof(
+    artifact.id,
+    wantSaved && (savedProof.status === "off" || savedProof.status === "none"),
+  );
+  const readySaved = savedProof.status === "ready"
+    ? savedProof.proof
+    : helperProof.status === "ready"
+      ? helperProof.proof
+      : null;
+  const savedLoading = savedProof.status === "loading" || helperProof.status === "loading";
+  const livePreviewEnabled = !readySaved && !savedLoading && !computerAway;
   const {
     containerRef,
-    preview,
-    fullPreview,
-    loading,
-    failed,
+    preview: livePreview,
+    fullPreview: liveFullPreview,
+    loading: liveLoading,
+    failed: liveFailed,
     explanation,
     onMediaError,
     retry,
-  } = useArtifactPreview(artifact, allowLocalArtifactProtocol);
+  } = useArtifactPreview(artifact, allowLocalArtifactProtocol, { enabled: livePreviewEnabled });
   const [lightboxOpen, setLightboxOpen] = useState(false);
-  const image = isImageArtifact(artifact);
-  const video = isVideoArtifact(artifact);
+  const [savedLightboxOpen, setSavedLightboxOpen] = useState(false);
   const externalUrl = externalArtifactUrl(artifact.uri);
   const storedFileMissing = isBrokenArtifact(artifact);
+  const savedIsVideoStill = readySaved?.source === "video";
+  const preview = readySaved ? readySaved.dataUrl : livePreview;
+  const fullPreview = readySaved ? readySaved.dataUrl : liveFullPreview;
+  const loading = !readySaved && (savedLoading || liveLoading);
+  const awayWithoutSaved = computerAway && !readySaved && !savedLoading && !storedFileMissing && !externalUrl;
+  const failed = !readySaved && !awayWithoutSaved && liveFailed;
   const hasPreviewProblem = storedFileMissing || failed;
   const failureText = externalUrl ? "Stored at its source." : explanation;
   const recoverable = recoverableArtifactSource(artifact) !== null;
   const copySource = useProofFileSource(artifact);
   const openChatLink = useChatLinkOpener();
   const pullRequest = proofArtifactPullRequest(artifact);
+  const mutateBlocked = Boolean(availability.blockedReason);
+  const mutateWaking = availability.wakingRow === "proof";
 
   return (
     <div
@@ -265,6 +294,47 @@ function DrawerProofTile({
           <div className="flex h-[50px] items-center justify-center text-muted-fg/30">
             <SpinnerGap size={15} className="animate-spin" aria-label="Loading proof preview" />
           </div>
+        ) : readySaved ? (
+          <button
+            type="button"
+            className="relative block w-full focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-violet-300/45"
+            aria-label={`Enlarge ${artifact.title}`}
+            onClick={() => setSavedLightboxOpen(true)}
+          >
+            <img
+              src={readySaved.dataUrl}
+              alt={artifact.title}
+              className="block h-[50px] w-full object-cover"
+            />
+            {savedIsVideoStill ? (
+              <span className="pointer-events-none absolute bottom-1 left-1 rounded bg-black/75 px-1 py-px font-mono text-[8.5px] text-white/85">
+                still
+              </span>
+            ) : null}
+          </button>
+        ) : awayWithoutSaved ? (
+          availability.canWake ? (
+            <button
+              type="button"
+              disabled={machine.waking || mutateWaking}
+              onClick={() => void availability.runOnAwakeComputer("proof", () => undefined, {
+                errorTitle: availability.isMac ? "Couldn't start" : "Couldn't wake",
+              })}
+              title={availability.isMac ? "Start to load this preview" : "Wake to load this preview"}
+              className="flex h-[50px] w-full items-center justify-center gap-1.5 px-2 font-sans text-[10px] text-fg/55 transition-colors hover:bg-fg/[0.05] hover:text-fg/80 disabled:cursor-default disabled:opacity-50"
+            >
+              <ArtifactKindIcon artifact={artifact} size={14} />
+              <span>{machine.waking || mutateWaking ? availability.wakingLabel : (availability.isMac ? "Start to view" : "Wake to view")}</span>
+            </button>
+          ) : (
+            <div
+              className="flex h-[50px] items-center justify-center gap-1.5 px-2 font-sans text-[10px] text-fg/40"
+              title={availability.blockedTitle ?? undefined}
+            >
+              <ArtifactKindIcon artifact={artifact} size={14} />
+              <span>{availability.blockedReason ?? "Unavailable"}</span>
+            </div>
+          )
         ) : preview && image ? (
           <button
             type="button"
@@ -305,7 +375,7 @@ function DrawerProofTile({
               <ArrowSquareOut size={10} weight="bold" />
             </button>
           ) : null}
-          {copySource && !hasPreviewProblem ? (
+          {copySource && !hasPreviewProblem && !awayWithoutSaved ? (
             <button
               type="button"
               title="Copy file"
@@ -319,9 +389,11 @@ function DrawerProofTile({
           {storedFileMissing && recoverable && isAdeAvailable(window.ade.computerUse.recoverArtifact) ? (
             <button
               type="button"
+              disabled={mutateBlocked || mutateWaking}
+              title={mutateBlocked ? (availability.blockedTitle ?? availability.blockedReason ?? undefined) : `Locate ${artifact.title} in its lane`}
               aria-label={`Locate ${artifact.title} in its lane`}
               onClick={() => onRecover(artifact)}
-              className="inline-flex h-5 w-5 items-center justify-center rounded-md bg-black/78 text-fg/60 transition-colors hover:text-fg/95"
+              className="inline-flex h-5 w-5 items-center justify-center rounded-md bg-black/78 text-fg/60 transition-colors hover:text-fg/95 disabled:cursor-default disabled:opacity-40"
             >
               <MagnifyingGlass size={10} weight="bold" />
             </button>
@@ -329,9 +401,11 @@ function DrawerProofTile({
           {isAdeAvailable(window.ade.computerUse.deleteArtifacts) ? (
             <button
               type="button"
+              disabled={mutateBlocked || mutateWaking}
+              title={mutateBlocked ? (availability.blockedTitle ?? availability.blockedReason ?? undefined) : `Delete ${artifact.title}`}
               aria-label={`Delete ${artifact.title}`}
               onClick={() => onDelete(artifact)}
-              className="inline-flex h-5 w-5 items-center justify-center rounded-md bg-black/78 text-fg/60 transition-colors hover:bg-red-500/70 hover:text-white"
+              className="inline-flex h-5 w-5 items-center justify-center rounded-md bg-black/78 text-fg/60 transition-colors hover:bg-red-500/70 hover:text-white disabled:cursor-default disabled:opacity-40 disabled:hover:bg-black/78 disabled:hover:text-fg/60"
             >
               <Trash size={10} weight="bold" />
             </button>
@@ -369,7 +443,16 @@ function DrawerProofTile({
         ) : null}
       </div>
 
-      {lightboxOpen && preview && (image || video) ? (
+      {savedLightboxOpen && readySaved ? (
+        <MediaLightbox
+          src={readySaved.dataUrl}
+          kind="image"
+          title={artifact.description?.trim() || artifact.title}
+          onClose={() => setSavedLightboxOpen(false)}
+        />
+      ) : null}
+
+      {lightboxOpen && preview && (image || video) && !readySaved ? (
         <ArtifactLightbox
           artifact={artifact}
           preview={fullPreview ?? preview}
@@ -498,6 +581,7 @@ export function ChatComputerUsePanel({
   onClearFocus?: () => void;
 }) {
   const scope = useChatRuntimeScope();
+  const availability = useChatActionsAvailabilityContext();
   // Stable identity: `?? []` would hand every memo below a fresh array each
   // render and defeat them.
   const artifacts = useMemo(() => snapshot?.artifacts ?? [], [snapshot]);
@@ -529,12 +613,18 @@ export function ChatComputerUsePanel({
   );
 
   const withBusy = useCallback(
-    async (ids: string[], run: () => Promise<unknown>) => {
+    async (ids: string[], run: (livePin: ReturnType<typeof requireChatPin>) => Promise<unknown>) => {
       setError(null);
       setBusyIds((current) => new Set([...current, ...ids]));
       try {
-        await run();
-        await onRefresh();
+        await availability.runOnAwakeComputer(
+          "proof",
+          async (livePin) => {
+            await run(requireChatPin(livePin ?? scope.pin));
+            await onRefresh();
+          },
+          { onError: setError },
+        );
       } catch (cause) {
         setError(plainErrorText(cause, `${BRAND.NAME} couldn't finish that action.`));
       } finally {
@@ -545,36 +635,36 @@ export function ChatComputerUsePanel({
         });
       }
     },
-    [onRefresh],
+    [availability, onRefresh, scope.pin],
   );
 
   const handleDelete = useCallback(
     (artifact: ComputerUseArtifactView) => {
-      void withBusy([artifact.id], async () => {
-        const result = await window.ade.computerUse.deleteArtifacts({ artifactId: artifact.id }, requireChatPin(scope.pin));
+      void withBusy([artifact.id], async (livePin) => {
+        const result = await window.ade.computerUse.deleteArtifacts({ artifactId: artifact.id }, livePin);
         assertArtifactDeletionSucceeded(result);
       });
     },
-    [scope.pin, withBusy],
+    [withBusy],
   );
 
   const handleRecover = useCallback(
     (artifact: ComputerUseArtifactView) => {
-      void withBusy([artifact.id], async () =>
-        window.ade.computerUse.recoverArtifact({ artifactId: artifact.id }, requireChatPin(scope.pin)),
+      void withBusy([artifact.id], async (livePin) =>
+        window.ade.computerUse.recoverArtifact({ artifactId: artifact.id }, livePin),
       );
     },
-    [scope.pin, withBusy],
+    [withBusy],
   );
 
   const handlePruneBroken = useCallback(() => {
     const ids = artifacts.filter((artifact) => isBrokenArtifact(artifact)).map((artifact) => artifact.id);
     if (!ids.length) return;
-    void withBusy(ids, async () => {
-      const result = await window.ade.computerUse.deleteArtifacts({ artifactIds: ids }, requireChatPin(scope.pin));
+    void withBusy(ids, async (livePin) => {
+      const result = await window.ade.computerUse.deleteArtifacts({ artifactIds: ids }, livePin);
       assertArtifactDeletionSucceeded(result);
     });
-  }, [artifacts, scope.pin, withBusy]);
+  }, [artifacts, withBusy]);
 
   if (!snapshot) return null;
 
@@ -582,14 +672,14 @@ export function ChatComputerUsePanel({
     <section data-testid="chat-proof-panel" className="flex min-w-0 flex-col pb-3">
       <SectionHeader
         label="Proof"
-        hint={String(artifacts.length)}
+        hint={availability.wakingRow === "proof" ? availability.wakingLabel : String(artifacts.length)}
         tone="proof"
         emphasized
         sticky
         collapsible
         collapsed={collapsed}
         onToggle={() => setCollapsed((current) => !current)}
-        action={(
+        action={availability.away ? undefined : (
           <button
             type="button"
             title="Refresh proof"
@@ -612,7 +702,7 @@ export function ChatComputerUsePanel({
             id: "proof-artifacts-missing-files",
             tone: "warning",
             title: `${brokenCount} item${brokenCount === 1 ? " has" : "s have"} no stored file.`,
-            actions: isAdeAvailable(window.ade.computerUse.deleteArtifacts)
+            actions: isAdeAvailable(window.ade.computerUse.deleteArtifacts) && !availability.blockedReason
               ? [{ label: `Remove ${brokenCount === 1 ? "it" : "them"}`, onClick: handlePruneBroken }]
               : [],
           }}

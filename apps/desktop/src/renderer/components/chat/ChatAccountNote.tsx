@@ -21,7 +21,10 @@ import { useAgentChatApi } from "./agentChatApi";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { extractError } from "../../lib/format";
 import { usePinTargetsTab } from "../../state/crossMachineLanes";
+import { peekCachedChatActions, updateCloudTranscriptDiskCacheActions } from "../../state/cloudTranscriptDiskCache";
 import { withChatPin } from "./chatMachinePin";
+import { useChatRuntimeScope } from "./ChatRuntimeScope";
+import { useChatActionsAvailabilityContext } from "./chatActionsCloudState";
 
 /**
  * Which login, key or endpoint a chat runs on, as one quiet row pinned to the
@@ -220,11 +223,12 @@ function pinScopeKey(pin: OpenProjectBinding | null): string {
 function useCachedRead<T>(
   cacheKey: string | null,
   read: () => Promise<T> | null,
-  options: { rereadToken?: string | null; once?: boolean } = {},
+  options: { rereadToken?: string | null; once?: boolean; enabled?: boolean } = {},
 ): T | null {
   const [answer, setAnswer] = useState<{ key: string; value: T } | null>(null);
+  const enabled = options.enabled !== false;
   useEffect(() => {
-    if (!cacheKey || (options.once && readCache.has(cacheKey))) return;
+    if (!cacheKey || !enabled || (options.once && readCache.has(cacheKey))) return;
     const pending = read();
     if (!pending) return;
     let cancelled = false;
@@ -235,9 +239,9 @@ function useCachedRead<T>(
     return () => {
       cancelled = true;
     };
-    // `read` is rebuilt each render; the key and token say when to call it.
+    // `read` is rebuilt each render; the key, enabled flag and token say when to call it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cacheKey, options.rereadToken]);
+  }, [cacheKey, enabled, options.rereadToken]);
   if (!cacheKey) return null;
   if (answer?.key === cacheKey) return answer.value;
   return (readCache.get(cacheKey) as T | undefined) ?? null;
@@ -270,15 +274,19 @@ export function ChatAccountNote({
   onSwitched?: () => void;
 }) {
   const agentChatApi = useAgentChatApi();
+  const scope = useChatRuntimeScope();
+  const availability = useChatActionsAvailabilityContext();
   const runsOnTab = usePinTargetsTab(runtimePin);
+  const computerAway = scope.computerGone || scope.machineRests || !scope.online;
   const turnAccount = useMemo(() => latestTurnAccount(events), [events]);
   const multi = isProviderInstanceProvider(provider) ? provider : null;
   const boundInstanceId = multi ? (clean(instanceId) ?? multi) : null;
-  // The registry is read again when the bound account changes (a move).
+  // The registry is read only while live (never wakes a sleeping computer),
+  // and re-read automatically when the computer wakes or the bound account changes.
   const instances = useCachedRead<ProviderInstance[]>(
     multi ? `accounts|${pinScopeKey(runtimePin)}|${multi}` : null,
     () => (multi ? window.ade?.providerInstances?.list({ provider: multi }, runtimePin) ?? null : null),
-    { rereadToken: boundInstanceId },
+    { rereadToken: `${boundInstanceId ?? ""}|${computerAway ? "away" : "live"}`, enabled: !computerAway },
   );
   const keyId = !preset ? clean(credentialId) : null;
   const credentialLabel = useCachedRead<string | null>(
@@ -287,9 +295,9 @@ export function ChatAccountNote({
       ? window.ade.apiCredentials.list({}, runtimePin)
         .then((rows) => clean(rows.find((row) => row.credentialId === keyId)?.label))
       : null,
-    { once: true },
+    { once: true, enabled: !computerAway },
   );
-  const model = useMemo(
+  const liveModel = useMemo(
     () => resolveChatAccountNote({
       provider,
       sessionInstanceId: instanceId,
@@ -302,6 +310,25 @@ export function ChatAccountNote({
     }),
     [provider, instanceId, credentialId, turnAccount, instances, preset, credentialLabel, subject],
   );
+  useEffect(() => {
+    if (!sessionId || computerAway || !liveModel) return;
+    updateCloudTranscriptDiskCacheActions(sessionId, {
+      account: {
+        provider,
+        instanceId: instanceId ?? null,
+        credentialId: credentialId ?? null,
+        primary: liveModel.primary,
+        detail: liveModel.detail,
+      },
+    });
+  }, [computerAway, credentialId, instanceId, liveModel, provider, sessionId]);
+  const cachedFallbackModel = useMemo<ChatAccountNoteModel | null>(() => {
+    if (liveModel) return null;
+    const cached = peekCachedChatActions(sessionId)?.account ?? null;
+    if (!cached || (clean(provider) && cached.provider !== clean(provider))) return null;
+    return { family: cached.provider, primary: cached.primary, detail: cached.detail };
+  }, [liveModel, provider, sessionId]);
+  const model = liveModel ?? cachedFallbackModel;
   const current = multi && boundInstanceId ? findInstance(instances, multi, boundInstanceId) : null;
   const targets = useMemo(
     () => switchTargets(instances, multi, current?.id ?? null),
@@ -311,6 +338,7 @@ export function ChatAccountNote({
   const [pendingId, setPendingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [usage, setUsage] = useState<UsageSnapshot | null>(null);
+  const wakingAccount = availability.wakingRow === "account";
 
   if (!model) return null;
   const row = (
@@ -321,12 +349,21 @@ export function ChatAccountNote({
       {/* Only the email (or key / endpoint): the label and plan live in the
           hover title, so the row never has to cut anything off. */}
       <span className="min-w-0 truncate text-fg/60">{model.primary}</span>
+      {wakingAccount ? (
+        <span className="ml-auto shrink-0 text-fg/45">{availability.wakingLabel}</span>
+      ) : null}
     </>
   );
   const rowClass = "flex h-[30px] w-full min-w-0 items-center gap-2 px-4 font-sans text-[11px] leading-4";
   // A saved key or custom provider pays for the turns, so there is no account to switch.
+  // When the computer is away and can't be woken, stay visible and read-only.
   const keyed = Boolean(preset) || Boolean(clean(credentialId));
-  if (keyed || !current || targets.length === 0 || typeof agentChatApi?.switchAccount !== "function") {
+  const cannotSwitch = keyed
+    || !current
+    || targets.length === 0
+    || typeof agentChatApi?.switchAccount !== "function"
+    || Boolean(availability.blockedReason);
+  if (cannotSwitch) {
     return (
       <div data-testid="chat-account-note" className={rowClass} title={model.detail}>
         {row}
@@ -335,28 +372,32 @@ export function ChatAccountNote({
   }
 
   const onOpenChange = (next: boolean) => {
-    if (pendingId) return;
+    if (pendingId || wakingAccount) return;
     setOpen(next);
     setError(null);
     // Usage numbers are this machine's; a chat on another machine shows none.
-    if (next && runsOnTab) {
+    if (next && runsOnTab && !computerAway) {
       window.ade?.usage?.getSnapshot().then(setUsage).catch(() => undefined);
     }
   };
 
   const switchTo = (target: ProviderInstance) => {
-    if (busy || pendingId) return;
+    if (busy || pendingId || wakingAccount) return;
     setPendingId(target.id);
     setError(null);
-    withChatPin(runtimePin, (chatPin) => agentChatApi.switchAccount({ sessionId, instanceId: target.id }, chatPin))
-      .then((result) => {
-        if (!result.ok) {
-          setError(result.message);
-          return;
-        }
-        setOpen(false);
-        onSwitched?.();
-      })
+    const runSwitch = async (pin: OpenProjectBinding | null) => {
+      const result = await withChatPin(pin, (chatPin) => agentChatApi.switchAccount({ sessionId, instanceId: target.id }, chatPin));
+      if (!result.ok) {
+        setError(result.message);
+        return;
+      }
+      setOpen(false);
+      onSwitched?.();
+    };
+    const task = computerAway
+      ? availability.runOnAwakeComputer("account", runSwitch, { onError: setError })
+      : runSwitch(runtimePin);
+    void task
       .catch((cause: unknown) => setError(extractError(cause)))
       .finally(() => setPendingId(null));
   };
@@ -365,7 +406,7 @@ export function ChatAccountNote({
     const left = roomLeft(usage, instance.provider, instance.id);
     const name = accountName(instance);
     let side: string | null = left === null ? null : `${Math.round(left)}% left`;
-    if (pendingId === instance.id) side = "Switching…";
+    if (pendingId === instance.id) side = wakingAccount ? availability.wakingLabel : "Switching…";
     return (
       <>
         <span className="flex w-3.5 shrink-0 justify-center text-fg/70">

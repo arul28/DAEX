@@ -57,16 +57,25 @@ export function resolveSubagentDisplayStatus(args: {
   childStatus?: "running" | "completed" | "failed" | "stopped" | null;
   /** Set for a helper on another machine: what happens to this chat's machine does not touch it. */
   childMachineName?: string | null;
+  /** Whether a cross-machine helper's own computer is asleep or unreachable. */
+  childMachineRests?: boolean;
+  /** Whether a cross-machine helper's own computer was deleted. */
+  childComputerGone?: boolean;
   runtimeAlive?: boolean;
   machineRests?: boolean;
   computerGone?: boolean;
 }): SubagentDisplayStatus {
   const base = args.childStatus ?? args.status;
   if (base !== "running") return base;
-  if (args.childMachineName) return "running";
+  if (args.childMachineName) {
+    if (args.childComputerGone === true) return args.standby ? "completed" : "stopped";
+    if (args.standby) return "standby";
+    if (args.childMachineRests === true) return "paused";
+    return "running";
+  }
   const hasChildChat = Boolean(args.childSessionId?.trim());
   if (
-    (!hasChildChat && args.runtimeAlive === false)
+    (!hasChildChat && args.runtimeAlive === false && !args.machineRests)
     || (args.computerGone === true && (!hasChildChat || args.childStatus == null))
   ) {
     return args.standby ? "completed" : "stopped";
@@ -127,7 +136,7 @@ export function selfHealSubagentSnapshots(
   snapshots: ChatSubagentSnapshot[],
   context: ChatPaneLivenessContext,
 ): ChatSubagentSnapshot[] {
-  const runtimeGone = context.runtimeAlive === false || context.computerGone === true;
+  const runtimeGone = (context.runtimeAlive === false && !context.machineRests) || context.computerGone === true;
   const statuses = context.childChatStatuses;
   if (!runtimeGone && !statuses?.size) return snapshots;
 
@@ -187,7 +196,7 @@ export function selfHealBackgroundSnapshots(
   items: ChatScheduledWorkSnapshot[],
   context: ChatPaneLivenessContext,
 ): ChatScheduledWorkSnapshot[] {
-  if (context.runtimeAlive !== false && context.computerGone !== true) return items;
+  if ((context.runtimeAlive !== false || context.machineRests) && context.computerGone !== true) return items;
   let changed = false;
   const healed = items.map((item) => {
     if (item.status !== "running" && item.status !== "fired" && item.status !== "scheduled") return item;

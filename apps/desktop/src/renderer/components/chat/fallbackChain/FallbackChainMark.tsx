@@ -5,6 +5,7 @@ import type { AgentChatFallbackChain, AgentChatFallbackChainState } from "../../
 import { SmartTooltip } from "../../ui/SmartTooltip";
 import { cn } from "../../ui/cn";
 import { ChatActionsFooterRow } from "../ChatActionsDrawerPanel";
+import { useChatActionsAvailabilityContext } from "../chatActionsCloudState";
 import { fallbackChainMarkModel } from "./fallbackChainPresentation";
 
 /**
@@ -88,18 +89,30 @@ export function FallbackChainRow({
   state: AgentChatFallbackChainState | null | undefined;
   onOpen: () => void;
 }) {
+  const availability = useChatActionsAvailabilityContext();
   const count = chain?.steps.length ?? 0;
   const model = chain && count ? fallbackChainMarkModel(chain, state) : null;
-  const side = !model
+  const baseSide = !model
     ? "Add a backup"
     : model.onBackup
       ? `On backup ${model.label}`
       : `${count} backup${count === 1 ? "" : "s"}`;
+  const waking = availability.wakingRow === "fallback-chain";
+  const blockedReason = availability.blockedReason;
+  const side = waking
+    ? availability.wakingLabel
+    : blockedReason
+      ? (model ? `${baseSide} · ${blockedReason}` : blockedReason)
+      : baseSide;
+  const title = blockedReason
+    ? (model ? `${model.tooltip} ${availability.blockedTitle ?? ""}`.trim() : (availability.blockedTitle ?? blockedReason))
+    : (model?.tooltip ?? "Backup models this chat moves to when it runs out of usage.");
   return (
     <ChatActionsFooterRow
       onClick={onOpen}
+      disabled={waking || Boolean(blockedReason)}
       testId="fallback-chain-row"
-      title={model?.tooltip ?? "Backup models this chat moves to when it runs out of usage."}
+      title={title}
       icon={<LinkSimple size={12} weight="bold" className="shrink-0 text-fg/55" aria-hidden />}
       label="Fallback chain"
       status={side}
