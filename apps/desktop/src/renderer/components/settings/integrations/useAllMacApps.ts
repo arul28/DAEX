@@ -59,12 +59,12 @@ registerAccountOwnedCache("allMacAppsStatuses", () => {
   deleteAccountOwnedKeys(macStatusesCache);
 });
 
-export function useAllMacApps(accountMachines: readonly WhereMachineOption[] = []): AllMacAppsState {
+export function useAllMacApps(accountMachines: readonly WhereMachineOption[] = [], enabled = true): AllMacAppsState {
   const isWeb = isWebClientMode();
-  const thisMachineKey = useThisMachineKey(!isWeb);
+  const thisMachineKey = useThisMachineKey(enabled && !isWeb);
   const { machines, machineNames } = useSettingsMachines();
   const updateSnapshot = useAutoUpdateSnapshot();
-  const facts = useMachineFacts(machines, updateSnapshot.currentVersion || null, !isWeb);
+  const facts = useMachineFacts(machines, updateSnapshot.currentVersion || null, enabled && !isWeb);
   const dropEpoch = useAccountOwnedDropEpoch();
   const [tick, setTick] = useState(0);
   const [reads, setReads] = useState<Record<string, { phase: MacHostEntry["phase"]; statuses: MacAppStatus[]; error: string | null }>>({});
@@ -80,6 +80,7 @@ export function useAllMacApps(accountMachines: readonly WhereMachineOption[] = [
       needsUpdate: boolean;
       cacheKey: string;
     }> = [];
+    if (!enabled) return list;
     const seenIds = new Set<string>();
     const seenDeviceIds = new Set<string>();
     const seenAccountKeys = new Set<string>();
@@ -134,7 +135,7 @@ export function useAllMacApps(accountMachines: readonly WhereMachineOption[] = [
       return a.name.localeCompare(b.name);
     });
     return list;
-  }, [accountMachines, facts, machineNames, machines, thisMachineKey]);
+  }, [accountMachines, enabled, facts, machineNames, machines, thisMachineKey]);
 
   const descriptorsKey = useMemo(
     () => macDescriptors.map((d) => `${d.machineId}:${d.online ? "1" : "0"}:${d.needsUpdate ? "u" : ""}:${d.pin?.key ?? "local"}`).join("|"),

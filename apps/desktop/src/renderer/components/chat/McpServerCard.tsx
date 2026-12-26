@@ -1,9 +1,14 @@
 import { useCallback, useState } from "react";
 import { ArrowSquareOut, Copy, Plugs, SpinnerGap } from "@phosphor-icons/react";
 import type { PendingInputRequest } from "../../../shared/types";
+import { dismissToast, showToast } from "../app/toast/toastStore";
+import { signInToMcpServer } from "../settings/mcp/mcpSignIn";
 import { MCP_TRANSPORT_LABEL } from "../../../shared/mcpRegistry";
 import { matchMcpCatalogue, mcpCatalogueEntry, type McpCatalogueEntry } from "../../../shared/mcpCatalogue";
 import {
+  MCP_SERVER_COMPUTER_QUESTION_ID,
+  MCP_SERVER_PROJECT_QUESTION_ID,
+  mcpCardChoices,
   MCP_SERVER_APPROVE_QUESTION_ID,
   MCP_SERVER_APPROVE_VALUE,
   mcpServerRequestAnswers,
@@ -68,7 +73,7 @@ export function McpServerRequestComposer({
   responding: boolean;
   /** Why the last answer did not save, from the host. */
   error: string | null;
-  onAdd: (answers: Record<string, string>) => void;
+  onAdd: (answers: Record<string, string>) => void | Promise<boolean>;
   onDecline: () => void;
   /** The chat's provider: the agent that ran the command, which the card names. */
   chatProvider?: string | null;
@@ -80,38 +85,54 @@ export function McpServerRequestComposer({
   const asked = card.secrets.filter((secret) => !secret.copied);
   const copied = card.secrets.filter((secret) => secret.copied);
   const [values, setValues] = useState<Record<string, string>>({});
-  // A catalogue server that signs in through the browser: ADE signs in first,
-  // on this computer, into the account vault, then adds it. The server finds
-  // its sign-in already there on every machine.
-  const rawSignIn = window.ade?.mcpRegistry?.signIn;
-  const signIn = isAdeAvailable(rawSignIn) ? rawSignIn : undefined;
-  const signsIn = entry?.auth === "oauth" && server.transport !== "stdio" && Boolean(signIn);
-  const [signingIn, setSigningIn] = useState(false);
-  const [signInError, setSignInError] = useState<string | null>(null);
-  const busy = responding || signingIn;
-
+  const access = card.access;
+  const choices = access ? mcpCardChoices(access) : null;
+  const [projects, setProjects] = useState(() => choices?.projects[0]?.value ?? "all");
+  const [computers, setComputers] = useState("everywhere");
+  const [confirmOverlap, setConfirmOverlap] = useState(false);
+  const needsConfirmation = access?.additional && projects === "all" && !confirmOverlap;
+  const signsIn = Boolean(entry?.auth === "oauth" && server.connectionId
+    && !server.headerNames.length && isAdeAvailable(window.ade?.mcpRegistry?.signIn));
+  const busy = responding;
   const add = useCallback(() => {
-    if (busy) return;
+    if (busy || needsConfirmation) return;
     const answers: Record<string, string> = {};
-    for (const secret of asked) answers[secret.questionId] = values[secret.questionId] ?? "";
-    if (!signsIn || !signIn) {
-      onAdd(mcpServerRequestAnswers(answers));
-      return;
+    if (access) {
+      answers[MCP_SERVER_PROJECT_QUESTION_ID] = projects;
+      answers[MCP_SERVER_COMPUTER_QUESTION_ID] = computers;
     }
-    setSigningIn(true);
-    setSignInError(null);
-    void signIn({ server })
-      .then((result) => {
-        if (result.ok) onAdd(mcpServerRequestAnswers(answers));
-        else if (!("cancelled" in result && result.cancelled)) setSignInError(result.message);
-      })
-      .catch((signInFailure: unknown) => setSignInError(signInFailure instanceof Error ? signInFailure.message : "The sign-in did not finish."))
-      .finally(() => setSigningIn(false));
-  }, [asked, busy, onAdd, server, signIn, signsIn, values]);
-
-  const cancelSignIn = useCallback(() => {
-    void window.ade?.mcpRegistry?.cancelSignIn({ server: server.name });
-  }, [server.name]);
+    for (const secret of asked) answers[secret.questionId] = values[secret.questionId] ?? "";
+    // The chat host first commits the approved connection and its scope. Only
+    // then may this computer sign in to that exact registration. A failed
+    // handshake leaves an actionable saved connection, never another account.
+    const accepted = onAdd(mcpServerRequestAnswers(answers));
+    if (!signsIn || !accepted) return;
+    void accepted.then(async (ok) => {
+      if (!ok) return;
+      const name = server.label || server.name;
+      let cancelled = false;
+      const cancel = () => {
+        cancelled = true;
+        void window.ade?.mcpRegistry?.cancelSignIn({ server: server.name });
+      };
+      const id = showToast({
+        title: `Finish signing in to ${name}`, message: "Waiting for your browser…", durationMs: 0,
+        actions: [{ label: "Cancel sign-in", onClick: cancel }], onClose: cancel,
+      });
+      try {
+        // Pull the saved definition when the chat is running on another host.
+        if (homePin?.kind === "remote") await window.ade.accountSettings?.sync();
+        if (cancelled) return;
+        const result = await signInToMcpServer(server);
+        if (result.ok) showToast({ tone: "success", title: `Signed in to ${name}`, message: "Refresh this chat to load the tools." });
+        else if (!result.cancelled) showToast({ tone: "error", title: `Finish connecting ${name} in Integrations`, message: result.message });
+      } finally {
+        dismissToast(id);
+      }
+    }).catch(() => {
+      showToast({ tone: "error", title: "Check the connection in Integrations", message: "Sign-in did not finish." });
+    });
+  }, [access, asked, busy, computers, homePin?.kind, needsConfirmation, onAdd, projects, server, signsIn, values]);
 
   // A quick setup under its own name opens its add dialog; any other server
   // (a second `posthog-2` included), the MCP servers page of the machine that
@@ -121,21 +142,17 @@ export function McpServerRequestComposer({
     navigateToAppTarget({ kind: "settings", entryId: settingsEntryId, machineId: chatSettingsMachineId({ pin: homePin }) });
   }, [homePin, settingsEntryId]);
 
-  const onKeyDown = cardEscapeHandler({ signingIn, cancelSignIn, responding, onDecline });
+  const onKeyDown = cardEscapeHandler({ responding, onDecline });
 
   const { family } = useCardAsker(request.source, chatProvider);
   const asker = usePromptCardAsker(family);
   // A second PostHog (`posthog-2`) says so, so it does not read as a duplicate.
-  const title = entry ? (server.name === entry.id ? entry.name : `${entry.name} (${server.name})`) : server.name;
-  const savedTitle = `Saved to your account, on all your machines.${card.secrets.length ? " Values are never shown to the agent." : ""}`;
-  const shownError = signInError ?? error;
+  const title = entry ? (server.label ? `${entry.name} · ${server.label}` : entry.name) : server.label || server.name;
+  const savedTitle = `Saved to your account.${card.secrets.length ? " Values are never shown to the agent." : ""}`;
+  const shownError = error;
   // The catalogue's name for a value ("API key"); otherwise the variable or header name.
   const secretLabel = (name: string) => entry?.secrets?.find((candidate) => candidate.name === name)?.label ?? name;
 
-  const decline = () => {
-    if (signingIn) cancelSignIn();
-    onDecline();
-  };
   return (
     <PromptCard
       testId="mcp-server-composer"
@@ -158,7 +175,7 @@ export function McpServerRequestComposer({
       )}
       onOpenSettings={openSettings}
       settingsTestId="mcp-server-settings"
-      onClose={decline}
+      onClose={onDecline}
       closeTestId="mcp-server-decline"
       closeDisabled={responding}
       rootProps={{ "data-server": server.name, "data-catalogue": entry?.id }}
@@ -200,12 +217,40 @@ export function McpServerRequestComposer({
           ) : null}
         </div>
       ) : null}
+      {access && choices ? (
+        <details className="ade-pc-mcp-access" open={access.additional || access.restricted}>
+          <summary>
+            {choices.projects.find((option) => option.value === projects)?.label} · {choices.computers.find((option) => option.value === computers)?.label}
+            <span>Change access</span>
+          </summary>
+          <div>
+            <label>Projects
+              <select value={projects} disabled={busy} onChange={(event) => { setProjects(event.target.value); setConfirmOverlap(false); }}>
+                {choices.projects.map((option) => <option value={option.value} key={option.value}>{option.label}</option>)}
+              </select>
+            </label>
+            <label>Computers
+              <select value={computers} disabled={busy} onChange={(event) => setComputers(event.target.value)}>
+                {choices.computers.map((option) => <option value={option.value} key={option.value}>{option.label}</option>)}
+              </select>
+            </label>
+          </div>
+          <p>Credentials sync to allowed computers. All includes future projects and computers, subject to project choices.</p>
+          {access.restricted && projects === "all" ? (
+            <p>This project restricts shared connections. Choose this project to use the new account here.</p>
+          ) : null}
+          {access.additional && projects === "all" ? (
+            <label><input type="checkbox" checked={confirmOverlap} disabled={busy}
+              onChange={(event) => setConfirmOverlap(event.target.checked)} /> Allow multiple accounts where access overlaps.</label>
+          ) : null}
+        </details>
+      ) : <PromptCardFact>All projects · All computers and {BRAND.CLOUD_NAME}</PromptCardFact>}
       <div className="ade-pc-actions">
         <button
           type="button"
           className="ade-pc-btn"
           data-kind="primary"
-          disabled={busy}
+          disabled={busy || Boolean(needsConfirmation)}
           autoFocus={!asked.length}
           title={savedTitle}
           data-testid="mcp-server-add"
@@ -216,13 +261,9 @@ export function McpServerRequestComposer({
           ) : signsIn && brand ? (
             <span className="ade-icc-primary-mark" aria-hidden>{brand.logo.mark(14)}</span>
           ) : null}
-          {signingIn ? "Waiting for the browser…" : responding ? "Adding…" : signsIn ? `Continue with ${entry?.name ?? title}` : "Add server"}
+          {responding ? "Adding…" : signsIn ? `Continue with ${entry?.name ?? title}` : "Add server"}
         </button>
-        {signingIn ? (
-          <button type="button" className="ade-pc-btn" data-kind="quiet" onClick={cancelSignIn}>Cancel</button>
-        ) : (
-          <button type="button" className="ade-pc-btn" disabled={busy} onClick={decline}>Not now</button>
-        )}
+        <button type="button" className="ade-pc-btn" disabled={busy} onClick={onDecline}>Not now</button>
         {asked.length && entry?.tokenUrl ? (
           <button type="button" className="ade-icc-link ade-pc-push" onClick={() => openExternalUrl(entry.tokenUrl)}>
             Get a key
@@ -260,7 +301,7 @@ export function McpServerRequestReceipt({
   // "Not now", or answer nothing, and still accept.
   const added = resolution === "accepted" && approval === MCP_SERVER_APPROVE_VALUE;
   const text = added
-    ? "added to your MCP servers · on all your machines"
+    ? "added to your MCP connections"
     : resolution === "cancelled" ? "· closed before it was answered" : "· not now";
   return (
     <CardReceipt

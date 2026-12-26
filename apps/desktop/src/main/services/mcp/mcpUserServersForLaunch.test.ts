@@ -3,12 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { trackedCliUserMcpFlags } from "../../../shared/cliLaunch";
+import { buildTrackedCliLaunchCommand, buildTrackedCliResumeLaunchCommand, trackedCliUserMcpFlags } from "../../../shared/cliLaunch";
 import { codexConfiguredMcpServers } from "./codexMcpOff";
 import { createChatUserMcp, type ClaudeMcpOptions } from "./chatUserMcp";
 import { claudeNativeServers, claudeUserServersForLaunch, codexNativeServers, mergeClaudeLaunchServers, resolveCodexUserServers } from "./mcpUserServersForLaunch";
 import { createNpxDirectLauncher, npxCacheInstallDir } from "./npxDirectLaunch";
-import { resolveTrackedCliUserMcp } from "./trackedCliUserMcp";
+import { resolveTrackedCliUserMcp, setTrackedCliRegistrySecretReader } from "./trackedCliUserMcp";
 import { scanProviderMcpConfigs } from "./mcpProviderConfigScan";
 import { createMcpRegistryAuthTokenResolver } from "./mcpRegistryService";
 import { renewMcpSignInsForLaunch, resolveNativeMcpBlock } from "../chat/mcpRegistryLaunch";
@@ -26,6 +26,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setTrackedCliRegistrySecretReader(null);
   vi.unstubAllEnvs();
   fs.rmSync(root, { recursive: true, force: true });
 });
@@ -78,13 +79,17 @@ describe("the user's MCP servers at launch", () => {
     const copilot = path.join(root, "copilot-override");
     const project = path.join(root, "project");
     write(path.join(copilot, "mcp-config.json"), JSON.stringify({ mcpServers: { notion: { url: "https://notion.example/mcp" } } }));
-    write(path.join(home, ".qwen", "settings.json"), JSON.stringify({ mcpServers: { qwen: { url: "https://qwen.example/events" } } }));
+    write(path.join(home, ".qwen", "settings.json"), JSON.stringify({ mcpServers: {
+      notion: { httpUrl: "https://notion.example/mcp", headers: { Authorization: "qwen-only" } },
+      qwen: { url: "https://qwen.example/events" },
+    } }));
     write(path.join(project, ".mcp.json"), JSON.stringify({ mcpServers: { untrusted: { command: "untrusted" } } }));
 
     const { servers } = scanProviderMcpConfigs({ homeDir: home, projectRoot: project, env: { COPILOT_HOME: copilot } });
-    expect(servers.map((server) => server.name)).toEqual(["notion", "qwen"]);
+    expect(servers.map((server) => server.name)).toEqual(["notion", "notion", "qwen"]);
     expect(servers[0]).toMatchObject({ providers: ["copilot"], transport: "http" });
-    expect(servers[1]).toMatchObject({ providers: ["qwen"], transport: "sse" });
+    expect(servers[1]).toMatchObject({ providers: ["qwen"], headers: { Authorization: "qwen-only" } });
+    expect(servers[2]).toMatchObject({ providers: ["qwen"], transport: "sse" });
   });
   it("gives a Codex chat on an ADE account the login's servers, without doubling or editing anything", async () => {
     const loginHome = path.join(root, "codex-login");
@@ -522,5 +527,139 @@ describe("the user's MCP servers at launch", () => {
     expect(claudeFlags.join(" ")).not.toContain("sk-live-claude-secret");
     expect(JSON.parse(fs.readFileSync(claude!.claudeConfigPath!, "utf8")).mcpServers.tool.env.API_TOKEN).toBe("sk-live-claude-secret");
     if (process.platform !== "win32") expect(fs.statSync(claude!.claudeConfigPath!).mode & 0o077).toBe(0);
+  });
+
+  it("enforces project account selection and suppresses conflicting native copies in tracked Claude and Codex terminals", async () => {
+    const adeHome = path.join(root, "ade-home");
+    const project = path.join(root, "project");
+    const subdir = path.join(project, "packages", "app");
+    const claudeHome = path.join(root, "claude-home");
+    const codexHome = path.join(root, "codex-home");
+    const sentryUrl = "https://mcp.sentry.dev/mcp";
+    const oauthToken = JSON.stringify({
+      v: 1,
+      url: sentryUrl,
+      connectionId: "conn_personal",
+      accessToken: "tok-personal-secret",
+      clientId: "cid",
+      tokenEndpoint: "https://mcp.sentry.dev/token",
+    });
+
+    fs.mkdirSync(subdir, { recursive: true });
+    write(path.join(project, ".git", "config"), '[remote "origin"]\n\turl = https://github.com/acme/demo.git\n');
+    write(path.join(adeHome, "account-settings.json"), JSON.stringify({
+      settings: {
+        "all\u0000mcp.servers": {
+          value: [
+            { name: "sentry-work", connectionId: "conn_work", catalogueId: "sentry", transport: "http", url: sentryUrl, enabled: true },
+            { name: "sentry-personal", connectionId: "conn_personal", catalogueId: "sentry", transport: "http", url: sentryUrl, enabled: true },
+          ],
+        },
+        "repo:github.com/acme/demo\u0000mcp.access": {
+          value: { version: 1, mode: "all", selections: { "vendor.sentry": ["conn_personal"] } },
+        },
+      },
+    }));
+    write(path.join(codexHome, "config.toml"), [
+      `[mcp_servers.sentry]\nurl = "${sentryUrl}"\n`,
+      `[mcp_servers.sentry-work]\nurl = "${sentryUrl}"\n`,
+      `[mcp_servers.own]\nurl = "https://own.example/mcp"\n`,
+    ].join("\n"));
+    write(path.join(claudeHome, ".claude.json"), JSON.stringify({
+      mcpServers: {
+        sentry: { type: "http", url: sentryUrl },
+        "sentry-work": { type: "http", url: sentryUrl },
+        own: { type: "http", url: "https://own.example/mcp" },
+      },
+    }));
+    vi.stubEnv("ADE_HOME", adeHome);
+    vi.stubEnv("CLAUDE_CONFIG_DIR", claudeHome);
+    vi.stubEnv("CODEX_HOME", codexHome);
+    setTrackedCliRegistrySecretReader((vaultKey) => (vaultKey === "mcp/_conn_personal/oauth/token" ? oauthToken : null));
+
+    const codex = await resolveTrackedCliUserMcp({ provider: "codex", cwd: subdir, projectRoot: project });
+    const claude = await resolveTrackedCliUserMcp({ provider: "claude", cwd: subdir, projectRoot: project });
+
+    expect(codex?.codex?.sentry).toEqual({ enabled: false });
+    expect(codex?.codex?.["sentry-work"]).toEqual({ enabled: false });
+    expect(codex?.codex?.own).toBeUndefined();
+    expect(codex?.codex?.["sentry-personal"]?.args).toEqual(
+      expect.arrayContaining(["mcp", "stdio-bridge", "registry", "sentry-personal"]),
+    );
+    expect((codex?.codex?.["sentry-personal"]?.env as Record<string, string> | undefined)?.DAEX_MCP_BRIDGE_PROJECT_ROOT).toBe(project);
+    const codexFlags = trackedCliUserMcpFlags("codex", codex).join(" ");
+    expect(codexFlags).toContain("mcp_servers.sentry.enabled=false");
+    expect(codexFlags).toContain("mcp_servers.sentry-work.enabled=false");
+    expect(codexFlags).not.toContain("tok-personal-secret");
+
+    const claudeServers = JSON.parse(fs.readFileSync(claude!.claudeConfigPath!, "utf8")).mcpServers;
+    expect(Object.keys(claudeServers)).toEqual(["sentry-personal"]);
+    expect(claudeServers["sentry-personal"].headers.Authorization).toBe("Bearer tok-personal-secret");
+    expect([...(claude?.claudeDeniedMcpServers ?? [])].sort()).toEqual(["sentry", "sentry-work"]);
+    const launch = buildTrackedCliLaunchCommand({ provider: "claude", permissionMode: "full-auto", userMcp: claude });
+    const resume = buildTrackedCliResumeLaunchCommand({
+      provider: "claude", targetKind: "session", targetId: "session-1", launch: { permissionMode: "full-auto" },
+    }, { userMcp: claude });
+    for (const command of [launch, resume]) {
+      expect(command.args.filter((arg) => arg === "--settings")).toHaveLength(1);
+      const settings = JSON.parse(command.args[command.args.indexOf("--settings") + 1]!);
+      expect(settings.sandbox).toEqual({ enabled: false });
+      expect(settings.deniedMcpServers).toEqual(expect.arrayContaining([
+        { serverName: "sentry" }, { serverName: "sentry-work" },
+      ]));
+      expect(command.args).toContain(claude!.claudeConfigPath);
+      expect(command.startupCommand).not.toContain("tok-personal-secret");
+    }
+  });
+
+  it("suppresses conflicting native copies when a project-selected account is withheld for missing credentials", async () => {
+    const adeHome = path.join(root, "ade-home");
+    const project = path.join(root, "project");
+    const claudeHome = path.join(root, "claude-home");
+    const codexHome = path.join(root, "codex-home");
+    const sentryUrl = "https://mcp.sentry.dev/mcp";
+
+    write(path.join(project, ".git", "config"), '[remote "origin"]\n\turl = https://github.com/acme/demo.git\n');
+    write(path.join(adeHome, "account-settings.json"), JSON.stringify({
+      settings: {
+        "all\u0000mcp.servers": {
+          value: [
+            { name: "sentry-work", connectionId: "conn_work", catalogueId: "sentry", transport: "http", url: sentryUrl, enabled: true },
+            { name: "sentry-personal", connectionId: "conn_personal", catalogueId: "sentry", transport: "http", url: sentryUrl, enabled: true },
+          ],
+        },
+        "repo:github.com/acme/demo\u0000mcp.access": {
+          value: { version: 1, mode: "all", selections: { "vendor.sentry": ["conn_personal"] } },
+        },
+      },
+    }));
+    write(path.join(codexHome, "config.toml"), [
+      `[mcp_servers.sentry-personal]\nurl = "${sentryUrl}"\nbearer_token_env_var = "SENTRY_TOKEN"\n`,
+      `[mcp_servers.sentry]\nurl = "${sentryUrl}"\n`,
+      `[mcp_servers.own]\nurl = "https://own.example/mcp"\n`,
+    ].join("\n"));
+    write(path.join(claudeHome, ".claude.json"), JSON.stringify({
+      mcpServers: {
+        "sentry-personal": { type: "http", url: sentryUrl, headers: { Authorization: "Bearer local-key" } },
+        sentry: { type: "http", url: sentryUrl },
+        own: { type: "http", url: "https://own.example/mcp" },
+      },
+    }));
+    vi.stubEnv("ADE_HOME", adeHome);
+    vi.stubEnv("CLAUDE_CONFIG_DIR", claudeHome);
+    vi.stubEnv("CODEX_HOME", codexHome);
+    setTrackedCliRegistrySecretReader(() => null);
+
+    const codex = await resolveTrackedCliUserMcp({ provider: "codex", cwd: project, projectRoot: project });
+    const claude = await resolveTrackedCliUserMcp({ provider: "claude", cwd: project, projectRoot: project });
+
+    expect(codex).toEqual({ codex: { "sentry-personal": { enabled: false }, sentry: { enabled: false } } });
+    const codexFlags = trackedCliUserMcpFlags("codex", codex).join(" ");
+    expect(codexFlags).toContain("mcp_servers.sentry-personal.enabled=false");
+    expect(codexFlags).toContain("mcp_servers.sentry.enabled=false");
+    expect(codexFlags).not.toContain("local-key");
+
+    expect(claude?.claudeConfigPath).toBeUndefined();
+    expect([...(claude?.claudeDeniedMcpServers ?? [])].sort()).toEqual(["sentry", "sentry-personal"]);
   });
 });

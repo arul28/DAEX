@@ -36,6 +36,8 @@ type LoggerForCliLaunch = {
 export type AgentChatCliLaunchDeps = {
   laneService: LaneServiceForCliLaunch;
   ptyService: PtyServiceForCliLaunch;
+  /** Canonical project root for MCP scoping (falls back to the primary lane's worktree). */
+  projectRoot?: string | null;
   /** False when this runtime has no RPC endpoint that accepts activity reports. */
   sessionActivityReportingEnabled?: boolean;
   logger?: LoggerForCliLaunch | null;
@@ -78,6 +80,19 @@ function resolveLaneWorktreePath(
   }
 
   throw new Error(`Unable to resolve worktree path for lane '${laneId}'.`);
+}
+
+function resolveCanonicalProjectRoot(deps: AgentChatCliLaunchDeps): string | null {
+  const explicit = typeof deps.projectRoot === "string" ? deps.projectRoot.trim() : "";
+  if (explicit) return explicit;
+  try {
+    const primary = deps.laneService.getPrimaryLane?.();
+    const trimmed = typeof primary?.worktreePath === "string" ? primary.worktreePath.trim() : "";
+    if (trimmed) return trimmed;
+  } catch {
+    // Fall back to trackedCliUserMcp's git worktree detection when primary lane lookup is unavailable.
+  }
+  return null;
 }
 
 export async function launchAgentChatCli(
@@ -203,6 +218,7 @@ export async function launchAgentChatCli(
     userMcp: await resolveTrackedCliUserMcp({
       provider,
       cwd: worktreePath,
+      projectRoot: resolveCanonicalProjectRoot(deps),
       instance,
       presetEnv: presetPlan?.env ?? null,
     }),

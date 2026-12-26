@@ -40,7 +40,7 @@ One setting has one home. Another page may link to it with
 | `ade-mcp` | DAEX MCP | AI apps outside DAEX that use DAEX. | `account`, `machine` |
 | `passwords` | Passwords & Secrets | Logins, codes, passkeys and secrets. | `account` |
 | `browser` | Browser | Where links open, and what agents may do in the DAEX browser. | `machine`, `machine-repo` |
-| `projects` | Your projects | Every project on the account, its copies, and import from another app. | `account`, `machine` |
+| `projects` | Your projects | Every project on the account, its MCP access and account selections, copies, and import from another app. | `account`, `machine` |
 | `location` | This project | The open project: its name, its place, its files and its checks. | `account-repo`, `machine-repo`, `machine` |
 | `lanes-git` | Lanes & pull requests | How a lane starts, what goes on a pull request, and what happens when it merges. | `account`, `machine`, `account-repo`, `machine-repo` |
 | `sharing` | Sharing | Who can open the person's lanes, and lanes shared with the person. | `account` |

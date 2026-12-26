@@ -383,7 +383,7 @@ struct ConnectionSettingsView: View {
         CloudSettingsPage(syncService: syncService)
       }
     case .projects:
-      SettingsProjectsPage()
+      SettingsProjectsPage(syncService: syncService)
     case .notifications:
       ADESettingsPage(route: .notifications) {
         SettingsPushDeliverySection(
@@ -1215,9 +1215,10 @@ func settingsMachineRowErrorsRetiring<Failure>(
 // MARK: - Settings › Projects
 
 /// The account's projects, one list whatever computer holds them.
-/// Tapping a project opens `ProjectLocationScreen` to inspect folders, clone
-/// onto another machine, or change the main checkout used for new lanes.
+/// Tapping a project opens `SettingsProjectDetailPage` to manage which DAEX MCP
+/// accounts apply to the project and open `ProjectLocationScreen` for folders and copies.
 private struct SettingsProjectsPage: View {
+  let syncService: SyncService
   @ObservedObject private var store = AccountProjectStore.shared
   @ObservedObject private var account = AccountService.shared
 
@@ -1238,7 +1239,7 @@ private struct SettingsProjectsPage: View {
           ADESettingsRows {
             ForEach(projects) { project in
               NavigationLink {
-                ProjectLocationScreen(projectId: project.id)
+                SettingsProjectDetailPage(projectId: project.id, syncService: syncService)
               } label: {
                 ADESettingsRow(
                   title: project.shownName,

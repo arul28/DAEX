@@ -5424,11 +5424,19 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       // balance never double-counts this launch.
       resolvedInstance = resolveProviderInstanceForLaunch(provider, requestedInstanceId);
     }
+    const trackedCliProjectRoot = args.projectRoot?.trim() || (() => {
+      try {
+        return args.laneService?.getPrimaryLane?.()?.worktreePath?.trim() || null;
+      } catch {
+        return null;
+      }
+    })();
     const userMcp = provider === "shell"
       ? null
       : await resolveTrackedCliUserMcp({
         provider,
         cwd: resolveLaneWorktreePathForSync(args, parsed.laneId),
+        projectRoot: trackedCliProjectRoot,
         instance: resolvedInstance,
         presetEnv: remotePreset?.env ?? null,
       });
@@ -6084,6 +6092,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     return launchAgentChatCli(parseAgentChatLaunchCliArgs(payload), {
       laneService: args.laneService,
       ptyService: args.ptyService,
+      projectRoot: args.projectRoot ?? null,
       sessionActivityReportingEnabled: args.sessionActivityReportingEnabled,
       logger: args.logger,
       ...(agentChatService

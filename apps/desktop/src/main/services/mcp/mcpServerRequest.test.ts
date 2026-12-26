@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import { MCP_SECRET_VAULT_KIND, MCP_SERVERS_SETTING_KEY, mcpSecretVaultKey, normalizeMcpRegistry } from "../../../shared/mcpRegistry";
-import { MCP_SERVER_APPROVE_QUESTION_ID, MCP_SERVER_APPROVE_VALUE, mcpServerSecretQuestionId } from "../../../shared/mcpServerRequest";
+import { MCP_SERVER_APPROVE_QUESTION_ID, MCP_SERVER_APPROVE_VALUE, MCP_SERVER_COMPUTER_QUESTION_ID, MCP_SERVER_PROJECT_QUESTION_ID, mcpServerSecretQuestionId } from "../../../shared/mcpServerRequest";
 import { isUserOnlyConsentCard } from "../../../shared/types/macDesktop";
 import type { CardRequestChatInput } from "../chat/chatCardRequest";
 import { createMcpRegistryService } from "./mcpRegistryService";
@@ -154,7 +154,9 @@ describe("mcp_registry for agents", () => {
 
     expect(refusals).toEqual([]);
     expect(result).toMatchObject({ name: "newsrv", added: true, missing: [] });
-    expect(runtime.vault.get(ACCOUNT_SCOPE_ALL, MCP_SECRET_VAULT_KIND, mcpSecretVaultKey("newsrv", "env", "BOT_TOKEN"))).toBe("typed-token");
+    const [created] = normalizeMcpRegistry(rows.get(LIST_KEY));
+    expect(runtime.vault.get(ACCOUNT_SCOPE_ALL, MCP_SECRET_VAULT_KIND, mcpSecretVaultKey(created!, "env", "BOT_TOKEN"))).toBe("typed-token");
+    expect(runtime.vault.get(ACCOUNT_SCOPE_ALL, MCP_SECRET_VAULT_KIND, mcpSecretVaultKey("newsrv", "env", "BOT_TOKEN"))).toBeNull();
     expect(normalizeMcpRegistry(rows.get(LIST_KEY)).map((server) => server.name)).toEqual(["newsrv"]);
   });
 
@@ -170,6 +172,66 @@ describe("mcp_registry for agents", () => {
     expect(refusals).toHaveLength(1);
     expect(String(refusals[0])).toMatch(/could not load your MCP servers/);
     expect(rows.has(LIST_KEY)).toBe(false);
+  });
+
+  it("publishes the approved OAuth account before a remote desktop begins sign-in", async () => {
+    let published: unknown;
+    const { store } = accountSettings(async (local) => {
+      published = structuredClone(local.get(LIST_KEY));
+      return "ready";
+    });
+    const refusals: unknown[] = [];
+    await requestMcpServer({
+      ...deps(store),
+      requestChatInput: async (card) => {
+        const answer = await personApproves(refusals, {
+          [MCP_SERVER_PROJECT_QUESTION_ID]: ["all"], [MCP_SERVER_COMPUTER_QUESTION_ID]: ["cloud"],
+        })(card);
+        expect(normalizeMcpRegistry(published)).toMatchObject([{
+          name: "sentry", connectionId: expect.any(String), enabled: true,
+          where: { mode: "only", machines: ["__ade_cloud__"] },
+        }]);
+        return answer;
+      },
+    }, { chatSessionId: "chat-remote", name: "sentry", reason: "Read issues" });
+    expect(refusals).toEqual([]);
+  });
+
+  it("pins a second account without editing the first and rejects an access change during approval", async () => {
+    const { rows, store } = accountSettings(async () => "ready");
+    const runtime = deps(store);
+    const project = "repo:github.com/acme/sandbox";
+    const projectRow = `${project}\u0000mcp.access`;
+    const base = runtime.registry.context(null);
+    runtime.registry.context = () => ({ ...base, repoScope: project, projectKeys: [project], machineKey: "mac" });
+    rows.set(LIST_KEY, [otherMachineServer]);
+    const refusals: unknown[] = [];
+    const args = { chatSessionId: "chat-second", name: "other", another: "Personal", url: otherMachineServer.url, reason: "Read the docs" };
+    const approve = personApproves(refusals, {
+      [MCP_SERVER_PROJECT_QUESTION_ID]: ["project"], [MCP_SERVER_COMPUTER_QUESTION_ID]: ["machine"],
+    });
+    await expect(requestMcpServer({ ...runtime, requestChatInput: approve }, args))
+      .resolves.toMatchObject({ added: true, name: "other-personal" });
+    const [first, second] = normalizeMcpRegistry(rows.get(LIST_KEY));
+    expect(first).toEqual(otherMachineServer);
+    expect(second).toMatchObject({
+      label: "Personal", enabled: true, projects: { mode: "only", projects: [project] }, where: { mode: "only", machines: ["mac"] },
+    });
+    expect(rows.get(projectRow)).toMatchObject({ selections: { "server.other": [second!.connectionId] } });
+    expect(listMcpRegistry(runtime).servers.map((s) => [s.name, s.offInThisProject]))
+      .toEqual([["other", true], ["other-personal", false]]);
+
+    const changed = { version: 1, mode: "only", selections: { "server.other": [] } };
+    await expect(requestMcpServer({
+      ...runtime,
+      requestChatInput: async (input) => {
+        rows.set(projectRow, changed);
+        return approve(input);
+      },
+    }, { ...args, another: "Third" })).rejects.toThrow(/in time/);
+    expect(refusals).toHaveLength(1);
+    expect(rows.get(projectRow)).toEqual(changed);
+    expect(normalizeMcpRegistry(rows.get(LIST_KEY))).toEqual([first, second]);
   });
 
   describe("removal", () => {

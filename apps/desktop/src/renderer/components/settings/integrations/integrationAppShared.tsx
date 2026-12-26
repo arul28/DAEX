@@ -6,8 +6,13 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { BRAND } from "../../../../shared/brand";
+import { SettingsToggle } from "../primitives/SettingsControls";
 import { PencilSimple } from "@phosphor-icons/react";
 import {
+  DAEX_CLOUD_WHERE_KEY,
+  MAX_MACHINES_IN_LIST,
+  whereAllowsMachine,
   findProjectOption,
   type DefaultAppProjectScope,
   type ProjectsScope,
@@ -31,7 +36,7 @@ export function notifyScopeUpdated(): void {
     id: "integration-scope-updated",
     tone: "info",
     title: "Scope updated",
-    message: "Chats pick this up on their next message.",
+    message: "Refresh running chats and restart open terminals to use the new access.",
   });
 }
 
@@ -239,6 +244,18 @@ export function IntegrationScopeRows({
   onChangeWhere: (next: WhereScope) => void;
   onChangeProjects: (next: ProjectsScope) => void;
 }) {
+  const cloud = whereAllowsMachine(where, null, true);
+  const cloudOnly = cloud && where.mode === "only" && where.machines.length === 1;
+  const cloudAtLimit = where.machines.length >= MAX_MACHINES_IN_LIST && !where.machines.includes(DAEX_CLOUD_WHERE_KEY);
+  const toggleCloud = (include: boolean) => {
+    const others = where.machines.filter((key) => key !== DAEX_CLOUD_WHERE_KEY);
+    if (where.mode === "only") {
+      onChangeWhere({ mode: "only", machines: include ? [...others, DAEX_CLOUD_WHERE_KEY] : others });
+    } else {
+      const machines = include ? others : [...others, DAEX_CLOUD_WHERE_KEY];
+      onChangeWhere({ mode: machines.length ? "except" : "everywhere", machines });
+    }
+  };
   return (
     <>
       <ModernRow
@@ -257,6 +274,18 @@ export function IntegrationScopeRows({
           />
         )}
       />
+      {hidePersonalChats ? (
+        <ModernRow
+          title={BRAND.CLOUD_NAME}
+          hint={readOnlyHint ?? (cloudOnly
+            ? "Select another computer before turning this off."
+            : cloudAtLimit ? "Remove a computer from the list before changing Cloud access."
+            : cloud ? "Cloud agents can use this connection in allowed projects." : "Credentials won’t sync to Cloud computers.")}
+          control={(
+            <SettingsToggle checked={cloud} disabled={disabled || cloudOnly || cloudAtLimit} label={`Include ${BRAND.CLOUD_NAME}`} onChange={toggleCloud} />
+          )}
+        />
+      ) : null}
       <ProjectScopeRow
         projects={projects}
         scopes={scopes}

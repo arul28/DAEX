@@ -13,7 +13,7 @@ import path from "node:path";
 import { isRecord } from "../../../shared/guards";
 
 const ACCOUNT_SETTINGS_CACHE_FILE = "account-settings.json";
-const ACCOUNT_SETTINGS_OWNER_FILE = "account-settings-owner.json";
+export const ACCOUNT_SETTINGS_OWNER_FILE = "account-settings-owner.json";
 /**
  * The on-disk name of the settings cache's row map.
  *
@@ -61,6 +61,7 @@ export function setActiveAccountSettingsCacheOwner(
   const normalized = accountUserId === undefined
     ? undefined
     : (typeof accountUserId === "string" && accountUserId.trim() ? accountUserId.trim() : null);
+  if (normalized !== activeAccountSettingsCacheOwner) lastSnapshot = null;
   activeAccountSettingsCacheOwner = normalized;
   if (adeHome && normalized !== undefined) {
     try {
@@ -87,40 +88,53 @@ export function readAccountSettingsCacheRows(adeHome: string, accountUserId?: st
   return readAccountSettingsCache(adeHome, accountUserId)?.rows ?? null;
 }
 
-/** The cached rows and the account they belong to, or `null` when this machine cannot answer (see `readAccountSettingsCacheRows`). */
-export function readAccountSettingsCache(adeHome: string, accountUserId?: string | null): { accountUserId: string | null; rows: Record<string, unknown> } | null {
-  let raw: string;
+type SettingsSnapshot = { accountUserId: string | null; rows: Record<string, unknown> };
+let lastSnapshot: { stamp: string; value: SettingsSnapshot } | null = null;
+
+/** The local store atomically replaces its file. Reuse one parse across the
+ * launch, native config check and token refresh, checking ownership on every
+ * read. Never fall back to a previous version on a failed stat or parse. */
+function settingsSnapshot(adeHome: string, accountUserId?: string | null): SettingsSnapshot | null {
+  const expectedOwner = accountUserId !== undefined ? accountUserId
+    : activeAccountSettingsCacheOwner !== undefined ? activeAccountSettingsCacheOwner
+      : readPersistedAccountSettingsOwner(adeHome);
+  const file = path.join(adeHome, ACCOUNT_SETTINGS_CACHE_FILE);
   try {
-    raw = fs.readFileSync(path.join(adeHome, ACCOUNT_SETTINGS_CACHE_FILE), "utf8");
-  } catch {
-    return null;
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw) as unknown;
-  } catch {
-    return null;
-  }
-  if (!isRecord(parsed)) return null;
-  const cachedOwner = typeof parsed.accountUserId === "string" && parsed.accountUserId.trim()
-    ? parsed.accountUserId.trim()
-    : null;
-  const expectedOwner = accountUserId !== undefined
-    ? accountUserId
-    : (activeAccountSettingsCacheOwner !== undefined
-      ? activeAccountSettingsCacheOwner
-      : readPersistedAccountSettingsOwner(adeHome));
-  if (expectedOwner !== undefined) {
-    if (expectedOwner === null) {
-      // Signed out: never serve settings owned by a signed-in account.
-      if (cachedOwner !== null) return null;
-    } else if (cachedOwner !== expectedOwner) {
-      return null;
+    const stat = fs.statSync(file, { bigint: true });
+    const stamp = `${file}:${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}`;
+    let snapshot = lastSnapshot?.stamp === stamp ? lastSnapshot.value : null;
+    if (!snapshot) {
+      lastSnapshot = null;
+      const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (!isRecord(parsed)) return null;
+      const rows = parsed[ACCOUNT_SETTINGS_ROWS_FIELD];
+      if (!isRecord(rows)) return null;
+      snapshot = {
+        accountUserId: typeof parsed.accountUserId === "string" ? parsed.accountUserId.trim() || null : null,
+        rows,
+      };
+      if (stat.size <= 4 * 1024 * 1024) lastSnapshot = { stamp, value: snapshot };
     }
+    return expectedOwner === undefined || expectedOwner === snapshot.accountUserId ? snapshot : null;
+  } catch {
+    lastSnapshot = null;
+    return null;
   }
-  const rows = parsed[ACCOUNT_SETTINGS_ROWS_FIELD];
-  if (!isRecord(rows)) return null;
-  return { accountUserId: cachedOwner, rows };
+}
+
+/** Callers can edit their copy without mutating the snapshot for later launches. */
+export function readAccountSettingsCache(adeHome: string, accountUserId?: string | null): SettingsSnapshot | null {
+  const snapshot = settingsSnapshot(adeHome, accountUserId);
+  return snapshot && structuredClone(snapshot);
+}
+
+/** Read just the required rows, from a single version of the account file. */
+export function readAccountSettingsLookup(adeHome: string, accountUserId?: string | null) {
+  const snapshot = settingsSnapshot(adeHome, accountUserId);
+  return snapshot && {
+    accountUserId: snapshot.accountUserId,
+    get: (scope: string, key: string) => structuredClone(accountSettingsCacheValue(snapshot.rows, scope, key)),
+  };
 }
 
 /** One setting's value out of the rows, or `undefined` when there is no such row. */

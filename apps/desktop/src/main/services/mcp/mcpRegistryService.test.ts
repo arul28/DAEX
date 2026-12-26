@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { MCP_SERVERS_SETTING_KEY, type McpRegistryServer } from "../../../shared/mcpRegistry";
+import { MCP_SERVERS_SETTING_KEY, mcpSecretVaultKey, type McpRegistryServer } from "../../../shared/mcpRegistry";
 import type { McpConnectionCheck } from "../../../shared/types/mcpRegistry";
 import { createMcpRegistryService, type McpRegistryServiceOptions } from "./mcpRegistryService";
 
@@ -98,6 +98,37 @@ describe("the MCP registry's transport repair", () => {
       { ...saved, transport: "http" },
       expect.objectContaining({ name: "Added" }),
     ]);
+  });
+
+  it("imports only the reviewed provider into a reserved second account without replacing the first", async () => {
+    const url = "https://docs.example/mcp";
+    const original: McpRegistryServer = {
+      name: "docs", transport: "http", url, envNames: [], headerNames: ["Authorization"], enabled: true, connectionId: "old",
+    };
+    const expected = { ...original, name: "docs-second", connectionId: "new" };
+    const pending = { ...expected, enabled: false, pendingSince: Date.now() };
+    const vault = emptyVault();
+    const key = (server: McpRegistryServer) => mcpSecretVaultKey(server, "header", "Authorization");
+    await vault.set("all", "secret", key(original), "first");
+    const service = createMcpRegistryService({
+      adeHome, vault, settings: accountSettings([original, pending]).store, accountUserId: () => "user_test",
+      scan: () => ({
+        servers: [
+          { name: "docs", transport: "http", url, env: {}, headers: { Authorization: "second" }, providers: ["claude"] },
+          { name: "docs", transport: "http", url, env: {}, headers: { Authorization: "other" }, providers: ["copilot"] },
+        ],
+        skipped: [],
+      }),
+      logger: null,
+    });
+    expect((await service.importServer("docs", null, { expected })).ok).toBe(false);
+    expect((await service.importServer("docs", null, {
+      expected: { ...expected, connectionId: "another" }, provider: "claude",
+    })).ok).toBe(false);
+    expect(await vault.get("all", "secret", key(expected))).toMatchObject({ value: null });
+    expect((await service.importServer("docs", null, { expected, provider: "claude" })).ok).toBe(true);
+    expect(await vault.get("all", "secret", key(expected))).toMatchObject({ value: "second" });
+    expect(await vault.get("all", "secret", key(original))).toMatchObject({ value: "first" });
   });
 
   it("imports a server with personal chats still switched off", async () => {

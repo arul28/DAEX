@@ -1,3 +1,4 @@
+import { BRAND } from "./brand";
 import type { ConnectProviderId } from "./integrationConnect";
 import type { PendingInputRequest } from "./types/chat";
 import type { McpConfigProvider, McpFoundServer } from "./types/mcpRegistry";
@@ -55,7 +56,39 @@ export type McpServerRequestSecret = {
   copied: boolean;
 };
 
+export const MCP_SERVER_PROJECT_QUESTION_ID = "mcp_server_projects";
+export const MCP_SERVER_COMPUTER_QUESTION_ID = "mcp_server_computers";
+
+/** Display values only. The host binds answers to the original project,
+ * computer and account identities. No renderer-supplied ids become grants. */
+export type McpCardAccess = {
+  project: string | null;
+  machine: "local" | "cloud" | null;
+  additional: boolean;
+  existing: string[];
+  restricted: boolean;
+};
+
+export function mcpCardChoices(access: McpCardAccess) {
+  const all = { value: "all", label: access.additional ? "All projects · allow multiple accounts" : "All projects" };
+  const here = access.project ? {
+    value: "project",
+    label: access.additional ? `Only this account in ${access.project}` : `Only ${access.project}`,
+  } : null;
+  const projects = here && access.additional
+    ? [here, ...(access.existing.length ? [{ value: "both", label: `Keep ${access.existing.join(", ")} too in ${access.project}` }] : []), all]
+    : [all, ...(here ? [here] : [])];
+  const computers = [
+    { value: "everywhere", label: `All computers and ${BRAND.CLOUD_NAME}` },
+    ...(access.machine === "local" ? [{ value: "machine", label: "Only the computer running this chat" }] : []),
+    { value: "no-cloud", label: `All computers except ${BRAND.CLOUD_NAME}` },
+    { value: "cloud", label: `Only ${BRAND.CLOUD_NAME}` },
+  ];
+  return { projects, computers };
+}
+
 export type McpServerRequestCard = {
+  access?: McpCardAccess;
   source: McpServerRequestSource;
   reason: string;
   /** The definition as it will be saved. Names only, never a value. */
@@ -85,6 +118,7 @@ export type McpServerRemoveResult =
 /** One registry server as `mcp_registry.list` reports it. */
 export type McpRegistryListEntry = {
   name: string;
+  label?: string;
   transport: McpRegistryTransport;
   command?: string;
   args?: string[];
@@ -183,7 +217,15 @@ export function readMcpServerRequestCard(
   const server = normalizeMcpRegistryServer(record.server);
   if (!server) return null;
   const source: McpServerRequestSource = record.source === "imported" || record.source === "catalog" ? record.source : "agent";
+  const access = readRecord(record.access);
   return {
+    ...(access ? { access: {
+      project: typeof access.project === "string" ? access.project : null,
+      machine: access.machine === "local" || access.machine === "cloud" ? access.machine : null,
+      additional: access.additional === true,
+      existing: Array.isArray(access.existing) ? access.existing.filter((label): label is string => typeof label === "string") : [],
+      restricted: access.restricted === true,
+    } } : {}),
     source,
     reason: typeof record.reason === "string" ? record.reason.trim() : "",
     server,

@@ -16,6 +16,7 @@
 import type { ConnectProviderId } from "./integrationConnect";
 import type { McpRegistryServer, McpRegistryTransport } from "./mcpRegistry";
 import type { DefaultAppProjectScope, ProjectsScope, WhereScope } from "./whereScope";
+import { mcpCatalogueIdentity } from "./mcpServiceIdentity";
 import { MCP_CATALOGUE_ENTRIES } from "./mcpCatalogueEntries";
 
 /** How a server signs in. `oauth`: ADE's browser sign-in (`mcpOAuth.ts`). */
@@ -73,83 +74,11 @@ export type McpCatalogueEntry = {
   native?: ConnectProviderId;
 };
 
-/**
- * Catalogue entries that belong to a specific codebase / product by default
- * (observability, databases, hosting, payments, CI, project trackers). When a
- * project is open, connecting one pre-fills "Only <current project>" so it
- * doesn't silently leak across unrelated repositories.
- */
-export const PER_PROJECT_MCP_CATALOGUE_IDS: ReadonlySet<string> = new Set([
-  // Issue & project management
-  "clickup",
-  "monday",
-  "trello",
-  "linear",
-  "atlassian",
-  // Observability, errors & logs
-  "sentry",
-  "datadog",
-  "grafana",
-  "honeycomb",
-  "axiom",
-  "betterstack",
-  "newrelic",
-  "jam",
-  // Databases, backends, auth, CMS, hosting, CI & feature flags
-  "supabase",
-  "neon",
-  "mongodb",
-  "firebase",
-  "prisma",
-  "convex",
-  "clerk",
-  "planetscale",
-  "cloudflare",
-  "netlify",
-  "render",
-  "railway",
-  "heroku",
-  "digitalocean",
-  "azure",
-  "terraform",
-  "pulumi",
-  "circleci",
-  "buildkite",
-  "pinecone",
-  "clickhouse",
-  "motherduck",
-  "launchdarkly",
-  "statsig",
-  "workos",
-  "expo",
-  "sanity",
-  "contentful",
-  "cloudinary",
-  "mux",
-  "webflow",
-  "wix",
-  "wordpress",
-  "gitlab",
-  "postman",
-  // Product analytics, payments, transactional email & customer messaging
-  "posthog",
-  "mixpanel",
-  "amplitude",
-  "stripe",
-  "square",
-  "plaid",
-  "resend",
-  "intercom",
-  "customerio",
-  "klaviyo",
-  "hex",
-]);
-
+/** All direct MCP connections share the same default. Native apps have their own flows. */
 export function defaultProjectScopeForMcpCatalogue(
-  entry: Pick<McpCatalogueEntry, "id"> | null | undefined,
+  _entry: Pick<McpCatalogueEntry, "id"> | null | undefined,
 ): DefaultAppProjectScope {
-  if (!entry) return "all_projects";
-  return PER_PROJECT_MCP_CATALOGUE_IDS.has(entry.id) ? "current_project" : "all_projects";
+  return "all_projects";
 }
 
 export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = MCP_CATALOGUE_ENTRIES;
@@ -195,41 +124,6 @@ export function mcpCatalogueSecretValue(entry: McpCatalogueEntry | null, name: s
   return value.toLowerCase().startsWith(prefix.toLowerCase()) ? value : `${prefix}${value}`;
 }
 
-function normalizedUrl(raw: string | undefined): string | null {
-  if (!raw) return null;
-  try {
-    const url = new URL(raw.trim());
-    if (url.protocol !== "https:" && url.protocol !== "http:") return null;
-    return `${url.protocol}//${url.host.toLowerCase()}${url.pathname.replace(/\/+$/, "")}`;
-  } catch {
-    return null;
-  }
-}
-
-const PACKAGE_RUNNERS = new Set(["npx", "bunx", "uvx", "pnpx"]);
-/** The only runner options a match allows before the package; any other (`--registry`, `-p`, `--from`) can run something else. */
-const PLAIN_RUNNER_OPTIONS = new Set(["-y", "--yes"]);
-
-/**
- * `npx -y @scope/pkg@latest` → `@scope/pkg`; null when the command is not a
- * package runner, or a runner option before the package could change what runs.
- */
-function runnerPackage(command: string | undefined, args: readonly string[] | undefined): string | null {
-  const runner = (command ?? "").trim().split(/[\\/]/).pop()?.replace(/\.(cmd|exe)$/i, "").toLowerCase() ?? "";
-  if (!PACKAGE_RUNNERS.has(runner)) return null;
-  let spec: string | undefined;
-  for (const arg of args ?? []) {
-    if (!arg.startsWith("-")) {
-      spec = arg;
-      break;
-    }
-    if (!PLAIN_RUNNER_OPTIONS.has(arg)) return null;
-  }
-  if (!spec) return null;
-  const at = spec.lastIndexOf("@");
-  return (at > 0 ? spec.slice(0, at) : spec).toLowerCase();
-}
-
 /**
  * The catalogue entry a server is, by its exact URL or package. A server an
  * agent describes or another tool has gets the entry's brand and badge only
@@ -238,17 +132,5 @@ function runnerPackage(command: string | undefined, args: readonly string[] | un
 export function matchMcpCatalogue(
   server: Pick<McpRegistryServer, "transport" | "url" | "command" | "args" | "catalogueId">,
 ): McpCatalogueEntry | null {
-  if (server.catalogueId) {
-    const byId = mcpCatalogueEntry(server.catalogueId);
-    if (byId) return byId;
-  }
-  if (server.transport === "stdio") {
-    const pkg = runnerPackage(server.command, server.args);
-    if (!pkg) return null;
-    return MCP_CATALOGUE.find((entry) =>
-      entry.transport === "stdio" && runnerPackage(entry.command, entry.args) === pkg) ?? null;
-  }
-  const url = normalizedUrl(server.url);
-  if (!url) return null;
-  return MCP_CATALOGUE.find((entry) => entry.transport !== "stdio" && normalizedUrl(entry.url) === url) ?? null;
+  return mcpCatalogueEntry(mcpCatalogueIdentity(server)?.id);
 }

@@ -15851,19 +15851,19 @@ const adeBridge = {
       ipcRenderer.invoke(IPC.mcpRegistrySetSecret, args),
     removeSecret: (args: McpRegistrySecretRef): Promise<McpRegistryResult<null>> =>
       ipcRenderer.invoke(IPC.mcpRegistryRemoveSecret, args),
-    syncWhere: (args: { server: string; where: WhereScope | null }): Promise<McpRegistryResult<null>> =>
+    syncWhere: (args: { server: string; connectionId?: string; where: WhereScope | null }): Promise<McpRegistryResult<null>> =>
       ipcRenderer.invoke(IPC.mcpRegistrySyncWhere, args),
-    pruneSecrets: (args: { server: string; keep: McpRegistryServer | null }): Promise<McpRegistryResult<null>> =>
+    pruneSecrets: (args: { server: string; connectionId?: string; keep: McpRegistryServer | null }): Promise<McpRegistryResult<null>> =>
       ipcRenderer.invoke(IPC.mcpRegistryPruneSecrets, args),
     scan: (args: { projectRoot: string | null }): Promise<McpRegistryScan> =>
       ipcRenderer.invoke(IPC.mcpRegistryScan, args),
-    import: (args: { name: string; projectRoot: string | null; where?: WhereScope | null; projects?: ProjectsScope | null }): Promise<McpRegistryImportResult> =>
+    import: (args: { name: string; projectRoot: string | null; where?: WhereScope | null; projects?: ProjectsScope | null; expected?: McpRegistryServer; provider?: string }): Promise<McpRegistryImportResult> =>
       ipcRenderer.invoke(IPC.mcpRegistryImport, args),
     signIn: (args: { server: McpRegistryServer }): Promise<McpRegistrySignInResult> =>
       ipcRenderer.invoke(IPC.mcpRegistrySignIn, args),
     cancelSignIn: (args: { server: string }): Promise<boolean> =>
       ipcRenderer.invoke(IPC.mcpRegistryCancelSignIn, args),
-    signOut: (args: { server: string }): Promise<McpRegistryResult<null>> =>
+    signOut: (args: { server: string; connectionId?: string }): Promise<McpRegistryResult<null>> =>
       ipcRenderer.invoke(IPC.mcpRegistrySignOut, args),
     /**
      * Registry servers a chat's running agent lacks or still has after a removal, read on the

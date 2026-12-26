@@ -31,6 +31,8 @@ import {
 import { safeVault } from "../account/accountVaultRead";
 import { describeVaultFailure } from "../account/vaultWrite";
 import { readCachedMcpRegistry, readLocalDeviceId } from "./mcpRegistryCache";
+import { readScopedMcpRegistry } from "./mcpRegistryScope";
+import type { McpLaunchBinding } from "./mcpLaunchRecord";
 import type { McpRegistryContext } from "../../../shared/types/mcpRegistry";
 import { refreshMcpOAuthToken, type McpFetch } from "./mcpOAuth";
 
@@ -185,12 +187,17 @@ export type McpRegistryAuthLookup = {
   registryConfigured: boolean;
   serverName?: string;
   off?: boolean;
+  /** A provider copy or an ambiguous endpoint is never a login choice. */
+  unmatched?: boolean;
 };
 
 export type McpRegistryAuthLookupContext = {
+  /** Runtime challenges must stay bound to the account that launched the server. */
+  expected?: McpLaunchBinding;
   serverName?: string | null;
   projectRoot?: string | null;
   isPersonalChat?: boolean;
+  scoutBotId?: string | null;
 };
 
 export function createMcpRegistryAuthTokenResolver(args: {
@@ -215,46 +222,35 @@ export function createMcpRegistryAuthTokenResolver(args: {
     if (!url) return { registryConfigured: false };
     try {
       const projectRoot = lookupContext?.projectRoot?.trim() || null;
-      const context = readCachedMcpRegistry(args.adeHome, projectRoot);
-      const { cached } = context;
-      if (!cached) return { registryConfigured: false };
-      const allMatches = cached.servers.filter((candidate) => sameMcpServerUrl(candidate.url, url));
-      if (!allMatches.length) return { registryConfigured: false };
-      const requestedName = lookupContext?.serverName?.trim() || null;
-      const exactMatch = requestedName ? allMatches.find((candidate) => candidate.name === requestedName) : null;
-      const matches = exactMatch ? [exactMatch] : allMatches;
-      const scope = {
-        machineKey: context.machineKey ?? null,
-        isCloud: context.isCloud === true,
-        ...(projectRoot || lookupContext?.isPersonalChat
-          ? {
-              projectKeys: context.projectKeys ?? [],
-              isPersonalChat: lookupContext?.isPersonalChat === true,
-            }
-          : {}),
-      };
-      const activeMatches = matches.filter(
-        (candidate) => mcpRegistryState(candidate, { machine: cached.off.machine, project: cached.off.project }, scope) === "on",
-      );
-      if (!activeMatches.length) {
-        return { registryConfigured: true, serverName: matches[0]!.name, off: true };
-      }
-      let server = activeMatches[0]!;
-      let raw: string | null = null;
-      let token: McpOAuthToken | null = null;
-      for (const candidate of activeMatches) {
-        const candidateRaw = await args.readSecret(mcpOAuthVaultKey(candidate.name));
-        const candidateToken = parseMcpOAuthToken(candidateRaw);
-        if (candidateToken && mcpOAuthTokenState(candidateToken, candidate) !== "none") {
-          server = candidate;
-          raw = candidateRaw;
-          token = candidateToken;
-          break;
+      const expected = lookupContext?.expected;
+      const lookup = (): { server: McpRegistryServer } | { refused: McpRegistryAuthLookup } => {
+        const { cached, launchScope, off, accountUserId } = readScopedMcpRegistry({
+          adeHome: args.adeHome, projectRoot, scoutBotId: lookupContext?.scoutBotId, isPersonalChat: lookupContext?.isPersonalChat,
+        });
+        if (!cached || !off) return { refused: { registryConfigured: false } };
+        const allMatches = cached.servers.filter((candidate) => sameMcpServerUrl(candidate.url, url));
+        if (!allMatches.length) return { refused: { registryConfigured: false } };
+        const requestedName = lookupContext?.serverName?.trim() || null;
+        // Even a match on both name and URL can be a different registration.
+        const server = requestedName
+          ? allMatches.find((candidate) => candidate.name === requestedName)
+          : allMatches.length === 1 ? allMatches[0] : undefined;
+        if (!server || (expected && (!requestedName || expected.accountUserId !== accountUserId || expected.connectionId !== server.connectionId))) {
+          return { refused: { registryConfigured: true, unmatched: true } };
         }
-      }
-      const key = mcpOAuthVaultKey(server.name);
+        if ((lookupContext?.isPersonalChat && !lookupContext.scoutBotId) || mcpRegistryState(server, off, launchScope) !== "on") {
+          return { refused: { registryConfigured: true, serverName: server.name, off: true } };
+        }
+        return { server };
+      };
+      const initial = lookup();
+      if ("refused" in initial) return initial.refused;
+      const { server } = initial;
+      const key = mcpOAuthVaultKey(server);
+      const raw = await args.readSecret(key);
+      const token = parseMcpOAuthToken(raw);
       const markRequired = async () => {
-        const requiredKey = mcpOAuthRequiredVaultKey(server.name);
+        const requiredKey = mcpOAuthRequiredVaultKey(server);
         if (!server.url || sameMcpServerUrl(await args.readSecret(requiredKey), server.url)) return;
         if (!(await args.writeSecret(requiredKey, server.url, null))) {
           args.logger?.warn("mcp_registry.oauth_required_not_saved", { server: server.name });
@@ -285,6 +281,11 @@ export function createMcpRegistryAuthTokenResolver(args: {
       const expiresIn = current.expiresAt
         ? Math.max(0, Math.ceil((Date.parse(current.expiresAt) - Date.now()) / 1000))
         : 3600;
+      // A refresh may have crossed an account switch or project access edit.
+      if (expected) {
+        const latest = lookup();
+        if ("refused" in latest) return latest.refused;
+      }
       return { accessToken: current.accessToken, expiresIn, registryConfigured: true };
     } catch (error) {
       args.logger?.warn("mcp_registry.oauth_chat_lookup_failed", {
@@ -328,7 +329,7 @@ export function startHeadlessMcpOAuthRenewal(args: {
       const context = readCachedMcpRegistry(args.adeHome, null);
       for (const server of renewableServersHere(context)) {
         if (stopped) return;
-        const key = mcpOAuthVaultKey(server.name);
+        const key = mcpOAuthVaultKey(server);
         try {
           const stored = await vault.get(ACCOUNT_SCOPE_ALL, MCP_SECRET_VAULT_KIND, key);
           if (!stored.ok || !stored.value) continue;

@@ -7,10 +7,11 @@
  * launches, next to whatever the provider's own config already loads.
  *
  * This module is the whole data model and nothing else — no React, no IPC, no
- * file system. Three values in the account settings store, all plain JSON:
+ * file system. Configuration in the account settings store, all plain JSON:
  *
  * - `mcp.servers` (scope `all`): the list, for the whole account.
  * - `device.<id>.mcp.off` (scope `all`): names switched off on one computer.
+ * - `mcp.access`: project-specific account choices (see mcpProjectAccess.ts).
  * - `mcp.off` (scope `repo:<remote>`): names switched off in one repository.
  *
  * The one rule with teeth: **a registry server never carries a secret.** The
@@ -23,17 +24,17 @@
 import { normalizeCallerMcpServers, type CallerMcpServers } from "./callerMcpServers";
 import type { AgentChatMcpServerConfig } from "./types/chat";
 import {
-  DEFAULT_PROJECTS_SCOPE,
   DEFAULT_WHERE_SCOPE,
   normalizeProjectsScope,
   normalizeWhereScope,
-  projectsAllowsProject,
   whereAllowsMachine,
   type ProjectsScope,
   type ScopeContext,
   type WhereScope,
 } from "./whereScope";
 import { isRecord } from "./guards";
+import { mcpCatalogueIdentity } from "./mcpServiceIdentity";
+import { mcpProjectAllowsConnection, type McpProjectAccess } from "./mcpProjectAccess";
 
 /** Account-scoped: the server list. */
 export const MCP_SERVERS_SETTING_KEY = "mcp.servers";
@@ -41,6 +42,8 @@ export const MCP_SERVERS_SETTING_KEY = "mcp.servers";
 export const MCP_OFF_SETTING_KEY = "mcp.off";
 /** The vault kind registry secrets are stored as. The relay's kind list is closed; this one is its generic member. */
 export const MCP_SECRET_VAULT_KIND = "secret";
+
+export const MCP_REGISTRY_LABEL_MAX_LENGTH = 80;
 
 const MCP_REGISTRY_LIMITS = {
   maxServers: 32,
@@ -63,6 +66,12 @@ export const MCP_TRANSPORT_LABEL: Readonly<Record<McpRegistryTransport, string>>
 export type McpRegistryServer = {
   /** The name agents see the server's tools under. Unique in the list. */
   name: string;
+  /** Immutable registration identity. Older registrations use their original name. */
+  connectionId?: string;
+  /** Disabled reservation while this connection is being authorized. */
+  pendingSince?: number;
+  /** Custom accounts added to the same service share this group. */
+  groupId?: string;
   /** Optional user-facing account label when multiple accounts share one vendor (e.g. "Work", "Personal"). */
   label?: string;
   /** Optional catalogue entry id (e.g. "sentry") grouping multiple accounts under one vendor page. */
@@ -86,7 +95,7 @@ export type McpRegistryServer = {
 };
 
 /** Runtime context used to evaluate a server's `where` and `projects` scopes at launch. */
-export type McpLaunchScope = ScopeContext;
+export type McpLaunchScope = ScopeContext & { projectAccess?: McpProjectAccess };
 
 const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 /** Env variable and header names: what a shell and an HTTP header line accept. */
@@ -128,7 +137,7 @@ export function normalizeMcpRegistryServer(value: unknown): McpRegistryServer | 
   const transport = value.transport;
   const enabled = value.enabled !== false;
   const label = typeof value.label === "string" && value.label.trim()
-    ? value.label.trim().slice(0, 80)
+    ? value.label.trim().slice(0, MCP_REGISTRY_LABEL_MAX_LENGTH)
     : undefined;
   const catalogueId = typeof value.catalogueId === "string" && isValidMcpRegistryName(value.catalogueId.trim())
     ? value.catalogueId.trim().toLowerCase()
@@ -136,6 +145,9 @@ export function normalizeMcpRegistryServer(value: unknown): McpRegistryServer | 
   const where = isRecord(value.where) ? normalizeWhereScope(value.where) : undefined;
   const projects = isRecord(value.projects) ? normalizeProjectsScope(value.projects) : undefined;
   const shared = {
+    ...(typeof value.connectionId === "string" && isValidMcpRegistryName(value.connectionId) ? { connectionId: value.connectionId } : {}),
+    ...(!enabled && typeof value.pendingSince === "number" && Number.isFinite(value.pendingSince) ? { pendingSince: value.pendingSince } : {}),
+    ...(typeof value.groupId === "string" && isValidMcpRegistryName(value.groupId) ? { groupId: value.groupId } : {}),
     ...(label ? { label } : {}),
     ...(catalogueId ? { catalogueId } : {}),
     ...(where ? { where } : {}),
@@ -170,18 +182,19 @@ export function nextUniqueMcpServerName(
   const taken = new Set(existingNames.map((n) => n.toLowerCase()));
   const base = baseName.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "server";
   const slug = (label ?? "").trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
-  const cap = (candidate: string): string => candidate.slice(0, MCP_REGISTRY_LIMITS.maxNameLength).replace(/-+$/, "");
-
-  if (slug) {
-    const withSlug = cap(`${base}-${slug}`);
-    if (isValidMcpRegistryName(withSlug) && !taken.has(withSlug.toLowerCase())) return withSlug;
+  const candidate = (suffix: string) => {
+    const stem = (slug ? `${base}-${slug}` : base).slice(0, MCP_REGISTRY_LIMITS.maxNameLength - suffix.length).replace(/-+$/, "");
+    return stem + suffix;
+  };
+  const first = candidate("");
+  if (isValidMcpRegistryName(first) && !taken.has(first)) return first;
+  const plain = base.slice(0, MCP_REGISTRY_LIMITS.maxNameLength);
+  if (!taken.has(plain)) return plain;
+  // Reserve space for the suffix even for a full-length server name.
+  for (let i = 2; ; i += 1) {
+    const next = candidate(`-${i}`);
+    if (!taken.has(next)) return next;
   }
-  if (!taken.has(base)) return cap(base);
-  for (let i = 2; i < 100; i += 1) {
-    const candidate = cap(slug ? `${base}-${slug}-${i}` : `${base}-${i}`);
-    if (isValidMcpRegistryName(candidate) && !taken.has(candidate.toLowerCase())) return candidate;
-  }
-  return cap(`${base}-${Date.now().toString(36).slice(-4)}`);
 }
 
 /** The stored list. Unknown shapes and duplicate names are dropped, never thrown on. */
@@ -212,14 +225,22 @@ export function normalizeMcpOffList(value: unknown): string[] {
 /** Which of a server's two name lists a secret value belongs to. */
 export type McpSecretField = "env" | "header";
 
-/** Where one secret value of one server lives in the vault. */
-export function mcpSecretVaultKey(serverName: string, field: McpSecretField, fieldName: string): string {
-  return `mcp/${serverName}/${field}/${fieldName}`;
+/** String references are only for legacy servers. New credentials belong
+ * to one registration across all machines, even if a name is later reused.
+ * A leading underscore is valid in the vault but never in a tool name. */
+type McpVaultOwner = Pick<McpRegistryServer, "name" | "connectionId"> | string;
+
+/** One stable key for a registration's sign-in state and vault entries. */
+export function mcpRegistrationSlot(server: McpVaultOwner): string {
+  return typeof server === "string" ? server : server.connectionId ? `_${server.connectionId}` : server.name;
 }
 
-/** The start of every vault key one server owns. Removing a server removes these. */
-export function mcpSecretVaultKeyPrefix(serverName: string): string {
-  return `mcp/${serverName}/`;
+export function mcpSecretVaultKeyPrefix(server: McpVaultOwner): string {
+  return `mcp/${mcpRegistrationSlot(server)}/`;
+}
+
+export function mcpSecretVaultKey(server: McpVaultOwner, field: McpSecretField, fieldName: string): string {
+  return `${mcpSecretVaultKeyPrefix(server)}${field}/${fieldName}`;
 }
 
 /**
@@ -293,6 +314,9 @@ export function addMcpRegistryServer(
   server: McpRegistryServer,
 ): McpRegistryServer[] | string {
   if (current.some((entry) => entry.name === server.name)) return `You already have a server named ${server.name}.`;
+  if (server.connectionId && current.some((entry) => entry.connectionId === server.connectionId)) {
+    return "This connection was already added. Review your connections and try again.";
+  }
   if (current.length >= MCP_REGISTRY_LIMITS.maxServers) return `You can have up to ${MCP_REGISTRY_LIMITS.maxServers} servers.`;
   return [...current, server];
 }
@@ -302,8 +326,8 @@ export function addMcpRegistryServer(
  * {@link McpOAuthToken} as JSON. It is not one of the server's named values,
  * so the page never asks for it as a missing secret.
  */
-export function mcpOAuthVaultKey(serverName: string): string {
-  return `mcp/${serverName}/oauth/token`;
+export function mcpOAuthVaultKey(server: McpVaultOwner): string {
+  return `${mcpSecretVaultKeyPrefix(server)}oauth/token`;
 }
 
 /**
@@ -315,13 +339,16 @@ export function mcpOAuthVaultKey(serverName: string): string {
  * each 401. Not a secret, but it sits under the server's vault prefix so it
  * goes with the server. A server whose URL changed is unknown again.
  */
-export function mcpOAuthRequiredVaultKey(serverName: string): string {
-  return `mcp/${serverName}/oauth/required`;
+export function mcpOAuthRequiredVaultKey(server: McpVaultOwner): string {
+  return `${mcpSecretVaultKeyPrefix(server)}oauth/required`;
 }
 
 /** A browser sign-in ADE did for a server, as the vault keeps it. */
 export type McpOAuthToken = {
   v: 1;
+  /** Absent on pre-ID registrations. A deleted and recreated name cannot
+   * inherit an old sign-in while the vault and settings sync separately. */
+  connectionId?: string;
   /** The server URL it was issued for. A server whose URL changed is signed out. */
   url: string;
   accessToken: string;
@@ -353,8 +380,11 @@ export function parseMcpOAuthToken(raw: string | null | undefined): McpOAuthToke
   const clientId = text(value.clientId);
   const tokenEndpoint = text(value.tokenEndpoint);
   if (!url || !accessToken || !clientId || !tokenEndpoint) return null;
+  const connectionId = value.connectionId;
+  if (connectionId !== undefined && (typeof connectionId !== "string" || !isValidMcpRegistryName(connectionId))) return null;
   return {
     v: 1,
+    ...(connectionId ? { connectionId } : {}),
     url,
     accessToken,
     refreshToken: text(value.refreshToken),
@@ -371,10 +401,10 @@ export function parseMcpOAuthToken(raw: string | null | undefined): McpOAuthToke
 /** Whether a sign-in is for this server as it is defined now, and still in date. */
 export function mcpOAuthTokenState(
   token: McpOAuthToken | null,
-  server: Pick<McpRegistryServer, "url">,
+  server: Pick<McpRegistryServer, "url" | "connectionId">,
   now: number = Date.now(),
 ): "none" | "valid" | "expired" {
-  if (!token || token.url !== server.url) return "none";
+  if (!token || token.url !== server.url || token.connectionId !== server.connectionId) return "none";
   if (token.expiresAt && Date.parse(token.expiresAt) <= now) return "expired";
   return "valid";
 }
@@ -382,7 +412,7 @@ export function mcpOAuthTokenState(
 /** True when a stored OAuth sign-in for `server` has expired but carries a refresh token. */
 export function mcpOAuthTokenRenewable(
   token: McpOAuthToken | null,
-  server: Pick<McpRegistryServer, "url">,
+  server: Pick<McpRegistryServer, "url" | "connectionId">,
   now: number = Date.now(),
 ): boolean {
   return Boolean(token?.refreshToken && mcpOAuthTokenState(token, server, now) === "expired");
@@ -391,8 +421,8 @@ export function mcpOAuthTokenRenewable(
 /** Every vault key a server reads at launch, in the order its names are listed. */
 export function mcpSecretVaultKeys(server: McpRegistryServer): string[] {
   return [
-    ...server.envNames.map((name) => mcpSecretVaultKey(server.name, "env", name)),
-    ...server.headerNames.map((name) => mcpSecretVaultKey(server.name, "header", name)),
+    ...server.envNames.map((name) => mcpSecretVaultKey(server, "env", name)),
+    ...server.headerNames.map((name) => mcpSecretVaultKey(server, "header", name)),
   ];
 }
 
@@ -433,15 +463,7 @@ export function mcpRegistryState(
   if (off.project.includes(server.name)) return "off-project";
   const hasProjectContext = scope != null
     && (scope.projectKeys !== undefined || scope.isPersonalChat !== undefined);
-  if (
-    hasProjectContext
-    && server.projects
-    && !projectsAllowsProject(
-      server.projects ?? DEFAULT_PROJECTS_SCOPE,
-      scope.projectKeys,
-      Boolean(scope.isPersonalChat),
-    )
-  ) {
+  if (hasProjectContext && !mcpProjectAllowsConnection(server, scope.projectKeys, scope.projectAccess, scope.isPersonalChat)) {
     return "off-project";
   }
   return "on";
@@ -469,7 +491,13 @@ export function carriesMcpSignIn(headers: Readonly<Record<string, unknown>> | nu
   return Object.keys(headers ?? {}).some(isMcpAuthHeaderName);
 }
 
-type McpRegistrySignInServer = Pick<McpRegistryServer, "name" | "transport" | "url" | "headerNames">;
+type McpRegistrySignInServer = Pick<McpRegistryServer, "name" | "transport" | "url" | "headerNames" | "connectionId" | "catalogueId">;
+
+/** New connections to a known OAuth endpoint (including pasted URLs) may be saved by a phone or chat host
+ * before the person has completed browser authorization. */
+export function expectsMcpBrowserSignIn(server: McpRegistrySignInServer): boolean {
+  return Boolean(server.connectionId && mcpCatalogueIdentity(server)?.oauth);
+}
 
 /**
  * Does this computer hold the value of a credential header the person set on
@@ -480,7 +508,7 @@ export function mcpOwnAuthHeaderHeld(
   server: Pick<McpRegistryServer, "name" | "headerNames">,
   secret: (vaultKey: string) => string | null,
 ): boolean {
-  return server.headerNames.some((name) => isMcpAuthHeaderName(name) && secret(mcpSecretVaultKey(server.name, "header", name)) != null);
+  return server.headerNames.some((name) => isMcpAuthHeaderName(name) && secret(mcpSecretVaultKey(server, "header", name)) != null);
 }
 
 function mcpRegistrySignIn(
@@ -489,13 +517,13 @@ function mcpRegistrySignIn(
   now: number,
 ): { gap: McpRegistryWithheldReason | null; validToken: McpOAuthToken | null } {
   if (server.transport === "stdio" || !server.url) return { gap: null, validToken: null };
-  const token = parseMcpOAuthToken(secret(mcpOAuthVaultKey(server.name)));
+  const token = parseMcpOAuthToken(secret(mcpOAuthVaultKey(server)));
   const state = mcpOAuthTokenState(token, server, now);
   if (state === "valid") return { gap: null, validToken: token };
   if (mcpOwnAuthHeaderHeld(server, secret)) return { gap: null, validToken: null };
   if (state === "expired") return { gap: "sign_in_expired", validToken: null };
   return {
-    gap: sameMcpServerUrl(secret(mcpOAuthRequiredVaultKey(server.name)), server.url) ? "needs_sign_in" : null,
+    gap: expectsMcpBrowserSignIn(server) || sameMcpServerUrl(secret(mcpOAuthRequiredVaultKey(server)), server.url) ? "needs_sign_in" : null,
     validToken: null,
   };
 }
@@ -521,9 +549,9 @@ export function mcpRegistrySignInGap(
  * embedder injects, so every provider's existing conversion applies.
  *
  * `secret` answers one vault key, or null when this machine does not hold the
- * value. A server with a missing value is still returned, without that field:
- * a public server whose optional header was never filled in must keep working,
- * and `missing` names what was left out so the caller can say so.
+ * value. Leave optional metadata out, but withhold a server missing an
+ * authentication field rather than letting it start under a different account.
+ * `missing` names the fields the person can provide.
  *
  * A server that wants a browser sign-in this account does not have (or whose
  * sign-in ran out) is never returned, on any provider or surface: a bare URL
@@ -544,11 +572,15 @@ export function mcpRegistryToCallerServers(
     if (mcpRegistryState(server, off, scope) !== "on") continue;
     if (server.transport === "stdio") {
       const env: Record<string, string> = {};
+      let missingCredential = false;
       for (const name of server.envNames) {
-        const value = secret(mcpSecretVaultKey(server.name, "env", name));
-        if (value == null) missing.push(`${server.name}: ${name}`);
-        else env[name] = value;
+        const value = secret(mcpSecretVaultKey(server, "env", name));
+        if (value == null) {
+          missing.push(`${server.name}: ${name}`);
+          if (isMcpAuthHeaderName(name) || server.catalogueId) missingCredential = true;
+        } else env[name] = value;
       }
+      if (missingCredential) continue;
       out[server.name] = {
         type: "stdio",
         command: server.command ?? "",
@@ -560,7 +592,7 @@ export function mcpRegistryToCallerServers(
     const headers: Record<string, string> = {};
     const missingHere: string[] = [];
     for (const name of server.headerNames) {
-      const value = secret(mcpSecretVaultKey(server.name, "header", name));
+      const value = secret(mcpSecretVaultKey(server, "header", name));
       if (value == null) missingHere.push(`${server.name}: ${name}`);
       else headers[name] = value;
     }
@@ -570,6 +602,7 @@ export function mcpRegistryToCallerServers(
       continue;
     }
     missing.push(...missingHere);
+    if (missingHere.length && server.headerNames.some((name) => !Object.hasOwn(headers, name) && (server.catalogueId || isMcpAuthHeaderName(name)))) continue;
     // ADE's own browser sign-in, as the header every provider understands. A
     // header the user set by hand wins: it is the more deliberate choice.
     if (signIn.validToken && !Object.keys(headers).some((name) => name.toLowerCase() === "authorization")) {

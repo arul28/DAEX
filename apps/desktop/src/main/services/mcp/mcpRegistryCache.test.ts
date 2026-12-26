@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { readCachedMcpRegistry } from "./mcpRegistryCache";
 import { resolveMcpRegistryForLaunch } from "../chat/mcpRegistryLaunch";
 import {
+  mcpOAuthVaultKey,
   mcpRegistryToCallerServers,
   nextUniqueMcpServerName,
   type McpRegistryServer,
@@ -147,11 +148,61 @@ describe("Vendor MCP multi-account naming and Computers/Projects scoping", () =>
     );
     expect(Object.keys(homePersonalLaunch.servers ?? {})).toEqual(["sentry-personal"]);
 
-    // Smart per-project defaults: Sentry & Asana default to current_project; Gmail & Notion default to all_projects.
-    expect(defaultProjectScopeForMcpCatalogue(mcpCatalogueEntry("sentry")!)).toBe("current_project");
+    // Direct MCP shares one default. Connected apps retain their own defaults.
+    expect(defaultProjectScopeForMcpCatalogue(mcpCatalogueEntry("sentry")!)).toBe("all_projects");
     expect(defaultProjectScopeForMcpCatalogue(mcpCatalogueEntry("notion")!)).toBe("all_projects");
     expect(defaultProjectScopeForComposioApp("asana")).toBe("current_project");
     expect(defaultProjectScopeForComposioApp("gmail")).toBe("all_projects");
+  });
+
+  it("launches only explicitly chosen sign-ins, including after expiry, deletion or a third account", () => {
+    const home = tempDir("ade-mcp-accounts-");
+    const projectRoot = tempDir("ade-mcp-repo-");
+    vi.stubEnv("ADE_HOME", home);
+    fs.mkdirSync(path.join(projectRoot, ".git"));
+    fs.writeFileSync(path.join(projectRoot, ".git", "config"), '[remote "origin"]\n\turl = https://github.com/acme/renamed.git\n');
+    const url = "https://mcp.sentry.dev/mcp";
+    const servers = ["work", "personal", "third"].map((name) => ({
+      name, connectionId: `id-${name}`, transport: "http", url, enabled: true,
+    }));
+    function write(selections: Record<string, string[]>, mode = "all") {
+      fs.writeFileSync(path.join(home, "account-settings.json"), JSON.stringify({
+        accountUserId: "user_a",
+        settings: {
+          "all\u0000mcp.servers": { value: servers },
+          [`${NEW}\u0000mcp.access`]: { value: { version: 1, mode, selections } },
+        },
+      }));
+    }
+    const readSecret = vi.fn((key: string) => key === "mcp/_id-work/oauth/token" ? JSON.stringify({
+      v: 1, url, connectionId: "id-work", accessToken: "work", clientId: "client", tokenEndpoint: "https://example.org/token",
+    }) : null);
+    const launch = () => resolveMcpRegistryForLaunch({ provider: "claude", adeHome: home, projectRoot, readSecret });
+    write({ "vendor.sentry": ["id-work"] });
+    expect(launch().servers).toMatchObject({ work: { headers: { Authorization: "Bearer work" } } });
+    expect(new Set(readSecret.mock.calls.map(([key]) => key.split("/")[1]))).toEqual(new Set(["_id-work"]));
+    readSecret.mockImplementation((key) => key === mcpOAuthVaultKey({ name: "work", connectionId: "id-work" }) ? JSON.stringify({
+      v: 1, url, connectionId: "id-work", accessToken: "work", expiresAt: "2001-01-01T00:00:00Z", clientId: "client", tokenEndpoint: "https://example.org/token",
+    }) : null);
+    expect(launch()).toMatchObject({ servers: null, withheld: [{ server: "work", reason: "sign_in_expired" }] });
+    // Reusing the old tool name is not consent for a different login.
+    servers[0]!.connectionId = "id-recreated";
+    write({ "vendor.sentry": ["id-work"] });
+    readSecret.mockClear();
+    expect(launch().servers).toBeNull();
+    expect(readSecret).not.toHaveBeenCalled();
+    // Even with explicit approval for the replacement, a late vault sync
+    // must not let it use the old account at the exact same URL.
+    write({ "vendor.sentry": ["id-recreated"] });
+    readSecret.mockImplementation((key) => key === mcpOAuthVaultKey({ name: "work", connectionId: "id-work" }) ? JSON.stringify({
+      v: 1, url, connectionId: "id-work", accessToken: "previous", clientId: "client", tokenEndpoint: "https://example.org/token",
+    }) : null);
+    expect(launch()).toMatchObject({ servers: null, withheld: [{ server: "work", reason: "needs_sign_in" }] });
+    expect(readSecret).toHaveBeenCalledWith("mcp/_id-recreated/oauth/token");
+    write({}, "only");
+    expect(launch().servers).toBeNull();
+    write({ "vendor.sentry": ["id-personal", "id-third"] }, "only");
+    expect(launch().withheld.map(({ server }) => server)).toEqual(["personal", "third"]);
   });
 
   it("enforces DAEX Cloud env, local-only project keys, missing machine keys, and proved-only repo aliases at launch", () => {

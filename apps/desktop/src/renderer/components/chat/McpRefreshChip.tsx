@@ -52,7 +52,7 @@ export function McpRefreshChip({
   const status = answer?.sessionId === sessionId ? answer : null;
   const hidden = useBannerDismissals();
   const { signingIn, signIn } = useMcpSignIn({
-    signedIn: "This chat picks it up with your next message. New chats get it too, with every provider.",
+    signedIn: "Sign-in saved for this connection. Check whether the chat needs a refresh.",
   });
   const [settingsTick, setSettingsTick] = React.useState(0);
   const [busy, setBusy] = React.useState(false);
@@ -179,13 +179,16 @@ function McpSignInChip({ names, signingIn, onSignIn, onHide }: {
         </>
       )}
       actions={canSignIn ? [{
-        label: signingIn === name ? "Waiting for browser…" : "Sign in",
-        disabled: signingIn != null,
+        label: signingIn === name ? "Cancel sign-in" : "Sign in",
+        disabled: signingIn != null && signingIn !== name,
         testId: "chat-mcp-sign-in",
-        onClick: () => onSignIn(name),
+        onClick: () => {
+          if (signingIn === name) void window.ade?.mcpRegistry?.cancelSignIn({ server: name });
+          else onSignIn(name);
+        },
       }] : []}
       help={canSignIn
-        ? "Signs in once in your browser, for every agent on every computer. This chat picks it up with your next message."
+        ? "Opens your browser to sign in to this connection. Project and computer access still apply."
         : "Sign in to it from Settings › Integrations in the desktop app."}
       onDismiss={() => onHide(name)}
       hideTooltip="Hide. Sign in later in Settings"

@@ -467,17 +467,13 @@ function isInternalOrSelfMcpDefinition(name: string, provider: string, definitio
 }
 
 /**
- * Every server the provider configs on this computer declare, one per name.
- *
- * The same name in two providers is one row: the first definition found is the
- * one kept (in the order {@link rawSources} reads them: Claude, Codex, Copilot,
- * Cursor, OpenCode, Droid, Pi, Muse, Qwen, Kimi, Grok, Devin, Antigravity) and
- * the rest only add their provider to `providers`.
+ * Keep independent provider definitions separate, even at identical URLs.
+ * Each provider's own first source retains precedence within that provider.
  */
 export function scanProviderMcpConfigs(args: ProviderMcpScanArgs = {}): ProviderMcpScan {
   const env = args.env ?? process.env;
   const homeDir = args.homeDir ?? os.homedir();
-  const byName = new Map<string, ScannedMcpServer>();
+  const bySource = new Map<string, ScannedMcpServer>();
   const skipped: string[] = [];
   for (const source of rawSources({ env, homeDir, projectRoot: args.projectRoot?.trim() || null })) {
     if (!isRecord(source.table)) continue;
@@ -485,11 +481,8 @@ export function scanProviderMcpConfigs(args: ProviderMcpScanArgs = {}): Provider
       const name = rawName.trim();
       // DAEX and provider CLIs manage these themselves; importing them causes noise or self-recursion.
       if (IGNORED_SCAN_MCP_SERVER_NAMES.has(name)) continue;
-      const existing = byName.get(name);
-      if (existing) {
-        if (!existing.providers.includes(source.provider)) existing.providers.push(source.provider);
-        continue;
-      }
+      const key = `${source.provider}\0${name}`;
+      if (bySource.has(key)) continue;
       const definition = mcpServerDefinitionFromConfig(name, entry);
       if (definition && isInternalOrSelfMcpDefinition(name, source.provider, definition)) continue;
       const usable = definition != null && isValidMcpRegistryName(name) && normalizeMcpRegistryServer({
@@ -501,11 +494,12 @@ export function scanProviderMcpConfigs(args: ProviderMcpScanArgs = {}): Provider
         if (name && !skipped.includes(name)) skipped.push(name);
         continue;
       }
-      byName.set(name, { ...definition, providers: [source.provider] });
+      bySource.set(key, { ...definition, providers: [source.provider] });
     }
   }
-  const servers = [...byName.values()].sort((left, right) => left.name.localeCompare(right.name));
-  return { servers, skipped: skipped.filter((name) => !byName.has(name)).sort((left, right) => left.localeCompare(right)) };
+  const servers = [...bySource.values()].sort((left, right) => left.name.localeCompare(right.name));
+  const names = new Set(servers.map((server) => server.name));
+  return { servers, skipped: skipped.filter((name) => !names.has(name)).sort((left, right) => left.localeCompare(right)) };
 }
 
 /** The scan as the renderer may see it: every value dropped, names kept. */

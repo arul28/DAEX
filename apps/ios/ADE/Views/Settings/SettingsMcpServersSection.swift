@@ -25,11 +25,17 @@ struct SettingsMcpServersSection: View {
     return accountProjects.liveProjects
   }
 
+  private var visibleServers: [McpRegistryServerItem] {
+    store.visibleServers
+  }
+
   private var filteredServers: [McpRegistryServerItem] {
     let needle = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    guard !needle.isEmpty else { return store.servers }
-    return store.servers.filter {
+    guard !needle.isEmpty else { return visibleServers }
+    return visibleServers.filter {
       $0.displayName.lowercased().contains(needle)
+        || $0.name.lowercased().contains(needle)
+        || $0.serviceDisplayName.lowercased().contains(needle)
         || $0.targetSummary.lowercased().contains(needle)
         || $0.transport.label.lowercased().contains(needle)
     }
@@ -38,7 +44,7 @@ struct SettingsMcpServersSection: View {
   var body: some View {
     ADESettingsSection(
       "MCP servers",
-      hint: "Synced across your selected computers and \(Brand.cloudName). Works even when your computers are asleep.",
+      hint: "Direct MCP servers for your projects, synced across your selected computers and \(Brand.cloudName). Works even when your computers are asleep.",
       symbol: "puzzlepiece.extension",
       tint: .violet,
       trailing: {
@@ -74,10 +80,10 @@ struct SettingsMcpServersSection: View {
           Task { await store.load() }
         })
       case .ready:
-        if store.servers.isEmpty {
+        if visibleServers.isEmpty {
           emptyCard
         } else {
-          if store.servers.count > 5 {
+          if visibleServers.count > 5 {
             searchField
           }
           if filteredServers.isEmpty {
@@ -87,10 +93,12 @@ struct SettingsMcpServersSection: View {
           } else {
             ADESettingsRows {
               ForEach(filteredServers) { server in
+                let whereLabel = server.effectiveWhere.summary(machines: machines)
+                let projectsLabel = server.effectiveProjects.summary(knownProjects: projects, includePersonalChats: false)
                 McpServerCompactRow(
                   server: server,
                   status: store.statusBadge(for: server, machines: machines),
-                  whereSummary: server.effectiveWhere.summary(machines: machines)
+                  scopeSummary: "\(whereLabel) · \(projectsLabel)"
                 ) {
                   SettingsMcpDetailPage(
                     serverName: server.name,
@@ -120,7 +128,7 @@ struct SettingsMcpServersSection: View {
         Text("No MCP servers yet")
           .font(.system(size: 15, weight: .semibold))
           .foregroundStyle(ADEColor.textPrimary)
-        Text("Add an HTTP, SSE, or Command MCP server and pick which computers and \(Brand.cloudName) receive it.")
+        Text("Add an HTTP, SSE, or Command MCP server. New connections apply to all current and future projects and computers, including \(Brand.cloudName).")
           .font(.system(size: 13))
           .foregroundStyle(ADEColor.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
@@ -164,7 +172,7 @@ struct SettingsMcpServersSection: View {
 private struct McpServerCompactRow<Destination: View>: View {
   let server: McpRegistryServerItem
   let status: (label: String, tone: ADEKitTone)
-  let whereSummary: String
+  let scopeSummary: String
   @ViewBuilder var destination: () -> Destination
 
   var body: some View {
@@ -202,7 +210,7 @@ private struct McpServerCompactRow<Destination: View>: View {
           HStack(spacing: 4) {
             Image(systemName: server.effectiveWhere.allowsCloud ? "cloud" : "desktopcomputer")
               .font(.system(size: 10.5, weight: .medium))
-            Text(whereSummary)
+            Text(scopeSummary)
               .font(.system(size: 12))
               .lineLimit(1)
               .truncationMode(.tail)
@@ -229,6 +237,250 @@ private struct McpServerCompactRow<Destination: View>: View {
       .frame(maxWidth: .infinity, minHeight: 58, alignment: .leading)
     }
     .accessibilityElement(children: .combine)
-    .accessibilityLabel("\(server.displayName), \(server.transport.label), \(status.label), \(whereSummary)")
+    .accessibilityLabel("\(server.displayName), \(server.transport.label), \(status.label), \(scopeSummary)")
+  }
+}
+
+// MARK: - Settings › Projects › Project detail (Folders & copies + DAEX MCP access)
+
+/// Per-project view pushed from Settings › Projects (`Your projects`).
+/// Shows which DAEX MCP accounts can apply to this project, lets the user
+/// switch the project between "All shared" and "Only selected" (`mcp.access`),
+/// pick specific accounts for multi-account services, and inspect Folders & copies.
+struct SettingsProjectDetailPage: View {
+  let projectId: String
+  let syncService: SyncService
+
+  @ObservedObject private var projectStore = AccountProjectStore.shared
+  @ObservedObject private var account = AccountService.shared
+  @StateObject private var mcpStore: McpRegistryStore
+  @State private var showingLocation = false
+  @State private var snapshot: McpProjectSnapshot?
+  @State private var draft = McpProjectAccess.defaultAccess
+  @State private var accessError: String?
+  @State private var loading = false
+  @State private var request = UUID()
+
+  @MainActor
+  init(projectId: String, syncService: SyncService, mcpStore: McpRegistryStore? = nil) {
+    self.projectId = projectId
+    self.syncService = syncService
+    _mcpStore = StateObject(wrappedValue: mcpStore ?? McpRegistryStore.sharedForCurrentAccount())
+  }
+
+  private var project: AccountProject? {
+    let resolvedId = projectStore.mergedTargets[projectId] ?? projectId
+    return projectStore.liveProjects.first { $0.id == resolvedId }
+  }
+
+  private var machines: [IntegrationMachineOption] {
+    #if DEBUG
+    if let override = mcpStore.previewMachines { return override }
+    #endif
+    return integrationMachineOptions(account: account, syncService: syncService)
+  }
+
+  var body: some View {
+    Group {
+      if let project {
+        projectBody(project)
+      } else {
+        ADESettingsPage(title: "Project") {
+          ADESettingsNotice(message: "This project was removed from your account.", tone: .neutral)
+        }
+      }
+    }
+    .task(id: project?.mcpPrimaryScopeKey) {
+      if let project { await reload(project) }
+    }
+    .sheet(isPresented: $showingLocation) {
+      ProjectLocationScreen(projectId: project?.id ?? projectId)
+    }
+  }
+
+  private func projectBody(_ project: AccountProject) -> some View {
+    let copyCount = Set(project.copies.map(\.machineKey)).count
+    let copySummary: String = {
+      if project.storageKind == "local" {
+        return hubLocalPlaceLine(project, machines: account.machines)
+      }
+      if copyCount == 0 { return "No computer copies yet" }
+      return copyCount == 1 ? "On 1 computer" : "On \(copyCount) computers"
+    }()
+
+    return ADESettingsPage(
+      title: project.shownName,
+      subtitle: project.storageKind == "local" ? copySummary : project.addressLabel
+    ) {
+      ADESettingsSection("Location", symbol: "folder", tint: .teal) {
+        ADESettingsRows {
+          Button {
+            showingLocation = true
+          } label: {
+            ADESettingsRow(
+              title: "Folders & copies",
+              hint: copySummary,
+              symbol: "externaldrive",
+              tint: .teal
+            ) {
+              ADESettingsChevron()
+            }
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(ADEKitRowButtonStyle())
+        }
+      }
+
+      ADESettingsSection(
+        "\(Brand.name) MCP connections",
+        hint: "Choose which accounts agents can use in this project. Each connection’s computer limits still apply.",
+        symbol: "puzzlepiece.extension", tint: .violet
+      ) {
+        if let accessError {
+          ADESettingsNotice(message: accessError, tone: .crit, actionTitle: "Reload", action: {
+            Task { await reload(project) }
+          })
+        }
+        if loading {
+          ADESettingsRows { ADESettingsLoadingRow(title: "Loading connections…") }
+        } else if let snapshot {
+          let groups = McpRegistryStore.serviceGroups(snapshot)
+          if project.mcpAccessRow != nil {
+            projectRule
+          } else {
+            ADESettingsNotice(message: "Sync this folder to your account to choose connections.", tone: .neutral)
+          }
+          if groups.isEmpty {
+            ADESettingsRows {
+              ADESettingsRow("No MCP connections", hint: "Add a connection in Settings › Integrations.")
+            }
+          }
+          ForEach(groups) { group in
+            serviceCard(group, project: project, snapshot: snapshot)
+              .disabled(project.mcpAccessRow == nil || mcpStore.saving)
+          }
+        }
+      }
+    }
+    .refreshable {
+      guard !mcpStore.saving, draft == snapshot?.access || snapshot == nil else { return }
+      await reload(project)
+    }
+    .safeAreaInset(edge: .bottom) {
+      if let snapshot, draft != snapshot.access {
+        HStack {
+          Button("Cancel") {
+            draft = snapshot.access
+            accessError = nil
+          }
+          Spacer()
+          Button(mcpStore.saving ? "Saving…" : "Apply changes") {
+            Task {
+              let change = draft
+              let error = await mcpStore.saveProjectAccess(change, for: project, original: snapshot)
+              guard !Task.isCancelled else { return }
+              accessError = error
+              if error == nil {
+                self.snapshot = McpProjectSnapshot(servers: snapshot.servers, access: change, off: snapshot.off)
+              }
+            }
+          }
+          .buttonStyle(.borderedProminent)
+        }
+        .disabled(mcpStore.saving || loading)
+        .padding()
+        .background(.regularMaterial)
+      }
+    }
+  }
+
+  private func reload(_ project: AccountProject) async {
+    let token = UUID()
+    request = token
+    accessError = nil
+    snapshot = nil
+    loading = true
+    defer { if request == token { loading = false } }
+    do {
+      let fresh = try await mcpStore.projectSettings(for: project)
+      guard !Task.isCancelled, request == token else { return }
+      snapshot = fresh
+      draft = fresh.access
+    } catch {
+      guard !Task.isCancelled, request == token else { return }
+      accessError = (error as? McpRegistryClientError)?.userMessage ?? "Couldn’t read project connections."
+    }
+  }
+
+  private var projectRule: some View {
+    ADESettingsRows {
+      VStack(alignment: .leading, spacing: 10) {
+        Picker("Project access", selection: $draft.mode) {
+          Text("All shared").tag(McpProjectAccessMode.all)
+          Text("Only selected").tag(McpProjectAccessMode.only)
+        }
+        .pickerStyle(.segmented)
+        .disabled(mcpStore.saving)
+        Text(draft.mode == .all
+          ? "New shared connections apply here unless you choose accounts below."
+          : "New shared connections stay off. Connections added specifically for this project still apply.")
+          .font(.footnote)
+          .foregroundStyle(ADEColor.textSecondary)
+      }
+      .padding(ADEKit.inset)
+    }
+  }
+
+  private func serviceCard(
+    _ group: McpServiceGroup, project: AccountProject, snapshot: McpProjectSnapshot
+  ) -> some View {
+    let keys = project.mcpScopeKeys
+    let explicit = draft.selections[group.serviceKey]
+    let ids = explicit ?? group.servers.filter {
+      snapshot.includes($0, keys: keys) && draft.allowsConnection($0, projectKeys: keys)
+    }.map(\.effectiveConnectionId)
+    let missing = ids.contains { id in !snapshot.servers.contains { $0.effectiveConnectionId == id } }
+    let options = machines
+
+    return ADESettingsRows {
+      ADESettingsRow(
+        group.displayName,
+        hint: explicit == nil ? "Following project rule" : ids.isEmpty ? "Off for this project" : "Only selected accounts",
+        symbol: "puzzlepiece.extension", tint: .violet
+      )
+      if missing {
+        ADESettingsRow(
+          "Selected account removed",
+          hint: "No other account takes its place automatically.",
+          symbol: "exclamationmark.triangle.fill", tint: .amber
+        )
+      }
+      ForEach(group.servers) { server in
+        let id = server.effectiveConnectionId
+        let selected = ids.contains(id)
+        let eligible = snapshot.includes(server, keys: keys)
+        let hint = !eligible ? "Excluded in the connection’s settings" : !server.enabled
+          ? "Paused across your account" : server.effectiveWhere.summary(machines: options)
+        Button {
+          let next = selected ? ids.filter { $0 != id } : ids + [id]
+          draft = draft.selectingAccounts(service: group.serviceKey, ids: next)
+        } label: {
+          ADESettingsRow(title: server.accountDisplayLabel, hint: hint) {
+            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+              .font(.system(size: 20))
+              .foregroundStyle(selected ? ADEColor.accent : ADEColor.textMuted)
+          }
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(ADEKitRowButtonStyle())
+        .accessibilityValue(selected ? "Selected" : "Not selected")
+        .disabled(!selected && !eligible)
+      }
+      if explicit != nil {
+        ADESettingsActionRow(title: "Follow project rule") {
+          draft = draft.selectingAccounts(service: group.serviceKey, ids: nil)
+        }
+      }
+    }
   }
 }

@@ -63,6 +63,8 @@ export const ACCOUNT_SCOUTS_LIMIT_REASON = "scouts_limit";
 
 /** Separator for the composite cache key. NUL cannot occur in either half. */
 const KEY_SEPARATOR = "\u0000";
+/** Internal sentinel used to abort `cache.mutate` before persistence on a CAS mismatch. */
+const EXPECTED_VALUE_MISMATCH = new Error("account_settings_expected_value_mismatch");
 
 export type AccountSettingsLogger = AccountCacheLogger;
 
@@ -474,26 +476,39 @@ export function createAccountSettingsStore(args: {
       value: unknown,
       options?: AccountSettingsWriteOptions,
     ): boolean {
-      const changedAt = new Date(now()).toISOString();
-      const written = cache.mutate((current, queue) => {
-        const before = current.rows[cacheKey(scope, key)];
-        const last: LastOnAccount = key === LANE_TEMPLATES_KEY
-          ? {
-              ...lastOnAccount(current, scope, key),
-              times: editedLaneTemplateTimes(value, before, changedAt),
+      const composite = cacheKey(scope, key);
+      let written: boolean;
+      try {
+        written = cache.mutate((current, queue) => {
+          const before = current.rows[composite];
+          if (options?.expectedValue !== undefined) {
+            const previous = before?.deleted ? null : before?.value ?? null;
+            if (JSON.stringify(previous) !== JSON.stringify(options.expectedValue)) {
+              throw EXPECTED_VALUE_MISMATCH;
             }
-          : {};
-        current.rows[cacheKey(scope, key)] = {
-          value,
-          // Provisional until the relay stamps it. Marked with the local clock so
-          // a later pull, whose stamps come from the Worker, always wins a tie.
-          updatedAt: changedAt,
-          changedAt,
-          writerDeviceId: args.getDeviceId?.() ?? null,
-          ...(last.times ? { times: last.times } : {}),
-        };
-        queue({ scope, key, value, deleted: false, changedAt, ...last });
-      }, { expectedAccountUserId: options?.expectedAccountUserId });
+          }
+          const changedAt = new Date(now()).toISOString();
+          const last: LastOnAccount = key === LANE_TEMPLATES_KEY
+            ? {
+                ...lastOnAccount(current, scope, key),
+                times: editedLaneTemplateTimes(value, before, changedAt),
+              }
+            : {};
+          current.rows[composite] = {
+            value,
+            // Provisional until the relay stamps it. Marked with the local clock so
+            // a later pull, whose stamps come from the Worker, always wins a tie.
+            updatedAt: changedAt,
+            changedAt,
+            writerDeviceId: args.getDeviceId?.() ?? null,
+            ...(last.times ? { times: last.times } : {}),
+          };
+          queue({ scope, key, value, deleted: false, changedAt, ...last });
+        }, { expectedAccountUserId: options?.expectedAccountUserId });
+      } catch (error) {
+        if (error === EXPECTED_VALUE_MISMATCH) return false;
+        throw error;
+      }
       if (written) noteLocalChange(scope, key);
       return written;
     },

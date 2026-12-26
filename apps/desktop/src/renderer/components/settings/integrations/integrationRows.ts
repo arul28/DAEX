@@ -16,7 +16,7 @@ import {
   matchMcpCatalogue,
   type McpCatalogueEntry,
 } from "../../../../shared/mcpCatalogue";
-import type { McpRegistryServer } from "../../../../shared/mcpRegistry";
+import { mcpRegistryState, type McpRegistryServer } from "../../../../shared/mcpRegistry";
 import {
   MAC_APP_IDS,
   MAC_APPS_META,
@@ -210,11 +210,11 @@ export type BuildUnifiedRowsArgs = {
   macApps: AllMacAppsState;
   composioBySlug: ReadonlyMap<string, readonly ComposioConnectionRecord[]>;
   remoteCatalog: readonly ComposioCatalogEntry[];
-  needle: string;
+  searching: boolean;
   vendorServersByEntry: ReadonlyMap<string, readonly McpRegistryServer[]>;
   isWeb: boolean;
   servers: readonly McpRegistryServer[];
-  registry: Pick<McpRegistryApi, "phase" | "check" | "off" | "connections" | "checking">;
+  registry: Pick<McpRegistryApi, "phase" | "check" | "off" | "connections" | "checking" | "context">;
   scopes: IntegrationScopesState;
 };
 
@@ -231,7 +231,8 @@ function registryRowStatus(
     .map((server) => ({ server, status: mcpServerStatus(server, registry) }))
     .sort((a, b) => MCP_STATUS_RANK[a.status.kind] - MCP_STATUS_RANK[b.status.kind]);
   const worst = statuses[0]!.status;
-  const signIn = statuses.find((entry) => mcpStatusWantsSignIn(entry.status))?.server;
+  // When several accounts are available, the account page names each one.
+  const signIn = statuses.length === 1 && mcpStatusWantsSignIn(worst) ? statuses[0]!.server : undefined;
   const many = enabled.length > 1 ? `${enabled.length} accounts` : null;
   switch (worst.kind) {
     case "connected":
@@ -252,7 +253,7 @@ export function buildUnifiedIntegrationRows({
   macApps,
   composioBySlug,
   remoteCatalog,
-  needle,
+  searching,
   vendorServersByEntry,
   isWeb,
   servers,
@@ -328,7 +329,7 @@ export function buildUnifiedIntegrationRows({
         description = `${singleHost.name} needs an update`;
       } else if (!anyReadyHost && allOffline && singleHost) {
         description = `${singleHost.name} is offline`;
-      } else if (singleHost && !singleHost.isThisMachine && needle) {
+      } else if (singleHost && !singleHost.isThisMachine && searching) {
         description = `Set up on ${singleHost.name}`;
       } else if (hostCount > 1) {
         description = `Set up on ${hostCount} Macs`;
@@ -438,9 +439,22 @@ export function buildUnifiedIntegrationRows({
   for (const item of remoteCatalog) {
     if (curatedSlugs.has(item.slug)) continue;
     const list = composioBySlug.get(item.slug) ?? [];
-    if (!needle && list.length === 0) continue;
+    if (!searching && list.length === 0) continue;
     rows.push(buildComposioRow(item.slug, item.name, item.description || `Connect your ${item.name} account.`, "productivity", false));
   }
+
+  // Use the same selection as chat launch, before ranking account health.
+  const activeMcp = (server: McpRegistryServer) => mcpRegistryState(server, registry.off, {
+    machineKey: registry.context.machineKey ?? scopes.thisMachineKey,
+    isCloud: registry.context.isCloud,
+    keptSeparate: scopes.thisComputerKeptSeparate,
+    projectKeys: registry.context.projectKeys ?? scopes.currentProjectKeys,
+    projectAccess: registry.context.projectAccess,
+  }) === "on";
+  const mcpStatus = (all: readonly McpRegistryServer[], here: readonly McpRegistryServer[]): ReturnType<typeof registryRowStatus> =>
+    here.length || !all.length || isWeb
+      ? registryRowStatus(isWeb ? all.filter((s) => s.enabled) : here, registry, isWeb)
+      : { statusKind: "on", statusLabel: all.some((s) => s.enabled) ? "Off here" : "Turned off" };
 
   // 4. Direct vendor connections (Sentry, Supabase, Stripe, Notion, Trello, …)
   for (const entry of MCP_CATALOGUE) {
@@ -448,8 +462,8 @@ export function buildUnifiedIntegrationRows({
     const list = vendorServersByEntry.get(entry.id) ?? [];
     if (isWeb && list.length === 0) continue;
 
-    const enabledList = list.filter((s) => s.enabled);
-    const { statusKind, statusLabel, signIn } = registryRowStatus(enabledList, registry, isWeb);
+    const enabledList = list.filter(activeMcp);
+    const { statusKind, statusLabel, signIn } = mcpStatus(list, enabledList);
 
     const scopeSubtitle = enabledList.length > 0
       ? summarizeAccountsSubtitle(
@@ -462,21 +476,15 @@ export function buildUnifiedIntegrationRows({
         )
       : null;
 
-    const activeHere = enabledList.some((s) =>
-      !registry.off.machine.includes(s.name)
-      && !registry.off.project.includes(s.name)
-      && isScopeActiveHere(
-        normalizeWhereScope(s.where ?? DEFAULT_WHERE_SCOPE),
-        normalizeProjectsScope(s.projects ?? DEFAULT_PROJECTS_SCOPE),
-        scopes,
-      ),
-    );
+    const activeHere = enabledList.length > 0;
+    const hereName = list.length > 1 && enabledList.length === 1
+      ? `Here · ${enabledList[0]!.label || enabledList[0]!.name}` : null;
 
     rows.push({
       key: `vendor:${entry.id}`,
       kind: "vendor",
       name: entry.name,
-      description: scopeSubtitle ?? (isWeb && enabledList.length > 0 ? "Managed on your computers" : entry.description),
+      description: hereName ?? scopeSubtitle ?? (isWeb && enabledList.length > 0 ? "Managed on your computers" : entry.description),
       category: mapMcpCategory(entry.category),
       popular: POPULAR_VENDOR_IDS.has(entry.id),
       statusKind,
@@ -492,10 +500,12 @@ export function buildUnifiedIntegrationRows({
 
   // 5. Custom user-added servers not in the catalogue
   for (const server of servers) {
-    if (matchMcpCatalogue(server)) continue;
+    const catalogue = matchMcpCatalogue(server);
+    if (catalogue && !catalogue.native) continue;
     const where = normalizeWhereScope(server.where ?? DEFAULT_WHERE_SCOPE);
     const projects = normalizeProjectsScope(server.projects ?? DEFAULT_PROJECTS_SCOPE);
-    const { statusKind, statusLabel, signIn } = registryRowStatus(server.enabled ? [server] : [], registry, isWeb);
+    const activeHere = activeMcp(server);
+    const { statusKind, statusLabel, signIn } = mcpStatus([server], activeHere ? [server] : []);
     const scopeSubtitle = server.enabled
       ? summarizeAccountsSubtitle([{ label: server.label || server.name, where, projects }], scopes)
       : null;
@@ -509,13 +519,10 @@ export function buildUnifiedIntegrationRows({
       statusKind,
       statusLabel,
       signIn,
-      activeHere: server.enabled
-        && !registry.off.machine.includes(server.name)
-        && !registry.off.project.includes(server.name)
-        && isScopeActiveHere(where, projects, scopes),
+      activeHere,
       testId: `integrations-connected-mcp-${server.name}`,
       icon: { kind: "vendor", server },
-      target: isWeb ? null : { page: `custom-${server.name}` },
+      target: { page: `custom-${server.name}` },
     });
   }
 

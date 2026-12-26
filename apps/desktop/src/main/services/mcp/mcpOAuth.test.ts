@@ -390,24 +390,30 @@ describe("MCP registry OAuth service", () => {
       commandExists: () => true,
       openUrl: async (url) => { await completeBrowserRedirect(url); },
     });
-    const docs = serverConfig("Docs", fake.mcpUrl);
+    const docs = serverConfig("Docs", fake.mcpUrl, { connectionId: "original" });
     const signedIn = await service.signIn(docs);
-    const key = mcpOAuthVaultKey("Docs");
+    const key = mcpOAuthVaultKey(docs);
     const check = await service.check([docs]);
     expect(signedIn.ok).toBe(true);
     expect(vault.values.has(key)).toBe(true);
     expect(check.ok && check.value.signIns).toMatchObject([{ server: "Docs", state: "valid" }]);
     expect(JSON.stringify(check)).not.toContain("access-secret");
+    const replacement = { ...docs, connectionId: "new-account" };
+    // A mismatched sign-in is rejected even if it arrives under the newer key.
+    vault.values.set(mcpOAuthVaultKey(replacement), vault.values.get(key)!);
+    const reused = await service.check([replacement]);
+    expect(reused.ok && reused.value.signIns).toMatchObject([{ server: "Docs", state: "needed" }]);
     const unsigned = await service.check([serverConfig("Unsigned", fake.mcpUrl)]);
     expect(unsigned.ok && unsigned.value.signIns).toMatchObject([{ server: "Unsigned", state: "needed" }]);
     const headerAuth = await service.check([serverConfig("HeaderAuth", fake.mcpUrl, { headerNames: ["Authorization"] })]);
     expect(headerAuth.ok && headerAuth.value.signIns).toEqual([]);
     expect((await service.pruneSecrets("Docs", docs)).ok).toBe(true);
     expect(vault.values.has(key)).toBe(true);
-    expect((await service.pruneSecrets("Docs", null)).ok).toBe(true);
+    expect((await service.pruneSecrets("Docs", null, docs.connectionId)).ok).toBe(true);
     expect(vault.values.has(key)).toBe(false);
+    expect(vault.values.has(mcpOAuthVaultKey(replacement))).toBe(true);
     await service.signIn(docs);
-    expect((await service.signOut("Docs")).ok).toBe(true);
+    expect((await service.signOut("Docs", docs.connectionId)).ok).toBe(true);
     expect(vault.values.has(key)).toBe(false);
     service.dispose();
   });
@@ -617,7 +623,7 @@ describe("MCP sign-in renewal across machines", () => {
     expect(server.state).toEqual({ exchanges: 1, revoked: false });
   });
 
-  it("picks the active, signed-in account when multiple accounts share the same vendor URL", async () => {
+  it("requires an exact account when several sign-ins share a URL", async () => {
     const fs = await import("node:fs");
     const os = await import("node:os");
     const path = await import("node:path");
@@ -683,7 +689,12 @@ describe("MCP sign-in renewal across machines", () => {
       fetch: (() => { throw new Error("no network"); }) as unknown as typeof fetch,
     });
 
-    const lookup = await resolve(URL_);
+    expect(await resolve(URL_)).toEqual({ registryConfigured: true, unmatched: true });
+    expect(await resolve(URL_, { serverName: "removed", projectRoot: alphaDir }))
+      .toEqual({ registryConfigured: true, unmatched: true });
+    expect(await resolve(URL_, { serverName: "sentry-personal", isPersonalChat: true }))
+      .toEqual({ registryConfigured: true, serverName: "sentry-personal", off: true });
+    const lookup = await resolve(URL_, { serverName: "sentry-personal", projectRoot: betaDir });
     expect(lookup).toMatchObject({ registryConfigured: true, accessToken: "at-personal" });
     expect(lookup.off).toBeUndefined();
 
@@ -694,5 +705,32 @@ describe("MCP sign-in renewal across machines", () => {
 
     const betaLookup = await resolve(URL_, { serverName: "sentry-alpha", projectRoot: betaDir });
     expect(betaLookup).toEqual({ registryConfigured: true, serverName: "sentry-alpha", off: true });
+
+    // A provider can issue a challenge well after launch. Reusing the tool
+    // name and endpoint must not redirect that running chat to a new account.
+    const { resolveMcpRegistryForLaunch } = await import("../chat/mcpRegistryLaunch");
+    const { mcpLaunchRecord } = await import("./mcpLaunchRecord");
+    const launch = resolveMcpRegistryForLaunch({
+      adeHome: home, projectRoot: alphaDir, provider: "copilot",
+      readSecret: (key) => key === mcpOAuthVaultKey("sentry-alpha") ? alphaToken : null,
+    });
+    const record = mcpLaunchRecord(1, launch.servers ?? {}, ["sentry-alpha"], { bindings: launch.bindings });
+    const binding = record.targets.get("sentry-alpha")?.binding;
+    expect(binding).toBeDefined();
+    const challenge = { serverName: "sentry-alpha", projectRoot: alphaDir, expected: binding };
+    expect((await resolve(URL_, challenge)).accessToken).toBe("at-alpha");
+
+    const replacement = { ...servers[2]!, connectionId: "new-alpha" };
+    const replace = () => fs.writeFileSync(path.join(home, "account-settings.json"),
+      JSON.stringify({ settings: { "all\u0000mcp.servers": { value: [replacement] } } }));
+    const read = vi.fn(() => {
+      replace();
+      return alphaToken;
+    });
+    const duringSync = mod.createMcpRegistryAuthTokenResolver({ adeHome: home, readSecret: read, writeSecret: () => true });
+    expect(await duringSync(URL_, challenge)).toEqual({ registryConfigured: true, unmatched: true });
+    read.mockClear();
+    expect(await duringSync(URL_, challenge)).toEqual({ registryConfigured: true, unmatched: true });
+    expect(read).not.toHaveBeenCalled();
   });
 });

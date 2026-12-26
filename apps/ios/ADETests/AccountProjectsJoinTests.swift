@@ -8,6 +8,52 @@ import XCTest
 /// hides a project that a machine still shows.
 final class AccountProjectsJoinTests: XCTestCase {
 
+  #if DEBUG
+  @MainActor
+  func testMcpProjectAccountSurvivesStaleEditsAndRemovalWithoutSubstitution() async throws {
+    let storeProject = project("a", name: "storefront")
+    let other = project("b", name: "marketing")
+    let work = try XCTUnwrap(McpRegistryServerItem(json: [
+      "name": "sentry", "url": "https://mcp.sentry.dev/mcp", "transport": "http",
+      "connectionId": "id-work", "enabled": true,
+    ]))
+    let personal = try XCTUnwrap(McpRegistryServerItem(json: [
+      "name": "sentry-personal", "url": "https://mcp.sentry.dev/mcp", "transport": "http",
+      "connectionId": "id-personal", "enabled": true, "headerNames": ["Authorization"],
+      "projects": ["mode": "only", "projects": [storeProject.repoKey]],
+    ]))
+    let client = PreviewMcpRegistryClient(servers: [work], vaultKeys: [])
+    let store = McpRegistryStore(client: client)
+    let before = try await store.projectSettings(for: storeProject)
+    let error = await store.saveServer(
+      personal, secrets: [McpSecretDraft(field: .header, name: "Authorization", value: "personal-example")],
+      editing: nil, replacingIn: storeProject, confirmedAccounts: [work.effectiveConnectionId]
+    )
+    XCTAssertNil(error)
+    XCTAssertTrue(store.hasSavedAuthHeader(for: personal))
+    let keys = try await client.listSecretVaultKeys(fence: client.currentAccountFence())
+    XCTAssertEqual(keys, ["mcp/_id-personal/header/Authorization"])
+    let conflict = await store.saveProjectAccess(.defaultAccess, for: storeProject, original: before)
+    XCTAssertNotNil(conflict)
+
+    let saved = try await store.projectSettings(for: storeProject)
+    XCTAssertTrue(saved.access.allowsConnection(personal, projectKeys: storeProject.mcpScopeKeys))
+    XCTAssertFalse(saved.access.allowsConnection(work, projectKeys: storeProject.mcpScopeKeys))
+    let unaffected = try await store.projectSettings(for: other)
+    XCTAssertTrue(unaffected.access.allowsConnection(work, projectKeys: other.mcpScopeKeys))
+    XCTAssertFalse(unaffected.access.allowsConnection(personal, projectKeys: other.mcpScopeKeys))
+
+    // Another computer removes and recreates the account with its old tool name.
+    var replacement = personal
+    replacement.connectionId = "id-replacement"
+    XCTAssertFalse(store.hasSavedAuthHeader(for: replacement))
+    try await client.writeServers([work, replacement], pin: nil, fence: client.currentAccountFence())
+    let after = try await store.projectSettings(for: storeProject)
+    XCTAssertFalse(after.access.allowsConnection(work, projectKeys: storeProject.mcpScopeKeys))
+    XCTAssertFalse(after.access.allowsConnection(replacement, projectKeys: storeProject.mcpScopeKeys))
+  }
+  #endif
+
   // MARK: - List answers
 
   func testListAnswersReplaceOnResetAndMergeDeltas() {

@@ -1,4 +1,5 @@
 import type { McpRegistryServer, McpRegistryTransport, McpSecretField } from "../mcpRegistry";
+import type { McpProjectAccess } from "../mcpProjectAccess";
 import type { AccountStoreResult } from "./accountStore";
 
 /**
@@ -18,10 +19,13 @@ export type McpRegistryContext = {
   machineKey?: string | null;
   /** True when this process runs inside a DAEX Cloud computer (`isAdeCloudComputer()`). */
   isCloud?: boolean;
+  keptSeparate?: boolean;
   /** The `repo:<remote>` scope of this project's off list, or null when it has no usable remote. */
   repoScope: string | null;
   /** Every canonical repository key (current origin + rename aliases) for this project. */
   projectKeys?: string[];
+  /** Account selections for this project, independent of credentials. */
+  projectAccess?: McpProjectAccess;
   /**
    * The registry as this computer last saved it, read straight off its settings
    * cache: the same copy a chat launch reads. For showing the list when the
@@ -103,7 +107,7 @@ export type McpFoundServer = {
   url?: string;
   envNames: string[];
   headerNames: string[];
-  /** Every provider that has a server under this name, first one is the definition shown. */
+  /** Source of this definition. Older clients may coalesce matching names. */
   providers: McpConfigProvider[];
 };
 
@@ -113,7 +117,7 @@ export type McpRegistryScan = {
   skipped: string[];
 };
 
-export type McpRegistrySecretRef = { server: string; field: McpSecretField; name: string };
+export type McpRegistrySecretRef = { server: string; connectionId?: string; field: McpSecretField; name: string };
 
 export type McpRegistryResult<T> = AccountStoreResult<T>;
 

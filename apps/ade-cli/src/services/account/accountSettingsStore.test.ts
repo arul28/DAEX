@@ -65,6 +65,18 @@ describe("account settings store", () => {
       ...override,
     });
 
+  it("refuses a stale registry or project selection without overwriting a newer edit", () => {
+    const store = makeStore();
+    const scope = "repo:github.com/acme/project";
+    const original = { version: 1, mode: "all", selections: {} };
+    const pinned = { ...original, selections: { "vendor.sentry": ["work"] } };
+    expect(store.set(scope, "mcp.access", original, { expectedValue: null })).toBe(true);
+    expect(store.set(scope, "mcp.access", pinned, { expectedValue: { ...original } })).toBe(true);
+    expect(store.set(scope, "mcp.access", original, { expectedValue: null })).toBe(false);
+    expect(store.set(scope, "mcp.access", original, { expectedValue: original })).toBe(false);
+    expect(store.get(scope, "mcp.access")).toEqual(pinned);
+  });
+
   it("drops a new scout the account's cap refused, with its row here, and parks any other refusal", async () => {
     const store = makeStore();
     const scout = "bots.bot.bot_aaaaaaaaaaaaaaaaaaaaaaaaaa";
