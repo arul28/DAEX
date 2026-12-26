@@ -549,3 +549,17 @@ export function canonicalSteerRows(
   }
   return plan;
 }
+
+/**
+ * The replies a transcript took back (`transcript_retraction`: a Claude message
+ * another supersedes, a refusal fallback, a reply Copilot starts again). A
+ * reader of the text skips them; the retraction can come after the text.
+ */
+export function retractedMessageIds(envelopes: readonly AgentChatEventEnvelope[]): ReadonlySet<string> {
+  const ids = new Set<string>();
+  for (const envelope of envelopes) {
+    if (envelope?.event?.type !== "transcript_retraction") continue;
+    for (const id of envelope.event.messageIds ?? []) if (typeof id === "string" && id.trim()) ids.add(id.trim());
+  }
+  return ids;
+}

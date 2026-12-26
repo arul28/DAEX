@@ -34,7 +34,11 @@ model server, unless a line says otherwise.
 - **The store migrates one way** on first start. A chat 2.5.1 wrote opened and
   continued on 2.6.7, and 2.5.1 then opened and continued the migrated store.
 - **Shell commands run non-interactive** (`GIT_TERMINAL_PROMPT=0`, `PAGER=cat`,
-  `NO_COLOR=1` and more), over any value DAEX sets.
+  `NO_COLOR=1` and more), over any value DAEX sets. A foreground command moves
+  to the background after 10 minutes (source); DAEX's tracker follows it.
+- **Smaller context windows** (release notes): Claude models stop at 432,000
+  tokens and OpenAI models at their first higher price step, so the context
+  meter shows less and compaction comes earlier. DAEX keeps these caps.
 
 ## 2.4.2 to 2.4.3 (2026-11-29)
 

@@ -7576,6 +7576,8 @@ type ManagedChatSession = {
     turnId?: string;
     /** The latest assistant message joined into this entry. */
     messageId?: string;
+    /** Its assistant messages apart, in memory only, so a `transcript_retraction` can take one back. */
+    parts?: Array<{ messageId?: string; text: string }>;
   }>;
   /**
    * Steers whose row this process showed as `accepted` and that no one has
@@ -8081,7 +8083,8 @@ type SessionTurnCollector = {
   unattended?: boolean;
   resolve: (value: AgentChatBackgroundTurnResult) => void;
   reject: (error: Error) => void;
-  outputText: string;
+  /** The reply so far, by message, so a `transcript_retraction` can take one back. */
+  output: Array<{ messageId?: string; text: string }>;
   turnId: string | null;
   turnStarted: boolean;
   usage?: {
@@ -23799,7 +23802,19 @@ export function createAgentChatService(args: {
     requestCtoProviderThreadRefresh(managed, "compaction");
   };
 
+  const retractRecentReply = (managed: ManagedChatSession, messageIds: readonly string[]): void => {
+    for (const entry of managed.recentConversationEntries) {
+      const kept = entry.parts?.filter((part) => !part.messageId || !messageIds.includes(part.messageId));
+      if (!kept || kept.length === entry.parts?.length) continue;
+      entry.parts = kept;
+      entry.text = kept.reduce((text, part) => (text ? `${text.trimEnd()}\n\n${part.text}` : part.text), "");
+      entry.messageId = kept.at(-1)?.messageId;
+    }
+    managed.recentConversationEntries = managed.recentConversationEntries.filter((entry) => !entry.parts || entry.parts.length > 0);
+  };
+
   const appendRecentConversationEntry = (managed: ManagedChatSession, event: AgentChatEvent): void => {
+    if (event.type === "transcript_retraction") return retractRecentReply(managed, event.messageIds);
     if (event.type !== "user_message" && event.type !== "text") return;
     if (isCtoReviewMessage(event)) return;
     // A steer is one entry, on the row where the model read it: not its
@@ -23810,6 +23825,14 @@ export function createAgentChatService(args: {
     const turnId = "turnId" in event ? event.turnId : undefined;
     const lastEntry = managed.recentConversationEntries[managed.recentConversationEntries.length - 1];
     if (event.type === "text" && lastEntry?.role === "assistant" && lastEntry.turnId === turnId) {
+      const parts = (lastEntry.parts ??= [{ messageId: lastEntry.messageId, text: lastEntry.text }]);
+      const part = parts.at(-1)!;
+      if (event.messageId && part.messageId && event.messageId !== part.messageId) {
+        parts.push({ messageId: event.messageId, text: event.text });
+      } else {
+        part.text += event.text;
+        part.messageId ??= event.messageId;
+      }
       lastEntry.text = joinAssistantChunk(lastEntry, event);
       if (event.messageId) lastEntry.messageId = event.messageId;
       return;
@@ -23827,6 +23850,7 @@ export function createAgentChatService(args: {
       ...(displayText ? { displayText } : {}),
       turnId,
       ...(messageId ? { messageId } : {}),
+      ...(event.type === "text" ? { parts: [{ messageId, text }] } : {}),
     });
     if (managed.recentConversationEntries.length > MAX_RECENT_CONVERSATION_ENTRIES) {
       managed.recentConversationEntries.splice(
@@ -34396,7 +34420,13 @@ export function createAgentChatService(args: {
     if (liveEvent.type !== "done") noteSessionTurnActivity(managed.session.id, collector, liveEvent);
 
     if (liveEvent.type === "text") {
-      collector.outputText += liveEvent.text;
+      collector.output.push({ messageId: liveEvent.messageId, text: liveEvent.text });
+      return;
+    }
+
+    if (liveEvent.type === "transcript_retraction") {
+      const { messageIds } = liveEvent;
+      collector.output = collector.output.filter((part) => !part.messageId || !messageIds.includes(part.messageId));
       return;
     }
 
@@ -34423,7 +34453,7 @@ export function createAgentChatService(args: {
       outputText: withBackgroundWorkNote(
         collector,
         managed.runtime,
-        collector.outputText.trim() || managed.preview?.trim() || "",
+        collector.output.map((part) => part.text).join("").trim() || managed.preview?.trim() || "",
       ),
       // The turn's own verdict, not a guess made from its text. On a failed
       // turn `outputText` above falls through to the session preview, which is
@@ -112791,7 +112821,7 @@ export function createAgentChatService(args: {
         ...(metadata?.automationRun && !metadata.automationRun.attended ? { unattended: true } : {}),
         resolve,
         reject,
-        outputText: "",
+        output: [],
         turnId: null,
         turnStarted: false,
         lastError: null,

@@ -952,8 +952,13 @@ describe("copilot chat runtime", () => {
       ...retried.map((text) => delta("m-2", text)),
       ...(retried.length ? [{ type: "assistant.message", data: { messageId: "m-2", content: retried.join("") } }] : []),
     ];
-    const { events } = await openCopilotChat("ask");
+    const { events, harness, session } = await openCopilotChat("ask");
     expect(collapseChatTranscriptEvents(events).flatMap(({ event }) => (event.type === "text" ? [event.text] : []))).toEqual(shown);
+    // So do an agent that reads the chat, and the report a parent chat gets.
+    const replies = (entries: ReadonlyArray<{ role: string; text: string }> | undefined) =>
+      entries?.filter((entry) => entry.role === "assistant").map((entry) => entry.text);
+    expect(replies((await harness.service.getChatTranscript({ sessionId: session.id })).entries)).toEqual(shown);
+    expect(replies(readPersistedChatState(session.id).recentConversationEntries)).toEqual(shown);
   });
 
   // Which Copilot failures reach Sentry as issues, and what they carry. The

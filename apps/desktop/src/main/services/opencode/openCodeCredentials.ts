@@ -295,6 +295,13 @@ export function deleteOpenCodeCredentialRow(dbPath: string, id: string): void {
   writeCredentialRow(dbPath, "DELETE FROM credential WHERE id = ?", id);
 }
 
+const DETACHED_METHOD_ID = "daex-removed";
+
+/** A row `removeOpenCodeCredentialHere` detached and then did not get to delete. */
+export function isDetachedOpenCodeCredential(value: Record<string, unknown>): boolean {
+  return value.methodID === DETACHED_METHOD_ID;
+}
+
 /**
  * Remove one login from this computer's store and end it nowhere else.
  *
@@ -313,7 +320,7 @@ export async function removeOpenCodeCredentialHere(
 ): Promise<void> {
   const detached = writeCredentialRow(dbPath, `
     UPDATE credential
-       SET value = json_set(value, '$.methodID', 'daex-removed', '$.refresh', '')
+       SET value = json_set(value, '$.methodID', '${DETACHED_METHOD_ID}', '$.refresh', '')
      WHERE id = ? AND integration_id = '${CARRY_INTEGRATION}' AND json_extract(value, '$.type') = 'oauth'
   `, id);
   try {
