@@ -592,8 +592,7 @@ describe("DAEX Leads runtime contracts", () => {
       laneId: "lane-1",
       provider: "claude",
       model: "sonnet",
-      lead: config,
-      runtimeActor: { kind: "agent", chatSessionId: "caller-chat" },
+      lead: config, runtimeActor: { kind: "agent", chatSessionId: "caller-chat" },
     });
     expect(sessionService.get(created.id)?.lead).toMatchObject(plain);
     expect(sessionService.get(created.id)?.lead?.avatar.generating).toBeUndefined();
@@ -602,8 +601,7 @@ describe("DAEX Leads runtime contracts", () => {
       laneId: "lane-1",
       provider: "claude",
       model: "sonnet",
-      lead: config,
-      runtimeActor: { kind: "cto" },
+      lead: config, runtimeActor: { kind: "cto" },
     });
     expect(sessionService.get(ctoCreated.id)?.lead).toMatchObject(plain);
 
