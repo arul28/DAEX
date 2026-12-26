@@ -5925,6 +5925,10 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
         pr.headSha = "next-head";
         await edit(inline, inline.body, 3);
         await edit(inline, "Updated finding", 4);
+        // A fresh edit first seen on another commit can repeat the same verdict.
+        pr.headSha = "third-head";
+        await edit(comment, comment.body, 5);
+        await edit(comment, comment.body, 5);
       } finally {
         watcher.dispose();
         expect(onPresence).toHaveBeenLastCalledWith(false);

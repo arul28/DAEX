@@ -144,6 +144,8 @@ export type PrWatchState = {
   inlineDigests?: Record<string, string>;
   /** Last seen bot summaries on this head. Missing on older watches. */
   botSummaryDigests?: Record<string, string>;
+  /** Includes timestamp-only edits already seen before a push. */
+  botSummaryUpdatedAt?: Record<string, string>;
   /**
    * A review bot has spoken since the current head was pushed. Kept apart from
    * `held`, because a finding resolved before its wake leaves `held`.
