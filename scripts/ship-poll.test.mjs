@@ -50,7 +50,7 @@ const CODERABBIT_REVIEW_BODY = [
 ].join("\n");
 
 const PUSHED_AT = "2026-10-05T17:30:00Z";
-const CI_PASS = { name: "ci-pass", state: "SUCCESS", bucket: "pass" };
+const CI_PASS = { name: "ci-pass", state: "SUCCESS", bucket: "pass", app: "github-actions" };
 const CI_PASS_FAILED = { name: "ci-pass", state: "FAILURE", bucket: "fail" };
 
 function poll(overrides = {}) {
@@ -163,6 +163,16 @@ test("routes the loop from every surface, never from CI alone", () => {
       "fix",
     ],
     ["a new head with no CI run or check yet is never merge-ready", { checks: [], workflowRuns: [] }, "wait"],
+    ["a skipped gate never proves success", { checks: [{ name: "ci-pass", state: "SKIPPED" }] }, "wait"],
+    ["a status with the same name cannot stand in for the job", {
+      checks: normalizeRestChecks([], [{context: "ci-pass", state: "success"}]),
+    }, "wait"],
+    ["an old suite cannot establish a new run's gate", {
+      checks: [{ ...CI_PASS, suiteId: 100 }], workflowRuns: [{ name: "CI", suiteId: 101, status: "completed", conclusion: "success" }],
+    }, "wait"],
+    ["a completed workflow without its gate is insufficient", {
+      checks: [], workflowRuns: [{ name: "CI", status: "completed", conclusion: "success" }],
+    }, "wait"],
     [
       "checks other than CI's (a bot, a docs deploy) are not evidence that CI ran",
       {
@@ -239,6 +249,33 @@ test("routes the loop from every surface, never from CI alone", () => {
   // The dispatch command is one shell word whatever the branch is called.
   const stacked = cases.find(([label]) => label.startsWith("a stacked PR"))[1];
   assert.equal(poll(stacked).ciDispatch, "gh workflow run ci.yml --ref 'fix(ci)-it'\\''s'");
+});
+
+test("Greptile start notices wait, and only a verified optional review can supersede a lagging check", () => {
+  const user = { login: "greptile-apps[bot]" };
+  const start = { user, created_at: "2026-10-05T17:31:00Z", body: "Greptile is reviewing this PR" };
+  const review = { user, commit_id: "abc1234567", submitted_at: "2026-10-05T17:35:00Z", body: "Confidence Score: 5/5", state: "COMMENTED" };
+  assert.equal(poll({ issueComments: [start] }).next, "wait");
+  assert.equal(poll({ issueComments: [start], state: { lastPushAt: "2026-10-05T17:31:00.001Z" } }).next, "wait");
+  assert.equal(poll({ requiredChecks: [CI_PASS, { name: "Greptile Review", bucket: "fail" }] }).next, "wait");
+  assert.equal(poll({ issueComments: [start], reviews: [review] }).next, "merge");
+  assert.equal(poll({ issueComments: [start], reviews: [{ ...review, body: start.body }] }).next, "wait");
+  assert.equal(poll({ issueComments: [start, { ...start, body: "Review limit reached", created_at: review.submitted_at }] }).next, "merge");
+  assert.equal(poll({ checks: [CI_PASS, { name: "Greptile Review", state: "FAILURE", bucket: "fail" }] }).next, "wait");
+  const [check] = normalizeRestChecks([{ app: { slug: "greptile-apps" }, name: "Greptile Review", started_at: start.created_at, status: "in_progress" }]);
+  const data = { checks: [CI_PASS, check], reviews: [review], requiredChecks: [CI_PASS] };
+  assert.equal(poll(data).next, "merge");
+  assert.equal(poll({ ...data, requiredChecks: null }).next, "wait");
+  assert.equal(poll({ ...data, requiredChecks: [CI_PASS, check] }).next, "wait");
+  assert.equal(poll({ ...data, threads: [thread(81)] }).next, "fix");
+  assert.equal(poll({ ...data, checks: [CI_PASS_FAILED, check] }).next, "fix");
+  assert.equal(poll({ ...data, reviews: [{ ...review, commit_id: "older" }] }).next, "wait");
+  assert.equal(poll({ ...data, checks: [CI_PASS, { ...check, startedAt: "2026-10-05T17:40:00Z" }] }).next, "wait");
+  const sha = "a".repeat(40);
+  const pr = { state: "OPEN", headRefOid: sha, baseRefName: "main",
+    body: `<!-- greptile_comment --><!-- greptile_confidence_score:5 -->Last reviewed commit: [subject](https://github.com/o/r/commit/${sha})<!-- /greptile_comment -->` };
+  assert.equal(poll({ ...data, pr, reviews: [] }).next, "wait");
+  assert.equal(poll({ ...data, pr, reviews: [{ ...review, body: "", commit_id: sha }] }).next, "merge");
 });
 
 test("a cancelled or timed-out job is reported apart from failures, with one rerun command per run", () => {

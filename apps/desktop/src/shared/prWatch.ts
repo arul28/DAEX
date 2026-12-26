@@ -241,6 +241,22 @@ export function isAgentReviewer(remark: PrWatchRemark): boolean {
   return classifyPrAuthor(remark.author, remark.authorIsBot).role === "agent-reviewer";
 }
 
+// Only suppress standalone status comments. A review, inline finding or
+// walkthrough alongside a limit notice still deserves the agent's attention.
+function isReviewStatusOnly(remark: PrWatchRemark): boolean {
+  if (remark.kind !== "comment" || !isAgentReviewer(remark)) return false;
+  const body = remark.body?.trim() ?? "";
+  if (/^(?:review in progress|review limit reached|(?:greptile|coderabbit|devin|bugbot) is reviewing(?: (?:this (?:pr|pull request)|your changes))?)[.!… ]*$/i.test(body)) return true;
+  if (classifyPrAuthor(remark.author, remark.authorIsBot).kind !== "coderabbit"
+    || !body.includes("<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->")) return false;
+  return !body
+    .replace(/<!-- This is an auto-generated comment: rate limited by coderabbit\.ai -->[\s\S]*?<!-- end of auto-generated comment: rate limited by coderabbit\.ai -->/, "")
+    .replace(/<!-- autopilot:start -->[\s\S]*?<!-- autopilot:end -->/, "")
+    .replace(/<!-- tips_start -->[\s\S]*?<!-- tips_end -->/, "")
+    .replace(/<!-- (?:coderabbit-ai-generated:v1|This is an auto-generated comment: summarize by coderabbit\.ai) -->/g, "")
+    .trim();
+}
+
 /** The instant a remark last said something: a review bot's edit when it has one. */
 function remarkAt(remark: PrWatchRemark): string | null {
   if (!remark.editedAt || !isAgentReviewer(remark)) return remark.createdAt;
@@ -298,7 +314,7 @@ type PrWatchCurrent = {
 
 /** Whether a remark still asks for something, as far as this pass knows. */
 function isOpenRemark(remark: PrWatchRemark): boolean {
-  if (remark.isResolved) return false;
+  if (remark.isResolved || isReviewStatusOnly(remark)) return false;
   // A push also moves the code under a person's unanswered comment, and that
   // person still waits for an answer. A bot reviews the new code by itself.
   if (remark.kind !== "review_comment" || !isAgentReviewer(remark)) return true;
@@ -453,7 +469,9 @@ function readFreshRemarks(
   const latest = Math.max(through, ...fresh.map((remark) => timeMs(remarkAt(remark))));
   const atLatest = fresh.filter((remark) => timeMs(remarkAt(remark)) === latest);
   return {
-    fresh,
+    // Advance the cursor even for a notice. A later edit with findings
+    // will still be fresh, and a start notice cannot satisfy ship's grace.
+    fresh: fresh.filter((remark) => !isReviewStatusOnly(remark)),
     remarksThrough: (latest !== through && atLatest[0] ? remarkAt(atLatest[0]) : null) ?? previous.remarksThrough,
     remarkIds: latest === through
       ? [...previous.remarkIds, ...atLatest.map((remark) => remark.id)]

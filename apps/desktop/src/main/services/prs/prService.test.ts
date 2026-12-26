@@ -5910,21 +5910,21 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
           stoppedAt: null, state: { headSha: "head-77", remarkIds: ["issue:bot", "review:bot"] },
         });
         expect(messageSession).toHaveBeenCalledTimes(1);
-        comment.updatedAt = new Date(Date.parse(posted) + 1000).toISOString();
-        await watcher.evaluate({ force: true });
-        expect(messageSession).toHaveBeenCalledTimes(1);
-        comment.body = "New issue with the cache";
-        comment.updatedAt = new Date(Date.parse(posted) + 2000).toISOString();
-        await watcher.evaluate({ force: true });
-        expect(messageSession).toHaveBeenCalledTimes(2);
+        const limit = "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\n> ## Review limit reached\n<!-- end of auto-generated comment: rate limited by coderabbit.ai -->";
+        let edited = Date.parse(posted);
+        async function edit(item: typeof comment | typeof inline, body: string, expected: number) {
+          item.body = body;
+          item.updatedAt = new Date(edited += 1000).toISOString();
+          await watcher.evaluate({ force: true });
+          expect(messageSession).toHaveBeenCalledTimes(expected);
+        }
+        await edit(comment, comment.body, 1);
+        await edit(comment, "CodeRabbit is reviewing your changes", 1);
+        await edit(comment, limit, 1);
+        await edit(comment, limit + "\nNew issue with the cache", 2);
         pr.headSha = "next-head";
-        inline.updatedAt = new Date(Date.parse(posted) + 3000).toISOString();
-        await watcher.evaluate({ force: true });
-        expect(messageSession).toHaveBeenCalledTimes(2);
-        inline.body = "Updated finding";
-        inline.updatedAt = new Date(Date.parse(posted) + 4000).toISOString();
-        await watcher.evaluate({ force: true });
-        expect(messageSession).toHaveBeenCalledTimes(3);
+        await edit(inline, inline.body, 2);
+        await edit(inline, "Updated finding", 3);
       } finally {
         watcher.dispose();
         expect(onPresence).toHaveBeenLastCalledWith(false);

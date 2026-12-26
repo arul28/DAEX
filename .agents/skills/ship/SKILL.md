@@ -1,42 +1,31 @@
 ---
 name: ship
 description: >-
-  Autonomous PR-to-merge loop. Normally adopts the early PR that /quality
-  opened, with one CI and review round already harvested and fixed, so ship
-  mostly closes it out. Polls CI and review bots, fixes failures, rebases
-  only on real conflicts, and lands the PR on main. Soft cap of 5 normal
-  iterations plus one force-finalize iteration that bypasses review and fixes
-  only CI. Pure loop — it does not replace the baseline /quality or /test runs;
-  run those first. It does revalidate quality after any ship-loop mutation so
-  the final result is bound to the exact reviewed PR head and content tree.
-  Opt-in --stack-ready runs the same loop for one layer of a coordinator-owned
-  stack: it fixes and pushes its own layer but stops at ready-stacked instead of
-  merging, rebasing, or running any gh stack command. Full phase logic lives
-  in docs/playbooks/ship-lane.md.
+  Publish the locally reviewed and tested change, or resume its existing
+  PR. Poll checks and reviews, address findings together and revalidate
+  each delta. Merge only with authorization and a successful ci-pass on
+  the reviewed head. With --stack-ready, stop at ready-stacked and leave
+  restacking and merging to the coordinator. See docs/playbooks/ship-lane.md.
 ---
 
 # Ship Skill — Autonomous Merge Loop
 
-Drive the current lane from "work is ready" to "merged on main" without manual
-shepherding. **Pure loop:** `/ship` assumes you already ran `/quality` and
-`/test` — it does not bundle them. `/quality` opened the PR when it started, and
-`/quality` and `/test` each harvested and fixed whatever CI and the bots
-reported (playbook: **Early PR and harvests**). So `/ship` normally adopts an
-open PR in state `prepping`, skips PR creation and re-review, and closes the
-PR out. It polls, fixes CI + review, rebases only when there's a real conflict,
-and merges. It does not exit until the PR is merged or
-the merge is genuinely blocked by repo policy.
+Run after `/quality` and `/test`. Publish the validated result once, then
+collect CI and reviewer feedback on that head. Batch corrections and verify
+the combined delta before another push. Respect the user's requested stop
+point. A request to open a PR ends with the PR links. Only an authorized
+merge loop continues to landing.
 
 Print a compact status line each iteration (no banner):
 
 ```
-ship · iter 2/5 · PR #184 · POLL → DECIDE → FIX → MERGE · FIXING CI (test-desktop 3) + 2 comments
+ship · iter 2 · PR #184 · POLL → DECIDE → FIX → MERGE · FIXING CI (test-desktop 3) + 2 comments
 ```
 
 Stack mode prints the layer and its terminal instead of `MERGE`:
 
 ```
-ship · stack 12 layer 2/5 · iter 2/5 · PR #1007 · POLL → DECIDE → FIX → READY · FIXING CI (windows-foundation) + 1 comment
+ship · stack 12 layer 2/5 · iter 2 · PR #1007 · POLL → DECIDE → FIX → READY · FIXING CI (windows-foundation) + 1 comment
 ```
 
 **Invocation:** `/ship` (auto-detect state), `/ship <pr-number>`, or the opt-in
@@ -45,9 +34,8 @@ ship · stack 12 layer 2/5 · iter 2/5 · PR #1007 · POLL → DECIDE → FIX �
 ### Stack-ready mode (opt-in only)
 
 `--stack-ready` drives one layer of a coordinator-owned stack to *ready*, not to
-*merged*. It is the same loop — Phase 0 through Phase 5, the same poll/fix
-machinery, the same 5-iteration budget — with merging and every stack-wide
-operation removed. Resolve the direct parent from `--base`, an existing PR's
+*merged*. It uses the ordinary poll and fix loop. The coordinator owns
+all stack-wide operations. Resolve the direct parent from `--base`, an existing PR's
 `baseRefName`, then non-interactive `gh stack view --json`; normalize it with
 the `/quality` rules. Persist `mode: "stack"` plus the complete stack binding:
 stack number, size, position, expected parent branch, validated head SHA, base
@@ -65,15 +53,14 @@ The lane never merges, never enables auto-merge, never deletes a branch, never
 rebases or restacks (`git rebase`, `gh stack sync --remote origin`, `gh stack
 rebase --upstack --remote origin`, `gh stack push --remote origin`, and `gh
 stack submit --auto --remote origin` are all coordinator-only), never retargets
-a PR base, never touches another layer's branch or files, and never enters
-force-finalize or any bypass-review path. Before any cap, force-finalize,
-rebase, merge, or branch-deletion decision, branch on `mode == "stack"`.
+a PR base or touches another layer's branch or files. Check `mode == "stack"`
+before any rebase, merge or branch-deletion decision.
 
 Escalate only what the lane genuinely cannot do, with exact evidence:
 `stack-coordinator-sync-required` (a restack or base retarget is needed — the
 parent moved, a lower layer changed, or the PR base is not the direct parent),
-`stack-coordinator-fix-required` (the fix belongs to a lower layer, or the
-iteration budget is spent and the layer is still red),
+`stack-coordinator-fix-required` (the fix belongs to a lower layer or
+requires action outside this layer),
 `stack-coordinator-pr-required` (the parent branch is missing on `origin`, or PR
 creation failed on auth or an unusable base ref), and
 `stack-coordinator-merged` (the coordinator already landed it). The playbook's
@@ -90,9 +77,8 @@ scenario is `blocked` with the scenario ids listed — never `ready-stacked` wit
 a caveat. Missing or ambiguous stack metadata is `blocked`, not a fallback to
 `main`.
 
-Without `--stack-ready`, every existing `/ship` default and merge behavior is
-unchanged: the base is `main`, green work proceeds through Phase 3c, and the
-terminal success state is `done-clean` only after merge confirmation.
+In ordinary mode, target `main` and use Phase 3c for landing. Record
+`done-clean` only after merge confirmation.
 
 ---
 
@@ -100,25 +86,26 @@ terminal success state is `done-clean` only after merge confirmation.
 
 **Follow `docs/playbooks/ship-lane.md`** — all phase logic, the state schema,
 commands, decision rules, and bot-ping rules live there. This skill is the
-runtime-neutral entrypoint and the DAEX-specific deltas below. If re-invoked by a
-scheduled wake, read the state file first; if `status == running`, skip Phase 0
-and go to Phase 1. If `status == ready-stacked`, revalidate the complete binding
+runtime-neutral entrypoint and the DAEX-specific deltas below. On a
+scheduled wake, validate state against the current PR, mode and branch.
+Apply the playbook's legacy-state checks before using old dispositions.
+If `status == running`, go to Phase 1. For `ready-stacked`, check the binding
 first: when it holds, print the persisted coordinator handoff and exit without
 scheduling or mutating anything; when it is stale, external movement exits
 `stack-coordinator-sync-required` and this lane's own newer head re-enters the
 loop at Phase 1.
 
-The playbook's Phase 0 is **checkpoint → commit-bound quality revalidation →
-push → open PR** when no early PR exists. With state `prepping`, it runs only
-**0.6 Adopt the early PR**: keep a current binding, mark held commits as fix
-work, and go to Phase 1. Every revalidation reviews only the delta since
-`qualityReviewedSha`; the full review ran once, in `/quality`. Baseline test generation and the local-CI gate are NOT part
-of ship — that's `/test` (and optionally `/finalize`) before you reach this
-skill.
+Phase 0 verifies the local preflight and either opens one ready PR or
+adopts the matching open PR, including legacy `prepping` state. Carry
+local changes forward for a combined push once checks and reviews settle.
+Reuse clean evidence for identical inputs. Revalidate deltas since
+`qualityReviewedSha`. A missing baseline or unresolved decision blocks
+publication. `/finalize` is an optional full local gate.
 
 ## Precondition: `/quality` must be empty and bound to the final tree
 
-Before Phase 0, require a completed `/quality` result with an empty gate. Before
+Before Phase 0, require a clean `/quality` result with an empty gate and
+a completed `/test` handoff. Before
 Phase 3c, run the playbook's single canonical **Validate the current quality
 binding** procedure. It binds the reviewed head, content tree, and base so
 GitHub's squash/merge/rebase result has the reviewed tree. Green CI on a later
@@ -134,7 +121,7 @@ is not achievable. All three need the author.
   stop with `blocked`. Do not merge and mention them afterwards.
 - If `/quality` was never run on this lane, or its final gate result is not
   available in the lane handoff, stop with `blocked`; unknown is not empty.
-- A rebase, conflict resolution, Phase 3b edit, or force-finalize edit clears
+- A rebase, conflict resolution or Phase 3b edit clears
   all three quality binding fields. Base movement without a conflict does not. In stack mode,
   this lane's own Phase 3b edit clears them and is rebound by revalidation on
   the head it then pushes; external movement of the parent, base, or head
@@ -144,7 +131,7 @@ is not achievable. All three need the author.
   quality revalidation** procedure before pushing that mutation.
 - Never enter Phase 3c with a missing or mismatched binding. Revalidate first;
   do not merge and disclose stale quality evidence afterwards.
-- Bind every normal or admin merge attempt with
+- Bind every merge attempt with
   `--match-head-commit "$QUALITY_VALIDATED_SHA"`. Persistent auto-merge is not
   allowed because a later push can replace the validated head while it remains
   armed.
@@ -161,9 +148,9 @@ minor.
 
 ## Execution Mode: Autonomous
 
-Runs end-to-end without user interaction. Do NOT ask to confirm/choose/approve,
-pause between phases, or ask whether to apply a fix — apply, verify, commit. The
-only user-visible output is the per-iteration status line and the final summary.
+Work autonomously within the authorized scope. Fix, verify and commit
+without pausing between phases. Surface unresolved decisions or missing
+permissions as blockers. A repeated failure calls for a new diagnosis.
 
 ---
 
@@ -174,27 +161,23 @@ only user-visible output is the per-iteration status line and the final summary.
   Cloudflare Workers are one npm workspace: root `package.json` `workspaces`,
   one root `package-lock.json`, installed by `npm ci` at the repo root. Node 24
   (`.nvmrc`).
-- **CI:** `.github/workflows/ci.yml` — desktop tests shard **8-way**
-  (`npx vitest run --shard=<n>/8`) plus `test-ade-cli` (2 shards); a `ci-pass`
-  gate aggregates required jobs. Discover the required-check list live via
-  `gh pr checks` / the `daex-pr-workflows` skill — do not hardcode.
-- **PR creation:** prefer the `daex` CLI (registers the PR in DAEX's tracking — lane
-  ↔ PR link, check/comment inventory). `gh pr create --base main --head <branch>
-  --fill` is the ordinary fallback; stack mode substitutes the persisted direct
-  parent for `main`. See the playbook's discovery protocol.
-- **State file:** `.ade/shipLane/<branch-with-slashes-as-__>.json`. `status`:
-  `prepping` (early PR open, before ship) | `running` | `ready-stacked` |
-  `done-clean` | `done-max` | `blocked`; it also
-  records `mode` and the complete stack binding. Rebase rebates the iteration counter by 2
-  (floor 0).
+- **CI** uses the test selection from `scripts/ci/ci-scope.mjs`. The
+  `ci-pass` job aggregates required jobs in `.github/workflows/ci.yml`.
+  Discover required checks live through `gh pr checks --required`.
+- **PR creation:** `daex prs create --base <branch> --title <title> --body-file <path>`
+  publishes the branch and links the PR to its lane. Use the resolved
+  direct parent in stack mode. Follow the playbook for labels and proof.
+- **State:** `.ade/shipLane/<branch-with-slashes-as-__>.json`. Preserve
+  the branch, base, mode and stack binding across resumes. See the
+  playbook for legacy states and validation.
 
 **Windows parity gate.** Windows parity is a default requirement for all new
 code, so this gate runs on **every** lane, not only Windows-labelled ones.
 Before Phase 3c (or `ready-stacked`), confirm the branch's behavior works on the
 Windows build. If any capability on this branch cannot work on Windows and the
 human has not already chosen what to do about it, **stop with `blocked`** — this
-is the one product decision `/ship` never makes for itself, and force-finalize
-does not clear it. `/ship` is autonomous, so "ask" here means exit blocked with
+is a product decision reserved for the author. For this loop, "ask"
+means exit blocked with
 the question stated, not pause mid-loop. The blocked summary must give, per
 capability:
 
@@ -291,28 +274,23 @@ PR #1469 nearly merged over a CodeRabbit finding and seven unanswered threads.
 - **Delete broken slop tests instead of nursing them.** When a CI failure in
   Phase 3b comes from a change-detector, UI/DOM, copy-pinning, or flaky
   wall-clock test that fails **Test value rules**, delete the test (or file)
-  instead of bending code or updating low-signal assertions. (Force-finalize
-  Phase 3d still never deletes failing critical-path tests.)
-- `next: merge` — the only state in which Phase 3c may merge.
+  instead of bending code or updating low-signal assertions. Preserve
+  critical-path coverage and repair the cause of any real regression.
+- `next: merge` — also verify that the latest applicable `CI` run on
+  `qualityValidatedSha` has a completed, successful `ci-pass`. Read
+  outstanding human reviews and required checks from GitHub before
+  proceeding. Missing, unread, skipped, pending or failed gate evidence
+  blocks landing. Use the playbook's Phase 3c for both modes.
 - `botNotices` — a bot that could not run reviewed nothing. Name it in the
   final summary; never report it as clean.
 
-**Every push restarts the review bots — Greptile especially.** Pushing a new
-commit re-triggers Greptile and Codex from scratch; an in-progress Greptile
-review (`Greptile Review` status stuck `pending`/`IN_PROGRESS`, often 15-25 min)
-is *cancelled and restarted* by the next push, so a rapid fix-every-iteration
-cadence means Greptile never actually lands a re-review. Consequences:
-- **Batch all fixes for an iteration into ONE push**, then genuinely wait for
-  Greptile to reach a terminal state before pushing again. Do not push a follow-up
-  while its status check is still `pending` — you'll just reset its ~20-min clock.
-- Codex re-reviews fast (~3-5 min) and tends to surface the *next* instance of a
-  bug class each round (e.g. you pinned 2 of 4 cleanups → it flags the other 2).
-  **Sweep the whole class in one iteration** (every cleanup pinned, every mutating
-  call guarded) so you don't trade N fast Codex rounds for N Greptile restarts.
-- When deciding to merge: a perpetually-restarted Greptile that never completed
-  on the latest commit is not a "still reviewing" signal to wait on forever — it's
-  a signal you pushed too often. Once Codex is clean and CI is green on a commit
-  you have NOT pushed over, let Greptile finish that commit, then merge.
+**Batch corrections.** A new push can restart an active review.
+Collect CI and review evidence for this exact head before another
+push. Check for other instances of the reported failure before editing.
+If the same issue comes back, reproduce the sequence and revisit the
+diagnosis. Use `scripts/ship-poll.mjs` to interpret bot evidence. A
+notice of a review starting never proves it finished. Check required
+statuses separately even if an optional bot posted a completed review.
 
 **No bot signal means off, not pending.** A review bot blocks Phase 1 only when
 there is positive evidence that it started for the current head: a
@@ -325,17 +303,11 @@ terminal-neutral, and continue. Record it under `inactiveReviewBots`, never
 If branch protection requires an absent check, Phase 3c will surface that as a
 merge-policy block.
 
-**Rebase or merge the base only to resolve a conflict.** PRs land on `main`
-all the time, so being behind it is normal and is not a reason to rebase, merge
-`main` in, or rerun quality. Act only when the poll reports `conflicting`
-(GitHub's `DIRTY`). GitHub may still call the PR behind and refuse a plain
-merge, because the "Protect main" ruleset requires branches to be up to date; we
-do not need that, so merge with `--admin` as Phase 3c.3 describes. The `ci-pass`
-run on `main` after the merge catches the rare change that merges cleanly but
-breaks another; fix those forward. Stack mode instead invalidates the current
-and upstack bindings and returns `stack-coordinator-sync-required`; it never
-rebases and never pushes another layer, though it does push its own layer branch
-in Phase 0 and Phase 3b.
+**Rebase to resolve a conflict.** Ordinary base movement alone requires
+no push. If the branch is behind, check for conflicts and respect branch
+protection. In stack mode, external movement invalidates dependent
+bindings and returns `stack-coordinator-sync-required`. Only the
+coordinator may restack or change a base.
 
 **Bot pings by iteration.** Never ping GitHub Copilot and never ping `@codex` —
 neither is an expected review signal here, and Copilot quota exhaustion
@@ -345,16 +317,10 @@ gets a direct review ping. For a >250-file diff only, ping `@greptile` and
 signals to settle before fixing. This is the playbook's Phase 4 rule — defer to
 it for exact bodies.
 
-**Merge needs admin.** `main` is ruleset-guarded —
-`gh pr merge --squash --match-head-commit "$QUALITY_VALIDATED_SHA"` will show
-BLOCKED. Retry with
-`gh pr merge --admin --squash --match-head-commit "$QUALITY_VALIDATED_SHA"`;
-the ruleset's non-linear-history rule can still reject `--admin`. Do not fall
-back to a locally-created commit: it would not be the reviewed and CI-tested PR
-merge result. Exit blocked if both direct `gh` paths fail. After a successful
-merge, run **Confirm the validated merge result**. Do NOT
-pass `--delete-branch` (it fails from a worktree); delete the head ref server-side via
-`gh api -X DELETE "repos/{owner}/{repo}/git/refs/heads/<branch>"`.
+**Respect merge policy.** Follow Phase 3c. Never assume permission for
+an admin exception. A policy exception cannot waive CI or unresolved
+feedback. Verify the merged result before reporting success. Leave
+remote branch cleanup to repository settings unless the user authorized it.
 
 **Fix discipline (every fix agent must follow):** (1) Fix CI and review together
 in one push, only after BOTH signals are terminal — review fixes routinely cause
@@ -371,12 +337,11 @@ tree.
 
 ## Concurrency
 
-Use `TeamCreate` if available (one team, reused across iterations: ci-fix /
-review-fix / rebase / conflict-resolver agents spawned on demand); per the
-global git-worktrees policy, do **not** pass worktree isolation. Fallback to
-parallel `Agent` calls. The lead runs the poll itself — `scripts/ship-poll.mjs`
-prints the structured summary — and never reads raw CI logs or full threads
-instead; fix agents edit, the lead commits.
+The lead runs `scripts/ship-poll.mjs` and reviews the combined diff.
+Keep overlapping fixes together. Parallelize disjoint work according to
+risk and the available reviewers in this lane. Respect the user's limits
+and `AGENTS.md`. Every brief must say "Do not start subagents. Do all
+the work yourself." Only the lead commits and pushes.
 
 ---
 
@@ -394,7 +359,8 @@ work), then when `next` is `wait`:
   - **Mandatory timer:** `daex chat scheduled-work create --in 12m --prompt "/ship <original-args>" --text` (in Claude Code, `ScheduleWakeup` also routes to DAEX's durable scheduler). Preserve ALL original `/ship` arguments (including `--stack-ready --base <parent>` when in stack mode).
   - **Optional fast-wake:** `daex prs watch <pr>` wakes early on CI completion or new review comments, but does **not** wake when a review bot (such as Greptile) finishes clean with zero comments — never rely on `daex prs watch` alone without the timer (cancel any superseded pending timer with `daex chat scheduled-work cancel <id>` before arming a new one), and never use `daex prs ship <pr>` in `--stack-ready` mode (it adds merge instructions).
   Use `--in 4m` just after a push, `--in 12m` while CI or review bots are
-  running, and `--in 30m` when only a person is left.
+  running, and `--in 30m` when only a person is left. When the only pending
+  signal is a bot's grace period, wake at its original deadline.
 - **GitHub GraphQL rate limit exhausted (`threadsUnavailable` / `resets <ISO>`):**
   NEVER sleep until the reset timestamp and NEVER merge with unread threads.
   Schedule one wake past reset with `daex chat scheduled-work create --in <mins-until-reset+1>m --prompt "/ship <original-args>" --text`
@@ -408,30 +374,21 @@ the next intended wake time rather than running an infinite shell sleep loop.
 
 ## The loop (summary — full detail in the playbook)
 
-- **Phase 0 (first run):** with state `prepping`, adopt the early PR (0.6) and
-  go to Phase 1. Otherwise: safety rails (clean tree, GitHub origin, refuse
-  `main`) → checkpoint → canonical commit-bound quality revalidation (delta
-  since `qualityReviewedSha`) → push → open PR (`daex`, gh fallback) → verify the
-  provisional binding → write state → schedule first wake.
+- **Phase 0:** Verify branch identity and local evidence. Adopt a matching
+  PR or publish once. Stop after creation if that was the request.
 - **Phase 1 — Poll:** run `node scripts/ship-poll.mjs --pr <n>`. Wait while it
   reports CI or a review bot running. After one 12-minute grace window, classify
   bots with zero evidence as inactive/terminal-neutral. Its `next` field is the
   Phase 2 route. Don't fix on a partial signal.
-- **Phase 2 — Decide:** merged → run **Confirm the validated merge result** and
-  only then set `done-clean`. Real conflict → Phase 3a rebase (rebate). CI or
-  bots running → reschedule. Both terminal, no work → 3c merge.
-  Both terminal, work exists, `iter < 5` → 3b fix. `iter >= 5`, not merged → 3d
-  force-finalize.
-- **Phase 3a Rebase / 3b Fix / 3c Merge / 3d Force-finalize** — per the playbook.
-  Force-finalize runs once: ignore review comments (bookkeep their IDs), fix only
-  CI, never delete/skip tests or weaken lint/tsconfig, then merge on green.
-- **Phase 4/5:** post only the >250-file bot pings (Phase 4 sends no ping for an
-  ordinary push), update state, schedule the next wake (or stop per harness
-  above).
-- **Stack mode:** the same phases run, minus 3a, 3c.1–3c.5, and 3d. Phase 2
-  routes remaining fix work to 3b and terminal-green to 3c.0
-  (`ready-stacked`); the spent iteration budget escalates via
-  `stack-coordinator-fix-required` instead of forcing.
+- **Phase 2:** Follow the playbook's route for `next`. A fix count never
+  clears a check or review. If fixes recur, reassess the failure class and
+  inspect sibling paths before another push.
+- **Phase 3:** Resolve real conflicts in 3a, combine fixes in 3b, or run
+  the complete pre-merge gate in 3c. In stack mode skip 3a and stop at
+  3c.0 with a current binding and proof. Confirm merged results before
+  marking `done-clean`.
+- **Phases 4 and 5:** Send only applicable pings, preserve state and
+  schedule the next wake when needed.
 
 ---
 
@@ -441,9 +398,8 @@ the next intended wake time rather than running an infinite shell sleep loop.
 |--------|---------|
 | `ready-stacked` | Opt-in stacked layer is green, review-terminal, quality/test-clean, and every mandatory proof scenario is linked to the validated head or validly deferred to a named higher layer. The lane fixed its own layer; the coordinator owns restacking, base retargeting, submission, and landing |
 | `done-clean` | PR merged on main |
-| `done-max` | 5 normal + 1 force-finalize exhausted, merge genuinely blocked |
-| `blocked` | Unrecoverable conflict, gate failure, API error, force-finalize CI failed, a non-empty `/quality` gate awaiting an author decision, an unresolved Windows parity decision (hide / disable / remove), a missing mandatory proof scenario, or a `stack-coordinator-*` escalation |
+| `blocked` | Unresolved decision, missing authorization, policy block, unrecoverable failure, missing evidence, non-empty gate or stack escalation. List each outstanding check or finding. |
 
 Always print the final summary (PR, branch, iterations, status, reason,
 per-iteration log, unaddressed items) on exit. Do NOT schedule a wake when
-`status` is `ready-stacked` / `done-clean` / `done-max` / `blocked`.
+`status` is `ready-stacked` / `done-clean` / `blocked`.
