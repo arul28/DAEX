@@ -5693,8 +5693,10 @@ type MuseRuntime = {
   hostKey: string;
   /** `hostKey` without the access flags: equal when only the permission mode changed. */
   hostBaseKey: string;
-  /** The host started without Muse's file-writing tools (`museAccessServeArgs`). */
-  writesOff: boolean;
+  /** The host started without Muse's file-writing and shell tools (`museAccessServeArgs`). */
+  toolsOff: boolean;
+  /** An access change replaces the host and keeps the queue (`cancelQueuedSteers`). */
+  preserveQueuedSteersOnInterrupt?: boolean;
   museSessionId: string;
   unsubscribe: () => void;
   /** Ends the subscription to `museSessionId` alone; a rewind moves it to the child session. */
@@ -51224,6 +51226,7 @@ export function createAgentChatService(args: {
         resetMuseTurnState(runtime.mapperState);
         setSessionActive(managed);
         emitChatEvent(managed, { type: "status", turnStatus: "started", turnId });
+        endMuseOwnTurnWithTools(managed);
         return;
       }
       case "turn/completed": {
@@ -51715,20 +51718,48 @@ export function createAgentChatService(args: {
     // The start under way can be for other access flags (a `!command`, or a mode
     // the chat has left since), so ask again: a host that fits is kept.
     if (inFlight) return inFlight.then(() => ensureMuseRuntime(managed, forUserCommand));
-    const start = ensureMuseRuntimeOnce(managed, forUserCommand).then((runtime) => (
-      // The chat became Read-only during the start (the person, or Muse's own
-      // settings refused the mode): no turn starts on a host that can write.
-      resolveSessionMusePermissionMode(managed.session) === "denyUnmatched" && !runtime.writesOff && !runtime.busy
-        ? ensureMuseRuntimeOnce(managed, forUserCommand)
-        : runtime
-    )).finally(() => {
+    const start = startMuseRuntime(managed, forUserCommand).finally(() => {
       if (museRuntimeStarts.get(managed) === start) museRuntimeStarts.delete(managed);
     });
     museRuntimeStarts.set(managed, start);
     return start;
   };
 
-  const ensureMuseRuntimeOnce = async (managed: ManagedChatSession, forUserCommand: boolean): Promise<MuseRuntime> => {
+  const startMuseRuntime = async (managed: ManagedChatSession, forUserCommand: boolean): Promise<MuseRuntime> => {
+    // Messages waiting on a host this start replaces. They move to the new one.
+    const carriedSteers: QueuedSteer[] = [];
+    try {
+      const runtime = await ensureMuseRuntimeOnce(managed, forUserCommand, carriedSteers);
+      // The chat became Read-only during the start (the person, or Muse's own
+      // settings refused the mode): no turn starts on a host that can write.
+      const outdated = !runtime.busy && !runtime.toolsOff && resolveSessionMusePermissionMode(managed.session) === "denyUnmatched";
+      return outdated ? await ensureMuseRuntimeOnce(managed, forUserCommand, carriedSteers) : runtime;
+    } catch (error) {
+      settleCancelledQueuedSteers(managed, carriedSteers.splice(0), "failed", null);
+      throw error;
+    }
+  };
+
+  /**
+   * A turn Muse starts by itself (a goal, a finished subagent) waits for no
+   * message, so in Plan and Read-only it must not go on with the tools its host
+   * started with: the host is replaced at once. A turn the person sent keeps
+   * its host until it ends, and the chat says so.
+   */
+  const endMuseOwnTurnWithTools = (managed: ManagedChatSession): void => {
+    const runtime = managed.runtime;
+    if (runtime?.kind !== "muse" || managed.closed || runtime.busy || runtime.toolsOff || !runtime.hostStartedTurnIds.size) return;
+    if (resolveSessionMusePermissionMode(managed.session) !== "denyUnmatched") return;
+    void ensureMuseRuntime(managed).catch((error) => {
+      logger.warn("agent_chat.muse_read_only_host_failed", { sessionId: managed.session.id, error: describeMuseError(error) });
+    });
+  };
+
+  const ensureMuseRuntimeOnce = async (
+    managed: ManagedChatSession,
+    forUserCommand: boolean,
+    carriedSteers: QueuedSteer[],
+  ): Promise<MuseRuntime> => {
     // The launch is resolved before any host starts: the binary path is part
     // of the reuse key, so a running host is kept only when it matches.
     const launch = await resolvePinnedMuseLaunch({
@@ -51753,7 +51784,18 @@ export function createAgentChatService(args: {
         await applyMuseSessionSettings(managed, existing);
         return existing;
       }
-      teardownRuntime(managed, "restart");
+      if (existing.host.alive && !existing.hostDied && existing.hostBaseKey === hostBaseKey) {
+        // Same chat, other access: the session goes on, and so do the messages
+        // that waited for the last turn. No event ends a turn Muse started.
+        for (const turnId of [...existing.hostStartedTurnIds]) {
+          endMuseTurn(managed, existing, turnId, { terminal: "cancelled", error: null, usage: null });
+        }
+        existing.preserveQueuedSteersOnInterrupt = true;
+        teardownRuntime(managed, "restart");
+        carriedSteers.push(...existing.pendingSteers.splice(0));
+      } else {
+        teardownRuntime(managed, "restart");
+      }
     } else if (managed.runtime) {
       teardownRuntime(managed, "handle_close");
     }
@@ -51886,7 +51928,7 @@ export function createAgentChatService(args: {
         host,
         hostKey,
         hostBaseKey,
-        writesOff: launch.serveArgs.includes("--disable-write"),
+        toolsOff: launch.serveArgs.includes("--disable-shell"),
         museSessionId,
         unsubscribe: () => {
           runtime.unsubscribeSession();
@@ -51898,7 +51940,7 @@ export function createAgentChatService(args: {
         busy: false,
         interrupted: false,
         hostDied: false,
-        pendingSteers: [],
+        pendingSteers: carriedSteers.splice(0).filter((steer) => !cancelledPersistedSteerIds.get(managed)?.has(steer.steerId)),
         turnWaiters: new Map(),
         openApprovalCards: new Map(),
         approvalRequests: new Map(),
@@ -51972,7 +52014,7 @@ export function createAgentChatService(args: {
         await runtime.host.command("session/setApprovalMode", { sessionId: runtime.museSessionId, mode: desiredApproval });
         runtime.appliedApprovalMode = desiredApproval;
         // The running turn's host keeps the tools it started with.
-        if (desiredApproval === "denyUnmatched" && runtime.busy && !runtime.writesOff) {
+        if (desiredApproval === "denyUnmatched" && runtime.busy && !runtime.toolsOff) {
           emitChatEvent(managed, {
             type: "system_notice",
             noticeKind: "warning",
@@ -52269,6 +52311,7 @@ export function createAgentChatService(args: {
       }
     }
 
+    if (!managed.closed && managed.runtime === runtime && !runtime.pendingSteers.length) endMuseOwnTurnWithTools(managed);
     if (!managed.closed && managed.runtime === runtime && runtime.pendingSteers.length) {
       await deliverNextQueuedSteer(managed, runtime).catch((error) => {
         logger.warn("agent_chat.muse_deliver_queued_steer_failed", {
@@ -109228,6 +109271,7 @@ export function createAgentChatService(args: {
       // mode governs the next approval it would raise.
       if (managed.runtime?.kind === "muse" && managed.runtime.host.alive) {
         await applyMuseSessionSettings(managed, managed.runtime);
+        endMuseOwnTurnWithTools(managed);
       }
       if (
         managed.runtime?.kind === "cursor"
