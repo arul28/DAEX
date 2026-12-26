@@ -2,22 +2,21 @@
  * The last live state of the Chat Actions panel, kept on this device so a chat
  * still shows it while its computer sleeps.
  *
- * - One record per (account, chat, part). A write replaces a whole part, so
- *   nothing is merged and two windows cannot undo each other's parts. A null
- *   value deletes the part.
- * - Only a complete live read is saved (`useSaveChatPart`), and an older read
- *   never replaces a newer one, whichever window made it.
+ * - One record per (account, chat, part), kept as text. A write replaces a
+ *   whole part, so nothing is merged and two windows cannot undo each other's
+ *   parts. A null text deletes the part.
+ * - Each complete live read runs one transaction (`saveChatPart`). It compares
+ *   with the record that is there, so an older read never replaces a newer one,
+ *   whichever window made it. The window itself remembers nothing.
  * - Nothing is mirrored in memory. `useSavedChatPart` reads one part of one
  *   chat, only while the pane needs it.
  * - The size limit is enforced in the write transaction, over every record,
  *   oldest use first. `uses` holds the sizes, so no other part is read for it.
  */
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import type { AgentChatScheduledWorkItem, AgentChatSessionSummary, ComputerUseArtifactView } from "../../shared/types";
-import { isStructurallyEqual } from "../lib/stableIdentity";
-import { registerAccountOwnedCache } from "./accountOwnedCaches";
-import { accountScope, isAccountReadCurrent, onAccountScope, type AccountReadStamp } from "./accountScopedStorage";
+import { accountScope, accountScopeGeneration, isAccountReadCurrent, onAccountScope, type AccountReadStamp } from "./accountScopedStorage";
 
 const SUMMARY_KEYS = [
   "orchestrationParentSessionId", "orchestrationParentReachable", "spawnKind", "parentIdentityKey", "parentBotId",
@@ -35,27 +34,43 @@ type SavedParts = { summary: SavedChatSummary; proof: ComputerUseArtifactView[];
 type Part = keyof SavedParts;
 
 const DB_NAME = "daex-chat-actions";
-const MAX_TOTAL_BYTES = 512 * 1024;
-const MAX_PART_BYTES = 32 * 1024;
+/** Sizes are in characters of the saved text. */
+const MAX_TOTAL_CHARS = 512 * 1024;
+const MAX_PART_CHARS = 32 * 1024;
 const MAX_GOAL_CHARS = 8_000;
 const MAX_TEXT_CHARS = 512;
 const MAX_ADDRESS_CHARS = 2_048;
-/** An unchanged part is written again after this long: another window or the size limit may have replaced it. */
-const SAVE_AGAIN_MS = 10 * 60_000;
 
-type Use = { key: string; bytes: number; usedAtMs: number; readAtMs: number };
+type Use = { key: string; chars: number; usedAtMs: number; readAtMs: number };
 const keyOf = (account: string, sessionId: string, part: Part) => `${account}\0${sessionId}\0${part}`;
 
 /** A long text as it is saved. A second cut changes nothing, so a saved and a live text compare by it. */
 export const cutSavedText = (text: string | null | undefined): string => (text ?? "").trim().slice(0, MAX_TEXT_CHARS);
 
-/** The summary's part, or null when the chat has no action state. */
-export function savedSummaryOf(summary: AgentChatSessionSummary): SavedChatSummary | null {
+/** The items as texts, from the first one, until `room` characters are full. Each is turned into text once, and none after the limit. */
+function textsWithin<T>(items: Iterable<T>, room: number, saved: (item: T) => unknown): string[] {
+  const texts: string[] = [];
+  let left = room;
+  for (const item of items) {
+    const text = JSON.stringify(saved(item));
+    left -= text.length + 1;
+    if (left < 0) break;
+    texts.push(text);
+  }
+  return texts;
+}
+
+function* fromTheEnd<T>(items: readonly T[]): Generator<T> {
+  for (let index = items.length - 1; index >= 0; index -= 1) yield items[index]!;
+}
+
+/** The summary's part as text, or null when the chat has no action state. */
+export function savedSummaryOf(summary: AgentChatSessionSummary): string | null {
   const fields: Record<string, unknown> = {};
   let goalCut = false;
   for (const key of SUMMARY_KEYS) {
     const value = summary[key];
-    if (value == null || (Array.isArray(value) && value.length === 0)) continue;
+    if (key === "scheduledWork" || value == null) continue;
     fields[key] = value;
   }
   for (const [key, textKey] of [["chatGoal", "objective"], ["codexGoal", "objective"], ["claudeGoal", "condition"]] as const) {
@@ -65,24 +80,26 @@ export function savedSummaryOf(summary: AgentChatSessionSummary): SavedChatSumma
     goalCut = true;
     fields[key] = { ...goal, [textKey]: text.slice(0, MAX_GOAL_CHARS) };
   }
-  if (fields.scheduledWork) {
-    fields.scheduledWork = (fields.scheduledWork as AgentChatScheduledWorkItem[]).map((item) => ({
-      ...item, title: cutSavedText(item.title), prompt: cutSavedText(item.prompt),
-      ...(item.reason ? { reason: cutSavedText(item.reason) } : {}),
-      ...(item.outcomeSummary ? { outcomeSummary: cutSavedText(item.outcomeSummary) } : {}),
-    }));
-  }
-  return Object.keys(fields).length > 0 ? { fields: fields as SavedChatSummary["fields"], ...(goalCut ? { goalCut } : {}) } : null;
+  const work = summary.scheduledWork ?? [];
+  if (work.length === 0 && Object.keys(fields).length === 0) return null;
+  const rest = JSON.stringify({ fields, ...(goalCut ? { goalCut } : {}) } satisfies Omit<StoredSummary, "work">);
+  if (rest.length > MAX_PART_CHARS) return null;
+  const texts = textsWithin(fromTheEnd(work), MAX_PART_CHARS - rest.length - 10, (item) => ({
+    ...item, title: cutSavedText(item.title), prompt: cutSavedText(item.prompt),
+    ...(item.reason ? { reason: cutSavedText(item.reason) } : {}),
+    ...(item.outcomeSummary ? { outcomeSummary: cutSavedText(item.outcomeSummary) } : {}),
+  })).reverse();
+  return `{"work":[${texts.join(",")}],${rest.slice(1)}`;
 }
 
-/** The proof part, or null for none. An address too long to keep is left out, so nothing can open or act on a cut one. */
-export function savedProofOf(artifacts: readonly ComputerUseArtifactView[]): ComputerUseArtifactView[] | null {
+/** The proof part as text, or null for none. An address too long to keep is left out, so nothing can open or act on a cut one. */
+export function savedProofOf(artifacts: readonly ComputerUseArtifactView[]): string | null {
   if (artifacts.length === 0) return null;
-  return artifacts.map((artifact) => {
+  const texts = textsWithin(artifacts, MAX_PART_CHARS - 2, (artifact) => {
     const metadata: Record<string, unknown> = {};
     for (const key of ["turnId", "kind", "provenance", "sourcePath", "sourceUri", "absolutePath"]) {
       const value = artifact.metadata?.[key];
-      if (value != null && JSON.stringify(value).length <= MAX_ADDRESS_CHARS) metadata[key] = value;
+      if (typeof value === "string" && value.length <= MAX_ADDRESS_CHARS) metadata[key] = value;
     }
     const addressLeftOut = artifact.uri.length > MAX_ADDRESS_CHARS;
     if (addressLeftOut) metadata.addressLeftOut = true;
@@ -94,45 +111,45 @@ export function savedProofOf(artifacts: readonly ComputerUseArtifactView[]): Com
       links: (artifact.links ?? []).slice(0, 4).map((link) => ({ ...link, metadata: null })),
     };
   });
+  return texts.length > 0 ? `[${texts.join(",")}]` : null;
 }
 
-/** Halves a part's list until the part fits; null when it cannot. */
-function fitted<P extends Part>(part: P, value: SavedParts[P]): { value: SavedParts[P]; bytes: number } | null {
-  let next: SavedParts[Part] = value;
-  for (;;) {
-    const bytes = new TextEncoder().encode(JSON.stringify(next)).byteLength;
-    if (bytes <= MAX_PART_BYTES) return { value: next as SavedParts[P], bytes };
-    if (part === "proof" && (next as ComputerUseArtifactView[]).length > 1) {
-      const list = next as ComputerUseArtifactView[];
-      next = list.slice(0, Math.floor(list.length / 2));
-    } else if (part === "summary" && (next as SavedChatSummary).fields.scheduledWork?.length) {
-      const summary = next as SavedChatSummary;
-      const { scheduledWork = [], ...rest } = summary.fields;
-      const kept = scheduledWork.slice(Math.ceil(scheduledWork.length / 2));
-      next = { ...summary, fields: { ...rest, ...(kept.length ? { scheduledWork: kept } : {}) } };
-    } else return null;
-  }
+export const savedAccountOf = (account: SavedChatAccount): string => JSON.stringify(account);
+
+type StoredSummary = { work: AgentChatScheduledWorkItem[]; fields: Record<string, unknown>; goalCut?: boolean };
+
+function parsePart<P extends Part>(part: P, text: string): SavedParts[P] {
+  const value: unknown = JSON.parse(text);
+  if (part !== "summary") return value as SavedParts[P];
+  const { work, fields, goalCut } = value as StoredSummary;
+  return { fields: { ...fields, ...(work.length > 0 ? { scheduledWork: work } : {}) }, ...(goalCut ? { goalCut } : {}) } as SavedParts[P];
 }
 
 let dbPromise: Promise<IDBDatabase | null> | null = null;
 function openDb(): Promise<IDBDatabase | null> {
-  if (typeof indexedDB === "undefined") return Promise.resolve(null);
-  dbPromise ??= new Promise((resolve) => {
-    const fail = () => { dbPromise = null; resolve(null); };
-    try {
-      const request = indexedDB.open(DB_NAME, 1);
-      request.onupgradeneeded = () => {
-        request.result.createObjectStore("parts");
-        request.result.createObjectStore("uses", { keyPath: "key" });
+  if (dbPromise) return dbPromise;
+  const opening = new Promise<IDBDatabase | null>((resolve) => {
+    const request = indexedDB.open(DB_NAME, 1);
+    let gaveUp = false;
+    request.onupgradeneeded = () => {
+      request.result.createObjectStore("parts");
+      request.result.createObjectStore("uses", { keyPath: "key" });
+    };
+    request.onsuccess = () => {
+      const db = request.result;
+      if (gaveUp) { db.close(); return; }
+      db.onclose = db.onversionchange = () => {
+        db.close();
+        if (dbPromise === opening) dbPromise = null;
       };
-      request.onsuccess = () => {
-        request.result.onversionchange = () => { request.result.close(); dbPromise = null; };
-        resolve(request.result);
-      };
-      request.onerror = request.onblocked = fail;
-    } catch { fail(); }
-  });
-  return dbPromise;
+      resolve(db);
+    };
+    request.onerror = request.onblocked = () => { gaveUp = true; resolve(null); };
+  }).catch(() => null);
+  dbPromise = opening;
+  // It could not open: the next read tries again.
+  void opening.then((db) => { if (!db && dbPromise === opening) dbPromise = null; });
+  return opening;
 }
 
 /**
@@ -141,40 +158,48 @@ function openDb(): Promise<IDBDatabase | null> {
  * cache is a convenience: a failure loses only the copy.
  */
 async function transact(run: (parts: IDBObjectStore, uses: IDBObjectStore) => void, stillWanted: () => boolean = () => true): Promise<void> {
-  const db = await openDb();
+  const opening = openDb();
+  const db = await opening;
   if (!db || !stillWanted()) return;
   await new Promise<void>((resolve) => {
     try {
       const tx = db.transaction(["parts", "uses"], "readwrite");
       tx.oncomplete = tx.onerror = tx.onabort = () => resolve();
       run(tx.objectStore("parts"), tx.objectStore("uses"));
-    } catch { resolve(); }
+    } catch {
+      // The connection is closed: the next read opens another.
+      if (dbPromise === opening) dbPromise = null;
+      resolve();
+    }
   });
 }
 
-/** Replaces one part with what a live read that started at `readAtMs` answered; null deletes it. */
-export async function writeSavedChatPart<P extends Part>(
-  account: string, sessionId: string, part: P, value: SavedParts[P] | null, readAtMs: number,
-): Promise<void> {
+/** Makes one part say what a live read that started at `readAtMs` answered. */
+function writePart(account: string, sessionId: string, part: Part, text: string | null, readAtMs: number): Promise<void> {
   const key = keyOf(account, sessionId, part);
-  const next = value == null ? null : fitted(part, value);
-  await transact((parts, uses) => {
-    const all: IDBRequest<Use[]> = uses.getAll();
-    all.onsuccess = () => {
-      const others = all.result.filter((use) => use.key !== key);
-      const mine = all.result.find((use) => use.key === key);
-      if (mine && mine.readAtMs > readAtMs) return;
-      // A delete leaves its time behind (no bytes), so an older read cannot bring the part back.
-      uses.put({ key, bytes: next?.bytes ?? 0, usedAtMs: Date.now(), readAtMs } satisfies Use);
-      if (next) parts.put(next.value, key);
-      else parts.delete(key);
-      let total = others.reduce((sum, use) => sum + use.bytes + use.key.length, next?.bytes ?? 0);
-      for (const use of others.sort((a, b) => a.usedAtMs - b.usedAtMs)) {
-        if (total <= MAX_TOTAL_BYTES) break;
-        total -= use.bytes + use.key.length;
-        parts.delete(use.key);
-        uses.delete(use.key);
-      }
+  return transact((parts, uses) => {
+    const mine: IDBRequest<Use | undefined> = uses.get(key);
+    const held: IDBRequest<string | undefined> = parts.get(key);
+    held.onsuccess = () => {
+      const now = Date.now();
+      // A stamp of the future is from a clock that was set back since.
+      if (mine.result && mine.result.readAtMs > readAtMs && mine.result.readAtMs <= now) return;
+      // A delete leaves its time behind (no text), so an older read cannot bring the part back.
+      uses.put({ key, chars: text?.length ?? 0, usedAtMs: now, readAtMs } satisfies Use);
+      if ((held.result ?? null) === text) return;
+      if (text == null) { parts.delete(key); return; }
+      parts.put(text, key);
+      const all: IDBRequest<Use[]> = uses.getAll();
+      all.onsuccess = () => {
+        let total = all.result.reduce((sum, use) => sum + use.chars + use.key.length, 0);
+        for (const use of all.result.sort((a, b) => a.usedAtMs - b.usedAtMs)) {
+          if (total <= MAX_TOTAL_CHARS) break;
+          if (use.key === key) continue;
+          total -= use.chars + use.key.length;
+          parts.delete(use.key);
+          uses.delete(use.key);
+        }
+      };
     };
   }, () => accountScope() === account);
 }
@@ -182,69 +207,64 @@ export async function writeSavedChatPart<P extends Part>(
 /** One part of one chat, and a note that it was used now. */
 export async function readSavedChatPart<P extends Part>(account: string, sessionId: string, part: P): Promise<SavedParts[P] | null> {
   const key = keyOf(account, sessionId, part);
-  const answer: { value: SavedParts[P] | null } = { value: null };
+  let text: string | null = null;
   await transact((parts, uses) => {
-    const read: IDBRequest<SavedParts[P] | undefined> = parts.get(key);
-    read.onsuccess = () => { answer.value = read.result ?? null; };
+    const read: IDBRequest<string | undefined> = parts.get(key);
+    read.onsuccess = () => { text = read.result ?? null; };
     const use: IDBRequest<Use | undefined> = uses.get(key);
     use.onsuccess = () => { if (use.result) uses.put({ ...use.result, usedAtMs: Date.now() }); };
   });
-  return accountScope() === account ? answer.value : null;
+  return text != null && accountScope() === account ? parsePart(part, text) : null;
 }
 
-/** Deletes every record that is not `account`'s; null deletes them all. */
-function dropSavedChatParts(account: string | null): Promise<void> {
+function dropSavedChatParts(goes: (key: string) => boolean): Promise<void> {
   return transact((parts, uses) => {
-    if (account === null) { parts.clear(); uses.clear(); return; }
     const keys = uses.getAllKeys();
     keys.onsuccess = () => {
-      for (const key of keys.result) if (!String(key).startsWith(`${account}\0`)) { parts.delete(key); uses.delete(key); }
+      for (const key of keys.result) if (goes(String(key))) { parts.delete(key); uses.delete(key); }
     };
   });
 }
-registerAccountOwnedCache("chatActionsCache", () => void dropSavedChatParts(null));
-// The first answer after a start: another account may have used this device since.
-onAccountScope((next, previous) => { if (previous === undefined) void dropSavedChatParts(next ?? null); });
+// The records of the account that left go. The first answer after a start names
+// no such account: another one may have used this device since, so all but this one's go.
+onAccountScope((next, previous) => {
+  if (previous) void dropSavedChatParts((key) => key.startsWith(`${previous}\0`));
+  else if (previous === undefined) void dropSavedChatParts((key) => !next || !key.startsWith(`${next}\0`));
+});
 
-/** Saves what a pane's live reads answer. A read that says what this pane saved last writes nothing. */
-export function useSaveChatPart() {
-  const savedRef = useRef<{ [P in Part]?: { owner: string; value: SavedParts[P] | null; atMs: number } }>({});
-  return useCallback(function save<P extends Part>(
-    sessionId: string, part: P, value: SavedParts[P] | null, read: { atMs: number; account: AccountReadStamp },
-  ): void {
-    const account = accountScope();
-    if (account === undefined) {
-      // Read before the first account answer: saved once it is known.
-      const stop = onAccountScope(() => { stop(); save(sessionId, part, value, read); });
-      return;
-    }
-    if (account === null || !isAccountReadCurrent(read.account)) return;
-    const owner = keyOf(account, sessionId, part);
-    const last = savedRef.current[part];
-    if (last?.owner === owner && read.atMs - last.atMs < SAVE_AGAIN_MS && isStructurallyEqual(last.value, value)) return;
-    savedRef.current = { ...savedRef.current, [part]: { owner, value, atMs: read.atMs } };
-    void writeSavedChatPart(account, sessionId, part, value, read.atMs);
-  }, []);
+/** Saves what a live read of one part answered, as text (`savedSummaryOf`, `savedProofOf`, `savedAccountOf`); null means none. */
+export async function saveChatPart(
+  sessionId: string, part: Part, text: string | null, read: { atMs: number; account: AccountReadStamp },
+): Promise<void> {
+  const account = accountScope();
+  if (account === undefined) {
+    // Read before the first account answer: saved once it is known.
+    const stop = onAccountScope(() => { stop(); void saveChatPart(sessionId, part, text, read); });
+    return;
+  }
+  if (account === null || !isAccountReadCurrent(read.account)) return;
+  await writePart(account, sessionId, part, text, read.atMs);
 }
 
 /** One saved part of the open chat, read when `wanted` turns true. An awake chat passes false: no read, no subscription. */
 export function useSavedChatPart<P extends Part>(sessionId: string | null, part: P, wanted: boolean): SavedParts[P] | null {
-  const [loaded, setLoaded] = useState<{ sessionId: string; value: SavedParts[P] | null } | null>(null);
+  const [loaded, setLoaded] = useState<{ sessionId: string; accountGeneration: number; value: SavedParts[P] | null } | null>(null);
   useEffect(() => {
     if (!wanted || !sessionId) return;
     let latest = 0;
     const load = () => {
       const turn = ++latest;
       const account = accountScope();
+      const accountGeneration = accountScopeGeneration();
       setLoaded(null);
       if (!account) return;
       void readSavedChatPart(account, sessionId, part).then((value) => {
-        if (turn === latest) setLoaded({ sessionId, value });
+        if (turn === latest) setLoaded({ sessionId, accountGeneration, value });
       });
     };
     load();
     const stop = onAccountScope(load);
-    return () => { latest = -1; stop(); };
+    return () => { latest = -1; stop(); setLoaded(null); };
   }, [part, sessionId, wanted]);
-  return wanted && loaded?.sessionId === sessionId ? loaded.value : null;
+  return wanted && loaded?.sessionId === sessionId && loaded.accountGeneration === accountScopeGeneration() ? loaded.value : null;
 }

@@ -23,7 +23,7 @@ import { extractError } from "../../lib/format";
 import { registerAccountOwnedCache, useAccountOwnedDropEpoch } from "../../state/accountOwnedCaches";
 import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
 import { usePinTargetsTab } from "../../state/crossMachineLanes";
-import { useSavedChatPart, useSaveChatPart } from "../../state/chatActionsCache";
+import { saveChatPart, savedAccountOf, useSavedChatPart } from "../../state/chatActionsCache";
 import { withChatPin } from "./chatMachinePin";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { useChatActionsAvailabilityContext } from "./chatActionsCloudState";
@@ -322,13 +322,12 @@ export function ChatAccountNote({
     }),
     [provider, instanceId, credentialId, turnAccount, instances, preset, credentialLabel, subject],
   );
-  const savePart = useSaveChatPart();
   const livePrimary = scope.isRemote && !computerAway ? liveModel?.primary ?? null : null;
   const liveDetail = liveModel?.detail ?? "";
   useEffect(() => {
     if (!sessionId || !livePrimary) return;
-    savePart(sessionId, "account", { provider, primary: livePrimary, detail: liveDetail }, { atMs: Date.now(), account: accountReadStamp() });
-  }, [liveDetail, livePrimary, provider, savePart, sessionId]);
+    void saveChatPart(sessionId, "account", savedAccountOf({ provider, primary: livePrimary, detail: liveDetail }), { atMs: Date.now(), account: accountReadStamp() });
+  }, [liveDetail, livePrimary, provider, sessionId]);
   const saved = useSavedChatPart(sessionId, "account", computerAway && !liveModel);
   const savedModel = saved && (!clean(provider) || saved.provider === clean(provider))
     ? { family: saved.provider, primary: saved.primary, detail: saved.detail }

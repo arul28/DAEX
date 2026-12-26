@@ -111,9 +111,16 @@ function readDropEpoch(): number {
   return dropEpoch;
 }
 
-/** Moves each time the caches were dropped: a mounted view keyed on it clears and reads again. */
-export function useAccountOwnedDropEpoch(): number {
-  return useSyncExternalStore(subscribeDropEpoch, readDropEpoch, readDropEpoch);
+const subscribeNothing = () => () => undefined;
+const readZero = () => 0;
+
+/**
+ * Moves each time the caches were dropped: a mounted view keyed on it clears and reads again.
+ * `owned` false: the view holds nothing of an account now, so it does not subscribe and reads 0.
+ */
+export function useAccountOwnedDropEpoch(owned = true): number {
+  const read = owned ? readDropEpoch : readZero;
+  return useSyncExternalStore(owned ? subscribeDropEpoch : subscribeNothing, read, read);
 }
 
 /**

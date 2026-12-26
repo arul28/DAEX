@@ -44,8 +44,8 @@ import {
 } from "../../../shared/proofDrawerModel";
 import { Banner } from "../ui/notice/Banner";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
+import { CHANGED_WHILE_ASLEEP_MESSAGE } from "../../../shared/chatActionsGuard";
 import {
-  CHANGED_WHILE_ASLEEP_MESSAGE,
   isCitationOnlyProofArtifact,
   isShowOnlyProofArtifact,
   useChatActionsAvailabilityContext,
@@ -84,7 +84,7 @@ function relativeTime(iso: string): string {
 function assertArtifactDeletionSucceeded(result: ComputerUseArtifactDeleteResult | null): void {
   if (!result) throw new Error("Deleting proof is not available here.");
   if (result.failed.length === 0) return;
-  throw new Error(result.failed.map((failure) => failure.reason).join("; "));
+  throw new Error([...new Set(result.failed.map((failure) => failure.reason))].join("; "));
 }
 
 /**
@@ -657,8 +657,12 @@ export function ChatComputerUsePanel({
               return;
             }
           }
-          await change(pin);
-          if (isCurrent()) await onRefresh(pin);
+          try {
+            await change(pin);
+          } finally {
+            // Also after a refusal: the computer has another list than this one.
+            if (isCurrent()) await onRefresh(pin);
+          }
         }, { itemId, onError: setError });
       } catch (cause) {
         setError(plainErrorText(cause, `${BRAND.NAME} couldn't finish that action.`));
@@ -675,7 +679,9 @@ export function ChatComputerUsePanel({
 
   const handleDelete = useCallback((artifact: ComputerUseArtifactView) => {
     void changeProof(artifact.id, [artifact], async (pin) => {
-      assertArtifactDeletionSucceeded(await window.ade.computerUse.deleteArtifacts({ artifactId: artifact.id }, pin));
+      assertArtifactDeletionSucceeded(await window.ade.computerUse.deleteArtifacts({
+        artifactId: artifact.id, ...(isBrokenArtifact(artifact) ? { onlyIfBroken: true } : {}),
+      }, pin));
     });
   }, [changeProof]);
 
@@ -687,7 +693,9 @@ export function ChatComputerUsePanel({
 
   const handlePruneBroken = useCallback(() => {
     void changeProof("prune-broken", brokenArtifacts, async (pin) => {
-      assertArtifactDeletionSucceeded(await window.ade.computerUse.deleteArtifacts({ artifactIds: brokenArtifacts.map((artifact) => artifact.id) }, pin));
+      assertArtifactDeletionSucceeded(await window.ade.computerUse.deleteArtifacts({
+        artifactIds: brokenArtifacts.map((artifact) => artifact.id), onlyIfBroken: true,
+      }, pin));
     });
   }, [brokenArtifacts, changeProof]);
 

@@ -322,8 +322,8 @@ const FallbackChainEditor = lazy(() =>
 import { FallbackChainMark, FallbackChainRow } from "./fallbackChain/FallbackChainMark";
 import { ChatWorkspacePathProvider, useWorkspacePathOpener } from "./chatWorkspacePaths";
 import { ChatRuntimeScopeProvider, useChatScopeDerivation } from "./ChatRuntimeScope";
+import { CHANGED_WHILE_ASLEEP_MESSAGE, readScheduledWorkIdentity } from "../../../shared/chatActionsGuard";
 import {
-  CHANGED_WHILE_ASLEEP_MESSAGE,
   ChatActionsAvailabilityProvider,
   EMPTY_SAVED_SHELLS,
   liveScheduleMatchesShown,
@@ -336,7 +336,7 @@ import {
   type ChatActionsAvailability,
   type ChatActionWakeRowKey,
 } from "./chatActionsCloudState";
-import { savedProofOf, savedSummaryOf, useSavedChatPart, useSaveChatPart } from "../../state/chatActionsCache";
+import { savedProofOf, savedSummaryOf, saveChatPart, useSavedChatPart } from "../../state/chatActionsCache";
 import { ChatPaneRenderBoundary } from "./ChatRenderBoundary";
 import { ChatActionsToggleBadge } from "./ChatActionsToggleBadge";
 import { chatApiPin, chatReadFailure, requireChatPin, withChatPin, type ChatReadFailure } from "./chatMachinePin";
@@ -7346,7 +7346,7 @@ function AgentChatPaneContent({
   const renderSelectedSessionIdRef = useRef<string | null>(selectedSessionId);
   renderSelectedSessionIdRef.current = selectedSessionId;
   const computerUseSnapshotInFlightRef = useRef<{ sessionId: string; pinKey: string | null; generation: number; promise: Promise<ComputerUseOwnerSnapshot | null>; forced?: boolean } | null>(null);
-  const lastComputerUseSnapshotRef = useRef<{ sessionId: string; pinKey: string | null; fetchedAt: number } | null>(null);
+  const lastComputerUseSnapshotRef = useRef<{ sessionId: string; pinKey: string | null; generation: number; fetchedAt: number } | null>(null);
   const knownSessionIdsRef = useRef<Set<string>>(new Set());
   const emittedVisibleTurnsRef = useRef<Set<string>>(new Set());
   const scopedChatStreamLeaseRef = useRef<{ signature: string; release: () => void } | null>(null);
@@ -7948,10 +7948,29 @@ function AgentChatPaneContent({
   // One rule for "is this list live?" (`useChatListGeneration`): the summary and
   // the proof each keep the generation of the read that produced them.
   const { generation: listGeneration, slept: computerSlept } = useChatListGeneration(renderedSessionId, chatRuntimePin, chatActionsAway);
-  const listReadRef = useRef({ generation: listGeneration, away: chatActionsAway, tracked: isRemoteChat || computerSlept });
-  listReadRef.current = { generation: listGeneration, away: chatActionsAway, tracked: isRemoteChat || computerSlept };
-  /** Taken when a summary or proof read starts. */
-  const beginListRead = useCallback(() => ({ ...listReadRef.current, atMs: Date.now(), account: accountReadStamp() }), []);
+  const listRead = useMemo(
+    () => ({ generation: listGeneration, away: chatActionsAway, tracked: isRemoteChat || computerSlept }),
+    [chatActionsAway, computerSlept, isRemoteChat, listGeneration],
+  );
+  const listReadRef = useRef(listRead);
+  listReadRef.current = listRead;
+  const listReadSeqRef = useRef(0);
+  /** Taken when a summary or proof read starts. `seq` is the order in which they start. */
+  const beginListRead = useCallback(() => ({
+    ...listReadRef.current, seq: ++listReadSeqRef.current, atMs: Date.now(), account: accountReadStamp(),
+  }), []);
+  const answeredSummaryReadRef = useRef<{ sessionId: string; seq: number } | null>(null);
+  /**
+   * Whether the answer of a summary read may be shown: not after the answer of
+   * a read that started later. Every summary read of the open chat asks here.
+   * `answered` false: it failed, or a cached list answered it, so it keeps no other answer out.
+   */
+  const takeSummaryRead = useCallback((sessionId: string, read: { seq: number }, answered: boolean) => {
+    const last = answeredSummaryReadRef.current;
+    if (last?.sessionId === sessionId && last.seq > read.seq) return false;
+    if (answered) answeredSummaryReadRef.current = { sessionId, seq: read.seq };
+    return true;
+  }, []);
   const [summaryGeneration, setSummaryGeneration] = useState<number | null>(null);
   const summaryNotRead = (isRemoteChat || computerSlept) && summaryGeneration !== listGeneration;
   const proofNotRead = !renderedStateSnapshot || computerUseSnapshot?.generation !== listGeneration;
@@ -7961,13 +7980,12 @@ function AgentChatPaneContent({
   const proofIsSaved = computerSlept && proofNotRead;
   const savedSummary = useSavedChatPart(renderedSessionId, "summary", summaryIsSaved);
   const savedProof = useSavedChatPart(renderedSessionId, "proof", proofIsSaved);
-  const saveChatPart = useSaveChatPart();
   /** A complete summary that the chat's own computer answered to `read`. A chat on this computer keeps none of this. */
   const noteLiveSummary = useCallback((summary: AgentChatSessionSummary, read: ReturnType<typeof beginListRead>) => {
     if (!read.tracked || read.away || isSavedCopySummary(summary) || isAccountAnsweredPin(chatRuntimePinRef.current)) return;
     setSummaryGeneration(read.generation);
-    saveChatPart(summary.sessionId, "summary", savedSummaryOf(summary), read);
-  }, [saveChatPart]);
+    void saveChatPart(summary.sessionId, "summary", savedSummaryOf(summary), read);
+  }, []);
   const resolveSavedSummary = (sessionId: string | null, held: AgentChatSessionSummary | null) => resolveSavedChatSummary({
     sessionId, held, saved: sessionId === renderedSessionId ? savedSummary : null,
     fallbackRow: sessionId === selectedSessionId ? selectedChatRow : null,
@@ -9543,10 +9561,14 @@ function AgentChatPaneContent({
         const live = await api.getSummary({ sessionId }, pin);
         if (!isCurrent()) return;
         if (!live) throw new Error(`${BRAND.NAME} couldn't read this chat from its computer. Try again.`);
-        setSessions((prev) => (prev.some((session) => session.sessionId === sessionId)
-          ? prev.map((session) => (session.sessionId === sessionId ? live : session))
-          : [...prev, live]));
-        noteLiveSummary(live, read);
+        if (takeSummaryRead(sessionId, read, true)) {
+          // A list read before this one must not come back from its cache.
+          invalidateAgentChatSessionListCache(live.laneId ? { laneId: live.laneId } : undefined);
+          setSessions((prev) => (prev.some((session) => session.sessionId === sessionId)
+            ? prev.map((session) => (session.sessionId === sessionId ? live : session))
+            : [...prev, live]));
+          noteLiveSummary(live, read);
+        }
         if (!unchanged(live)) {
           setError(CHANGED_WHILE_ASLEEP_MESSAGE);
           return;
@@ -9554,7 +9576,7 @@ function AgentChatPaneContent({
       }
       await change(pin);
     });
-  }, { itemId, onError: setError }).catch((changeError) => setError(errorMessage(changeError))), [beginListRead, noteLiveSummary, runActionOnChatComputer]);
+  }, { itemId, onError: setError }).catch((changeError) => setError(errorMessage(changeError))), [beginListRead, noteLiveSummary, runActionOnChatComputer, takeSummaryRead]);
   // Every goal control: the shared `chat.setGoal` ... `chat.clearGoal`
   // actions, sent to the chat's own machine by its pin. The brain picks the
   // provider's engine. Wakes a sleeping cloud computer first when needed.
@@ -11616,6 +11638,7 @@ function AgentChatPaneContent({
     // The pane moved to another chat (or unmounted) while this read was in
     // flight; its answer belongs to nobody on screen now.
     if (lockedSummarySessionRef.current !== lockSessionId) return summary;
+    if (!takeSummaryRead(lockSessionId, read, summary != null)) return summary;
 
     // The summary is the only source of this chat's title and model. A failed
     // read (the brain restarting, a slow warm-up) keeps the summary already
@@ -11662,7 +11685,7 @@ function AgentChatPaneContent({
     draftSelectionLockedRef.current = false;
     setSelectedSessionId(lockSessionId);
     return summary;
-  }, [beginListRead, initialSessionSummary, lockSessionId, noteLiveSummary, resetLockedSummaryRetry, scheduleLockedSummaryRetry, setSelectedSessionId]);
+  }, [beginListRead, initialSessionSummary, lockSessionId, noteLiveSummary, resetLockedSummaryRetry, scheduleLockedSummaryRetry, setSelectedSessionId, takeSummaryRead]);
   const refreshLockedSessionSummary = useCallback((options?: { force?: boolean }) => {
     if (!lockSessionId || launchAwaitingSessionRef.current) return runLockedSessionSummaryRead(options);
     const pinKey = chatRuntimePinRef.current?.key ?? null;
@@ -11734,8 +11757,9 @@ function AgentChatPaneContent({
       chatRuntimePinRef.current,
     );
     const rows = allRows.filter((session) => !session.archivedAt);
-    const readRow = options?.force ? rows.find((row) => row.sessionId === selectedSessionIdRef.current) : undefined;
-    if (readRow) noteLiveSummary(readRow, read);
+    const openRow = rows.find((row) => row.sessionId === selectedSessionIdRef.current);
+    const openRowIsOld = openRow != null && !takeSummaryRead(openRow.sessionId, read, options?.force === true);
+    if (openRow && !openRowIsOld && options?.force) noteLiveSummary(openRow, read);
     const nextArchived = sortSessionSummariesByRecency(
       allRows.filter((session) => Boolean(session.archivedAt)),
       localTouchBySessionRef.current,
@@ -11745,7 +11769,10 @@ function AgentChatPaneContent({
     // pane, composer included.
     setArchivedSessions((prev) => reuseStructurallyEqualArray(nextArchived, prev));
     const nextRows = sortSessionSummariesByRecency(rows, localTouchBySessionRef.current);
-    setSessions((prev) => reuseStructurallyEqualArray(nextRows, prev));
+    setSessions((prev) => reuseStructurallyEqualArray(
+      openRowIsOld ? nextRows.map((row) => (row === openRow ? prev.find((held) => held.sessionId === row.sessionId) ?? row : row)) : nextRows,
+      prev,
+    ));
     const retainedSessionIds = buildRetainedChatSessionIds({
       rows: nextRows,
       selectedSessionId: selectedSessionIdRef.current,
@@ -11877,7 +11904,7 @@ function AgentChatPaneContent({
       }
       return nextSelectedSessionId;
     });
-  }, [beginListRead, forceDraft, initialSessionId, laneId, lockSessionId, lockedSingleSessionMode, noteLiveSummary, preferDraftStart, refreshLockedSessionSummary, setSelectedSessionId]);
+  }, [beginListRead, forceDraft, initialSessionId, laneId, lockSessionId, lockedSingleSessionMode, noteLiveSummary, preferDraftStart, refreshLockedSessionSummary, setSelectedSessionId, takeSummaryRead]);
 
   const refreshComputerUseSnapshot = useCallback(async (
     sessionId: string | null,
@@ -11914,13 +11941,16 @@ function AgentChatPaneContent({
     // this project's runtime; asking the project would only miss. A computer
     // that is away is asked only through the pin a click just woke.
     if (isBoundScopePane || (read.away && !livePin)) return null;
+    // The first proof read after a wake reads the computer itself, whatever woke
+    // it: a cached answer can be from before the sleep.
+    const fresh = livePin != null || (read.tracked && lastComputerUseSnapshotRef.current?.generation !== read.generation);
     const readSequence = ++computerUseReadSequence;
     let request: Promise<ComputerUseOwnerSnapshot | null> | null = null;
     request = (async () => {
       try {
         const snapshot = await window.ade.computerUse.getOwnerSnapshot({
           owner: { kind: "chat_session", id: sessionId },
-        }, requireChatPin(livePin ?? chatRuntimePinRef.current), livePin ? { fresh: true } : undefined);
+        }, requireChatPin(livePin ?? chatRuntimePinRef.current), fresh ? { fresh } : undefined);
         if (!isReadStillOwned(pinKey, read.account)) return null;
         // An older desktop host can answer null; treat it as a failed read
         // so the pane never stores (and renders) an empty snapshot.
@@ -11928,12 +11958,13 @@ function AgentChatPaneContent({
         lastComputerUseSnapshotRef.current = {
           sessionId,
           pinKey,
+          generation: read.generation,
           fetchedAt: Date.now(),
         };
         writeComputerUseSnapshotCache(pinKey, sessionId, snapshot, readSequence);
         // The pane moves to the woken computer's pin after the change: the same list is there.
         if (livePin && livePin.key !== pinKey) writeComputerUseSnapshotCache(livePin.key, sessionId, snapshot, readSequence);
-        if (read.tracked) saveChatPart(sessionId, "proof", savedProofOf(snapshot.artifacts), read);
+        if (read.tracked) void saveChatPart(sessionId, "proof", savedProofOf(snapshot.artifacts), read);
         // A read that a newer one replaced writes nothing: its data is older.
         if (selectedSessionIdRef.current === sessionId && computerUseSnapshotInFlightRef.current?.promise === request) {
           setComputerUseSnapshot((current) => (
@@ -11969,7 +12000,7 @@ function AgentChatPaneContent({
     computerUseSnapshotInFlightRef.current = { sessionId, pinKey, generation: read.generation, promise: request, forced: Boolean(options?.force) };
     // A failure is reflected by clearing the visible snapshot for the active session.
     return request;
-  }, [beginListRead, isBoundScopePane, saveChatPart]);
+  }, [beginListRead, isBoundScopePane]);
   useOnAccountOwnedDrop(chatRuntimePinKey, () => {
     computerUseSnapshotInFlightRef.current = null;
     lastComputerUseSnapshotRef.current = null;
@@ -27725,10 +27756,17 @@ function AgentChatPaneContent({
         });
       } : undefined}
       onCancelScheduledWork={selectedSessionId ? (schedule) => {
+        const ifUnchanged = readScheduledWorkIdentity(effectiveSelectedSession?.scheduledWork?.find((item) => item.id === schedule.id));
         void runSummaryChange("schedule", schedule.id, selectedSessionId, (live) => (
           liveScheduleMatchesShown(live.scheduledWork?.find((item) => item.id === schedule.id), schedule)
         ), async (pin) => {
-          const result = await agentChatApiRef.current.cancelScheduledWork({ sessionId: selectedSessionId, scheduleId: schedule.id }, pin);
+          const result = await agentChatApiRef.current.cancelScheduledWork({
+            sessionId: selectedSessionId, scheduleId: schedule.id, ...(ifUnchanged ? { ifUnchanged } : {}),
+          }, pin).catch((cancelError: unknown) => {
+            // Refused: the row on the screen is not what the computer has.
+            void refreshSessions({ force: true }).catch(() => undefined);
+            throw cancelError;
+          });
           const gone = result.providerCancellationConfirmed || result.schedule.status === "cancelled";
           patchSessionSummary(selectedSessionId, ({ scheduledWork = [] }) => ({
             scheduledWork: gone

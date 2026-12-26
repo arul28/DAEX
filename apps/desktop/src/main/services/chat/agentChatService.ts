@@ -23,6 +23,7 @@ import { wrapCtoMidTaskText } from "../../../shared/chatOutputContext";
 import { githubExtraHeaderGitEnv, runGitWithGithubAuthFallback } from "../git/gitTransportAuth";
 import { markFeatureFound } from "../onboarding/featureFound";
 import { COMPACT_FIRST_MIN_TOKENS, compactFirstIdleMs, compactFirstIdleMsFromEnv, compactFirstMinTokensFromEnv, compactFirstOffer, compactFirstSupportedProvider, startsNewProviderContext, warmIdleCompactAtMs } from "../../../shared/compactFirst";
+import { CHANGED_WHILE_ASLEEP_MESSAGE, isScheduledWorkUnchanged } from "../../../shared/chatActionsGuard";
 import { AdeExpectedError, expectedErrorKind, markExpected } from "../../../shared/expectedError";
 import type { CtoAccountCopyRoutine } from "../../../shared/ctoAccountCopy";
 import {
@@ -272,6 +273,7 @@ import {
   createChatScheduledWorkScheduler,
   isSteadyRecurringCron,
   nextChatScheduledCronFireAt,
+  type ChatScheduledWorkCheck,
   type ChatScheduledWorkRecord,
   type ChatScheduledWorkScheduler,
   type ChatScheduledWorkStatus,
@@ -100309,7 +100311,7 @@ export function createAgentChatService(args: {
 
   const requestClaudeScheduledWorkCancellation = async (
     schedules: ChatScheduledWorkRecord[],
-    options: { awaitConfirmation: boolean; preserveAutoPause?: boolean },
+    options: { awaitConfirmation: boolean; preserveAutoPause?: boolean; check?: ChatScheduledWorkCheck },
   ): Promise<{
     schedules: ChatScheduledWorkRecord[];
     providerCancellationRequested: boolean;
@@ -100327,7 +100329,7 @@ export function createAgentChatService(args: {
     const originalPauseFlags = new Map(schedules.map((schedule) => [schedule.id, schedule.pausedFlag]));
     if (!preserveAutoPause) {
       await Promise.all(schedules.map(async (schedule) =>
-        await scheduledWorkScheduler!.setSchedulePaused(schedule.id, true) ?? schedule));
+        await scheduledWorkScheduler!.setSchedulePaused(schedule.id, true, { check: options.check }) ?? schedule));
     }
     const managed = managedSessions.get(sessionId);
     const currentProviderSessionId = (
@@ -100366,7 +100368,7 @@ export function createAgentChatService(args: {
         return;
       }
       await Promise.all(staleOwnerSchedules.map(async (schedule) =>
-        await scheduledWorkScheduler!.cancel(schedule.id) ?? schedule));
+        await scheduledWorkScheduler!.cancel(schedule.id, options.check) ?? schedule));
       logger.warn("agent_chat.claude_scheduled_work_forgotten_after_owner_change", {
         sessionId,
         scheduleCount: staleOwnerSchedules.length,
@@ -100476,6 +100478,7 @@ export function createAgentChatService(args: {
   const cancelScheduledWork = async ({
     sessionId,
     scheduleId,
+    ifUnchanged,
   }: AgentChatCancelScheduledWorkArgs): Promise<AgentChatCancelScheduledWorkResult> => {
     const normalizedSessionId = sessionId.trim();
     const normalizedScheduleId = scheduleId.trim();
@@ -100489,8 +100492,17 @@ export function createAgentChatService(args: {
       .list(normalizedSessionId)
       .find((schedule) => schedule.id === normalizedScheduleId);
     if (!existing) {
-      throw new AdeExpectedError(`Scheduled work '${normalizedScheduleId}' was not found in chat '${normalizedSessionId}'.`, "user");
+      throw new AdeExpectedError(ifUnchanged
+        ? CHANGED_WHILE_ASLEEP_MESSAGE
+        : `Scheduled work '${normalizedScheduleId}' was not found in chat '${normalizedSessionId}'.`, "user");
     }
+    const check: ChatScheduledWorkCheck | undefined = ifUnchanged && ((current) => {
+      if (!isScheduledWorkUnchanged(toScheduledWorkItem(current), ifUnchanged)) {
+        throw new AdeExpectedError(CHANGED_WHILE_ASLEEP_MESSAGE, "user");
+      }
+    });
+    // Before the notes below; the scheduler runs it again in the step that cancels.
+    check?.(existing);
     if (isAutoResumeScheduledWork(existing)) {
       autoResume.noteScheduleDismissed(normalizedSessionId);
     }
@@ -100499,7 +100511,7 @@ export function createAgentChatService(args: {
     if (existing.provider === "claude") {
       const cancellation = await requestClaudeScheduledWorkCancellation(
         [existing],
-        { awaitConfirmation: false },
+        { awaitConfirmation: false, check },
       );
       const [current = existing] = cancellation.schedules;
       return {
@@ -100508,7 +100520,7 @@ export function createAgentChatService(args: {
         providerCancellationConfirmed: cancellation.providerCancellationConfirmed,
       };
     }
-    const cancelled = await scheduledWorkScheduler.cancel(normalizedScheduleId) ?? existing;
+    const cancelled = await scheduledWorkScheduler.cancel(normalizedScheduleId, check) ?? existing;
     if (existing.id.startsWith(DROID_LOOP_SCHEDULE_PREFIX)) {
       // Droid has no call that stops its loop from outside, and the loop lives
       // only as long as the chat's Droid process. Between turns, end that

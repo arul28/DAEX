@@ -175,12 +175,17 @@ export function cloudConnectionMachineKey(machineId: string): string | null {
 const locations = new Map<string, SavedChatLocation>();
 /** O(1) index of deleted machine target IDs → account machineKey (`goneSavedChatsMachineKey`). */
 const goneMachineKeyByMachineId = new Map<string, string>();
+/** Index of the first saved copy of each chat (`savedChatLocationForSession`). */
+const locationBySession = new Map<string, SavedChatLocation>();
 const locationKey = (pinKey: string, sessionId: string) => `${pinKey}\0${sessionId}`;
 const locationListeners = new Set<() => void>();
 
-function rebuildGoneMachineIndex(): void {
+/** Runs after each change of `locations`. */
+function rebuildLocationIndexes(): void {
   goneMachineKeyByMachineId.clear();
+  locationBySession.clear();
   for (const location of locations.values()) {
+    if (!locationBySession.has(location.chatId)) locationBySession.set(location.chatId, location);
     if (location.computerGone && !goneMachineKeyByMachineId.has(location.machineId)) {
       goneMachineKeyByMachineId.set(location.machineId, location.machineKey);
     }
@@ -202,7 +207,7 @@ export function replaceSavedChatLocations(next: Array<{ pinKey: string; location
   for (const { pinKey, location } of next) {
     locations.set(locationKey(pinKey, location.chatId), location.pinKey ? location : { ...location, pinKey });
   }
-  rebuildGoneMachineIndex();
+  rebuildLocationIndexes();
   for (const listener of locationListeners) listener();
 }
 
@@ -218,7 +223,7 @@ export function registerSavedChatLocation(pinKey: string, location: SavedChatLoc
     }
   }
   locations.set(nextKey, location.pinKey ? location : { ...location, pinKey });
-  rebuildGoneMachineIndex();
+  rebuildLocationIndexes();
   for (const listener of locationListeners) listener();
 }
 
@@ -233,6 +238,7 @@ export function patchSavedChatLocations(sessionIds: ReadonlySet<string>, patch: 
       });
     }
   }
+  rebuildLocationIndexes();
 }
 
 /** The saved copy for this chat on this pin, while its machine isn't connected. */
@@ -259,7 +265,7 @@ const MAX_ANSWERED_SAVED_COPIES = 200;
 registerAccountOwnedCache("cloud: saved chats locations and picks", () => {
   replaceCloudConnectionTargets([]);
   locations.clear();
-  goneMachineKeyByMachineId.clear();
+  rebuildLocationIndexes();
   answeredSavedCopies.clear();
   queuedChatPicks.clear();
   sentChatPicks.clear();
@@ -288,10 +294,7 @@ export function savedChatIdsForLanes(laneIds: ReadonlySet<string>): string[] {
  * not found"): the chat is the same on any machine that saved it.
  */
 export function savedChatLocationForSession(sessionId: string): SavedChatLocation | null {
-  for (const location of locations.values()) {
-    if (location.chatId === sessionId) return location;
-  }
-  return null;
+  return locationBySession.get(sessionId) ?? null;
 }
 
 /** The account key of a deleted computer whose saved chats show under a connection this window still has. */

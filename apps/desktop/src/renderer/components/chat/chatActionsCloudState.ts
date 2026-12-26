@@ -37,7 +37,6 @@ import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { cloudWakeFailureSentence, useChatMachineWake } from "./useChatMachineWake";
 
 /** Exact copy shown when a destructive action finds the live item changed during sleep. */
-export const CHANGED_WHILE_ASLEEP_MESSAGE = "This changed while the computer slept. Look again.";
 
 /** The four distinct states of a chat's computer (never conflate asleep and disconnected). */
 export type ChatMachineReachState = "awake" | "asleep" | "disconnected" | "deleted";
@@ -119,9 +118,9 @@ export type ChatListGeneration = {
  * reads the whole list again first.
  */
 export function useChatListGeneration(sessionId: string | null, pin: OpenProjectBinding | null, away: boolean): ChatListGeneration {
-  const accountEpoch = useAccountOwnedDropEpoch();
-  const ref = useRef({ sessionId, accountEpoch, pin, away: false, generation: 0, slept: false });
-  const previous = ref.current;
+  const accountEpoch = useAccountOwnedDropEpoch(pin?.kind === "remote");
+  const ref = useRef<ChatListGeneration & { sessionId: string | null; accountEpoch: number; pin: OpenProjectBinding | null; away: boolean } | null>(null);
+  const previous = ref.current ??= { sessionId, accountEpoch, pin, away: false, generation: 0, slept: false };
   if (previous.sessionId !== sessionId || previous.accountEpoch !== accountEpoch || previous.pin !== pin || previous.away !== away) {
     const sameChat = previous.sessionId === sessionId && previous.accountEpoch === accountEpoch;
     const changed = !sameChat || !sameChatComputer(previous.pin, pin) || (away && !previous.away);
@@ -183,6 +182,9 @@ type WakeOutcome = { ok: true; livePin: OpenProjectBinding | null } | { ok: fals
 type PendingEntry = { rowKey: ChatActionWakeRowKey; itemKey: string; waking: boolean; isCurrent: () => boolean; promise: Promise<unknown> };
 const makeItemKey = (rowKey: ChatActionWakeRowKey, itemId?: string | null) => (itemId ? `${rowKey}\0${itemId}` : rowKey);
 
+const NO_KEYS: ReadonlySet<string> = new Set();
+const NOTHING_PENDING: { waking: ReadonlySet<string>; pending: ReadonlySet<string> } = { waking: NO_KEYS, pending: NO_KEYS };
+
 function sameSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
   if (a.size !== b.size) return false;
   for (const k of a) if (!b.has(k)) return false;
@@ -192,12 +194,11 @@ function sameSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
 export function useChatActionsAvailability(): ChatActionsAvailability {
   const scope = useChatRuntimeScope();
   const machine = useChatMachineWake();
-  const accountEpoch = useAccountOwnedDropEpoch();
-  const [pendingUi, setPendingUi] = useState<{ waking: ReadonlySet<string>; pending: ReadonlySet<string> }>(
-    () => ({ waking: new Set(), pending: new Set() }),
-  );
+  const accountEpoch = useAccountOwnedDropEpoch(scope.isRemote);
+  const [pendingUi, setPendingUi] = useState(NOTHING_PENDING);
   const opGenRef = useRef(0);
-  const pendingOpsRef = useRef<Map<string, PendingEntry>>(new Map());
+  /** Made at the first click. */
+  const pendingOpsRef = useRef<Map<string, PendingEntry> | null>(null);
   const wakeInFlightRef = useRef<{ isCurrent: () => boolean; promise: Promise<WakeOutcome> } | null>(null);
   const followCancelRef = useRef<(() => void) | null>(null);
   const sessionIdRef = useRef(scope.sessionId);
@@ -216,7 +217,7 @@ export function useChatActionsAvailability(): ChatActionsAvailability {
     watchCloudState ? adeCloudLaneComputersNow : NO_CLOUD_COMPUTERS,
     watchCloudState ? adeCloudLaneComputersNow : NO_CLOUD_COMPUTERS,
   );
-  const reachState = resolveMachineReachState({
+  const reachState = scope.online && !gone && scope.scoutRests === undefined ? "awake" : resolveMachineReachState({
     online: scope.online,
     computerGone: gone,
     binding: scope.pin ?? scope.binding,
@@ -235,7 +236,7 @@ export function useChatActionsAvailability(): ChatActionsAvailability {
   const syncPendingUi = useCallback(() => {
     const nextWaking = new Set<string>();
     const nextPending = new Set<string>();
-    for (const entry of pendingOpsRef.current.values()) {
+    for (const entry of pendingOpsRef.current?.values() ?? []) {
       nextPending.add(entry.rowKey);
       nextPending.add(entry.itemKey);
       if (entry.waking) {
@@ -259,9 +260,9 @@ export function useChatActionsAvailability(): ChatActionsAvailability {
     followCancelRef.current?.();
     followCancelRef.current = null;
     wakeInFlightRef.current = null;
-    if (pendingOpsRef.current.size > 0) {
+    if (pendingOpsRef.current?.size) {
       pendingOpsRef.current.clear();
-      setPendingUi((prev) => (prev.waking.size === 0 && prev.pending.size === 0 ? prev : { waking: new Set(), pending: new Set() }));
+      setPendingUi(NOTHING_PENDING);
     }
   }, [accountEpoch, scope.sessionId]);
 
@@ -291,7 +292,8 @@ export function useChatActionsAvailability(): ChatActionsAvailability {
 
     // Always dedupe against any in-flight operation FIRST — even if the computer
     // just flipped online while a previous wake/verification is still running.
-    const existingOp = pendingOpsRef.current.get(opKey);
+    const pendingOps = pendingOpsRef.current ??= new Map();
+    const existingOp = pendingOps.get(opKey);
     if (existingOp?.isCurrent()) return existingOp.promise as Promise<T | undefined>;
     if (away && !canWake) return Promise.resolve(undefined);
 
@@ -345,10 +347,10 @@ export function useChatActionsAvailability(): ChatActionsAvailability {
         reportError(plainErrorText(error, "Please try again."));
         return undefined;
       } finally {
-        if (pendingOpsRef.current.get(opKey) === entry) {
-          pendingOpsRef.current.delete(opKey);
+        if (pendingOps.get(opKey) === entry) {
+          pendingOps.delete(opKey);
           if (opGenRef.current === startGen) syncPendingUi();
-          const follow = pendingOpsRef.current.size === 0 ? followRef.current : null;
+          const follow = pendingOps.size === 0 ? followRef.current : null;
           if (follow) {
             followRef.current = null;
             void import("../../lib/otherMachineNavigation").then(({ followSessionToMachine }) => {
@@ -361,7 +363,7 @@ export function useChatActionsAvailability(): ChatActionsAvailability {
       }
     })();
     entry.promise = opPromise;
-    pendingOpsRef.current.set(opKey, entry);
+    pendingOps.set(opKey, entry);
     syncPendingUi();
     return opPromise;
   }, [accountEpoch, away, canWake, hasCloudConnectApi, isMac, machine, syncPendingUi]);

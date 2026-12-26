@@ -220,6 +220,8 @@ export const PROOF_LISTING_ARTIFACT_FILTER: {
 export type ComputerUseArtifactDeleteArgs = {
   artifactId?: string | null;
   artifactIds?: string[] | null;
+  /** Refuse an artifact whose file can be served now: the person removed a broken one. Older hosts ignore it. */
+  onlyIfBroken?: boolean;
 };
 
 export type ComputerUseArtifactDeleteOutcome = {

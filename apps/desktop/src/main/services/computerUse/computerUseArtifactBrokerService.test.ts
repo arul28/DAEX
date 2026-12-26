@@ -448,6 +448,30 @@ describe("computerUseArtifactBrokerService", () => {
     expect(repeat.failed).toEqual([]);
   });
 
+  it("refuses to remove a broken artifact whose file is back", async () => {
+    const broker = createComputerUseArtifactBrokerService({
+      db,
+      projectId: "project-1",
+      projectRoot,
+      logger: createLogger(),
+    });
+    const { artifacts } = await broker.ingestAsync({
+      backend: { name: "ade-cli", style: "manual" },
+      owners: [{ kind: "chat_session", id: "chat-1" }],
+      inputs: [{ kind: "console_logs", title: "Notes", text: "hello" }],
+    });
+    const artifactId = artifacts[0]!.id;
+    const filePath = path.join(projectRoot, artifacts[0]!.uri);
+
+    const refused = broker.deleteArtifacts({ artifactId, onlyIfBroken: true });
+    expect(refused).toMatchObject({ deleted: [], failed: [{ artifactId }] });
+    expect(fs.existsSync(filePath)).toBe(true);
+    expect(broker.listArtifacts({ artifactId })).toHaveLength(1);
+
+    fs.rmSync(filePath);
+    expect(broker.deleteArtifacts({ artifactId, onlyIfBroken: true }).deleted).toMatchObject([{ artifactId }]);
+  });
+
   it("keeps shared stored bytes until the final artifact record is deleted", async () => {
     const canonicalProjectRoot = fs.realpathSync(projectRoot);
     const broker = createComputerUseArtifactBrokerService({

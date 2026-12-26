@@ -118,7 +118,7 @@ function useAccountProof(
   read: () => Promise<CloudSavedChatProofResult | null>,
   askAgainMs: readonly number[] = NEVER_ASKED_AGAIN,
 ): SavedChatProofState {
-  const accountEpoch = useAccountOwnedDropEpoch();
+  const accountEpoch = useAccountOwnedDropEpoch(key != null);
   const [answer, setAnswer] = useState<{ epoch: number; key: string; tag: ReachTag; proof: CloudSavedChatProofResult | null } | null>(null);
   // `key` names everything the read asks for, so the effect follows it alone.
   const readRef = useRef(read);

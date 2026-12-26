@@ -60,11 +60,20 @@ describe("chatActionsCache", () => {
     vi.resetModules();
     const { publishAccountStatus } = await import("../lib/account");
     const cache = await import("./chatActionsCache");
-    const { accountScope } = await import("./accountScopedStorage");
+    const { accountReadStamp, accountScope } = await import("./accountScopedStorage");
     const signIn = (next: string) => publishAccountStatus({ signedIn: true, userId: next } as AdeAccountStatus);
     accountScope();
     signIn(userId);
-    return { ...cache, signIn };
+    /** What a pane does with a live answer: `atMs` is when its read started. */
+    const answered = (sessionId: string, atMs: number, value: ComputerUseArtifactView[] | AgentChatSessionSummary, account = accountReadStamp()) => (
+      Array.isArray(value)
+        ? cache.saveChatPart(sessionId, "proof", cache.savedProofOf(value), { atMs, account })
+        : cache.saveChatPart(sessionId, "summary", cache.savedSummaryOf(value), { atMs, account })
+    );
+    const proofIds = async (sessionId: string, account = userId) => (
+      (await cache.readSavedChatPart(account, sessionId, "proof"))?.map((item) => item.id) ?? null
+    );
+    return { ...cache, signIn, answered, proofIds, accountReadStamp };
   }
 
   beforeEach(() => {
@@ -77,53 +86,62 @@ describe("chatActionsCache", () => {
   it("keeps two windows from undoing each other's parts, or bringing back an older read", async () => {
     const first = await openWindow("user-a");
     const second = await openWindow("user-a");
-    const goal = first.savedSummaryOf(summary("Keep the tests green"));
 
     await Promise.all([
-      first.writeSavedChatPart("user-a", "chat", "summary", goal, 100),
-      second.writeSavedChatPart("user-a", "chat", "proof", [proof("p1"), proof("p2")], 100),
+      first.answered("chat", 100, summary("Keep the tests green")),
+      second.answered("chat", 100, [proof("p1"), proof("p2")]),
     ]);
     // The second window's read is newer; the first window's late answer still has the deleted proof.
-    await second.writeSavedChatPart("user-a", "chat", "proof", [proof("p2")], 300);
-    await first.writeSavedChatPart("user-a", "chat", "proof", [proof("p1"), proof("p2")], 200);
-    expect((await first.readSavedChatPart("user-a", "chat", "proof"))?.map((item) => item.id)).toEqual(["p2"]);
-    expect(await second.readSavedChatPart("user-a", "chat", "summary")).toEqual(goal);
+    await second.answered("chat", 300, [proof("p2")]);
+    await first.answered("chat", 200, [proof("p1"), proof("p2")]);
+    expect(await first.proofIds("chat")).toEqual(["p2"]);
+    expect((await second.readSavedChatPart("user-a", "chat", "summary"))?.fields.codexGoal?.objective).toBe("Keep the tests green");
 
-    // An empty live answer deletes the part, and an older read cannot bring it back.
-    await second.writeSavedChatPart("user-a", "chat", "summary", null, 400);
-    await first.writeSavedChatPart("user-a", "chat", "summary", goal, 350);
-    expect(await first.readSavedChatPart("user-a", "chat", "summary")).toBeNull();
+    // The first window reads "none", the second one saves a new picture, and
+    // the first one reads "none" again: the same answer as before still counts.
+    await first.answered("chat", 400, []);
+    await second.answered("chat", 500, [proof("p3")]);
+    await first.answered("chat", 600, []);
+    await second.answered("chat", 550, [proof("p3")]);
+    expect(await second.proofIds("chat")).toBeNull();
   });
 
   it("keeps the size limit over the records of every window, oldest use first", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
       const windows = [await openWindow("user-a"), await openWindow("user-a")];
-      const large = Array.from({ length: 50 }, (_, index) => proof(`p${index}`, "x".repeat(400)));
+      const large = Array.from({ length: 200 }, (_, index) => proof(`p${index}`, "x".repeat(400)));
       for (let index = 0; index < 30; index += 1) {
         vi.setSystemTime(1_000 + index);
-        await windows[index % 2]!.writeSavedChatPart("user-a", `chat-${index}`, "proof", large, index);
+        await windows[index % 2]!.answered(`chat-${index}`, index, large);
         // A read while the computer is away counts as a use.
-        await windows[0]!.readSavedChatPart("user-a", "chat-0", "proof");
+        await windows[0]!.proofIds("chat-0");
       }
-      const bytes = [...db.stores.uses!.values()].reduce<number>((sum, use) => sum + (use as { bytes: number }).bytes, 0);
-      expect(bytes).toBeGreaterThan(256 * 1024);
-      expect(bytes).toBeLessThanOrEqual(512 * 1024);
-      expect(await windows[1]!.readSavedChatPart("user-a", "chat-0", "proof")).not.toBeNull();
-      expect(await windows[1]!.readSavedChatPart("user-a", "chat-1", "proof")).toBeNull();
-      expect(await windows[1]!.readSavedChatPart("user-a", "chat-29", "proof")).not.toBeNull();
+      const texts = [...db.stores.parts!.values()] as string[];
+      expect(Math.max(...texts.map((text) => text.length))).toBeLessThanOrEqual(32 * 1024);
+      const total = texts.reduce((sum, text) => sum + text.length, 0);
+      expect(total).toBeGreaterThan(256 * 1024);
+      expect(total).toBeLessThanOrEqual(512 * 1024);
+      expect(await windows[1]!.proofIds("chat-0")).not.toBeNull();
+      expect(await windows[1]!.proofIds("chat-1")).toBeNull();
+      expect(await windows[1]!.proofIds("chat-29")).not.toBeNull();
       expect(db.stores.parts!.size).toBe(db.stores.uses!.size);
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it("clears everything at an account change and never keeps the last account's late read", async () => {
-    const app = await openWindow("user-a");
-    await app.writeSavedChatPart("user-a", "chat", "proof", [proof("p1")], 100);
-    app.signIn("user-b");
-    await app.writeSavedChatPart("user-a", "chat", "summary", app.savedSummaryOf(summary("Old account")), 200);
-    expect(await app.readSavedChatPart("user-b", "chat", "proof")).toBeNull();
-    expect(db.stores.parts!.size).toBe(0);
+  it("deletes only the account that left, also when a window hears of it late", async () => {
+    const first = await openWindow("user-a");
+    const second = await openWindow("user-a");
+    await first.answered("chat", 100, [proof("a1")]);
+    const beforeTheChange = first.accountReadStamp();
+    first.signIn("user-b");
+    await first.answered("chat", 200, [proof("b1")]);
+    // Neither the late answer of the last account nor the other window's late news touches the new one.
+    await first.answered("chat", 300, [proof("a2")], beforeTheChange);
+    second.signIn("user-b");
+    expect(await second.proofIds("chat", "user-b")).toEqual(["b1"]);
+    expect([...db.stores.parts!.keys()].every((key) => key.startsWith("user-b"))).toBe(true);
   });
 });
