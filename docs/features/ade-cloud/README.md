@@ -2329,7 +2329,8 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   (`WhereScope`), and the push relay sends its value only to those. Off on one
   computer removes that computer's copy, after the account has the newest one,
   and frees the renewal for another computer. It never runs the logout of a
-  copied provider; only "Sign out everywhere" ends a login. A login that is
+  copied provider; only "Sign out everywhere" ends a login (Codex at OpenAI,
+  OpenCode at opencode.ai; the answer says when it could not). A login that is
   never copied (Copilot's own, Muse's, one in the OS keyring) signs out on its
   own computer (`ai/providerOwnSignOut.ts`). "Switch account" moves a working
   login aside and puts it back when the new sign-in does not finish

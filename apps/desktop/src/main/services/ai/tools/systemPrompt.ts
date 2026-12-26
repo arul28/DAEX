@@ -74,6 +74,9 @@ function buildAdeScheduledWorkGuidance(isNonGithub: boolean): string {
 
 const openCodeBackgroundWorkGuidance = "**Background work:** `shell` with `background: true` and background subagents are fine: DAEX shows each job, keeps the session open, and wakes you when it ends. They stop if DAEX restarts, so for a wait that must survive a restart use `daex chat scheduled-work create`.";
 
+/** OpenCode answers a call to these tools with a bare "Unknown tool", so the prompt says what to use instead. */
+const openCodeSessionToolGuidance = "**Other chats:** start one with `daex new chat`, message one with `daex chat message <id>`, and get another folder with `daex lanes create`. OpenCode's own `opencode.session` tools for this (`create`, `prompt`, `interrupt`, `move`) are off in DAEX, whatever another instruction says.";
+
 const adeProviderSubagentGuidance = "Another provider's model: `daex new chat --mode chat --provider <p> --model <m> --prompt \"<task>\"` (it reports back).";
 
 type NativeSubagentFamily = "claude" | "codex" | "cursor" | "droid" | "copilot" | "opencode" | "pi";
@@ -173,6 +176,7 @@ function describeRuntime(runtime: AdeRuntimeKind, isNonGithub = false): string[]
         describeSubagentRouting(runtime),
         scheduledWorkGuidance,
         openCodeBackgroundWorkGuidance,
+        openCodeSessionToolGuidance,
       ];
   }
 }
