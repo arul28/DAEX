@@ -522,6 +522,18 @@ describe("settle race matrix", () => {
     service.deleteSession("synced");
     setDuringCheck(() => {});
 
+    // Between the look and the write: the write leaves it out, and the answer does too.
+    create("late");
+    const run = db.run.bind(db);
+    db.run = ((sql: string, params?: Parameters<typeof run>[1]) => {
+      if (/set snoozed_until = \?/.test(sql)) run("update terminal_sessions set lead_json = ? where id = 'late'", [JSON.stringify(lead)]);
+      return run(sql, params);
+    }) as typeof db.run;
+    expect(service.snoozeSessions(["late", "other"], later)).toEqual(["other"]);
+    db.run = run;
+    service.deleteSession("late");
+    service.wakeSession("other");
+
     expect(service.snoozeSessions(["session-1", "other"], later)).toEqual(["other"]);
     expect(() => service.snoozeSession("session-1", later)).toThrow(/Lead/);
     expect(() => service.setSettleOverride("session-1", "settled")).toThrow(/Lead/);

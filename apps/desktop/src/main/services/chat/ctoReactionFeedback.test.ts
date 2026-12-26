@@ -222,6 +222,9 @@ describe("a Lead's no-reply", () => {
     expect(endsQuiet()).toBe(false);
 
     // The no-reply in one command with work: the end of that work is news. A lone "." stays hidden, one that opens a word does not get lost.
+    const substituted = newLeadWakeTurn();
+    step(substituted, command("running", "npm test $(daex chat no-reply)"));
+    expect(substituted.runningWork.size).toBe(1);
     const mixed = newLeadWakeTurn();
     step(mixed, command("running", "daex chat no-reply && npm test"));
     mixed.silent = true;

@@ -844,12 +844,17 @@ export function createSessionBoardMoveActions(deps: {
       const at = new Date().toISOString();
       await applyBoardMoveStatusWrite(sessionService, sessionId, from, to);
       const written = sessionService.get(sessionId);
-      if (to === "done" && written?.lead) {
-        // Or while the settle was checked: the settle was refused, so its open question comes back, unless it asked a newer one.
+      if (to === "done" && written && !written.settledAt) {
+        // The settle was refused: it became a Lead, or a turn started, while that was checked. What the move took off
+        // comes back, unless something newer is there.
+        if (before.settleOverride && !written.settleOverride && !written.lead) {
+          sessionService.setSettleOverride(sessionId, before.settleOverride);
+        }
         if (before.attentionRequestedAt && !written.attentionRequestedAt) {
           sessionService.requestAttention(sessionId, before.attentionMessage, before.attentionSource ?? "agent_explicit");
         }
-        throw refuseLead();
+        if (written.lead) throw refuseLead();
+        return { ok: false, sessionId, from, to, changed: false, moveId: null, undoExpiresAt: null, reason: "turn_running" };
       }
       // Re-read rather than predict: the write goes through four session-service
       // methods whose own rules (a settle clearing attention, an attention

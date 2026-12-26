@@ -52,9 +52,9 @@ function asLeadInternalEvent(event: AgentChatEvent): AgentChatEvent {
 
 /**
  * The Lead's own words to DAEX (the no-reply itself, its status line): their end is no news. Alone in the command, save
- * for a `cd` before and a redirect: what else runs with them ("… no-reply && npm test") is work.
+ * for a `cd` before and a redirect: what else runs with them ("… no-reply && npm test", "npm test $(… no-reply)") is work.
  */
-const LEAD_HOUSEKEEPING_COMMAND = /^(?:[^;&|\n]*\bcd\s[^;&|\n]*&&)?[^;&|\n]*\bchat\s+(?:no-reply|note)\b(?:[^;&|\n]|>&)*$/i;
+const LEAD_HOUSEKEEPING_COMMAND = /^(?!.*(?:\$\(|`|[<>]\())(?:[^;&|\n]*\bcd\s[^;&|\n]*&&)?[^;&|\n]*\bchat\s+(?:no-reply|note)\b(?:[^;&|\n]|>&)*$/i;
 
 /** A command or a helper starts or ends. True when one ended that this turn waited for. */
 function leadWorkEnded(wake: LeadWakeTurn, event: AgentChatEvent): boolean {

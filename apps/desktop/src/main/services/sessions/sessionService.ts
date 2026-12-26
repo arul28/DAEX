@@ -681,6 +681,15 @@ export function createSessionService({
     return new Set(rows.filter((row) => parseSessionLeadConfigJson(row.leadJson)).map((row) => row.id));
   };
 
+  /**
+   * After a settle or snooze write: without the ones that another process made a Lead since the caller looked. The write
+   * itself left them out (`NOT_A_LEAD`), so nothing is reported or announced for them.
+   */
+  const withoutLeads = (ids: string[]): string[] => {
+    const leads = leadIdsAmong(ids);
+    return leads.size ? ids.filter((id) => !leads.has(id)) : ids;
+  };
+
   const refuseForLead = (sessionId: string): void => {
     if (leadIdsAmong([sessionId.trim()]).size > 0) throw new AdeExpectedError(LEAD_STAYS_OPEN_MESSAGE, "user");
   };
@@ -1834,7 +1843,7 @@ export function createSessionService({
       `,
       ids,
     );
-    const newlySettled = settling.map((row) => row.id);
+    let newlySettled = settling.map((row) => row.id);
     if (!newlySettled.length) {
       if (commitGuard && commitGuardResult) commitGuardResult.rejected = true;
       return [];
@@ -1856,6 +1865,8 @@ export function createSessionService({
         guard: SETTLE_GUARD,
         sessionIds: newlySettled,
       });
+      newlySettled = withoutLeads(newlySettled);
+      if (!newlySettled.length) return;
       // The row's settle columns are wiped by the next turn, so this line is the
       // only record of what settled a chat.
       logger?.info("session.settled", { sessionIds: newlySettled, source: options.source ?? "user" });
@@ -1905,6 +1916,7 @@ export function createSessionService({
     }
     if (announce) {
       for (const row of settling) {
+        if (!newlySettled.includes(row.id)) continue;
         // The same inference a session row gets when it is read: an old chat
         // row can carry tool type "other" and name its provider only in its
         // resume command.
@@ -3320,6 +3332,7 @@ export function createSessionService({
           ...(normalized === "settled" ? { guard: NOT_A_LEAD } : {}),
           sessionIds: [id],
         });
+        if (normalized === "settled") refuseForLead(id);
       });
     },
 
@@ -3339,10 +3352,11 @@ export function createSessionService({
         ...(normalized === "settled" ? { guard: NOT_A_LEAD } : {}),
         sessionIds: present,
       });
-      for (const id of present) {
+      const written = normalized === "settled" ? withoutLeads(present) : present;
+      for (const id of written) {
         emitChanged({ sessionId: id, reason: "meta-updated" });
       }
-      return present;
+      return written;
     },
 
     /**
@@ -3661,6 +3675,7 @@ export function createSessionService({
           `,
           [until, snoozedAt, id],
         );
+        refuseForLead(id);
       });
     },
 
@@ -3689,10 +3704,11 @@ export function createSessionService({
         `,
         [until, snoozedAt, ...present],
       );
-      for (const id of present) {
+      const written = withoutLeads(present);
+      for (const id of written) {
         emitChanged({ sessionId: id, reason: "meta-updated" });
       }
-      return present;
+      return written;
     },
 
     /**

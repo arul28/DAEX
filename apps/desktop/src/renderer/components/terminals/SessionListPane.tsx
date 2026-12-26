@@ -2635,11 +2635,11 @@ export const SessionListPane = React.memo(function SessionListPane({
     const localIds = new Set(allSessions.map((session) => session.id));
     return selectedSessions.filter((session) =>
       (localIds.has(session.id) || foreignRowBySessionId.get(session.id)?.binding != null)
-      && !isEffectiveLeadSession(session)
+      && !isEffectiveLead(session)
       && !session.settledAt
       && sessionStatusBucket(canonicalInputFromSummary(session)) !== "running"
       && !sessionNeedsYou(canonicalInputFromSummary(session)));
-  }, [allSessions, foreignRowBySessionId, selectedSessions]);
+  }, [allSessions, foreignRowBySessionId, isEffectiveLead, selectedSessions]);
   const quietlyAwaitingSessions = useMemo(
     () => awaitingInputFiltered.filter(
       (session) => !sessionNeedsYou(canonicalInputFromSummary(session)),
