@@ -1,4 +1,5 @@
 import type { AdeDb } from "../state/kvDb";
+import { settledAtSql } from "./settleLifecycleWriter";
 
 /**
  * Deletes the dead shells App Control started, so neither the Work
@@ -279,7 +280,7 @@ export function createAgentShellCleanup({
             s.status as status,
             s.exit_code as exitCode,
             s.ended_at as endedAt,
-            p.settled_at as parentSettledAt,
+            ${settledAtSql("p")} as parentSettledAt,
             p.archived_at as parentArchivedAt
           from agent_shell_cleanup c
           join terminal_sessions s on s.id = c.session_id

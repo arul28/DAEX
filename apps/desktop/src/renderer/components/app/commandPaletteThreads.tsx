@@ -508,7 +508,8 @@ export const ThreadResultRow = React.memo(function ThreadResultRow({
   const canonical = canonicalInputFromSummary(session, nowMs);
   const canonicalState = sessionCanonicalUiState(canonical);
   const isSettled = canonicalState.phase === "settled";
-  const canSettle = isSettled || !sessionIsMidFlight(canonical);
+  // A Lead can't be settled or snoozed.
+  const canSettle = !session.lead && (isSettled || !sessionIsMidFlight(canonical));
   const snoozed = isSessionSnoozed(session, nowMs);
   const providerLabel = shortToolTypeLabel(session.toolType);
   const providerAccent = providerChatAccent(entry.provider) ?? "var(--color-muted-fg)";
@@ -704,7 +705,7 @@ export const ThreadResultRow = React.memo(function ThreadResultRow({
                 {isSettled ? "Unsettle" : "Settle"}
               </button>
             ) : null}
-            {session.cloudSavedCopy !== true ? (
+            {session.cloudSavedCopy !== true && !session.lead ? (
               <button
                 type="button"
                 className={actionButtonClass}

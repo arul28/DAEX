@@ -420,12 +420,15 @@ export type ChatScheduledWorkSchedulerOptions = {
   onPersistError?(context: string, error: unknown, sessionId?: string): void;
 };
 
+export type ChatScheduledWorkCheck = (current: Readonly<ChatScheduledWorkRecord>) => void;
+
 export type ChatScheduledWorkScheduler = {
   start(): Promise<void>;
   dispose(): void;
   /** `fromSnapshot`: the provider only lists the row again, so one that waits for Resume goes on waiting. */
   upsert(schedule: ChatScheduledWorkUpsert, options?: { fromSnapshot?: boolean }): Promise<ChatScheduledWorkRecord>;
-  cancel(scheduleId: string): Promise<ChatScheduledWorkRecord | null>;
+  /** `check` throws to refuse; it sees the row in the same step as the cancel. */
+  cancel(scheduleId: string, check?: ChatScheduledWorkCheck): Promise<ChatScheduledWorkRecord | null>;
   /**
    * Settles a one-shot the provider already delivered on its own (it left the
    * provider's inventory after its fire time) as `done`, not `cancelled`.
@@ -438,7 +441,7 @@ export type ChatScheduledWorkScheduler = {
    */
   markNativeProviderStopped(scheduleId: string): Promise<ChatScheduledWorkRecord | null>;
   /** `resumeHere`: someone resumed this very row, so it also runs when it was made on another computer. */
-  setSchedulePaused(scheduleId: string, paused: boolean, options?: { resumeHere?: boolean }): Promise<ChatScheduledWorkRecord | null>;
+  setSchedulePaused(scheduleId: string, paused: boolean, options?: { resumeHere?: boolean; check?: ChatScheduledWorkCheck }): Promise<ChatScheduledWorkRecord | null>;
   /**
    * Deliver one row now, out of turn, through `fire`. A cron keeps its next
    * occurrence; a one-shot is spent the way a timer fire spends it. Refused
@@ -474,6 +477,8 @@ export type ChatScheduledWorkScheduler = {
     globallyPaused?: boolean,
     skip?: (schedule: ChatScheduledWorkRecord) => boolean,
   ): number | null;
+  /** `nextWakeAt` of every session that has one, in one pass over the schedules. */
+  nextWakeTimes(globallyPaused?: boolean, skip?: (schedule: ChatScheduledWorkRecord) => boolean): Map<string, number>;
   claimNativeFire(sessionId: string, turnId: string, scheduleId?: string): ChatScheduledWorkRecord | null;
   /**
    * A person wrote in this chat. Clears its unattended-run ledger (scheduled
@@ -897,6 +902,13 @@ export function createChatScheduledWorkScheduler(
 
   const isExpired = (schedule: ChatScheduledWorkRecord, at = now()): boolean =>
     schedule.expiresAt != null && schedule.expiresAt <= at;
+
+  /** When a pending row fires; null for one that waits for nothing. */
+  const wakeTimeOf = (schedule: ChatScheduledWorkRecord, skip?: (schedule: ChatScheduledWorkRecord) => boolean): number | null =>
+    schedule.status !== "scheduled" || schedule.pausedFlag || isExpired(schedule)
+      || schedule.fireAt == null || !Number.isFinite(schedule.fireAt) || skip?.(schedule)
+      ? null
+      : schedule.fireAt;
 
   const markTerminal = (
     schedule: ChatScheduledWorkRecord,
@@ -1767,10 +1779,11 @@ export function createChatScheduledWorkScheduler(
       return cloneSchedule(schedule);
     },
 
-    async cancel(scheduleId): Promise<ChatScheduledWorkRecord | null> {
+    async cancel(scheduleId, check): Promise<ChatScheduledWorkRecord | null> {
       await start();
       const schedule = schedules.get(scheduleId);
       if (!schedule) return null;
+      check?.(schedule);
       clearTimer(scheduleId);
       if (schedule.status !== "cancelled") {
         markTerminal(schedule, "cancelled");
@@ -1809,6 +1822,7 @@ export function createChatScheduledWorkScheduler(
       await start();
       const schedule = schedules.get(scheduleId);
       if (!schedule || isTerminal(schedule)) return schedule ? cloneSchedule(schedule) : null;
+      pauseOptions?.check?.(schedule);
       const previousStatus = schedule.status;
       schedule.pausedFlag = paused;
       // A person decided: their pause is not one a reply lifts, and their
@@ -2015,18 +2029,20 @@ export function createChatScheduledWorkScheduler(
       if (globallyPaused || pausedSessionIds.has(sessionId)) return null;
       let next: number | null = null;
       for (const schedule of schedules.values()) {
-        if (
-          schedule.sessionId !== sessionId ||
-          schedule.status !== "scheduled" ||
-          schedule.pausedFlag ||
-          isExpired(schedule) ||
-          schedule.fireAt == null ||
-          !Number.isFinite(schedule.fireAt) ||
-          skip?.(schedule)
-        ) continue;
-        next = next == null ? schedule.fireAt : Math.min(next, schedule.fireAt);
+        const wakeAt = schedule.sessionId === sessionId ? wakeTimeOf(schedule, skip) : null;
+        if (wakeAt != null) next = next == null ? wakeAt : Math.min(next, wakeAt);
       }
       return next;
+    },
+
+    nextWakeTimes(globallyPaused = options.isGlobalPaused(), skip): Map<string, number> {
+      const times = new Map<string, number>();
+      if (globallyPaused) return times;
+      for (const schedule of schedules.values()) {
+        const wakeAt = pausedSessionIds.has(schedule.sessionId) ? null : wakeTimeOf(schedule, skip);
+        if (wakeAt != null) times.set(schedule.sessionId, Math.min(times.get(schedule.sessionId) ?? wakeAt, wakeAt));
+      }
+      return times;
     },
 
     claimNativeFire(sessionId, turnId, scheduleId): ChatScheduledWorkRecord | null {

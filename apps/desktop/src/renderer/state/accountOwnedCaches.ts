@@ -111,9 +111,16 @@ function readDropEpoch(): number {
   return dropEpoch;
 }
 
-/** Moves each time the caches were dropped: a mounted view keyed on it clears and reads again. */
-export function useAccountOwnedDropEpoch(): number {
-  return useSyncExternalStore(subscribeDropEpoch, readDropEpoch, readDropEpoch);
+const subscribeNothing = () => () => undefined;
+const readZero = () => 0;
+
+/**
+ * Moves each time the caches were dropped: a mounted view keyed on it clears and reads again.
+ * `owned` false: the view holds nothing of an account now, so it does not subscribe and reads 0.
+ */
+export function useAccountOwnedDropEpoch(owned = true): number {
+  const read = owned ? readDropEpoch : readZero;
+  return useSyncExternalStore(owned ? subscribeDropEpoch : subscribeNothing, read, read);
 }
 
 /**
@@ -122,8 +129,7 @@ export function useAccountOwnedDropEpoch(): number {
  * effect that lists it runs again exactly when its copy's data was dropped.
  */
 export function useAccountOwnedReadEpoch(copyKey: string | null | undefined): number {
-  const epoch = useAccountOwnedDropEpoch();
-  return isAccountOwnedCopyKey(copyKey) ? epoch : 0;
+  return useAccountOwnedDropEpoch(isAccountOwnedCopyKey(copyKey));
 }
 
 /**
@@ -132,13 +138,15 @@ export function useAccountOwnedReadEpoch(copyKey: string | null | undefined): nu
  * reads key on `useAccountOwnedReadEpoch` to run again.
  */
 export function useOnAccountOwnedDrop(copyKey: string | null | undefined, reset: () => void): void {
-  const epoch = useAccountOwnedDropEpoch();
-  const seenRef = useRef(epoch);
+  // This computer's own copy drops nothing, so it does not subscribe.
+  const owned = isAccountOwnedCopyKey(copyKey);
+  const epoch = useAccountOwnedDropEpoch(owned);
+  const seenRef = useRef(owned ? epoch : null);
   const resetRef = useRef(reset);
   resetRef.current = reset;
   useEffect(() => {
-    if (seenRef.current === epoch) return;
-    seenRef.current = epoch;
-    if (isAccountOwnedCopyKey(copyKey)) resetRef.current();
-  }, [copyKey, epoch]);
+    const seen = seenRef.current;
+    seenRef.current = owned ? epoch : null;
+    if (owned && seen !== null && seen !== epoch) resetRef.current();
+  }, [epoch, owned]);
 }

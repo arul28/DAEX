@@ -6,6 +6,11 @@ import { BRAND } from "../../../shared/brand";
 import { isImeComposing } from "../../lib/imeComposition";
 import { cn } from "../ui/cn";
 import { ChatActionsFooterRow } from "./ChatActionsDrawerPanel";
+import {
+  awayRunningWorkLabel,
+  useChatActionsAvailabilityContext,
+  type ChatMachineReachState,
+} from "./chatActionsCloudState";
 
 const OBJECTIVE_MAX_CHARS = 4000;
 
@@ -28,6 +33,8 @@ export type GoalCardProps = {
   controlsLocked?: boolean;
   /** A change is on its way to the chat's machine. */
   pending?: boolean;
+  /** The shown text is a saved, cut one: no edit until the complete live goal replaces it. */
+  cutUntilLive?: boolean;
   onSet?: (objective: string) => void;
   onEdit?: (objective: string) => void;
   onPause?: () => void;
@@ -55,7 +62,10 @@ function formatElapsed(seconds: number): string {
   return remMinutes ? `${hours}h ${remMinutes}m` : `${hours}h`;
 }
 
-function statusTag(goal: ChatGoal): { label: string; tone?: "ok" | "warn" | "crit" | "accent" } {
+function statusTag(
+  goal: ChatGoal,
+  reachState: ChatMachineReachState = "awake",
+): { label: string; tone?: "ok" | "warn" | "crit" | "accent" } {
   const providerWord = goal.providerStatus?.replace(/_/g, " ").trim();
   switch (goal.status) {
     case "reached":
@@ -64,9 +74,12 @@ function statusTag(goal: ChatGoal): { label: string; tone?: "ok" | "warn" | "cri
       return { label: "blocked", tone: "crit" };
     case "paused":
       return { label: providerWord && /limit/i.test(providerWord) ? providerWord : "paused" };
-    default:
+    default: {
+      const awayLabel = awayRunningWorkLabel(reachState);
+      if (awayLabel) return { label: awayLabel };
       // A provider that reports nothing back: the goal was sent, not confirmed.
       return goal.statusReported ? { label: "active", tone: "warn" } : { label: "sent" };
+    }
   }
 }
 
@@ -193,8 +206,11 @@ export function GoalFooterRow({
   pending?: boolean;
   onSet: (objective: string) => void;
 }) {
+  const availability = useChatActionsAvailabilityContext();
   const [editing, setEditing] = useState(false);
-  const busy = locked || pending;
+  const waking = availability.isRowWaking("goal");
+  const blockedReason = availability.blockedReason;
+  const busy = locked || pending || waking || Boolean(blockedReason);
   useEffect(() => {
     if (busy) setEditing(false);
   }, [busy]);
@@ -223,12 +239,22 @@ export function GoalFooterRow({
       }}
       disabled={busy}
       testId="chat-goal-footer-row"
-      title={locked
-        ? `${providerLabel} takes goal changes between turns`
-        : `Give ${providerLabel} a goal to keep working toward`}
+      title={blockedReason
+        ? (availability.blockedTitle ?? blockedReason)
+        : locked
+          ? `${providerLabel} takes goal changes between turns`
+          : `Give ${providerLabel} a goal to keep working toward`}
       icon={<Target aria-hidden size={12} weight="bold" className="shrink-0 text-amber-300/75" />}
       label="Goal"
-      status={pending ? "Saving…" : locked ? "Between turns" : "Set a goal"}
+      status={waking
+        ? availability.wakingLabel
+        : pending
+          ? "Saving…"
+          : blockedReason
+            ? blockedReason
+            : locked
+              ? "Between turns"
+              : "Set a goal"}
     />
   );
 }
@@ -240,6 +266,7 @@ export function GoalCard({
   locked = false,
   controlsLocked = locked,
   pending = false,
+  cutUntilLive = false,
   onSet,
   onEdit,
   onPause,
@@ -247,22 +274,32 @@ export function GoalCard({
   onClear,
   onMarkOutcome,
 }: GoalCardProps) {
+  const availability = useChatActionsAvailabilityContext();
+  const waking = availability.isRowWaking("goal");
+  const blockedReason = availability.blockedReason ?? (cutUntilLive ? "Read-only" : null);
+  const blockedTitle = availability.blockedReason
+    ? (availability.blockedTitle ?? availability.blockedReason)
+    : cutUntilLive
+      ? "Only the start of this goal is saved. Wake the computer to change it."
+      : null;
   const objective = goal?.objective.trim() ?? "";
   const [editing, setEditing] = useState(false);
   // A turn starting or a change in flight closes the editor without saving.
   useEffect(() => {
-    if (locked || pending) setEditing(false);
-  }, [locked, pending]);
+    if (locked || pending || waking || blockedReason) setEditing(false);
+  }, [blockedReason, locked, pending, waking]);
   // A goal that arrives (or goes) while the setter is open closes it.
   useEffect(() => {
     setEditing(false);
   }, [objective]);
 
-  const busy = locked || pending;
-  const controlsBusy = controlsLocked || pending;
-  const lockedTitle = `${providerLabel} takes goal changes between turns`;
-  const titleFor = (label: string) => (locked ? lockedTitle : label);
-  const controlTitleFor = (label: string) => (controlsLocked ? lockedTitle : label);
+  const busy = locked || pending || waking || Boolean(blockedReason);
+  const controlsBusy = controlsLocked || pending || waking || Boolean(blockedReason);
+  const lockedTitle = blockedReason
+    ? (blockedTitle ?? blockedReason)
+    : `${providerLabel} takes goal changes between turns`;
+  const titleFor = (label: string) => (blockedReason || locked ? lockedTitle : label);
+  const controlTitleFor = (label: string) => (blockedReason || controlsLocked ? lockedTitle : label);
 
   if (!goal || !objective) {
     if (!controls || !onSet) return null;
@@ -290,14 +327,19 @@ export function GoalCard({
             className="mx-2 mt-1.5 flex w-[calc(100%-1rem)] items-center gap-1.5 rounded-md px-1.5 py-1 text-left font-sans text-[11.5px] text-fg/45 transition-colors hover:bg-fg/[0.04] hover:text-fg/75 disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent"
           >
             <Plus aria-hidden size={11} weight="bold" className="shrink-0 text-amber-300/70" />
-            Set a goal
+            <span className="flex-1 truncate">Set a goal</span>
+            {waking ? (
+              <span className="shrink-0 text-[10.5px] text-fg/45">{availability.wakingLabel}</span>
+            ) : blockedReason ? (
+              <span className="shrink-0 text-[10.5px] text-fg/45">{blockedReason}</span>
+            ) : null}
           </button>
         )}
       </section>
     );
   }
 
-  const tag = statusTag(goal);
+  const tag = statusTag(goal, availability.reachState);
   const facts = goalFacts(goal);
   const detail = goal.currentWork?.trim() || goal.lastReason?.trim() || null;
   const canEdit = Boolean(controls?.edit && onEdit);
@@ -310,12 +352,18 @@ export function GoalCard({
   // Laid out like the drawer's other sections (Tasks, Schedule): an uppercase
   // header with the status, then the objective. Controls show on hover.
   return (
-    <section className={cn("group pb-2.5", pending && "opacity-75")} data-testid="chat-goal-card">
+    <section className={cn("group pb-2.5", (pending || waking) && "opacity-75")} data-testid="chat-goal-card">
       <div className="flex items-center gap-1.5 px-3.5 pb-1 pt-2.5">
         <Target aria-hidden size={12} weight="bold" className="shrink-0 text-amber-300/75" />
         <span className="font-sans text-[10px] font-medium uppercase tracking-[0.06em] text-fg/45">Goal</span>
-        <span className="kit-tag ml-1" data-tone={tag.tone}>{pending ? "updating" : tag.label}</span>
-        {!editing ? (
+        <span className="kit-tag ml-1" data-tone={waking || pending ? undefined : tag.tone}>
+          {waking ? (availability.isMac ? "starting" : "waking") : pending ? "updating" : tag.label}
+        </span>
+        {blockedReason ? (
+          <span className="ml-auto truncate font-sans text-[10px] text-fg/40" title={blockedTitle ?? blockedReason}>
+            {blockedReason}
+          </span>
+        ) : !editing ? (
           <span className="ml-auto flex items-center gap-0.5 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
             {showPause ? (
               <IconButton label="Pause goal" title={controlTitleFor("Pause goal")} onClick={() => onPause?.()} disabled={controlsBusy}>

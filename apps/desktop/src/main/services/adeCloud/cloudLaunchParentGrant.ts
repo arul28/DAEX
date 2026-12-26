@@ -1,5 +1,5 @@
 import type { ChatLaunchArgs, ChatLaunchSnapshot } from "../../../shared/types";
-import { withoutLeadConfig, type LeadChildReportMode } from "../../../shared/lead";
+import { withAgentMadeLead, type LeadChildReportMode } from "../../../shared/lead";
 import { isPermissionLevel, type PermissionLevel } from "../../../shared/permissionLadder";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import { readLeadChildReportMode } from "../chat/externalChats";
@@ -71,8 +71,8 @@ export function withCloudParentGrant(args: ChatLaunchArgs, link: CloudLaunchPare
   const { [FIELD]: _claimed, ...launch } = args as ChatLaunchArgs & { [FIELD]?: unknown };
   if (!launch.chat) return launch;
   const { orchestrationParentSessionId: _parent, spawnKind: _kind, ...restCreate } = launch.chat.create;
-  // A chat spawned under a parent grant is agent-started, never a person-created DAEX Lead.
-  const create = link ? withoutLeadConfig(restCreate) : restCreate;
+  // A chat spawned under a parent grant is agent-started: a Lead it asks for is an agent's.
+  const create = link ? withAgentMadeLead(restCreate) : restCreate;
   return {
     ...launch,
     chat: { ...launch.chat, create },

@@ -976,7 +976,7 @@ describe("automationService integration", () => {
           deleteBranch: false,
           deleteRemoteBranch: true,
           force: true,
-        });
+        }, { automatic: true });
         expect(mapExecRows(raw.exec("select status, output from automation_action_results"))).toMatchObject([
           { status: "succeeded", output: expect.stringContaining('"status":"deleted"') },
         ]);
@@ -1012,7 +1012,7 @@ describe("automationService integration", () => {
         const run = await service.triggerManually({ id: rule.id });
         expect(run.status).toBe("failed");
         expect(run.errorMessage).toContain("Command exited with code 9");
-        expect(deleteLane).toHaveBeenCalledWith({ laneId: "lane-1" });
+        expect(deleteLane).toHaveBeenCalledWith({ laneId: "lane-1" }, { automatic: true });
         expect(mapExecRows(raw.exec("select action_type, status from automation_action_results order by action_index"))).toEqual([
           { action_type: "run-command", status: "failed" },
           { action_type: "delete-lane", status: "succeeded" },
@@ -1039,7 +1039,7 @@ describe("automationService integration", () => {
         raw.run("update automation_scheduled_cleanups set due_at = '2000-01-01T00:00:00.000Z'");
         await service.runScheduledCleanupSweep();
 
-        expect(deleteLane).toHaveBeenCalledWith({ laneId: "lane-1", force: true });
+        expect(deleteLane).toHaveBeenCalledWith({ laneId: "lane-1", force: true }, { automatic: true });
         expect(service.listScheduledCleanups()[0]?.status).toBe("executed");
         expect(mapExecRows(raw.exec("select action_type, status from automation_action_results order by action_index"))).toEqual([
           { action_type: "delete-lane", status: "succeeded" },
