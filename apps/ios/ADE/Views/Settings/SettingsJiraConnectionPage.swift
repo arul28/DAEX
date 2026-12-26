@@ -101,17 +101,23 @@ struct SettingsJiraConnectionPage: View {
           Text(status.connected || status.error != nil ? status.siteHost ?? "Jira" : "Connect Jira")
             .font(.headline)
             .foregroundStyle(ADEColor.textPrimary)
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
+            .truncationMode(.middle)
             .accessibilityAddTraits(.isHeader)
           if let person = status.account?.displayName ?? status.email {
             Text(person)
               .font(.subheadline)
               .foregroundStyle(ADEColor.textSecondary)
+              .lineLimit(1)
+              .truncationMode(.middle)
           }
         }
         Spacer(minLength: 0)
-        if status.connected || status.error != nil {
-          SettingsConnectionPill(text: status.connected ? "Connected" : summary.label, tone: summary.tone)
-        }
+      }
+      // Under the name, so that a site's address keeps the whole line.
+      if status.connected || status.error != nil {
+        SettingsConnectionPill(text: status.connected ? "Connected" : summary.label, tone: summary.tone)
       }
       if status.error == nil {
         Text(status.connected ? connectedText : introText)
@@ -127,21 +133,22 @@ struct SettingsJiraConnectionPage: View {
     "Bring a Jira Cloud site's issues into \(Brand.name). Jira connects for this project\(shared ? ", on all your computers" : "")."
   }
   private var connectedText: String {
-    "Connected for this project\(shared ? ", on all your computers" : ""). "
+    "Used by this project\(shared ? " on all your computers" : ""). "
       + "To choose its Jira projects, open Settings › Integrations › Jira on your computer."
   }
 
   private func form(again: Bool) -> some View {
     VStack(alignment: .leading, spacing: 14) {
       field("Jira site", .site) {
-        TextField("your-team.atlassian.net", text: $siteUrl)
+        TextField("", text: $siteUrl, prompt: Text(verbatim: "your-team.atlassian.net"))
           .keyboardType(.URL)
           .textContentType(.URL)
           .submitLabel(.next)
           .onSubmit { focused = .email }
       }
       field("Atlassian email", .email) {
-        TextField("you@example.com", text: $email)
+        // Verbatim: a plain string becomes a blue email link.
+        TextField("", text: $email, prompt: Text(verbatim: "you@example.com"))
           .keyboardType(.emailAddress)
           .textContentType(.emailAddress)
           .submitLabel(.next)
