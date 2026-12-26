@@ -1258,6 +1258,7 @@ import {
   ctoMayRunOn,
   CTO_CONTEXT_REFRESHED_STATUS,
   CLAUDE_ROOT_FULL_ACCESS_NOTICE_STATUS,
+  MUSE_ACCESS_NEXT_TURN_NOTICE_STATUS,
   CTO_INTERIM_REPLY_ID_PREFIX,
   CTO_REACTION_EMOJIS,
   ctoReactionEndsTurn,
@@ -51966,7 +51967,9 @@ export function createAgentChatService(args: {
         if (desiredApproval === "denyUnmatched" && runtime.busy && !runtime.writesOff) {
           emitChatEvent(managed, {
             type: "system_notice",
-            noticeKind: "info",
+            noticeKind: "warning",
+            severity: "warning",
+            status: MUSE_ACCESS_NEXT_TURN_NOTICE_STATUS,
             message: `${museSessionInPlanMode(managed.session) ? "Plan mode" : musePermissionModeName(managed.session)} starts with your next message. Muse can still change files until this turn ends. Press Stop to end it now.`,
           });
         }
