@@ -172,6 +172,8 @@ export type CloudRestSaveDeps = {
   proofFfmpeg?: () => Promise<ProofFfmpeg | null>;
   /** Every lane on the computer for its backup (`cloudLaneBackup.ts`). Left out, no backup is made. */
   backupLanes?: () => Promise<{ complete: boolean; lanes: BackupLane[] }>;
+  /** Archives or brings back the lane as the person did while the computer slept (`applyLaneArchiveAsks`). Never throws. */
+  applyLaneArchive?: () => Promise<unknown>;
   /**
    * After each save's PR wake step: whether the server watches this
    * computer's PRs while it rests. False (no GitHub App sign-in, an older
@@ -1165,6 +1167,9 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     const runtimes = open.map((entry) => entry.runtime);
     const registryIdOf = new Map(open.map((entry) => [entry.runtime, entry.projectId]));
 
+    // What the person did to the lane while the computer slept, when the wake couldn't ask: this save then says how the lane is now.
+    if (!options.backupsOnly && idle()) await deps.applyLaneArchive?.();
+
     // 1. The chats' last parts, before anything else: they are what a person reads first.
     const flushMs = Math.max(2_000, Math.min(45_000, Math.floor((deadline - Date.now()) / 3)));
     /** Every chat, its subagents and history, and every CLI and shell copy is on the account: an archived lane's computer goes only then. */
@@ -1174,9 +1179,10 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         logger.warn("cloud.rest_save_chats_failed", { error: errorText(error) });
         return null;
       });
-      copiesSaved = flushed != null && flushed.remaining === 0 && !flushed.timedOut;
+      // Nothing here read the sessions of a project that isn't open.
+      copiesSaved = flushed != null && flushed.remaining === 0 && !flushed.timedOut && !partial;
     }
-    let tellArchived: (() => Promise<void>) | null = null;
+    let tellSaved: (() => Promise<void>) | null = null;
 
     // 0. Each lane's work not on GitHub, and the report a cleanup reads. A lane the time or a use cuts off counts as not saved.
     if (deps.backupLanes) {
@@ -1187,8 +1193,8 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         logger,
         lanes: deps.backupLanes,
         mayGoOn: () => idle() && Date.now() < deadline,
-        onArchived: (tell) => {
-          tellArchived = tell;
+        onSaved: (tell) => {
+          tellSaved = tell;
         },
       }).catch((error: unknown) => {
         logger.warn("cloud.rest_save_backups_failed", { error: errorText(error) });
@@ -1730,10 +1736,10 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     for (const id of Object.keys(state.sessions)) if (!kept.has(id)) delete state.sessions[id];
     writeState(state);
     if (notStarted > 0) report.error = "The save ran out of time; the rest is saved next time.";
-    // Last, with everything of the lanes on the account. Not told, the computer sleeps as any other and the next save tells.
-    if (tellArchived && copiesSaved && notStarted === 0 && idle()) {
-      await (tellArchived as () => Promise<void>)().catch((error: unknown) => {
-        logger.warn("cloud.rest_save_archived_failed", { error: errorText(error) });
+    // Last, with everything of the lanes on the account. Not told, an archived lane's computer sleeps as any other, and the next save tells.
+    if (tellSaved && copiesSaved && notStarted === 0 && idle()) {
+      await (tellSaved as () => Promise<void>)().catch((error: unknown) => {
+        logger.warn("cloud.rest_save_all_saved_failed", { error: errorText(error) });
       });
     }
     logger.info("cloud.rest_save", {

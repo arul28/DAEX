@@ -510,7 +510,7 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
               ...(keepLane ? { keepLane } : {}),
               ...(args.keepChats ? { keepChats: true } : {}),
               ...(typeof args.onlyIfRestedAt === "number" ? { onlyIfRestedAt: args.onlyIfRestedAt } : {}),
-              ...(args.saveFirst ? { saveFirst: true } : {}),
+              ...(args.withoutCopy ? { withoutCopy: true } : {}),
             });
           } catch (error) {
             if (error instanceof CloudProviderError && error.code === CLOUD_WORK_NOT_SAVED_CODE) return { ok: false, blocker: null, notSaved: true, message: getErrorMessage(error) };

@@ -76,8 +76,10 @@ export const CLOUD_LANE_JOB_RESULT_MS = 0;
  * Delete a cloud lane: the lane, its computer and its saved chats go
  * together. It is direct, with one exception: when the computer holds work
  * that isn't on GitHub (or ADE couldn't check), it warns first, with "Push all
- * work to GitHub" and "Delete anyway", and ADE saves a copy of that work first
- * (Settings › Recently deleted, 30 days). `keepChats` keeps the saved chats on
+ * work to GitHub" and "Delete anyway". DAEX Cloud itself saves a copy of the
+ * lane's work before every delete (Settings › Recently deleted, 30 days), also
+ * after a check that found nothing: work can come in between. When it can't,
+ * nothing goes until the person says "Delete without a copy". `keepChats` keeps the saved chats on
  * ADE Cloud to read later; the confirm that `askFirst` shows offers it too.
  * A computer a chat borrowed holds no lane and no chats: its one question says
  * what goes, and nothing is checked.
@@ -144,8 +146,6 @@ export async function deleteCloudLaneWithCheck(input: CloudLaneDeleteOptions & {
   let keepChats = input.keepChats === true;
   /** The rest the last check read the work from: the delete goes only while the computer still rests from it. */
   let restedAt: number | undefined;
-  /** There is, or may be, work that only the lane has: a copy is saved before it goes. A rest already saved it. */
-  let saveFirst = false;
   try {
     setDeletePhase(instanceId, "checking");
     // On an awake computer the check runs while the question is up, so a yes
@@ -185,11 +185,9 @@ export async function deleteCloudLaneWithCheck(input: CloudLaneDeleteOptions & {
       checking ??= readWork();
       const work = await checking;
       restedAt = work.restedAt;
-      saveFirst = false;
       if (work.unpushed === false) break;
       // Only a lane has the undo: a computer with none keeps no copy.
       const undo = !noLane && await cloudLaneUndoKept();
-      saveFirst = undo && work.restedAt == null;
       dismissToast(toastId);
       let pushFirst = false;
       let wakeToCheck = false;
@@ -276,15 +274,15 @@ export async function deleteCloudLaneWithCheck(input: CloudLaneDeleteOptions & {
     }
 
     setDeletePhase(instanceId, "deleting");
-    progress(saveFirst ? "Saving a copy of its work…" : "Deleting its computer…");
-    const remove = (save: boolean) => deleteCloudLane(instanceId, {
+    progress("Deleting it. This can take a few minutes.");
+    const remove = (withoutCopy: boolean) => deleteCloudLane(instanceId, {
       skipCheck: true,
       keepChats,
       ...(input.onlyChats ? { onlyChats: input.onlyChats } : {}),
       ...(restedAt != null ? { onlyIfRestedAt: restedAt } : {}),
-      ...(save ? { saveFirst: true } : {}),
+      ...(withoutCopy ? { withoutCopy: true } : {}),
     });
-    let done = await remove(saveFirst);
+    let done = await remove(false);
     if (!done.ok && done.notSaved) {
       dismissToast(toastId);
       const anyway = await confirmDialog({
@@ -296,9 +294,8 @@ export async function deleteCloudLaneWithCheck(input: CloudLaneDeleteOptions & {
         destructive: true,
       });
       if (!anyway) return false;
-      saveFirst = false;
       progress("Deleting its computer…");
-      done = await remove(false);
+      done = await remove(true);
     }
     if (!done.ok && done.retryLater) {
       // Nothing broke (a Mac still saving its drive): a plain notice to try again, no report.

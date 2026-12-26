@@ -136,12 +136,11 @@ import {
   CLOUD_REPO_SNAPSHOT_METADATA,
   CLOUD_SNAPSHOT_ENV,
   CLOUD_WORK_NOT_SAVED_CODE,
-  IGNORED_FILES_ID_PREFIX,
 } from "./contract";
-import { commandWith, overPlanInForce, readPlanCleanupChoiceIds, readPlanCleanupPick, readResult, restingBackupState, saveBeforeDelete, unfreezeComputer } from "./planCleanup";
+import { commandWith, overPlanInForce, readPlanCleanupChoiceIds, readPlanCleanupPick, readResult, restingBackupState, saveBeforeDelete, stillSavedAs, unfreezeComputer, type SaveBeforeDeleteOutcome } from "./planCleanup";
 import { deleteBackupsOfMovedLane, markRestedWithBackups, routeLaneBackups } from "./laneBackups";
 import { keepForgottenLaneBackups, routeDeletedLanes } from "./deletedLanes";
-import { routeLaneArchive, routeRunnerChatsArchived } from "./laneArchive";
+import { routeLaneArchive, routeLaneArchiveAsks, routeRunnerChatsArchived } from "./laneArchive";
 import { afterComputerDeleted, afterDeleteOptionsFor, deleteSavedDataWithComputer, runAfterSteps, scheduleAfterDeleteRetry } from "./computerDeleteAfter";
 import { prepareStopBackupReportId } from "./cron";
 import { freeCapRefuses } from "./costReport";
@@ -175,7 +174,7 @@ import {
   type CloudSize,
   type V3Rate,
 } from "./plans";
-import { CloudProviderError, TRY_AGAIN_CODE, cloudErrorMessage, isNoRoomError, type CloudProvider } from "./provider";
+import { CloudProviderError, TRY_AGAIN_CODE, cloudErrorMessage, isGoneError, isNoRoomError, type CloudProvider } from "./provider";
 import { createComputerProvider } from "./computerProvider";
 import { templateDriveFor } from "./macDrives";
 import { MAC_DELETE_WAIT_SENTENCES, hiddenMacInstance, isMacRow, macExecRefusal, macStoppedForDelete, macsStoppedByPerson, markMacDeleteAfterSave, touchMac, viewMac } from "./macProvider";
@@ -2769,7 +2768,7 @@ async function claimSavedDelete(env: CloudEnv, computer: ComputerRow, now: numbe
   const busy = await serverJobHolds(env, computer.instance_id);
   if (busy) return fail("computer_busy", busy, 409);
   const saved = await restingBackupState(env, computer.instance_id);
-  if (!saved.ok) return fail(saved.code, saved.reason, 409);
+  if (!saved.ok) return restedAt != null ? fail("work_changed", WORK_CHANGED_MESSAGE, 409) : fail(saved.code, saved.reason, 409);
   const since = await ownedComputer(env, computer.user_id, computer.instance_id);
   if (since && isUpdateOrRollbackInFlight(since)) return fail("update_in_progress", new CloudUpdateInProgressError().message, 409);
   return since && restedAt != null && since.backup_rest_at !== restedAt ? fail("work_changed", WORK_CHANGED_MESSAGE, 409) : fail("computer_deleting", COMPUTER_ALREADY_DELETING_MESSAGE, 409);
@@ -2850,6 +2849,25 @@ async function handOverEditsOfLeftComputer(env: CloudEnv, computer: ComputerRow)
 }
 
 /**
+ * The save that is part of every delete of a lane by a person, or the refusal when the lane's work couldn't all be saved.
+ * Null when the provider has no such computer any more: nothing is left to save, and the delete closes it. `asks`: the
+ * client offers "Delete without a copy" itself; an older one is told where to.
+ */
+async function finalLaneSave(env: CloudEnv, provider: CloudProvider, computer: ComputerRow, asks: boolean): Promise<Extract<SaveBeforeDeleteOutcome, { ok: true }> | Response | null> {
+  let why: string;
+  try {
+    const save = await saveBeforeDelete(env, provider, computer, "lane_delete");
+    if (save.ok) return save;
+    why = save.reason;
+  } catch (error) {
+    if (isGoneError(error)) return null;
+    reportCloudFailure("cloud.lane_delete_save_failed", { instanceId: computer.instance_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
+    why = "DAEX Cloud couldn't reach the computer to save its work.";
+  }
+  return fail(CLOUD_WORK_NOT_SAVED_CODE, asks ? why : `${why} Nothing was deleted. To delete the lane without a saved copy, update DAEX and delete it again.`, 409);
+}
+
+/**
  * `DELETE /cloud/instances/:id` once its body is read (`who`, `reason`,
  * `keepLane`, `onlyIfRestedAt`): the delete a person's Settings, a lane's
  * Delete and the server's own scout release (`botComputerRelease.ts`) all go
@@ -2886,15 +2904,27 @@ export async function deleteComputerAsAsked(
   // a start since (by any device) may have made work the check never saw.
   const restedAt = typeof body.onlyIfRestedAt === "number" && Number.isFinite(body.onlyIfRestedAt) ? body.onlyIfRestedAt : null;
   const onlyIfSaved = keepLane?.onlyIfSaved === true || restedAt != null;
-  // The lane's work is saved first, for the 30-day undo (`deletedLanes.ts`): 409 `work_not_saved` when it can't be, with
-  // nothing deleted, and the person decides. Not for one that rests: its last save is all there is.
-  let frozen = false;
-  if (body.saveFirst === true && !onlyIfSaved && !keepLane) {
-    const saved = await saveBeforeDelete(env, provider, computer, "lane_delete");
-    if (!saved.ok) return fail(CLOUD_WORK_NOT_SAVED_CODE, saved.reason, 409);
-    frozen = !saved.resting;
+  const reason = shortText(body.reason, 200) ?? (keepLane ? "freed" : "user");
+  // The person deletes a lane: its work is saved first, for the 30-day undo (`deletedLanes.ts`), whatever client asks.
+  // 409 `work_not_saved` when all of it can't be, with nothing deleted: only the person's own word (`withoutCopy`)
+  // deletes it then. Not a borrowed computer, which has no lane, and not one whose DAEX never started: nobody worked there.
+  const deletesLane = reason === "user" && !claimed && !keepLane && !onlyIfSaved && Boolean(computer.lane_id && computer.machine_key) && !computer.runner_chat_id
+    // The end of a size change an older app runs itself: the new computer has the lane's work.
+    && !await env.DB.prepare("select 1 from cloud_computers where user_id = ? and moving_from = ? and deleted_at is null").bind(computer.user_id, computer.instance_id).first();
+  if (deletesLane) {
+    // Asked before the save too: it stops the agents, which a running move or another delete still counts on.
+    const busy = await serverJobHolds(env, computer.instance_id);
+    if (busy) return fail("computer_busy", busy, 409);
+    if ((computer.idle_deleting_at ?? 0) >= deleteClaimCutoff(now)) return fail("computer_deleting", COMPUTER_ALREADY_DELETING_MESSAGE, 409);
   }
-  if (onlyIfSaved) {
+  const save = deletesLane && body.withoutCopy !== true ? await finalLaneSave(env, provider, computer, body.saveFirst === true) : null;
+  if (save instanceof Response) return save;
+  const frozen = save != null && !save.resting;
+  if (save?.resting) {
+    // The very rest it was found saved with: a start since, by any device, may have made work this delete never saw.
+    const refused = await claimSavedDelete(env, computer, now, save.saved.restedAt);
+    if (refused) return refused;
+  } else if (onlyIfSaved) {
     const rests = await refuseUnlessRestsSaved(env, provider, computer);
     if (rests instanceof Response) return rests;
     // From here no wake goes through until the delete ends or the claim is given back.
@@ -2929,7 +2959,6 @@ export async function deleteComputerAsAsked(
     // A plain delete keeps no lane, even after an earlier freeing that didn't finish.
     await unmarkKeepLaneStatement(env, computer.instance_id).run().catch(failed);
   }
-  const reason = shortText(body.reason, 200) ?? (keepLane ? "freed" : "user");
   // Deleting a computer deletes its saved chats, CLI/shell copies and Git summaries
   // too, unless the caller explicitly asked to keep chats or is finishing a move
   // (including a scout moved off DAEX Cloud, which also keeps its lane backups).
@@ -2968,6 +2997,12 @@ export async function deleteComputerAsAsked(
   try {
     // A wake that passed before the claim would put work after the save: read again right before the delete.
     if (onlyIfSaved) {
+      const refused = await refuseUnlessRestsSaved(env, provider, computer);
+      if (refused instanceof Response) return refused;
+    }
+    // The claim holds, so nothing starts on it from here: the save still is the last word, or nothing is deleted.
+    if (save && !await stillSavedAs(env, computer.instance_id, save.saved)) return fail("work_changed", WORK_CHANGED_MESSAGE, 409);
+    if (save?.resting) {
       const refused = await refuseUnlessRestsSaved(env, provider, computer);
       if (refused instanceof Response) return refused;
     }
@@ -4313,6 +4348,7 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     }, () => macReaches(env, caller.userId));
   }
   if (path === CLOUD_PATHS.deletedLanes || path.startsWith(`${CLOUD_PATHS.deletedLanes}/`)) return routeDeletedLanes(request, path, env, caller.userId, now);
+  if (path === CLOUD_PATHS.laneArchive) return routeLaneArchiveAsks(request, env, caller.userId);
   if (path.startsWith(`${CLOUD_PATHS.laneArchive}/`)) return routeLaneArchive(request, path, env, provider, caller.userId, now);
   // The account vault's ADE Cloud sign-ins, for the web (status only), and the model list: no provider needed.
   if (path === CLOUD_PATHS.signIns || path.startsWith(`${CLOUD_PATHS.signIns}/`)) return routeAccountSignIns(request, path, env, now);

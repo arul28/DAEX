@@ -8,13 +8,15 @@
  * - The brain says that its lane is archived with each backup report
  *   (`CloudBackupReport.archivedAt`): one row in `cloud_lane_archives`. The last
  *   report before a rest names the save that the computer may go with
- *   (`archivedSaved`). A report after an unarchive removes the row.
- * - A lane whose computer sleeps already is archived here, with no wake
- *   (`routeLaneArchive`). Its brain hears of it with its next report (`asked`)
- *   and archives the lane there too.
+ *   (`allSaved`). A report after an unarchive removes the row.
+ * - A lane whose computer sleeps already is archived or unarchived here, with no
+ *   wake (`routeLaneArchive`). Its brain asks for it at its next wake, before
+ *   any message, and at each save (`routeLaneArchiveAsks`, `asked`), and does the
+ *   same there.
  * - A computer that an archived chat borrowed goes too (`archiveRunners`), but
  *   only with no saved work at all: it has no lane that could get it back.
  * - Nothing goes while anything is in doubt: a save that failed or didn't fit,
+ *   or that left out a chat or the files git ignores, another lane in use there,
  *   a start since the save, a message or a timed wake-up that waits for this
  *   computer, a move or an update. The computer then stays asleep, and the next
  *   save tries again.
@@ -22,13 +24,13 @@
 
 import { isCloudBlocked } from "./blocks";
 import { fail, json, readJson, UNREADABLE_REQUEST_MESSAGE } from "./http";
-import { CLOUD_PATHS } from "./contract";
+import { CLOUD_PATHS, type CloudLaneArchiveAsks } from "./contract";
 import { claimComputerDelete, cleanupBusy, unclaimComputerDelete } from "./jobs";
 import { laneArchiveStatement, laneFactsOf, laneFactsOfRow, mergeLaneFacts, namesLane } from "./lanesWithoutComputer";
 import { deleteClaimedComputer } from "./planCleanup";
 import { isMeteredStatus } from "./plans";
-import { ignoredFilesOf } from "./idleCleanup";
 import { SAVED_RUNNER_OWNERS_SQL } from "./runnerComputers";
+import { callingComputer } from "./sessionCopies";
 import { CloudProviderError, type CloudProvider } from "./provider";
 import { logCloud, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
 
@@ -41,22 +43,24 @@ const RETRY_MS = 15 * 60_000;
 /** The `lane_id` of a row for a computer an archived chat borrowed; its `report_id` is that chat. */
 const BORROWED = "";
 
-/** The files git ignores are in the saved copy too: a computer with an older DAEX saves none of them. */
-const IGNORED_FILES_SAVED = "coalesce(json_extract(c.ignored_files_json, '$.copied'), 0) = 1";
-
 /**
  * A computer that may go for an archive: a lane's, only while it still rests
- * from the very save that said "archived"; a borrowed one, while the chat still
- * has it and nothing was saved from it. A scout's own is never freed here.
+ * from the very save that said "archived", with no other lane in use on it; a
+ * borrowed one, while the chat still has it and nothing was saved from it. Both
+ * only when that save says itself that it holds everything: the chats, and the
+ * files git ignores (a computer with an older DAEX never says so). A scout's own
+ * is never freed here.
  */
 const FREEABLE = `
   select c.* from cloud_lane_archives a join cloud_computers c on c.instance_id = a.instance_id
+    join cloud_computer_saves s on s.instance_id = c.instance_id and s.report_id = c.backup_report_id and s.all_saved = 1 and s.ignored_saved = 1
   where c.deleted_at is null and c.mac_delete_after_save_at is null
     and c.backup_report_state = 'current' and c.backup_rest_at is not null and c.status in ('sleeping', 'stopped')
     and case when a.lane_id = '${BORROWED}' then
-        exists (select 1 from cloud_chat_runners r where r.instance_id = c.instance_id and r.chat_id = a.report_id) and ${IGNORED_FILES_SAVED}
+        exists (select 1 from cloud_chat_runners r where r.instance_id = c.instance_id and r.chat_id = a.report_id)
         and not exists (select 1 from cloud_lane_backups b where b.user_id = c.user_id and b.machine_key = c.machine_key and b.upload_id is not null)
-      else c.lane_id = a.lane_id and c.backup_report_id = a.report_id and not exists (select 1 from cloud_chat_runners r where r.instance_id = c.instance_id) end
+      else c.lane_id = a.lane_id and c.backup_report_id = a.report_id and a.asked <> 2
+        and s.lanes_in_use is not null and not exists (select 1 from json_each(s.lanes_in_use) u where u.value <> a.lane_id) and not exists (select 1 from cloud_chat_runners r where r.instance_id = c.instance_id) end
     and not exists (select 1 from cloud_bot_computers b where b.instance_id = c.instance_id and b.unlinked_at is null)
     and not exists (select 1 from cloud_wakes w where w.instance_id = c.instance_id)
     and not exists (select 1 from cloud_chat_messages m where m.instance_id = c.instance_id and m.state in ('queued', 'sending', 'waiting_for_sign_in'))`;
@@ -151,6 +155,32 @@ export async function routeRunnerChatsArchived(request: Request, env: CloudEnv, 
 const notFound = () => fail("not_found", "DAEX Cloud has no such lane.", 404);
 
 /**
+ * `GET /cloud/lanes/archived`, from a computer: what the person did to its lane while it slept (`CloudLaneArchiveAsks`).
+ * `POST` with one of them: it is done there. A message that waits for the computer means the lane is in use, so an
+ * archive from before it ends here, and the brain never hears of it.
+ */
+export async function routeLaneArchiveAsks(request: Request, env: CloudEnv, userId: string): Promise<Response> {
+  const body = request.method === "POST" ? await readJson(request) : null;
+  const computer = await callingComputer(env, request, userId, body?.instanceId);
+  if (!computer || computer.deleted_at != null) return notFound();
+  if (request.method === "POST") {
+    if (typeof body?.laneId !== "string" || typeof body.archived !== "boolean") return fail("bad_request", UNREADABLE_REQUEST_MESSAGE, 400);
+    await (body.archived
+      ? env.DB.prepare("update cloud_lane_archives set asked = 0, report_id = '' where instance_id = ? and lane_id = ? and asked = 1")
+      : env.DB.prepare("delete from cloud_lane_archives where instance_id = ? and lane_id = ? and asked = 2")).bind(computer.instance_id, body.laneId).run();
+    return json({ ok: true });
+  }
+  if (request.method !== "GET") return notFound();
+  await env.DB.prepare(`
+    delete from cloud_lane_archives where instance_id = ?1 and asked = 1 and lane_id <> '${BORROWED}'
+      and exists (select 1 from cloud_chat_messages m where m.instance_id = ?1 and m.state in ('queued', 'sending', 'waiting_for_sign_in'))
+  `).bind(computer.instance_id).run();
+  const rows = (await env.DB.prepare(`select lane_id, asked from cloud_lane_archives where instance_id = ? and asked <> 0 and lane_id <> '${BORROWED}'`)
+    .bind(computer.instance_id).all<{ lane_id: string; asked: number }>()).results ?? [];
+  return json({ asks: rows.map((row) => ({ laneId: row.lane_id, archived: row.asked === 1 })) } satisfies CloudLaneArchiveAsks);
+}
+
+/**
  * `POST /cloud/lanes/archived/:lane { archived }`: archives or unarchives a
  * lane with nothing awake. The lane is archived at once. Its computer goes now
  * when it rests with everything saved; else it stays asleep with the work, and
@@ -179,16 +209,18 @@ export async function routeLaneArchive(request: Request, path: string, env: Clou
     await alsoBorrowed();
     return json({ ok: true });
   }
+  if (computer.status !== "sleeping" && computer.status !== "stopped") return fail("computer_awake", "This lane is in use. Archive or unarchive it there.", 409);
   if (!body.archived) {
-    // A computer whose own brain archived the lane is told by the client, which wakes it (`lanes.unarchive`).
-    await env.DB.prepare("delete from cloud_lane_archives where instance_id = ?").bind(computer.instance_id).run();
+    // Its own brain may have archived the lane, and it sleeps on: it hears of this at its next wake, which the next message makes.
+    await env.DB.prepare(`
+      insert into cloud_lane_archives (instance_id, user_id, lane_id, report_id, archived_at, asked, next_at) values (?, ?, ?, '', ?, 2, ?)
+      on conflict (instance_id) do update set lane_id = excluded.lane_id, report_id = '', asked = 2, next_at = excluded.next_at
+    `).bind(computer.instance_id, userId, laneId, now, now + RETRY_MS).run();
     await alsoBorrowed();
     return json({ ok: true });
   }
-  if (computer.status !== "sleeping" && computer.status !== "stopped") return fail("computer_awake", "This lane is in use. Archive it there.", 409);
   // For the save it rests with: anyone who uses the computer after this makes another, and then it never goes for this archive.
-  // A save without the files git ignores isn't the whole of it, so it frees nothing.
-  await laneArchiveStatement(env, computer, { reportId: ignoredFilesOf(computer)?.copied ? computer.backup_report_id ?? "" : "", archivedAt: now, asked: true, nextAt: now + RETRY_MS }).run();
+  await laneArchiveStatement(env, computer, { reportId: computer.backup_report_id ?? "", archivedAt: now, asked: true, nextAt: now + RETRY_MS }).run();
   await alsoBorrowed();
   if (provider) await freeArchivedComputer(env, provider, computer.instance_id);
   return json({ ok: true });

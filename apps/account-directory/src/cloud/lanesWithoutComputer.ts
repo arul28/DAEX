@@ -164,7 +164,7 @@ export function keepLaneStatement(env: CloudDb, instanceId: string, now: number)
       coalesce((select l.continue_machine_key from cloud_launches l
         where l.launch_id = c.request_id and l.user_id = c.user_id and l.continue_chat_id is not null and l.state <> 'done'), c.machine_key), ?,
       -- Freed because its lane is archived, or by a cleanup while it was (laneArchive.ts).
-      (select a.archived_at from cloud_lane_archives a where a.instance_id = c.instance_id and a.lane_id = c.lane_id)
+      (select a.archived_at from cloud_lane_archives a where a.instance_id = c.instance_id and a.lane_id = c.lane_id and a.asked <> 2)
     from cloud_computers c
     where c.instance_id = ? and c.deleted_at is null and c.lane_keep_reason in ('freed', 'inactive', 'idle_cleanup', 'plan_limit')
       and c.lane_id is not null and c.lane_name is not null
@@ -183,7 +183,8 @@ export function keepLaneStatement(env: CloudDb, instanceId: string, now: number)
 
 /**
  * This computer's lane is archived (`archivedAt`), or it isn't (`laneArchive.ts`). `reportId`: the save the computer may
- * go with, '' for none. `asked`: the person archived it here, and its brain is still to hear of it.
+ * go with, '' for none. `asked`: the person archived it here, and its brain is still to hear of it. What a brain says never
+ * undoes an unarchive that it hasn't heard of.
  */
 export function laneArchiveStatement(env: CloudDb, computer: Pick<ComputerRow, "instance_id" | "user_id" | "lane_id">, { reportId, archivedAt, asked = false, nextAt }: { reportId: string; archivedAt: number | null; asked?: boolean; nextAt: number }): D1PreparedStatement {
   if (archivedAt == null || !computer.lane_id) {
@@ -193,6 +194,7 @@ export function laneArchiveStatement(env: CloudDb, computer: Pick<ComputerRow, "
   return env.DB.prepare(`
     insert into cloud_lane_archives (instance_id, user_id, lane_id, report_id, archived_at, asked, next_at) values (?, ?, ?, ?, ?, ?, ?)
     on conflict (instance_id) do update set lane_id = excluded.lane_id, report_id = excluded.report_id, archived_at = excluded.archived_at, asked = excluded.asked, next_at = excluded.next_at
+    where excluded.asked = 1 or cloud_lane_archives.asked <> 2
   `).bind(computer.instance_id, computer.user_id, computer.lane_id, reportId, archivedAt, asked ? 1 : 0, nextAt);
 }
 

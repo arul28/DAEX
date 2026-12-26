@@ -1,9 +1,10 @@
 import { beforeEach, expect, it } from "vitest";
-import { routeLaneArchive, routeRunnerChatsArchived, runLaneArchives } from "../src/cloud/laneArchive";
+import { CLOUD_INSTANCE_HEADER } from "../src/cloud/contract";
+import { routeLaneArchive, routeLaneArchiveAsks, routeRunnerChatsArchived, runLaneArchives } from "../src/cloud/laneArchive";
 import { markRestedWithBackups, routeLaneBackups } from "../src/cloud/laneBackups";
 import { listLanesWithoutComputer } from "../src/cloud/lanesWithoutComputer";
-import { saveBeforeDelete } from "../src/cloud/planCleanup";
 import type { CloudProvider } from "../src/cloud/provider";
+import { deleteComputerAsAsked } from "../src/cloud/routes";
 import type { CloudEnv, ComputerRow } from "../src/cloud/store";
 import { sqliteD1 } from "./sqliteD1";
 
@@ -26,9 +27,10 @@ const provider = {
   deleteInstance: async (instanceId: string) => void deleted.push(instanceId),
 } as unknown as CloudProvider;
 
-const report = async (reportId: string, archivedAt: number | null, lanes: unknown[] = [{ laneId: "lane-1", state: "clean" }], complete = true) => {
+type Told = { complete?: boolean; lanes?: unknown[]; allSaved?: boolean; ignoredSaved?: boolean; lanesInUse?: string[] };
+const report = async (reportId: string, archivedAt: number | null, { lanes = [{ laneId: "lane-1", state: "clean" }], complete = true, ...told }: Told = {}) => {
   const url = new URL("https://directory.test/cloud/backups/report");
-  const body = JSON.stringify({ instanceId: "abcde12345", reportId, complete, lanes, archivedAt, archivedSaved: archivedAt != null });
+  const body = JSON.stringify({ instanceId: "abcde12345", reportId, complete, lanes, archivedAt, allSaved: true, ignoredSaved: true, lanesInUse: archivedAt == null ? ["lane-1"] : [], ...told });
   return await (await routeLaneBackups(new Request(url, { method: "POST", body }), url, url.pathname, env, "user-1", NOW)).json();
 };
 const rest = async (reportId: string) => {
@@ -37,7 +39,6 @@ const rest = async (reportId: string) => {
   await markRestedWithBackups(env, "abcde12345", reportId, NOW);
 };
 const tick = (at = NOW) => runLaneArchives(env, provider, at);
-const ignoredFilesSaved = () => exec(`update cloud_computers set ignored_files_json = '{"checkedAt":1,"paths":[],"more":0,"rebuildable":0,"copied":true}'`);
 const kept = async () => (await listLanesWithoutComputer(env, "user-1")).map((lane) => [lane.laneId, lane.archivedAt]);
 const archive = async (laneId: string, archived: boolean) =>
   (await routeLaneArchive(new Request("https://directory.test/", { method: "POST", body: JSON.stringify({ archived }) }), `/cloud/lanes/archived/${laneId}`, env, provider, "user-1", NOW)).status;
@@ -74,7 +75,7 @@ it("keeps the computer while anything is in doubt", async () => {
     expect(deleted, why).toEqual([]);
     expect((await env.DB.prepare("select idle_deleting_at from cloud_computers").first<{ idle_deleting_at: number | null }>())?.idle_deleting_at, why).toBeNull();
   };
-  await report(REPORT, NOW, [{ laneId: "lane-1", state: "too_large" }]);
+  await report(REPORT, NOW, { lanes: [{ laneId: "lane-1", state: "too_large" }] });
   await rest(REPORT);
   await stays("a save that failed");
 
@@ -92,46 +93,116 @@ it("keeps the computer while anything is in doubt", async () => {
   await stays("a lane that was unarchived since");
 });
 
-it("archives a sleeping lane at once, and its computer goes only with everything saved", async () => {
+it("archives a sleeping lane at once, and its computer goes only when its last save says that it holds everything", async () => {
   expect(await archive("lane-1", true)).toBe(409);
-  await report(REPORT, null, [{ laneId: "lane-1", state: "too_large" }]);
-  await rest(REPORT);
-  expect(await archive("lane-1", true)).toBe(200);
-  exec("update cloud_lane_archives set next_at = 0");
-  await tick();
-  expect(deleted).toEqual([]);
-  // Its brain hears of the archive when it is next awake, and until it says so the lane stays archived.
-  const listed = async () => (await env.DB.prepare("select count(*) as n from cloud_lane_archives").first<{ n: number }>())?.n;
-  expect(await report(NEXT_REPORT, null)).toEqual({ state: "current", archiveLanes: true });
-  expect(await listed()).toBe(1);
-  expect(await report(NEXT_REPORT, NOW)).toEqual({ state: "current" });
-  expect(await report(NEXT_REPORT, null)).toEqual({ state: "current" });
-  expect(await listed()).toBe(0);
+  const doubts: Array<[string, Told]> = [
+    ["the lane's work was too large to save", { lanes: [{ laneId: "lane-1", state: "too_large" }] }],
+    ["a chat that didn't reach the account", { allSaved: false }],
+    ["a save that leaves out files git ignores", { ignoredSaved: false }],
+    ["another lane in use there", { lanesInUse: ["lane-1", "lane-2"] }],
+    ["an older DAEX, which doesn't say", { allSaved: undefined, ignoredSaved: undefined, lanesInUse: undefined }],
+  ];
+  for (const [why, told] of doubts) {
+    await report(REPORT, null, told);
+    await rest(REPORT);
+    expect(await archive("lane-1", true), why).toBe(200);
+    exec("update cloud_lane_archives set next_at = 0");
+    await tick();
+    expect(deleted, why).toEqual([]);
+  }
+  await report(NEXT_REPORT, null);
   await rest(NEXT_REPORT);
-  expect(await archive("lane-1", true)).toBe(200);
-  expect(deleted, "a save from a DAEX that leaves out files git ignores").toEqual([]);
-  ignoredFilesSaved();
   expect(await archive("lane-1", true)).toBe(200);
   expect(deleted).toEqual(["abcde12345"]);
   expect((await kept()).map(([laneId, at]) => [laneId, at != null])).toEqual([["lane-1", true]]);
 });
 
-// Files git ignores go with a deleted lane, so ones too large to save don't keep it. Anything else unsaved does.
-it.each<[string, unknown[], boolean, boolean]>([
-  ["only files git ignores were too large to save", [{ laneId: "lane-1", state: "clean" }, { laneId: "ignored:1", state: "too_large" }], true, true],
-  ["those, and a project it couldn't read", [{ laneId: "lane-1", state: "clean" }, { laneId: "ignored:1", state: "too_large" }], false, false],
-  ["the lane's work was too large to save", [{ laneId: "lane-1", state: "too_large" }], true, false],
-])("the save before a lane's delete: %s", async (_label, lanes, complete, goes) => {
+it("tells the computer at its next wake what the person did to its lane while it slept", async () => {
+  const asks = async (done?: { laneId: string; archived: boolean }) => {
+    const url = "https://directory.test/cloud/lanes/archived";
+    const request = done ? new Request(url, { method: "POST", body: JSON.stringify({ instanceId: "abcde12345", ...done }) }) : new Request(url, { headers: { [CLOUD_INSTANCE_HEADER]: "abcde12345" } });
+    return ((await (await routeLaneArchiveAsks(request, env, "user-1")).json()) as { asks?: unknown[] }).asks;
+  };
+  // Its own brain archived the lane. Unarchive wakes nothing, and frees nothing any more.
+  await report(REPORT, NOW - 5);
+  await rest(REPORT);
+  expect(await archive("lane-1", false)).toBe(200);
+  await tick(NOW + 60 * 60_000);
+  expect([deleted, providerStatus]).toEqual([[], "sleeping"]);
+  expect(await asks()).toEqual([{ laneId: "lane-1", archived: false }]);
+  // Until the brain has done it, its word that the lane is archived is an old one.
+  await report(NEXT_REPORT, NOW - 5);
+  expect(await asks()).toEqual([{ laneId: "lane-1", archived: false }]);
+  await asks({ laneId: "lane-1", archived: false });
+  expect(await asks()).toEqual([]);
+
+  await report(REPORT, null, { allSaved: false });
+  await rest(REPORT);
+  await archive("lane-1", true);
+  expect(await asks()).toEqual([{ laneId: "lane-1", archived: true }]);
+  // A message that waits for the lane: it is in use again.
+  exec("insert into cloud_chat_messages (user_id, machine_key, chat_id, message_id, instance_id, state, seq, body_sealed, created_at, updated_at) values ('user-1', 'key-a', 'chat-1', 'm1', 'abcde12345', 'queued', 1, '', 1, 1)");
+  expect(await asks()).toEqual([]);
+});
+
+/** A person's delete of the lane, as an app sends it: an older one sends no word about a save. */
+const deleteLane = async (saves: { lanes?: unknown[]; status?: string }, body: Record<string, unknown> = {}) => {
   const commands: string[] = [];
-  const awake = { ...provider, exec: async (_id: string, command: string) => {
-    commands.push(command);
-    if (command.includes("save-for-rest")) await report(REPORT, null, lanes, complete);
+  providerStatus = saves.status ?? "running";
+  const box = { ...provider, exec: async (_id: string, command: string) => {
+    commands.push(command.includes("save-for-rest") ? "save" : command.includes("unfreeze") ? "unfreeze" : "other");
+    if (command.includes("save-for-rest")) await report(REPORT, null, { lanes: saves.lanes });
     return { exitCode: 0, stdout: JSON.stringify({ result: { stillRunning: 0, chatsNotUploaded: 0, timedOut: false, frozen: true, backups: { reportId: REPORT } } }), stderr: "" };
   } } as unknown as CloudProvider;
   const computer = (await env.DB.prepare("select * from cloud_computers").first<ComputerRow>())!;
-  expect(await saveBeforeDelete(env, awake, computer, "lane_delete")).toMatchObject({ ok: goes });
+  const response = await deleteComputerAsAsked(env, computer, box, body, { now: NOW, waitUntil: undefined });
+  const code = ((await response.json()) as { error?: { code: string } }).error?.code ?? "deleted";
+  expect(deleted, code).toEqual(code === "deleted" ? ["abcde12345"] : []);
+  if (code !== "deleted") expect((await env.DB.prepare("select idle_deleting_at from cloud_computers").first<{ idle_deleting_at: number | null }>())?.idle_deleting_at).toBeNull();
+  return { code, commands };
+};
+
+// The save is the server's own part of the delete, so nothing written after a client's check is lost, whatever the client.
+it.each<[string, Parameters<typeof deleteLane>[0], Record<string, unknown>, string]>([
+  ["all of it saved", {}, {}, "deleted"],
+  ["files git ignores too large to save", { lanes: [{ laneId: "lane-1", state: "clean" }, { laneId: "ignored:1", state: "too_large" }] }, {}, "work_not_saved"],
+  ["those, and the person said to delete without a copy", { lanes: [{ laneId: "ignored:1", state: "too_large" }] }, { withoutCopy: true }, "deleted"],
+])("saves a lane's work before its delete: %s", async (_label, saves, body, outcome) => {
+  const { code, commands } = await deleteLane(saves, body);
+  expect(code).toBe(outcome);
+  expect(commands.includes("save")).toBe(body.withoutCopy !== true);
   // Nothing is written between the save and the delete: only a computer that stays takes work again.
-  expect(commands.filter((command) => command.includes("ade cloud unfreeze"))).toHaveLength(goes ? 0 : 1);
+  expect(commands.includes("unfreeze")).toBe(outcome !== "deleted");
+});
+
+/** Something else gets in between the save and the delete's claim. */
+const beforeClaim = (act: () => void) => {
+  const DB = env.DB;
+  env.DB = Object.assign(Object.create(DB) as D1Database, { prepare: (sql: string) => {
+    if (sql.includes("set idle_deleting_at = ?")) {
+      env.DB = DB;
+      act();
+    }
+    return DB.prepare(sql);
+  } });
+};
+
+it("deletes a sleeping lane only from the very rest its save was found with", async () => {
+  await report(REPORT, null, { lanes: [{ laneId: "lane-1", state: "too_large" }] });
+  await rest(REPORT);
+  expect((await deleteLane({ status: "sleeping" })).code).toBe("work_not_saved");
+  await report(REPORT, null);
+  await rest(REPORT);
+  // Another device wakes it after the save was read, and it rests again.
+  beforeClaim(() => exec("update cloud_computers set backup_rest_at = ?", NOW + 5));
+  expect((await deleteLane({ status: "sleeping" })).code).toBe("work_changed");
+  expect((await deleteLane({ status: "sleeping" })).code).toBe("deleted");
+});
+
+it("deletes an awake lane only while the delete's own save is the last one", async () => {
+  beforeClaim(() => exec("update cloud_computers set backup_report_id = ?", NEXT_REPORT));
+  const { code, commands } = await deleteLane({});
+  expect([code, commands.includes("unfreeze")]).toEqual(["work_changed", true]);
 });
 
 it("frees what an archived chat borrowed only when nothing on it is saved work, and not once the chat is back", async () => {
@@ -141,11 +212,12 @@ it("frees what an archived chat borrowed only when nothing on it is saved work, 
     await routeRunnerChatsArchived(new Request("https://directory.test/", { method: "POST", body: JSON.stringify({ chatIds: ["chat-1"], archived }) }), env, "user-1", NOW);
     await tick(NOW + 60 * 60_000);
   };
-  await report(REPORT, null, [{ laneId: "main", state: "clean" }]);
+  await report(REPORT, null, { lanes: [{ laneId: "main", state: "clean" }], ignoredSaved: false });
   await rest(REPORT);
   await tell(true);
-  expect(deleted, "files git ignores were never looked for").toEqual([]);
-  ignoredFilesSaved();
+  expect(deleted, "files git ignores that no save has").toEqual([]);
+  await report(REPORT, null, { lanes: [{ laneId: "main", state: "clean" }] });
+  await rest(REPORT);
   exec("insert into cloud_lane_backups (user_id, machine_key, lane_id, upload_id, updated_at) values ('user-1', 'key-a', 'main', 'upload', 1)");
   await tell(true);
   expect(deleted, "work that no lane could get back").toEqual([]);

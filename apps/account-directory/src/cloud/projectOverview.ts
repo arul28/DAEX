@@ -190,7 +190,7 @@ export async function handleProjectOverview(url: URL, env: CloudEnv, userId: str
     listSessionRows(env, keys, userId, { project: origin, projectKeys: addressList, limit: OVERVIEW_SESSIONS }),
     listGitSummaries(env, keys, userId, origin, addressList),
     macShownPromise,
-    env.DB.prepare("select instance_id, archived_at from cloud_lane_archives where user_id = ?").bind(userId).all<{ instance_id: string; archived_at: number }>(),
+    env.DB.prepare("select instance_id, archived_at from cloud_lane_archives where user_id = ? and asked <> 2").bind(userId).all<{ instance_id: string; archived_at: number }>(),
   ]);
   // What a computer said before its last rest. One that is awake again says it itself, and may have been unarchived since.
   const archivedAtOf = new Map((archives.results ?? []).map((row) => [row.instance_id, row.archived_at]));

@@ -11,8 +11,8 @@ import {
   type CloudLaneWithoutComputer,
   type CloudPlanId,
 } from "./contract";
-import { IGNORED_FILES_ID_PREFIX, CLOUD_BACKUP_NEVER_SAVED_SENTENCE, CLOUD_COMPUTER_COMMANDS, CLOUD_SAVE_ADE_TOO_OLD_SENTENCE, CLOUD_SAVE_PREPARE_FAILED_SENTENCE, type CloudSaveForRestReport } from "./contract";
-import { BACKUP_MAX_PROBLEMS, backupNotSavedReason, backupProblemsOf } from "./laneBackups";
+import { CLOUD_BACKUP_NEVER_SAVED_SENTENCE, CLOUD_COMPUTER_COMMANDS, CLOUD_SAVE_ADE_TOO_OLD_SENTENCE, CLOUD_SAVE_PREPARE_FAILED_SENTENCE, type CloudSaveForRestReport } from "./contract";
+import { backupNotSavedReason } from "./laneBackups";
 import { sendCloudEmail } from "./email";
 import { isCloudBlocked, notBlockedSql } from "./blocks";
 import { claimComputerDelete, cleanupBusy, deleteClaimCutoff, notDeletingSql, unclaimComputerDelete } from "./jobs";
@@ -763,9 +763,12 @@ async function saveWithoutPush(provider: CloudProvider, computer: ComputerRow): 
   }
 }
 
+/** The very report a save ended with, and, for a computer that rests with it, since when. */
+export type SavedReport = { reportId: string | null; restedAt: number | null };
+
 /** All of a computer's lanes saved, so it can go (its metadata), or why it stays, with a code for the log. */
 export type SaveBeforeDeleteOutcome =
-  | { ok: true; metadata: Record<string, string>; resting: boolean }
+  | { ok: true; metadata: Record<string, string>; resting: boolean; saved: SavedReport }
   | { ok: false; reason: string; code: string };
 
 /**
@@ -777,15 +780,13 @@ export type SaveBeforeDeleteOutcome =
  * agents, saves its chats (`prepare-stop`), then saves fork capsules, copies
  * and every lane's backup (`save-for-rest --capsules`), and goes only when
  * that save's report is current. Nothing is committed or pushed. Provider
- * errors are thrown. A `lane_delete` takes the files that git ignores with it,
- * so ones that don't fit are no reason to keep the computer.
+ * errors are thrown.
  */
 export async function saveBeforeDelete(env: CloudEnv, provider: CloudProvider, computer: ComputerRow, reason: string): Promise<SaveBeforeDeleteOutcome> {
-  const goesWithIgnoredFiles = (row: Awaited<ReturnType<typeof backupRestRow>>) => reason === "lane_delete" && row != null && onlyIgnoredFilesUnsaved(row);
   const instance = await provider.getInstance(computer.instance_id);
   if (!isMeteredStatus(instance.status)) {
     const saved = await restingBackupState(env, computer.instance_id);
-    if (saved.ok || goesWithIgnoredFiles(await backupRestRow(env, computer.instance_id))) return { ok: true, metadata: instance.metadata, resting: true };
+    if (saved.ok) return { ok: true, metadata: instance.metadata, resting: true, saved: saved.saved };
     logCloud("cloud.save_before_delete_not_current", { instanceId: computer.instance_id, reason, reported: saved.code !== BACKUP_NEVER_SAVED_CODE });
     return saved;
   }
@@ -823,7 +824,7 @@ export async function saveBeforeDelete(env: CloudEnv, provider: CloudProvider, c
   });
   if (!reportId) return await kept({ ok: false, reason: CLOUD_SAVE_ADE_TOO_OLD_SENTENCE, code: "backup_unsupported" });
   const row = await backupRestRow(env, computer.instance_id);
-  if (row?.backup_report_id === reportId && (row.backup_report_state === "current" || goesWithIgnoredFiles(row))) return { ok: true, metadata: instance.metadata, resting: false };
+  if (row?.backup_report_id === reportId && row.backup_report_state === "current") return { ok: true, metadata: instance.metadata, resting: false, saved: { reportId, restedAt: null } };
   return await kept({ ok: false, reason: backupNotSavedReason(row ?? {}), code: "backup_not_current" });
 }
 
@@ -878,13 +879,6 @@ export async function unfreezeComputer(env: CloudEnv, provider: CloudProvider, i
   }
 }
 
-/** Whether the last save only lacks files that git ignores, too large to save. */
-function onlyIgnoredFilesUnsaved(row: Pick<ComputerRow, "backup_report_state" | "backup_problems_json">): boolean {
-  const problems = backupProblemsOf(row);
-  // A full list may leave others out.
-  return row.backup_report_state === "failed" && problems.length > 0 && problems.length < BACKUP_MAX_PROBLEMS && problems.every((problem) => problem.laneId.startsWith(IGNORED_FILES_ID_PREFIX));
-}
-
 async function backupRestRow(env: CloudEnv, instanceId: string): Promise<Pick<ComputerRow, "backup_rest_at" | "backup_report_id" | "backup_report_state" | "backup_problems_json"> | null> {
   return await env.DB.prepare("select backup_rest_at, backup_report_id, backup_report_state, backup_problems_json from cloud_computers where instance_id = ?")
     .bind(instanceId).first();
@@ -896,9 +890,9 @@ async function backupRestRow(env: CloudEnv, instanceId: string): Promise<Pick<Co
  * computer that never reported a save rested before its ADE saved lane work:
  * nothing failed, and its next rest saves it.
  */
-export async function restingBackupState(env: CloudEnv, instanceId: string): Promise<{ ok: true } | { ok: false; reason: string; code: string }> {
+export async function restingBackupState(env: CloudEnv, instanceId: string): Promise<{ ok: true; saved: SavedReport } | { ok: false; reason: string; code: string }> {
   const row = await backupRestRow(env, instanceId);
-  if (row?.backup_rest_at != null) return { ok: true };
+  if (row?.backup_rest_at != null) return { ok: true, saved: { reportId: row.backup_report_id ?? null, restedAt: row.backup_rest_at } };
   if (row?.backup_report_id == null) return { ok: false, reason: CLOUD_BACKUP_NEVER_SAVED_SENTENCE, code: BACKUP_NEVER_SAVED_CODE };
   return { ok: false, reason: backupNotSavedReason(row), code: "backup_not_current" };
 }
@@ -909,6 +903,13 @@ export async function restingBackupState(env: CloudEnv, instanceId: string): Pro
  */
 export async function stillRestsWithBackups(env: CloudEnv, instanceId: string): Promise<boolean> {
   return (await backupRestRow(env, instanceId))?.backup_rest_at != null;
+}
+
+/** Whether what a save ended with still is the last word on the computer: no newer report, and no start since when it rests. */
+export async function stillSavedAs(env: CloudEnv, instanceId: string, saved: SavedReport): Promise<boolean> {
+  const row = await backupRestRow(env, instanceId);
+  return row != null && (row.backup_report_id ?? null) === saved.reportId && row.backup_report_state === "current"
+    && (saved.restedAt == null || row.backup_rest_at === saved.restedAt);
 }
 
 /** The JSON a `--json` command printed: its `result`, or the object itself. Null when unreadable. */

@@ -3483,6 +3483,8 @@ describe("laneService delete teardown + cancellation + streaming", () => {
     const { service } = await setupWithLane({ teardown: fake, events });
     // 3 unpushed commits + remote branch exists.
     vi.mocked(runGit).mockImplementation(async (args: string[]) => {
+      if (args[0] === "for-each-ref" && args.at(-1) === "refs/heads/feature/child") return { exitCode: 0, stdout: "refs/heads/feature/child\n", stderr: "" } as any;
+      if (args[0] === "rev-parse" && args.at(-1) === "refs/heads/feature/child^{commit}") return { exitCode: 0, stdout: "a".repeat(40), stderr: "" } as any;
       const laneBranchGitStub = defaultLaneBranchGitStub(args);
       if (laneBranchGitStub) return laneBranchGitStub;
       if (args[0] === "status") return { exitCode: 0, stdout: "", stderr: "" } as any;

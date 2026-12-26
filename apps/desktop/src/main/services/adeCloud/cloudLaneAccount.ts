@@ -285,7 +285,7 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
       // Keep chats on the server only when explicitly asked or when `onlyChats` scopes the delete (a move).
       ...(!keepLane && (args.keepChats === true || args.onlyChats != null) ? { keepChats: true } : {}),
       ...(typeof onlyIfRestedAt === "number" ? { onlyIfRestedAt } : {}),
-      ...(args.saveFirst === true && !keepLane ? { saveFirst: true } : {}),
+      ...(args.withoutCopy === true && !keepLane ? { withoutCopy: true } : {}),
     });
     // The chats go after the computer, so a turn that saves a last part can't bring one back.
     const chatsDeleted = result.ok && !args.keepChats && !keepLane && machineKey

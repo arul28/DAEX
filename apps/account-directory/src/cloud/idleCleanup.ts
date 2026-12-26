@@ -26,6 +26,7 @@ import { laneFactsOf, laneFactsOfRow, mergeLaneFacts, namesLane } from "./lanesW
 import { borrowerPhrase, borrowingChatTitle } from "./runnerComputers";
 import { cloudSizeFor, isRestingStatus, tierOf } from "./plans";
 import { BACKUP_NEVER_SAVED_CODE, BACKUP_STATE_CODES, deleteClaimedComputer, saveBeforeDelete } from "./planCleanup";
+import { IGNORED_FILES_COPIED_SQL } from "./laneBackups";
 import { CloudProviderError, isGoneError, type CloudProvider } from "./provider";
 import {
   groupByUser,
@@ -394,12 +395,15 @@ export function ignoredFilesOf(computer: Pick<ComputerRow, "ignored_files_json">
   }
 }
 
-/** Saves a report; an older one (a report retried late) never replaces a newer one. */
+/**
+ * Saves a report; an older one (a report retried late) never replaces a newer one. A file's name can say a secret, so only
+ * the count of them is stored, also from a computer that still sends names, and the server's own record says `copied`.
+ */
 export function ignoredFilesStatement(env: CloudEnv, instanceId: string, ignored: CloudIgnoredFiles): D1PreparedStatement {
   return env.DB.prepare(`
-    update cloud_computers set ignored_files_json = ?
+    update cloud_computers set ignored_files_json = json_set(?, '$.copied', ${IGNORED_FILES_COPIED_SQL})
     where instance_id = ? and (ignored_files_json is null or coalesce(json_extract(ignored_files_json, '$.checkedAt'), 0) <= ?)
-  `).bind(JSON.stringify(ignored), instanceId, ignored.checkedAt);
+  `).bind(JSON.stringify({ ...ignored, paths: [], more: ignored.more + ignored.paths.length }), instanceId, ignored.checkedAt);
 }
 
 /* ---- Steps ---- */

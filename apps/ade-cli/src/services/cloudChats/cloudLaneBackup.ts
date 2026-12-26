@@ -582,10 +582,10 @@ export type LaneBackupRunDeps = {
   /** False once the time is up or someone used the computer: the rest waits for the next save. */
   mayGoOn: () => boolean;
   /**
-   * The computer's lanes are all archived: `tell` says so to the server, which then lets the computer go once it rests
-   * with this save. The caller calls it last, when the lanes' chats and sessions are saved too.
+   * Every lane's work is saved: `tell` says that the chats and the sessions are too, and the caller calls it last, only
+   * when they are. Only then does the server let the computer of an archived lane go once it rests with this save.
    */
-  onArchived?: (tell: () => Promise<void>) => void;
+  onSaved?: (tell: () => Promise<void>) => void;
   retryPauseMs?: number;
 };
 
@@ -597,8 +597,8 @@ type LaneList = {
   projects?: Array<{ rootPath: string; projectKey: string | null; laneRefs: Array<string | null> }>;
   /** When the last of the computer's lanes was archived, in ms; null while one is in use. Left out when that is not known for sure. */
   archivedAt?: number | null;
-  /** Archives the lanes in use: the person archived this computer's lane while it slept. */
-  archiveLanes?: () => Promise<void>;
+  /** The lanes that aren't archived, but for the main folders. Left out with `archivedAt`. */
+  lanesInUse?: string[];
 };
 
 /**
@@ -1024,21 +1024,19 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
     { laneId: "too-many", state: "failed" as const, reason: `This computer has ${named.length} lanes and branches with work to name, and ${BRAND.NAME} can name ${CLOUD_BACKUP_MAX_REPORT_LANES}. Push or delete the ones you don't need.` },
     ...named.slice(0, CLOUD_BACKUP_MAX_REPORT_LANES - 1),
   ];
-  let { archivedAt } = listed;
-  const told = { instanceId, reportId, complete: complete && lanes === named, lanes, ...(archivedAt !== undefined ? { archivedAt } : {}) };
+  const told = {
+    instanceId, reportId, complete: complete && lanes === named, lanes, ignoredSaved: !ignoredLeft,
+    ...(listed.archivedAt !== undefined ? { archivedAt: listed.archivedAt } : {}),
+    ...(listed.lanesInUse ? { lanesInUse: listed.lanesInUse } : {}),
+  };
   try {
     const answer = await twice(() => api.reportLaneBackups(told));
     if (answer) {
       summary.reportId = reportId;
       summary.state = answer.state;
-      if (answer.archiveLanes && archivedAt === null && listed.archiveLanes) {
-        await listed.archiveLanes();
-        archivedAt = Date.now();
-        await twice(() => api.reportLaneBackups({ ...told, archivedAt }));
-      }
-      if (archivedAt && answer.state === "current") {
-        deps.onArchived?.(async () => {
-          await twice(() => api.reportLaneBackups({ ...told, archivedAt, archivedSaved: true }));
+      if (answer.state === "current") {
+        deps.onSaved?.(async () => {
+          await twice(() => api.reportLaneBackups({ ...told, allSaved: true }));
         });
       }
     }
@@ -1165,7 +1163,7 @@ export async function restoreLaneBackupIfNeeded(args: {
 
 type LaneListRuntime = {
   projectRoot: string;
-  laneService: { archive?: (args: { laneId: string }) => Promise<void>; list: (args: { includeArchived: boolean; includeStatus: boolean }) => Promise<Array<{ id: string; name: string; worktreePath: string; branchRef: string; laneType?: string; archivedAt?: string | null }>> };
+  laneService: { list: (args: { includeArchived: boolean; includeStatus: boolean }) => Promise<Array<{ id: string; name: string; worktreePath: string; branchRef: string; laneType?: string; archivedAt?: string | null }>> };
 };
 
 /** `archivedAt`: null for a lane in use; left out for the main folder, which has no archive. A list from before it was kept says nothing. */
@@ -1224,7 +1222,7 @@ export function createBackupLaneLister(deps: {
     const listedProjects: NonNullable<LaneList["projects"]> = [];
     let complete = true;
     const archivedAt: number[] = [];
-    const inUse: Array<{ laneId: string; open: () => Promise<LaneListRuntime> }> = [];
+    const lanesInUse: string[] = [];
     for (const project of deps.projects()) {
       try {
         let runtime = await project.booted();
@@ -1247,7 +1245,7 @@ export function createBackupLaneLister(deps: {
           if (!row.primary) {
             const at = row.archivedAt ? Date.parse(row.archivedAt) : Number.NaN;
             if (Number.isFinite(at)) archivedAt.push(at);
-            else inUse.push({ laneId: row.laneId, open: async () => await project.booted() ?? await project.open() });
+            else lanesInUse.push(row.laneId);
           }
           if (!row.worktreePath || surelyGone(row.worktreePath)) {
             if (row.branch && fs.existsSync(project.rootPath)) {
@@ -1274,10 +1272,7 @@ export function createBackupLaneLister(deps: {
     }
     writeCache(next);
     return { complete, lanes, missing, projects: listedProjects,
-      ...(complete ? { archivedAt: !inUse.length && archivedAt.length ? Math.max(...archivedAt) : null } : {}),
-      archiveLanes: async () => {
-        for (const { laneId, open } of inUse) await (await open()).laneService.archive?.({ laneId });
-      },
+      ...(complete ? { archivedAt: !lanesInUse.length && archivedAt.length ? Math.max(...archivedAt) : null, lanesInUse } : {}),
     };
   };
 }
@@ -1370,33 +1365,59 @@ async function makeBranchFromBackup(args: { api: CloudApiClient; cwd: string; ba
   }
 }
 
+/** What of a lane's saved work didn't come back here. Its copies stay stored. */
+export type SavedWorkLeft = {
+  /** Files that git ignores which are not here: another file is in the way, or this computer couldn't write them. */
+  files: number;
+  /** A saved copy that couldn't be read or put back: trying again can help. */
+  failed: boolean;
+};
+
+/** A saved copy's bytes, asked for again after a dropped connection. */
+async function readPartsPatiently(api: CloudApiClient, backup: CloudLaneBackup): Promise<Buffer> {
+  for (let tries = 1; ; tries += 1) {
+    try {
+      return await readBackupBundleParts(api, backup.machineKey, backup.laneId, backup.bundleParts);
+    } catch (error) {
+      if (tries === 3) throw error;
+      await new Promise((resolve) => setTimeout(resolve, tries * 500));
+    }
+  }
+}
+
 /**
  * The files that git ignored in the lane, and in the main folder of its old
  * computer, put back. The main folder's go to the main folder of a cloud
  * computer; on the person's own machine that folder is theirs, so they go to
- * the lane, and only when the lane worked in the main folder and has none of
- * its own. An entry with a file that couldn't go back stays stored.
+ * the lane, where the lane's own file wins. An entry with a file that couldn't
+ * go back stays stored, and counts in the answer.
  */
-async function restoreIgnoredOf(args: Parameters<typeof restoreUnownedBranches>[0], oldKey: string): Promise<void> {
+async function restoreIgnoredOf(args: Parameters<typeof restoreUnownedBranches>[0], oldKey: string): Promise<SavedWorkLeft> {
   const { api, laneId, logger } = args;
+  const result: SavedWorkLeft = { files: 0, failed: false };
   try {
     const mainId = mainFolderIgnoredCopyId(normalizeGitRemoteIdentity(readGitOriginUrl(args.projectRoot)) || null, args.projectRoot);
     const held = (await api.laneBackups(null, oldKey)).filter((entry) => entry.machineKey === oldKey && entry.restoredByMachineKey !== args.machineKey);
     const ofLane = held.find((entry) => entry.laneId === ignoredCopyId(laneId));
     const ofMain = held.find((entry) => entry.laneId === mainId);
-    for (const [backup, folder] of [[ofLane, args.worktreePath], [ofMain, args.instanceId ? args.projectRoot : ofLane ? null : args.worktreePath]] as const) {
-      if (!backup || !folder) continue;
+    for (const [backup, folder] of [[ofLane, args.worktreePath], [ofMain, args.instanceId ? args.projectRoot : args.worktreePath]] as const) {
+      if (!backup) continue;
       const cwd = await git(folder, ["rev-parse", "--show-toplevel"]);
-      const put = await restoreIgnoredFiles(cwd, await readBackupBundleParts(api, backup.machineKey, backup.laneId, backup.bundleParts));
+      const put = await restoreIgnoredFiles(cwd, await readPartsPatiently(api, backup));
       if (backup === ofLane) holdRestoredFiles(cwd, put.putBack);
-      logger.info("cloud.ignored_files_restored", { laneId, files: put.files, left: put.left });
-      if (put.left > 0) continue;
+      // Two folders in one: the lane's own file is the one in the way.
+      const left = put.failed + (backup === ofMain && ofLane && !args.instanceId ? 0 : put.left);
+      logger.info("cloud.ignored_files_restored", { laneId, files: put.files, left });
+      result.files += left;
+      if (left > 0) continue;
       if (args.instanceId) await api.markLaneBackupRestored(backup.machineKey, backup.laneId, args.instanceId, backup.fingerprint);
       else await api.forgetLaneBackup(backup.machineKey, backup.laneId);
     }
   } catch (error) {
     logger.warn("cloud.ignored_files_restore_failed", { laneId, error: errorText(error).slice(0, 200) });
+    result.failed = true;
   }
+  return result;
 }
 
 /**
@@ -1406,7 +1427,8 @@ async function restoreIgnoredOf(args: Parameters<typeof restoreUnownedBranches>[
  * as a lane's does: a cloud computer marks it restored, and its next save
  * deletes it once its own copy is stored or the commits are on GitHub; the
  * person's own machine, which saves no copies, deletes it when the branch is
- * here. Never throws: a backup that could not be used stays.
+ * here. Never throws: a backup that could not be used stays, and the answer
+ * says that something is not back.
  */
 export async function restoreUnownedBranches(args: {
   api: CloudApiClient;
@@ -1420,8 +1442,9 @@ export async function restoreUnownedBranches(args: {
   worktreePath: string;
   projectRoot: string;
   logger: Logger;
-}): Promise<void> {
+}): Promise<SavedWorkLeft> {
   const { api, laneId, projectRoot: cwd, logger } = args;
+  const result: SavedWorkLeft = { files: 0, failed: false };
   try {
     // A lane with nothing off GitHub has no backup that names its old computer; this computer's own record does when the
     // lane was kept without one, and its saved chats and CLIs do, each once no computer has that key.
@@ -1437,6 +1460,8 @@ export async function restoreUnownedBranches(args: {
           .filter((key) => !live.has(key.toLowerCase()));
       }).catch((error: unknown): string[] => {
         logger.warn("cloud.branch_restore_computers_unread", { laneId, error: errorText(error).slice(0, 200) });
+        // The old computer may be known from nothing else.
+        if (!args.formerMachineKey) result.failed = true;
         return [];
       }),
     ]);
@@ -1448,7 +1473,9 @@ export async function restoreUnownedBranches(args: {
     ].filter((key): key is string => Boolean(key) && key !== args.machineKey));
     const projectKeys = new Set([normalizeGitRemoteIdentity(readGitOriginUrl(cwd)) || null, former?.projectKey ?? null].filter(Boolean));
     for (const oldKey of oldKeys) {
-      await restoreIgnoredOf(args, oldKey);
+      const ignored = await restoreIgnoredOf(args, oldKey);
+      result.files += ignored.files;
+      result.failed ||= ignored.failed;
       // The lane's own staged version is known by its id, also when its save couldn't read the project's address. That
       // of another lane waits for that lane: a computer that took it would let go of the copy the lane still needs.
       const isKept = (entry: CloudLaneBackup): boolean => entry.laneId.startsWith(KEPT_COMMITS_ID_PREFIX);
@@ -1492,10 +1519,23 @@ export async function restoreUnownedBranches(args: {
           await settle(backup);
         } catch (error) {
           logger.warn("cloud.branch_restore_failed", { laneId: backup.laneId, error: errorText(error).slice(0, 200) });
+          result.failed = true;
         }
       }
     }
   } catch (error) {
     logger.warn("cloud.branch_restore_failed", { laneId, error: errorText(error).slice(0, 200) });
+    result.failed = true;
   }
+  return result;
+}
+
+/** What didn't come back, for the person: counts only, never a file's name. Null with everything here. */
+export function savedWorkLeftSentence(left: SavedWorkLeft): string | null {
+  if (left.files > 0) {
+    return left.files === 1
+      ? "One file that Git ignores (such as .env) didn't come back: another file is in its place, or this computer couldn't write it."
+      : `${left.files} files that Git ignores (such as .env) didn't come back: other files are in their place, or this computer couldn't write them.`;
+  }
+  return left.failed ? `${BRAND.NAME} couldn't bring back all of this lane's saved work.` : null;
 }

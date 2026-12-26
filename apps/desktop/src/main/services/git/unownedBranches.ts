@@ -69,13 +69,13 @@ export async function readUnownedBranches(args: {
   cwd: string;
   /** The stored ref of every lane of the project, archived lanes too. */
   laneRefs: ReadonlyArray<string | null | undefined>;
-  /** The commits GitHub's branches are at, as asked just now (all here). Without it, the remote-tracking refs say. */
+  /** The commits GitHub's branches are at, as asked just now (all here). Without it, origin's remote-tracking refs say: right after a fetch with prune, or for display. */
   onGithub?: readonly string[];
   /** False once the caller's time is up: the branches not checked for a squash merge by then count as not saved. */
   mayGoOn?: () => boolean;
 }): Promise<UnownedBranch[]> {
   const { cwd } = args;
-  const listed = await wholeAnswer(cwd, ["for-each-ref", "--sort=-committerdate", "--format=%(objectname) %(refname)", "refs/heads", ...(args.onGithub ? DEFAULT_BRANCH_REFS : ["refs/remotes"])]);
+  const listed = await wholeAnswer(cwd, ["for-each-ref", "--sort=-committerdate", "--format=%(objectname) %(refname)", "refs/heads", ...(args.onGithub ? DEFAULT_BRANCH_REFS : ["refs/remotes/origin"])]);
   // A branch git can't read is left out with only a warning, and it may hold work.
   if (listed.stderr.split(/\r?\n/).some((line) => line.trim() && !/dangling symref|refs\/remotes\//.test(line))) {
     throw new Error(`${BRAND.NAME} couldn't read every branch of this project.`);
@@ -90,7 +90,7 @@ export async function readUnownedBranches(args: {
   if (free.length === 0) return [];
 
   const defaultBranch = DEFAULT_BRANCH_REFS.map((ref) => refs.find((entry) => entry.ref === ref)?.sha).find(Boolean) ?? null;
-  const onGithub = args.onGithub ?? refs.filter(({ ref }) => ref.startsWith("refs/remotes/")).map(({ sha }) => sha);
+  const onGithub = args.onGithub ?? refs.filter(({ ref }) => ref.startsWith("refs/remotes/origin/")).map(({ sha }) => sha);
   const asked = [...heads.map(({ sha }) => sha), ...(defaultBranch ? [defaultBranch] : []), ...onGithub.map((sha) => `^${sha}`)];
   /** Every commit GitHub's branches lack, with its parents. */
   const missing = new Map<string, string[]>();

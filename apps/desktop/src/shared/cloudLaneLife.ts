@@ -250,10 +250,11 @@ export type CloudLaneDeleteOptions = {
    */
   onlyBefore?: number;
   /**
-   * Save the lane's work first, for the 30-day undo in Recently deleted. When it can't be saved nothing is deleted, and
-   * the answer says so (`notSaved`). For a check that found work, or couldn't rule it out: it takes up to a few minutes.
+   * The person said to delete the lane with no new copy of its work, or its work is on another machine already. Without
+   * it, DAEX Cloud saves the work first, for the 30-day undo in Recently deleted (up to a few minutes). When not all of
+   * it can be saved nothing is deleted, and the answer says so (`notSaved`).
    */
-  saveFirst?: boolean;
+  withoutCopy?: boolean;
 };
 
 export type CloudLaneDeleteResult = {
@@ -267,7 +268,7 @@ export type CloudLaneDeleteResult = {
   chatsKept: boolean;
   /** Refused for now only (a Mac still saving its drive, `CloudMachineActionResult.retryLater`): a notice to wait. */
   retryLater?: boolean;
-  /** With `saveFirst`: nothing was deleted, because the lane's work couldn't be saved (`message` says why). */
+  /** Nothing was deleted, because the lane's work couldn't be saved (`message` says why). */
   notSaved?: boolean;
 };
 

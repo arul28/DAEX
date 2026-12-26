@@ -251,7 +251,15 @@ export async function pushCloudComputerWork(args: {
         if (unsaved.changedFiles) entry.files = unsaved.changedFiles;
         if (setAside) entry.setAside = true;
         const pushable = dirty || ahead > 0;
-        if (!pushable && !setAside) continue;
+        if (!pushable && !setAside) {
+          // Nothing found to push, and GitHub didn't say that it has the lane's commits: not "clean".
+          if (unsaved.unchecked) {
+            entry.state = "failed";
+            entry.reason = "github_unreachable";
+            tally.failed += 1;
+          }
+          continue;
+        }
         let staged: string | null = null;
         try {
           if (dirty) staged = await readStagedVersionCommit({ worktreePath: lane.worktreePath });

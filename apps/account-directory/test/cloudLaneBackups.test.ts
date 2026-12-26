@@ -116,25 +116,75 @@ describe("a deleted lane's 30-day undo", () => {
     return (await routeLaneBackups(new Request(url), url, url.pathname, env, "user-1", NOW)).status !== 404;
   };
 
-  it("keeps the lane's work out of every read, and takes the files git ignores at once", async () => {
+  it("keeps the lane's work out of every read, the files git ignores too, and brings all of it back", async () => {
     uploading = false;
     const ignored = ignoredCopyId("lane-1");
     for (const [key, laneId] of [["key-a", "lane-1"], ["key-b", "lane-1"], ["key-a", unownedBranchId("/w/web", "old")], ["key-a", ignored], ["key-b", ignored], ["key-b", "lane-2"]]) seedCopy(key!, laneId!);
     expect(await deleteLane()).toBe(true);
-    expect(await lanes()).toEqual(["lane-1", "lane-1", "lane-2", unownedBranchId("/w/web", "old")].sort());
+    const all = ["lane-1", "lane-1", "lane-2", ignored, ignored, unownedBranchId("/w/web", "old")].sort();
+    expect(await lanes()).toEqual(all);
     expect(await readable()).toBe(false);
     expect(await deletedLanes("GET")).toEqual([200, ["lane-1"]]);
     // The after-steps run again when one of them failed: the undo is as it was.
     expect(await deleteLane()).toBe(true);
-    expect(await lanes()).toHaveLength(4);
+    expect(await lanes()).toEqual(all);
 
     expect(await deletedLanes("POST", "/lane-1/restore")).toEqual([200, "done"]);
+    // The answer got lost and the client asks again.
+    expect(await deletedLanes("POST", "/lane-1/restore")).toEqual([200, "done"]);
+    expect((await env.DB.prepare("select count(*) as n from cloud_lane_backups where deleted_lane_id is not null").first<{ n: number }>())?.n).toBe(0);
     expect(await deletedLanes("GET")).toEqual([200, []]);
     expect((await listLanesWithoutComputer(env, "user-1")).map((lane) => [lane.laneId, lane.branchRef, lane.formerMachineKey])).toEqual([["lane-1", "fix-login", "key-a"]]);
     // A late try of the delete finds the lane restored, and leaves its work.
     expect(await deleteLane()).toBe(true);
-    expect(await lanes()).toHaveLength(4);
+    expect(await lanes()).toEqual(all);
     expect(await deletedLanes("GET")).toEqual([200, []]);
+  });
+
+  it("a lane whose only work is files git ignores has an undo too", async () => {
+    uploading = false;
+    seedCopy("key-a", ignoredCopyId("lane-1"));
+    await deleteLane();
+    expect(await deletedLanes("GET")).toEqual([200, ["lane-1"]]);
+  });
+
+  // The cleanup reads which lanes to remove, and a restore, a new delete or a crash comes before its writes.
+  it("a cleanup never takes a copy of a lane that came back, and finishes a removal that stopped", async () => {
+    uploading = false;
+    seedCopy("key-a", "lane-1");
+    await deleteLane();
+    exec("update cloud_deleted_lanes set deleted_at = ?", NOW - CLOUD_DELETED_LANE_KEEP_MS + 1);
+    const DB = env.DB;
+    const between = (sql: RegExp, act: () => Promise<unknown>) => {
+      let done = false;
+      return { ...env, DB: Object.assign(Object.create(DB) as D1Database, {
+        prepare: (text: string) => {
+          const statement = DB.prepare(text);
+          if (done || !sql.test(text)) return statement;
+          const bind = statement.bind.bind(statement);
+          return Object.assign(statement, { bind: (...values: unknown[]) => {
+            const bound = bind(...values);
+            const run = bound.run.bind(bound);
+            return Object.assign(bound, { run: async () => {
+              done = true;
+              await act();
+              return await run();
+            } });
+          } });
+        },
+      }) } as CloudEnv;
+    };
+    const past = NOW + 1;
+    await pruneDeletedLanes(between(/set removing_at/, () => deletedLanes("POST", "/lane-1/restore")), past);
+    expect([await lanes(), await deletedLanes("GET")]).toEqual([["lane-1"], [200, []]]);
+
+    exec("delete from cloud_lanes_without_computer");
+    await deleteLane();
+    // Claimed, then nothing more: no restore brings half of a lane back, and the next tick ends it.
+    exec("update cloud_deleted_lanes set removing_at = 1");
+    expect([await deletedLanes("POST", "/lane-1/restore"), await deletedLanes("GET")]).toEqual([[404, "done"], [200, []]]);
+    await pruneDeletedLanes(env, NOW);
+    expect(await lanes()).toEqual([]);
   });
 
   it("goes after 30 days, or at once when the person asks, and never with another lane's work", async () => {
@@ -145,6 +195,9 @@ describe("a deleted lane's 30-day undo", () => {
     const deletedAt = (await env.DB.prepare("select deleted_at from cloud_deleted_lanes").first<{ deleted_at: number }>())!.deleted_at;
     await pruneDeletedLanes(env, deletedAt + CLOUD_DELETED_LANE_KEEP_MS - 1);
     expect(await lanes()).toEqual(["lane-1", "lane-2"]);
+    exec("update cloud_deleted_lanes set deleted_at = ?", NOW - CLOUD_DELETED_LANE_KEEP_MS);
+    expect(await deletedLanes("POST", "/lane-1/restore"), "past its time, with the cleanup still to come").toEqual([404, "done"]);
+    exec("update cloud_deleted_lanes set deleted_at = ?", deletedAt);
     await pruneDeletedLanes(env, deletedAt + CLOUD_DELETED_LANE_KEEP_MS);
     expect(await lanes()).toEqual(["lane-2"]);
     seedCopy("key-a", "lane-1");

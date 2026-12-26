@@ -11,7 +11,8 @@
  * - **Where:** an entry of its own beside the lane's backup
  *   (`IGNORED_FILES_ID_PREFIX`), sealed with the account's key like any backup.
  *   Its "bundle" is a gzipped list, not a git bundle, so the files never touch
- *   git's objects. A delete of the lane takes the entry at once.
+ *   git's objects. After a delete of the lane it stays with the lane's other
+ *   saved work for the 30 days that the delete can be undone.
  * - **Back:** into the lane before its setup runs. A file that is there with
  *   other content stays. A path that git would not ignore on this computer (the
  *   old one had its own exclude list) is excluded here first, so no commit and
@@ -177,10 +178,12 @@ async function excludeHere(cwd: string, files: readonly string[]): Promise<void>
 
 /**
  * Puts the saved files back in `cwd` (the top of a checkout). `left` counts
- * those that another file, or a tracked one, is in the way of. `putBack`
- * writes the restored ones again over what a setup made of them.
+ * those that another file, or a tracked one, is in the way of; `failed` those
+ * that this computer couldn't write (a link on Windows). One of them never
+ * stops the others. `putBack` writes the restored ones again over what a setup
+ * made of them.
  */
-export async function restoreIgnoredFiles(cwd: string, bundle: Buffer): Promise<{ files: number; left: number; putBack: () => void }> {
+export async function restoreIgnoredFiles(cwd: string, bundle: Buffer): Promise<{ files: number; left: number; failed: number; putBack: () => void }> {
   try {
     const files = readList(bundle);
     const index = await runGit(["ls-files", "-z", "--cached"], { cwd, timeoutMs: GIT_TIMEOUT_MS, maxOutputBytes: 64 * 1024 * 1024 });
@@ -188,8 +191,16 @@ export async function restoreIgnoredFiles(cwd: string, bundle: Buffer): Promise<
     const tracked = new Set(index.stdout.split("\0"));
     const wanted = files.filter((file) => !tracked.has(file.path) && placeOf(cwd, file.path) !== null);
     if (wanted.length > 0) await excludeHere(cwd, wanted.map((file) => file.path));
-    const put = wanted.filter((file) => putFile(cwd, file, false));
-    return { files: put.length, left: files.length - put.length, putBack: () => put.forEach((file) => putFile(cwd, file, true)) };
+    let failed = 0;
+    const put = wanted.filter((file) => {
+      try {
+        return putFile(cwd, file, false);
+      } catch {
+        failed += 1;
+        return false;
+      }
+    });
+    return { files: put.length, left: files.length - put.length - failed, failed, putBack: () => put.forEach((file) => putFile(cwd, file, true)) };
   } catch (error) {
     throw new Error(`${BRAND.NAME} couldn't put back the files that Git ignores (${codeOf(error)}).`);
   }

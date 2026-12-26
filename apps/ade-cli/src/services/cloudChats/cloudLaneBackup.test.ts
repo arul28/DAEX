@@ -717,41 +717,49 @@ describe("lane backups", () => {
     if (process.platform === "linux") expect(fs.existsSync(path.join(target, ".GIT"))).toBe(false);
     expect(git(target, "status", "--porcelain", "-uall")).toBe("?? config/other.json");
 
+    // The person's own machine: another file in the way, or a copy that can't be read, keeps the copy and says so.
+    if (process.platform === "linux") fs.rmSync(path.join(source, ".GIT"), { recursive: true });
+    await save(server, source);
+    const mac = copyBranchClone(origin, "mac");
+    write(mac, ".env", "TOKEN=theirs\n");
+    const onMac = () => restoreUnownedBranches({ api: server.api, instanceId: null, machineKey: "key-mac", laneId: LANE, formerMachineKey: "key-old", worktreePath: mac, projectRoot: mac, logger });
+    server.api.forgetLaneBackup = (async (machineKey: string, laneId: string) => server.rows.delete(`${machineKey}/${laneId}`)) as never;
+    const { readLaneBackupPart } = server.api;
+    server.api.readLaneBackupPart = async () => { throw new Error("socket hang up"); };
+    expect([await onMac(), server.rows.size]).toEqual([{ files: 0, failed: true }, 1]);
+    server.api.readLaneBackupPart = readLaneBackupPart;
+    expect([await onMac(), server.rows.size]).toEqual([{ files: 1, failed: false }, 1]);
+    expect([fs.readFileSync(path.join(mac, ".env"), "utf8"), fs.readFileSync(path.join(mac, "config/local.json"), "utf8")]).toEqual(["TOKEN=theirs\n", "{}\n"]);
+    fs.rmSync(path.join(mac, ".env"));
+    expect([await onMac(), server.rows.size]).toEqual([{ files: 0, failed: false }, 0]);
+    expect(fs.readFileSync(path.join(mac, ".env"), "utf8")).toBe("TOKEN=mine\n");
+
     write(source, "config/data.sqlite", Buffer.alloc(3 * 1024 * 1024));
     expect(await save(server, source)).toMatchObject({ state: "failed", ignoredFilesLeft: true });
     expect(server.reports.at(-1)!.lanes.at(-1)).toMatchObject({ state: "too_large" });
     expect(JSON.stringify(server.reports)).not.toMatch(/sqlite|\.env/);
   }, TEST_TIMEOUT_MS);
 
-  it("says that its lane is archived even when a save fails, frees nothing then, and hears of an archive made while it slept", async () => {
+  it("names the lanes in use, and says that all is saved only when the caller tells it, after a save that kept everything", async () => {
     const { source } = seedOrigin();
     const server = fakeServer();
     const tells: Array<() => Promise<void>> = [];
-    let archivedAt: number | null = 5;
-    let folder = source;
-    const run = () => runLaneBackups({
-      api: server.api, instanceId: "box", machineKey: "key-old", logger, mayGoOn: () => true, retryPauseMs: 0, onArchived: (tell) => tells.push(tell),
-      lanes: async () => ({ ...await backupLanes(folder)(), archivedAt, archiveLanes: async () => { archivedAt = 9; } }),
-    });
-    const told = () => server.reports.splice(0).map((report) => [report.archivedAt != null, report.archivedSaved === true]);
-
-    folder = path.join(root, "not-a-repository");
+    let folder = path.join(root, "not-a-repository");
     fs.mkdirSync(folder);
+    const run = () => runLaneBackups({
+      api: server.api, instanceId: "box", machineKey: "key-old", logger, mayGoOn: () => true, retryPauseMs: 0, onSaved: (tell) => tells.push(tell),
+      lanes: async () => ({ ...await backupLanes(folder)(), archivedAt: 5, lanesInUse: ["lane-other"] }),
+    });
+    const told = () => server.reports.splice(0).map((report) => [report.archivedAt, report.lanesInUse, report.ignoredSaved, report.allSaved === true]);
+
     expect(await run()).toMatchObject({ state: "failed" });
-    expect([told(), tells.length]).toEqual([[[true, false]], 0]);
+    expect([told(), tells.length]).toEqual([[[5, ["lane-other"], false, false]], 0]);
 
     folder = source;
-    archivedAt = null;
     await run();
-    expect([told(), tells.length]).toEqual([[[false, false]], 0]);
-
-    const report = server.api.reportLaneBackups;
-    server.api.reportLaneBackups = async (sent) => ({ ...(await report(sent))!, ...(sent.archivedAt == null ? { archiveLanes: true as const } : {}) });
-    await run();
-    expect([archivedAt, told(), tells.length]).toEqual([9, [[false, false], [true, false]], 1]);
-    // The caller tells once the chats are saved too.
+    expect([told(), tells.length]).toEqual([[[5, ["lane-other"], true, false]], 1]);
     await tells[0]!();
-    expect(told()).toEqual([[true, true]]);
+    expect(told()).toEqual([[5, ["lane-other"], true, true]]);
   }, TEST_TIMEOUT_MS);
 
   it("a push counts the stashes and fails when they were not saved, so a free keeps the computer", async () => {

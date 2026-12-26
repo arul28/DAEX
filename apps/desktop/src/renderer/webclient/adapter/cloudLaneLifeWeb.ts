@@ -168,12 +168,12 @@ async function deleteComputerConfirmed(
   keepLane = false,
   onlyIfRestedAt?: number,
   keepChats = false,
-  saveFirst = false,
+  withoutCopy = false,
 ): Promise<boolean> {
   try {
     await api.deleteComputer(instanceId, keepLane
       ? { keepLane: { branchRef: null } }
-      : { reason: "user", ...(keepChats ? { keepChats: true } : {}), ...(typeof onlyIfRestedAt === "number" ? { onlyIfRestedAt } : {}), ...(saveFirst ? { saveFirst: true } : {}) });
+      : { reason: "user", ...(keepChats ? { keepChats: true } : {}), ...(typeof onlyIfRestedAt === "number" ? { onlyIfRestedAt } : {}), ...(withoutCopy ? { withoutCopy: true } : {}) });
   } catch (error) {
     // A computer already gone is what a delete wants.
     if (!isNotFound(error)) throw error;
@@ -337,7 +337,7 @@ export function createWebCloudLaneLife(deps: WebCloudLaneLifeDeps) {
       let gone: boolean;
       try {
         // A check read from the saved copy holds only while the computer still rests from that rest (the server refuses otherwise).
-        gone = await deleteComputerConfirmed(api, args.instanceId, keepLane, keepLane ? undefined : args.onlyIfRestedAt ?? state?.restedAt, args.keepChats === true || args.onlyChats != null, args.saveFirst === true);
+        gone = await deleteComputerConfirmed(api, args.instanceId, keepLane, keepLane ? undefined : args.onlyIfRestedAt ?? state?.restedAt, args.keepChats === true || args.onlyChats != null, args.withoutCopy === true);
       } catch (error) {
         // A Mac still saving its drive (`try_again`), or a computer used since the check: a wait, not a failure.
         return {

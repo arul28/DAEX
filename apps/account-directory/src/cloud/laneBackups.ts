@@ -428,24 +428,29 @@ async function handleReadPart(request: Request, env: CloudEnv, userId: string, m
  * this one applied: that machine may have committed a newer one since (which
  * clears the mark), and that one stays.
  */
-async function deleteBackupAsRead(env: CloudEnv, row: BackupUploads, restoredBy: string | null = null): Promise<boolean> {
+async function deleteBackupAsRead(env: CloudEnv, row: BackupUploads, restoredBy: string | null = null, only: BackupWhere = ANY_BACKUP): Promise<boolean> {
   const where = {
-    sql: `user_id = ? and machine_key = ? and lane_id = ? and upload_id is ? and pending_upload_id is ?${restoredBy ? " and restored_by_machine_key = ?" : ""}`,
-    binds: [row.user_id, row.machine_key, row.lane_id, row.upload_id, row.pending_upload_id, ...(restoredBy ? [restoredBy] : [])],
+    sql: `user_id = ? and machine_key = ? and lane_id = ? and upload_id is ? and pending_upload_id is ?${restoredBy ? " and restored_by_machine_key = ?" : ""} and ${only.sql}`,
+    binds: [row.user_id, row.machine_key, row.lane_id, row.upload_id, row.pending_upload_id, ...(restoredBy ? [restoredBy] : []), ...only.binds],
   };
   const uploads = [row.upload_id, row.pending_upload_id].filter((id): id is string => Boolean(id));
   return await letGoOfUploads(env, row.user_id, uploads.map((id) => uploadObjects(row, id)), where,
     env.DB.prepare(`delete from cloud_lane_backups where ${where.sql}`).bind(...where.binds)) != null;
 }
 
+type BackupWhere = { sql: string; binds: unknown[] };
+const ANY_BACKUP: BackupWhere = { sql: "1 = 1", binds: [] };
+
 /**
- * One backup, whatever it holds now. Twice at most: an upload that started or
- * committed since the read is read again. False when the backup is still there.
+ * One backup, whatever it holds now, while `only` is true of it. Twice at most: an upload that started or
+ * committed since the read is read again. False when the backup is still there and still to go. One that `only`
+ * no longer names (the lane it was kept for is back) is not this delete's any more, and stays.
  */
-async function deleteBackup(env: CloudEnv, key: BackupKey): Promise<boolean> {
+async function deleteBackup(env: CloudEnv, key: BackupKey, only: BackupWhere = ANY_BACKUP): Promise<boolean> {
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const row = await readRow(env, key.user_id, key.machine_key, key.lane_id);
-    if (!row || await deleteBackupAsRead(env, row)) return true;
+    const row = await env.DB.prepare(`select * from cloud_lane_backups where user_id = ? and machine_key = ? and lane_id = ? and ${only.sql}`)
+      .bind(key.user_id, key.machine_key, key.lane_id, ...only.binds).first<BackupRow>();
+    if (!row || await deleteBackupAsRead(env, row, null, only)) return true;
   }
   logCloud("cloud.backup_delete_changed", { userId: key.user_id });
   return false;
@@ -609,25 +614,40 @@ async function handleReport(request: Request, env: CloudEnv, userId: string, now
     problems.push({ laneId: lane.laneId, laneName: lane.laneName ?? null, reason });
   }
   const state = body.complete && problems.length === 0 ? "current" : "failed";
-  // Beside the others too: a delete that may leave out the files git ignores must not take this for one of them.
   if (!body.complete) {
     problems.push({ laneId: "", laneName: null, reason: "DAEX couldn't read every project on this computer, so it couldn't save every lane." });
   }
+  // What the state on the row doesn't say (`cloud_computer_saves`): an older DAEX tells none of it, and then nothing counts on it.
+  const lanesInUse = Array.isArray(body.lanesInUse) && body.lanesInUse.every((id): id is string => typeof id === "string" && ROW_ID.test(id)) ? body.lanesInUse : null;
+  const allSaved = body.allSaved === true && state === "current";
   const archivedAt = typeof body.archivedAt === "number" && Number.isFinite(body.archivedAt) && body.archivedAt > 0 ? Math.min(body.archivedAt, now) : null;
   // A report comes from a computer that is awake: it no longer rests with any earlier report.
-  const [, , asked] = await env.DB.batch<{ asked: number }>([
+  await env.DB.batch([
     env.DB.prepare(`
       update cloud_computers set backup_report_id = ?, backup_report_state = ?, backup_report_at = ?, backup_problems_json = ?, backup_rest_at = null
       where instance_id = ? and deleted_at is null
     `).bind(reportId, state, now, problems.length ? JSON.stringify(problems.slice(0, BACKUP_MAX_PROBLEMS)) : null, computer.instance_id),
     // Not known (a project that couldn't be read): what it said last stays, for a save that is over.
     ...(body.archivedAt === undefined ? [env.DB.prepare("update cloud_lane_archives set report_id = '' where instance_id = ? and lane_id <> ''").bind(computer.instance_id)]
-      : [laneArchiveStatement(env, computer, { reportId: body.archivedSaved === true ? reportId : "", archivedAt, nextAt: now })]),
-    env.DB.prepare("select asked from cloud_lane_archives where instance_id = ? and asked = 1").bind(computer.instance_id),
+      : [laneArchiveStatement(env, computer, { reportId: allSaved ? reportId : "", archivedAt, nextAt: now })]),
+    env.DB.prepare(`
+      insert into cloud_computer_saves (instance_id, user_id, report_id, all_saved, ignored_saved, lanes_in_use) values (?, ?, ?, ?, ?, ?)
+      on conflict (instance_id) do update set report_id = excluded.report_id, all_saved = excluded.all_saved, ignored_saved = excluded.ignored_saved, lanes_in_use = excluded.lanes_in_use
+    `).bind(computer.instance_id, userId, reportId, allSaved ? 1 : 0, body.ignoredSaved === true ? 1 : 0, lanesInUse && JSON.stringify(lanesInUse)),
+    env.DB.prepare(`update cloud_computers set ignored_files_json = json_set(ignored_files_json, '$.copied', ${IGNORED_FILES_COPIED_SQL}) where instance_id = ? and ignored_files_json is not null`)
+      .bind(computer.instance_id),
   ]);
   logCloud("cloud.backup_report", { userId, instanceId: computer.instance_id, state, lanes: lanes.length, problems: problems.length });
-  return json({ state, ...(asked?.results?.length ? { archiveLanes: true } : {}) } satisfies CloudBackupReportAnswer);
+  return json({ state } satisfies CloudBackupReportAnswer);
 }
+
+/**
+ * Whether the files git ignores on a `cloud_computers` row are in its saved copies, as JSON: only the server's own record
+ * of its last report says so, never what the computer sends beside its list of them.
+ */
+export const IGNORED_FILES_COPIED_SQL = `json(case when cloud_computers.backup_report_state = 'current' and exists (
+  select 1 from cloud_computer_saves s where s.instance_id = cloud_computers.instance_id and s.report_id = cloud_computers.backup_report_id and s.ignored_saved = 1
+) then 'true' else 'false' end)`;
 
 /**
  * The computer went to rest right after report `reportId`: when that report
@@ -751,7 +771,7 @@ export type DeletedComputerFacts = Partial<Pick<ComputerRow, "lane_name" | "lane
  *   failed create, a cancelled launch, a move or a cleanup keeps them: the lane's
  *   earlier computer may be gone, and its backup is then the only copy.
  * - When the person deleted the lane, both are kept for its undo
- *   (`deletedLanes.ts`), all but the copies of files that git ignores.
+ *   (`deletedLanes.ts`), the copies of files that git ignores too.
  */
 export async function deleteBackupsWithComputer(env: CloudEnv, computer: DeletedComputer & DeletedComputerFacts, personDeletedLane: boolean): Promise<void> {
   const liveOther = async (column: "machine_key" | "lane_id", value: string) => Boolean(await env.DB.prepare(
@@ -771,14 +791,14 @@ export async function deleteBackupsWithComputer(env: CloudEnv, computer: Deleted
   if (machineKey) await deleteBackupsWhere(env, computer.user_id, { sql: "machine_key = ? and deleted_lane_id is null", binds: [machineKey] });
 }
 
-/** Every backup that `where` names goes. Throws when one stays, so the caller's next try finishes it. */
-async function deleteBackupsWhere(env: CloudEnv, userId: string, where: { sql: string; binds: unknown[] }): Promise<void> {
+/** Every backup that `where` names goes, each only while `where` still names it. Throws when one stays, so the caller's next try finishes it. */
+async function deleteBackupsWhere(env: CloudEnv, userId: string, where: BackupWhere): Promise<void> {
   let removed = 0;
   for (;;) {
     const rows = (await env.DB.prepare(`select user_id, machine_key, lane_id from cloud_lane_backups where user_id = ? and ${where.sql} limit 500`)
       .bind(userId, ...where.binds).all<BackupRow>()).results ?? [];
     for (const row of rows) {
-      if (!await deleteBackup(env, row)) throw new Error("A lane's saved work changed during its delete.");
+      if (!await deleteBackup(env, row, where)) throw new Error("A lane's saved work changed during its delete.");
     }
     removed += rows.length;
     if (rows.length < 500) break;
@@ -796,15 +816,12 @@ async function copyIdsOf(laneId: string): Promise<{ lane: string; staged: string
  * The person deleted the lane. The copies of its work are kept for the undo:
  * the lane's own on every machine key, and, when `machineKey` is no live
  * computer's, all that its computer saved (branches no lane names, stashes, the
- * main folder). The files git ignored go now, on both.
+ * main folder). The files git ignores are in it too: an undo without the
+ * lane's `.env` would not bring the lane back.
  */
 export async function keepBackupsOfDeletedLane(env: CloudEnv, lane: DeletedLaneFrom & { laneId: string }): Promise<void> {
   const ids = await copyIdsOf(lane.laneId);
-  await deleteBackupsWhere(env, lane.userId, {
-    sql: "(lane_id = ? or (machine_key = ? and substr(lane_id, 1, ?) = ?))",
-    binds: [ids.ignored, lane.machineKey ?? "", IGNORED_FILES_ID_PREFIX.length, IGNORED_FILES_ID_PREFIX],
-  });
-  await env.DB.batch(keepDeletedLaneStatements(env, lane, { sql: "(lane_id in (?, ?) or machine_key = ?)", binds: [ids.lane, ids.staged, lane.machineKey ?? ""] }, Date.now()));
+  await env.DB.batch(keepDeletedLaneStatements(env, lane, { sql: "(lane_id in (?, ?, ?) or machine_key = ?)", binds: [ids.lane, ids.staged, ids.ignored, lane.machineKey ?? ""] }, Date.now()));
 }
 
 /** A lane that moved to the person's own machine: its backups on every machine key go. A staged version that is still here is one that machine couldn't take: it stays. */
@@ -831,8 +848,13 @@ async function deleteIgnoredCopiesOf(env: CloudEnv, userId: string, laneId: stri
   });
 }
 
-export const deleteBackupsOfDeletedLane = (env: CloudEnv, userId: string, laneId: string): Promise<void> =>
-  deleteBackupsWhere(env, userId, { sql: "deleted_lane_id = ?", binds: [laneId] });
+/** The kept copies of a deleted lane, for good. Only while the removal that began for its delete at `deletedAt` still stands (`deletedLanes.ts`). */
+export const deleteBackupsOfDeletedLane = (env: CloudEnv, userId: string, laneId: string, deletedAt: number): Promise<void> =>
+  deleteBackupsWhere(env, userId, {
+    sql: `deleted_lane_id = ? and exists (select 1 from cloud_deleted_lanes d
+      where d.user_id = cloud_lane_backups.user_id and d.lane_id = cloud_lane_backups.deleted_lane_id and d.deleted_at = ? and d.removing_at is not null)`,
+    binds: [laneId, deletedAt],
+  });
 
 /** What the kept copies of each deleted lane hold, by lane. */
 export async function workOfDeletedLanes(env: CloudEnv, userId: string, now: number): Promise<Map<string, { commits: number; files: number; bytes: number }>> {

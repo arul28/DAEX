@@ -658,7 +658,7 @@ export function createWebCloudNamespace(
             skipCheck: record.skipCheck === true,
             keepChats: record.keepChats === true,
             keepLane: record.keepLane === true,
-            saveFirst: record.saveFirst === true,
+            withoutCopy: record.withoutCopy === true,
             ...(Array.isArray(record.onlyChats) ? { onlyChats: record.onlyChats.filter((id): id is string => typeof id === "string") } : {}),
             ...(typeof record.onlyIfRestedAt === "number" && Number.isFinite(record.onlyIfRestedAt) ? { onlyIfRestedAt: record.onlyIfRestedAt } : {}),
             ...(typeof record.onlyBefore === "number" && Number.isFinite(record.onlyBefore) ? { onlyBefore: record.onlyBefore } : {}),

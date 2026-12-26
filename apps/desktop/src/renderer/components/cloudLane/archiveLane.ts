@@ -38,13 +38,14 @@ export async function archiveLane(laneId: string, pin: OpenProjectBinding): Prom
 /**
  * Shows an archived DAEX Cloud lane again. One with no computer gets a new one
  * with its next message. One whose computer still sleeps (its work could not
- * be saved, so it stayed) may be archived on that computer too, which wakes to hear it.
+ * be saved, so it stayed) sleeps on: the account tells that computer when the
+ * next message wakes it.
  */
 export async function unarchiveCloudLane(laneId: string): Promise<void> {
-  if (adeCloudLaneComputersNow().some((computer) => computer.laneId === laneId)) {
-    await window.ade.lanes.unarchive({ laneId }, await connectCloudLaneComputer(laneId));
-  }
-  if (await setCloudLaneArchived(laneId, false) === "unsupported") throw cantYet("restore");
+  const answer = await setCloudLaneArchived(laneId, false);
+  if (answer === "unsupported") throw cantYet("restore");
+  // Someone woke it since this window last heard: the lane comes back where it runs.
+  if (answer === "awake") await window.ade.lanes.unarchive({ laneId }, await connectCloudLaneComputer(laneId));
   refreshCloudLanesWithoutComputer();
   requestCloudSavedChatsRead();
 }

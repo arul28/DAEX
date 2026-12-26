@@ -40398,11 +40398,16 @@ async function runServe(
         const machineKey = thisMachineKey();
         if (!api || !machineKey) return null;
         // After it, also when it throws: in a project with no commit yet, another branch would hide that from it.
+        let left: string | null = null;
         const outcome = await laneBackup.restoreLaneBackupIfNeeded({ api, instanceId: cloudInstanceId, machineKey, laneId, worktreePath, projectRoot, logger: headlessProjectLogger })
-          .finally(() => laneBackup.restoreUnownedBranches({ api, instanceId: cloudInstanceId, machineKey, laneId, worktreePath, projectRoot, logger: headlessProjectLogger }));
-        return outcome === "kept_newer_local_work" || outcome === "kept_branch_differs"
+          .finally(async () => {
+            left = laneBackup.savedWorkLeftSentence(await laneBackup.restoreUnownedBranches({ api, instanceId: cloudInstanceId, machineKey, laneId, worktreePath, projectRoot, logger: headlessProjectLogger }));
+          });
+        const note = outcome === "kept_newer_local_work" || outcome === "kept_branch_differs"
           ? `This lane has other work than its saved work on ${BRAND.CLOUD_NAME}, so ${BRAND.NAME} left the lane as it is. Download the saved work from the lane to compare.`
           : outcome === "applied" ? `${BRAND.NAME} put back this lane's work that wasn't on GitHub.` : null;
+        // A copy that is not back stays stored with the lane.
+        return [note, left ? `${left} ${BRAND.CLOUD_NAME} keeps the saved copy.` : null].filter(Boolean).join(" ") || null;
       },
     });
   }
@@ -40597,6 +40602,17 @@ async function runServe(
         return "failed";
       }
     };
+    const { applyLaneArchiveAsks } = await import("./services/cloudChats/cloudLaneArchiveAsks");
+    const applyLaneArchive = async (): Promise<number> => {
+      const api = await accountCloudApi().catch(() => null);
+      return api ? await applyLaneArchiveAsks({
+        api,
+        instanceId: cloudInstanceId,
+        runtimes: async () => await Promise.all(projectRegistry.list({ skipOrigins: true }).map(async (record) =>
+          await scopeRegistry.get(record.projectId).then((scope) => scope.runtime, () => null))),
+        logger: headlessProjectLogger,
+      }) : 0;
+    };
     const restSave = createCloudRestSave({
       adeHome: layout.adeDir,
       instanceId: cloudInstanceId,
@@ -40617,6 +40633,7 @@ async function runServe(
         ];
       },
       flushChats: (timeoutMs) => uploadPendingCloudChats(timeoutMs),
+      applyLaneArchive,
       accountUserId: () => brainAccountAuthService.getStatus().userId ?? null,
       textsHookId: () => scouts?.router.textsHookId() ?? null,
       uploadSubagentCopy: uploadSubagentCloudCopy,
@@ -40776,7 +40793,7 @@ async function runServe(
       },
       ...(holdCloudWork ? { holdFor: holdCloudWork } : {}),
     });
-    cloudRest.attach({ save: restSave, queue: chatQueue, applySavedChanges: applySavedCloudChanges });
+    cloudRest.attach({ save: restSave, queue: chatQueue, applySavedChanges: async () => await applyLaneArchive() + await applySavedCloudChanges() });
     if (scouts) {
       const { createCloudScoutHandoff } = await import("./services/bots/cloudScoutHandoff");
       cloudScoutHandoff = createCloudScoutHandoff({

@@ -435,7 +435,7 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
     // Delete the lane's Linux computer with a waitUntil hook: the delete responds immediately,
     // borrowed computers are already hidden/marked owed, and background tasks finish deleting them.
     const background: Promise<unknown>[] = [];
-    const deleted = await send("DELETE", `/cloud/instances/${laneId}`, { reason: "user" }, undefined, {
+    const deleted = await send("DELETE", `/cloud/instances/${laneId}`, { reason: "user", withoutCopy: true }, undefined, {
       waitUntil: (promise) => { background.push(promise); },
     });
     expect(deleted.status).toBe(200);
@@ -498,7 +498,7 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
 
     expect((await send("DELETE", `/cloud/instances/${a.laneId}`, { keepLane: { branchRef: "main" } })).status).toBe(200);
     for (const { laneId } of [c, restored, cli]) {
-      expect((await send("DELETE", `/cloud/instances/${laneId}`, { reason: "user", keepChats: true })).status).toBe(200);
+      expect((await send("DELETE", `/cloud/instances/${laneId}`, { reason: "user", withoutCopy: true, keepChats: true })).status).toBe(200);
     }
     // Past the limit on new computers in one hour.
     await db.DB.prepare("update cloud_computers set created_at = created_at - ?").bind(DAY).run();
@@ -650,7 +650,7 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
       os: "mac",
     }, undefined, { token: otherToken })).json()) as { instanceId: string }).instanceId;
 
-    expect((await send("DELETE", `/cloud/instances/${lane1Id}`, { reason: "user" })).status).toBe(200);
+    expect((await send("DELETE", `/cloud/instances/${lane1Id}`, { reason: "user", withoutCopy: true })).status).toBe(200);
 
     for (const [id, user] of [[sharedMacId, OWNER], [movedLocalMacId, OWNER], [otherAccountMacId, otherUser]] as const) {
       const row = await db.DB.prepare("select deleted_at, mac_delete_after_save_at from cloud_computers where instance_id = ? and user_id = ?")
@@ -694,7 +694,7 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
     macDriveSaving.add(macLabel);
 
     // Deleting the lane MUST still succeed (200) even though both borrowed computers refused deletion.
-    const delRes = await send("DELETE", `/cloud/instances/${laneId}`, { reason: "user" });
+    const delRes = await send("DELETE", `/cloud/instances/${laneId}`, { reason: "user", withoutCopy: true });
     expect(delRes.status).toBe(200);
     expect(await delRes.json()).toEqual({ deleted: true });
 

@@ -7334,7 +7334,7 @@ describe("ADE Cloud without a computer", () => {
     expect(listed.messages.map((message) => [message.messageId, message.machineKey, message.chatId, message.laneId]).sort()).toEqual([["m1", "key-gone", "c1", LANE], ["m2", "key-gone", "c1", LANE]]);
     expect((await harness.send(OWNER, "POST", `/cloud/instances/${SECOND}/messages/m1/claim`, { claimId: "claim-aaaaaaaaaaaaaaaa" })).status).toBe(200);
     // Deleted, its chats kept, before it brought this one back: both messages say so, and can be sent again.
-    expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${SECOND}`, { keepChats: true })).status).toBe(200);
+    expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${SECOND}`, { keepChats: true, withoutCopy: true })).status).toBe(200);
     expect(harness.rows("select message_id, state, error from cloud_chat_messages order by message_id")).toEqual([
       { message_id: "m1", state: "failed", error: "This computer was deleted while the message was being sent. Check the chat, and send it again if it isn't there." },
       { message_id: "m2", state: "failed", error: "This computer was deleted before the message was sent. Send it again." },
@@ -7767,7 +7767,7 @@ describe("ADE Cloud lane backups", () => {
     harness.exec("insert into cloud_lane_backups select * from earlier");
     harness.exec("drop table earlier");
     // The person deletes the lane (its computer, no lane kept): every backup of it stays for the undo only, until "remove now".
-    expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${INSTANCE}`, {})).status).toBe(200);
+    expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${INSTANCE}`, { withoutCopy: true })).status).toBe(200);
     expect(harness.rows("select machine_key, deleted_lane_id from cloud_lane_backups order by machine_key")).toEqual([{ machine_key: "key-a", deleted_lane_id: LANE }, { machine_key: "key-b", deleted_lane_id: LANE }]);
     expect([await listedFor("key-a"), await listedFor("key-b")]).toEqual([[], []]);
     expect((await harness.send(OWNER, "DELETE", `/cloud/lanes/deleted/${LANE}`)).status).toBe(200);
@@ -7788,7 +7788,7 @@ describe("ADE Cloud lane backups", () => {
     harness.exec("update cloud_computers set deleted_at = null, idle_deleting_at = null, lane_id = ? where instance_id = ?", LANE, INSTANCE);
     await saveBackup();
     // A deleted lane's kept copies go with the account too.
-    expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${INSTANCE}`, {})).status).toBe(200);
+    expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${INSTANCE}`, { withoutCopy: true })).status).toBe(200);
     expect((await objects()).length).toBeGreaterThan(0);
     await deleteAllAccountChats(harness.env, OWNER);
     expect([harness.rows("select lane_id from cloud_lane_backups where user_id = ?", OWNER), await objects()]).toEqual([[], []]);
@@ -10475,7 +10475,7 @@ describe("ADE Cloud server frees (the computer deleted, its lane kept)", () => {
     ]);
     // The person's delete of the resting computer: no wake, no command on it.
     const commands = ran.length;
-    expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${INSTANCE}`)).status).toBe(200);
+    expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${INSTANCE}`, { withoutCopy: true })).status).toBe(200);
     expect([ran.length, providerCalls(harness, new RegExp(`POST .*/instances/${INSTANCE}/start$`))]).toEqual([commands, [expect.anything()]]);
     expect(computer(harness).deleted_at).not.toBeNull();
   });
@@ -15258,7 +15258,7 @@ describe("Pricing v3's ad price", () => {
         ["NoMac refuses the request", { status: 400, code: "invalid_label" }, { status: 502, code: "mac_delete_failed", message: "DAEX Cloud couldn't delete the Mac. DAEX has been told. Try again later." }, false],
       ])("NoMac answers the label's delete: %s", async (_label, answer, expected, waits) => {
         label = answer;
-        const response = await harness.send(OWNER, "DELETE", `/cloud/instances/${MAC}`, {});
+        const response = await harness.send(OWNER, "DELETE", `/cloud/instances/${MAC}`, { withoutCopy: true });
         expect(response.status).toBe(expected.status);
         if (expected.code) expect(await response.json()).toMatchObject({ error: { code: expected.code, message: expected.message } });
         const row = computer(harness, MAC);
@@ -15287,7 +15287,7 @@ describe("Pricing v3's ad price", () => {
           summary: { branch: "ade/mac", headSha: "abc1234", dirty: false, ahead: 0, behind: 0, changed: [], checkedAt: clock },
         })).status).toBe(200);
         label = { status: 409, code: "label_in_use" };
-        expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${MAC}`, {})).status).toBe(200);
+        expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${MAC}`, { withoutCopy: true })).status).toBe(200);
         expect(session.state).toBe("ready");
         expect(provider.bootKeys).toEqual([]);
         expect((await fromHome("GET", `/cloud/instances/${MAC}`)).status).toBe(404);
@@ -15336,7 +15336,7 @@ describe("Pricing v3's ad price", () => {
           if ((init?.method ?? "GET") === "DELETE" && url === "https://nomac.app/api/v1/mac/sessions/ses_mac?confirm=true") return new Response(null, { status: 503 });
           return nomac(input, init);
         });
-        const answer = await harness.send(OWNER, "DELETE", `/cloud/instances/${MAC}`, {});
+        const answer = await harness.send(OWNER, "DELETE", `/cloud/instances/${MAC}`, { withoutCopy: true });
         expect(answer.status).toBe(503);
         expect(await answer.json()).toMatchObject({ error: { code: "try_again", message: "DAEX Cloud couldn't stop the Mac, so it wasn't deleted. Try again in a minute." } });
         expect(computer(harness, MAC)).toMatchObject({ status: "running", mac_delete_after_save_at: null, deleted_at: null });
@@ -15347,7 +15347,7 @@ describe("Pricing v3's ad price", () => {
       // NoMac refusing a marked Mac's delete outright (no wait) is tried again an hour later, not every minute.
       it("a marked Mac whose delete NoMac then refuses outright is tried again hourly, and deleted once it goes", async () => {
         label = { status: 409, code: "drive_saving" };
-        expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${MAC}`, {})).status).toBe(200);
+        expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${MAC}`, { withoutCopy: true })).status).toBe(200);
         label = { status: 403, code: "forbidden" };
         await tickAt(clock + MINUTE);
         await sweep();

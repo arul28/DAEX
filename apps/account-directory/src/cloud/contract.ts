@@ -128,9 +128,10 @@ import type { CloudPlanId } from "./billingPaths";
  * `{ onlyIfRestedAt }` (the `backups.restedAt` a work check read the lane's
  * work from): the same guard for any delete, and the rest must still be that
  * one; else 409 `work_changed` (or the codes above), and nothing is deleted.
- * `{ saveFirst: true }` (a lane's delete that found work that is only there): its work is saved first, for the 30-day undo
- * (`CloudDeletedLane`); 409 `work_not_saved` with the reason when it can't be, and nothing is deleted. An older server
- * ignores it and keeps no copy.
+ * A person's delete of a lane saves its work first, whatever the client sends, for the 30-day undo (`CloudDeletedLane`):
+ * 409 `work_not_saved` with the reason when not all of it could be saved, and nothing is deleted. `{ saveFirst: true }`:
+ * the client then asks the person itself. `{ withoutCopy: true }`: they said to delete it without a new copy. An older
+ * server ignores both and saves nothing.
  * `POST /cloud/instances` with `{ moveFromInstanceId }` gives the new computer
  * that computer's disk (a move). A move never counts against the computer
  * limit (its computer replaces the old one).
@@ -277,7 +278,10 @@ export const CLOUD_PATHS = {
   capsules: "/cloud/capsules",
   /** Lanes the person deleted in the last 30 days, with saved work (`deletedLanes.ts`). */
   deletedLanes: "/cloud/lanes/deleted",
-  /** `POST /:lane { archived: boolean }`: archives or unarchives a lane with nothing awake (`laneArchive.ts`). An older server answers 404. */
+  /**
+   * `POST /:lane { archived: boolean }`: archives or unarchives a lane with nothing awake (`laneArchive.ts`). `GET` and
+   * `POST` without a lane are its computer's (`CloudLaneArchiveAsks`). An older server answers 404.
+   */
   laneArchive: "/cloud/lanes/archived",
   /** Lane backups saved at rest: each lane's unpushed work (`laneBackups.ts`). */
   backups: "/cloud/backups",
@@ -532,7 +536,7 @@ export type CloudLaneSizeId = CloudTierId | "mac";
 /** How long the saved work of a deleted cloud lane is kept: as long as a local lane's (`DELETED_LANE_KEEP_DAYS`). */
 export const CLOUD_DELETED_LANE_KEEP_MS = 30 * 24 * 60 * 60_000;
 
-/** The refusal of a delete with `saveFirst` whose work couldn't be saved: nothing was deleted. */
+/** The refusal of a lane's delete whose work couldn't all be saved: nothing was deleted. */
 export const CLOUD_WORK_NOT_SAVED_CODE = "work_not_saved";
 /** Longest a save before a delete takes (`saveBeforeDelete`), as a client waits for it. */
 export const CLOUD_SAVE_FIRST_TIMEOUT_MS = 7 * 60_000;
@@ -1088,14 +1092,15 @@ export type CloudComputerStatus = {
 /**
  * Files git ignores in the computer's lanes (`.env`, a local database): the
  * idle cleanup's save never pushes them, so a delete loses them. The brain
- * reads them at its idle step, while it is awake anyway. `paths` are the
- * first `CLOUD_IGNORED_FILES_MAX_PATHS` (a folder ends in `/`), `more` counts
- * the rest. Folders that come back with a build or an install
+ * counts them at its idle step, while it is awake anyway. `more` is the count.
+ * `paths` is always empty: a name can say a secret, so none leaves the computer
+ * (an older brain sent the first `CLOUD_IGNORED_FILES_MAX_PATHS`, which the
+ * server only counts). Folders that come back with a build or an install
  * (`node_modules`, `dist`) are left out and only counted in `rebuildable`.
  * `incomplete`: some lane couldn't be read (a timeout, a broken worktree), so
- * there may be more than listed; an older brain leaves it out. `copied`: this
- * brain puts small ones in the saved copy at each rest and reports the
- * computer as not saved when one doesn't fit, so a cleanup loses none of them.
+ * there may be more than listed; an older brain leaves it out. `copied`: they
+ * are in the saved copy of the computer's last save, as the server recorded it
+ * (`CloudBackupReport.ignoredSaved`), so a cleanup loses none of them.
  */
 export type CloudIgnoredFiles = { checkedAt: number; paths: string[]; more: number; rebuildable: number; incomplete?: boolean; copied?: boolean };
 export const CLOUD_IGNORED_FILES_MAX_PATHS = 10;
@@ -3206,7 +3211,7 @@ export const CLOUD_BACKUP_ABOUT_SENTENCES: readonly string[] = [
   `Small files git ignores, such as an ignored .env, are saved too: up to ${CLOUD_IGNORED_FILE_MAX_BYTES / (1024 * 1024)} MB each and ${CLOUD_IGNORED_FILES_MAX_BYTES / (1024 * 1024)} MB together. Dependency and build folders, such as node_modules, are not.`,
   "Saved work is kept in DAEX's storage, encrypted at rest. It is not end-to-end encrypted: DAEX's servers can open it so they can give it back to you.",
   `Each lane can save up to ${CLOUD_BACKUP_MAX_BYTES / (1024 * 1024)} MB, and your account up to ${CLOUD_BACKUP_MAX_ACCOUNT_BYTES / (1024 * 1024 * 1024)} GB. Work over that is not saved, and its computer is kept instead.`,
-  "DAEX keeps the backup until you push all your work to the repository or delete the backup. After you delete the lane, DAEX keeps its work for 30 more days so you can undo it, but not the files git ignores.",
+  "DAEX keeps the backup until you push all your work to the repository or delete the backup. After you delete the lane, DAEX keeps all of it for 30 more days so you can undo it.",
 ];
 /** The one sentence a cleanup gives when a lane has no current backup. */
 export const CLOUD_BACKUP_NOT_SAVED_SENTENCE = "DAEX couldn't save this lane's work.";
@@ -3287,11 +3292,19 @@ export type CloudBackupReport = {
   lanes: CloudBackupLaneReport[];
   /** Every lane on this computer is archived, since then (ms); null: one is in use. Left out when it is not known, and by an older DAEX. */
   archivedAt?: number | null;
-  /** With `archivedAt`: the chats and copies are saved too, so the computer goes once it rests with this save (`laneArchive.ts`). */
-  archivedSaved?: boolean;
+  /** The files git ignores are in the saved copies too. */
+  ignoredSaved?: boolean;
+  /** The lanes on this computer that are not archived, but for the main folders. Left out when they are not known. */
+  lanesInUse?: string[];
+  /** The save's last report: the chats, their history and the CLI and shell copies are on the account too, so an archived lane's computer may go (`laneArchive.ts`). */
+  allSaved?: boolean;
 };
-/** `archiveLanes`: the person archived this computer's lane while it slept, so its brain archives its lanes and reports again. */
-export type CloudBackupReportAnswer = { state: CloudBackupReportState; archiveLanes?: true };
+export type CloudBackupReportAnswer = { state: CloudBackupReportState };
+/**
+ * What the person did to a computer's lane while it slept: its brain reads this at each wake, before any message, and at
+ * each save, does the same there, and says each is done (`POST { instanceId, laneId, archived }`).
+ */
+export type CloudLaneArchiveAsks = { asks: Array<{ laneId: string; archived: boolean }> };
 /** `current`: every lane is clean or has its backup on the server. */
 export type CloudBackupReportState = "current" | "failed";
 export type CloudBackupSaveSummary = {

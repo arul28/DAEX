@@ -939,7 +939,11 @@ export type LaneDeleteRisk = {
   changedFileCount?: number;
   hasUnpushedCommits: boolean;
   unpushedCommitCount: number;
-  /** Those commits may be on GitHub, which didn't answer: never say that they are lost. */
+  /**
+   * GitHub couldn't be read: say "could not check", never that the commits are
+   * lost and never that they are saved. `hasUnpushedCommits` is true then too,
+   * for a reader that doesn't know this field; the count can be 0.
+   */
   unpushedUnchecked?: boolean;
   remoteBranchExists: boolean;
   activeChatCount: number;

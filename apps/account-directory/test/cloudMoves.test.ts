@@ -614,7 +614,7 @@ describe("one thing at a time on a computer", () => {
     if (end === "lost") {
       harness.net.instances.delete(INSTANCE);
       await harness.tick();
-    } else expect((await ask("delete", end === "freed" ? { keepLane: { branchRef: "widgets" } } : { reason: "user" })).status).toBe(200);
+    } else expect((await ask("delete", end === "freed" ? { keepLane: { branchRef: "widgets" } } : { reason: "user", withoutCopy: true })).status).toBe(200);
     expect(computer(harness).deleted_at).not.toBeNull();
     // Deleted by the person, the old one takes what stayed with it. The new one has saved nothing yet: its chats are still listed, and still have what they borrowed.
     const stays = end === "deleted" ? [] : ["stayed"];
@@ -638,7 +638,7 @@ describe("one thing at a time on a computer", () => {
     await edits("went-along", false);
 
     if (holder !== TARGET && end !== "deleted") goTarget();
-    expect((await ask("delete", { reason: "user" }, holder)).status).toBe(200);
+    expect((await ask("delete", { reason: "user", withoutCopy: true }, holder)).status).toBe(200);
     expect(borrowedLeft()).toEqual(end === "deleted" ? [] : ["borrowed2"]);
   });
 

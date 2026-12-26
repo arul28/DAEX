@@ -122,8 +122,8 @@ export type CloudDeleteContext = {
   keepChats?: boolean;
   /** Delete only while the computer still rests from this rest (`backups.restedAt`); else 409 and nothing goes. */
   onlyIfRestedAt?: number;
-  /** Save the lane's work first; else 409 `work_not_saved` and nothing goes. */
-  saveFirst?: boolean;
+  /** With no new copy of the lane's work. Without it a person's delete saves it first; else 409 `work_not_saved` and nothing goes. */
+  withoutCopy?: boolean;
 };
 
 const BAD_RESPONSE = `${BRAND.CLOUD_NAME} answered with something ${BRAND.NAME} could not read.`;
@@ -459,16 +459,19 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     },
 
     async deleteInstance(id: string, context?: CloudDeleteContext): Promise<void> {
+      const reason = context?.reason ?? "user";
+      const saves = reason === "user" && !context?.withoutCopy;
       await request("DELETE", instancePath(id), {
         body: {
           who: context?.who ?? deps.deviceName?.() ?? null,
-          reason: context?.reason ?? "user",
+          reason,
           ...(context?.keepLane ? { keepLane: { branchRef: context.keepLane.branchRef } } : {}),
           ...(context?.keepChats ? { keepChats: true } : {}),
           ...(typeof context?.onlyIfRestedAt === "number" ? { onlyIfRestedAt: context.onlyIfRestedAt } : {}),
-          ...(context?.saveFirst ? { saveFirst: true } : {}),
+          // `saveFirst`: this app asks the person itself when the server couldn't save the lane's work.
+          ...(saves ? { saveFirst: true } : context?.withoutCopy ? { withoutCopy: true } : {}),
         },
-        ...(context?.saveFirst ? { timeoutMs: CLOUD_SAVE_FIRST_TIMEOUT_MS } : {}),
+        ...(saves ? { timeoutMs: CLOUD_SAVE_FIRST_TIMEOUT_MS } : {}),
       });
     },
 

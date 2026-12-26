@@ -132,7 +132,7 @@ import type {
   CloudUpstreamGithub, CloudUpstreamGithubDisconnected, CloudUpstreamGithubSignIn, CloudUpstreamGithubStart, CloudUpstreamGithubStarted,
   CloudUpstreamHome, CloudUpstreamIssueDetail, CloudUpstreamJoin, CloudUpstreamJoinAnswer, CloudUpstreamStart, CloudUpstreamTask,
 } from "../../../account-directory/src/cloud/contract";
-import type { CloudComputerSignInAnswer, CloudDeletedLane, CloudLaneMovedRequest, CloudLaneWithoutComputer, CloudMacViewLink, CloudMacViewRequest } from "../../../account-directory/src/cloud/contract";
+import type { CloudComputerSignInAnswer, CloudDeletedLane, CloudLaneArchiveAsks, CloudLaneMovedRequest, CloudLaneWithoutComputer, CloudMacViewLink, CloudMacViewRequest } from "../../../account-directory/src/cloud/contract";
 import type { CloudScoutTexts, CloudScoutTextsConnected, CloudScoutTextSend, CloudScoutTextSent, CloudScoutTextsSetup } from "../../../account-directory/src/cloud/contract";
 import { CLOUD_SAVE_FIRST_TIMEOUT_MS, cloudInstanceMacViewPath, cloudScoutTextFilePath, cloudScoutTextsOffPath } from "../../../account-directory/src/cloud/contract";
 import type { CloudLaneArchiveAnswer } from "./cloudLaneLife";
@@ -697,9 +697,12 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
      */
     deleteComputer: (
       instanceId: string,
-      args: { who?: string | null; reason?: string | null; keepLane?: { branchRef: string | null; onlyIfSaved?: boolean }; keepChats?: boolean; onlyIfRestedAt?: number; saveFirst?: boolean } = {},
+      args: { who?: string | null; reason?: string | null; keepLane?: { branchRef: string | null; onlyIfSaved?: boolean }; keepChats?: boolean; onlyIfRestedAt?: number; withoutCopy?: boolean } = {},
     ) =>
-      request<{ deleted: true }>("DELETE", instancePath(instanceId), { body: args, ...(args.saveFirst ? { timeoutMs: CLOUD_SAVE_FIRST_TIMEOUT_MS } : {}) }),
+      // The server saves a lane's work before a person's delete. `saveFirst` says that this app asks the person when it can't.
+      request<{ deleted: true }>("DELETE", instancePath(instanceId), args.reason === "user" && !args.withoutCopy
+        ? { body: { ...args, saveFirst: true }, timeoutMs: CLOUD_SAVE_FIRST_TIMEOUT_MS }
+        : { body: args }),
     /** Runs a shell command on the computer; set `onlyIfRunning` to fail with 409 `computer_asleep` instead of waking a resting box. */
     exec: (instanceId: string, command: string, timeoutMs: number, options?: { onlyIfRunning?: boolean }) =>
       request<{ exitCode: number; stdout: string; stderr: string }>("POST", `${instancePath(instanceId)}/exec`, {
@@ -769,6 +772,11 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
         throw error;
       }
     },
+    /** From a cloud computer: what the person did to its lane while it slept. None from an older server. */
+    laneArchiveAsks: async (instanceId: string): Promise<CloudLaneArchiveAsks["asks"]> =>
+      (await orNullOn404(() => request<CloudLaneArchiveAsks>("GET", CLOUD_PATHS.laneArchive, { headers: { [CLOUD_INSTANCE_HEADER]: instanceId } })))?.asks ?? [],
+    laneArchiveDone: (instanceId: string, ask: CloudLaneArchiveAsks["asks"][number]) =>
+      request<{ ok?: boolean }>("POST", CLOUD_PATHS.laneArchive, { body: { instanceId, ...ask } }),
     /** The cloud lanes deleted in the last 30 days, with saved work. Null from an older server, which keeps none. */
     deletedLanes: async (): Promise<CloudDeletedLane[] | null> => {
       const answer = await orNullOn404(() => request<{ lanes?: CloudDeletedLane[] }>("GET", CLOUD_PATHS.deletedLanes));

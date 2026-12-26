@@ -111,7 +111,7 @@ export async function deleteCloudLane(instanceId: string, options: CloudLaneDele
     ...(options.keepLane ? { keepLane: true } : {}),
     ...(typeof options.onlyIfRestedAt === "number" ? { onlyIfRestedAt: options.onlyIfRestedAt } : {}),
     ...(typeof options.onlyBefore === "number" ? { onlyBefore: options.onlyBefore } : {}),
-    ...(options.saveFirst ? { saveFirst: true } : {}),
+    ...(options.withoutCopy ? { withoutCopy: true } : {}),
   });
   if (done.ok) forgetCloudLaneComputer(instanceId);
   return done;

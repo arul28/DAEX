@@ -116,7 +116,7 @@ export function createCloudComputerReports(deps: {
           if (lane.laneType !== "primary") prState ??= runtime.prService?.getForLane(lane.id)?.state ?? null;
           if (unpushed) continue;
           try {
-            const work = await runtime.laneService.readUnsavedWork(lane.id);
+            const work = await runtime.laneService.readUnsavedWork(lane.id, { forDisplay: true });
             unpushed = work.dirty || work.setAside || work.unpushedCommits > 0;
           } catch (error) {
             unpushed = true;
@@ -143,7 +143,7 @@ export function createCloudComputerReports(deps: {
       const { runtimes, failed } = await openRuntimes();
       for (const runtime of runtimes) {
         for (const lane of await runtime.laneService.list({ includeArchived: true, includeStatus: false })) {
-          if (lane.worktreePath) lanes.push({ laneName: lane.name, worktreePath: lane.worktreePath });
+          if (lane.worktreePath) lanes.push({ worktreePath: lane.worktreePath });
         }
       }
       return lanes.length ? await readCloudIgnoredFiles(lanes, { logger: deps.logger, incomplete: failed > 0 }) : null;

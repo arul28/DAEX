@@ -686,7 +686,8 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
         ? { ok: true }
         : record.serverMove
           ? { ok: false }
-          : await deps.machines.run({ action: "delete", instanceId: job.fromInstanceId, machineKey: record.fromMachineKey ?? null });
+          // The new computer has the lane's work: the copy is done.
+          : await deps.machines.run({ action: "delete", instanceId: job.fromInstanceId, machineKey: record.fromMachineKey ?? null, withoutCopy: true });
       if (result.ok) {
         sourceGone(record);
         tellMoved(record);

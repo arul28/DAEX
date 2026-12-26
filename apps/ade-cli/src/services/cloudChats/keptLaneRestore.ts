@@ -72,7 +72,7 @@ import { AdeExpectedError } from "../../../../desktop/src/shared/expectedError";
 import { runWithConcurrency } from "../../../../desktop/src/shared/concurrency";
 import { runGitWithGithubAuthFallback } from "../../../../desktop/src/main/services/git/gitTransportAuth";
 import { firstWithParents, parentsFirst, restoreCloudChat, type CloudChatRestoreDeps, type CloudChatRestoreResult } from "./cloudChatRestore";
-import { prepareLaneBranchFromBackup, restoreLaneBackupIfNeeded, restoreUnownedBranches } from "./cloudLaneBackup";
+import { prepareLaneBranchFromBackup, restoreLaneBackupIfNeeded, restoreUnownedBranches, savedWorkLeftSentence } from "./cloudLaneBackup";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
 type Logger = {
@@ -120,6 +120,8 @@ export type KeptLaneRestoreProject = {
     localLaneId: string;
     /** The lane here has other work than its backup, so the backup stays on the server. */
     keepBackups: boolean;
+    /** Saved work that didn't come back, as a sentence: the kept lane stays, with its copies. */
+    notBack?: string | null;
   }>;
   /** Whether a chat or CLI with this id exists on this machine. */
   hasSession: (sessionId: string) => Promise<boolean>;
@@ -529,6 +531,13 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
         logger.warn("cloud.kept_lane_rows_left", { restoreId: record.restoreId, chats: record.chats.length });
         return;
       }
+      // The forget deletes the copies too: not one with work that isn't here.
+      if (lane.notBack) {
+        record.state = "failed";
+        record.error = `${lane.notBack} The lane stays on ${BRAND.CLOUD_NAME} too: try again to go on, or delete it there.`;
+        logger.warn("cloud.kept_lane_work_left", { restoreId: record.restoreId });
+        return;
+      }
       // The chats' subagents' transcripts, before the forget deletes what stayed under an old key: an older
       // server leaves them there, a newer one moved them with their chat and answers "moved already".
       await runWithConcurrency(subagentCopies, 4, async (sub) => {
@@ -704,7 +713,7 @@ export async function restoreKeptLaneBranch(args: {
   projectRoot: string;
   lanes: KeptLaneLanes;
   logger: Logger;
-}): Promise<{ localLaneId: string; keepBackups: boolean }> {
+}): Promise<{ localLaneId: string; keepBackups: boolean; notBack: string | null }> {
   const { api, kept, projectRoot, logger } = args;
   const branch = branchNameOf(args.branchRef);
   if (!BRANCH.test(branch)) throw new AdeExpectedError(`${BRAND.CLOUD_NAME} doesn't know this lane's branch, so ${BRAND.NAME} can't bring it here.`, "user");
@@ -730,6 +739,7 @@ export async function restoreKeptLaneBranch(args: {
     );
   }
   // The backups are filed under the kept lane's id, whatever this lane's id is.
+  let notBack: string | null = null;
   const outcome = await restoreLaneBackupIfNeeded({
     api,
     instanceId: null,
@@ -738,11 +748,12 @@ export async function restoreKeptLaneBranch(args: {
     worktreePath: lane.worktreePath,
     projectRoot,
     logger,
-  }).finally(() =>
+  }).finally(async () => {
     // After it, also when it throws: in a project with no commit yet, another branch would hide that from it.
-    restoreUnownedBranches({ api, instanceId: null, machineKey: args.machineKey, laneId: kept.laneId, formerMachineKey: kept.formerMachineKey, worktreePath: lane.worktreePath, projectRoot, logger }));
+    notBack = savedWorkLeftSentence(await restoreUnownedBranches({ api, instanceId: null, machineKey: args.machineKey, laneId: kept.laneId, formerMachineKey: kept.formerMachineKey, worktreePath: lane.worktreePath, projectRoot, logger }));
+  });
   if (outcome === "failed") throw new Error(`${BRAND.NAME} couldn't read the lane's branch on this computer.`);
-  return { localLaneId: lane.id, keepBackups: outcome === "kept_newer_local_work" || outcome === "kept_branch_differs" };
+  return { localLaneId: lane.id, keepBackups: outcome === "kept_newer_local_work" || outcome === "kept_branch_differs", notBack };
 }
 
 let installed: KeptLaneRestores | null = null;

@@ -132,7 +132,7 @@ export type CloudProvider = {
    * `reason` and `who` go in the server's delete log. `keepLane` keeps the
    * lane the computer was made for as a lane without a computer.
    */
-  deleteInstance(id: string, context?: { who?: string | null; reason?: string; keepLane?: { branchRef: string | null } | null; keepChats?: boolean; onlyIfRestedAt?: number; saveFirst?: boolean }): Promise<void>;
+  deleteInstance(id: string, context?: { who?: string | null; reason?: string; keepLane?: { branchRef: string | null } | null; keepChats?: boolean; onlyIfRestedAt?: number; withoutCopy?: boolean }): Promise<void>;
   /** What a chat borrowed follows it to its new chat id. A server from before it answers 404. */
   moveRunnerChat(ask: CloudRunnerChatMoveRequest): Promise<CloudRunnerChatMoveResponse>;
   /** These chats were archived (or came back): what they borrowed goes once it rests with nothing to lose. An older server keeps it asleep. */

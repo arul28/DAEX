@@ -834,7 +834,7 @@ computer that only a schedule kept is never deleted the day this began.
 A computer is deleted only while it rests with every lane saved
 (`saveBeforeDelete`, needs `backup_rest_at`); otherwise it is held with a reason
 and re-read with a doubling wait. The lane stays (reason `idle_cleanup`) and the
-next message makes a new computer. The warning lists ignored files that no
+next message makes a new computer. The warning counts ignored files that no
 save holds (`cloudIgnoredFiles.ts`; an older computer saves none of them); for a disk over 20 GB it also says why the
 computer goes sooner and that nothing outside the lane's folder (Docker volumes,
 virtual machines) is saved. A disk grow that shortens the days says so before
@@ -944,8 +944,11 @@ for the current branch tips.
   2 MB a file, 20 MB a lane (`CLOUD_IGNORED_FILE_MAX_BYTES`,
   `CLOUD_IGNORED_FILES_MAX_BYTES`), inside the lane and account caps. Dependency,
   build and cache folders are left out (`REBUILDABLE`, `cloudIgnoredFiles.ts`). A file outside
-  them that doesn't fit fails the save, so the computer stays. A computer that
-  saves them says `copied` in its ignored-files report.
+  them that doesn't fit fails the save, so the computer stays. No name reaches
+  the server: the disk report has counts only, and `copied` is the server's own
+  record of the last save (`cloud_computer_saves`). A file that can't go back
+  (another one is there, or a link on Windows) leaves its copy stored, and
+  the person is told how many (`savedWorkLeftSentence`).
 - After each save, `POST /cloud/backups/report` names every lane and those branches; it is
   `current` only when each is clean or saved. A report holds 200 lines: above
   that, saved branches are left out first, then clean lanes. The sleep request names the report,
@@ -960,6 +963,8 @@ for the current branch tips.
   failure never stops the lane, and such a backup goes as a lane's does: marked
   restored, then deleted once the new computer's own copy is stored. A lane
   moved to the person's own computer deletes it as soon as the branch is there.
+  When something of it isn't back, that move stops before its cleanup, so the
+  lane stays on DAEX Cloud with its copies and a new try goes on.
 - **Get this lane's work** (`CloudLaneSavedWork.tsx`): download the patch, or on
   desktop open it as a new `ade-saved/...` branch in this computer's own copy of
   the project, whichever copy the tab shows.
@@ -972,22 +977,28 @@ for the current branch tips.
   with the code they describe.
 - **A deleted lane's copies stay 30 days** (`deletedLanes.ts`,
   `CLOUD_DELETED_LANE_KEEP_MS`), as a local lane's do, listed in Settings ›
-  Deleted & Archived › Recently deleted (`GET /cloud/lanes/deleted`). The files
-  git ignored go at once. The app asks for a save before the delete when work is
-  only there (`saveFirst`; 409 `work_not_saved` deletes nothing). Restore makes
-  it a lane without a computer again. When the account's 1 GB is full, the
-  oldest deleted lane goes first. An account delete removes all at once.
+  Deleted & Archived › Recently deleted (`GET /cloud/lanes/deleted`), with the
+  files git ignores. The server makes the last save itself (`finalLaneSave`,
+  `routes.ts`) for every lane delete, also from an older app, and deletes only
+  the computer that still rests from exactly that save. 409 `work_not_saved` or
+  `work_changed` deletes nothing; `withoutCopy` ("Delete without a copy") is the
+  person's way past it. Restore makes it a lane without a computer again, until
+  the 30 days end. A removal claims its lane first (`removing_at`), so a restore
+  and a cleanup never both win. When the account's 1 GB is full, the oldest
+  deleted lane goes first. An account delete removes all at once.
 - **An archived lane keeps no computer** (`laneArchive.ts`). Every report before a
-  rest says whether the lane is archived (`archivedAt`, null when it is in use).
-  A last report with `archivedSaved` says that its chats, histories and ignored
-  files are saved too. The minute tick then deletes the computer, only while it
-  still rests from that save and no message or timed wake-up waits. The lane
-  stays, archived, with its chats, and its next message after Unarchive makes a
-  new computer. A lane whose computer sleeps is archived with `POST
-  /cloud/lanes/archived/:lane`, with no wake; the computer archives its own copy
-  of the lane when it next wakes (`archiveLanes` in the report's answer). If a
-  save fails or doesn't fit, the lane is archived and its computer stays asleep
-  with the work.
+  rest says whether the lane is archived (`archivedAt`, null when it is in use)
+  and which lanes on the computer are in use (`lanesInUse`). A last report with
+  `allSaved` says that its chats, histories and ignored files are saved too. The
+  minute tick then deletes the computer, only while it still rests from that
+  report, no other lane there is in use and no message or timed wake-up waits;
+  a report that doesn't say so (an older computer) keeps it. The lane stays,
+  archived, with its chats, and its next message after Unarchive makes a new
+  computer. A lane whose computer sleeps is archived and unarchived with
+  `/cloud/lanes/archived/:lane`, with no wake: its computer asks what changed
+  when it next wakes, before any message goes on (`cloudLaneArchiveAsks.ts`). If
+  a save fails or doesn't fit, the lane is archived and its computer stays
+  asleep with the work.
 - Sealed with the account key (encryption at rest, not end to end). Git LFS and
   submodule changes can't travel (that lane fails its backup and the computer is
   kept). A main folder with no commit yet is read against `FIRST_COMMIT`: with no

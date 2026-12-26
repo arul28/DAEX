@@ -18,10 +18,14 @@ create table if not exists cloud_deleted_lanes (
   former_instance_id text not null,
   former_machine_key text,
   deleted_at integer not null,
+  -- Its copies are being removed for good since then: no restore takes it any more. Together with
+  -- deleted_at it says which delete is being finished; the lane deleted again is another one.
+  removing_at integer,
   primary key (user_id, lane_id)
 );
--- The minute cron's look for lanes past their 30 days.
+-- The minute cron's look for lanes past their 30 days, and for removals that stopped part way.
 create index if not exists cloud_deleted_lanes_at on cloud_deleted_lanes (deleted_at);
+create index if not exists cloud_deleted_lanes_removing on cloud_deleted_lanes (removing_at) where removing_at is not null;
 
 -- The deleted lane a saved copy is kept for: no list and no computer reads it
 -- then. Null: a lane that is still there.
@@ -38,13 +42,28 @@ create table if not exists cloud_lane_archives (
   lane_id text not null,
   report_id text not null,
   archived_at integer not null,
-  -- 1: archived while the computer slept, and its brain hasn't heard of it yet.
+  -- What the person did while the computer slept and its brain hasn't heard of yet. 1: archived the lane. 2: unarchived it.
   asked integer not null default 0,
   -- When the minute cron may try again to free it.
   next_at integer not null
 );
 create index if not exists cloud_lane_archives_next on cloud_lane_archives (next_at);
 create index if not exists cloud_lane_archives_user on cloud_lane_archives (user_id);
+
+-- What the last backup report of a computer said beside the state on its row (`cloud_computers` is at D1's column
+-- limit). It holds for that report only: a newer one on the row makes it stale. An older DAEX writes none.
+create table if not exists cloud_computer_saves (
+  instance_id text primary key,
+  user_id text not null,
+  report_id text not null,
+  -- 1: the chats, their history and the CLI and shell copies are saved too, not only the code.
+  all_saved integer not null default 0,
+  -- 1: the files git ignores are in the saved copies.
+  ignored_saved integer not null default 0,
+  -- JSON: the lanes on the computer that are not archived, main folders left out. Null: not known.
+  lanes_in_use text
+);
+create index if not exists cloud_computer_saves_user on cloud_computer_saves (user_id);
 
 -- The person archived the lane: its row is listed with the archived lanes.
 alter table cloud_lanes_without_computer add column archived_at integer;

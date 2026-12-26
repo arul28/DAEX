@@ -766,13 +766,11 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
         const checked = work as CloudLaneWorkState | null;
         // The card's check read the saved copy: the delete goes only while the computer still rests from that rest
         // (the server refuses in the same write that would let it go; the read above only says so sooner).
-        // Work that may be only there is saved first, for the undo. A rest saved it already, and an older server keeps no copy.
-        const saveFirst = undo && !withoutCopy && checked?.restedAt == null && checked?.unpushed !== false;
         const deleted = await countFailure("cloud_lane_deleted", account.deleteLane({
           instanceId,
           skipCheck: true,
           ...(checked?.restedAt != null ? { onlyIfRestedAt: checked.restedAt } : {}),
-          ...(saveFirst ? { saveFirst: true } : {}),
+          ...(withoutCopy ? { withoutCopy: true } : {}),
         }));
         logger.info?.("cloud.lane_delete_verb", { ok: deleted.ok, by: approval.by, checked: checked != null });
         captureCloudLaneAnalytics(deps.analytics, "api", "cloud_lane_deleted", !deleted.ok ? "failed" : deleted.chatsKept ? "partial" : "completed");
