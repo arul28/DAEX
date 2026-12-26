@@ -1156,7 +1156,7 @@ describe("createAgentChatService", () => {
     });
 
     // Codex runs a goal's turns itself, on the thread's own settings.
-    const openAutoChatWithGoal = async () => {
+    const openAutoChatWithGoal = async (overrides: Parameters<typeof createService>[0] = {}) => {
       vi.mocked(mapPermissionToCodex).mockImplementation((mode) => ({
         approvalPolicy: mode === "auto" ? "auto-review" : "on-request",
         sandbox: mode === "plan" ? "read-only" : "workspace-write",
@@ -1164,7 +1164,7 @@ describe("createAgentChatService", () => {
       mockState.codexInitializeResult = { userAgent: "codex/0.180.0" };
       mockState.codexResponseOverrides.set("config/read", () => ({ config: {} }));
       mockState.codexResponseOverrides.set("thread/start", () => ({ thread: { id: "thread-1" }, approvalPolicy: "on-request", approvalsReviewer: "auto_review" }));
-      const { service } = createService();
+      const { service } = createService(overrides);
       const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.5", permissionMode: "auto" });
       await service.setCodexGoal({ sessionId, objective: "Ship it" });
       mockState.codexRequestPayloads = [];
@@ -1225,8 +1225,8 @@ describe("createAgentChatService", () => {
     });
 
     // The `sandbox` of a permissions profile is a wider copy: it drops denied paths.
-    it("names the config's permissions profile, and starts no MCP server the chat has off", async () => {
-      const { service, sessionId } = await openAutoChatWithGoal();
+    it("names the config's permissions profile, and starts no MCP server to read it", async () => {
+      const { service, sessionId } = await openAutoChatWithGoal({ resolveCodexConfiguredMcpServerNames: () => ["slow"] });
       mockState.codexResponseOverrides.set("thread/start", () => ({
         thread: { id: "throwaway" }, approvalPolicy: "on-request", sandbox: { type: "workspaceWrite" }, activePermissionProfile: { id: "dev" },
       }));
@@ -1234,7 +1234,8 @@ describe("createAgentChatService", () => {
       await service.updateSession({ sessionId, permissionMode: "config-toml" });
 
       const params = (method: string) => mockState.codexRequestPayloads.filter((payload) => payload.method === method).at(-1)?.params;
-      expect(params("thread/start")).toMatchObject({ ephemeral: true, config: expect.any(Object) });
+      expect(params("thread/start")).toMatchObject({ ephemeral: true });
+      expect((params("thread/start") as { config: { mcp_servers: unknown } }).config.mcp_servers).toEqual({ slow: { enabled: false } });
       expect(params("thread/settings/update")).toMatchObject({ approvalPolicy: "on-request", permissions: "dev" });
       expect(params("thread/settings/update")).not.toHaveProperty("sandboxPolicy");
     });
@@ -1268,24 +1269,30 @@ describe("createAgentChatService", () => {
       expect((sent("turn/start")[0]!.params as { approvalPolicy?: string }).approvalPolicy).not.toBe("never");
     });
 
-    it("keeps a mode picked while the thread is still resuming", async () => {
-      const { sessionId } = await openAutoChatWithGoal();
+    it.each([
+      ["clearCodexGoal", "auto", "default"],
+      ["resumeSession", "config-toml", "plan"],
+    ] as const)("keeps a mode picked while the thread is still resuming: %s, from %s to %s", async (resumeWith, saved, picked) => {
+      const { service, sessionId } = await openAutoChatWithGoal();
+      mockState.codexResponseOverrides.set("thread/start", () => ({ thread: { id: "throwaway" }, approvalPolicy: "never", sandbox: { type: "dangerFullAccess" } }));
+      await service.updateSession({ sessionId, permissionMode: saved });
+      mockState.codexRequestPayloads = [];
       const { service: reopened } = createService();
       mockState.delayedCodexMethods.add("thread/resume");
 
-      const clear = reopened.clearCodexGoal({ sessionId });
+      const resuming = reopened[resumeWith]({ sessionId });
       const resume = () => mockState.codexRequestPayloads.find(({ method }) => method === "thread/resume");
       await vi.waitFor(() => expect(resume()).toBeDefined());
-      await reopened.updateSession({ sessionId, permissionMode: "default" });
+      await reopened.updateSession({ sessionId, permissionMode: picked });
       mockState.emitCodexPayload({
         jsonrpc: "2.0", id: resume()!.id,
         result: { thread: { id: "thread-1" }, approvalPolicy: "on-request", approvalsReviewer: "auto_review", sandbox: { type: "workspaceWrite" } },
       });
-      await clear;
+      await resuming;
 
-      expect((await reopened.getSessionSummary(sessionId))?.permissionMode).toBe("default");
+      expect((await reopened.getSessionSummary(sessionId))?.permissionMode).toBe(picked);
       expect(mockState.codexRequestPayloads.filter(({ method }) => method === "thread/settings/update").at(-1))
-        .toMatchObject({ params: { approvalsReviewer: "user" } });
+        .toMatchObject({ params: { approvalPolicy: "on-request", approvalsReviewer: "user" } });
     });
 
     it("pauses a running goal when Codex refuses the chat's new mode", async () => {

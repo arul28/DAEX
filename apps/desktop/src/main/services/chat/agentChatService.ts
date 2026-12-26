@@ -7841,8 +7841,8 @@ type ManagedChatSession = {
    * take it back (`codexTurnReviewerArgs`).
    */
   codexThreadReviewer?: string;
-  /** Counts `applyCodexThreadPolicy` calls, so the failure of an older one leaves a newer one's result alone. */
-  codexThreadPolicyCalls?: number;
+  /** Counts `syncCodexThreadPolicy` calls, so the failure of an older one leaves a newer one's result alone. */
+  codexThreadPolicySyncs?: number;
   unprocessedMessageResolutionReceipts: Map<string, PersistedUnprocessedMessageResolutionReceipt>;
   todoItems: Extract<AgentChatEvent, { type: "todo_update" }>["items"];
   /**
@@ -42862,24 +42862,7 @@ export function createAgentChatService(args: {
           text_elements: []
         });
       }
-      const { codexPolicy } = resolveCodexThreadParams(managed);
       await runtime.collaborationModesReady?.catch(() => {});
-      const requestedCollaborationMode = resolveRequestedCodexCollaborationMode(managed.session);
-      const collaborationMode = codexCollaborationModeOf(managed, runtime);
-      if (
-        requestedCollaborationMode === "plan"
-        && collaborationMode?.mode !== "plan"
-        && !runtime.planModeFallbackNotified
-      ) {
-        emitChatEvent(managed, {
-          type: "system_notice",
-          noticeKind: "info",
-          message: `Native Codex plan mode is unavailable for this session, so ${BRAND.NAME} is continuing in default collaboration mode.`,
-        });
-        runtime.planModeFallbackNotified = true;
-      } else if (collaborationMode?.mode === "plan") {
-        runtime.planModeFallbackNotified = false;
-      }
       input.push({
         type: "text",
         text: effectivePromptText,
@@ -42896,7 +42879,29 @@ export function createAgentChatService(args: {
       // Before the turn-start window: a catalog read here must not widen the
       // span in which a queued `turn/started` is taken as this turn.
       const daybreakArgs = await codexDaybreakTurnArgs(managed, runtime);
-      const reviewerArgs = await codexTurnReviewerArgs(managed, runtime, codexPolicy);
+      let codexPolicy: CodexPolicy;
+      let reviewerArgs: Awaited<ReturnType<typeof codexTurnReviewerArgs>>;
+      do {
+        ({ codexPolicy } = resolveCodexThreadParams(managed));
+        reviewerArgs = await codexTurnReviewerArgs(managed, runtime, codexPolicy);
+      } while (codexModePickedSince(managed.session, codexPolicy));
+      // No wait from here to the request: the turn takes the newest mode, and the thread keeps the turn's.
+      const requestedCollaborationMode = resolveRequestedCodexCollaborationMode(managed.session);
+      const collaborationMode = codexCollaborationModeOf(managed, runtime);
+      if (
+        requestedCollaborationMode === "plan"
+        && collaborationMode?.mode !== "plan"
+        && !runtime.planModeFallbackNotified
+      ) {
+        emitChatEvent(managed, {
+          type: "system_notice",
+          noticeKind: "info",
+          message: `Native Codex plan mode is unavailable for this session, so ${BRAND.NAME} is continuing in default collaboration mode.`,
+        });
+        runtime.planModeFallbackNotified = true;
+      } else if (collaborationMode?.mode === "plan") {
+        runtime.planModeFallbackNotified = false;
+      }
       assertCodexStartNotStopped(managed);
       runtime.awaitingTurnStart = true;
       runtime.pendingTurnPlanningApprovalGuarded = planningApprovalGuarded;
@@ -62072,19 +62077,23 @@ export function createAgentChatService(args: {
    * What Codex picks from the person's config for this chat's folder. Nothing
    * else says it: `config/read` answers null for a key nobody set. A throwaway
    * thread does, in about 20 ms on 0.180; no turn runs and nothing is saved.
-   * It takes the chat's own thread config, so no MCP server that is off in this
-   * chat starts for it.
+   * Every MCP server is off for it: they do not change the answer, and a slow
+   * or broken one would hold it up.
    */
   const readCodexConfigModePolicy = async (
     managed: ManagedChatSession,
     runtime: CodexRuntime,
   ): Promise<{ approvalPolicy: unknown } & ({ permissions: string } | { sandboxPolicy: unknown })> => {
+    const { env, cwd } = chatMcpTarget(managed);
     const { thread, approvalPolicy, sandbox, activePermissionProfile } = await runtime.request<CodexThreadLifecycleResponse>(
       "thread/start",
       {
         cwd: managed.laneWorktreePath,
         ephemeral: true,
-        ...(await codexThreadConfigArgsFor(managed, managed.session.reasoningEffort)),
+        ...codexThreadConfigArgs({
+          disabledConfiguredServerNames: await resolveCodexConfiguredMcpServerNames({ env, cwd }),
+          configuredServers: codexConfiguredMcpServers(codexHomeDir(env), cwd),
+        }),
       },
       { timeoutMs: CODEX_INLINE_COMMAND_TIMEOUT_MS },
     );
@@ -62102,7 +62111,6 @@ export function createAgentChatService(args: {
    * turn in Config mode names no mode, so the thread would keep the one before.
    */
   const applyCodexThreadPolicy = async (managed: ManagedChatSession, runtime: CodexRuntime): Promise<void> => {
-    managed.codexThreadPolicyCalls = (managed.codexThreadPolicyCalls ?? 0) + 1;
     if (!codexServerSupportsThreadSettings(runtime.serverVersion)) return;
     const person = await codexReviewerUnlessConfigured(managed, runtime);
     await runtime.collaborationModesReady?.catch(() => {});
@@ -62141,11 +62149,10 @@ export function createAgentChatService(args: {
     const threadId = managed.session.threadId;
     if (!threadId) return;
     const textOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
-    const applying = applyCodexThreadPolicy(managed, runtime);
-    const call = managed.codexThreadPolicyCalls;
-    const isCurrent = () => managed.runtime === runtime && managed.codexThreadPolicyCalls === call;
+    const sync = managed.codexThreadPolicySyncs = (managed.codexThreadPolicySyncs ?? 0) + 1;
+    const isCurrent = () => managed.runtime === runtime && managed.codexThreadPolicySyncs === sync;
     try {
-      await applying;
+      await applyCodexThreadPolicy(managed, runtime);
     } catch (error) {
       logger.warn("agent_chat.codex_thread_settings_update_failed", { sessionId: managed.session.id, error: textOf(error) });
       // The chat has moved on (a newer change has the say), or this server has not
@@ -94734,7 +94741,6 @@ export function createAgentChatService(args: {
           throw classifiedError;
         }
       }
-      managed.session.codexConfigSource = persisted?.codexConfigSource ?? managed.session.codexConfigSource;
       managed.session.permissionMode = syncLegacyPermissionMode(managed.session) ?? managed.session.permissionMode;
     } else if (managed.session.provider === "pi") {
       await startPiRuntime(managed);
