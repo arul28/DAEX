@@ -9,22 +9,16 @@ name: Windows label
 
 on:
   pull_request:
-    types: [labeled, synchronize]
+    types: [labeled]
     branches: [main]
 
 permissions:
   contents: read
 
-# A push with the label runs Windows in CI. Cancel only the label run for
-# the commit it replaced. A delayed push must never cancel a newer request.
-# Retries of push events and unrelated labels get their own group.
+# Only a repeat request for this label and head can replace this run.
+# A delayed push can name a SHA that became current again after a reset.
 concurrency:
-  group: >-
-    windows-label-${{ github.event.pull_request.number }}-${{
-    github.event.label.name == 'windows' && github.event.pull_request.head.sha ||
-    github.event.action == 'synchronize' && github.run_attempt == 1 &&
-    contains(github.event.pull_request.labels.*.name, 'windows') && github.event.before ||
-    github.run_id }}
+  group: windows-label-${{ github.event.pull_request.number }}-${{ github.event.label.name }}-${{ github.event.pull_request.head.sha }}
   cancel-in-progress: true
 
 jobs:

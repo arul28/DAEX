@@ -7,28 +7,19 @@ name: Runtime binaries label
 # so without this the label waited for the next push. This run is not part of
 # ci-pass; see the windows-foundation comment in ci.yml for why ci.yml does not
 # trigger on `labeled`.
-#
-# Also subscribes to `synchronize` solely so a new push cancels an in-flight
-# label run on the obsolete commit via the shared concurrency group; the jobs
-# skip on `synchronize` because ci.yml runs all five targets for that push.
 
 on:
   pull_request:
-    types: [labeled, synchronize]
+    types: [labeled]
     branches: [main]
 
 permissions:
   contents: read
 
-# Match windows-label.yml. A push can cancel a request for the commit
-# it replaced, even if a newer label event was processed first.
+# Only a repeat request for this label and head can replace this run.
+# A delayed push can name a SHA that became current again after a reset.
 concurrency:
-  group: >-
-    runtime-binaries-label-${{ github.event.pull_request.number }}-${{
-    github.event.label.name == 'runtime-binaries' && github.event.pull_request.head.sha ||
-    github.event.action == 'synchronize' && github.run_attempt == 1 &&
-    contains(github.event.pull_request.labels.*.name, 'runtime-binaries') && github.event.before ||
-    github.run_id }}
+  group: runtime-binaries-label-${{ github.event.pull_request.number }}-${{ github.event.label.name }}-${{ github.event.pull_request.head.sha }}
   cancel-in-progress: true
 
 jobs:
