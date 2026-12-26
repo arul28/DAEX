@@ -306,9 +306,17 @@ private struct PasteAwareSearchField: UIViewRepresentable {
     field.adjustsFontForContentSizeCategory = true
     field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+    field.setContentHuggingPriority(.required, for: .vertical)
+    field.setContentCompressionResistancePriority(.required, for: .vertical)
     field.addTarget(field, action: #selector(Field.edited), for: .editingChanged)
     field.addTarget(field, action: #selector(Field.submitted), for: .editingDidEndOnExit)
     return field
+  }
+
+  func sizeThatFits(_ proposal: ProposedViewSize, uiView field: Field, context: Context) -> CGSize? {
+    let proposedWidth = proposal.width.flatMap { $0.isFinite ? max($0, 0) : nil }
+    let natural = field.sizeThatFits(CGSize(width: proposedWidth ?? .greatestFiniteMagnitude, height: .greatestFiniteMagnitude))
+    return CGSize(width: proposedWidth ?? natural.width, height: natural.height)
   }
 
   func updateUIView(_ field: Field, context: Context) {
@@ -343,6 +351,7 @@ struct LaneHeaderSearchField<MenuContent: View>: View {
         .accessibilityHidden(true)
       if let onPaste {
         PasteAwareSearchField(text: $searchText, prompt: prompt, onPaste: onPaste)
+          .fixedSize(horizontal: false, vertical: true)
           .frame(maxWidth: .infinity)
       } else {
         TextField(prompt, text: $searchText, prompt: Text(prompt).foregroundStyle(ADEColor.textSecondary))

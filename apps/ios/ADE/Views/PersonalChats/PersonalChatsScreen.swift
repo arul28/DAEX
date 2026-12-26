@@ -245,6 +245,7 @@ struct PersonalChatsList: View, Equatable {
   static func == (lhs: PersonalChatsList, rhs: PersonalChatsList) -> Bool {
     lhs.inputs == rhs.inputs && lhs.sync === rhs.sync && lhs.fleet === rhs.fleet
       && lhs.place === rhs.place && lhs.listState === rhs.listState
+      && (lhs.onClose == nil) == (rhs.onClose == nil)
   }
 
   private var needle: String {

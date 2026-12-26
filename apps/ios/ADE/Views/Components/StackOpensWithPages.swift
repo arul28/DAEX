@@ -10,13 +10,27 @@ import SwiftUI
 /// is only just there, so the pages stay, and the stack gets them again.
 struct StackOpensWithPages<Path, Root: View>: View {
   private final class Opening {
-    var isUnderWay = true
+    let startedWithPages: Bool
+    let startedAt = ContinuousClock.now
+    var ended = false
+
+    init(startedWithPages: Bool) {
+      self.startedWithPages = startedWithPages
+    }
+
+    /// Only a stack that first appeared with pages already open can suffer the
+    /// spurious empty-path report, and only during its initial layout window.
+    /// Bounding by monotonic time ensures pops can never be swallowed forever
+    /// if `NavigationStack.onAppear` does not fire.
+    var isUnderWay: Bool {
+      startedWithPages && !ended && startedAt.duration(to: .now) < .milliseconds(350)
+    }
   }
 
   private let path: Binding<Path>
   private let count: (Path) -> Int
   private let stack: (Binding<Path>) -> NavigationStack<Path, Root>
-  @State private var opening = Opening()
+  @State private var opening: Opening
   /// What the stack said it shows, until it is given `path` again.
   @State private var reported: Path?
 
@@ -25,6 +39,7 @@ struct StackOpensWithPages<Path, Root: View>: View {
     self.path = path
     count = { $0.count }
     stack = { NavigationStack(path: $0) { root } }
+    _opening = State(initialValue: Opening(startedWithPages: path.wrappedValue.count > 0))
   }
 
   init(path: Binding<Path>, @ViewBuilder root: () -> Root)
@@ -33,6 +48,7 @@ struct StackOpensWithPages<Path, Root: View>: View {
     self.path = path
     count = { $0.count }
     stack = { NavigationStack(path: $0) { root } }
+    _opening = State(initialValue: Opening(startedWithPages: path.wrappedValue.count > 0))
   }
 
   var body: some View {
@@ -55,7 +71,8 @@ struct StackOpensWithPages<Path, Root: View>: View {
     }
     .onAppear {
       let opening = opening
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { opening.isUnderWay = false }
+      guard opening.startedWithPages, !opening.ended else { return }
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { opening.ended = true }
     }
   }
 }
