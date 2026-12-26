@@ -284,8 +284,11 @@ function resolveHomeDefaultModel(args: {
   const availableSet = availableIds.length > 0 ? new Set(availableIds) : null;
   const nothingSignedIn = aiStatus?.freeModels?.nothingSignedIn === true;
 
-  if (preferFreeDefault || nothingSignedIn || (webMode && isCloudTarget && availableIds.length === 0)) {
-    const daexFreeIds = ADE_FREE_DEFAULT_MODEL_IDS.filter((id) => computerRunsAdeFreeModel(id, computerVersion));
+  const cloudStartsFree = preferFreeDefault || (webMode && isCloudTarget && availableIds.length === 0);
+  if (cloudStartsFree || nothingSignedIn) {
+    // Once DAEX Cloud's list is read, only a model on it counts, as in Work.
+    const daexFreeIds = ADE_FREE_DEFAULT_MODEL_IDS.filter((id) => computerRunsAdeFreeModel(id, computerVersion)
+      && (cloudModelIds.length === 0 || cloudModelIds.includes(id)));
     const listedIds = [...new Set([...availableIds, ...daexFreeIds])];
     const cloudPick = cloudChatFreeDefaultModelId({ freeModels: freeModels ?? null, listedModelIds: listedIds });
     if (cloudPick) return cloudPick;
@@ -299,7 +302,7 @@ function resolveHomeDefaultModel(args: {
     const zenFallback = pickOpenCodeZenFallbackModelId(listedIds);
     if (zenFallback) return zenFallback;
     if (listedIds.includes(FREE_MODEL_FALLBACK_DEFAULT_ID)) return FREE_MODEL_FALLBACK_DEFAULT_ID;
-    if (!preferFreeDefault) return "";
+    if (!cloudStartsFree) return "";
   }
 
   // The account's last launch: the model a new Work chat opens on, when the
@@ -311,7 +314,7 @@ function resolveHomeDefaultModel(args: {
   // No DAEX Free Model reaches this account (its country, its day's limit, or
   // the account is not read yet): OpenCode Zen's free model, as Work picks.
   // The app's default would stop a new person at a sign-in.
-  if (preferFreeDefault) {
+  if (cloudStartsFree) {
     const zenFree = zenFreeDefaultModelId(cloudModelIds);
     if (zenFree) return zenFree;
   }
