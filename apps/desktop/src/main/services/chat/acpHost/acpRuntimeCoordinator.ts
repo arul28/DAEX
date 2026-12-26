@@ -220,6 +220,8 @@ export type CreateAcpRuntimeArgs<TSteer> = {
   teardownExistingRuntime: () => void;
   /** Provider-specific value for its declared mode config option. */
   nativeModeValue: string;
+  /** The agent was in Plan mode by itself (`AcpDialect.ownPlanMode`): put it back there, over the chat's own mode. */
+  resumeOwnPlanMode?: boolean;
   setResumeCommand: (command: string) => void;
   /**
    * Config values to set on a freshly created session, before the model. Only
@@ -739,50 +741,57 @@ export async function createAcpRuntime<TSteer>(
   // Grok declares session config for model and effort only. Its permission
   // posture rides spawn flags, so it gets no `mode` call.
   if (args.dialect.sessionConfig.declared && args.dialect.configOptionIds.includes("mode")) {
-    const nativeModeValue = args.dialect.nativeModeValue?.(args.nativeModeValue) ?? args.nativeModeValue;
-    try {
-      recordConfigChange(
-        runtime,
-        "mode",
-        nativeModeValue,
-        await session.setConfigOption({ configId: "mode", value: nativeModeValue }),
-      );
-    } catch (caught) {
-      args.logger.warn("agent_chat.acp_set_mode_failed", {
-        sessionId: args.owner.session.id,
-        provider: args.provider,
-        error: getErrorMessage(caught),
-      });
-      // A build without `session/set_config_option` (-32601) still takes the
-      // mode through the standard `session/set_mode`, or needs nothing when
-      // its session already runs in that mode. Only a mode it cannot take at
-      // all (no `set_mode` either, or the mode refused) fails closed as the
-      // build's answer; a `set_mode` that failed any other way is reported.
-      const methodMissing = caught instanceof AcpRpcError && caught.isMethodNotFound;
-      const fallback = methodMissing
-        ? await applyAcpModeWithoutConfigOption(runtime, nativeModeValue, { sessionId: args.owner.session.id, logger: args.logger })
-        : null;
-      const applied = fallback?.applied === true;
-      const error = fallback && !fallback.applied
-        ? fallback.unsupported ? new AcpModeUnsupportedError(args.dialect.displayName, caught) : fallback.error
-        : caught;
-      const required = typeof args.dialect.modeSetupRequired === "function"
-        ? args.dialect.modeSetupRequired(nativeModeValue, {
-            entryMode: session.entryPlan.mode,
-            initialModeId: session.initialModeId,
-          })
-        : args.dialect.modeSetupRequired === true;
-      if (!applied && required) {
-        // A failed mode setup must never fall through to onReady: the agent may
-        // now be running with a broader posture than the user selected.
-        try {
-          await session.close("mode setup failed");
-        } finally {
-          args.callbacks.onRuntimeSetupFailed?.(createdRuntime, error);
-          args.callbacks.onOpenFailed(error);
+    const chatModeValue = args.dialect.nativeModeValue?.(args.nativeModeValue) ?? args.nativeModeValue;
+    const ownPlanMode = args.dialect.ownPlanMode;
+    // The chat's own mode first, so the agent knows where to go back to after Plan.
+    const modeValues = args.resumeOwnPlanMode && ownPlanMode ? [chatModeValue, ownPlanMode.modeId] : [chatModeValue];
+    for (const nativeModeValue of modeValues) {
+      try {
+        recordConfigChange(
+          runtime,
+          "mode",
+          nativeModeValue,
+          await session.setConfigOption({ configId: "mode", value: nativeModeValue }),
+        );
+      } catch (caught) {
+        args.logger.warn("agent_chat.acp_set_mode_failed", {
+          sessionId: args.owner.session.id,
+          provider: args.provider,
+          error: getErrorMessage(caught),
+        });
+        // A build without `session/set_config_option` (-32601) still takes the
+        // mode through the standard `session/set_mode`, or needs nothing when
+        // its session already runs in that mode. Only a mode it cannot take at
+        // all (no `set_mode` either, or the mode refused) fails closed as the
+        // build's answer; a `set_mode` that failed any other way is reported.
+        const methodMissing = caught instanceof AcpRpcError && caught.isMethodNotFound;
+        const fallback = methodMissing
+          ? await applyAcpModeWithoutConfigOption(runtime, nativeModeValue, { sessionId: args.owner.session.id, logger: args.logger })
+          : null;
+        const applied = fallback?.applied === true;
+        const error = fallback && !fallback.applied
+          ? fallback.unsupported ? new AcpModeUnsupportedError(args.dialect.displayName, caught) : fallback.error
+          : caught;
+        const required = typeof args.dialect.modeSetupRequired === "function"
+          ? args.dialect.modeSetupRequired(nativeModeValue, {
+              entryMode: session.entryPlan.mode,
+              initialModeId: session.initialModeId,
+            })
+          : args.dialect.modeSetupRequired === true;
+        if (!applied && required) {
+          // A failed mode setup must never fall through to onReady: the agent may
+          // now be running with a broader posture than the user selected.
+          try {
+            await session.close("mode setup failed");
+          } finally {
+            args.callbacks.onRuntimeSetupFailed?.(createdRuntime, error);
+            args.callbacks.onOpenFailed(error);
+          }
+          throw error;
         }
-        throw error;
       }
+      // Such an agent sends no `current_mode_update` for a mode DAEX sets.
+      if (ownPlanMode) runtime.currentModeId = nativeModeValue;
     }
   }
   if (args.initialConfigValues?.length && session.entryPlan.mode === "new" && args.dialect.sessionConfig.declared) {

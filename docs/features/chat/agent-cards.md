@@ -92,8 +92,8 @@ type AgentCardBody =
     `link` for a URL elicitation, `answer` for a form, `approve` for an
     approval riding the elicitation method (Codex's MCP tool approval).
   - `buildPlanApprovalRequest`: the one plan card for Claude (ExitPlanMode),
-    Codex (plan item and plan text) and Copilot (exit plan mode). Every
-    provider reads `plan_decision: approve | reject` (`planAnswerApproves`).
+    Codex (plan item and plan text), Copilot (exit plan mode) and Qwen
+    (`AcpDialect.ownPlanMode`). Every provider reads `plan_decision: approve | reject` (`planAnswerApproves`).
   - `buildToolApprovalAgentCard`: `approve` with the subject (the exact
     command, the file, or the tool), `allowForChat` only when the provider
     can honour a chat-wide answer for this ask, and `approveChoicesFor`: the

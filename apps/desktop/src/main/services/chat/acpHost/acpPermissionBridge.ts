@@ -23,7 +23,9 @@
  * instead (Devin's "Yes, switch to bypass mode", `switch_bypass`) is dropped
  * before any card, chooser or automatic answer sees it, and `select` refuses
  * an id that was not offered, so no client, old or new, can pick it. Modes
- * change in the mode picker.
+ * change in the mode picker. The one exception is a request to leave the
+ * agent's own Plan mode (`asksToLeavePlan`): there a mode is the answer
+ * (Qwen's "Yes, restore previous mode (yolo)").
  */
 
 import type { PendingInputOption, PendingInputRequest } from "../../../../shared/types";
@@ -181,6 +183,8 @@ type OpenRequest = {
 
 export type CreateAcpPermissionBridgeArgs = {
   callbacks: AcpPermissionBridgeCallbacks;
+  /** Whether this call asks to leave the agent's own Plan mode (`AcpDialect.ownPlanMode`). */
+  asksToLeavePlan?: (toolCall: AcpToolCallUpdate) => boolean;
   /** Mints the ADE-facing request id. Overridable so tests stay deterministic. */
   generateRequestId?: () => string;
 };
@@ -250,7 +254,8 @@ export function createAcpPermissionBridge(args: CreateAcpPermissionBridgeArgs): 
         }
         const requestId = nextId();
         open.set(requestId, { settle: resolve, fail: reject, settled: false });
-        const options = request.options.filter((option) => !isModeSwitchPermissionOption(option)).map(normalizePermissionOption);
+        const modeAnswers = args.asksToLeavePlan?.(request.toolCall) === true;
+        const options = request.options.filter((option) => modeAnswers || !isModeSwitchPermissionOption(option)).map(normalizePermissionOption);
         const offered = new Set(options.map((option) => option.optionId));
         const requestMeta = asMetaRecord(request._meta);
         const pending: AcpPendingPermission = {
