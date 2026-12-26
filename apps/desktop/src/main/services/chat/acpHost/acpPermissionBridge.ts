@@ -36,6 +36,7 @@ import type {
   AcpToolCallUpdate,
 } from "./acpProtocolTypes";
 import { normalizeAcpPermissionRequest } from "./acpProtocolTypes";
+import { asksForDevinComputer, devinComputerAction } from "./devinComputerUse";
 import { isModeSwitchOption } from "../../../../shared/providerOptionChooser";
 
 export type AcpNormalizedPermissionOption = {
@@ -348,7 +349,10 @@ export function pendingPermissionToInputRequest(args: {
   decisionReason?: { reason: string; metadata?: Record<string, unknown> } | null;
 }): PendingInputRequest {
   const { pending, providerLabel, decisionReason = null } = args;
-  const baseTitle = pending.toolCall.title ?? pending.toolCall.name ?? permissionSubject(pending.toolCall) ?? "Tool call";
+  const controlsComputer = asksForDevinComputer(pending.toolCall);
+  const baseTitle = controlsComputer
+    ? devinComputerAction(pending.toolCall) ?? "It can see the screen and use the mouse and keyboard."
+    : pending.toolCall.title ?? pending.toolCall.name ?? permissionSubject(pending.toolCall) ?? "Tool call";
   const title = decisionReason && !baseTitle.includes(decisionReason.reason)
     ? `${decisionReason.reason} — ${baseTitle}`
     : baseTitle;
@@ -371,7 +375,7 @@ export function pendingPermissionToInputRequest(args: {
     itemId: pending.toolCall.toolCallId,
     source: args.source,
     kind: "approval",
-    title: `${providerLabel} needs permission`,
+    title: controlsComputer ? `${providerLabel} wants to control apps on this computer` : `${providerLabel} needs permission`,
     description: title,
     questions: [
       {
@@ -388,6 +392,7 @@ export function pendingPermissionToInputRequest(args: {
     providerMetadata: {
       toolCallId: pending.toolCall.toolCallId,
       toolKind: pending.toolCall.kind ?? null,
+      ...(controlsComputer ? { tool: "computer control" } : {}),
       ...(safeInput ? { input: safeInput } : {}),
       ...(decisionReason ? { decisionReason: decisionReason.reason, ...decisionReason.metadata } : {}),
       optionKinds: pending.options.map((option) => ({

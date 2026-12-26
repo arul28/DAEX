@@ -6,6 +6,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { devinAskFirstArgs } from "./devinAskFirstConfig";
 import { requirePinnedProviderExecutable } from "./pinnedProviderTools";
 import { GROK_NO_AUTO_UPDATE_ARG, providerSelfUpdateEnv } from "../../../shared/pinnedToolSpawnEnv";
 import {
@@ -254,14 +255,18 @@ export async function runDevinTask(args: ProviderTaskRunnerArgs): Promise<Provid
   return await withTaskDir("ade-devin-task-", async (dir) => {
     const promptPath = path.join(dir, "prompt.md");
     fs.writeFileSync(promptPath, combinedTaskPrompt(args), "utf8");
-    // In-process, or a daemon would run it without the MCP-off environment below.
-    const cliArgs = [...cli.leadingArgs, ...DEVIN_IN_PROCESS_ARGS, "-p", "--prompt-file", promptPath, "--permission-mode", "auto"];
+    // Devin's own servers, and the ones it imports from Claude, Cursor and others.
+    const taskEnv = { ...userProcessEnv(), ...cli.env };
+    const mcpOff = openProviderTaskMcpOff("devin", taskEnv);
+    // That copy also takes away the tool that controls the computer. Without a
+    // copy, Devin gets the rule to ask, which print mode answers with a refusal.
+    const askFirst = Object.keys(mcpOff.env).length ? [] : devinAskFirstArgs(taskEnv);
+    // In-process, or a daemon would run it without the MCP-off environment.
+    const cliArgs = [...cli.leadingArgs, ...askFirst, ...DEVIN_IN_PROCESS_ARGS, "-p", "--prompt-file", promptPath, "--permission-mode", "auto"];
     const model = resolveDevinCliModelForLaunch(args.descriptor.providerModelId);
     if (model) cliArgs.push("--model", model);
     // The scratch cwd is not a trusted workspace, and print mode cannot ask.
     cliArgs.push("--respect-workspace-trust", "false");
-    // Devin's own servers, and the ones it imports from Claude, Cursor and others.
-    const mcpOff = openProviderTaskMcpOff("devin", { ...userProcessEnv(), ...cli.env });
     const result = await runCommand({
       command: cli.command,
       argv: cliArgs,
