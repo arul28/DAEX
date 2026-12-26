@@ -320,6 +320,19 @@ struct WorkAgentCardModel: Hashable {
   var summary: WorkAgentCardCommandSummary? = nil
   /// The agent stops waiting after a while (`providerMetadata.timeLimit`).
   var timeLimit: WorkAgentCardTimeLimit? = nil
+  /// `approve`: what the ask is about, for the drawing on the card. Nil from an
+  /// older host: the card shows who asks.
+  var about: WorkApprovalAbout? = nil
+}
+
+/// `ApprovalAbout` in approvalAbout.ts, where one reading of the request picks
+/// it for every provider.
+struct WorkApprovalAbout: Hashable {
+  /// `agent` also stands for a kind this app does not know yet.
+  enum Kind: String { case command, delete, edit, read, folder, web, app, screen, agent }
+  let kind: Kind
+  /// The one word the drawing carries: the program, the file's name, the site.
+  var label: String? = nil
 }
 
 /// `AgentCardCommandSummary` in agentCard.ts. The strip draws it first, then
@@ -364,7 +377,7 @@ enum WorkAgentCardLabels {
   static let planKeepPlanning = "Keep planning"
   static let planHeadline = "Plan ready for review"
   static func answerHeadline(_ asker: String) -> String { "\(asker) needs your input" }
-  static func approveHeadline(_ subject: String) -> String { "Allow \(subject)?" }
+  static func approveHeadline(_ agent: String, _ wants: String?) -> String { "\(agent) \(wants ?? "needs your OK")" }
   static let sending = "Sending…"
   static let restarting = "Restarting…"
   static let receiptWaiting = "Waiting on you"
