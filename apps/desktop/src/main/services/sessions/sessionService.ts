@@ -7,7 +7,7 @@ import { removeCursorMcpPlugin } from "../mcp/cursorMcpPluginDir";
 import { DEFAULT_PROCESS_REGISTRY_LIVENESS_WINDOW_MS, type ProcessRegistryService } from "../runtime/processRegistryService";
 import { RESTART_RESUME_MAX_AGE_MS } from "../../../shared/chatAutoResume";
 import { chatToolProvider, isChatToolType, isLiveChatToolType } from "../../../shared/sessionSpawnNesting";
-import { createSettleLifecycleWriter } from "./settleLifecycleWriter";
+import { createSettleLifecycleWriter, isLeadSql, settledAtSql } from "./settleLifecycleWriter";
 import { createAgentShellCleanup } from "./agentShellCleanup";
 import {
   normalizeSettledCursor,
@@ -51,10 +51,13 @@ import {
   type SessionWorkGroup,
   type WorkGroupSummary,
 } from "../../../shared/workGroups";
+import { AdeExpectedError } from "../../../shared/expectedError";
 import {
   normalizeSessionLeadConfig,
   parseSessionLeadConfigJson,
   serializeSessionLeadConfig,
+  withoutLeadSettleAndSnooze,
+  LEAD_STAYS_OPEN_MESSAGE,
   type SessionLeadConfig,
 } from "../../../shared/lead";
 import {
@@ -183,7 +186,7 @@ const SESSION_COLUMNS = `
   s.started_at as startedAt,
   s.ended_at as endedAt,
   s.archived_at as archivedAt,
-  s.settled_at as settledAt,
+  ${settledAtSql("s")} as settledAt,
   s.status_note as statusNote,
   s.work_group_json as workGroupJson,
   s.lead_json as leadJson,
@@ -668,6 +671,46 @@ export function createSessionService({
     });
   };
 
+  /** The Leads among `ids`: these never settle or snooze. */
+  const leadIdsAmong = (ids: readonly string[]): Set<string> => {
+    if (!ids.length) return new Set();
+    const rows = db.all<{ id: string; leadJson: string | null }>(
+      `select id, lead_json as leadJson from terminal_sessions where lead_json is not null and id in (${ids.map(() => "?").join(", ")})`,
+      [...ids],
+    );
+    return new Set(rows.filter((row) => parseSessionLeadConfigJson(row.leadJson)).map((row) => row.id));
+  };
+
+  /**
+   * After a settle or snooze write: without the ones that another process made a Lead since the caller looked. The write
+   * itself left them out (`NOT_A_LEAD`), so nothing is reported or announced for them.
+   */
+  const withoutLeads = (ids: string[]): string[] => {
+    const leads = leadIdsAmong(ids);
+    return leads.size ? ids.filter((id) => !leads.has(id)) : ids;
+  };
+
+  const refuseForLead = (sessionId: string): void => {
+    if (leadIdsAmong([sessionId.trim()]).size > 0) throw new AdeExpectedError(LEAD_STAYS_OPEN_MESSAGE, "user");
+  };
+
+  /** Takes a settle and a snooze off a Lead's own row. Its crew keeps theirs. */
+  const reopenLead = (sessionId: string): boolean => {
+    const row = db.get<{ marked: number }>(
+      `select 1 as marked from terminal_sessions
+        where id = ? and (settled_at is not null or settle_override = 'settled' or snoozed_until is not null or woke_at is not null)`,
+      [sessionId],
+    );
+    if (!row) return false;
+    writeSettleLifecycle({ intent: { kind: "unsettleDeclared" }, sessionIds: [sessionId] });
+    db.run(
+      "update terminal_sessions set snoozed_until = null, snoozed_at = null, woke_at = null, woke_reason = null where id = ?",
+      [sessionId],
+    );
+    emitChanged({ sessionId, reason: "meta-updated" });
+    return true;
+  };
+
   type ParsedWorkGroupRow = {
     id: string;
     group: SessionWorkGroup;
@@ -1104,7 +1147,7 @@ export function createSessionService({
         resumeMetadata = null;
       }
     }
-    return {
+    return withoutLeadSettleAndSnooze({
       ...summaryRow,
       tracked: row.tracked === 1,
       pinned: row.pinned === 1,
@@ -1150,7 +1193,7 @@ export function createSessionService({
       ...(isTrackedAgentCliToolType(toolType) ? lineage : {}),
       // A CLI has no takeover: a peer was started as one.
       ...(isTrackedAgentCliToolType(toolType) && lineage.spawnKind === "peer" ? { reportingTakenOver: false } : {}),
-    };
+    });
   };
 
   const mapClaudeSessionRow = (row: ClaudeSessionRow): ClaudeSessionPointer => ({
@@ -1314,6 +1357,19 @@ export function createSessionService({
       [parentSessionId],
     ).map((row) => row.id);
 
+  /** A Lead's own open crew, in any lane: no archived chat, and no Lead, which is not its crew. Ids only: no row is loaded. */
+  const listOpenCrewIds = (leadSessionId: string): string[] =>
+    db.all<{ id: string }>(
+      `
+        select sl.session_id as id
+        from session_spawn_lineage sl
+        join terminal_sessions s on s.id = sl.session_id
+        where sl.orchestration_parent_session_id = ? and sl.spawn_kind = 'subagent'
+          and s.archived_at is null and not (${isLeadSql("s")})
+      `,
+      [leadSessionId],
+    ).map((row) => row.id);
+
   const countSettledNestedSubagents = (parentIds: readonly string[]): Map<string, number> => {
     const uniqueIds = [...new Set(parentIds.map((id) => id.trim()).filter(Boolean))];
     const counts = new Map<string, number>();
@@ -1328,8 +1384,9 @@ export function createSessionService({
             s.id,
             s.lane_id,
             1,
-            case when trim(coalesce(s.lead_json, '')) != '' then 1 else 0 end,
+            case when ${isLeadSql("s")} then 1 else 0 end,
             case
+              when ${isLeadSql("s")} then 0
               when (
                 s.settled_at is not null
                 and coalesce(s.settle_override, '') != 'active'
@@ -1341,6 +1398,7 @@ export function createSessionService({
               else 0
             end,
             case
+              when ${isLeadSql("s")} then 0
               when (
                 s.settled_at is not null
                 and coalesce(s.settle_override, '') != 'active'
@@ -1370,9 +1428,10 @@ export function createSessionService({
               then 1
               else 0
             end,
-            case when trim(coalesce(c.lead_json, '')) != '' then 1 else 0 end,
+            case when ${isLeadSql("c")} then 1 else 0 end,
             d.root_quiet,
             case
+              when ${isLeadSql("c")} then 0
               when (
                 c.settled_at is not null
                 and coalesce(c.settle_override, '') != 'active'
@@ -1388,7 +1447,7 @@ export function createSessionService({
                 and coalesce(c.settle_override, '') != 'active'
                 and c.attention_requested_at is null
                 and coalesce(c.attention_source, '') != 'provider_structured'
-                and not (coalesce(c.pinned, 0) = 1 and trim(coalesce(c.lead_json, '')) != '')
+                and not (${isLeadSql("c")})
               then 1
               else 0
             end,
@@ -1411,6 +1470,7 @@ export function createSessionService({
               (d.parent_quiet = 1 or d.root_quiet = 1)
               and (
                 c.settled_at is null
+                or ${isLeadSql("c")}
                 or coalesce(c.settle_override, '') = 'active'
                 or c.attention_requested_at is not null
                 or coalesce(c.attention_source, '') = 'provider_structured'
@@ -1448,7 +1508,7 @@ export function createSessionService({
     coalesce(s.settle_override, '') != 'active'
     and s.attention_requested_at is null
     and coalesce(s.attention_source, '') != 'provider_structured'
-    and not (coalesce(s.pinned, 0) = 1 and trim(coalesce(s.lead_json, '')) != '')
+    and not (${isLeadSql("s")})
     and exists (
       select 1
       from session_spawn_lineage sl
@@ -1578,7 +1638,7 @@ export function createSessionService({
     };
     const settledExtraWhere = (extraWhere: string[]): string[] => [
       ...extraWhere,
-      "s.settled_at is not null",
+      `s.settled_at is not null and not (${isLeadSql("s")})`,
       ...(rollUpSettledSubagents ? [SETTLED_NESTED_SUBAGENT_EXCLUSION_SQL] : []),
       ...settledCursorFilter.clauses,
     ];
@@ -1619,7 +1679,7 @@ export function createSessionService({
       // entire Work page. Select by activity before LIMIT, then present the
       // chosen rows in the usual newest-created order.
       const unsettled = queryRows(
-        [...extraWhere, "s.settled_at is null"], extraParams, effectiveLimit,
+        [...extraWhere, `(s.settled_at is null or ${isLeadSql("s")})`], extraParams, effectiveLimit,
         effectiveSettledLimit === null ? undefined : ACTIVITY_ORDER_BY_SQL,
       );
       const settledRoom = effectiveSettledLimit === null
@@ -1760,6 +1820,10 @@ export function createSessionService({
     return attachSettledSubagentCounts(rows.map(mapRow) as TerminalSessionSummary[]);
   };
 
+  /** In the write itself: another process or a sync can make the chat a Lead right after a check, which moves no lifecycle revision. */
+  const NOT_A_LEAD = `not (${isLeadSql("terminal_sessions")})`;
+  const SETTLE_GUARD = `(settled_at is null or settle_override is not null) and ${NOT_A_LEAD}`;
+
   const settleMany = (
     sessionIds: string[],
     options: { outcome?: string; settledAt?: string; source?: SessionSettleSource } = {},
@@ -1774,19 +1838,19 @@ export function createSessionService({
     const settling = db.all<{ id: string; laneId: string; toolType: string | null; resumeCommand: string | null }>(
       `
         select id, lane_id as laneId, tool_type as toolType, resume_command as resumeCommand from terminal_sessions
-        where (settled_at is null or settle_override is not null)
+        where ${SETTLE_GUARD}
           and id in (${placeholders})
       `,
       ids,
     );
-    const newlySettled = settling.map((row) => row.id);
+    let newlySettled = settling.map((row) => row.id);
     if (!newlySettled.length) {
       if (commitGuard && commitGuardResult) commitGuardResult.rejected = true;
       return [];
     }
     const hasOutcome = Object.prototype.hasOwnProperty.call(options, "outcome");
     const writeSettle = () => {
-      writeSettleLifecycle({
+      const written = writeSettleLifecycle({
         intent: {
           kind: "settle",
           settledAt: normalizeIsoTimestamp(options.settledAt) ?? new Date().toISOString(),
@@ -1798,9 +1862,11 @@ export function createSessionService({
           attention_message: null,
           attention_source: null,
         },
-        guard: "(settled_at is null or settle_override is not null)",
+        guard: SETTLE_GUARD,
         sessionIds: newlySettled,
       });
+      if (written < newlySettled.length) newlySettled = withoutLeads(newlySettled);
+      if (!newlySettled.length) return;
       // The row's settle columns are wiped by the next turn, so this line is the
       // only record of what settled a chat.
       logger?.info("session.settled", { sessionIds: newlySettled, source: options.source ?? "user" });
@@ -1850,6 +1916,7 @@ export function createSessionService({
     }
     if (announce) {
       for (const row of settling) {
+        if (!newlySettled.includes(row.id)) continue;
         // The same inference a session row gets when it is read: an old chat
         // row can carry tool type "other" and name its provider only in its
         // resume command.
@@ -1883,6 +1950,8 @@ export function createSessionService({
     /** Null for subagents that follow a settled parent; see `onChatSettled`. */
     announce: ((chat: SettledChat) => void) | null = onChatSettled ?? null,
     commitGuard?: SettleCommitGuard,
+    /** Of subagents that follow: the parents of each, one of which must still be settled when it settles. */
+    followedParents?: ReadonlyMap<string, readonly string[]>,
   ): Promise<SettleSessionsOutcome> => {
     const ids = normalizeSessionIds(sessionIds);
     const settled: string[] = [];
@@ -1896,6 +1965,10 @@ export function createSessionService({
     // reads at once.
     const settleOne = async (id: string): Promise<SettleSessionsOutcome> => {
       const outcome: SettleSessionsOutcome = { settled: [], aborted: [] };
+      if (leadIdsAmong([id]).size > 0) {
+        outcome.aborted.push({ sessionId: id, reason: "lead" });
+        return outcome;
+      }
 
       const revisionBefore = settleLifecycle.readRevision(id);
       const begin = settleLifecycle.settling.begin(id);
@@ -1939,6 +2012,17 @@ export function createSessionService({
           });
           return outcome;
         }
+        // Made a Lead on another computer while the check ran.
+        if (leadIdsAmong([id]).size > 0) {
+          outcome.aborted.push({ sessionId: id, reason: "lead" });
+          return outcome;
+        }
+        // Its parent came back, or became a Lead, while the check ran.
+        const parents = followedParents?.get(id);
+        if (parents && !parents.some((parentId) => settledAtMs(parentId) != null)) {
+          outcome.aborted.push({ sessionId: id, reason: "lifecycle_changed" });
+          return outcome;
+        }
         // The revision catches everything the abort flag cannot: a settle-tuple
         // change from a path that never announced itself as a decision.
         if (settleLifecycle.readRevision(id) !== revisionBefore) {
@@ -1955,6 +2039,11 @@ export function createSessionService({
           commitGuardResult,
           commitGuard ? revisionBefore : undefined,
         );
+        // Nothing settled: another process may have made it a Lead since the check.
+        if (!changed.length && leadIdsAmong([id]).size > 0) {
+          outcome.aborted.push({ sessionId: id, reason: "lead" });
+          return outcome;
+        }
         outcome.settled.push(...changed);
         if (commitGuardResult.rejected) {
           outcome.aborted.push({ sessionId: id, reason: "lifecycle_changed" });
@@ -2015,21 +2104,25 @@ export function createSessionService({
     // and is not reported as an abort: the caller asked about the parent, and
     // the PR-merge poller must not treat a busy subagent as a failure to file
     // the merged lane.
-    const settledParents = ids.filter((id) => settled.includes(id) || settledAtMs(id) != null);
+    // Read now, and again right before each subagent settles: a parent can
+    // become a Lead while another session of this call is still checked.
+    const settledParents = ids.filter((id) => settledAtMs(id) != null);
     if (settledParents.length && listSubagentLinks) {
       const requested = new Set(ids);
-      let childIds: string[] = [];
+      let links: SubagentLink[] = [];
       try {
-        childIds = (await listSubagentLinks(settledParents)).map((child) => child.sessionId);
+        links = await listSubagentLinks(settledParents);
       } catch {
-        childIds = [];
+        links = [];
       }
+      const parentsOf = new Map<string, string[]>();
+      for (const link of links) parentsOf.set(link.sessionId, [...(parentsOf.get(link.sessionId) ?? []), link.parentSessionId]);
       // Only subagents still unsettled: that ends the recursion even if
       // lineage ever formed a cycle, and an already-settled subagent does not
       // get settled twice.
-      const children = [...new Set(childIds)].filter((childId) => !requested.has(childId) && settledAtMs(childId) == null);
+      const children = [...parentsOf.keys()].filter((childId) => !requested.has(childId) && settledAtMs(childId) == null);
       if (children.length) {
-        const followers = await settleManyThroughWindow(children, options, null);
+        const followers = await settleManyThroughWindow(children, options, null, undefined, parentsOf);
         settled.push(...followers.settled);
       }
     }
@@ -2187,7 +2280,7 @@ export function createSessionService({
 
   const settledAtMs = (sessionId: string): number | null => {
     const row = db.get<{ settledAt: string | null }>(
-      "select settled_at as settledAt from terminal_sessions where id = ? limit 1",
+      `select ${settledAtSql("terminal_sessions")} as settledAt from terminal_sessions where id = ? limit 1`,
       [sessionId],
     );
     const ms = row?.settledAt ? Date.parse(row.settledAt) : Number.NaN;
@@ -2244,6 +2337,7 @@ export function createSessionService({
     listMissingSpawnLineageSessionIds,
     listHiddenChatIds,
     listIndexedSubagentIds,
+    listOpenCrewIds,
     countSettledNestedSubagents,
 
     upsertClaudeSessionPointer(args: {
@@ -3231,11 +3325,14 @@ export function createSessionService({
     ): boolean {
       const normalized = override == null ? null : normalizeSettleOverride(override);
       const normalizedSource = normalizeSettleSource(source) ?? "user";
+      if (normalized === "settled") refuseForLead(sessionId);
       return mutateSessionMeta(sessionId, (id) => {
         writeSettleLifecycle({
           intent: { kind: "override", value: normalized, source: normalizedSource },
+          ...(normalized === "settled" ? { guard: NOT_A_LEAD } : {}),
           sessionIds: [id],
         });
+        if (normalized === "settled") refuseForLead(id);
       });
     },
 
@@ -3244,19 +3341,22 @@ export function createSessionService({
       if (!ids.length) return [];
       const normalized = override == null ? null : normalizeSettleOverride(override);
       const placeholders = ids.map(() => "?").join(", ");
+      const leads = normalized === "settled" ? leadIdsAmong(ids) : null;
       const present = db.all<{ id: string }>(
         `select id from terminal_sessions where id in (${placeholders})`,
         ids,
-      ).map((row) => row.id);
+      ).map((row) => row.id).filter((id) => !leads?.has(id));
       if (!present.length) return [];
       writeSettleLifecycle({
         intent: { kind: "override", value: normalized, source: "user" },
+        ...(normalized === "settled" ? { guard: NOT_A_LEAD } : {}),
         sessionIds: present,
       });
-      for (const id of present) {
+      const written = normalized === "settled" ? withoutLeads(present) : present;
+      for (const id of written) {
         emitChanged({ sessionId: id, reason: "meta-updated" });
       }
-      return present;
+      return written;
     },
 
     /**
@@ -3561,6 +3661,7 @@ export function createSessionService({
     ): boolean {
       const until = normalizeIsoTimestamp(untilIso);
       if (!until) return false;
+      refuseForLead(sessionId);
       const snoozedAt = normalizeIsoTimestamp(opts.snoozedAt) ?? new Date().toISOString();
       return mutateSessionMeta(sessionId, (id) => {
         db.run(
@@ -3570,24 +3671,26 @@ export function createSessionService({
                 snoozed_at = ?,
                 woke_at = null,
                 woke_reason = null
-            where id = ?
+            where id = ? and ${NOT_A_LEAD}
           `,
           [until, snoozedAt, id],
         );
+        refuseForLead(id);
       });
     },
 
-    /** Bulk snooze; mirrors `settleSessions` and returns the ids it changed. */
+    /** Bulk snooze; mirrors `settleSessions` and returns the ids it changed. A Lead is left out. */
     snoozeSessions(sessionIds: string[], untilIso: string, opts: { snoozedAt?: string } = {}): string[] {
       const until = normalizeIsoTimestamp(untilIso);
       if (!until) return [];
       const ids = normalizeSessionIds(sessionIds);
       if (!ids.length) return [];
       const placeholders = ids.map(() => "?").join(", ");
+      const leads = leadIdsAmong(ids);
       const present = db.all<{ id: string }>(
         `select id from terminal_sessions where id in (${placeholders})`,
         ids,
-      ).map((row) => row.id);
+      ).map((row) => row.id).filter((id) => !leads.has(id));
       if (!present.length) return [];
       const snoozedAt = normalizeIsoTimestamp(opts.snoozedAt) ?? new Date().toISOString();
       db.run(
@@ -3597,14 +3700,15 @@ export function createSessionService({
               snoozed_at = ?,
               woke_at = null,
               woke_reason = null
-          where id in (${present.map(() => "?").join(", ")})
+          where id in (${present.map(() => "?").join(", ")}) and ${NOT_A_LEAD}
         `,
         [until, snoozedAt, ...present],
       );
-      for (const id of present) {
+      const written = withoutLeads(present);
+      for (const id of written) {
         emitChanged({ sessionId: id, reason: "meta-updated" });
       }
-      return present;
+      return written;
     },
 
     /**
@@ -3688,6 +3792,11 @@ export function createSessionService({
       const existing = this.get(trimmed);
       if (!existing || existing.archivedAt || !isLiveChatToolType(existing.toolType)) return null;
       writeLeadJson(existing.id, normalized);
+      if (normalized) {
+        // A settle still in its window lands on the new Lead otherwise.
+        settleLifecycle.settling.abort(existing.id, "lead");
+        reopenLead(existing.id);
+      }
       if (Boolean(existing.lead) !== Boolean(normalized)) {
         emitAncestorSubagentCountChanges(existing.id, existing.laneId);
       }
@@ -3714,6 +3823,18 @@ export function createSessionService({
         cleared += 1;
       }
       return cleared;
+    },
+
+    /**
+     * At startup: a Lead settled or snoozed before this rule comes back. Only
+     * chats `runsHere` accepts, as this write syncs to the other machines.
+     */
+    reopenSettledLeads(runsHere: (sessionId: string) => boolean): number {
+      const rows = db.all<{ id: string; leadJson: string }>(
+        `select id, lead_json as leadJson from terminal_sessions
+          where lead_json is not null and (settled_at is not null or settle_override = 'settled' or snoozed_until is not null)`,
+      );
+      return rows.filter((row) => parseSessionLeadConfigJson(row.leadJson) && runsHere(row.id) && reopenLead(row.id)).length;
     },
 
     setWorkGroup(sessionId: string, group: SessionWorkGroup | null): boolean {

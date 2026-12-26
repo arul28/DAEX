@@ -7,6 +7,7 @@ import {
   type SetSessionLeadArgs,
 } from "../../../shared/lead";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
+import { crewWaitsForLine, leadWaitsForLine } from "../../../shared/leadRestLine";
 import { isSessionSnoozed } from "../../../shared/sessionCanonicalState";
 import { scheduledWakeState } from "../../../shared/sessionStatusPresentation";
 import { staysWithSpawner, subagentKeepsParentBusy, unwrapParentSessionId } from "../../../shared/sessionSpawnNesting";
@@ -22,7 +23,6 @@ import {
   canonicalInputFromSummary,
   sessionCanonicalUiState,
   sessionNeedsYou,
-  sessionStatusBucket,
 } from "../../lib/terminalAttention";
 import { useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
 import {
@@ -494,7 +494,7 @@ export function childIndexOfMachines(slices: Readonly<Record<string, Pick<LeadCr
 
 export type LeadCrewSummary = {
   isLeadRunning: boolean;
-  /** Child chats at work, in any lane, and the subagents running inside the Lead's own session. */
+  /** Child chats at work, in any lane, and the subagents running inside the Lead's own session. One that only waits is not at work. */
   activeCrewCount: number;
   totalCrewCount: number;
   /** The child chats among the active crew. */
@@ -508,8 +508,10 @@ export type LeadCrewSummary = {
   hasFailed: boolean;
   /** At rest with nothing left to do. */
   isDone: boolean;
-  /** Snoozed, parked on a scheduled wake, or only watching a pull request or a monitor. */
+  /** It, or a child of it, is parked on a scheduled wake or only watches a pull request or a monitor. */
   isWaiting: boolean;
+  /** What it waits for then, in words; null when there is nothing to name. */
+  waitsFor: string | null;
 };
 
 /**
@@ -532,20 +534,24 @@ export function summarizeLeadCrew(
     ?? ((phase === "running" || phase === "starting") && !watching);
 
   const activeThreads: TerminalSessionSummary[] = [];
+  const restingThreads: TerminalSessionSummary[] = [];
   let waitingThread: TerminalSessionSummary | null = null;
   let waitingThreadCount = 0;
   let anyFailed = phase === "failed";
   for (const child of children) {
     const input = canonicalInputFromSummary(child, nowMs);
-    const childPhase = sessionCanonicalUiState(input).phase;
+    const { phase: childPhase, liveness } = sessionCanonicalUiState(input);
     if (childPhase === "needs_you" || sessionNeedsYou(input)) {
       waitingThread ??= child;
       waitingThreadCount += 1;
       continue;
     }
     if (childPhase === "failed") anyFailed = true;
-    if (subagentKeepsParentBusy(child, nowMs) || sessionStatusBucket(input) === "running") {
+    // `stale` is none: its turn or its background job has said nothing for hours.
+    if ((childPhase === "running" || childPhase === "starting") && liveness !== "pr_watch" && liveness !== "monitoring") {
       activeThreads.push(child);
+    } else if (subagentKeepsParentBusy(child, nowMs)) {
+      restingThreads.push(child);
     }
   }
 
@@ -557,7 +563,7 @@ export function summarizeLeadCrew(
     || Boolean(leadInput && sessionNeedsYou(leadInput));
   const hasFailed = anyFailed && !needsYou && !atWork;
   const isWaiting = lead != null && !isLeadRunning
-    && (watching || isSessionSnoozed(lead, nowMs) || scheduledWakeState(lead.nextWakeAt, nowMs) === "pending");
+    && (watching || restingThreads.length > 0 || isSessionSnoozed(lead, nowMs) || scheduledWakeState(lead.nextWakeAt, nowMs) === "pending");
   return {
     isLeadRunning,
     activeCrewCount,
@@ -570,6 +576,8 @@ export function summarizeLeadCrew(
     isDone: !atWork && !needsYou && !hasFailed && !isWaiting
       && (phase === "ready" || phase === "idle" || phase === "ended"),
     isWaiting,
+    waitsFor: (lead && leadWaitsForLine(lead, nowMs)) ?? crewWaitsForLine(restingThreads, nowMs)
+      ?? (leadState?.liveness === "monitoring" ? "Waiting for a background job" : null),
   };
 }
 

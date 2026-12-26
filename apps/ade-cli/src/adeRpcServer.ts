@@ -28,7 +28,7 @@ import {
   cloudDomainEnabled,
   isMachineLocalCloudSelfApprovedAction,
 } from "../../desktop/src/shared/adeCloud";
-import { withoutLeadConfig } from "../../desktop/src/shared/lead";
+import { ALREADY_LEAD_REFUSAL, leadMadeByAgent, withAgentMadeLead, withoutLeadConfig } from "../../desktop/src/shared/lead";
 import { canStampViaCli, isVerifiedAdeMcpWriteRunCaller, stampCloudApprovalArgs } from "./services/account/cloudApprovalStamp";
 import { runWithExternalApprovalSignal } from "../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker";
 import { withRespondToInputAttribution } from "./services/personalChats/chatIngressGuards";
@@ -137,6 +137,7 @@ import {
   devicePicksOfChat,
   deviceWorkFor,
   getAdeActionInputContract,
+  chatRunsInAutomation,
   getAdeActionDomainServices,
   pushAndRefreshPulls,
   isAllowedAdeAction,
@@ -5260,23 +5261,51 @@ const RUNTIME_ACTOR_CHAT_ACTIONS = new Set([
   "setFallbackChain",
 ]);
 
-/** Chat create/launch actions whose `lead` config is reserved for the person's own clients, mapped to their arg strippers. */
-const LEAD_CREATE_STRIPPERS: Readonly<Record<string, (args: Record<string, unknown>) => Record<string, unknown>>> = {
-  createSession: withoutLeadConfig,
-  launchHeadless: withoutLeadConfig,
-  createSessionAndSend: (args) => (isRecord(args.create) ? { ...args, create: withoutLeadConfig(args.create) } : args),
-  startLaunch: (args) => {
+type CreateReader = (create: Record<string, unknown>) => Record<string, unknown>;
+
+/**
+ * Chat create/launch actions that can start a Lead, and where each has the
+ * create args. A `lead` not sent by the desktop is read as an agent's plain
+ * one (`withAgentMadeLead`), or dropped for a chat that an automation runs.
+ */
+const LEAD_CREATE_READERS: Readonly<Record<string, (args: Record<string, unknown>, read: CreateReader) => Record<string, unknown>>> = {
+  createSession: (args, read) => read(args),
+  launchHeadless: (args, read) => read(args),
+  createSessionAndSend: (args, read) => (isRecord(args.create) ? { ...args, create: read(args.create) } : args),
+  startLaunch: (args, read) => {
     const chat = isRecord(args.chat) ? args.chat : null;
     const create = chat && isRecord(chat.create) ? chat.create : null;
-    return chat && create ? { ...args, chat: { ...chat, create: withoutLeadConfig(create) } } : args;
+    return chat && create ? { ...args, chat: { ...chat, create: read(create) } } : args;
   },
 };
 
-const LEAD_CREATE_CHAT_ACTIONS: ReadonlySet<string> = new Set(Object.keys(LEAD_CREATE_STRIPPERS));
+const LEAD_CREATE_CHAT_ACTIONS: ReadonlySet<string> = new Set(Object.keys(LEAD_CREATE_READERS));
 
-/** Strips any `lead` field from a Lead-creating chat action's arguments. */
-function stripChatCreateLead(action: string, args: Record<string, unknown>): Record<string, unknown> {
-  return LEAD_CREATE_CHAT_ACTIONS.has(action) ? LEAD_CREATE_STRIPPERS[action]!(args) : args;
+/**
+ * `session.setLead` from an agent: only its own chat, only to become a Lead.
+ * A chat it starts is made one at the start (`lead` on the create). Changing
+ * or ending any Lead, and drawing its avatar, stay the person's. An
+ * automation's own chat doesn't become one this way.
+ */
+async function agentSetLeadArgs(runtime: AdeRuntime, session: SessionState, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const method = "run_ade_action:session.setLead";
+  const callerChatSessionId = asOptionalTrimmedString(session.identity.chatSessionId);
+  const requestedSessionId = asOptionalTrimmedString(args.sessionId) ?? callerChatSessionId;
+  if (!callerChatSessionId || requestedSessionId !== callerChatSessionId) {
+    chatAccessDenied(method, { callerChatSessionId, requestedSessionId });
+  }
+  if (await chatRunsInAutomation(runtime, callerChatSessionId)) {
+    throw new JsonRpcError(JsonRpcErrorCode.policyDenied, "A chat that an automation runs can't become a Lead.");
+  }
+  // Read after the wait, in which the person can make it one. `byAgent` has the chat service look again at the write.
+  const lead = args.clearLead === true ? null : leadMadeByAgent(args.lead);
+  if (!lead || runtime.sessionService.get(callerChatSessionId)?.lead) {
+    throw new JsonRpcError(
+      JsonRpcErrorCode.policyDenied,
+      lead ? ALREADY_LEAD_REFUSAL : "Only the user can end a Lead.",
+    );
+  }
+  return { sessionId: callerChatSessionId, lead, byAgent: true };
 }
 
 /**
@@ -8382,9 +8411,13 @@ async function runTool(args: {
     let undoBrowserActivityOnFailure: (() => void) | null = null;
     let result: unknown;
     const isUserClient = isUserClientSession(session);
+    // The one user-only action an agent has a narrow form of (`agentSetLeadArgs`).
+    const agentSetsLead = domain === "session" && action === "setLead" && !mayUseUserOnlyActions(session)
+      && Boolean(asOptionalTrimmedString(session.identity.chatSessionId));
     if (
       isUserOnlyAdeAction(domain, action)
       && !mayUseUserOnlyActions(session)
+      && !agentSetsLead
       && !(ADE_MCP_PERSON_SECRET_ACTIONS.has(`${domain}.${action}`) && isVerifiedAdeMcpWriteRun(session, callerCtx))
     ) {
       // Deleting a simulator is the user's call, made from the device picker.
@@ -8906,6 +8939,12 @@ async function runTool(args: {
           { callerIsCtoThread },
         );
       }
+    } else if (agentSetsLead) {
+      scopedObjectArgs = await agentSetLeadArgs(
+        runtime,
+        session,
+        requireObjectArgsForScopedAdeAction(domain, action, argsList, hasScalarArg, rawObjectArgs),
+      );
     } else if (
       !callerIsCto
       && domain === "session"
@@ -9310,7 +9349,9 @@ async function runTool(args: {
       const actor = await callerRuntimeActor(runtime, session, isUserClient);
       scopedObjectArgs = stampChatRuntimeActor(action, scopedObjectArgs, actor);
       if (nonDesktopLeadCreate) {
-        scopedObjectArgs = stripChatCreateLead(action, scopedObjectArgs);
+        const callerChatSessionId = asOptionalTrimmedString(session.identity.chatSessionId);
+        const byAutomation = callerChatSessionId != null && await chatRunsInAutomation(runtime, callerChatSessionId);
+        scopedObjectArgs = LEAD_CREATE_READERS[action]!(scopedObjectArgs, byAutomation ? withoutLeadConfig : withAgentMadeLead);
       }
       if (action === "respondToInput") {
         scopedObjectArgs = withRespondToInputAttribution(scopedObjectArgs, !unattributedAnswer);
