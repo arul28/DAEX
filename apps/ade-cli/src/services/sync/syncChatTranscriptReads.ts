@@ -318,7 +318,7 @@ export async function readSubscribedTranscriptHistoryPage(args: {
 }
 
 /** How far back a tail that lost its place looks for the newest row it sent. */
-const REWRITTEN_TAIL_MAX_BYTES = 8 * 1024 * 1024;
+const REWRITTEN_TAIL_MAX_BYTES = 32 * 1024 * 1024;
 
 /** The rows after the newest one that was sent; none when that one is not near the end. */
 async function rowsNotSentYet(

@@ -3555,8 +3555,8 @@ export type AgentChatEventHistoryPage = {
   /**
    * The chat's `historyGeneration` when this page was read. A page whose
    * generation differs from the client's cached one belongs to a rewritten
-   * history. Omitted by hosts that predate it and for scopes that do not track
-   * one (personal and cross-project quick looks).
+   * history. Omitted by hosts that predate it, and by the quick look at another
+   * project's chat.
    */
   historyGeneration?: number;
   /**

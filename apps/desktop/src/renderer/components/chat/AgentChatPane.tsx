@@ -396,12 +396,14 @@ import {
   MAX_SELECTED_CHAT_SESSION_RESIDENT_BYTES,
   MAX_SELECTED_CHAT_SESSION_RESIDENT_EVENTS,
   appendNewerChatHistoryPage,
+  chatHistoryPageAfterSequence,
   detachedLiveBufferSeed,
   isChatHistoryWindowPage,
   type ChatHistoryWindowPage,
   liveTranscriptTurnId,
   mergeChatHistoryRead,
   mergeOlderChatHistoryPageWithCap,
+  newestWindowSequence,
   fitChatEventHistory,
   olderHistoryCursorAfterTrim,
   olderPageMayDrop,
@@ -12883,10 +12885,10 @@ function AgentChatPaneContent({
       let rewritten = false;
       if (cursorGeneration !== undefined && page.historyGeneration !== undefined && page.historyGeneration !== cursorGeneration) {
         // The host rewrote the file, and the cursor is no place in it any more: go on after the newest row held.
-        const newestHeld = (eventsBySessionRef.current[sessionId] ?? []).reduce((newest, entry) => Math.max(newest, entry.sequence ?? 0), 1);
-        const around = await readPage({ aroundSequence: newestHeld });
+        const from = newestWindowSequence(eventsBySessionRef.current[sessionId] ?? []) ?? 1;
+        page = await readPage({ aroundSequence: from });
         if (!isCurrentRequest()) return;
-        page = { ...around, events: around.events.filter((entry) => (entry.sequence ?? 0) > newestHeld), envelopeStartOffsets: undefined };
+        if (isChatHistoryWindowPage(page)) page = { ...page, ...chatHistoryPageAfterSequence(page, from) };
         rewritten = true;
       }
       if (page.unavailable === true) throw new Error("Chat runtime is temporarily unavailable.");

@@ -23414,8 +23414,9 @@ export function createAgentChatService(args: {
     if (!pagesNewer && beforeSequence == null && beforeOffset <= 0) return emptyPage(true);
     if (!pagesNewer && beforeSequence != null && beforeSequence <= 1) return emptyPage(true);
 
-    let transcriptPath = await resolveTranscriptPathForSessionId(trimmedId, options.signal);
-    if (!transcriptPath) return emptyPage(true);
+    const resolvedPath = await resolveTranscriptPathForSessionId(trimmedId, options.signal);
+    if (!resolvedPath) return emptyPage(true);
+    let transcriptPath: string = resolvedPath;
 
     // Rows this page shows the client. The pager's sequence-cursor invariant
     // (a usable next cursor or `hasMore: false`) holds only if it judges rows
@@ -23439,23 +23440,33 @@ export function createAgentChatService(args: {
       return await readParentTranscriptPage({ ...common, beforeOffset });
     };
 
-    let page: Awaited<ReturnType<typeof readPage>>;
-    try {
-      page = await readPage(transcriptPath);
-    } catch (error) {
-      if (!isEnoentError(error)) throw error;
-      // Compression and retention replace transcript files atomically. If the
-      // cached path disappeared between resolution and read, resolve once more
-      // so a newly-created plain/gzip sibling can take over. A still-missing
-      // transcript remains retryable instead of masquerading as end-of-history.
-      resolvedTranscriptPathBySession.delete(trimmedId);
-      const replacementPath = await resolveTranscriptPathForSessionId(
-        trimmedId,
-        options.signal,
-      );
-      if (!replacementPath || replacementPath === transcriptPath) throw error;
-      transcriptPath = replacementPath;
-      page = await readPage(transcriptPath);
+    const readCurrentPage = async (): ReturnType<typeof readPage> => {
+      try {
+        return await readPage(transcriptPath);
+      } catch (error) {
+        if (!isEnoentError(error)) throw error;
+        // Compression and retention replace transcript files atomically. If the
+        // cached path disappeared between resolution and read, resolve once more
+        // so a newly-created plain/gzip sibling can take over. A still-missing
+        // transcript remains retryable instead of masquerading as end-of-history.
+        resolvedTranscriptPathBySession.delete(trimmedId);
+        const replacementPath = await resolveTranscriptPathForSessionId(
+          trimmedId,
+          options.signal,
+        );
+        if (!replacementPath || replacementPath === transcriptPath) throw error;
+        transcriptPath = replacementPath;
+        return await readPage(transcriptPath);
+      }
+    };
+    const generationNow = (): number | undefined => getChatLogState(trimmedId)?.historyGeneration;
+    let historyGeneration = generationNow();
+    let page = await readCurrentPage();
+    if (generationNow() !== historyGeneration) {
+      // The file was rewritten during the read, so the page can hold rows of both files.
+      historyGeneration = generationNow();
+      page = await readCurrentPage();
+      if (generationNow() !== historyGeneration) return { ...emptyPage(true), unavailable: true };
     }
     const visible = page.envelopes.map(visibleToClient);
     const offsetsAligned = page.envelopeStartOffsets.length === page.envelopes.length;
@@ -23468,6 +23479,7 @@ export function createAgentChatService(args: {
       ...(offsetsAligned ? { envelopeStartOffsets: page.envelopeStartOffsets.filter((_, index) => visible[index]) } : {}),
       hasMore: page.hasMore,
       sessionFound: true,
+      ...(historyGeneration != null ? { historyGeneration } : {}),
       // Newer-direction cursors: present only on a window or newer page, so a
       // client can tell this host answered the request it sent.
       ...("endOffset" in page ? { endOffset: page.endOffset, hasNewer: page.hasNewer } : {}),

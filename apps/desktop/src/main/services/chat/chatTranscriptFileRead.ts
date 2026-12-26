@@ -135,14 +135,14 @@ export function subagentProgressRowOfLine(line: Buffer, sessionId: string): Suba
   return { kind: "progress", agentKey, shape: mirror ? "mirror" : `${fieldsHigh * 0x100000000 + fieldsLow}${states}` };
 }
 
-const SUBAGENT_TYPE = Buffer.from('"type":"subagent');
+const SUBAGENT = Buffer.from("subagent");
 
 /**
  * `subagentProgressRowOfLine` with a parse of the whole row, for a caller that
  * deletes rows by the answer. It also knows a row whose fields came in another order.
  */
 export function parsedSubagentProgressRow(line: Buffer, sessionId: string): SubagentProgressRow | null {
-  if (!line.includes(SUBAGENT_TYPE)) return null;
+  if (!line.includes(SUBAGENT)) return null;
   const envelope = parseTranscriptLineEnvelope(line.toString("utf8").trim(), sessionId);
   return envelope && !envelope.provenance ? subagentProgressRow(envelope.event) : null;
 }

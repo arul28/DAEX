@@ -845,6 +845,26 @@ export function planChatHistoryWindowJump(args: {
 }
 
 /**
+ * Where a window goes on after the host rewrote the file: the newest row it
+ * holds without a gap before it. A request nobody answered is held past the
+ * window's end, so it does not count.
+ */
+export function newestWindowSequence(held: readonly AgentChatEventEnvelope[]): number | null {
+  for (let index = held.length - 1; index >= 0; index -= 1) {
+    const { event, sequence } = held[index]!;
+    if (typeof sequence === "number" && event.type !== "approval_request" && event.type !== "structured_question") return sequence;
+  }
+  return null;
+}
+
+/** The page's rows after the one with `sequence`. A row without a sequence goes with its neighbors. */
+export function chatHistoryPageAfterSequence(page: ChatHistoryWindowPage, sequence: number): ChatHistoryWindowPage {
+  let first = page.events.length;
+  while (first > 0 && !((page.events[first - 1]!.sequence ?? Number.POSITIVE_INFINITY) <= sequence)) first -= 1;
+  return { ...page, events: page.events.slice(first), envelopeStartOffsets: page.envelopeStartOffsets?.slice(first) };
+}
+
+/**
  * A newer page appended below a detached window (`afterOffset`). The live
  * merge places it, so a tool call sent twice across the seam folds as it does
  * live. While more is left, the window keeps its newest rows within the caps
