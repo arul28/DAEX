@@ -1773,6 +1773,8 @@ export type AgentChatEventMetadata = Record<string, unknown> & {
   botReply?: AgentChatBotReplyMetadata;
   /** Marks a synthetic unattended turn started by ADE's durable scheduler. */
   scheduledWake?: AgentChatScheduledWakeMetadata;
+  /** Set only by the host on the queued row of a scheduled wake, which has not started its turn yet (`scheduledWake` marks the turn). */
+  queuedWake?: true;
   /** Rides a `subagent` completion delivery so the renderer can render its
    * typed completion divider whether it steers an active turn or wakes an idle chat. */
   spawnCompletion?: AgentChatSpawnCompletion;
@@ -2863,6 +2865,8 @@ export type AgentChatEvent =
         text: string;
         attachments?: AgentChatFileRef[];
         contextAttachments?: AgentChatContextAttachment[];
+        /** DAEX or another agent wrote it, not the person. */
+        automatic?: true;
       }>;
       turnId?: string;
     }

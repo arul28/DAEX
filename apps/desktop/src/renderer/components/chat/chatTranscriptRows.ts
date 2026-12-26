@@ -2208,6 +2208,11 @@ function isMidWordContinuation(previousText: string, nextText: string): boolean 
   return /\p{L}$/u.test(previousText) && /^(?:\n\n)?\p{Ll}/u.test(nextText);
 }
 
+/** True when two fragments under one `messageId` broke between two words of a sentence (`errors in test` + ` files that`). */
+function isMidSentenceContinuation(previousText: string, nextText: string): boolean {
+  return /[\p{L}\p{N},] ?$/u.test(previousText) && /^ ?\p{Ll}/u.test(nextText);
+}
+
 /** Key of the newest blocking (non-async) row at or before the end of `rows`, for continuation watermarks. */
 function lastBlockingRowKey(rows: readonly ChatTranscriptRenderEnvelope[]): string {
   for (let i = rows.length - 1; i >= 0; i -= 1) {
@@ -2332,19 +2337,19 @@ function continuedTextRowIndex(
     // - Leaked Antigravity `<uuid>:<callId>` child rows always stitch their
     //   interrupted `step-N` fragments back together.
     // - Other async rows (e.g. `subagent_spawn_anchor`, `approval_request`)
-    //   only stitch genuine mid-word continuations without a leading `\n\n`,
+    //   only stitch a word or a sentence they cut, without a leading `\n\n`,
     //   so post-anchor/post-approval paragraphs stay below those rows.
     const stitchedAcrossLeakedChild = interveningCount > 0 && allInterveningNonBlocking && hasLeakedChildIntervening;
-    const midWordAcrossAsync =
+    const cutAcrossAsync =
       interveningCount > 0
       && allInterveningNonBlocking
       && !/^\n\n/.test(event.text)
-      && isMidWordContinuation(candidate.text, event.text);
+      && (isMidWordContinuation(candidate.text, event.text) || isMidSentenceContinuation(candidate.text, event.text));
     if (
       samePhasedTextItem(candidate, event)
       || markdownEndsInsideCode(candidate.text)
       || stitchedAcrossLeakedChild
-      || midWordAcrossAsync
+      || cutAcrossAsync
     ) {
       return index;
     }

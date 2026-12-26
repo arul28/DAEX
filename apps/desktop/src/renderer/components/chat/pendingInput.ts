@@ -12,11 +12,18 @@ import {
   pendingInputRequestSupersededByTurnStart,
   turnStartOpenPendingInputItemIds,
 } from "../../../shared/chatPendingInputRetention";
+import {
+  pendingInputClosedSince,
+  rememberPendingInputReceipt,
+  rememberPendingInputSwept,
+} from "./closedPendingInputs";
 
 export type DerivedPendingInput = {
   sessionId: string;
   itemId: string;
   request: PendingInputRequest;
+  /** When the transcript raised this card. */
+  raisedAt: string;
   /**
    * Something in the transcript implies this card is over, but no
    * `pending_input_resolved` receipt confirms it. Read only by
@@ -130,6 +137,10 @@ function buildLegacyPendingInputFromStructuredQuestion(envelope: AgentChatEventE
  * reveal one at a time; harmless, because the composer draws only
  * `pendingInputs[0]` and the "needs you" badge reads `awaitingInput`, which is
  * true while any card is live.
+ *
+ * The rows that closed a card can leave the window while the card stays, so a
+ * card this app once read as over (`closedPendingInputs`) is over here too: for
+ * good after a receipt, and until main claims it after a sweep.
  */
 export function resolvePendingInputs(
   derived: readonly DerivedPendingInput[],
@@ -138,17 +149,22 @@ export function resolvePendingInputs(
   // `|| null` collapses both "no id" and "blank id" into one sentinel that no
   // real itemId can equal, so the claim check needs no separate empty branch.
   const liveItemId = summary?.pendingInputItemId?.trim() || null;
-  return derived.filter((entry) => !entry.sweptWithoutReceipt || entry.itemId === liveItemId);
+  return derived.filter((entry) => {
+    const closed = pendingInputClosedSince(entry.sessionId, entry.itemId, entry.raisedAt);
+    if (closed?.receipt) return false;
+    return (!entry.sweptWithoutReceipt && !closed) || entry.itemId === liveItemId;
+  });
 }
 
 export function derivePendingInputRequests(events: AgentChatEventEnvelope[]): DerivedPendingInput[] {
   const pending = new Map<string, DerivedPendingInput>();
   // Record the sweep instead of applying it. A new object every time: entries
   // are handed to React state and must never be mutated in place.
-  const sweep = (itemId: string): void => {
+  const sweep = (itemId: string, by: AgentChatEventEnvelope): void => {
     const entry = pending.get(itemId);
     if (!entry || entry.sweptWithoutReceipt) return;
     pending.set(itemId, { ...entry, sweptWithoutReceipt: true });
+    rememberPendingInputSwept(entry.sessionId, itemId, by.timestamp);
   };
 
   for (const envelope of events) {
@@ -166,7 +182,7 @@ export function derivePendingInputRequests(events: AgentChatEventEnvelope[]): De
       for (const [itemId, entry] of pending) {
         if (openItemIds?.has(itemId)) continue;
         if (pendingInputRequestSupersededByTurnStart(entry.request, entry.request.turnId, event.turnId, openItemIds, itemId)) {
-          sweep(itemId);
+          sweep(itemId, envelope);
         }
       }
       continue;
@@ -176,7 +192,7 @@ export function derivePendingInputRequests(events: AgentChatEventEnvelope[]): De
       if (event.status !== "completed") {
         for (const [itemId, entry] of pending) {
           if (pendingInputRequestOutlivesStoppedTurn(entry.request)) continue;
-          sweep(itemId);
+          sweep(itemId, envelope);
         }
         continue;
       }
@@ -186,7 +202,7 @@ export function derivePendingInputRequests(events: AgentChatEventEnvelope[]): De
           isAskQuestionRequest(entry.request)
           || entry.request.kind === "plan_approval";
         if (!keepAfterCompletedTurn) {
-          sweep(itemId);
+          sweep(itemId, envelope);
         }
       }
       continue;
@@ -200,6 +216,7 @@ export function derivePendingInputRequests(events: AgentChatEventEnvelope[]): De
         sessionId: envelope.sessionId,
         itemId: event.itemId,
         request,
+        raisedAt: envelope.timestamp,
       });
       continue;
     }
@@ -211,6 +228,7 @@ export function derivePendingInputRequests(events: AgentChatEventEnvelope[]): De
         sessionId: envelope.sessionId,
         itemId: event.itemId,
         request,
+        raisedAt: envelope.timestamp,
       });
       continue;
     }
@@ -218,13 +236,14 @@ export function derivePendingInputRequests(events: AgentChatEventEnvelope[]): De
     // A hard delete, not a sweep: this is an explicit receipt.
     if (event.type === "pending_input_resolved") {
       pending.delete(event.itemId);
+      rememberPendingInputReceipt(envelope.sessionId, envelope.timestamp, event);
       continue;
     }
 
     // A provider approval shares its tool call's itemId, so the tool resolving
     // moots it — but leaves no receipt, so this is evidence and not proof.
     if (event.type === "tool_result" || event.type === "command" || event.type === "file_change") {
-      sweep(event.itemId);
+      sweep(event.itemId, envelope);
     }
   }
 

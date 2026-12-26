@@ -463,6 +463,9 @@ import {
 import { nativeBundledSkillInvocation, resolveProviderSlashCommandPrompt } from "./slashCommandPromptExpansion";
 import { resolveSmartLinkPreview } from "./smartLinkPreviewService";
 import { buildCanonicalAgentChatRuntimeEvent } from "./runtimeEvents";
+import { createSubagentProgressSaveLimiter, MAX_UNSAVED_PROGRESS_EVENTS } from "./subagentProgressSaveLimiter";
+import { readTranscriptFile, readTranscriptFileSync, type TranscriptFileRead } from "./chatTranscriptFileRead";
+import { dropSupersededSubagentProgress } from "../../../shared/chatSubagentProgressFold";
 import { classifyAgentCliError, isAgentBinaryMissingError, isPinnedToolNotReadyMessage } from "../../../../../ade-cli/src/services/agentRegistry";
 import type {
   RuntimeFilePart as FilePart,
@@ -708,7 +711,6 @@ import {
   MAX_TRANSPARENT_HISTORY_BYTES,
   readHistoryFileRange,
   readHistoryFileSize,
-  readHistoryFile,
   readHistoryFileSync,
   reinflateHistoryFile,
   resolveReadableHistoryPath,
@@ -1893,7 +1895,6 @@ import {
   isSettledSteerDeliveryState,
   isParentVisibleTranscriptEnvelope,
   parseAgentChatTranscript,
-  parseAgentChatTranscriptAsync,
   readSteerQueueStanding,
   retractedMessageIds,
   steerReachedModel,
@@ -21041,11 +21042,12 @@ export function createAgentChatService(args: {
     transcriptReadOk: boolean;
   } => {
     let todoItems: Extract<AgentChatEvent, { type: "todo_update" }>["items"] = [];
-    let maxEventSequence = 0;
     const transcriptEvents: AgentChatEventEnvelope[] = [];
     const read = readRawTranscriptEnvelopesChecked(managed);
+    // Progress that only went out live used numbers the file does not show.
+    const maxEventSequence = (read.file?.maxSequence ?? 0)
+      + (read.file?.endsInProgress ? MAX_UNSAVED_PROGRESS_EVENTS : 0);
     for (const entry of read.envelopes) {
-      if (typeof entry.sequence === "number" && entry.sequence > maxEventSequence) maxEventSequence = entry.sequence;
       if (!isParentVisibleTranscriptEnvelope(entry)) continue;
       transcriptEvents.push(entry);
       if (entry.event.type === "user_message") rememberChildNote(managed, entry.event);
@@ -21333,7 +21335,7 @@ export function createAgentChatService(args: {
     // empty page with a decreasing byte cursor; the next request continues
     // without forcing one viewer action to parse hundreds of megabytes.
     for (let pageCount = 0; cursor > 0 && pageCount < 8; pageCount += 1) {
-      const page = await readTranscriptHistoryPage({
+      const page = await readParentTranscriptPage({
         transcriptPath,
         sessionId,
         beforeOffset: cursor,
@@ -21461,7 +21463,12 @@ export function createAgentChatService(args: {
 
   const readRawTranscriptEnvelopesChecked = (
     managed: ManagedChatSession,
-  ): { ok: boolean; envelopes: AgentChatEventEnvelope[] } => {
+  ): {
+    ok: boolean;
+    envelopes: AgentChatEventEnvelope[];
+    /** From the file, also when its events were not read. Absent without a file. */
+    file?: Pick<TranscriptFileRead, "maxSequence" | "endsInProgress">;
+  } => {
     try {
       const transcriptPath = resolveBestTranscriptPathForSessionId(managed.session.id, managed, {
         throwOnAuthoritativeError: true,
@@ -21481,15 +21488,13 @@ export function createAgentChatService(args: {
         // nothing read, not proof that no card is open.
         return { ok: false, envelopes: [] };
       }
-      let hasMalformedLine = false;
-      const envelopes = parseAgentChatTranscript(readHistoryFileSync(transcriptPath).toString("utf8"), {
-        sessionIdFilter: managed.session.id,
-        onMalformedLine: () => {
-          hasMalformedLine = true;
-        },
-      });
+      const file = readTranscriptFileSync(transcriptPath, managed.session.id);
+      if (file.tooLarge) {
+        warnTranscriptReadErrorOnce(managed.session.id, "agent_chat.transcript_read_failed", "Transcript is too large to read whole.");
+        return { ok: false, envelopes: [], file };
+      }
       clearTranscriptReadError(managed.session.id, "agent_chat.transcript_read_failed");
-      if (hasMalformedLine) {
+      if (file.malformed) {
         // Keep the parsed envelopes available to callers, but report `ok: false`
         // so a crash-truncated approval row never clears a saved wait.
         warnTranscriptReadErrorOnce(
@@ -21497,13 +21502,10 @@ export function createAgentChatService(args: {
           "agent_chat.transcript_malformed_line",
           "Transcript contains a malformed JSONL line.",
         );
-        return { ok: false, envelopes };
+        return { ok: false, envelopes: file.envelopes, file };
       }
       clearTranscriptReadError(managed.session.id, "agent_chat.transcript_malformed_line");
-      return {
-        ok: true,
-        envelopes,
-      };
+      return { ok: true, envelopes: file.envelopes, file };
     } catch (error) {
       if (isEnoentError(error)) {
         clearTranscriptReadError(managed.session.id, "agent_chat.transcript_read_failed");
@@ -21544,9 +21546,7 @@ export function createAgentChatService(args: {
     try {
       const transcriptPath = resolveBestTranscriptPathForSessionId(managed.session.id, managed);
       if (!transcriptPath) return [];
-      const envelopes = await parseAgentChatTranscriptAsync((await readHistoryFile(transcriptPath)).toString("utf8"), {
-        sessionIdFilter: managed.session.id,
-      });
+      const { envelopes } = await readTranscriptFile(transcriptPath, managed.session.id);
       return envelopes.filter(isParentVisibleTranscriptEnvelope);
     } catch {
       // The file changed its form (`.gz`) meanwhile, or can't be read: the plain read looks again and answers.
@@ -22128,9 +22128,19 @@ export function createAgentChatService(args: {
     const readParentTail = async (path: string) => {
       const tail = await parseTranscriptHistoryTailAsync(sessionId, path, maxBytes, signal, supersessionScope);
       // Foreign or unreadable complete lines retain their original cursor.
-      if (tail.envelopes.length || !tail.truncated || (!tail.physicalEnvelopeCount && !tail.noCompleteRow)) return tail;
-      // A large child row or run of child rows can fill the physical tail.
-      // Recover the newest parent page while keeping the original end cursor.
+      if (!tail.truncated || (!tail.physicalEnvelopeCount && !tail.noCompleteRow)) return tail;
+      if (tail.envelopes.length) {
+        // Progress that later rows replaced draws nothing. A tail made of it
+        // opened the chat empty, with the last message far above.
+        const shown = dropSupersededSubagentProgress(tail.envelopes);
+        const shownBytes = shown.length < tail.envelopes.length
+          ? shown.reduce((total, envelope) => total + estimateEnvelopeBytes(envelope), 0)
+          : maxBytes;
+        if (shownBytes * 2 >= Math.min(maxBytes, tail.maxBytes)) return tail;
+      }
+      // A large child row, or a run of child rows or replaced progress, can
+      // fill the physical tail. Recover the newest parent page while keeping
+      // the original end cursor.
       const page = await readParentTranscriptPage({
         transcriptPath: path, sessionId, beforeOffset: tail.endOffset, maxBytes, signal, supersessionScope,
       });
@@ -22293,7 +22303,7 @@ export function createAgentChatService(args: {
     for (let pageCount = 0; cursor > 0 && pageCount < 8; pageCount += 1) {
       // A row too large to page comes back as a `system_notice` stand-in
       // (not conversational, so it folds into the status stand-in below).
-      const page = await readTranscriptHistoryPage({
+      const page = await readParentTranscriptPage({
         transcriptPath,
         sessionId,
         beforeOffset: cursor,
@@ -22362,8 +22372,7 @@ export function createAgentChatService(args: {
     const transcriptPath = resolveBestTranscriptPathForSessionId(sessionId, managedSessions.get(sessionId));
     if (!transcriptPath) return [];
     try {
-      return parseAgentChatTranscript(readHistoryFileSync(transcriptPath).toString("utf8"))
-        .filter((entry) => entry.sessionId === sessionId && isParentVisibleTranscriptEnvelope(entry));
+      return readTranscriptFileSync(transcriptPath, sessionId).envelopes.filter(isParentVisibleTranscriptEnvelope);
     } catch {
       return [];
     }
@@ -22378,21 +22387,12 @@ export function createAgentChatService(args: {
     // path): a dedicated transcript created after a legacy one was cached must win.
     const transcriptPath = await resolveBestTranscriptPathForSessionIdAsync(sessionId, managedSessions.get(sessionId));
     if (!transcriptPath) return [];
-    const envelopes: AgentChatEventEnvelope[] = [];
-    const scan = await scanTranscriptEnvelopesForSessionIdAsync(
-      sessionId,
-      (envelope) => { if (isParentVisibleTranscriptEnvelope(envelope)) envelopes.push(envelope); },
-      undefined,
-      parseAgentChatTranscript,
-      (line) => staleRunEventNeedles.some((needle) => line.includes(needle)),
-      transcriptPath,
-    );
-    // Read the whole file synchronously instead (one atomic look, as before) when
-    // the scan may have missed something: a skipped line could be the result that
-    // ends a subagent, and an event written while the scan ran (a child finishing)
-    // would be missed too. Either way the sweep would stop a finished agent.
-    const grew = (await readHistoryFileSize(transcriptPath)) !== scan.scannedBytes;
-    return scan.complete && !grew ? envelopes : readFullTranscriptEnvelopesForSessionId(sessionId);
+    // It reads rows written while it runs too: missing the one that ends an
+    // agent, the sweep would stop an agent that finished.
+    const { envelopes } = await readTranscriptFile(transcriptPath, sessionId, {
+      lineMayMatch: (line) => staleRunEventNeedles.some((needle) => line.includes(needle)),
+    });
+    return envelopes.filter(isParentVisibleTranscriptEnvelope);
   };
 
   const readSubagentSnapshotsFromTranscript = async (
@@ -22415,25 +22415,21 @@ export function createAgentChatService(args: {
 
       const map = new Map<string, AgentChatSubagentSnapshot>();
       const lifecycleNeedle = Buffer.from("\"subagent_");
-      await scanTranscriptEnvelopesForSessionIdAsync(sessionId, (envelope) => {
-        if (envelope.sessionId !== sessionId || !isParentVisibleTranscriptEnvelope(envelope)) return;
+      const { envelopes } = await readTranscriptFile(transcriptPath, sessionId, {
+        lineMayMatch: (line) => line.includes(lifecycleNeedle),
+        newestBytes: MAX_TRANSPARENT_HISTORY_BYTES,
+        signal,
+      });
+      for (const envelope of envelopes) {
         const event = envelope.event;
-        if (!event || typeof event !== "object" || !isSubagentLifecycleEvent(event)) return;
+        if (!isParentVisibleTranscriptEnvelope(envelope) || !isSubagentLifecycleEvent(event)) continue;
         trackSubagentEventInMap(map, event, envelope.timestamp || nowIso());
         while (map.size > 1_000) {
           const oldestKey = map.keys().next().value;
           if (typeof oldestKey !== "string") break;
           map.delete(oldestKey);
         }
-      }, signal, (raw) => {
-        if (!raw.includes("subagent_")) return [];
-        try {
-          const envelope = JSON.parse(raw) as AgentChatEventEnvelope;
-          return envelope && typeof envelope === "object" ? [envelope] : [];
-        } catch {
-          return [];
-        }
-      }, (line) => line.includes(lifecycleNeedle));
+      }
       const snapshots = keepNewestWithinCharBudget(
         Array.from(map.values()),
         2_000_000,
@@ -22631,7 +22627,9 @@ export function createAgentChatService(args: {
       transcriptHistory,
     } = args;
     const bufferExisting = eventHistoryBySession.get(sessionId) ?? [];
-    let merged = mergeEnvelopeStreams(transcriptHistory.envelopes, bufferExisting).filter(isParentVisibleTranscriptEnvelope);
+    let merged = dropSupersededSubagentProgress(
+      mergeEnvelopeStreams(transcriptHistory.envelopes, bufferExisting).filter(isParentVisibleTranscriptEnvelope),
+    );
     const mergedLengthBeforeResponseCap = merged.length;
     const droppedPrefix = merged.length > CHAT_EVENT_HISTORY_RESPONSE_MAX_PER_SESSION
       ? merged.slice(0, merged.length - CHAT_EVENT_HISTORY_RESPONSE_MAX_PER_SESSION)
@@ -22755,8 +22753,8 @@ export function createAgentChatService(args: {
 
   // Append-only incremental scan cache for transcript pending-input recovery:
   // bytes `[0, scannedUpTo)` at a given `(path, generation)` never mutate, so
-  // growing files extend forward from `scannedUpTo` instead of re-scanning up
-  // to 64 MiB. Keeping separate `preTail` (before a history snapshot tail) and
+  // growing files extend forward from `scannedUpTo` instead of re-scanning the
+  // whole file. Keeping separate `preTail` (before a history snapshot tail) and
   // `full` (to EOF, keyed by `(size, mtimeMs)`) slots avoids thrashing between
   // history snapshots and 1 Hz roster / summary checks. The limit is above the
   // number of chats one roster pass lists: below it, each pass drops every entry
@@ -23298,6 +23296,9 @@ export function createAgentChatService(args: {
     if (!trimmedId.length) return null;
     const row = sessionService.get(trimmedId);
     if (!row || !isChatRowToolType(row.toolType)) return null;
+    // A client resumes by sequence: the file must reach the newest one it saw.
+    const live = managedSessions.get(trimmedId);
+    if (live) progressSaves.flush(live);
     await flushQueuedTranscriptWrite(path.join(chatTranscriptsDir, `${trimmedId}.jsonl`));
     const resolved = await resolveTranscriptPathForSessionId(trimmedId, options?.signal);
     if (!resolved) return null;
@@ -30712,8 +30713,25 @@ export function createAgentChatService(args: {
     // 8 MB-capped copy of every event; readers that start from the row resolve
     // to the dedicated file (`resolveChatTranscriptReadPath`), and the storage
     // doctor removes old copies once their content is proven to be here.
-    managed.transcriptBytesWritten += writeChatTranscriptLine(managed.session.id, envelope, options);
+    const bytes = writeChatTranscriptLine(managed.session.id, envelope, options);
+    managed.transcriptBytesWritten += bytes;
+    progressSaves.noteSaved(managed, envelope, bytes);
   };
+
+  const progressSaves = createSubagentProgressSaveLimiter<ManagedChatSession>({
+    save: (managed, event) => {
+      // An unloaded chat may already be loaded again, with a counter of its own.
+      if (managed.deleted || managedSessions.get(managed.session.id) !== managed) return;
+      // A new number keeps the file's sequences increasing. Clients have the
+      // event already, from when it went out live.
+      writeTranscript(managed, {
+        sessionId: managed.session.id,
+        timestamp: nowIso(),
+        event,
+        sequence: ++managed.eventSequence,
+      }, { liveBroadcast: true });
+    },
+  });
 
   /** Queue one event line on the dedicated transcript; returns the bytes queued (0 on failure). */
   const writeChatTranscriptLine = (
@@ -34382,6 +34400,7 @@ export function createAgentChatService(args: {
     // Session summaries are generated only when the chat is explicitly ended in ADE,
     // so "done" events intentionally do not produce a summary here.
 
+    progressSaves.beforeCommit(managed, storedEvent);
     const timestamp = nowIso();
     const sequence = ++managed.eventSequence;
     if (storedEvent.type === "user_message") {
@@ -34417,7 +34436,9 @@ export function createAgentChatService(args: {
           sequence,
         };
 
-    writeTranscript(managed, storedEnvelope, { liveBroadcast: true });
+    if (progressSaves.admit(managed, storedEvent, sequence)) {
+      writeTranscript(managed, storedEnvelope, { liveBroadcast: true });
+    }
     recordChatEventInHistory(storedEnvelope);
     turnEnds.noteWritten(managed.session.id, storedEvent);
     // The person's own words reached the CTO chat (a scheduled wake, an agent
@@ -40838,6 +40859,7 @@ export function createAgentChatService(args: {
       keepProviderThread?: boolean;
     },
   ): void => {
+    progressSaves.flush(managed);
     runtimeTeardownEpochs.set(managed, runtimeTeardownEpoch(managed) + 1);
     if (eventGates.get(managed)?.clear() && (runtimeMidTurn(managed) || managed.session.status === "active")) {
       chatsWithLostEvents.add(managed);
@@ -64482,6 +64504,7 @@ export function createAgentChatService(args: {
         text: steer.text,
         ...(steer.attachments.length ? { attachments: steer.attachments } : {}),
         ...(steer.contextAttachments.length ? { contextAttachments: steer.contextAttachments } : {}),
+        ...(!isPersonAuthoredUserMessage(steer.metadata) ? { automatic: true as const } : {}),
       })),
     });
     persistChatState(managed);
@@ -65293,8 +65316,8 @@ export function createAgentChatService(args: {
         ...(queuedSteer ? { steer: { ...queuedSteer } } : {}),
       });
     }
-    const queuedMetadata = metadata?.scheduledWake
-      ? Object.fromEntries(Object.entries(metadata).filter(([key]) => key !== "scheduledWake"))
+    const queuedMetadata: AgentChatEventMetadata | null | undefined = metadata?.scheduledWake
+      ? { ...metadata, scheduledWake: undefined, queuedWake: true }
       : metadata;
     emitChatEvent(managed, {
       type: "user_message",
@@ -72261,7 +72284,7 @@ export function createAgentChatService(args: {
     async readTranscript(id) {
       await flushQueuedTranscriptWrite(path.join(chatTranscriptsDir, `${id}.jsonl`));
       const file = resolveBestTranscriptPathForSessionId(id, managedSessions.get(id));
-      return file ? parseAgentChatTranscript(readHistoryFileSync(file).toString("utf8")).filter((row) => row.sessionId === id) : [];
+      return file ? readTranscriptFileSync(file, id).envelopes : [];
     },
     sessionIdFor: deterministicChatSessionId,
     create: createSessionInternal,
@@ -77148,8 +77171,7 @@ export function createAgentChatService(args: {
    */
   const readKeptChatTranscript = (kept: NonNullable<ImportReopenSource["keptTranscript"]>): AgentChatEventEnvelope[] => {
     try {
-      return parseAgentChatTranscript(readHistoryFileSync(kept.path).toString("utf8"))
-        .filter((envelope) => envelope.sessionId === kept.sessionId && isParentVisibleTranscriptEnvelope(envelope));
+      return readTranscriptFileSync(kept.path, kept.sessionId).envelopes.filter(isParentVisibleTranscriptEnvelope);
     } catch (error) {
       logger.warn("agent_chat.reopen_kept_transcript_unreadable", { sessionId: kept.sessionId, error: getErrorMessage(error) });
       return [];
@@ -95060,6 +95082,7 @@ export function createAgentChatService(args: {
       if (canonicalLaneId && managed.session.laneId !== canonicalLaneId) {
         sessionService.updateMeta({ sessionId, laneId: canonicalLaneId });
         stopAutoSaveSession(sessionId);
+        progressSaves.flush(managed);
         managedSessions.delete(sessionId);
         managed = ensureManagedSession(sessionId);
       }
@@ -98448,6 +98471,7 @@ export function createAgentChatService(args: {
       if (fs.existsSync(chatTranscriptFile)) {
         fs.writeFileSync(chatTranscriptFile, "", "utf8");
       }
+      progressSaves.forget(managed);
       managed.eventSequence = 0;
       managed.recentConversationEntries.length = 0;
       managed.previewTextBuffer = null;
@@ -103330,7 +103354,9 @@ export function createAgentChatService(args: {
               : `The agent that asked to connect ${connectLabel} stopped waiting, so ${BRAND.NAME} did not save the key. Connect it in Settings › Integrations, or ask the agent again.`
             : mcpServerCard && accepted
               ? `The agent that asked to add the MCP server ${mcpServerCard.server.name} stopped waiting, so ${BRAND.NAME} did not add it. Add it in Settings › Integrations › MCP servers, or ask the agent again.`
-              : undefined,
+              : !request && accepted && (answer?.responseText?.trim() || Object.keys(answer?.answers ?? {}).length)
+                ? `${BRAND.NAME} could not find that question any more, so your answer did not reach the agent. Send it as a message.`
+                : undefined,
     );
     // The turn that waited on this card ended at the restart without a report
     // (`done.waitedOnPerson`), and this answer continues nothing: a parent

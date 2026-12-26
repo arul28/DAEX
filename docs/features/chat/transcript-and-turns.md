@@ -570,8 +570,10 @@ when an omitted row may have held a message.
 
 ### Paging and caches
 
-- Pages: 256 KiB (512 KiB background fill). A selected view keeps ≤ 60,000
-  events / 32 MiB. A page commits only while session, runtime, generation and
+- Pages: 256 KiB (512 KiB background fill; a pane its rows do not fill doubles
+  from 256 KiB to 1 MiB, `underfillPageBytes`). A selected view keeps ≤ 60,000
+  events / 32 MiB. Over that, superseded subagent progress goes first, then the
+  oldest rows (`fitChatEventHistory`). A page commits only while session, runtime, generation and
   cursor still match.
 - "Load earlier" pages until the span holds a `user_message`
   (`readOlderHistoryBatch`, ≤ 8 pages / 400 events).
@@ -581,6 +583,27 @@ when an omitted row may have held a message.
 - A streamed event must cost that event, not the transcript: merges, display
   lists and the row builder extend incrementally and fall back to a full pass.
   `scripts/perf/service/chat-transcript.bench.mts` checks this.
+
+### Subagent progress is state, not history
+
+A workflow with 40 agents reports several times a second for hours; one chat
+grew to 587 MB that way, and its last message sat behind 41,000 such rows.
+`shared/chatSubagentProgressFold.ts` has the one rule: a `subagent_progress` row
+is superseded by a later one of the same agent and the same fields. The first
+row of a run and the newest of each shape stay; the agent's start or result ends
+the run.
+
+- **Saving** (`subagentProgressSaveLimiter.ts`): every progress event goes out
+  live. A chat saves about 512 bytes of it a second. The first one, a change of
+  state and the newest one before a result or the turn's end are always saved.
+- **Loading** (`chatTranscriptFileRead.ts`): a transcript is read in chunks,
+  never as one string (Node stops at 536,870,888 characters), and superseded
+  rows are not parsed.
+- **Paging** (`readParentTranscriptPage`): a page reads past superseded
+  progress, up to 64 MiB, until it holds half a page of other rows.
+- **Sequence numbers:** progress that was only sent live used numbers too, at
+  most 500 after the last saved row. A chat that loads from a file that ends in
+  progress skips 500, so no client sees a number twice.
 
 ### `unavailable` — "could not reach the runtime", not "no such session"
 
