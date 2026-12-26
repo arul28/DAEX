@@ -589,8 +589,11 @@ export function ChatComputerUsePanel({
   snapshot: ComputerUseOwnerSnapshot | null;
   /** The chat's transcript, which says what each turn's answer showed. */
   events?: readonly AgentChatEventEnvelope[];
-  /** Reads the list again and replaces it. `livePin`: through the pin a click just woke, past every cache. */
-  onRefresh: (livePin?: OpenProjectBinding) => Promise<ComputerUseOwnerSnapshot | null> | void;
+  /**
+   * Reads the list again and replaces it. `livePin`: through the pin a click just
+   * woke, past every cache. "old": a read that started later answered first.
+   */
+  onRefresh: (livePin?: OpenProjectBinding) => Promise<ComputerUseOwnerSnapshot | "old" | null> | void;
   allowLocalArtifactProtocol?: boolean;
   /** The shown list has no live read since the computer was last away: a change reads it again first. */
   listIsSaved?: boolean;
@@ -644,9 +647,16 @@ export function ChatComputerUsePanel({
       try {
         await availability.runOnAwakeComputer("proof", async ({ livePin, woke, isCurrent, assertCheckCurrent }) => {
           const pin = requireChatPin(livePin ?? scope.pin);
-          if (woke || listIsSaved) {
+          // An old answer says nothing about the targets: read again (three
+          // reads at most).
+          let newest = !(woke || listIsSaved);
+          for (let reads = 0; !newest && reads < 3; reads += 1) {
+            // No new read after the computer went away.
+            assertCheckCurrent();
             const live = await onRefresh(pin);
             if (!isCurrent()) return;
+            if (live === "old") continue;
+            newest = true;
             if (!live) throw new Error(`${BRAND.NAME} couldn't read this chat's proof from its computer. Try again.`);
             const byId = new Map(live.artifacts.map((artifact) => [artifact.id, artifact]));
             if (!targets.every((target) => {
@@ -657,7 +667,7 @@ export function ChatComputerUsePanel({
               return;
             }
           }
-          assertCheckCurrent();
+          assertCheckCurrent(newest);
           try {
             await change(pin);
           } finally {
@@ -681,7 +691,9 @@ export function ChatComputerUsePanel({
   const handleDelete = useCallback((artifact: ComputerUseArtifactView) => {
     void changeProof(artifact.id, [artifact], async (pin) => {
       assertArtifactDeletionSucceeded(await window.ade.computerUse.deleteArtifacts({
-        artifactId: artifact.id, ...(isBrokenArtifact(artifact) ? { onlyIfBroken: true } : {}),
+        artifactId: artifact.id,
+        expectedUris: { [artifact.id]: artifact.uri },
+        ...(isBrokenArtifact(artifact) ? { onlyIfBroken: true } : {}),
       }, pin));
     });
   }, [changeProof]);
@@ -695,7 +707,9 @@ export function ChatComputerUsePanel({
   const handlePruneBroken = useCallback(() => {
     void changeProof("prune-broken", brokenArtifacts, async (pin) => {
       assertArtifactDeletionSucceeded(await window.ade.computerUse.deleteArtifacts({
-        artifactIds: brokenArtifacts.map((artifact) => artifact.id), onlyIfBroken: true,
+        artifactIds: brokenArtifacts.map((artifact) => artifact.id),
+        expectedUris: Object.fromEntries(brokenArtifacts.map((artifact) => [artifact.id, artifact.uri])),
+        onlyIfBroken: true,
       }, pin));
     });
   }, [brokenArtifacts, changeProof]);

@@ -222,6 +222,11 @@ export type ComputerUseArtifactDeleteArgs = {
   artifactIds?: string[] | null;
   /** Refuse an artifact whose file can be served now: the person removed a broken one. Older hosts ignore it. */
   onlyIfBroken?: boolean;
+  /**
+   * The `uri` the person saw, by artifact id. An artifact whose file has another
+   * address now is refused: a recovery keeps the id. Older hosts ignore it.
+   */
+  expectedUris?: Record<string, string>;
 };
 
 export type ComputerUseArtifactDeleteOutcome = {

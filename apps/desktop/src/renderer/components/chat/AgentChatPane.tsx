@@ -7345,8 +7345,8 @@ function AgentChatPaneContent({
    */
   const renderSelectedSessionIdRef = useRef<string | null>(selectedSessionId);
   renderSelectedSessionIdRef.current = selectedSessionId;
-  const computerUseSnapshotInFlightRef = useRef<{ sessionId: string; pinKey: string | null; generation: number; promise: Promise<ComputerUseOwnerSnapshot | null>; forced?: boolean } | null>(null);
-  const lastComputerUseSnapshotRef = useRef<{ sessionId: string; pinKey: string | null; generation: number; fetchedAt: number } | null>(null);
+  const computerUseSnapshotInFlightRef = useRef<{ sessionId: string; pinKey: string | null; generation: number; promise: Promise<ComputerUseOwnerSnapshot | "old" | null>; forced?: boolean } | null>(null);
+  const lastComputerUseSnapshotRef = useRef<{ sessionId: string; pinKey: string | null; generation: number; seq: number; fetchedAt: number } | null>(null);
   const knownSessionIdsRef = useRef<Set<string>>(new Set());
   const emittedVisibleTurnsRef = useRef<Set<string>>(new Set());
   const scopedChatStreamLeaseRef = useRef<{ signature: string; release: () => void } | null>(null);
@@ -11920,7 +11920,8 @@ function AgentChatPaneContent({
     sessionId: string | null,
     /** `livePin`: a read before a change, through the pin the change goes to. It shares no other read and no cached answer. */
     options?: { force?: boolean; keepOnError?: boolean; livePin?: OpenProjectBinding | null },
-  ): Promise<ComputerUseOwnerSnapshot | null> => {
+    /** "old": a read that started later answered first. */
+  ): Promise<ComputerUseOwnerSnapshot | "old" | null> => {
     if (!sessionId) {
       computerUseSnapshotInFlightRef.current = null;
       lastComputerUseSnapshotRef.current = null;
@@ -11955,7 +11956,7 @@ function AgentChatPaneContent({
     // it: a cached answer can be from before the sleep.
     const fresh = livePin != null || (read.tracked && lastComputerUseSnapshotRef.current?.generation !== read.generation);
     const readSequence = ++computerUseReadSequence;
-    let request: Promise<ComputerUseOwnerSnapshot | null> | null = null;
+    let request: Promise<ComputerUseOwnerSnapshot | "old" | null> | null = null;
     request = (async () => {
       try {
         const snapshot = await window.ade.computerUse.getOwnerSnapshot({
@@ -11965,10 +11966,13 @@ function AgentChatPaneContent({
         // An older desktop host can answer null; treat it as a failed read
         // so the pane never stores (and renders) an empty snapshot.
         if (!snapshot) throw new Error("No computer-use snapshot for this chat.");
+        const last = lastComputerUseSnapshotRef.current;
+        if (last?.sessionId === sessionId && last.seq > read.seq) return "old";
         lastComputerUseSnapshotRef.current = {
           sessionId,
           pinKey,
           generation: read.generation,
+          seq: read.seq,
           fetchedAt: Date.now(),
         };
         writeComputerUseSnapshotCache(pinKey, sessionId, snapshot, readSequence);

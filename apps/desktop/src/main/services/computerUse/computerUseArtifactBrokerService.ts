@@ -1191,7 +1191,9 @@ export function createComputerUseArtifactBrokerService(args: {
         missing.push(artifactId);
         continue;
       }
-      if (args.onlyIfBroken === true && resolveAvailability(record) === "available") {
+      const expectedUri = args.expectedUris?.[artifactId];
+      if ((expectedUri !== undefined && record.uri !== expectedUri)
+        || (args.onlyIfBroken === true && resolveAvailability(record) === "available")) {
         failed.push({ artifactId, reason: CHANGED_WHILE_ASLEEP_MESSAGE });
         continue;
       }
