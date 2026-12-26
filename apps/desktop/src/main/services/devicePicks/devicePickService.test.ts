@@ -254,11 +254,11 @@ describe("the person's device pick", () => {
     await change.answer(null);
     await expect(changeAsk).resolves.toMatchObject({ state: "no" });
     await expect(at.use("main", `machine:${STUDIO}`)).resolves.toBe("device_pick_no");
-    // A No comes before the saved pick for `daex devices use` too, and an automation run is free of both.
+    // A No comes before the saved pick for `daex devices use` too. An automation has no No, but its choice would sit under the pick.
     const useHere = () => at.service.host.refuseAgainstPick({ sessionId: "main", kind: "ios", source: { kind: "here" } });
     await expect(useHere()).rejects.toMatchObject({ code: "device_pick_no" });
     at.automations.add("main");
-    await expect(useHere()).resolves.toBeUndefined();
+    await expect(useHere()).rejects.toThrow(/picked Mac Studio.*--machine <name>/);
   });
 
   it("an answer that comes after the agent moved on, or was stopped, still reaches it", async () => {

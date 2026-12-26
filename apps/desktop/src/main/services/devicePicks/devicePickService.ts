@@ -71,6 +71,7 @@ import type { DevicePickHost } from "../chat/agentChatService";
 import type { DevicePickStore, DevicePickTarget } from "./devicePickStore";
 import {
   devicePickClosedMessage,
+  devicePickAutomationMessage,
   devicePickConflictMessage,
   devicePickMovedMessage,
   devicePickNoMessage,
@@ -797,32 +798,36 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     return outcome.state === "picked" ? answer(outcome.pick, devicePickPickedMessage(outcome.pick, kind, null, chats.canTell(sessionId))) : outcome;
   };
 
-  /** The place a tool's choice of computer stands for; null for a kind the person never picks a place for. */
-  const placeOfSource = ({ kind, source }: Pick<ChatSetDeviceSourceArgs, "kind" | "source">): DevicePlaceId | null => {
-    if (kind !== "ios" && kind !== "android") return null;
+  /** The place a tool's choice of computer stands for. A machine with no key is no place: `setDeviceSource` refuses it. */
+  const placeOfSource = (kind: "ios" | "android", source: ChatSetDeviceSourceArgs["source"]): DevicePlaceId | null => {
     if (source.kind === "here") return DEVICE_PLACE_HERE;
-    if (source.kind === "machine") return normalizeDevicePlace(machinePlace(source.machineKey), store.selfKey());
+    if (source.kind === "machine") return normalizeDevicePlace(machinePlace(source.machineKey ?? ""), store.selfKey());
     if (source.os === "mac") return DEVICE_PLACE_CLOUD_MAC;
     return kind === "ios" ? DEVICE_PLACE_CLOUD_IPHONE : DEVICE_PLACE_CLOUD_LINUX;
   };
 
-  /** The same order as `authorize`: an automation run is free of the pick, and a No comes before it. */
+  /**
+   * A No comes before the pick, as in `authorize`. An automation has nobody to
+   * say No, and one command of it may name any place, but a choice it saves
+   * would sit under the pick (`sourcesUnderPicks`), so that is refused too.
+   */
   const refuseAgainstPick: DevicePickHost["refuseAgainstPick"] = async ({ sessionId, kind, source }) => {
-    const place = source ? placeOfSource({ kind, source }) : null;
-    if (!place || (kind !== "ios" && kind !== "android")) return;
-    if (await chats.isAutomationRun(sessionId).catch(() => false)) return;
-    const held = heldAnswer(store.rootOf(sessionId), kind);
+    if ((kind !== "ios" && kind !== "android") || !source) return;
+    const place = placeOfSource(kind, source);
+    if (!place) return;
+    const automation = await chats.isAutomationRun(sessionId).catch(() => false);
+    const held = automation ? null : heldAnswer(store.rootOf(sessionId), kind);
     if (held) throw refusal(heldOutcome(kind, held.state));
     const pick = store.resolve(targetOf(sessionId, kind));
     // Expo Go on the person's phone is a preview; the work behind it stays where it is.
     if (!pick || pick.place === DEVICE_PLACE_EXPO_GO || sameDevicePlace(pick.place, place)) return;
     deps.track?.("blocked", kind);
-    throw new DevicePickRefusal(devicePickConflictMessage(pick, kind, chats.canTell(sessionId)), "device_pick_elsewhere");
+    throw new DevicePickRefusal(automation ? devicePickAutomationMessage(pick, kind) : devicePickConflictMessage(pick, kind, chats.canTell(sessionId)), "device_pick_elsewhere");
   };
 
   const personChose: DevicePickHost["personChose"] = ({ sessionId, kind, source }) => {
     if (kind !== "ios" && kind !== "android") return;
-    const place = placeOfSource({ kind, source });
+    const place = placeOfSource(kind, source);
     if (!place) return;
     const target = targetOf(sessionId, kind);
     const root = store.rootOf(sessionId);
