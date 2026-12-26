@@ -664,6 +664,18 @@ export type SourceBuild = Pick<RevylBuildInput, "sub" | "scheme" | "clean" | "pr
 };
 
 /**
+ * Whether an upload's key is this app's: `…/build-sources/<app>/…`, or with the
+ * storage region Revyl now puts first, `…/build-sources/us-east-1/<app>/…`.
+ */
+function isSourceOf(key: string, app: string): boolean {
+  const parts = key.split("/");
+  const at = parts.indexOf("build-sources");
+  if (at < 0 || parts.includes("..")) return false;
+  const [first = "", second] = parts.slice(at + 1);
+  return first === app || (/^[a-z]{2}(?:-[a-z]+)+-\d+$/.test(first) && second === app);
+}
+
+/**
  * The choices of a build of an uploaded source (`build.start`,
  * `build.release`), checked: only a source this workspace's app uploaded, a
  * folder inside it, a scheme and configuration a build command may carry, an
@@ -672,7 +684,7 @@ export type SourceBuild = Pick<RevylBuildInput, "sub" | "scheme" | "clean" | "pr
 export async function parseSourceBuild(env: CloudEnv, app: string, args: Record<string, unknown>): Promise<SourceBuild | Response> {
   const sourceKey = stringArg(args.source_key);
   // Only a source this workspace's app uploaded to.
-  if (!sourceKey || !sourceKey.includes(`/build-sources/${app}/`) || sourceKey.length > 500) return fail("bad_request", "source_key is the key build.upload_url answered.", 400);
+  if (!sourceKey || !isSourceOf(sourceKey, app) || sourceKey.length > 500) return fail("bad_request", "source_key is the key build.upload_url answered.", 400);
   const sub = stringArg(args.path) ?? ".";
   if (sub !== "." && !SUB_PATH.test(sub)) return fail("bad_request", "path is a folder inside the project.", 400);
   const scheme = stringArg(args.scheme);
