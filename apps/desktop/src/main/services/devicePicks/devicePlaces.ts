@@ -22,7 +22,16 @@ import type { CloudAccountStatus } from "../adeCloud/cloudAccountStatus";
 import type { WherePlace } from "./devicePickService";
 
 /** One of the account's computers, as the account directory lists it. */
-export type AccountComputer = { machineKey: string; name: string; platform: string | null; online: boolean; isSelf: boolean; isCloud: boolean };
+export type AccountComputer = {
+  machineKey: string;
+  name: string;
+  platform: string | null;
+  online: boolean;
+  isSelf: boolean;
+  isCloud: boolean;
+  /** True ONLY when Cloud verification succeeded and proved this is a non-Cloud local computer. */
+  verifiedOwn?: boolean;
+};
 
 /** The size an Android emulator needs. */
 export const ANDROID_CLOUD_SIZE = "large" as const;
@@ -91,6 +100,7 @@ type PlaceInput = {
   needs?: string[];
   machineKey?: string | null;
   platform?: string | null;
+  canAlwaysAllowChecks?: boolean;
   off?: { unavailable: string; setup: string[] } | null;
   price?: { ratePerMin: number | null; label: string };
 };
@@ -108,6 +118,7 @@ function placeRow(input: PlaceInput): WherePlace {
     requiresSpendConsent: Boolean(input.price),
     ...(input.machineKey ? { machineKey: input.machineKey } : {}),
     ...(input.platform ? { platform: input.platform } : {}),
+    ...(input.canAlwaysAllowChecks ? { canAlwaysAllowChecks: true } : {}),
     ...(input.off ?? {}),
   };
   return {
@@ -127,6 +138,8 @@ export function listDevicePlaces(input: {
   ownCloud: { linux: "running" | "asleep" | null; mac: "running" | "asleep" | null };
   /** Which DAEX Cloud OS this computer runs, or null on the person's own machine. */
   hostCloudOs?: CloudComputerOs | null;
+  /** True when the card may offer the explicit opt-in to auto-allow checks for `machineKey` (setting currently OFF). */
+  canAlwaysAllowChecks?: (machineKey: string) => boolean;
 }): WherePlace[] {
   const { kind, cloud } = input;
   const hostCloudOs = input.hostCloudOs ?? null;
@@ -154,6 +167,7 @@ export function listDevicePlaces(input: {
       subtitle: does,
       machineKey: computer.machineKey,
       platform: computer.platform,
+      canAlwaysAllowChecks: android && !onCloud && computer.verifiedOwn === true && !computer.isCloud && input.canAlwaysAllowChecks?.(computer.machineKey) === true,
       needs: ["Streams here so you can click around.", `Just keep your ${computer.name} on.`],
       off: computer.online ? null : { unavailable: "Offline", setup: [`Turn on your ${computer.name}.`, `Open ${BRAND.NAME} on it.`, "Then ask me again."] },
     }));

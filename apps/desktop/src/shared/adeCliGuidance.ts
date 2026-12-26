@@ -381,8 +381,8 @@ export const ADE_PUBLISH_GITHUB_CARD_GUIDANCE =
 export function adeOtherSystemGuidance(): string {
   const cloud = isAgentSkillNamed("daex-cloud", adeWithheldAgentSkills())
     ? ""
-    : " None fits: DAEX Cloud may run it (Windows, Mac, Linux, Android, iPhone). Read `daex-cloud`, then ask before you start one.";
-  return `Wrong OS or hardware here (a Windows installer on a Mac)? Before you call it unverifiable, run \`daex machines list --projects --text\` and \`daex devices --text\`. One fits: ask the person once, naming it and why; after a yes, run the check there with \`--machine "<name>"\`.${cloud}`;
+    : " None fits (or the local computer is busy): DAEX Cloud may run it (Windows, Mac, Linux, Android, iPhone) — read `daex-cloud`, then ask with the cost before starting one.";
+  return `Wrong OS or hardware here (a Windows test on a Mac, an iOS check on Windows)? Before calling it unverifiable, run \`daex machines list --projects --text\` and \`daex devices --text\` to check your online own computers, their live load (\`healthy\` vs \`busy\`), and \`checks\` policy. When an own local computer already has this project, is \`healthy\`, and the check is normal and non-invasive (tests/builds via \`daex shell start --machine "<name>"\`, or iOS/Android checks with \`checks: auto\`), run it directly without nagging first — unpushed commits sync automatically up to 16 MiB — and briefly state what ran where. Ask the person first (quoting the live load or trade-off) if that computer is \`busy\`/low-memory/low-battery, has \`checks: ask\`, does not have the project checked out yet (needs \`--clone\`), the work is heavy or opens windows on their desktop (App Control), or you need paid DAEX Cloud (for iOS/Android/App Control, let DAEX's card ask once rather than asking in chat and popping a second prompt).${cloud}`;
 }
 
 export function buildAdeBootstrapGuidance(

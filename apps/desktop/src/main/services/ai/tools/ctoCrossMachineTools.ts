@@ -288,7 +288,10 @@ export function createCtoCrossMachineToolKit(deps: CtoCrossMachineToolDeps) {
 
   const runRemote = async (target: CtoMachineTarget, call: CtoRemoteActionCall): Promise<unknown> => {
     if (!deps.crossMachine) throw new Error(NOT_REACHABLE);
-    return await deps.crossMachine.runAction(target, call);
+    return await deps.crossMachine.runAction(target, {
+      ...call,
+      ...(deps.currentSessionId && !call.callerChatSessionId ? { callerChatSessionId: deps.currentSessionId } : {}),
+    });
   };
 
   /**

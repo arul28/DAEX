@@ -33,6 +33,7 @@ import type { AppleDeviceListResult } from "../../../shared/types/iosSimulator";
 import { APPLE_LAST_DEVICE_TYPE_KEY } from "../ios/laneDeviceRegistry";
 import { captureProblem } from "../../../shared/sentry/capture";
 import { memoryPressureReader } from "../machineStats/memoryPressure";
+import { readHydratedMachineChecksSetting, type PeerHealthProbeResult } from "../../../shared/machineChecksTrust";
 import { readExpoCliAccount } from "../expo/expoCliAccount";
 import {
   ApplePlanPreferenceWriteDeniedError,
@@ -112,6 +113,14 @@ export type ApplePlanRuntimeHost = {
   getAppStoreConnectStatus?: () => AppStoreConnectStatus | null;
   getCloudPhoneStatus?: (args: { approval?: { chatSessionId?: string | null }; slot?: string | null }) => Promise<CloudPhoneStatusView | null>;
   getCloudAccountStatus?: () => Promise<CloudAccountStatus | null>;
+  accountSettings?: {
+    get(scope: string, key: string): unknown;
+    list?(scope?: string): Array<{ key: string; updatedAt?: string }>;
+    hasRelay?(): boolean;
+    health?(): { lastSyncedAt: string | null };
+    sync?(): Promise<unknown>;
+  } | null;
+  readPeerHealth?: (machineKey: string, timeoutMs?: number) => Promise<PeerHealthProbeResult>;
   listAccountMachines?: () => Promise<Array<{
     machineKey?: string;
     deviceId?: string;
@@ -122,6 +131,7 @@ export type ApplePlanRuntimeHost = {
     lastSeenAt?: string | null;
     isSelf?: boolean;
     isCloud?: boolean;
+    verifiedOwn?: boolean;
     modelName?: string | null;
     sameLan?: boolean;
     adeVersion?: string | null;
@@ -222,6 +232,7 @@ export function buildApplePlanRuntime(host: ApplePlanRuntimeHost) {
       const key = (m.machineKey || m.deviceId || m.name || "").trim();
       if (!key) continue;
       const inferredCloud = m.isCloud === true || looksLikeCloudMacHostname(m.hostname ?? m.name);
+      const verifiedOwn = !inferredCloud && m.verifiedOwn === true;
       peers.set(key, {
         machineKey: key,
         name: (m.name || m.hostname || key).trim(),
@@ -232,6 +243,7 @@ export function buildApplePlanRuntime(host: ApplePlanRuntimeHost) {
         modelName: m.modelName ?? m.name ?? null,
         xcodeVersion: m.xcodeVersion ?? null,
         daexVersion: m.daexVersion ?? m.adeVersion ?? null,
+        verifiedOwn,
       });
     }
 
@@ -251,6 +263,9 @@ export function buildApplePlanRuntime(host: ApplePlanRuntimeHost) {
         online: running,
         isCloudMac: true,
         sleeping: !running,
+        verifiedOwn: false,
+        checksLoaded: true,
+        checksAllowed: false,
         ratePerMin: price?.creditsPerMinute ?? offer?.creditsPerMinute
           ?? shownCredits(cloudStatus, box.ratePerMinute ?? offer?.ratePerMinute),
         billingNote: price?.price ?? offer?.rate ?? null,
@@ -259,7 +274,36 @@ export function buildApplePlanRuntime(host: ApplePlanRuntimeHost) {
       });
     }
 
-    return [...peers.values()];
+    return await refreshPeerTrustAndHealth([...peers.values()]);
+  };
+
+  const refreshPeerTrustAndHealth = async (peers: readonly RawPeerMacFact[]): Promise<RawPeerMacFact[]> => {
+    const readPeerHealth = host.readPeerHealth;
+    return await Promise.all(peers.map(async (peer) => {
+      if (peer.isCloudMac || peer.verifiedOwn !== true) return peer;
+      const setting = await readHydratedMachineChecksSetting(host.accountSettings, peer.machineKey);
+      const healthProbe: PeerHealthProbeResult | null = peer.online && readPeerHealth
+        ? await readPeerHealth(peer.machineKey, 2_000).catch((error: unknown): PeerHealthProbeResult => {
+            captureProblem("Apple plan peer health probe threw", {
+              level: "warning",
+              handled: true,
+              fingerprint: ["apple", "peer_health_probe_threw"],
+              tags: { area: "apple_plan" },
+              extra: { error: error instanceof Error ? error.message : String(error) },
+            });
+            return { status: "unavailable", reason: error instanceof Error ? error.message : String(error) };
+          })
+        : null;
+      return {
+        ...peer,
+        checksLoaded: setting.loaded,
+        checksAllowed: setting.allowed,
+        checksAllowedExplicit: setting.explicit,
+        checksUpdatedAtMs: setting.updatedAtMs,
+        healthProbe,
+        health: healthProbe?.status === "available" ? healthProbe.health : null,
+      };
+    }));
   };
 
   const probeCloudIphone = async (input: { chatSessionId: string | null; laneId?: string | null; slot?: string | null }): Promise<RawCloudIphoneFact> => {
@@ -445,6 +489,7 @@ export function buildApplePlanRuntime(host: ApplePlanRuntimeHost) {
     prefs,
     probeHost,
     probeFleet,
+    refreshPeerTrustAndHealth,
     probeCloudIphone,
     probeCloudMac,
     where: host.where ?? null,
