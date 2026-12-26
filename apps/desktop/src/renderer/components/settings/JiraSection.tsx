@@ -5,6 +5,7 @@ import type { JiraConnectionStatus, JiraProject } from "../../../shared/types/ji
 import {
   JIRA_CONNECTION_CHANGED_EVENT,
   JIRA_PROJECT_BINDINGS_CHANGED_EVENT,
+  jiraConnectionIdentity,
   rememberJiraConnectionStatus,
 } from "../issues/jiraIssueStore";
 import { setIssueTopBarVisible, useIssueTopBarPreferences } from "../issues/issueTopBarPreferences";
@@ -125,15 +126,14 @@ export function JiraSection() {
     // supplies the current object to each call without restarting on rebuilds.
   }, [loadProjectBinding, loadStatus, readOnly, pinKey]);
 
+  const connectionIdentity = jiraConnectionIdentity(connection);
   useEffect(() => {
-    if (!connection?.connected || readOnly) {
-      projectsReadRef.current += 1;
-      setProjectLoading(false);
-      setProjects([]);
-      return;
-    }
-    void loadProjects();
-  }, [connection?.connected, loadProjects, readOnly, pinKey]);
+    // The projects of the site before this one can't be chosen for this one.
+    projectsReadRef.current += 1;
+    setProjects([]);
+    setProjectLoading(false);
+    if (connectionIdentity !== null && !readOnly) void loadProjects();
+  }, [connectionIdentity, loadProjects, readOnly, pinKey]);
 
   // Another window, another computer or a chat can change the connection.
   useRereadOnReturn(() => void loadStatus());
@@ -352,8 +352,8 @@ export function JiraSection() {
         account={connected ? {
           avatar: account?.avatarUrl ? <img src={account.avatarUrl} alt="" /> : (account?.displayName?.charAt(0).toUpperCase() ?? <JiraMark size={16} />),
           // The account server's read names only the site.
-          title: account?.displayName ?? (connection?.email || email || siteHost),
-          detail: connection?.email ?? email,
+          title: account?.displayName ?? (connection?.email || siteHost),
+          detail: connection?.email,
         } : null}
         actions={!connection && readError ? (
           <button type="button" className="ade-modern-btn" data-size="sm" onClick={() => void loadStatus()} disabled={loading}>

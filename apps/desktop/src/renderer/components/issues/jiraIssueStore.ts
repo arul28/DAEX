@@ -98,6 +98,17 @@ registerAccountOwnedCache("issues: Jira issue store caches", () => {
   notifyThreadBindings();
 });
 
+/** The site and the person of a connection, or null with none. Another one has other projects, issue types, people and labels. */
+export function jiraConnectionIdentity(status: JiraConnectionStatus | null | undefined): string | null {
+  return status?.connected ? JSON.stringify([status.siteUrl, status.email, status.account?.accountId ?? null]) : null;
+}
+
+/** For the pickers' lists. It names the connection, because another computer can replace it. */
+function catalogScope(projectRoot: string | null, pin: OpenProjectBinding | null): string {
+  const scope = scopeKey(projectRoot, pin);
+  return `${jiraConnectionRevision}:${scope}:${jiraConnectionIdentity(connections.get(scope)?.status) ?? ""}`;
+}
+
 export function loadJiraConnectionStatus(
   projectRoot: string | null,
   options: { pin?: OpenProjectBinding | null; force?: boolean } = {},
@@ -576,7 +587,7 @@ export function useJiraProjects(enabled: boolean, siteUrl: string, pin: OpenProj
 
 const createMeta = new Map<string, { value: JiraCreateMeta | null; promise: Promise<JiraCreateMeta | null> | null }>();
 export function loadJiraCreateMeta(projectRoot: string | null, projectKey: string, force: boolean, pin: OpenProjectBinding | null): Promise<JiraCreateMeta | null> {
-  const key = `${jiraConnectionRevision}:${scopeKey(projectRoot, pin)}:${projectKey.toUpperCase()}`;
+  const key = `${catalogScope(projectRoot, pin)}:${projectKey.toUpperCase()}`;
   const current = createMeta.get(key) ?? { value: null, promise: null };
   if (current.promise) return current.promise;
   if (!force && current.value) return Promise.resolve(current.value);
@@ -603,7 +614,7 @@ export function loadJiraCreateMeta(projectRoot: string | null, projectKey: strin
 type AssignableEntry = { users: JiraUser[]; promise: Promise<JiraUser[]> | null };
 const assignableUsers = new Map<string, AssignableEntry>();
 export function loadJiraAssignableUsers(projectRoot: string | null, input: { projectKey?: string; key?: string; query?: string }, pin: OpenProjectBinding | null): Promise<JiraUser[]> {
-  const cacheKey = `${jiraConnectionRevision}:${scopeKey(projectRoot, pin)}:${input.projectKey ?? ""}:${input.key ?? ""}:${input.query?.trim().toLowerCase() ?? ""}`;
+  const cacheKey = `${catalogScope(projectRoot, pin)}:${input.projectKey ?? ""}:${input.key ?? ""}:${input.query?.trim().toLowerCase() ?? ""}`;
   const current = assignableUsers.get(cacheKey) ?? { users: [], promise: null };
   if (current.users.length > 0) return Promise.resolve(current.users);
   if (current.promise) return current.promise;
@@ -625,7 +636,7 @@ export function loadJiraAssignableUsers(projectRoot: string | null, input: { pro
 type LabelEntry = { labels: string[]; promise: Promise<string[]> | null };
 const labelCatalogs = new Map<string, LabelEntry>();
 export function loadJiraLabels(projectRoot: string | null, query: string, pin: OpenProjectBinding | null): Promise<string[]> {
-  const key = `${jiraConnectionRevision}:${scopeKey(projectRoot, pin)}:${query.trim().toLowerCase()}`;
+  const key = `${catalogScope(projectRoot, pin)}:${query.trim().toLowerCase()}`;
   const current = labelCatalogs.get(key) ?? { labels: [], promise: null };
   if (current.labels.length > 0) return Promise.resolve(current.labels);
   if (current.promise) return current.promise;

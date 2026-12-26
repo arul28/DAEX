@@ -53,6 +53,7 @@ import { useActiveRepositoryReader } from "../../state/repositoryScope";
 import { useSimilarIssues } from "./useSimilarIssues";
 import type { JiraCreateMeta, JiraUser } from "../../../shared/types/jira";
 import {
+  jiraConnectionIdentity,
   loadJiraAssignableUsers,
   loadJiraCreateMeta,
   loadJiraIssue,
@@ -284,8 +285,9 @@ export function IssueCreateDialog({ request, onClose }: { request: IssueCreateRe
       setJira((current) => ({ ...current, projectKey, issueTypeId: "", assigneeAccountId: null, priorityId: null, labels: [] }));
     }
   }, [jira.projectKey, jiraBindingLoaded, jiraBoundProjectKeys, jiraProjects.projects, jiraProjectsLoaded, provider]);
+  const jiraIdentity = jiraConnectionIdentity(jiraConnection.status);
   useEffect(() => {
-    if (provider !== "jira" || !jiraConnection.status?.connected || !jira.projectKey) {
+    if (provider !== "jira" || jiraIdentity === null || !jira.projectKey) {
       setJiraMeta(null);
       setJiraUsers([]);
       setJiraLabels([]);
@@ -315,7 +317,7 @@ export function IssueCreateDialog({ request, onClose }: { request: IssueCreateRe
       if (!cancelled) setJiraCatalogError(error instanceof Error ? error.message : "Couldn't load Jira fields.");
     });
     return () => { cancelled = true; };
-  }, [jira.projectKey, jiraConnection.status?.connected, pinKey, projectRoot, provider]);
+  }, [jira.projectKey, jiraIdentity, pinKey, projectRoot, provider]);
   const refreshJiraProjects = useCallback(() => { void jiraProjects.refresh().catch(() => undefined); }, [jiraProjects.refresh]);
 
   const applyGitHubTemplate = (next: GitHubIssueTemplate | null) => {

@@ -99,7 +99,7 @@ describe("createJiraService credential changes", () => {
     await expect(service.getConnectionStatus()).resolves.toMatchObject({ connected: false });
   });
 
-  it("ignores an old credential probe that resolves after a new account connects", async () => {
+  it("ignores an old credential probe that resolves after a new account connects, and follows a connection that the account sync replaced", async () => {
     const store = new MemoryCredentialStore();
     const credentials = createJiraCredentialService({ credentialStore: store });
     credentials.setCredentials(oldCredentials);
@@ -109,7 +109,7 @@ describe("createJiraService credential changes", () => {
       const auth = new Headers(init?.headers).get("Authorization");
       if (auth === authorization(oldCredentials)) {
         oldProbeStarted.resolve();
-        return await oldProbeResponse.promise;
+        return (await oldProbeResponse.promise).clone();
       }
       return response(myself("new-account", "New account"));
     });
@@ -131,5 +131,13 @@ describe("createJiraService credential changes", () => {
     });
     expect(credentials.getCredentials()).toEqual(newCredentials);
     expect(fetchImpl).toHaveBeenCalledTimes(2);
+
+    // The account sync writes another computer's connection without a call of this service.
+    credentials.setCredentials(oldCredentials);
+    await expect(service.getConnectionStatus()).resolves.toMatchObject({
+      connected: true,
+      siteUrl: oldCredentials.siteUrl,
+      account: { accountId: "old-account", displayName: "Old account" },
+    });
   });
 });

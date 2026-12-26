@@ -115,21 +115,44 @@ export function createJiraService(args: {
   // Bumped whenever the saved credentials change, so a request or status probe
   // that started under the old ones cannot write its outcome over the new ones.
   let credentialGeneration = 0;
+  /** The connection that the account, the error and the caches here belong to. */
+  let known: JiraConnectArgs | null = null;
+  const startGeneration = (next: JiraConnectArgs | null, answer: { account: JiraUser | null; checkedAt: string | null }): void => {
+    known = next;
+    credentialGeneration += 1;
+    connectionProbe = null;
+    account = answer.account;
+    checkedAt = answer.checkedAt;
+    lastError = null;
+    projectCache.clear();
+    createMetaCache.clear();
+  };
+  /**
+   * The generation of the saved credentials. The account sync replaces and
+   * removes them without a call here, when another computer connected or
+   * disconnected Jira, so each read looks at them again.
+   */
+  const currentGeneration = (saved = args.credentials.getCredentials()): number => {
+    if (saved?.siteUrl !== known?.siteUrl || saved?.email !== known?.email || saved?.apiToken !== known?.apiToken) {
+      startGeneration(saved, { account: null, checkedAt: null });
+    }
+    return credentialGeneration;
+  };
   // Every connect and disconnect, in the order they were asked for. The newest
   // one wins, also when the check of an earlier connect answers after it.
   let lastChangeAsked = 0;
   let lastChangeSaved = 0;
 
   async function run<T>(callback: () => Promise<T>): Promise<T> {
-    const generation = credentialGeneration;
+    const generation = currentGeneration();
     try {
       const result = await callback();
-      if (generation !== credentialGeneration) return result;
+      if (generation !== currentGeneration()) return result;
       lastError = null;
       checkedAt = new Date(now()).toISOString();
       return result;
     } catch (error) {
-      if (generation !== credentialGeneration) throw error;
+      if (generation !== currentGeneration()) throw error;
       // Only a refused credential says the connection is broken; a missing
       // issue, bad JQL or a rate limit is about that one request.
       const parsed = parseJiraError(error);
@@ -152,12 +175,12 @@ export function createJiraService(args: {
 
   async function getConnectionStatus(): Promise<JiraConnectionStatus> {
     const creds = args.credentials.getCredentials();
+    const generation = currentGeneration(creds);
     if (!creds) return status(false, null);
     const staleFailure = lastError !== null && checkedAt !== null
       && now() - Date.parse(checkedAt) > CONNECTION_RECHECK_MS;
     if (checkedAt === null || (!account && !lastError) || staleFailure) {
       if (!connectionProbe) {
-        const generation = credentialGeneration;
         const probe: Promise<void> = (async () => {
           let nextAccount: JiraUser | null = null;
           let nextError: JiraConnectionStatus["error"] = null;
@@ -168,7 +191,7 @@ export function createJiraService(args: {
             const parsed = parseJiraError(error);
             nextError = parsed ? { reason: parsed.reason, message: parsed.message } : { reason: "failed", message: asError(error).message };
           }
-          if (generation !== credentialGeneration) return;
+          if (generation !== currentGeneration()) return;
           account = nextAccount;
           lastError = nextError;
           checkedAt = new Date(now()).toISOString();
@@ -176,6 +199,8 @@ export function createJiraService(args: {
         connectionProbe = probe;
       }
       await connectionProbe;
+      // The answer is about the connection before this one.
+      if (generation !== currentGeneration()) return getConnectionStatus();
     }
     return status(!lastError, creds);
   }
@@ -197,31 +222,20 @@ export function createJiraService(args: {
     args.credentials.setCredentials(credentials);
     lastChangeSaved = change;
     markFeatureFound("issues");
-    credentialGeneration += 1;
-    connectionProbe = null;
-    account = candidateAccount;
-    checkedAt = new Date(now()).toISOString();
-    lastError = null;
-    projectCache.clear();
-    createMetaCache.clear();
+    startGeneration(credentials, { account: candidateAccount, checkedAt: new Date(now()).toISOString() });
     return status(true, credentials);
   }
 
   function disconnect(): JiraConnectionStatus {
     args.credentials.clearCredentials();
     lastChangeSaved = ++lastChangeAsked;
-    credentialGeneration += 1;
-    connectionProbe = null;
-    account = null;
-    lastError = null;
-    checkedAt = new Date(now()).toISOString();
-    projectCache.clear();
-    createMetaCache.clear();
+    startGeneration(null, { account: null, checkedAt: new Date(now()).toISOString() });
     return status(false, null);
   }
 
   async function listProjects(input: { query?: string } = {}): Promise<JiraProject[]> {
     return run(async () => {
+      const generation = credentialGeneration;
       const search = input.query?.trim() ?? "";
       const cached = projectCache.get(search);
       if (cached && cached.expiresAt > now()) return cached.value;
@@ -235,7 +249,7 @@ export function createJiraService(args: {
         startAt += values.length;
         if (object.isLast === true || values.length === 0 || (typeof object.total === "number" && startAt >= object.total)) break;
       }
-      projectCache.set(search, { expiresAt: now() + PROJECT_TTL_MS, value: projects });
+      if (generation === currentGeneration()) projectCache.set(search, { expiresAt: now() + PROJECT_TTL_MS, value: projects });
       return projects;
     });
   }
@@ -353,6 +367,7 @@ export function createJiraService(args: {
 
   async function getCreateMeta(input: { projectKey: string }): Promise<JiraCreateMeta> {
     return run(async () => {
+      const generation = credentialGeneration;
       const projectKey = input.projectKey.trim().toUpperCase();
       const cached = createMetaCache.get(projectKey);
       if (cached && cached.expiresAt > now()) return cached.value;
@@ -379,7 +394,7 @@ export function createJiraService(args: {
         issueTypes,
         priorities: array(prioritiesResponse).map(mapPriority).filter((priority): priority is JiraPriority => priority !== null),
       };
-      createMetaCache.set(projectKey, { expiresAt: now() + CREATE_META_TTL_MS, value: meta });
+      if (generation === currentGeneration()) createMetaCache.set(projectKey, { expiresAt: now() + CREATE_META_TTL_MS, value: meta });
       return meta;
     });
   }
