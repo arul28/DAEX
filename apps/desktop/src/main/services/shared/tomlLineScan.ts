@@ -105,7 +105,7 @@ export function readTopLevelTomlString(file: string, key: string): string | null
   const firstTable = masked.search(/^\s*\[/m);
   const end = firstTable >= 0 ? firstTable : text.length;
   const head = text.slice(0, end);
-  const match = new RegExp(`^[ \\t]*${key}[ \\t]*=[ \\t]*`, "m").exec(masked.slice(0, end));
+  const match = new RegExp(`^[ \\t]*(?:${key}|"${key}"|'${key}')[ \\t]*=[ \\t]*`, "m").exec(masked.slice(0, end));
   if (!match) return null;
   const rest = head.slice(match.index + match[0].length);
   const multi = /^("""|''')\r?\n?([\s\S]*?)\1/.exec(rest);

@@ -361,10 +361,15 @@ bypassPermissions`; `auto` uses the SDK's automatic gate. Changes mid-session vi
   `on-request` + `workspace-write`, so outside Auto (in `config-toml` too) DAEX
   also names `user` on `thread/start`, and passes `-c approvals_reviewer=user`
   to terminals and background `codex exec` runs (`codexPersonReviewerArgs`),
-  again unless the config names another reviewer. Codex starts a goal's turns
-  itself, so DAEX puts the mode on the thread (`thread/settings/update`,
-  `applyCodexThreadPolicy`) before it sets or resumes a goal, and when the mode
-  changes while one runs.
+  again unless the config names another reviewer. Those two read only the
+  person's own `config.toml`: DAEX trusts every lane for a terminal, so a
+  repository's `.codex/config.toml` must not hand approvals away there.
+- Codex starts a goal's turns and its queued messages itself, so DAEX puts the
+  mode on the thread (`thread/settings/update`, `syncCodexThreadPolicy`) after
+  each resume and each mode change, and before it sets or resumes a goal. When
+  Codex refuses it, a running goal pauses. One gap: a chat that goes from Full
+  access to `config-toml` keeps full access on its thread, because DAEX does not
+  know the sandbox Codex picks from the config.
 - **Network** is on in every chat mode (`sandboxPolicy.networkAccess: true`,
   `codexTurnSandboxPolicy`) and in terminal Default/Edit; terminal Plan stays
   offline.

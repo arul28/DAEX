@@ -13,6 +13,9 @@ import { readTopLevelTomlString } from "../shared/tomlLineScan";
  * gets the flags, because a resumed Auto conversation keeps its own reviewer
  * over the config. A config that can't be read names none.
  *
+ * A project's `.codex/config.toml` is not read: DAEX trusts every lane for a
+ * terminal, so a cloned repository could hand the approvals to the AI.
+ *
  * Only the top-level key counts: Codex refuses to start on a config.toml that
  * selects a profile (`profile = "…"`), and DAEX never passes `--profile`.
  */

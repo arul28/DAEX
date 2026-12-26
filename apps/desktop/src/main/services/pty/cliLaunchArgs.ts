@@ -103,8 +103,8 @@ export function withCodexPersonReviewer(
 ): ProviderLaunchParts {
   return withCliFolderTrustArgs(parts, binaries, codexPersonReviewerArgs(env), (args, reviewerArgs) => (
     args.includes("--dangerously-bypass-approvals-and-sandbox")
-    || args.some((arg, index) => arg === "never" && args[index - 1] === "--ask-for-approval")
-    || args.some((arg) => arg.startsWith("approvals_reviewer="))
+    || args.some((arg, index) => (args[index - 1] === "--ask-for-approval" && arg === "never")
+      || (args[index - 1] === "-c" && arg.startsWith("approvals_reviewer=")))
       ? []
       : [...reviewerArgs]
   ));

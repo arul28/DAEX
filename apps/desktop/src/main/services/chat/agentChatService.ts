@@ -42847,14 +42847,7 @@ export function createAgentChatService(args: {
       const { codexPolicy } = resolveCodexThreadParams(managed);
       await runtime.collaborationModesReady?.catch(() => {});
       const requestedCollaborationMode = resolveRequestedCodexCollaborationMode(managed.session);
-      const collaborationMode = buildCodexCollaborationMode(
-        managed.session,
-        runtime.collaborationModes,
-        managed.laneWorktreePath,
-        resolveSessionLinearDirective(managed.session.id),
-        spawnSelfReportOpts(managed.session),
-        buildSessionActivityGuidance(managed.session, true),
-      );
+      const collaborationMode = codexCollaborationModeOf(managed, runtime);
       if (
         requestedCollaborationMode === "plan"
         && collaborationMode?.mode !== "plan"
@@ -62027,17 +62020,49 @@ export function createAgentChatService(args: {
     return read?.config?.approvals_reviewer === "auto_review" ? {} : { approvalsReviewer: "user" };
   };
 
+  const codexCollaborationModeOf = (managed: ManagedChatSession, runtime: CodexRuntime): CodexCollaborationModePayload | null =>
+    buildCodexCollaborationMode(
+      managed.session,
+      runtime.collaborationModes,
+      managed.laneWorktreePath,
+      resolveSessionLinearDirective(managed.session.id),
+      spawnSelfReportOpts(managed.session),
+      buildSessionActivityGuidance(managed.session, true),
+    );
+
   /**
-   * The chat's permission mode on its running thread. Codex starts a goal's
-   * turns itself, so no `turn/start` carries the mode, and `thread/resume`
-   * ignores the policy sent with it once the thread is loaded: a chat that left
-   * Auto or Full access would run its goal on the old settings.
+   * The mode a `thread/resume` names. A thread that is not loaded takes all of
+   * it, and Codex may start a goal's turn right after, so the reviewer goes too:
+   * unnamed, the thread keeps the one it last ran with.
+   */
+  const codexResumePolicyArgs = async (
+    managed: ManagedChatSession,
+    runtime: CodexRuntime,
+    codexPolicy: CodexPolicy,
+  ): Promise<Record<string, string>> => ({
+    ...codexPolicyArgs(codexPolicy),
+    ...(codexPolicy?.approvalPolicy !== "auto-review" && codexServerSupportsThreadSettings(runtime.serverVersion)
+      ? await codexReviewerUnlessConfigured(managed, runtime)
+      : {}),
+  });
+
+  /**
+   * Puts the chat's permission mode on its thread. Codex starts a goal's turns
+   * and its own queued messages itself, so no `turn/start` carries the mode,
+   * and `thread/resume` changes nothing on a thread that is already loaded.
+   *
+   * Config mode sets the reviewer only: DAEX does not know the sandbox Codex
+   * picks from the person's config, so a thread that had Full access keeps it.
    */
   const applyCodexThreadPolicy = async (managed: ManagedChatSession, runtime: CodexRuntime): Promise<void> => {
     if (!codexServerSupportsThreadSettings(runtime.serverVersion)) return;
+    const person = await codexReviewerUnlessConfigured(managed, runtime);
+    await runtime.collaborationModesReady?.catch(() => {});
+    // No wait from here to the request: of two quick changes, the newer mode must be the last one sent.
     const { codexPolicy } = resolveCodexThreadParams(managed);
-    const reviewerArgs = await codexTurnReviewerArgs(managed, runtime, codexPolicy);
-    const settings = { ...codexTurnPolicyArgs(codexPolicy), ...reviewerArgs };
+    const reviewerArgs = codexPolicy?.approvalPolicy === "auto-review" ? { approvalsReviewer: "auto_review" } : person;
+    const collaborationMode = codexCollaborationModeOf(managed, runtime);
+    const settings = { ...codexTurnPolicyArgs(codexPolicy), ...reviewerArgs, ...(collaborationMode ? { collaborationMode } : {}) };
     if (!Object.keys(settings).length) return;
     await runtime.request(
       "thread/settings/update",
@@ -62045,6 +62070,48 @@ export function createAgentChatService(args: {
       { timeoutMs: CODEX_INLINE_COMMAND_TIMEOUT_MS },
     );
     if (reviewerArgs.approvalsReviewer) managed.codexThreadReviewer = reviewerArgs.approvalsReviewer;
+  };
+
+  /**
+   * `applyCodexThreadPolicy` after a resume or a mode change. DAEX's own next
+   * turn names its mode either way, so a refusal matters only for what Codex
+   * starts itself: a running goal pauses, and a Codex that takes neither stops.
+   */
+  const syncCodexThreadPolicy = async (managed: ManagedChatSession, runtime: CodexRuntime): Promise<void> => {
+    const threadId = managed.session.threadId;
+    if (!threadId) return;
+    try {
+      await applyCodexThreadPolicy(managed, runtime);
+    } catch (error) {
+      logger.warn("agent_chat.codex_thread_settings_update_failed", {
+        sessionId: managed.session.id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      // Not loaded on this server, so nothing runs: its resume names the mode.
+      if (error instanceof Error && error.message.includes("thread not found")) return;
+      const goal = managed.session.codexGoal;
+      if (goal?.status !== "active" && !runtime.queuedSteerRowsBySteerId.size) return;
+      if (goal?.status === "active") {
+        try {
+          const paused = await runtime.request<{ goal?: unknown }>(
+            "thread/goal/set",
+            codexGoalSetParams({ threadId, status: "paused" }, "automatic", runtime.serverVersion),
+            { timeoutMs: CODEX_INLINE_COMMAND_TIMEOUT_MS },
+          );
+          applyCodexGoalRpcResponse(managed, runtime, paused, { ...goal, status: "paused", tokenBudget: null }, "status");
+        } catch {
+          teardownRuntime(managed, "handle_close", { codexAppServerUnresponsive: true });
+        }
+      }
+      emitChatEvent(managed, {
+        type: "system_notice",
+        noticeKind: "warning",
+        severity: "warning",
+        message: goal?.status === "active"
+          ? "Codex did not take this chat's permission mode, so the goal is paused. Resume it to go on in this mode."
+          : "Codex did not take this chat's permission mode. A message that is already waiting can still run in the mode before.",
+      });
+    }
   };
 
   const startFreshCodexThread = async (
@@ -87411,7 +87478,7 @@ export function createAgentChatService(args: {
                 sessionActivityGuidance: buildCodexSessionActivityGuidance(managed),
               }),
               ...codexServiceTierArgs(managed.session),
-              ...codexPolicyArgs(codexPolicy),
+              ...(await codexResumePolicyArgs(managed, runtime, codexPolicy)),
               excludeTurns: true,
             }, resumeStop.signal).finally(() => {
               if (codexResumeStops.get(runtime) === resumeStop) codexResumeStops.delete(runtime);
@@ -87436,6 +87503,7 @@ export function createAgentChatService(args: {
             runtime.threadResumed = true;
             runtime.canAttachResumedTurnStart = true;
             persistChatState(managed);
+            await syncCodexThreadPolicy(managed, runtime);
             // Fetch skills after resume if not already fetched
             if (runtime.slashCommands.length === 0) {
               void refreshCodexSkills(managed, runtime);
@@ -94553,7 +94621,7 @@ export function createAgentChatService(args: {
             cwd: managed.laneWorktreePath,
             ...(await codexThreadConfigArgsFor(managed, managed.session.reasoningEffort)),
             ...codexServiceTierArgs(managed.session),
-            ...codexPolicyArgs(codexPolicy),
+            ...(await codexResumePolicyArgs(managed, runtime, codexPolicy)),
             excludeTurns: true,
           });
           applyCodexEffectiveThreadState(managed, resumeResponse, {
@@ -94576,6 +94644,7 @@ export function createAgentChatService(args: {
           runtime.canAttachResumedTurnStart = true;
           sessionService.setResumeCommand(sessionId, `chat:codex:${resumedThreadId}`);
           persistChatState(managed);
+          await syncCodexThreadPolicy(managed, runtime);
           // Fetch skills after resume if not already fetched
           if (runtime.slashCommands.length === 0) {
             void refreshCodexSkills(managed, runtime);
@@ -94911,7 +94980,7 @@ export function createAgentChatService(args: {
               sessionActivityGuidance: buildCodexSessionActivityGuidance(managed),
             }),
             ...codexServiceTierArgs(managed.session),
-            ...codexPolicyArgs(codexPolicy),
+            ...(await codexResumePolicyArgs(managed, runtime, codexPolicy)),
             excludeTurns: true,
           });
           const resumedThreadId = typeof resumeResponse.thread?.id === "string"
@@ -94923,6 +94992,7 @@ export function createAgentChatService(args: {
           runtime.canAttachResumedTurnStart = true;
           sessionService.setResumeCommand(sessionId, `chat:codex:${resumedThreadId}`);
           persistChatState(managed);
+          await syncCodexThreadPolicy(managed, runtime);
           emitReconnectedToOriginalThread(managed, recovery, resumedFromThreadId);
           return { ok: true, mode: args.mode, threadId: resumedThreadId };
         } catch (error) {
@@ -108528,6 +108598,7 @@ export function createAgentChatService(args: {
           chatConfig.opencodePermissionMode,
         );
       }
+      let codexModeChanged = false;
       if (
         managed.runtime?.kind === "codex"
         && (
@@ -108538,21 +108609,17 @@ export function createAgentChatService(args: {
       ) {
         managed.runtime.threadResumed = false;
         managed.runtime.canAttachResumedTurnStart = false;
-        // A running goal's next turn starts without DAEX: it takes the new mode here.
-        if (managed.session.threadId && managed.session.codexGoal?.status === "active") {
-          await applyCodexThreadPolicy(managed, managed.runtime).catch((error) => {
-            logger.warn("agent_chat.codex_thread_settings_update_failed", {
-              sessionId,
-              error: error instanceof Error ? error.message : String(error),
-            });
-          });
-        }
+        codexModeChanged = true;
       }
       if (managed.session.provider === "codex") {
         const nextCodexCollaborationMode = resolveCodexInstructionCollaborationMode(managed.session);
         if (nextCodexCollaborationMode !== prevCodexCollaborationMode) {
           managed.codexPendingCollaborationMode = nextCodexCollaborationMode;
+          codexModeChanged = true;
         }
+      }
+      if (codexModeChanged && managed.runtime?.kind === "codex") {
+        await syncCodexThreadPolicy(managed, managed.runtime);
       }
       if (managed.runtime?.kind === "codex") {
         autoApprovePendingCodexRuntimeApprovals(managed, managed.runtime);
@@ -113277,7 +113344,7 @@ export function createAgentChatService(args: {
             sessionActivityGuidance: buildCodexSessionActivityGuidance(managed),
           }),
           ...codexServiceTierArgs(managed.session),
-          ...codexPolicyArgs(codexPolicy),
+          ...(await codexResumePolicyArgs(managed, runtime, codexPolicy)),
           excludeTurns: true,
         }, { timeoutMs: CODEX_INLINE_COMMAND_TIMEOUT_MS });
         applyCodexEffectiveThreadState(managed, resumeResponse, {
@@ -113299,6 +113366,7 @@ export function createAgentChatService(args: {
         runtime.threadResumed = true;
         runtime.canAttachResumedTurnStart = true;
         persistChatState(managed);
+        await syncCodexThreadPolicy(managed, runtime);
         return threadId;
       } catch (error) {
         logger.warn("agent_chat.codex_control_thread_resume_failed", {

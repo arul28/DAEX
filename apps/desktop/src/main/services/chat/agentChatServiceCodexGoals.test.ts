@@ -1156,11 +1156,7 @@ describe("createAgentChatService", () => {
     });
 
     // Codex runs a goal's turns itself, on the thread's own settings.
-    it.each([
-      ["/goal resume", (service, sessionId) => service.sendMessage({ sessionId, text: "/goal resume" }, { awaitDispatch: true })],
-      ["the goal control", (service, sessionId) => service.setCodexGoal({ sessionId, objective: "Ship it" })],
-      ["a goal that keeps running", async () => undefined],
-    ] as Array<[string, (service: ReturnType<typeof createService>["service"], sessionId: string) => Promise<unknown>]>)("a chat that leaves Auto takes its goal along: %s", async (_label, act) => {
+    const openAutoChatWithGoal = async () => {
       vi.mocked(mapPermissionToCodex).mockImplementation((mode) => ({
         approvalPolicy: mode === "auto" ? "auto-review" : "on-request",
         sandbox: "workspace-write",
@@ -1172,6 +1168,15 @@ describe("createAgentChatService", () => {
       const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.5", permissionMode: "auto" });
       await service.setCodexGoal({ sessionId, objective: "Ship it" });
       mockState.codexRequestPayloads = [];
+      return { service, sessionId };
+    };
+
+    it.each([
+      ["/goal resume", (service, sessionId) => service.sendMessage({ sessionId, text: "/goal resume" }, { awaitDispatch: true })],
+      ["the goal control", (service, sessionId) => service.setCodexGoal({ sessionId, objective: "Ship it" })],
+      ["a goal that keeps running", async () => undefined],
+    ] as Array<[string, (service: ReturnType<typeof createService>["service"], sessionId: string) => Promise<unknown>]>)("a chat that leaves Auto takes its goal along: %s", async (_label, act) => {
+      const { service, sessionId } = await openAutoChatWithGoal();
 
       await service.updateSession({ sessionId, permissionMode: "default" });
       await act(service, sessionId);
@@ -1181,6 +1186,38 @@ describe("createAgentChatService", () => {
         method: "thread/settings/update",
         params: { threadId: "thread-1", approvalPolicy: "on-request", sandboxPolicy: { type: "workspaceWrite" }, approvalsReviewer: "user" },
       });
+    });
+
+    it("puts the chat's mode on the thread at a cold resume, and at a change with no goal", async () => {
+      const { service, sessionId } = await openAutoChatWithGoal();
+      await service.updateSession({ sessionId, permissionMode: "default" });
+      mockState.codexRequestPayloads = [];
+      const { service: reopened } = createService();
+
+      await reopened.clearCodexGoal({ sessionId });
+      // Codex runs a message in its own queue without a `turn/start` from DAEX.
+      await reopened.updateSession({ sessionId, permissionMode: "auto" });
+
+      expect(mockState.codexRequestPayloads.filter(({ method }) => method === "thread/resume" || method === "thread/settings/update"))
+        .toMatchObject([
+          { method: "thread/resume", params: { approvalPolicy: "on-request", approvalsReviewer: "user" } },
+          { method: "thread/settings/update", params: { approvalPolicy: "on-request", approvalsReviewer: "user" } },
+          { method: "thread/settings/update", params: { approvalPolicy: "on-request", approvalsReviewer: "auto_review" } },
+        ]);
+    });
+
+    it("pauses a running goal when Codex refuses the chat's new mode", async () => {
+      const { service, sessionId } = await openAutoChatWithGoal();
+      mockState.delayedCodexMethods.add("thread/settings/update");
+
+      const update = service.updateSession({ sessionId, permissionMode: "default" });
+      const settings = () => mockState.codexRequestPayloads.find((payload) => payload.method === "thread/settings/update");
+      await vi.waitFor(() => expect(settings()).toBeDefined());
+      mockState.emitCodexPayload({ jsonrpc: "2.0", id: settings()!.id, error: { code: -32600, message: "refused" } });
+      await update;
+
+      expect(mockState.codexRequestPayloads.filter((payload) => payload.method === "thread/goal/set"))
+        .toMatchObject([{ params: { status: "paused" } }]);
     });
   });
 });
