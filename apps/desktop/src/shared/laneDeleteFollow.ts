@@ -67,9 +67,11 @@ function terminalError(progress: LaneDeleteProgress): Error {
  */
 export async function deleteLaneAndFollow(deps: LaneDeleteFollowDeps): Promise<DeleteLaneResult> {
   const now = deps.now ?? Date.now;
-  const done = (result?: Partial<Pick<DeleteLaneResult, "leftoverWorktree" | "savedWork">> | null): DeleteLaneResult => ({
+  const done = (result?: Partial<Pick<DeleteLaneResult, "leftoverWorktree" | "savedWork" | "warnings" | "keptChats">> | null): DeleteLaneResult => ({
     leftoverWorktree: result?.leftoverWorktree ?? null,
     savedWork: result?.savedWork ?? null,
+    ...(result?.warnings ? { warnings: result.warnings } : {}),
+    ...(result?.keptChats ? { keptChats: result.keptChats } : {}),
   });
 
   /** "follow" when the delete runs there; a result when it is over. */

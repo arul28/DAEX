@@ -670,6 +670,12 @@ export type DeleteLaneArgs = {
   remoteName?: string;
   force?: boolean;
   /**
+   * Its chats go on in the main checkout, each as a copy, once the lane is gone.
+   * One that can't is in Recently deleted, as without this. An older DAEX
+   * ignores it (`LaneDeleteRisk.canKeepChats`).
+   */
+  keepChats?: boolean;
+  /**
    * Answer once the delete's checks passed (`accepted`), not when it is done;
    * the delete then finishes on its machine even if the caller is gone. A lane
    * already deleted answers `alreadyDeleted`, and a lane being deleted answers
@@ -678,6 +684,10 @@ export type DeleteLaneArgs = {
    */
   background?: boolean;
 };
+
+/** The branch on GitHub of a lane whose computer is gone: any copy of the project can delete it. */
+export type DeleteGithubBranchArgs = { branchRef: string };
+export type DeleteGithubBranchResult = { deleted: boolean };
 
 /**
  * An external checkout Git no longer recognizes. The lane row is gone; the
@@ -698,6 +708,10 @@ export type DeleteLaneResult = {
   accepted?: boolean;
   /** A `background` delete of a lane that was already gone. */
   alreadyDeleted?: boolean;
+  /** The lane is gone, and this of it stayed: the step that failed, and why. Absent from an older DAEX. */
+  warnings?: Array<{ step: LaneDeleteStepName; message: string }>;
+  /** With `keepChats`: the chats that go on in the main checkout, and how many stayed in Recently deleted. */
+  keptChats?: RestoredLaneChats;
 };
 
 /**
@@ -827,6 +841,9 @@ export type LaneDeleteProgress = {
   leftoverWorktree?: LaneDeleteLeftoverWorktree | null;
   /** Work the delete kept (uncommitted files, unpushed commits); see DeletedLaneSnapshot. */
   savedWork?: DeletedLaneSnapshot | null;
+  /** What of the lane stayed, and the chats that go on; see DeleteLaneResult. Set with the end of the delete. */
+  warnings?: DeleteLaneResult["warnings"];
+  keptChats?: RestoredLaneChats;
   /** Why a failed or stopped delete ended; set with that terminal status. */
   errorMessage?: string;
 };
@@ -950,6 +967,8 @@ export type LaneDeleteRisk = {
   activePtyCount: number;
   activeWatcherCount: number;
   envInitialized: boolean;
+  /** This DAEX knows `DeleteLaneArgs.keepChats`. */
+  canKeepChats?: boolean;
 };
 
 export type PushMode = "none" | "review_then_push";

@@ -3254,7 +3254,7 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
                                                     env init before returning, a plain unarchive returns immediately
                                                     and restarts Docker in the background (watch lane env init events).
                                                     Run "daex lanes action initEnv --arg laneId=<lane>" for the full sequence
-    $ daex lanes delete <lane> [--dry-run] [--delete-branch] [--delete-remote-branch] [--force]
+    $ daex lanes delete <lane> [--dry-run] [--delete-branch] [--delete-remote-branch] [--keep-chats] [--force]
                                                     Delete a lane and clean up its worktree (optionally also delete its local
                                                     and/or remote branch). Uncommitted files and commits no other branch or
                                                     remote holds are kept for ${DELETED_LANE_KEEP_DAYS} days
@@ -10481,9 +10481,10 @@ function buildLanePlan(args: string[]): CliPlan {
     const force = readFlag(args, ["--force"]);
     const deleteBranch = readFlag(args, ["--delete-branch"]);
     const deleteRemoteBranch = readFlag(args, ["--delete-remote-branch"]);
+    const keepChats = readFlag(args, ["--keep-chats"]);
     if (isRemoteWorkLaneId(laneId)) {
       // A chat's code on another machine: no lane row, no branch of its own, and nothing to preview.
-      if (dryRun || deleteBranch || deleteRemoteBranch) {
+      if (dryRun || deleteBranch || deleteRemoteBranch || keepChats) {
         throw new CliUsageError(`${laneId} is a chat's code on another machine, not a lane: only --force and --machine go with it.`);
       }
       return remoteWorkCopyDeletePlan(laneId, force);
@@ -10493,6 +10494,7 @@ function buildLanePlan(args: string[]): CliPlan {
       force,
       deleteBranch,
       deleteRemoteBranch,
+      ...(keepChats ? { keepChats } : {}),
     });
     if (dryRun) {
       return { kind: "static", value: { ok: true, dryRun: true, action: "lane.delete", input }, formatter: "action-result" };

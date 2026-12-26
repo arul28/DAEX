@@ -134,6 +134,8 @@ import type {
   ArchiveAndReclaimLaneArgs,
   ArchiveAndReclaimLaneResult,
   CreateLaneArgs,
+  DeleteGithubBranchArgs,
+  DeleteGithubBranchResult,
   DeleteLaneArgs,
   DeleteLaneResult,
   DeletedLaneSnapshot,
@@ -6185,6 +6187,34 @@ export function createLaneService({
     broadcastLifecycleEvent,
   });
 
+  /** False when the remote doesn't have the branch. */
+  const deleteBranchOnRemote = async (remote: string, branch: string, expectedSha?: string): Promise<boolean> => {
+    const remoteCheck = await runGit(["remote", "get-url", remote], { cwd: projectRoot, timeoutMs: 8_000 });
+    if (remoteCheck.exitCode !== 0) {
+      throw new AdeExpectedError(`Remote '${remote}' is not configured for this repository`, "user");
+    }
+    const found = await runGitWithGithubAuthFallback(["ls-remote", "--heads", remote, `refs/heads/${branch}`], { cwd: projectRoot, timeoutMs: 30_000 });
+    if (found.exitCode !== 0) {
+      throw new Error((found.stderr || found.stdout).trim() || `Unable to check ${remote}/${branch}`);
+    }
+    if (found.stdout.trim().length === 0) return false;
+    const lease = expectedSha ? [`--force-with-lease=refs/heads/${branch}:${expectedSha}`] : [];
+    await runGitWithGithubAuthFallbackOrThrow(["push", ...lease, remote, "--delete", branch], { cwd: projectRoot, timeoutMs: 45_000 });
+    return true;
+  };
+
+  /** The delete put the lane's chats in Recently deleted; they go on in the main checkout. The lane is gone either way. */
+  const keepChatsOfDeletedLane = async (laneId: string): Promise<RestoredLaneChats | null> => {
+    const toLaneId = laneServiceApi.getPrimaryLane()?.laneId;
+    if (!toLaneId || !onDeletedLaneRestored) return null;
+    try {
+      return await onDeletedLaneRestored({ fromLaneId: laneId, toLaneId });
+    } catch (error) {
+      logger.warn("lane.delete.keep_chats_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
+      return null;
+    }
+  };
+
   /**
    * The lane delete itself. `onAccepted` runs once its checks passed and it
    * starts to stop and remove things: a `background` caller answers there.
@@ -7003,26 +7033,9 @@ export function createLaneService({
        * remote still has that commit: a background retry must never delete a
        * branch someone pushed again since.
        */
-      const deleteRemoteBranchOnce = async (expectedSha?: string): Promise<{ detail: string }> => {
-        const remoteCheck = await runGit(["remote", "get-url", remote], { cwd: projectRoot, timeoutMs: 8_000 });
-        if (remoteCheck.exitCode !== 0) {
-          throw new AdeExpectedError(`Remote '${remote}' is not configured for this repository`, "user");
-        }
-        const remoteRefCheck = await runGitWithGithubAuthFallback(["ls-remote", "--heads", remote, `refs/heads/${remoteBranchName}`], {
-          cwd: projectRoot,
-          timeoutMs: 30_000,
-        });
-        if (remoteRefCheck.exitCode !== 0) {
-          const detail = (remoteRefCheck.stderr || remoteRefCheck.stdout).trim();
-          throw new Error(detail || `Unable to check ${remote}/${remoteBranchName}`);
-        }
-        if (remoteRefCheck.stdout.trim().length === 0) {
-          return { detail: `${remote}/${remoteBranchName} not found` };
-        }
-        const lease = expectedSha ? [`--force-with-lease=refs/heads/${remoteBranchName}:${expectedSha}`] : [];
-        await runGitWithGithubAuthFallbackOrThrow(["push", ...lease, remote, "--delete", remoteBranchName], { cwd: projectRoot, timeoutMs: 45_000 });
-        return { detail: `${remote}/${remoteBranchName}` };
-      };
+      const deleteRemoteBranchOnce = async (expectedSha?: string): Promise<{ detail: string }> => ({
+        detail: `${remote}/${remoteBranchName}${await deleteBranchOnRemote(remote, remoteBranchName, expectedSha) ? "" : " not found"}`,
+      });
       const runRemoteBranchStep = (): Promise<void> => runStep("git_remote_branch_delete", async () => {
         await ensureWorkSaved();
         if (!remoteBranchAfterLocal) return deleteRemoteBranchOnce();
@@ -7147,6 +7160,10 @@ export function createLaneService({
           laneName: stored.laneName,
         };
       }
+      // Before the end is announced: a caller on another computer reads the answer from the progress.
+      const keptChats = args.keepChats === true ? await keepChatsOfDeletedLane(laneId) : null;
+      if (keptChats) progress.keptChats = keptChats;
+      if (nonFatalFailures.length) progress.warnings = nonFatalFailures;
       finalize(nonFatalFailures.length > 0 ? "completed_with_warnings" : "completed");
       broadcastLifecycleEvent({
         type: "lane-deleted",
@@ -7178,7 +7195,7 @@ export function createLaneService({
           durationMs: totalMs
         });
       }
-      return { leftoverWorktree: progress.leftoverWorktree ?? null, savedWork: progress.savedWork ?? null };
+      return { leftoverWorktree: progress.leftoverWorktree ?? null, savedWork: progress.savedWork ?? null, ...(nonFatalFailures.length ? { warnings: nonFatalFailures } : {}), ...(keptChats ? { keptChats } : {}) };
     } catch (error) {
       progress.leftoverWorktree = null;
       if (error instanceof LaneKeptError && deletedBranch) {
@@ -10154,6 +10171,21 @@ export function createLaneService({
       };
     },
 
+    /** Not the branch that the project starts from, nor one a lane here is on. */
+    async deleteGithubBranch(args: DeleteGithubBranchArgs): Promise<DeleteGithubBranchResult> {
+      const branch = typeof args?.branchRef === "string" ? branchNameForDelete(args.branchRef, "origin") : "";
+      if (!branch || (await runGit(["check-ref-format", "--branch", branch], { cwd: projectRoot, timeoutMs: 8_000 })).exitCode !== 0) {
+        throw new AdeExpectedError("branchRef is not a branch name.", "user");
+      }
+      const head = await runGit(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], { cwd: projectRoot, timeoutMs: 8_000 });
+      const inUse = db.all<{ branch_ref: string | null }>("select branch_ref from lanes where project_id = ? and branch_ref is not null", [projectId]);
+      const kept = [defaultBaseRef, head.stdout.trim(), ...inUse.map((lane) => lane.branch_ref ?? "")];
+      if (kept.some((ref) => ref && branchNameForDelete(ref, "origin") === branch)) {
+        throw new AdeExpectedError(`${branch} is in use, so it stays on GitHub.`, "user");
+      }
+      return { deleted: await deleteBranchOnRemote("origin", branch) };
+    },
+
     /** Stops the git checkout of a create, import or branch switch started with this operation id. */
     cancelGitWrite(args: CancelLaneGitWriteArgs): CancelLaneGitWriteResult {
       const operationId = typeof args?.operationId === "string" ? args.operationId.trim() : "";
@@ -10265,7 +10297,8 @@ export function createLaneService({
         activeChatCount,
         activePtyCount,
         activeWatcherCount,
-        envInitialized: false
+        envInitialized: false,
+        canKeepChats: true,
       };
     },
 

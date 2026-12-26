@@ -3554,6 +3554,7 @@ export type SyncRemoteCommandAction =
   | "lanes.deleteIfUnused"
   | "lanes.listDeleted"
   | "lanes.restoreDeleted"
+  | "lanes.deleteGithubBranch"
   | "lanes.removeDeleted"
   | "lanes.cancelDelete"
   | "lanes.cancelGitWrite"

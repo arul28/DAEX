@@ -374,6 +374,7 @@ import type {
   RestoreLaneResult,
   ResolveLaneBranchDriftArgs,
   ResolveLaneBranchDriftResult,
+  DeleteGithubBranchArgs,
   DeleteLaneArgs,
   RestoreDeletedLaneArgs,
   DockLayout,
@@ -8597,6 +8598,9 @@ export function registerIpc({
 
   handle(IPC.lanesRestoreDeleted, async (_event, arg: RestoreDeletedLaneArgs) =>
     ensureLaneContext().laneService.restoreDeletedLane(arg));
+
+  handle(IPC.lanesDeleteGithubBranch, async (_event, arg: DeleteGithubBranchArgs) =>
+    ensureLaneContext().laneService.deleteGithubBranch(arg));
 
   handle(IPC.lanesRemoveDeleted, async (_event, arg: { id: string }) =>
     ensureLaneContext().laneService.removeDeletedLane(arg));

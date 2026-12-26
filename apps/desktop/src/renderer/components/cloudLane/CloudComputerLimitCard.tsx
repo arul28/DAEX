@@ -22,11 +22,15 @@ import { CloudMark } from "../remoteTargets/cloudBrand";
 import { refreshCloudMachines, useCloudMachines } from "../remoteTargets/useCloudMachines";
 import { Dialog, openDialog, type DialogAction } from "../ui/dialog";
 import { checkoutCloudPlanUp } from "../settings/cloudDashboard/cloudPlanMoveUp";
-import { KeepChatsCheckbox, deleteCloudLaneWithCheck, freeCloudLaneWithConfirm } from "./deleteCloudLane";
-import { BORROWED_COMPUTER_GOES, borrowedLead } from "./borrowedLead";
+import { deleteCloudLaneWithCheck, freeCloudLaneWithConfirm } from "./deleteCloudLane";
+import { rootAppStoreApi } from "../../state/appStore";
+import { LaneDeleteForm, laneDeleteLabel } from "../lanes/laneDelete/LaneDeleteForm";
+import { useLaneDelete } from "../lanes/laneDelete/laneDeletePlan";
+import { runLaneDeletes } from "../lanes/laneDelete/laneDeleteRun";
+import { cloudLaneDeleteTarget } from "../lanes/laneDelete/laneDeleteTargets";
+import { BORROWED_COMPUTER_GOES,  } from "./borrowedLead";
 import { borrowedComputerName } from "../../../shared/cloudRunnerDeleteWords";
 import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
-import { borrowedRunnersWarningForCloudInstances, useBorrowedWarning } from "./cloudRunnerDeleteNotice";
 import { useCloudLanesWithoutComputer } from "./cloudLaneStores";
 import { CONTINUE_ON_OWN_COMPUTER_LABEL, openContinueOnOwnComputer } from "../laneMove/ContinueOnOwnComputer";
 import { cloudLaneChangesAvailable } from "./cloudLaneActions";
@@ -43,7 +47,7 @@ import { BRAND } from "../../../shared/brand";
  *    `POST /cloud/instances/:id/free`). The lane and its chats stay; it gets a
  *    new computer the next time a message is sent there. A computer with no
  *    lane can only be deleted.
- * 2. Delete lane and computer (the ordinary cloud lane delete, which checks its work first).
+ * 2. Delete a lane, with the choices every lane's delete has (`LaneDeleteForm`).
  * 3. Move to the next plan (the ordinary checkout). On a paid plan the move
  *    charges the difference now: the step says so, and its button is the one ask.
  * 4. Continue on my own computer, only for a lane the account keeps without a
@@ -149,11 +153,10 @@ function CloudComputerLimitCard({ given, laneId, onClose }: { given: CloudComput
   const [way, setWay] = useState<Way | null>(null);
   const [freeId, setFreeId] = useState<string | null>(null);
   const [deleteId, setDeleteId] = useState<string | null>(null);
-  const [keepChats, setKeepChats] = useState(false);
   const canChange = cloudLaneChangesAvailable();
   // Only Stripe-backed paid plans switch in place with proration; gifted paid plans open fresh Checkout.
   const onPaidPlan = account ? cloudHasStripeSubscription(account) : (detail?.planId ?? "free") !== "free";
-  const { runners } = useAdeCloudLaneComputers();
+  const { runners, computers } = useAdeCloudLaneComputers();
   const lanes = (detail?.lanes ?? []).map((lane): LimitLane => {
     const runner = lane.hasLane === false ? runners.find((entry) => entry.instanceId === lane.instanceId) : undefined;
     return runner ? { ...lane, laneName: borrowedComputerName(runner.name, runner.os), borrowed: true } : { ...lane, borrowed: false };
@@ -166,9 +169,14 @@ function CloudComputerLimitCard({ given, laneId, onClose }: { given: CloudComput
   // The first computer each step offers: the one used least lately.
   const freeLane = lanes.find((lane) => lane.instanceId === (freeId ?? withLane[0]?.instanceId)) ?? null;
   const deleteLane = lanes.find((lane) => lane.instanceId === (deleteId ?? lanes[0]?.instanceId)) ?? null;
-  const deleteRunnerWarning = useBorrowedWarning([], () => borrowedRunnersWarningForCloudInstances([deleteLane?.instanceId]));
-  // A borrowed computer has no chats to keep, whatever another one's box said.
-  const keepLaneChats = keepChats && deleteLane?.borrowed !== true;
+  const deleteTargetId = way === "delete" && deleteLane && !deleteLane.borrowed ? deleteLane.instanceId : null;
+  const deleteTargets = useMemo(
+    () => (deleteTargetId && deleteLane ? [cloudLaneDeleteTarget(deleteLane)] : []),
+    // The card's rows are rebuilt on each read of the account; the lane is the same one.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [deleteTargetId, computers],
+  );
+  const deletePlan = useLaneDelete({ targets: deleteTargets, active: true });
 
   const run = (work: () => Promise<unknown>) => {
     onClose();
@@ -202,29 +210,25 @@ function CloudComputerLimitCard({ given, laneId, onClose }: { given: CloudComput
       <>
         <p className="adecl-limit-step-q">Which lane?</p>
         <LanePicker lanes={lanes} chosen={deleteLane?.instanceId ?? null} onChoose={setDeleteId} freeOnly={false} now={now} label="Lane to delete" />
-        {deleteLane ? (
-          <>
-            <p className="adecl-limit-what">
-              {deleteLane.borrowed ? BORROWED_COMPUTER_GOES : borrowedLead(
-                keepLaneChats ? null : deleteRunnerWarning,
-                deleteLane.hasLane === false
-                  ? `This computer has no lane. ${keepLaneChats ? "It is deleted; any chats on it stay in Work." : "It is deleted with any chats on it."}`
-                  : keepLaneChats
-                    ? `The lane and its computer are deleted; its chats stay in Work. ${BRAND.NAME} asks first if any work isn't on GitHub.`
-                    : `The lane, its computer and its chats are deleted. ${BRAND.NAME} asks first if any work isn't on GitHub.`,
-              )}
-            </p>
-            {deleteLane.borrowed ? null : <KeepChatsCheckbox checked={keepChats} borrowed={deleteRunnerWarning !== null} onChange={setKeepChats} />}
-          </>
-        ) : null}
+        {deleteLane?.borrowed ? <p className="adecl-limit-what">{BORROWED_COMPUTER_GOES}</p> : null}
+        {deletePlan.rows.length ? <LaneDeleteForm plan={deletePlan} disabled={!canChange} onLeave={onClose} /> : null}
       </>
     );
     if (deleteLane) {
-      confirm = {
-        label: deleteLane.hasLane === false ? "Delete this computer" : "Delete lane and computer",
+      confirm = deleteLane.borrowed ? {
+        label: "Delete computer",
         variant: "solid",
         disabled: !canChange,
-        onClick: () => run(() => deleteCloudLaneWithCheck({ instanceId: deleteLane.instanceId, laneName: deleteLane.laneName, askFirst: false, keepChats: keepLaneChats })),
+        onClick: () => run(() => deleteCloudLaneWithCheck({ instanceId: deleteLane.instanceId, laneName: deleteLane.laneName, askFirst: false })),
+      } : {
+        label: laneDeleteLabel(deletePlan),
+        variant: "solid",
+        disabled: !canChange || deletePlan.blocked != null,
+        title: deletePlan.blocked ?? undefined,
+        onClick: () => {
+          const picks = deletePlan.picks();
+          run(() => runLaneDeletes(rootAppStoreApi, picks));
+        },
       };
     }
   } else if (way === "move" && next) {
@@ -272,7 +276,7 @@ function CloudComputerLimitCard({ given, laneId, onClose }: { given: CloudComput
         <>
           <div className="adecl-limit-ways" data-count={2 + (next ? 1 : 0) + (keptLane ? 1 : 0)}>
             <WayButton way="free" picked={way} onPick={setWay} icon={<Recycle size={14} />} title="Free up a computer" line="The lane and its chats stay" />
-            <WayButton way="delete" picked={way} onPick={setWay} icon={<Trash size={14} />} title="Delete lane and computer" line="Its chats go too, unless you keep them" />
+            <WayButton way="delete" picked={way} onPick={setWay} icon={<Trash size={14} />} title="Delete a lane" line="Its computer takes the new lane" />
             {next ? (
               <WayButton
                 way="move"

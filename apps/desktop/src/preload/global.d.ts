@@ -361,6 +361,8 @@ import type {
   ResolveLaneBranchDriftResult,
   ArchiveAndReclaimLaneArgs,
   ArchiveAndReclaimLaneResult,
+  DeleteGithubBranchArgs,
+  DeleteGithubBranchResult,
   DeleteLaneArgs,
   DevToolsCheckResult,
   DiffChanges,
@@ -2883,7 +2885,7 @@ declare global {
           pin: OpenProjectBinding,
         ) => Promise<ArchiveAndReclaimLaneResult>;
         unarchive: (args: ArchiveLaneArgs, pin: OpenProjectBinding) => Promise<RestoreLaneResult>;
-        delete: (args: DeleteLaneArgs, pin: OpenProjectBinding) => Promise<void>;
+        delete: (args: DeleteLaneArgs, pin: OpenProjectBinding) => Promise<DeleteLaneResult>;
         revealWorktree: (args: { laneId: string }, pin: OpenProjectBinding) => Promise<void>;
         /** `rootPath` names a project on this machine; `pin` a project on another one. */
         revealLeftoverWorktree: (
@@ -2908,6 +2910,8 @@ declare global {
         listDeleted: (pin: OpenProjectBinding) => Promise<DeletedLaneSnapshot[]>;
         /** Brings a deleted lane back as a new lane, with its uncommitted files. */
         restoreDeleted: (args: RestoreDeletedLaneArgs, pin: OpenProjectBinding) => Promise<RestoreDeletedLaneResult>;
+        /** A deleted cloud lane's branch on GitHub, by any copy of the project. An older DAEX refuses it. */
+        deleteGithubBranch: (args: DeleteGithubBranchArgs, pin: OpenProjectBinding) => Promise<DeleteGithubBranchResult>;
         /** Drops a deleted lane's saved work for good. */
         removeDeleted: (args: RemoveDeletedLaneArgs, pin: OpenProjectBinding) => Promise<{ removed: boolean }>;
         /** "Push this branch?" before an ADE Cloud launch: is the start branch on GitHub? Runs on the pin's machine. */

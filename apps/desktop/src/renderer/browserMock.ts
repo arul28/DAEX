@@ -11469,6 +11469,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           { id: "1794000000000-lane-docs", laneId: "lane-docs", laneName: "docs refresh", branchName: "ade/docs-refresh-91aa", commit: "c0ffee2", baseCommit: "decade2", uncommitted: true, kind: "freed" as const, deletedAt: iso(9), expiresAt: iso(-21) },
         ];
       },
+      deleteGithubBranch: resolvedArg({ deleted: true }),
       // A restore brings the lane back with the chats that went with it.
       restoreDeleted: async (args: { id?: string } = {}) => {
         const laneId = String(args?.id ?? "").replace(/^\d+-/, "");
