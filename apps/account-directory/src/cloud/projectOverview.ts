@@ -287,6 +287,7 @@ export async function handleProjectOverview(url: URL, env: CloudEnv, userId: str
     chats: chats.chats,
     nextChatCursor: chats.nextCursor,
     sessions: visibleSessions,
+    nextSessionCursor: sessions.nextCursor,
     git: visibleGit.map(countsOf),
     deletingSoon,
   };
