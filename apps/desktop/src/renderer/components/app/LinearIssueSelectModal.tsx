@@ -81,6 +81,7 @@ export function LinearIssueSelectModal({
           singleSelect
           refreshKey={refreshKey}
           onOpenLinearSettings={openLinearSettings}
+          onLeave={close}
           onQuickViewChange={setQuickView}
           onLoadingChange={setBrowserLoading}
           onIssueAction={(issue) => {

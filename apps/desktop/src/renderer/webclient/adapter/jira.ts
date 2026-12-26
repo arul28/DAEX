@@ -35,24 +35,20 @@ const DISCONNECTED_JIRA_STATUS: JiraConnectionStatus = {
 /** Jira calls use the selected host's machine credential through sync commands. */
 export function createJiraNamespace(infra: AdapterInfra): AdeNamespace<"jira"> {
   const { commands } = infra;
-  // A read carries a fallback; a mutation has none — its fallback could never
-  // be resolved — so the two shapes stay disjoint at the wrapper too.
-  const mutation = { idempotent: false } as const;
 
-  async function call<T>(action: string, args: Record<string, unknown>, pin: RuntimePinArg, idempotent: boolean): Promise<T> {
+  async function read<T>(action: string, args: object, pin: RuntimePinArg): Promise<T> {
     assertWebRuntimePinRoutable(`jira.${action}`, pin, infra);
     const fallback = () => {
       throw new Error(`Jira action '${action}' is unavailable on the connected ${BRAND.NAME} host.`);
     };
-    return idempotent
-      ? await commands.call<T>(`jira.${action}`, args, { fallback })
-      : await commands.call<T>(`jira.${action}`, args, mutation);
+    return await commands.call<T>(`jira.${action}`, { ...args }, { fallback });
   }
 
-  async function changeConnection(action: "connect" | "disconnect", change: string, args: Record<string, unknown>, pin: RuntimePinArg): Promise<JiraConnectionStatus> {
+  /** `name` starts the sentence of a refusal: "Connecting Jira". */
+  async function change<T>(action: string, name: string, args: object, pin: RuntimePinArg): Promise<T> {
     assertWebRuntimePinRoutable(`jira.${action}`, pin, infra);
-    assertComputerTakesChange(commands, `jira.${action}`, pin, change);
-    return await commands.call<JiraConnectionStatus>(`jira.${action}`, args, mutation);
+    assertComputerTakesChange(commands, `jira.${action}`, pin, name);
+    return await commands.call<T>(`jira.${action}`, { ...args }, { idempotent: false });
   }
 
   return {
@@ -73,22 +69,22 @@ export function createJiraNamespace(infra: AdapterInfra): AdeNamespace<"jira"> {
         requireProject: false,
       });
     },
-    connect: (args: JiraConnectArgs, pin?: RuntimePinArg) => changeConnection("connect", "Connecting Jira", { ...args }, pin),
-    disconnect: (pin?: RuntimePinArg) => changeConnection("disconnect", "Disconnecting Jira", {}, pin),
-    listProjects: (args: { query?: string } = {}, pin?: RuntimePinArg) => call<JiraProject[]>("listProjects", args, pin, true),
-    listIssues: (args: JiraListIssuesArgs = {}, pin?: RuntimePinArg) => call<JiraIssuePage>("listIssues", args as unknown as Record<string, unknown>, pin, true),
-    getIssue: (args: { key: string }, pin?: RuntimePinArg) => call<JiraIssueDetail>("getIssue", args, pin, true),
+    connect: (args: JiraConnectArgs, pin?: RuntimePinArg) => change<JiraConnectionStatus>("connect", "Connecting Jira", args, pin),
+    disconnect: (pin?: RuntimePinArg) => change<JiraConnectionStatus>("disconnect", "Disconnecting Jira", {}, pin),
+    listProjects: (args: { query?: string } = {}, pin?: RuntimePinArg) => read<JiraProject[]>("listProjects", args, pin),
+    listIssues: (args: JiraListIssuesArgs = {}, pin?: RuntimePinArg) => read<JiraIssuePage>("listIssues", args, pin),
+    getIssue: (args: { key: string }, pin?: RuntimePinArg) => read<JiraIssueDetail>("getIssue", args, pin),
     listComments: (args: { key: string; cursor: string | null }, pin?: RuntimePinArg) =>
-      call<{ comments: JiraComment[]; nextCursor: string | null }>("listComments", args, pin, true),
-    addComment: (args: { key: string; body: string }, pin?: RuntimePinArg) => call<JiraComment>("addComment", args, pin, false),
-    updateIssue: (args: JiraUpdateIssueArgs, pin?: RuntimePinArg) => call<void>("updateIssue", args as unknown as Record<string, unknown>, pin, false),
-    listTransitions: (args: { key: string }, pin?: RuntimePinArg) => call<JiraTransition[]>("listTransitions", args, pin, true),
-    transitionIssue: (args: { key: string; transitionId: string }, pin?: RuntimePinArg) => call<void>("transitionIssue", args, pin, false),
+      read<{ comments: JiraComment[]; nextCursor: string | null }>("listComments", args, pin),
+    addComment: (args: { key: string; body: string }, pin?: RuntimePinArg) => change<JiraComment>("addComment", "Commenting on a Jira issue", args, pin),
+    updateIssue: (args: JiraUpdateIssueArgs, pin?: RuntimePinArg) => change<void>("updateIssue", "Changing a Jira issue", args, pin),
+    listTransitions: (args: { key: string }, pin?: RuntimePinArg) => read<JiraTransition[]>("listTransitions", args, pin),
+    transitionIssue: (args: { key: string; transitionId: string }, pin?: RuntimePinArg) => change<void>("transitionIssue", "Changing a Jira issue", args, pin),
     listAssignableUsers: (args: { projectKey?: string; key?: string; query?: string } = {}, pin?: RuntimePinArg) =>
-      call<JiraUser[]>("listAssignableUsers", args, pin, true),
-    listLabels: (args: { query?: string } = {}, pin?: RuntimePinArg) => call<string[]>("listLabels", args, pin, true),
-    getCreateMeta: (args: { projectKey: string }, pin?: RuntimePinArg) => call<JiraCreateMeta>("getCreateMeta", args, pin, true),
+      read<JiraUser[]>("listAssignableUsers", args, pin),
+    listLabels: (args: { query?: string } = {}, pin?: RuntimePinArg) => read<string[]>("listLabels", args, pin),
+    getCreateMeta: (args: { projectKey: string }, pin?: RuntimePinArg) => read<JiraCreateMeta>("getCreateMeta", args, pin),
     createIssue: (args: JiraCreateIssueArgs, pin?: RuntimePinArg) =>
-      call<JiraCreateIssueResult>("createIssue", args as unknown as Record<string, unknown>, pin, false),
+      change<JiraCreateIssueResult>("createIssue", "Creating a Jira issue", args, pin),
   };
 }

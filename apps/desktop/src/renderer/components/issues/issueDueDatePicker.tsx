@@ -26,11 +26,13 @@ function dateFromIso(value: string | null): Date | null {
 export function IssueDueDatePicker({
   value,
   disabled = false,
+  disabledReason,
   ariaLabel = "Due date",
   onPick,
 }: {
   value: string | null;
   disabled?: boolean;
+  disabledReason?: string | null;
   ariaLabel?: string;
   onPick: (value: string | null) => void;
 }) {
@@ -59,6 +61,7 @@ export function IssueDueDatePicker({
         aria-haspopup="dialog"
         aria-expanded={open}
         disabled={disabled}
+        title={disabled ? disabledReason ?? undefined : undefined}
         onClick={() => {
           const date = dateFromIso(value) ?? new Date();
           setMonth(new Date(date.getFullYear(), date.getMonth(), 1));

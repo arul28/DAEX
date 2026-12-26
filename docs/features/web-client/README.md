@@ -506,16 +506,16 @@ npm --prefix apps/desktop run dev:webclient    # Vite on port 5174
   | Service | A computer online | No computer online |
   |---|---|---|
   | GitHub | the account's GitHub App; a token only in the desktop app | the same |
-  | Linear | browser sign-in and Disconnect; a pasted key only in the desktop app | status and reads |
-  | Jira | connect and disconnect | status and reads |
+  | Linear | browser sign-in, an API key and Disconnect | status and reads |
+  | Jira | connect and disconnect; create, edit, comment on and move issues | status and reads |
   | App Store Connect | connect, check and disconnect, through any connected computer | says that it needs one |
   | OpenCode, MCP servers | only in the desktop app | the same |
 
   A Linear or Jira change goes to the computer that Settings shows, or to another
   online computer with the project (`adapter/connectionWrites.ts`). A computer
   whose own command policy does not let a browser do it is an older DAEX: the page
-  says to update it, and the key is not sent. After a lost answer the page reads
-  the connection again.
+  dims the control and says to update it (`lib/changeBlocked.ts`), and nothing is
+  sent. After a lost answer the page reads the connection again.
 
   An agent's connect card in a chat takes a Linear, Jira or GitHub key here too:
   the chat's computer checks and saves it.
