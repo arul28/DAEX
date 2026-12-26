@@ -148,6 +148,7 @@ struct SettingsMachine: Identifiable, Equatable {
 /// Whether an account machine is an ADE Cloud lane computer.
 @MainActor
 func settingsMachineIsCloud(_ machine: AccountMachine, syncService: SyncService) -> Bool {
+  if machine.cloud != nil { return true }
   if syncService.cloudAccountMachineKeys?.contains(machine.machineKey) == true { return true }
   return CloudLaneComputerLabels.label(machineKey: machine.machineKey, hostName: machine.name) != nil
 }

@@ -355,6 +355,12 @@ type RosterMachine = {
   lastSeenAt: string | null;
   projects: JsonObject[] | null;
   note: string | null;
+  isCloud?: boolean;
+  loadStatus?: string | null;
+  loadSummary?: string | null;
+  healthStatus?: string | null;
+  checksAllowed?: boolean | null;
+  checksAllowedExplicit?: boolean;
 };
 
 /**
@@ -388,9 +394,10 @@ function cloudKeysOrNull(answer: unknown): ReadonlySet<string> | null {
   return isRecord(body) && Array.isArray(body.machines) ? cloudComputerKeysOf(answer) : null;
 }
 
-/** Whether a machine is a DAEX Cloud computer, from the roster's own cloud list read. */
+/** Whether a machine is a DAEX Cloud computer, from combined directory + cloud list truth. */
 function isCloudMachine(roster: Roster, machineKey: string): boolean {
   const key = machineKey.toLowerCase();
+  if (roster.machines.some((m) => m.key.toLowerCase() === key && m.isCloud === true)) return true;
   return [...(roster.cloudKeys ?? [])].some((cloudKey) => cloudKey.toLowerCase() === key);
 }
 
@@ -405,7 +412,12 @@ async function readRoster(options: GlobalOptions, purpose: "list" | "use"): Prom
   try {
     const includeProjects = purpose === "list";
     const [roster, cloudList] = await Promise.all([
-      client.request("machines.list", includeProjects ? { includeProjects, projectsBudgetMs: MACHINE_PROJECTS_BUDGET_MS } : { includeProjects }).catch((error: unknown) => ({ state: "unavailable", message: errorText(error) })),
+      client.request(
+        "machines.list",
+        includeProjects
+          ? { includeProjects, includeHealth: true, projectsBudgetMs: MACHINE_PROJECTS_BUDGET_MS }
+          : { includeProjects },
+      ).catch((error: unknown) => ({ state: "unavailable", message: errorText(error) })),
       readCloudList((method, params) => live.request(method, params)),
     ]);
     const cloudKeys = cloudKeysOrNull(cloudList);
@@ -427,6 +439,10 @@ async function readRoster(options: GlobalOptions, purpose: "list" | "use"): Prom
     const machines = (Array.isArray(roster.machines) ? roster.machines.filter(isRecord) : []).flatMap((machine): RosterMachine[] => {
       const key = asString(machine.machineKey);
       if (!key) return [];
+      const cloud = machine.cloud === true || (cloudKeys !== null && [...cloudKeys].some((ck) => ck.toLowerCase() === key.toLowerCase()));
+      // Fail closed when Cloud computer list is unavailable: never expose `checksAllowed: true`.
+      const rawChecks = typeof machine.checksAllowed === "boolean" ? machine.checksAllowed : null;
+      const checksAllowed = cloud ? false : (cloudKeys === null ? null : rawChecks);
       return [{
         key,
         name: asString(machine.name) ?? key,
@@ -437,6 +453,12 @@ async function readRoster(options: GlobalOptions, purpose: "list" | "use"): Prom
         lastSeenAt: asString(machine.lastSeenAt),
         projects: Array.isArray(machine.projects) ? machine.projects.filter(isRecord) : null,
         note: asString(machine.note),
+        isCloud: cloud,
+        loadStatus: asString(machine.loadStatus),
+        loadSummary: asString(machine.loadSummary),
+        healthStatus: asString(machine.healthStatus),
+        checksAllowed,
+        ...(machine.checksAllowedExplicit === true ? { checksAllowedExplicit: true } : {}),
       }];
     });
     return { state: "ok", machines, note: null, cloudKeys, cloudHints, cloudCanRun };
@@ -473,6 +495,11 @@ type DeviceEntry = {
   state: string;
   needs: string | null;
   chosen?: boolean;
+  loadStatus?: string | null;
+  loadSummary?: string | null;
+  healthStatus?: string | null;
+  checksAllowed?: boolean | null;
+  checksAllowedExplicit?: boolean;
 };
 
 /** A machine whose devices could not be read (offline, no answer, no project there). */
@@ -808,6 +835,17 @@ async function listDevices(options: GlobalOptions, only: DeviceKind | null, prov
         const hint = "Repository missing there. Use --clone for its default Projects folder or --clone --clone-dir <path>.";
         row.needs = row.needs ? row.needs + ". " + hint : hint;
       }
+      if (machine.loadStatus) {
+        row.loadStatus = machine.loadStatus;
+        row.loadSummary = machine.loadSummary ?? null;
+      }
+      if (machine.healthStatus) {
+        row.healthStatus = machine.healthStatus;
+      }
+      if ((kind === "ios" || kind === "android") && machine.checksAllowed !== undefined) {
+        row.checksAllowed = machine.checksAllowed;
+        if (machine.checksAllowedExplicit === true) row.checksAllowedExplicit = true;
+      }
       return row;
     });
     const capability = includeCapabilities
@@ -896,8 +934,32 @@ function formatDevicesList(value: DevicesList): string {
     `${BRAND.NAME} devices\n(no devices)`,
     { fullColumns: ["id", "state"] },
   );
+  const peerHealthLines: string[] = [];
+  const seenPeerHealth = new Set<string>();
+  for (const row of value.devices) {
+    if (row.source !== "machine" || !row.machineKey || seenPeerHealth.has(row.machineKey)) continue;
+    const entry = row as DeviceEntry;
+    if (!entry.loadStatus && entry.checksAllowed === undefined) continue;
+    seenPeerHealth.add(row.machineKey);
+    const loadText = entry.loadStatus
+      ? (entry.loadSummary && entry.loadSummary !== entry.loadStatus ? `${entry.loadStatus} (${entry.loadSummary})` : entry.loadStatus)
+      : "load unknown";
+    const checksText = entry.checksAllowed === false
+      ? "checks: ask (setting off)"
+      : entry.checksAllowed === true
+        ? (entry.loadStatus === "healthy"
+            ? "checks: auto"
+            : entry.loadStatus
+              ? "checks: ask (busy)"
+              : entry.healthStatus === "unsupported" && entry.checksAllowedExplicit === true
+                ? "checks: auto (explicit)"
+                : "checks: ask (load unknown)")
+        : "checks: ask";
+    peerHealthLines.push(`${entry.machine}: ${loadText} · ${checksText}`);
+  }
   const capabilitySection = value.machines?.length ? `\n\n${formatMachineCapabilitiesSection(value.machines)}` : "";
   const footer = [
+    ...peerHealthLines,
     ...value.notes,
     value.devices.some((row) => row.id !== null && row.chosen) ? "* this chat's device for that kind." : null,
     // A Mac's simulators only: the ADE Cloud iPhone is one phone per account, not a lane's own.
@@ -937,6 +999,10 @@ export async function runMachinesCapabilitiesCommand(
       lastSeenAt: machine.lastSeenAt,
       ...(args.includeProjects && machine.projects ? { projects: machine.projects } : {}),
       ...(machine.note ? { note: machine.note } : {}),
+      ...(machine.loadStatus ? { loadStatus: machine.loadStatus, loadSummary: machine.loadSummary ?? null } : {}),
+      ...(machine.healthStatus ? { healthStatus: machine.healthStatus } : {}),
+      ...(machine.checksAllowed !== undefined ? { checksAllowed: machine.checksAllowed } : {}),
+      ...(machine.checksAllowedExplicit === true ? { checksAllowedExplicit: true } : {}),
       ...(isCloud ? { cloud: true } : {}),
       capabilities: capByKey.get(machine.key) ?? null,
       ...(isCloud && !machine.isThisMachine ? { capabilitiesNote: `private to its ${BRAND.CLOUD_NAME} lane, so its screen is not read` } : {}),

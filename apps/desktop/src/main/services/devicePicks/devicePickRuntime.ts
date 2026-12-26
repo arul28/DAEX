@@ -8,6 +8,7 @@ import type { AdeCardPayload } from "../../../shared/adeCard";
 import { isChatToolType } from "../../../shared/sessionSpawnNesting";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import { devicePickSettingKey, type DevicePickKind } from "../../../shared/devicePicks";
+import { machineChecksSettingKey, readMachineChecksSetting } from "../../../shared/machineChecksTrust";
 import type { CloudAccountStatus } from "../adeCloud/cloudAccountStatus";
 import { adeCloudComputerOs } from "../adeCloud/cloudComputerRules";
 import { captureFeatureUsedAnalytics } from "../analytics/featureProductAnalytics";
@@ -33,6 +34,8 @@ type DevicePickRuntimeHost = {
   accountSettings: { get(scope: string, key: string): unknown; set(scope: string, key: string, value: unknown): boolean; remove(scope: string, key: string): boolean } | null;
   /** This computer's account key. */
   selfKey: () => string | null;
+  /** Fail-closed verification that `machineKey` is a non-Cloud local computer on the signed-in account. */
+  verifyLocalMachineKey?: (machineKey: string) => Promise<boolean>;
   computers: () => Promise<AccountComputer[]>;
   /** Null with no cloud account: nothing to borrow. */
   cloudStatus: () => Promise<CloudAccountStatus | null>;
@@ -138,6 +141,13 @@ export function createDevicePicks(host: DevicePickRuntimeHost): DevicePickServic
         cloud,
         ownCloud,
         hostCloudOs: adeCloudComputerOs(),
+        // Show the explicit opt-in checkbox ONLY when the user currently has auto-checks OFF for that peer.
+        canAlwaysAllowChecks: (machineKey) => {
+          if (!settings) return false;
+          const settingKey = machineChecksSettingKey(machineKey);
+          if (!settingKey) return false;
+          return !readMachineChecksSetting(settings.get(ACCOUNT_SCOPE_ALL, settingKey)).allowed;
+        },
       });
     })();
     recent.delete(key);
@@ -188,6 +198,18 @@ export function createDevicePicks(host: DevicePickRuntimeHost): DevicePickServic
       },
     },
     saveSimulatorModel: (line, modelId) => saveSimulatorModelPick({ prefs, projectId: host.projectId, line, modelId }),
+    onAlwaysAllowChecks: async (machineKey) => {
+      if (!settings) return;
+      const settingKey = machineChecksSettingKey(machineKey);
+      if (!settingKey) return;
+      // Fail closed: never save checks-allowed for a DAEX Cloud computer or unverified key.
+      const verified = host.verifyLocalMachineKey ? await host.verifyLocalMachineKey(machineKey) : false;
+      if (!verified) {
+        throw new Error("Could not verify that this is one of your own local computers. Try again from Settings › Your computers.");
+      }
+      const ok = settings.set(ACCOUNT_SCOPE_ALL, settingKey, { allowed: true, updatedAt: new Date().toISOString() });
+      if (!ok) throw new Error("Couldn’t save the computer checks setting.");
+    },
     track: (action: keyof typeof OUTCOME, kind: DevicePickKind) => captureFeatureUsedAnalytics({
       analytics: host.analytics,
       surface: "api",

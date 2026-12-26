@@ -106,6 +106,7 @@ const OWNER_ONLY: Record<Exclude<SettingOwnerOnlyReason, "preference">, readonly
     "ade-mcp.connect",
     "ade-mcp.computers",
     "ade-mcp.connections",
+    "machines.checks-allowed",
     "general.browser-agent-access",
     "general.browser-auto-grant",
     "agents.scheduled-work",

@@ -95,7 +95,9 @@ import {
   FREE_TEXT_VALUE_FLAGS,
   flagNamesOutsideFreeText,
   wordIndexOutsideFreeText,
+  formatMachineChecksCell,
   formatMachineFanOut,
+  formatMachineLoadCell,
   formatMachinesRoster,
   cloudSizeWordArg,
   isCloudLaneMachineSelector,
@@ -32575,10 +32577,44 @@ function buildMachinesPlan(args: string[]): CliPlan {
       const raw = values.result;
       const list = isRecord(raw) && isRecord(raw.result) && asString(raw.domain) && asString(raw.action) ? raw.result : raw;
       if (!isRecord(list) || !Array.isArray(list.machines)) return list;
+      const cloudKnown = isRecord(values.cloud);
+      const cloudKeys = cloudComputerKeysOf(values.cloud);
       const canRun = cloudCanRunOf(values.cloud);
+      const rosterRaw = isRecord(values.roster) && Array.isArray(values.roster.machines)
+        ? values.roster.machines.filter(isRecord)
+        : [];
+      const rosterByKey = new Map<string, JsonObject>();
+      for (const row of rosterRaw) {
+        const key = asString(row.machineKey)?.toLowerCase();
+        if (key) rosterByKey.set(key, row);
+      }
+      const markedRaw = markCloudComputers(list.machines, cloudKeys);
+      const marked = Array.isArray(markedRaw)
+        ? markedRaw.map((entry: unknown) => {
+            if (!isRecord(entry)) return entry;
+            const key = asString(entry.machineKey)?.toLowerCase();
+            const extra = key ? rosterByKey.get(key) : undefined;
+            const merged: JsonObject = extra
+              ? {
+                  ...entry,
+                  ...(extra.isThisMachine === true ? { isThisMachine: true } : {}),
+                  ...(extra.cloud === true ? { cloud: true } : {}),
+                  ...(asString(extra.loadStatus) && !asString(entry.loadStatus) ? { loadStatus: extra.loadStatus, loadSummary: extra.loadSummary ?? null } : {}),
+                  ...(asString(extra.healthStatus) && !asString(entry.healthStatus) ? { healthStatus: extra.healthStatus } : {}),
+                  ...(entry.checksAllowed === undefined && extra.checksAllowed !== undefined ? { checksAllowed: extra.checksAllowed } : {}),
+                  ...(extra.checksAllowedExplicit === true ? { checksAllowedExplicit: true } : {}),
+                }
+              : entry;
+            const isCloudEntry = merged.cloud === true || isRecord(merged.cloud);
+            if (isCloudEntry) return { ...merged, cloud: true, checksAllowed: false };
+            // Fail closed when Cloud computer list could not be read: never report `checksAllowed: true`.
+            if (!cloudKnown && merged.checksAllowed === true) return { ...merged, checksAllowed: null };
+            return merged;
+          })
+        : markedRaw;
       return {
         ...list,
-        machines: markCloudComputers(list.machines, cloudComputerKeysOf(values.cloud)),
+        machines: marked,
         // What DAEX Cloud can start when none of these machines fits.
         ...(canRun.length ? { cloudCanRun: canRun } : {}),
       };
@@ -32590,7 +32626,7 @@ function buildMachinesPlan(args: string[]): CliPlan {
         formatter: "machines-roster",
         machineOnly: true,
         machineAutoStart: true,
-        steps: [{ key: "result", method: "machines.list", params: { includeProjects } }, cloudStep],
+        steps: [{ key: "result", method: "machines.list", params: { includeProjects, includeHealth: true } }, cloudStep],
         shapeResult: withCloudMarks,
       };
     }
@@ -32601,7 +32637,11 @@ function buildMachinesPlan(args: string[]): CliPlan {
       machineOnly: true,
       machineAutoStart: true,
       connectRole: "cto",
-      steps: [accountActionStep("result", "listMachines"), cloudStep],
+      steps: [
+        accountActionStep("result", "listMachines"),
+        { key: "roster", method: "machines.list", params: { includeProjects: false, includeHealth: true }, optional: true, timeoutMs: 3_500 },
+        cloudStep,
+      ],
       shapeResult: withCloudMarks,
     };
   }
@@ -39634,13 +39674,25 @@ async function runServe(
     );
     return agentMachineBridge;
   };
-  if (!embedded) scoutsLate.bridge = getAgentMachineBridge;
+  if (!embedded) {
+    scoutsLate.bridge = getAgentMachineBridge;
+    void import("../../desktop/src/main/services/adeActions/registry")
+      .then(({ registerPeerHealthReader }) => {
+        registerPeerHealthReader(async (machineKey, timeoutMs) => (await getAgentMachineBridge()).readMachineHealth(machineKey, timeoutMs));
+      })
+      .catch((error: unknown) => {
+        headlessProjectLogger.warn("machine_health.reader_registration_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+  }
   const agentMachineBridgeProxy: import("./multiProjectRpcServer").MultiProjectRpcHandlerOptions["agentMachineBridge"] = embedded
     ? null
     : {
       call: async (input) => (await getAgentMachineBridge()).call(input),
       listMachines: async (input) => (await getAgentMachineBridge()).listMachines(input),
       listAccountMachines: async () => (await getAgentMachineBridge()).listAccountMachines(),
+      readMachineHealth: async (machineKey, timeoutMs) => (await getAgentMachineBridge()).readMachineHealth(machineKey, timeoutMs),
       localMachineKey: async () => (await getAgentMachineBridge()).localMachineKey(),
     };
 
@@ -39986,14 +40038,15 @@ async function runServe(
     // start and then hourly deletes copies unused for a week and copies whose
     // chat its own machine says is deleted or archived.
     const sweepWorkCopies = async (): Promise<void> => {
-      const [{ sweepMachineRemoteWork, remoteWorkLaneDrivesDevice }, { sweepRemoteWorkScratch }, { sweepRemoteFolderCopies }, { parseForeignCallerSessionId }] = await Promise.all([
+      const [{ sweepMachineRemoteWork, sweepRemoteWorkBundles, remoteWorkLaneDrivesDevice }, { sweepRemoteWorkScratch }, { sweepRemoteFolderCopies }, { parseForeignCallerSessionId }] = await Promise.all([
         import("../../desktop/src/main/services/remoteWork/remoteWorkCopyService"),
         import("../../desktop/src/main/services/remoteWork/remoteWorkScratch"),
         import("../../desktop/src/main/services/remoteWork/remoteWorkFolders"),
         import("../../desktop/src/shared/runtimeClientNames"),
       ]);
-      // `--scratch` folders a restart left behind.
+      // `--scratch` folders and stale unpushed bundle temp dirs a restart left behind.
       sweepRemoteWorkScratch(undefined, headlessProjectLogger);
+      sweepRemoteWorkBundles(undefined, headlessProjectLogger);
       // People's own app folders from other machines, unused for a week; never one whose simulator is in use.
       sweepRemoteFolderCopies({ logger: headlessProjectLogger, inUse: remoteWorkLaneDrivesDevice });
       await sweepMachineRemoteWork({
@@ -41243,6 +41296,11 @@ async function runServe(
             stores.passwords.startPeriodicSync();
             return { settings: stores.settings, passwords: stores.passwords };
           }
+        : null,
+      getMachineAccountSettingsStore: syncEnabled || devAccountStoresDir
+        ? () => (devAccountStoresDir
+            ? getMachineAccountStores(headlessProjectLogger, { adeDir: devAccountStoresDir })
+            : machineAccountStoresForRecords()).settings
         : null,
       // Settings › Simulators › Android emulators with no project: the same machine settings
       // file every project's emulator service reads.
@@ -49036,7 +49094,7 @@ function formatAppControlSelection(value: unknown): string {
   ]);
 }
 
-function formatAccountMachines(value: unknown): string {
+export function formatAccountMachines(value: unknown): string {
   const result = isRecord(value) ? value : {};
   const state = asString(result.state) ?? "unavailable";
   if (state === "signed_out") {
@@ -49053,10 +49111,13 @@ function formatAccountMachines(value: unknown): string {
   const machines = Array.isArray(result.machines)
     ? result.machines.flatMap((entry) => {
         const machine = parseAccountMachine(entry);
-        // `cloud`: an ADE Cloud computer (`markCloudComputers`).
-        return machine ? [{ machine, cloud: isRecord(entry) && entry.cloud === true }] : [];
+        // `cloud`: either literal `true` (`markCloudComputers`) or a directory cloud object.
+        return machine && isRecord(entry)
+          ? [{ machine, entry, cloud: entry.cloud === true || isRecord(entry.cloud) || machine.cloud != null }]
+          : [];
       })
     : [];
+  const showLoad = machines.some(({ entry }) => asString(entry.loadStatus) != null || entry.checksAllowed !== undefined);
   // `status` answers "can this be dialled"; `presence` answers "is it awake,
   // and on what power" — the same second line the desktop machine row and the
   // iOS roster render, from the same shared helper, so the three cannot
@@ -49064,27 +49125,38 @@ function formatAccountMachines(value: unknown): string {
   // `connected` is deliberately not passed: this table marks no row as holding
   // a live channel, and a surface that renders no such mark must not claim one.
   let anyAsleep = false;
-  const rows = machines.map(({ machine, cloud }) => {
+  const rows = machines.map(({ machine, entry, cloud }) => {
     const connectionState = accountMachineConnectionState(machine);
     if (accountMachinePresence(machine) === "asleep") anyAsleep = true;
     const lastSeenAt = typeof machine.lastSeenAt === "number" && Number.isFinite(machine.lastSeenAt)
       ? new Date(machine.lastSeenAt).toLocaleString()
       : "never";
-    return [
+    const base = [
       asString(machine.machineKey) ?? "—",
       // With the install ("MacBook Pro · ADE Alpha"), so two installs on one
       // Mac do not look like a duplicate to remove.
       machineListLabel(accountMachineRowLabel(machine) ?? asString(machine.deviceId) ?? "Unnamed machine", cloud),
       connectionState,
       machineStatusLine(machine) ?? "—",
+    ];
+    if (!showLoad) return [...base, lastSeenAt];
+    const rowForCell: JsonObject = { ...entry, cloud, online: machine.online === true };
+    return [
+      ...base,
+      formatMachineLoadCell(rowForCell) || "—",
+      formatMachineChecksCell(rowForCell),
       lastSeenAt,
     ];
   });
+  const headers = showLoad
+    ? ["machine key", "name", "status", "presence", "load", "checks", "last seen"]
+    : ["machine key", "name", "status", "presence", "last seen"];
   return [
     renderTable(
-      ["machine key", "name", "status", "presence", "last seen"],
+      headers,
       rows,
       `No machines are registered to this ${BRAND.NAME} account.`,
+      showLoad ? { fullColumns: ["load", "checks"] } : undefined,
     ),
     "",
     "Connect with: daex machines connect <machine-key>",

@@ -30,6 +30,8 @@ struct WorkApplePlanOption: Hashable, Identifiable {
   var outsideReady: Bool? = nil
   /// The account machine this option runs on, for its usual icon and color.
   var machineKey: String? = nil
+  /// When true, card shows an explicit unchecked opt-in to auto-allow checks on this local peer.
+  var canAlwaysAllowChecks = false
   /// That machine's system (`darwin`, `win32`, `linux`), when it may not be a Mac.
   var platform: String? = nil
   /// The brain's words for the person holding the iPhone (`onPhone`). Nil
@@ -114,6 +116,10 @@ enum WorkApplePlanAnswerKey {
   static let spendConfirmValue = "confirm"
   /// The simulator model's device type id, sent only with an option in `simulatorModel.optionIds`.
   static let simModel = "apple_plan_sim_model"
+  /// Explicit opt-in to enable automatic checks on a verified local peer computer.
+  static let alwaysAllowMachine = "apple_plan_always_allow_machine"
+  static let alwaysAllowValue = "allow"
+  static let alwaysAllowDeclineValue = "no"
 }
 
 private let workApplePlanIntents: Set<String> = ["preview", "my-iphone", "share", "ship", "test"]
@@ -196,6 +202,7 @@ func workReadApplePlanCard(_ request: [String: Any]) -> WorkApplePlanCardModel? 
       setup: planSteps(entry["setup"], limit: 10),
       outsideReady: planFlag(entry["outsideReady"]),
       machineKey: planText(entry["machineKey"]),
+      canAlwaysAllowChecks: planTrue(entry["canAlwaysAllowChecks"]),
       platform: planText(entry["platform"]),
       onPhone: (entry["onPhone"] as? [String: Any]).flatMap { phone in
         let text = WorkApplePlanPhoneText(

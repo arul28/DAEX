@@ -181,6 +181,8 @@ struct WorkApplePlanCard: View {
   @State private var rememberChoice: Bool?
   /// How far the pick reaches, on a card that asks where work runs; nil keeps the brain's default.
   @State private var scopeChoice: WorkDevicePickScope?
+  /// Explicit opt-in checkbox when the selected local peer currently has auto-checks OFF.
+  @State private var alwaysAllowMachine = false
   @State private var refreshState: RefreshState = .ready
   @State private var setupOpen: String?
   @State private var tipOpen: String?
@@ -470,6 +472,29 @@ struct WorkApplePlanCard: View {
         if let simLine {
           simulatorLine(simLine)
             .padding(.leading, 4)
+        }
+        if let info = card.asksWhere, info.kind != .mac,
+           let selected, selected.canAlwaysAllowChecks, !setupOnly {
+          Button {
+            ADEHaptics.light()
+            alwaysAllowMachine.toggle()
+          } label: {
+            HStack(spacing: 8) {
+              Image(systemName: alwaysAllowMachine ? "checkmark.square.fill" : "square")
+                .font(font(18))
+                .foregroundStyle(alwaysAllowMachine ? WorkApplePlanInk.accent : WorkApplePlanInk.ink3)
+              Text("Always allow checks on \(WorkApplePlanWords.cleanTitle(selected.label)) when it has room")
+                .font(font(13.5))
+                .foregroundStyle(WorkApplePlanInk.ink2)
+                .multilineTextAlignment(.leading)
+            }
+            .frame(minHeight: 32, alignment: .leading)
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .disabled(locked)
+          .accessibilityAddTraits(alwaysAllowMachine ? .isSelected : [])
+          .padding(.leading, 4)
         }
         // A card whose rows are all ready still offers the rescan it was sent with.
         if checkAgain != nil, !rows.contains(where: { $0.unavailable != nil }) {
@@ -1081,6 +1106,7 @@ struct WorkApplePlanCard: View {
     ADEHaptics.light()
     selectedId = option.id
     rememberChoice = nil
+    alwaysAllowMachine = false
     keep()
   }
 
@@ -1121,6 +1147,11 @@ struct WorkApplePlanCard: View {
     var answers: [String: AgentChatInputAnswerValue] = [WorkApplePlanAnswerKey.option: .string(optionId)]
     if let info = card.asksWhere {
       answers[WorkApplePlanAnswerKey.remember] = .string((scopeChoice ?? info.defaultScope).rawValue)
+      if info.kind != .mac, let chosen = card.options.first(where: { $0.id == optionId }), chosen.canAlwaysAllowChecks {
+        answers[WorkApplePlanAnswerKey.alwaysAllowMachine] = .string(
+          alwaysAllowMachine ? WorkApplePlanAnswerKey.alwaysAllowValue : WorkApplePlanAnswerKey.alwaysAllowDeclineValue
+        )
+      }
     } else if card.canRemember {
       let scope = card.rememberScopeLabel.range(of: "project", options: .caseInsensitive) != nil ? "project" : "lane"
       answers[WorkApplePlanAnswerKey.remember] = .string(remember ? scope : "once")

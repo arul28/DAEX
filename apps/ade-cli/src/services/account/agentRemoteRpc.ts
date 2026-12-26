@@ -46,6 +46,8 @@ export const AGENT_REMOTE_MACHINE_METHODS: ReadonlySet<string> = new Set([
   "runtime/info",
   // Which brain answers and since when (`daex cloud health`, `doctor --machine`): no paths, no project.
   "machine.bootIdentity",
+  // Compact, privacy-safe live resource headroom (CPU, memory stress, disk, battery, build tool counts).
+  "machine.health",
   "projects.list",
   "chats.locate",
   "personalChats.call",
