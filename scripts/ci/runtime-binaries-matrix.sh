@@ -35,11 +35,15 @@ pick() {
 }
 
 if [[ "$mode" == "--label-run" ]]; then
-  # If packaging files already changed on this PR, ci.yml already builds all
-  # five targets for the same commit; skip to avoid duplicating macOS slots.
+  # A packaging change normally gets all five targets from ci.yml. On npm
+  # updates the website preflight can stop CI before the matrix starts.
+  # Honor an explicit label in that case, even if it may duplicate a build.
   if changed="$(scripts/ci/changed-files.sh)" && [[ -n "$changed" ]]; then
     packaging="$(printf '%s\n' "$changed" | grep -E "$packaging_re" || true)"
-    if [[ -n "$packaging" ]]; then
+    if [[ "${GITHUB_HEAD_REF:-}" == dependabot/npm_and_yarn/* ]] &&
+      grep -Eq '^apps/web/package(-lock)?\.json$' <<< "$changed"; then
+      echo "Website dependency update: CI may stop before building the runtime."
+    elif [[ -n "$packaging" ]]; then
       emit_output "run=false"
       emit_output "matrix={\"include\":[]}"
       echo "Packaging files changed: ci.yml already builds all five targets, skipping duplicate label run."
