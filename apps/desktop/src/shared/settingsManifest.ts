@@ -611,6 +611,17 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     group: "Your computers",
   },
   {
+    id: "machines.checks-allowed",
+    label: "Let agents run checks here without asking",
+    keywords: ["checks", "simulator", "emulator", "auto allow", "without asking", "trust", "peer", "other computer", "approval", "nag", "popups", "ios", "android"],
+    tab: "machines",
+    onMachinePage: true,
+    anchor: "checks-allowed",
+    scope: "account",
+    web: "account",
+    group: "Your computers",
+  },
+  {
     id: "machines.memory",
     label: "Memory",
     keywords: ["ram", "memory", "slow", "busy", "cpu", "what uses memory", "swap", "mac slow", "computer slow", "slow computer"],

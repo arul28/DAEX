@@ -1,6 +1,7 @@
 import { readDevicePickCardInfo, type DevicePickCardInfo } from "./devicePicks";
 import type { PendingInputRequest } from "./types/chat";
 import type { MachineMemoryStressLevel } from "./types/machineStats";
+import type { MachineHealthSnapshot, PeerHealthProbeResult } from "./machineChecksTrust";
 
 /**
  * Shared contract for DAEX's deterministic Apple / Mobile capability resolver
@@ -82,7 +83,7 @@ export type ApplePlanPrefDefaults = Partial<Record<ApplePlanPrefSlot, ApplePlanP
 export type ApplePlanPreferencesResult = {
   laneDefaults: ApplePlanPrefDefaults;
   projectDefaults: ApplePlanPrefDefaults;
-  resolved: Partial<Record<ApplePlanPrefSlot, { value: string; source: ApplePlanPrefSource; label: string | null; price?: string | null }>>;
+  resolved: Partial<Record<ApplePlanPrefSlot, { value: string; source: ApplePlanPrefSource; label: string | null; price?: string | null; at?: string | null }>>;
   /** The slots this brain knows. Absent from an older brain, which may not store a newer slot. */
   slots?: ApplePlanPrefSlot[];
 };
@@ -148,6 +149,20 @@ export type ApplePlanPeerMac = {
   ratePerMin: number | null;
   billingNote: string | null;
   rankScore: number;
+  /** True ONLY when Cloud verification succeeded and proved this peer is a non-Cloud local Mac. */
+  verifiedOwn?: boolean;
+  /** False when the account settings cache has not hydrated yet (fail-closed: never defaults ON). */
+  checksLoaded?: boolean;
+  /** Whether automatic simulator checks are enabled for this computer (default true unless user turned it off). */
+  checksAllowed?: boolean;
+  /** True when the user explicitly saved `machine.checks-allowed.<key>`. */
+  checksAllowedExplicit?: boolean;
+  /** Timestamp (ms) of the stored `machine.checks-allowed.<key>` row, when explicit. */
+  checksUpdatedAtMs?: number | null;
+  /** Compact live load snapshot read from this peer's brain (`machine.health`), when available. */
+  health?: MachineHealthSnapshot | null;
+  /** Discriminated live health probe outcome distinguishing older peers (`unsupported`) from failed probes (`unavailable`). */
+  healthProbe?: PeerHealthProbeResult | null;
 };
 
 export type ApplePlanCloudIphoneKindA = "ok" | "busy" | "out-of-credits" | "unavailable";
@@ -310,7 +325,7 @@ export type MobilePlanFacts = {
     };
     laneDefaults: Partial<Record<ApplePlanPrefSlot, ApplePlanPreference>>;
     projectDefaults: Partial<Record<ApplePlanPrefSlot, ApplePlanPreference>>;
-    resolved: Partial<Record<ApplePlanPrefSlot, { value: string; source: ApplePlanPrefSource; label?: string | null; price?: string | null }>>;
+    resolved: Partial<Record<ApplePlanPrefSlot, { value: string; source: ApplePlanPrefSource; label?: string | null; price?: string | null; at?: string | null }>>;
     /** Why the person's pick can't be used as it is ("Mac Studio isn't available now (offline)."), or null. */
     offlineFallbackNotice: string | null;
   };
@@ -391,6 +406,8 @@ export type MobilePlanOption = {
   setup?: string[];
   /** The account machine it runs on, for its usual icon and color. */
   machineKey?: string | null;
+  /** When true, card shows an explicit unchecked opt-in to enable automatic checks on this local peer. */
+  canAlwaysAllowChecks?: boolean;
   /** The outside account its cost names (Apple's) is already connected. */
   outsideReady?: boolean;
   /** The words for a card read on the phone itself (see ApplePlanOnPhone). */
@@ -632,6 +649,8 @@ export type ApplePlanCardOption = {
   /** Where it runs, as a device pick names it (`shared/devicePicks.ts`), with the price a pick is kept at. */
   place?: string;
   priceKey?: string;
+  /** When true, card shows an explicit unchecked opt-in to enable automatic checks on this local peer. */
+  canAlwaysAllowChecks?: boolean;
   /** The computer's system ("win32", "linux"), for its icon. Absent: a Mac. */
   platform?: string;
 };
@@ -797,6 +816,7 @@ export function readApplePlanCard(
       ...(onPhone ? { onPhone } : {}),
       ...(team ? { team } : {}),
       ...(typeof opt.machineKey === "string" && opt.machineKey.trim() ? { machineKey: opt.machineKey.trim() } : {}),
+      ...(opt.canAlwaysAllowChecks === true ? { canAlwaysAllowChecks: true } : {}),
       ...(opt.fix === true ? { fix: true } : {}),
       ...(opt.publishes === true ? { publishes: true } : {}),
       ...(typeof opt.place === "string" && opt.place.trim() ? { place: opt.place.trim() } : {}),
