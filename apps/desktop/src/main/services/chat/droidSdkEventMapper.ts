@@ -455,24 +455,29 @@ export function mapDroidSdkMessageToChatEvents(
     case "tool_progress": {
       const toolUseId = readString(record.toolUseId) ?? `droid-tool-${Date.now()}`;
       const tool = readString(record.toolName) ?? meta.state.toolNamesByUseId.get(toolUseId) ?? "tool";
-      const content = readString(record.content) ?? summarize(record.update);
+      const said = readString(record.content);
       const runningCommand = meta.state.runningCommandsByUseId?.get(toolUseId);
       if (runningCommand) {
         return [{
           type: "command",
           command: runningCommand.command,
           cwd: runningCommand.cwd,
-          output: content,
+          output: said ?? summarize(record.update),
           itemId: toolUseId,
           turnId,
           status: "running",
         }];
       }
+      // A subagent's update can name only the tool it uses now.
+      const usedTool = readString((record.update as { toolName?: unknown } | null | undefined)?.toolName);
+      const progress = said ?? (usedTool ? `Using ${usedTool}` : null);
+      if (!progress) return [];
       const mcp = parseMcpToolName(tool);
       return [{
         type: "tool_result",
         tool,
-        result: content,
+        result: progress,
+        progress: true,
         ...(mcp ? { mcp } : {}),
         itemId: `${toolUseId}:progress`,
         logicalItemId: toolUseId,

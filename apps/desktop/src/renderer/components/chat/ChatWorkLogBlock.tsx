@@ -309,6 +309,13 @@ function resolvedEntryStatus(entry: ChatWorkLogEntry, live: boolean): EntryStatu
   return entry.status;
 }
 
+/** What a tool that still runs last said about how far it is, on one short line. */
+export function runningToolProgress(entry: ChatWorkLogEntry | undefined): string | null {
+  if (entry?.status !== "running" || !entry.progress) return null;
+  const line = entry.progress.trim().split("\n").at(-1)!.trim();
+  return line.length > 60 ? `${line.slice(0, 59)}…` : line || null;
+}
+
 function workLogStatusGlyph(entry: ChatWorkLogEntry, live: boolean) {
   const status = resolvedEntryStatus(entry, live);
   if (status === "completed") {
@@ -586,6 +593,7 @@ function ToolCallRow({
     ? computerUseActionText(computerUse)
     : replaceInternalToolNames(entryArgText(entry));
   const kindTone = workLogEntryKindToneClass(entry, live);
+  const progress = live ? runningToolProgress(entry) : null;
   const searchResults = webSearchResults(entry);
   const resultCount = webResultCount(entry);
   // Structured results are the richer, deduped surface; fall back to raw action
@@ -635,6 +643,9 @@ function ToolCallRow({
           >
             {failureText}
           </span>
+        ) : null}
+        {progress ? (
+          <span className="ml-auto min-w-0 max-w-[50%] shrink truncate font-sans text-[length:calc(var(--chat-font-size)*11/14)] text-fg/50">{progress}</span>
         ) : null}
         {resultCount !== null ? (
           <span

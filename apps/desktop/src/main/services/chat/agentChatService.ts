@@ -4309,6 +4309,8 @@ type CodexRuntime = {
   commandOutputByItemId: Map<string, string>;
   commandOutputStorageClosedItemIds: Set<string>;
   fileDeltaByItemId: Map<string, string>;
+  /** Each MCP call that runs, so its progress names the tool as its row does. */
+  mcpCallByItemId: Map<string, { tool: string; mcp: AgentChatMcpToolSource }>;
   fileChangesByItemId: Map<string, CodexFileChanges>;
   planTextByItemId: Map<string, string>;
   manualCompactionItemIds: Set<string>;
@@ -7580,6 +7582,8 @@ type ManagedChatSession = {
     delta: string;
     timer: NodeJS.Timeout | null;
   } | null;
+  /** What each running tool last said about its progress, by item, not yet sent (`queueToolProgress`). */
+  bufferedToolProgress?: { byItemId: Map<string, ToolProgressEvent>; timer: NodeJS.Timeout } | null;
   previewTextBuffer: {
     text: string;
     messageId?: string;
@@ -8295,6 +8299,10 @@ const CLAUDE_POST_TOOL_HOOK_SKIPPED_TOOLS: ReadonlySet<string> = new Set(["WebFe
 const CLAUDE_POST_TOOL_HOOK_MATCHER = `^(?!${[...CLAUDE_POST_TOOL_HOOK_SKIPPED_TOOLS].map((tool) => `${tool}$`).join("|")}).*`;
 const CLAUDE_TOOL_OUTPUT_TRIM_PREVIEW_CHARS = 24 * 1024;
 const BUFFERED_TEXT_FLUSH_MS = 100;
+/** A tool's progress is read by a person: two new lines a second is plenty. */
+const TOOL_PROGRESS_FLUSH_MS = 500;
+type ToolProgressEvent = Extract<AgentChatEvent, { type: "tool_result" }> & { progress: true };
+const isToolProgressEvent = (event: AgentChatEvent): event is ToolProgressEvent => event.type === "tool_result" && event.progress === true;
 /**
  * A Codex command's joined output goes out early at this size, so one fast
  * burst does not become one very large event before the 100 ms clock fires.
@@ -8926,8 +8934,6 @@ const CODEX_REASONING_EFFORTS: Array<{ effort: string; description: string }> = 
 
 const QUIET_CODEX_NOTIFICATION_METHODS = new Set([
   "item/commandExecution/terminalInteraction",
-  // Counts as the turn's activity (`isCodexUsefulProgressNotification`); its text is not shown.
-  "item/mcpToolCall/progress",
   "remoteControl/status/changed",
   "thread/archived",
   // Codex 0.164 sends its durable read receipt after every turn; ADE keeps its own unread state.
@@ -34977,8 +34983,34 @@ export function createAgentChatService(args: {
     );
   };
 
-  /** Sends the buffered command output now. Safe to call with nothing buffered. */
+  /** Sends the buffered tool progress now. Safe to call with nothing buffered. */
+  const flushBufferedToolProgress = (managed: ManagedChatSession): void => {
+    const buffered = managed.bufferedToolProgress;
+    if (!buffered) return;
+    clearTimeout(buffered.timer);
+    // Cleared first: the emit below re-enters this through `flushBufferedCommandOutput`.
+    managed.bufferedToolProgress = null;
+    if (managed.deleted) return;
+    for (const event of buffered.byItemId.values()) emitLiveOnlyChatEvent(managed, event);
+  };
+
+  /**
+   * How far a running tool is. A tool can say it many times a second and only
+   * the last word counts, so each tool sends at most one line per
+   * `TOOL_PROGRESS_FLUSH_MS`. Any other event of the session flushes it first,
+   * so a tool's progress never follows its result.
+   */
+  const queueToolProgress = (managed: ManagedChatSession, event: ToolProgressEvent): void => {
+    managed.bufferedToolProgress ??= {
+      byItemId: new Map(),
+      timer: setTimeout(() => flushBufferedToolProgress(managed), TOOL_PROGRESS_FLUSH_MS),
+    };
+    managed.bufferedToolProgress.byItemId.set(event.logicalItemId ?? event.itemId, event);
+  };
+
+  /** Sends the buffered tool progress and command output now. Safe to call with nothing buffered. */
   const flushBufferedCommandOutput = (managed: ManagedChatSession): void => {
+    flushBufferedToolProgress(managed);
     const buffered = managed.bufferedCommandOutput;
     if (!buffered) return;
     if (buffered.timer) clearTimeout(buffered.timer);
@@ -35534,6 +35566,10 @@ export function createAgentChatService(args: {
     // A draft warmup has no chat to show an event in, and an event would put
     // an empty chat in every client's list.
     if (managed.draftWarm) return;
+    if (isToolProgressEvent(event)) {
+      queueToolProgress(managed, event);
+      return;
+    }
     if (event.type === "done" && !options.alreadyWritten) {
       if (storageOwed.isMarked()) {
         endTurnWithoutDrive(managed, event, options);
@@ -55528,6 +55564,7 @@ export function createAgentChatService(args: {
     runtime.commandOutputByItemId.clear();
     runtime.commandOutputStorageClosedItemIds.clear();
     runtime.fileDeltaByItemId.clear();
+    runtime.mcpCallByItemId.clear();
     runtime.fileChangesByItemId.clear();
     runtime.webSearchActionsByItemId.clear();
     runtime.agentMessageScopeByTurn.clear();
@@ -58596,6 +58633,8 @@ export function createAgentChatService(args: {
       const mcp = normalizeCodexMcpToolSource(item);
       const label = `${mcp.server}:${mcp.tool}`;
       if (eventKind === "started") {
+        runtime.mcpCallByItemId.set(itemId, { tool: label, mcp });
+        evictOldestEntries(runtime.mcpCallByItemId, MAX_SESSION_MAP_ENTRIES);
         emitChatEvent(managed, {
           type: "activity",
           activity: "tool_calling",
@@ -58612,6 +58651,7 @@ export function createAgentChatService(args: {
         });
       }
       if (eventKind === "completed") {
+        runtime.mcpCallByItemId.delete(itemId);
         const failed = String(item.status ?? "completed") === "failed" || item.error != null;
         const resourceLinks = failed ? [] : parseMcpResultResourceLinks(item.result);
         emitChatEvent(managed, {
@@ -60523,6 +60563,18 @@ export function createAgentChatService(args: {
       return;
     }
 
+    if (method === "item/mcpToolCall/progress") {
+      const itemId = stringOrNull(params.itemId);
+      const message = stringOrNull(params.message);
+      const call = itemId ? runtime.mcpCallByItemId.get(itemId) : undefined;
+      // No call: it ended already, or its row is not in this chat.
+      if (itemId && message && call) {
+        const turnId = turnIdFromParams ?? runtime.itemTurnIdByItemId.get(itemId) ?? runtime.activeTurnId ?? undefined;
+        emitChatEvent(managed, { type: "tool_result", ...call, result: message, progress: true, itemId, turnId, status: "running" });
+      }
+      return;
+    }
+
     if (method === "item/commandExecution/outputDelta") {
       const itemId = String((params.itemId as string | undefined) ?? randomUUID());
       const delta = String((params.delta as string | undefined) ?? "");
@@ -60639,6 +60691,7 @@ export function createAgentChatService(args: {
       runtime.commandOutputByItemId.clear();
       runtime.commandOutputStorageClosedItemIds.clear();
       runtime.fileDeltaByItemId.clear();
+      runtime.mcpCallByItemId.clear();
       runtime.fileChangesByItemId.clear();
       runtime.webSearchActionsByItemId.clear();
       runtime.agentMessageScopeByTurn.clear();
@@ -61703,6 +61756,7 @@ export function createAgentChatService(args: {
       commandOutputByItemId: new Map<string, string>(),
       commandOutputStorageClosedItemIds: new Set<string>(),
       fileDeltaByItemId: new Map<string, string>(),
+      mcpCallByItemId: new Map(),
       fileChangesByItemId: new Map<string, CodexFileChanges>(),
       planTextByItemId: new Map<string, string>(),
       manualCompactionItemIds: new Set<string>(),
@@ -79203,6 +79257,7 @@ export function createAgentChatService(args: {
       managed.runtime.commandOutputByItemId.clear();
       managed.runtime.commandOutputStorageClosedItemIds.clear();
       managed.runtime.fileDeltaByItemId.clear();
+      managed.runtime.mcpCallByItemId.clear();
       managed.runtime.fileChangesByItemId.clear();
       managed.runtime.webSearchActionsByItemId.clear();
       managed.runtime.agentMessageScopeByTurn.clear();
