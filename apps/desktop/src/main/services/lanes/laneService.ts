@@ -33,7 +33,7 @@ import { runGitWithGithubAuthFallback, runGitWithGithubAuthFallbackOrThrow } fro
 import { isGitObjectId, readHeadSymbolicRefViaFs, readRefShaViaFs, resolveGitDirViaFs } from "../git/gitHeadFs";
 import { markFeatureFound } from "../onboarding/featureFound";
 import { reviewIgnoredLaneFiles } from "../git/ignoredWorktreeFiles";
-import { describeUnsavedWorktreeWork, describeWorkInOtherRepos, readWorktreeDirty, UNCOMMITTED_CHANGES_REASON } from "../git/worktreeState";
+import { describeUnsavedWorktreeWork, describeWorkInOtherRepos, readWorktreeDirty, readWorktreeWork, UNCOMMITTED_CHANGES_REASON } from "../git/worktreeState";
 import {
   applySavedLaneFiles,
   createRestoredLaneBranches,
@@ -53,9 +53,9 @@ import { runGitPushOrThrow } from "../git/gitPushFailure";
 import { revealLeanPrimaryWork } from "../projects/cloudPartialClone";
 import { findBuiltOnMergedPr, listRecentMergedPrHeads, rebaseArgsFor } from "./laneBuiltOnMerged";
 import { GIT_ENGLISH_MESSAGES_ENV } from "../git/gitReadEnv";
-import { changesAlreadyIn, hasLocalBranch } from "../git/branchSafety";
+import { hasLocalBranch } from "../git/branchSafety";
+import { commitsNotOnGithub, type CommitsNotOnGithub, type LanePullRequestHead } from "../git/savedOnGithub";
 import { hasNoCommitYet } from "../git/firstCommit";
-import { FIRST_COMMIT } from "../../../../../account-directory/src/artifacts/contract";
 import { detachPullRequestRowsForLane, deletePullRequestChatLinksForSessions } from "../prs/pullRequestRowCleanup";
 import { isWithinDir, normalizeBranchName, parseDiffNameOnly, pathEntryExists, resolvePathWithinRoot } from "../shared/utils";
 import { fetchRemoteTrackingBranch } from "../shared/remoteTrackingBranch";
@@ -1980,6 +1980,27 @@ export function createLaneService({
         shouldUpdateAgentSummary ? 1 : 0,
       ],
     );
+  };
+
+  /** The pull requests DAEX recorded for the lane, unlinked ones too: GitHub keeps what they hold either way. */
+  const lanePullRequestHeads = (laneId: string): LanePullRequestHead[] =>
+    db.all<{ github_pr_number: number; head_sha: string | null; state: string }>(
+      "select github_pr_number, head_sha, state from pull_requests where project_id = ? and lane_id = ?",
+      [projectId, laneId],
+    ).map((pull) => ({
+      number: Number(pull.github_pr_number),
+      // An open one can still move, and GitHub keeps only the last.
+      sha: pull.state === "merged" || pull.state === "closed" ? pull.head_sha?.trim().toLowerCase() || null : null,
+    }));
+
+  /** The remote's base branch, where a merged lane's changes landed. */
+  const remoteBaseCommit = async (row: { base_ref: string | null }, cwd: string, timeoutMs: number): Promise<string | null> => {
+    const baseName = row.base_ref ? branchNameForDelete(row.base_ref, "origin") : "";
+    for (const candidate of ["refs/remotes/origin/HEAD", ...(baseName ? [`refs/remotes/origin/${baseName}`] : [])]) {
+      const found = await runGit(["rev-parse", "--verify", "--quiet", `${candidate}^{commit}`], { cwd, timeoutMs });
+      if (found.exitCode === 0 && found.stdout.trim()) return found.stdout.trim();
+    }
+    return null;
   };
 
   const getLaneRow = (laneId: string | null) => {
@@ -10158,10 +10179,18 @@ export function createLaneService({
       const cwd = worktreeUsable ? row.worktree_path : projectRoot;
       // Side by side: the dialog waits for these, and ls-remote is a network
       // round trip that needs nothing from the two local reads.
-      const [dirty, unpushed, remoteCheck] = await Promise.all([
-        worktreeUsable ? readWorktreeDirty(row.worktree_path, 6_000) : false,
+      const [work, unpushed, remoteCheck] = await Promise.all([
+        worktreeUsable ? readWorktreeWork(row.worktree_path, 6_000) : { dirty: false, files: 0 },
         riskBranchName
-          ? runGit(["rev-list", "--count", riskBranchName, "--not", "--remotes"], { cwd, timeoutMs: 8_000 })
+          ? runGit(["rev-list", "--count", riskBranchName, "--not", "--remotes"], { cwd, timeoutMs: 8_000 }).then(async (counted): Promise<CommitsNotOnGithub> => {
+              const count = counted.exitCode === 0 ? Number.parseInt(counted.stdout.trim(), 10) || 0 : 0;
+              if (count === 0) return { count: 0, unchecked: false };
+              return await commitsNotOnGithub({
+                cwd, ref: riskBranchName, count, timeoutMs: 8_000,
+                base: await remoteBaseCommit(row, cwd, 8_000),
+                pullRequests: lanePullRequestHeads(laneId),
+              });
+            })
           : null,
         riskBranchName
           ? runGitWithGithubAuthFallback(
@@ -10170,7 +10199,7 @@ export function createLaneService({
             )
           : null,
       ]);
-      const unpushedCommitCount = unpushed?.exitCode === 0 ? Number.parseInt(unpushed.stdout.trim(), 10) || 0 : 0;
+      const unpushedCommitCount = unpushed?.count ?? 0;
       const hasUnpushedCommits = unpushedCommitCount > 0;
       const remoteBranchExists = remoteCheck?.exitCode === 0 && remoteCheck.stdout.trim().length > 0;
       const activeChatCount = teardownDeps?.agentChatService?.countActiveForLane(laneId) ?? 0;
@@ -10179,9 +10208,11 @@ export function createLaneService({
       return {
         laneId,
         branchRef: row.branch_ref ?? null,
-        dirty,
+        dirty: work.dirty,
+        ...(work.files > 0 ? { changedFileCount: work.files } : {}),
         hasUnpushedCommits,
         unpushedCommitCount,
+        ...(unpushed?.unchecked ? { unpushedUnchecked: true } : {}),
         remoteBranchExists,
         activeChatCount,
         activePtyCount,
@@ -10212,14 +10243,15 @@ export function createLaneService({
      * branch, and on what the folder has checked out, that no remote-tracking
      * branch has: a lane whose branch is its base (the primary lane) is
      * measured against GitHub, not against itself. Commits whose changes are
-     * already all in the remote's base branch count as saved: a branch that
-     * was squash-merged and then deleted on GitHub has no tracking ref left,
-     * but nothing on it would be lost. `setAside`: Archive & Reclaim kept
-     * uncommitted files of the lane in this repository and no push carries
-     * them. Throws when any of it can't be read, so "unreadable" is never
-     * taken for "nothing to save".
+     * already all in the remote's base branch count as saved, and so does what
+     * a pull request on GitHub holds (`savedOnGithub.ts`): nothing on it would
+     * be lost. `unchecked`: those commits may be on GitHub, which didn't
+     * answer. `changedFiles`: how many files `dirty` means, when it is files.
+     * `setAside`: Archive & Reclaim kept uncommitted files of the lane in this
+     * repository and no push carries them. Throws when any of it can't be
+     * read, so "unreadable" is never taken for "nothing to save".
      */
-    async readUnsavedWork(laneId: string): Promise<{ dirty: boolean; unpushedCommits: number; setAside: boolean }> {
+    async readUnsavedWork(laneId: string): Promise<{ dirty: boolean; unpushedCommits: number; setAside: boolean; changedFiles?: number; unchecked?: true }> {
       const row = getLaneRow(laneId);
       if (!row) throw new Error(`Lane not found: ${laneId}`);
       const hasFolder = Boolean(row.worktree_path) && pathEntryExists(row.worktree_path);
@@ -10230,11 +10262,7 @@ export function createLaneService({
       if (hasFolder) await revealLeanPrimaryWork(row.worktree_path, logger);
       const notOnRemotes = async (ref: string, cwd: string): Promise<number> => {
         const result = await runGit(["rev-list", "--count", ref, "--not", "--remotes"], { cwd, timeoutMs: UNSAVED_WORK_GIT_TIMEOUT_MS });
-        if (result.exitCode === 0) {
-          const count = Number.parseInt(result.stdout.trim(), 10) || 0;
-          // The first commit DAEX makes in an empty project holds no work.
-          return count === 1 && (await runGit(["rev-parse", ref], { cwd, timeoutMs: UNSAVED_WORK_GIT_TIMEOUT_MS })).stdout.trim() === FIRST_COMMIT.oid ? 0 : count;
-        }
+        if (result.exitCode === 0) return Number.parseInt(result.stdout.trim(), 10) || 0;
         // A main folder with no commit yet: its files, if any, show as uncommitted work.
         if (ref === "HEAD" && row.lane_type === "primary" && await hasNoCommitYet(cwd, UNSAVED_WORK_GIT_TIMEOUT_MS)) return 0;
         // A branch that no longer exists holds no commits; any other failure is unreadable.
@@ -10242,20 +10270,14 @@ export function createLaneService({
         const reason = result.timedOut ? "timed out" : result.stderr.trim().split(/\r?\n/, 1)[0] || `exit ${result.exitCode}`;
         throw new Error(`${BRAND.NAME} couldn't count the commits on ${ref} that GitHub doesn't have (${reason}).`);
       };
-      // The remote's base branch, where a merged lane's changes landed.
-      const baseOnRemote = async (cwd: string): Promise<string | null> => {
-        const baseName = row.base_ref ? branchNameForDelete(row.base_ref, "origin") : "";
-        for (const candidate of ["refs/remotes/origin/HEAD", ...(baseName ? [`refs/remotes/origin/${baseName}`] : [])]) {
-          const found = await runGit(["rev-parse", "--verify", "--quiet", `${candidate}^{commit}`], { cwd, timeoutMs: UNSAVED_WORK_GIT_TIMEOUT_MS });
-          if (found.exitCode === 0 && found.stdout.trim()) return found.stdout.trim();
-        }
-        return null;
-      };
+      const pullRequests = lanePullRequestHeads(laneId);
+      let unchecked = false;
       const unsavedCommits = async (ref: string, cwd: string): Promise<number> => {
         const count = await notOnRemotes(ref, cwd);
         if (count === 0) return 0;
-        const base = await baseOnRemote(cwd);
-        return base && (await changesAlreadyIn(cwd, base, ref, UNSAVED_WORK_GIT_TIMEOUT_MS)) ? 0 : count;
+        const left = await commitsNotOnGithub({ cwd, ref, count, base: await remoteBaseCommit(row, cwd, UNSAVED_WORK_GIT_TIMEOUT_MS), pullRequests, timeoutMs: UNSAVED_WORK_GIT_TIMEOUT_MS });
+        if (left.unchecked) unchecked = true;
+        return left.count;
       };
       // Files a reclaim set aside when it removed the folder: git holds them, no branch does.
       const setAside = async (): Promise<boolean> => {
@@ -10264,17 +10286,24 @@ export function createLaneService({
         }
         return false;
       };
-      const [filesSetAside, dirtyAtStart, branchCommits, folderCommits] = await Promise.all([
+      const readFolder = async () => (hasFolder ? await readWorktreeWork(row.worktree_path, UNSAVED_WORK_GIT_TIMEOUT_MS) : { dirty: false, files: 0 });
+      const [filesSetAside, atStart, branchCommits, folderCommits] = await Promise.all([
         setAside(),
-        hasFolder ? readWorktreeDirty(row.worktree_path, UNSAVED_WORK_GIT_TIMEOUT_MS) : false,
+        readFolder(),
         Promise.all(localBranchNamesOfLaneRef(row.branch_ref).map((branch) => unsavedCommits(`refs/heads/${branch}`, projectRoot)))
           .then((counts) => Math.max(0, ...counts)),
         hasFolder ? unsavedCommits("HEAD", row.worktree_path) : 0,
       ]);
       // The commit reads can take a while on a cold disk; a file changed
       // meanwhile shows in one more read of the tree after them.
-      const dirty = dirtyAtStart || (hasFolder ? await readWorktreeDirty(row.worktree_path, UNSAVED_WORK_GIT_TIMEOUT_MS) : false);
-      return { dirty, unpushedCommits: Math.max(branchCommits, folderCommits), setAside: filesSetAside };
+      const work = atStart.dirty ? atStart : await readFolder();
+      return {
+        dirty: work.dirty,
+        unpushedCommits: Math.max(branchCommits, folderCommits),
+        setAside: filesSetAside,
+        ...(work.files > 0 ? { changedFiles: work.files } : {}),
+        ...(unchecked ? { unchecked: true as const } : {}),
+      };
     },
 
     /**

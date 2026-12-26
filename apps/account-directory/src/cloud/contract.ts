@@ -128,6 +128,9 @@ import type { CloudPlanId } from "./billingPaths";
  * `{ onlyIfRestedAt }` (the `backups.restedAt` a work check read the lane's
  * work from): the same guard for any delete, and the rest must still be that
  * one; else 409 `work_changed` (or the codes above), and nothing is deleted.
+ * `{ saveFirst: true }` (a lane's delete that found work that is only there): its work is saved first, for the 30-day undo
+ * (`CloudDeletedLane`); 409 `work_not_saved` with the reason when it can't be, and nothing is deleted. An older server
+ * ignores it and keeps no copy.
  * `POST /cloud/instances` with `{ moveFromInstanceId }` gives the new computer
  * that computer's disk (a move). A move never counts against the computer
  * limit (its computer replaces the old one).
@@ -247,6 +250,8 @@ export const CLOUD_PATHS = {
   launches: "/cloud/launches",
   /** `POST CloudRunnerChatMoveRequest`: what a chat borrowed follows it to its new chat id (`runnerComputers.ts`). Rows only; wakes nothing. */
   runnerChat: "/cloud/runner-chat",
+  /** `POST { chatIds, archived }`: these chats were archived, so what they borrowed goes once it rests with nothing to lose (`laneArchive.ts`), or came back. An older server answers 404. */
+  runnerChatsArchived: "/cloud/runner-chat/archived",
   /** A computer moved to the other kind by the server (`moves.ts`): `GET` the list, `GET`/`DELETE` `/:move`. Started with `POST /cloud/instances/:id/move`. */
   moves: "/cloud/moves",
   frees: "/cloud/frees",
@@ -270,6 +275,10 @@ export const CLOUD_PATHS = {
   mentions: "/cloud/mentions",
   /** Fork capsules saved at rest (`forkCapsules.ts`). */
   capsules: "/cloud/capsules",
+  /** Lanes the person deleted in the last 30 days, with saved work (`deletedLanes.ts`). */
+  deletedLanes: "/cloud/lanes/deleted",
+  /** `POST /:lane { archived: boolean }`: archives or unarchives a lane with nothing awake (`laneArchive.ts`). An older server answers 404. */
+  laneArchive: "/cloud/lanes/archived",
   /** Lane backups saved at rest: each lane's unpushed work (`laneBackups.ts`). */
   backups: "/cloud/backups",
   /** Per-repo warm snapshots scoped strictly to the authenticated account (`repoSnapshots.ts`). */
@@ -520,6 +529,33 @@ export type CloudLaneMovedRequest = { toMachineKey: string; keepBackups: boolean
 /** A lane's last size: one of the four sizes, or a DAEX Cloud Mac (`CloudLaneWithoutComputer.sizeId`). */
 export type CloudLaneSizeId = CloudTierId | "mac";
 
+/** How long the saved work of a deleted cloud lane is kept: as long as a local lane's (`DELETED_LANE_KEEP_DAYS`). */
+export const CLOUD_DELETED_LANE_KEEP_MS = 30 * 24 * 60 * 60_000;
+
+/** The refusal of a delete with `saveFirst` whose work couldn't be saved: nothing was deleted. */
+export const CLOUD_WORK_NOT_SAVED_CODE = "work_not_saved";
+/** Longest a save before a delete takes (`saveBeforeDelete`), as a client waits for it. */
+export const CLOUD_SAVE_FIRST_TIMEOUT_MS = 7 * 60_000;
+
+/**
+ * A cloud lane the person deleted, whose saved work can still come back:
+ *   GET    /cloud/lanes/deleted                { lanes: CloudDeletedLane[] }
+ *   POST   /cloud/lanes/deleted/:lane/restore  { ok }: a lane without a computer again; its next message makes one, with the work
+ *   DELETE /cloud/lanes/deleted/:lane          { ok }: the saved work goes now
+ * An older server answers 404 to each. `commits` and `files` count what was not on GitHub.
+ */
+export type CloudDeletedLane = {
+  laneId: string;
+  laneName: string;
+  projectOrigin: string | null;
+  branchRef: string | null;
+  deletedAt: number;
+  expiresAt: number;
+  commits: number;
+  files: number;
+  bytes: number;
+};
+
 export type CloudLaneWithoutComputer = {
   laneId: string;
   laneName: string;
@@ -561,6 +597,8 @@ export type CloudLaneWithoutComputer = {
   formerMachineKey: string | null;
   /** When the computer went, in ms. */
   since: number;
+  /** The person archived the lane, in ms: listed with the archived lanes, not the active ones. Left out for a lane that isn't. */
+  archivedAt?: number;
 };
 
 export type CloudInstance = {
@@ -1055,9 +1093,11 @@ export type CloudComputerStatus = {
  * the rest. Folders that come back with a build or an install
  * (`node_modules`, `dist`) are left out and only counted in `rebuildable`.
  * `incomplete`: some lane couldn't be read (a timeout, a broken worktree), so
- * there may be more than listed; an older brain leaves it out.
+ * there may be more than listed; an older brain leaves it out. `copied`: this
+ * brain puts small ones in the saved copy at each rest and reports the
+ * computer as not saved when one doesn't fit, so a cleanup loses none of them.
  */
-export type CloudIgnoredFiles = { checkedAt: number; paths: string[]; more: number; rebuildable: number; incomplete?: boolean };
+export type CloudIgnoredFiles = { checkedAt: number; paths: string[]; more: number; rebuildable: number; incomplete?: boolean; copied?: boolean };
 export const CLOUD_IGNORED_FILES_MAX_PATHS = 10;
 
 /**
@@ -1825,6 +1865,7 @@ export function ignoredFilesList(ignored: Pick<CloudIgnoredFiles, "paths" | "mor
  */
 export function ignoredFilesSentence(ignored: CloudIgnoredFiles | null | undefined): string {
   if (!ignored) return "DAEX doesn't know yet which files git ignores on it (such as .env or a local database); those are never saved, so they won't be kept.";
+  if (ignored.copied) return "Files that Git ignores (such as .env) are saved too.";
   const list = ignoredFilesList(ignored);
   const builds = ignored.rebuildable > 0 ? " Build and install folders such as node_modules aren't listed: they come back when you build." : "";
   if (ignored.incomplete) {
@@ -2033,7 +2074,7 @@ export function idleHeldWords(
   if (laneName && reason.startsWith(`${laneName}: `)) reason = reason.slice(laneName.length + 2);
   const ignored = entry.ignoredFiles ?? null;
   const list = ignored ? ignoredFilesList(ignored) : null;
-  const ignoredLine = !ignored
+  const ignoredLine = ignored?.copied ? null : !ignored
     ? "Files git ignores, such as .env, are never saved."
     : list
       ? `Files git ignores are never saved: ${list}.${ignored.incomplete ? ` ${BRAND.NAME} couldn't read every lane, so there may be more.` : ""}`
@@ -3129,6 +3170,17 @@ export type CloudBackupKind = "bundle" | "patch";
 export const CLOUD_BACKUP_MAX_BYTES = 50 * 1024 * 1024;
 /** One part of a backup: under the Worker's memory, as a capsule part. */
 export const CLOUD_BACKUP_MAX_PART_BYTES = 6 * 1024 * 1024;
+/**
+ * The files of a lane that git ignores (`.env`), in a backup of their own beside the lane's, with this id prefix:
+ * a delete of the lane takes them at once, while the lane's own work is kept for the undo. Never in git, on GitHub, in a
+ * log, an error or an event.
+ */
+export const IGNORED_FILES_ID_PREFIX = "ignored:";
+/** Larger ones are not saved, and the computer is then kept: one file, and all files of a lane together. */
+export const CLOUD_IGNORED_FILE_MAX_BYTES = 2 * 1024 * 1024;
+export const CLOUD_IGNORED_FILES_MAX_BYTES = 20 * 1024 * 1024;
+/** Said when a lane's ignored files don't fit. Never names one. */
+export const CLOUD_BACKUP_IGNORED_FILES_SENTENCE = "Some files here that Git ignores (such as a local database) are too large to save. Until then, DAEX keeps this lane's computer.";
 /** Most stored bytes of one account's backups, as the fork capsules: about 20 lanes at the full lane cap. */
 export const CLOUD_BACKUP_MAX_ACCOUNT_BYTES = 1024 * 1024 * 1024;
 /** The `work-state` line of stashes that the computer's last push saved. Stashes made since have another id. */
@@ -3229,6 +3281,8 @@ export type CloudBackupReport = {
   reportId: string;
   complete: boolean;
   lanes: CloudBackupLaneReport[];
+  /** Every lane on this computer is archived, since then (ms): it goes once it rests with this save (`laneArchive.ts`). */
+  archivedAt?: number | null;
 };
 /** `current`: every lane is clean or has its backup on the server. */
 export type CloudBackupReportState = "current" | "failed";
@@ -3239,6 +3293,8 @@ export type CloudBackupSaveSummary = {
   unchanged: number;
   clean: number;
   failed: number;
+  /** Some files that git ignores are not in a saved copy, so a delete would lose them. An older DAEX saves none and leaves it out. */
+  ignoredFilesLeft?: boolean;
 };
 /** What the person sees of a computer whose lanes are not all saved (the cleanup keeps it). */
 export type CloudBackupProblem = { laneId: string; laneName: string | null; reason: string };
@@ -3471,6 +3527,8 @@ export type CloudLaneOverview = {
     /** Older servers leave these out. */
     & Partial<Pick<CloudLaneWithoutComputer, "type" | "cpu" | "memoryGb">> | null;
   prState: CloudLaneWork["prState"];
+  /** The person archived the lane, in ms: no active list shows it or its chats. Left out for a lane that isn't, and by older servers. */
+  archivedAt?: number;
   /**
    * The lane's pull requests, at most `CLOUD_LANE_MAX_PRS`: the one of its
    * Upstream task when the computer saved no row for it, then what the computer

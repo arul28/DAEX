@@ -132,9 +132,10 @@ import type {
   CloudUpstreamGithub, CloudUpstreamGithubDisconnected, CloudUpstreamGithubSignIn, CloudUpstreamGithubStart, CloudUpstreamGithubStarted,
   CloudUpstreamHome, CloudUpstreamIssueDetail, CloudUpstreamJoin, CloudUpstreamJoinAnswer, CloudUpstreamStart, CloudUpstreamTask,
 } from "../../../account-directory/src/cloud/contract";
-import type { CloudComputerSignInAnswer, CloudLaneMovedRequest, CloudLaneWithoutComputer, CloudMacViewLink, CloudMacViewRequest } from "../../../account-directory/src/cloud/contract";
+import type { CloudComputerSignInAnswer, CloudDeletedLane, CloudLaneMovedRequest, CloudLaneWithoutComputer, CloudMacViewLink, CloudMacViewRequest } from "../../../account-directory/src/cloud/contract";
 import type { CloudScoutTexts, CloudScoutTextsConnected, CloudScoutTextSend, CloudScoutTextSent, CloudScoutTextsSetup } from "../../../account-directory/src/cloud/contract";
-import { cloudInstanceMacViewPath, cloudScoutTextFilePath, cloudScoutTextsOffPath } from "../../../account-directory/src/cloud/contract";
+import { CLOUD_SAVE_FIRST_TIMEOUT_MS, cloudInstanceMacViewPath, cloudScoutTextFilePath, cloudScoutTextsOffPath } from "../../../account-directory/src/cloud/contract";
+import type { CloudLaneArchiveAnswer } from "./cloudLaneLife";
 import type { CloudMentionModelsAnswer } from "../../../account-directory/src/cloud/contract";
 import { cloudMacViewLinkOf } from "./cloudMac";
 import type { CloudResizeResources, CloudSignInAsk } from "./cloudMachineActions";
@@ -696,9 +697,9 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
      */
     deleteComputer: (
       instanceId: string,
-      args: { who?: string | null; reason?: string | null; keepLane?: { branchRef: string | null; onlyIfSaved?: boolean }; keepChats?: boolean; onlyIfRestedAt?: number } = {},
+      args: { who?: string | null; reason?: string | null; keepLane?: { branchRef: string | null; onlyIfSaved?: boolean }; keepChats?: boolean; onlyIfRestedAt?: number; saveFirst?: boolean } = {},
     ) =>
-      request<{ deleted: true }>("DELETE", instancePath(instanceId), { body: args }),
+      request<{ deleted: true }>("DELETE", instancePath(instanceId), { body: args, ...(args.saveFirst ? { timeoutMs: CLOUD_SAVE_FIRST_TIMEOUT_MS } : {}) }),
     /** Runs a shell command on the computer; set `onlyIfRunning` to fail with 409 `computer_asleep` instead of waking a resting box. */
     exec: (instanceId: string, command: string, timeoutMs: number, options?: { onlyIfRunning?: boolean }) =>
       request<{ exitCode: number; stdout: string; stderr: string }>("POST", `${instancePath(instanceId)}/exec`, {
@@ -758,6 +759,23 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       (await orNullOn404(() => request<{ lanes?: CloudLaneWithoutComputer[] }>("GET", CLOUD_PATHS.lanesWithoutComputer)))?.lanes ?? [],
     forgetLaneWithoutComputer: (laneId: string) =>
       request<{ forgotten?: boolean }>("DELETE", `${CLOUD_PATHS.lanesWithoutComputer}/${encodeURIComponent(laneId)}`),
+    /** Archives or unarchives a cloud lane with nothing awake (`laneArchive.ts`). */
+    archiveLane: async (laneId: string, archived: boolean): Promise<CloudLaneArchiveAnswer> => {
+      try {
+        const answer = await orNullOn404(() => request<{ ok?: boolean }>("POST", `${CLOUD_PATHS.laneArchive}/${encodeURIComponent(laneId)}`, { body: { archived } }));
+        return answer ? "ok" : "unsupported";
+      } catch (error) {
+        if (error instanceof CloudApiError && error.code === "computer_awake") return "awake";
+        throw error;
+      }
+    },
+    /** The cloud lanes deleted in the last 30 days, with saved work. Null from an older server, which keeps none. */
+    deletedLanes: async (): Promise<CloudDeletedLane[] | null> => {
+      const answer = await orNullOn404(() => request<{ lanes?: CloudDeletedLane[] }>("GET", CLOUD_PATHS.deletedLanes));
+      return answer ? answer.lanes ?? [] : null;
+    },
+    restoreDeletedLane: (laneId: string) => request<{ ok?: boolean }>("POST", `${CLOUD_PATHS.deletedLanes}/${encodeURIComponent(laneId)}/restore`, { body: {} }),
+    removeDeletedLane: (laneId: string) => request<{ ok?: boolean }>("DELETE", `${CLOUD_PATHS.deletedLanes}/${encodeURIComponent(laneId)}`),
     /**
      * The kept lane came back on this machine (`toMachineKey`): its record goes, and its
      * data under every other key; what moved here stays. An older server answers 404 and deletes nothing.

@@ -99,6 +99,8 @@ function restoreWork(work: CloudKeptLaneRestorePreview["work"]): string | null {
  * which go with the computer: named when the computer said which.
  */
 function ignoredFilesNote(ignored: CloudIgnoredFiles | null | undefined, asleep: boolean): string | null {
+  // The saved copy has them, and the move from it puts them back.
+  if (asleep && ignored?.copied) return null;
   const after = asleep ? " To copy them first, wake the computer and move the lane from there." : " Copy them yourself first if you need them.";
   if (!ignored) return `Files git ignores (such as .env) don't move, and they go with the computer.${after}`;
   const list = ignoredFilesList(ignored);

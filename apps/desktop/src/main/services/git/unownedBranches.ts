@@ -6,7 +6,7 @@ import { localBranchNamesOfLaneRef } from "../../../shared/laneBaseResolution";
 import { changesAlreadyIn } from "./branchSafety";
 import { runGit } from "./git";
 import { GIT_ENGLISH_MESSAGES_ENV, GIT_NO_LAZY_FETCH_ENV } from "./gitReadEnv";
-import { runGitWithGithubAuthFallback } from "./gitTransportAuth";
+import { readGithubTips } from "./savedOnGithub";
 
 /**
  * Work on a local branch that no lane names (`git switch -c x`, a commit, and
@@ -21,6 +21,8 @@ export type UnownedBranch = {
   ahead: number;
   /** Whether no branch on GitHub has this commit of the branch. */
   offGithub: (commit: string) => boolean;
+  /** GitHub didn't answer: a pull request there may hold it. */
+  unchecked?: true;
 };
 
 const READ_TIMEOUT_MS = 60_000;
@@ -50,13 +52,6 @@ async function wholeAnswer(cwd: string, args: string[], stdin?: string): Promise
     throw new Error(`${BRAND.NAME} couldn't read this project's branches (${result.stderr.trim().split(/\r?\n/, 1)[0] || `git ${args[0]}`}).`);
   }
   return { lines: result.stdout.split(/\r?\n/).filter(Boolean), stderr: result.stderr };
-}
-
-/** The commits GitHub keeps for its pull requests, after their branches are gone too. None when it doesn't say: their branches then count as not saved. */
-async function pullRequestHeads(cwd: string): Promise<string[]> {
-  const listed = await runGitWithGithubAuthFallback(["ls-remote", "origin", "refs/pull/*/head"], { cwd, timeoutMs: 30_000, maxOutputBytes: MAX_OUTPUT_BYTES, env: READ_ENV });
-  if (listed.exitCode !== 0 || listed.timedOut || listed.stdoutTruncated) return [];
-  return listed.stdout.split(/\r?\n/).map((line) => line.split(/\s/, 1)[0] ?? "").filter(Boolean);
 }
 
 /**
@@ -120,7 +115,9 @@ export async function readUnownedBranches(args: {
   const lanesHold = heads.filter(({ name }) => isOwned(name)).map(({ sha }) => sha);
   let branches = left(free, missingFrom(lanesHold));
   if (branches.length === 0) return [];
-  branches = left(branches, missingFrom([...lanesHold, ...await pullRequestHeads(cwd)]));
+  // GitHub keeps a pull request's commits after its branch is gone too. No answer: these count as not saved.
+  const github = await readGithubTips(cwd);
+  if (github.ok) branches = left(branches, missingFrom([...lanesHold, ...github.tips]));
 
   // Squash-merged: its changes are in the default branch, as far as GitHub has that one.
   const base = defaultBranch && !missing.has(defaultBranch) ? defaultBranch : null;
@@ -136,5 +133,5 @@ export async function readUnownedBranches(args: {
     if (args.mayGoOn?.() === false) break;
     if (!(await conflicts(sha)) && await changesFiles(sha) && await changesAlreadyIn(cwd, base!, sha, SQUASH_CHECK_TIMEOUT_MS)) merged.add(branch);
   }
-  return branches.filter((branch) => !merged.has(branch)).map(({ name, sha }) => ({ name, tip: sha, ahead: missingFrom([sha]).size, offGithub: (commit) => missing.has(commit) }));
+  return branches.filter((branch) => !merged.has(branch)).map(({ name, sha }) => ({ name, tip: sha, ahead: missingFrom([sha]).size, offGithub: (commit) => missing.has(commit), ...(github.ok ? {} : { unchecked: true as const }) }));
 }

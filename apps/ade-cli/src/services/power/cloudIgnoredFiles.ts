@@ -1,8 +1,8 @@
 /**
  * The files git ignores in a cloud computer's lanes (`.env`, a local
- * database): ADE Cloud's idle cleanup commits and pushes the work before it
- * deletes an unused computer, and git never pushes these, so its warning
- * lists them. The brain reads them at its idle step, while it is awake
+ * database): no push carries them. The small ones go in the lane's saved copy
+ * (`cloudIgnoredCopy.ts`, which goes by `ignoredEntryKind` too), and one that
+ * doesn't fit keeps the computer. The brain reads them at its idle step, while it is awake
  * anyway, and sends a short summary with its disk report; nothing wakes a
  * computer to look.
  *
@@ -27,13 +27,26 @@ const REBUILDABLE = new Set([
   "node_modules", "dist", "build", "out", ".next", ".nuxt", ".output", ".svelte-kit", ".turbo", ".cache", ".parcel-cache", ".vite",
   "target", "coverage", "__pycache__", ".venv", "venv", ".tox", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".gradle",
   "DerivedData", "Pods", ".dart_tool", ".expo", ".angular", "obj",
+  "bower_components", ".pnpm-store", ".nyc_output", "htmlcov", "test-results", "playwright-report", "storybook-static",
 ]);
+
+/** Files a build writes again, wherever they are. */
+const REBUILDABLE_FILE = /(?:^|\/)(?:[^/]+\.tsbuildinfo|\.eslintcache|\.DS_Store)$/;
 
 /** ADE's own folder (its lanes' worktrees live there) and git's: never the person's files. */
 const NOT_THE_PERSONS = new Set([...ADE_DIR_NAMES, ".git"]);
 
 /** Named first: what people most often lose and miss. */
 const LIKELY_PRECIOUS = /(^|\/|: )(\.env[^/]*|[^/]*\.(db|sqlite|sqlite3|pem|key|p12|keystore|jks)|secrets?[^/]*|credentials[^/]*|\.npmrc|\.netrc)\/?$/i;
+
+/** What an entry of git's list is: DAEX's own or git's, what a build or an install makes again, or the person's. A folder ends in "/". */
+export function ignoredEntryKind(entry: string): "not_theirs" | "rebuildable" | "theirs" {
+  const segments = entry.replace(/\/$/, "").split("/");
+  if (NOT_THE_PERSONS.has(segments[0]!)) return "not_theirs";
+  // Only folders count as rebuildable: a file named `build` is the person's.
+  const folders = entry.endsWith("/") ? segments : segments.slice(0, -1);
+  return folders.some((segment) => REBUILDABLE.has(segment)) || REBUILDABLE_FILE.test(entry) ? "rebuildable" : "theirs";
+}
 
 type Run = (cwd: string) => Promise<string>;
 
@@ -66,13 +79,9 @@ export function summarizeIgnoredFiles(
     for (const raw of lane.paths) {
       const path = raw.trim();
       if (!path) continue;
-      const first = path.split("/")[0]!;
-      if (NOT_THE_PERSONS.has(first)) continue;
-      // Only folders count as rebuildable: a file named `build` is the person's.
-      // git ends a whole ignored folder with "/", so the last segment is a folder only then.
-      const segments = path.replace(/\/$/, "").split("/");
-      const folders = path.endsWith("/") ? segments : segments.slice(0, -1);
-      if (folders.some((segment) => REBUILDABLE.has(segment))) {
+      const kind = ignoredEntryKind(path);
+      if (kind === "not_theirs") continue;
+      if (kind === "rebuildable") {
         rebuildable += 1;
         continue;
       }
@@ -86,6 +95,7 @@ export function summarizeIgnoredFiles(
     paths,
     more: kept.length - paths.length + (extra.skipped ?? 0),
     rebuildable,
+    copied: true,
     ...(extra.incomplete ? { incomplete: true } : {}),
   };
 }

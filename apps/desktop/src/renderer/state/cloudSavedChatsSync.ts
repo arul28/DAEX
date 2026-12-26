@@ -822,12 +822,17 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
     // already includes the first page of saved chats alongside lanes, sessions,
     // and Git summaries. For a repo-less resting cloud folder, list by machineKey.
     let overviewFailed = false;
-    const overview = await readProjectOverview(context.projectKey).catch((error: unknown) => {
+    const answer = await readProjectOverview(context.projectKey).catch((error: unknown) => {
       console.warn("[cloud] the project overview read failed", error instanceof Error ? error.message : String(error));
       overviewFailed = true;
       return null;
     });
     if (!stillWanted(context)) return;
+    // An archived lane and its chats are in Settings › Deleted & Archived, and in no list here.
+    const archivedLaneIds = new Set((answer?.lanes ?? []).flatMap((lane) => (lane.archivedAt != null ? [lane.laneId] : [])));
+    const overview = answer && archivedLaneIds.size
+      ? { ...answer, lanes: answer.lanes.filter((lane) => !archivedLaneIds.has(lane.laneId)), sessions: answer.sessions?.filter((row) => !row.laneId || !archivedLaneIds.has(row.laneId)) }
+      : answer;
     let list: { chats: CloudSavedChatRow[]; partMissing: boolean } | null;
     if (overview && Array.isArray(overview.chats)) {
       // Overview carries a smaller first page (50 rows vs 500), so allow a full
@@ -868,6 +873,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
         : (context.projectId != null && row.projectId === context.projectId))
       && !scoutChats.has(row.chatId)
       && !isNativeSubagentCopy(row)
+      && !(row.laneId && archivedLaneIds.has(row.laneId))
       && !deletedAfter(startTick, row.laneId, row.chatId),
     ).map((row) => withLaterPatches(startTick, row.chatId, row));
     for (const row of routeSavedChatsToLaneComputers(projectChats)) {
@@ -1088,7 +1094,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
       const machineKey = computer.machineKey;
       // A machine whose every saved chat now shows from another computer
       // still gets its lane row here.
-      if (!machineKey || showsSavedChats.has(machineKey) || goneMachineKeys.has(machineKey.toLowerCase())) continue;
+      if (!machineKey || archivedLaneIds.has(computer.laneId) || showsSavedChats.has(machineKey) || goneMachineKeys.has(machineKey.toLowerCase())) continue;
       if (!computer.projectOrigin || !sameRepositoryNow(computer.projectOrigin, context.projectKey)) continue;
       const connection = connectionFor(context.connections, machineKey, computer.instanceId);
       if (liveHere(connection)) continue;

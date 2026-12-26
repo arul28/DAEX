@@ -1531,6 +1531,8 @@ export type CloudMachineActionArgs = {
   keepChats?: boolean;
   /** For `delete`: go only while the computer still rests from this rest (`CloudLaneDeleteOptions.onlyIfRestedAt`). */
   onlyIfRestedAt?: number;
+  /** For `delete`: save the lane's work first (`CloudLaneDeleteOptions.saveFirst`). */
+  saveFirst?: boolean;
 };
 
 export type CloudMachineActionResult = {
@@ -1545,6 +1547,8 @@ export type CloudMachineActionResult = {
   blocker: "rate_limited" | "out_of_hours" | "computer_limit" | "over_plan_limits" | null;
   /** With `computer_limit`: what the limit card shows (the server's `CloudComputerLimitDetail`). */
   computerLimit?: CloudComputerLimitDetail | null;
+  /** For `delete` with `saveFirst`: nothing was deleted, because the work couldn't be saved. */
+  notSaved?: boolean;
   /** For `delete`: the box is gone but its account row could not be removed. */
   accountRowLeft?: boolean;
   /**

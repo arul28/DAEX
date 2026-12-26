@@ -1,0 +1,194 @@
+/**
+ * An archived cloud lane keeps no computer. Its computer goes once it rests
+ * with everything saved (`laneBackups.ts`), and the lane stays as an archived
+ * lane without a computer (`cloud_lanes_without_computer.archived_at`), with its
+ * chats. A new message on the lane, or Unarchive and a message, makes a new
+ * computer with the work, as for every lane without one.
+ *
+ * - The brain says that its lane is archived with the backup report before a
+ *   rest (`CloudBackupReport.archivedAt`): one row in `cloud_lane_archives`, for
+ *   that report. The next report replaces it, or removes it when the lane was
+ *   unarchived.
+ * - A lane whose computer sleeps already is archived here, with no wake
+ *   (`routeLaneArchive`).
+ * - A computer that an archived chat borrowed goes too (`archiveRunners`), but
+ *   only with no saved work at all: it has no lane that could get it back.
+ * - Nothing goes while anything is in doubt: a save that failed or didn't fit,
+ *   a start since the save, a message or a timed wake-up that waits for this
+ *   computer, a move or an update. The computer then stays asleep, and the next
+ *   save tries again.
+ */
+
+import { isCloudBlocked } from "./blocks";
+import { fail, json, readJson, UNREADABLE_REQUEST_MESSAGE } from "./http";
+import { CLOUD_PATHS } from "./contract";
+import { claimComputerDelete, cleanupBusy, unclaimComputerDelete } from "./jobs";
+import { laneArchiveStatement, laneFactsOf, laneFactsOfRow, mergeLaneFacts, namesLane } from "./lanesWithoutComputer";
+import { deleteClaimedComputer } from "./planCleanup";
+import { isMeteredStatus } from "./plans";
+import { ignoredFilesOf } from "./idleCleanup";
+import { SAVED_RUNNER_OWNERS_SQL } from "./runnerComputers";
+import { CloudProviderError, type CloudProvider } from "./provider";
+import { logCloud, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
+
+const LANE_ID = /^[A-Za-z0-9._:-]{1,160}$/;
+/** Computers one minute's tick tries to free. */
+const FREE_PER_TICK = 5;
+/** Between two tries for the same save. */
+const RETRY_MS = 15 * 60_000;
+
+/** The `lane_id` of a row for a computer an archived chat borrowed; its `report_id` is that chat. */
+const BORROWED = "";
+
+/** The files git ignores are in the saved copy too: a computer with an older DAEX saves none of them. */
+const IGNORED_FILES_SAVED = "coalesce(json_extract(c.ignored_files_json, '$.copied'), 0) = 1";
+
+/**
+ * A computer that may go for an archive: a lane's, only while it still rests
+ * from the very save that said "archived"; a borrowed one, while the chat still
+ * has it and nothing was saved from it. A scout's own is never freed here.
+ */
+const FREEABLE = `
+  select c.* from cloud_lane_archives a join cloud_computers c on c.instance_id = a.instance_id
+  where c.deleted_at is null and c.mac_delete_after_save_at is null
+    and c.backup_report_state = 'current' and c.backup_rest_at is not null and c.status in ('sleeping', 'stopped')
+    and case when a.lane_id = '${BORROWED}' then
+        exists (select 1 from cloud_chat_runners r where r.instance_id = c.instance_id and r.chat_id = a.report_id) and ${IGNORED_FILES_SAVED}
+        and not exists (select 1 from cloud_lane_backups b where b.user_id = c.user_id and b.machine_key = c.machine_key and b.upload_id is not null)
+      else c.lane_id = a.lane_id and c.backup_report_id = a.report_id and not exists (select 1 from cloud_chat_runners r where r.instance_id = c.instance_id) end
+    and not exists (select 1 from cloud_bot_computers b where b.instance_id = c.instance_id and b.unlinked_at is null)
+    and not exists (select 1 from cloud_wakes w where w.instance_id = c.instance_id)
+    and not exists (select 1 from cloud_chat_messages m where m.instance_id = c.instance_id and m.state in ('queued', 'sending', 'waiting_for_sign_in'))`;
+
+/** Frees one archived computer now, or says why it stays (a code for the log). Never wakes it. */
+async function freeArchivedComputer(env: CloudEnv, provider: CloudProvider, instanceId: string): Promise<"freed" | "not_resting" | "busy" | "blocked" | "failed"> {
+  const freeable = () => env.DB.prepare(`${FREEABLE} and c.instance_id = ?`).bind(instanceId).first<ComputerRow>();
+  const computer = await freeable();
+  if (!computer) return "not_resting";
+  if (await isCloudBlocked(env, computer.user_id)) return "blocked";
+  if (await cleanupBusy(env, instanceId)) return "busy";
+  const now = Date.now();
+  // From here no wake goes through. One that passed before the claim cleared the rest, so it is read again.
+  if (await claimComputerDelete(env, instanceId, now, { waits: true })) return "busy";
+  try {
+    const instance = await provider.getInstance(instanceId).catch((error: unknown) => {
+      // Gone at the provider already (a close that failed): only the row is left to close.
+      if (error instanceof CloudProviderError && error.status === 404) return null;
+      throw error;
+    });
+    if ((instance && isMeteredStatus(instance.status)) || !await freeable()) {
+      await unclaimComputerDelete(env, instanceId, now);
+      return "not_resting";
+    }
+    const borrowed = await env.DB.prepare("select 1 from cloud_chat_runners where instance_id = ?").bind(instanceId).first() != null;
+    const lane = mergeLaneFacts(laneFactsOfRow(computer), laneFactsOf(instance?.metadata));
+    // Without a name the lane could not be listed, and would be lost.
+    if (!borrowed && !namesLane(lane)) {
+      await unclaimComputerDelete(env, instanceId, now);
+      return "failed";
+    }
+    await deleteClaimedComputer(env, provider, computer, { who: "archive", reason: borrowed ? "chat_archived" : "lane_archived" }, { claimedAt: now, keepLane: borrowed ? null : { lane, reason: "freed" } });
+    logCloud("cloud.lane_archive_freed", { userId: computer.user_id, instanceId });
+    return "freed";
+  } catch (error) {
+    await unclaimComputerDelete(env, instanceId, now);
+    // A Mac whose drive still saves refuses for now: the next try gets it.
+    reportCloudFailure("cloud.lane_archive_free_failed", { instanceId, code: error instanceof CloudProviderError ? error.code : "unknown" });
+    return "failed";
+  }
+}
+
+/** From the minute cron: the archived lanes whose computers rest with everything saved. One indexed read when there are none. */
+export async function runLaneArchives(env: CloudEnv, provider: CloudProvider, now: number): Promise<number> {
+  // A row outlives its computer when something else deleted it.
+  await env.DB.prepare("delete from cloud_lane_archives where next_at <= ? and not exists (select 1 from cloud_computers c where c.instance_id = cloud_lane_archives.instance_id and c.deleted_at is null)").bind(now).run();
+  const due = (await env.DB.prepare(`${FREEABLE} and a.next_at <= ? order by a.next_at limit ?`).bind(now, FREE_PER_TICK).all<ComputerRow>()).results ?? [];
+  let freed = 0;
+  for (const { instance_id: instanceId } of due) {
+    // Written first, so overlapping ticks try it once.
+    const taken = await env.DB.prepare("update cloud_lane_archives set next_at = ? where instance_id = ? and next_at <= ?").bind(now + RETRY_MS, instanceId, now).run();
+    if ((taken.meta?.changes ?? 0) !== 1) continue;
+    const outcome = await freeArchivedComputer(env, provider, instanceId);
+    if (outcome === "freed") freed += 1;
+    else logCloud("cloud.lane_archive_waits", { instanceId, why: outcome });
+  }
+  return freed;
+}
+
+/** The computers these chats borrowed may go, or may not any more (`archived` false). Rows only. */
+async function archiveRunners(env: CloudEnv, userId: string, chatIds: readonly string[], archived: boolean, now: number): Promise<void> {
+  if (!chatIds.length) return;
+  const ids = JSON.stringify(chatIds);
+  if (!archived) {
+    await env.DB.prepare(`delete from cloud_lane_archives where user_id = ? and lane_id = '${BORROWED}' and report_id in (select value from json_each(?))`).bind(userId, ids).run();
+    return;
+  }
+  await env.DB.prepare(`
+    insert into cloud_lane_archives (instance_id, user_id, lane_id, report_id, archived_at, next_at)
+    select r.instance_id, r.user_id, '${BORROWED}', r.chat_id, ?, ? from cloud_chat_runners r
+    where r.user_id = ? and r.chat_id in (select value from json_each(?))
+      and exists (select 1 from cloud_computers c where c.instance_id = r.instance_id and c.deleted_at is null)
+    on conflict (instance_id) do update set lane_id = excluded.lane_id, report_id = excluded.report_id, archived_at = excluded.archived_at, next_at = excluded.next_at
+  `).bind(now, now, userId, ids).run();
+}
+
+/** Chats of one archive. A lane rarely has more than a few dozen. */
+const MAX_CHATS = 1_000;
+
+/** `POST /cloud/runner-chat/archived { chatIds, archived }`: a brain archived or unarchived these chats. */
+export async function routeRunnerChatsArchived(request: Request, env: CloudEnv, userId: string, now: number): Promise<Response> {
+  if (request.method !== "POST") return notFound();
+  const body = await readJson(request);
+  const chatIds = Array.isArray(body?.chatIds) ? body.chatIds : null;
+  if (typeof body?.archived !== "boolean" || !chatIds || chatIds.length > MAX_CHATS || !chatIds.every((id): id is string => typeof id === "string" && LANE_ID.test(id))) {
+    return fail("bad_request", UNREADABLE_REQUEST_MESSAGE, 400);
+  }
+  await archiveRunners(env, userId, chatIds, body.archived, now);
+  return json({ ok: true });
+}
+
+const notFound = () => fail("not_found", "DAEX Cloud has no such lane.", 404);
+
+/**
+ * `POST /cloud/lanes/archived/:lane { archived }`: archives or unarchives a
+ * lane with nothing awake. The lane is archived at once. Its computer goes now
+ * when it rests with everything saved; else it stays asleep with the work, and
+ * the minute cron tries again while that save is good. A lane whose computer is
+ * awake is archived there (`lanes.archive`): 409 `computer_awake`.
+ */
+export async function routeLaneArchive(request: Request, path: string, env: CloudEnv, provider: CloudProvider | null, userId: string, now: number): Promise<Response> {
+  let laneId = "";
+  try {
+    laneId = decodeURIComponent(path.slice(CLOUD_PATHS.laneArchive.length + 1));
+  } catch {
+    // Not an id: refused below.
+  }
+  if (!LANE_ID.test(laneId) || request.method !== "POST") return notFound();
+  const body = await readJson(request);
+  if (typeof body?.archived !== "boolean") return fail("bad_request", UNREADABLE_REQUEST_MESSAGE, 400);
+  const computer = await env.DB.prepare("select * from cloud_computers where user_id = ? and lane_id = ? and deleted_at is null and mac_delete_after_save_at is null order by created_at desc limit 1")
+    .bind(userId, laneId).first<ComputerRow>();
+  // No brain hears of this archive, so what the lane's chats borrowed is found from their saved copies.
+  const chats = (await env.DB.prepare(`select chat_id from ${SAVED_RUNNER_OWNERS_SQL} where user_id = ? and lane_id = ? limit ?`).bind(userId, laneId, MAX_CHATS).all<{ chat_id: string }>()).results ?? [];
+  const alsoBorrowed = () => archiveRunners(env, userId, chats.map((chat) => chat.chat_id), body.archived === true, now);
+  if (!computer) {
+    const changed = await env.DB.prepare("update cloud_lanes_without_computer set archived_at = case when ? then coalesce(archived_at, ?) else null end where user_id = ? and lane_id = ?")
+      .bind(body.archived ? 1 : 0, now, userId, laneId).run();
+    if ((changed.meta?.changes ?? 0) !== 1) return notFound();
+    await alsoBorrowed();
+    return json({ ok: true });
+  }
+  if (!body.archived) {
+    // A computer whose own brain archived the lane is told by the client, which wakes it (`lanes.unarchive`).
+    await env.DB.prepare("delete from cloud_lane_archives where instance_id = ?").bind(computer.instance_id).run();
+    await alsoBorrowed();
+    return json({ ok: true });
+  }
+  if (computer.status !== "sleeping" && computer.status !== "stopped") return fail("computer_awake", "This lane is in use. Archive it there.", 409);
+  // For the save it rests with: anyone who uses the computer after this makes another, and then it never goes for this archive.
+  // A save without the files git ignores isn't the whole of it, so it frees nothing.
+  await laneArchiveStatement(env, computer, ignoredFilesOf(computer)?.copied ? computer.backup_report_id ?? "" : "", now, now + RETRY_MS).run();
+  await alsoBorrowed();
+  if (provider) await freeArchivedComputer(env, provider, computer.instance_id);
+  return json({ ok: true });
+}

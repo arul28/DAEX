@@ -33,6 +33,7 @@ type LaneRow = {
   former_instance_id: string;
   former_machine_key: string | null;
   created_at: number;
+  archived_at: number | null;
 };
 
 function clip(value: string | null | undefined): string | null {
@@ -153,7 +154,7 @@ export function unmarkKeepLaneStatement(env: CloudDb, instanceId: string): D1Pre
 export function keepLaneStatement(env: CloudDb, instanceId: string, now: number): D1PreparedStatement {
   return env.DB.prepare(`
     insert into cloud_lanes_without_computer
-      (user_id, lane_id, lane_name, project_origin, branch_ref, reason, type, cpu, memory_gb, former_instance_id, former_machine_key, created_at)
+      (user_id, lane_id, lane_name, project_origin, branch_ref, reason, type, cpu, memory_gb, former_instance_id, former_machine_key, created_at, archived_at)
     select c.user_id, c.lane_id, c.lane_name, c.lane_project_origin,
       -- Only the desktop app writes a new lane's branch on its computer. A lane started elsewhere has the one its computer published.
       coalesce(c.lane_branch, (select i.branch from account_lane_index i
@@ -161,7 +162,9 @@ export function keepLaneStatement(env: CloudDb, instanceId: string, now: number)
       case when c.type in ('vm', 'mac') then c.type else 'default' end, c.cpu, c.memory_gb, c.instance_id,
       -- A continue's computer that never finished its launch never held the lane's chats: they stay filed under the chat's machine.
       coalesce((select l.continue_machine_key from cloud_launches l
-        where l.launch_id = c.request_id and l.user_id = c.user_id and l.continue_chat_id is not null and l.state <> 'done'), c.machine_key), ?
+        where l.launch_id = c.request_id and l.user_id = c.user_id and l.continue_chat_id is not null and l.state <> 'done'), c.machine_key), ?,
+      -- Freed because its lane is archived, or by a cleanup while it was (laneArchive.ts).
+      (select a.archived_at from cloud_lane_archives a where a.instance_id = c.instance_id and a.lane_id = c.lane_id)
     from cloud_computers c
     where c.instance_id = ? and c.deleted_at is null and c.lane_keep_reason in ('freed', 'inactive', 'idle_cleanup', 'plan_limit')
       and c.lane_id is not null and c.lane_name is not null
@@ -174,8 +177,20 @@ export function keepLaneStatement(env: CloudDb, instanceId: string, now: number)
       branch_ref = coalesce(excluded.branch_ref, cloud_lanes_without_computer.branch_ref),
       reason = excluded.reason, type = excluded.type, cpu = excluded.cpu, memory_gb = excluded.memory_gb,
       former_instance_id = excluded.former_instance_id, former_machine_key = excluded.former_machine_key,
-      created_at = excluded.created_at
+      created_at = excluded.created_at, archived_at = excluded.archived_at
   `).bind(now, instanceId);
+}
+
+/** What a backup report said: this computer's lane is archived (`archivedAt`), or it isn't (`laneArchive.ts`). */
+export function laneArchiveStatement(env: CloudDb, computer: Pick<ComputerRow, "instance_id" | "user_id" | "lane_id">, reportId: string, archivedAt: number | null, now: number): D1PreparedStatement {
+  if (archivedAt == null || !computer.lane_id) {
+    // Not the row of a computer an archived chat borrowed: that one's brain knows of no archive.
+    return env.DB.prepare("delete from cloud_lane_archives where instance_id = ? and lane_id <> ''").bind(computer.instance_id);
+  }
+  return env.DB.prepare(`
+    insert into cloud_lane_archives (instance_id, user_id, lane_id, report_id, archived_at, next_at) values (?, ?, ?, ?, ?, ?)
+    on conflict (instance_id) do update set lane_id = excluded.lane_id, report_id = excluded.report_id, archived_at = excluded.archived_at, next_at = excluded.next_at
+  `).bind(computer.instance_id, computer.user_id, computer.lane_id, reportId, archivedAt, now);
 }
 
 /** A computer for the lane again: its row here ends. Null when there is no lane. */
@@ -262,6 +277,7 @@ function toLane(row: LaneRow, macShown: boolean): CloudLaneWithoutComputer {
     formerInstanceId: row.former_instance_id,
     formerMachineKey: row.former_machine_key,
     since: row.created_at,
+    ...(row.archived_at != null ? { archivedAt: row.archived_at } : {}),
   };
 }
 

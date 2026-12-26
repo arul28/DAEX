@@ -1,5 +1,5 @@
 import { deleteSavedChatsForLaneEverywhere, deleteSavedDataForMachine } from "./chats";
-import { deleteBackupsWithComputer } from "./laneBackups";
+import { deleteBackupsWithComputer, type DeletedComputer, type DeletedComputerFacts } from "./laneBackups";
 import { deleteMentionSnapshotsForMachineStatement } from "./mentionSnapshots";
 import { releaseBorrowedComputersForDeletedComputer, type RunnerReleaseRuntime } from "./runnerComputers";
 import type { CloudProvider } from "./provider";
@@ -51,7 +51,7 @@ export function afterDeleteOptionsFor(
  */
 export async function afterComputerDeleted(
   env: CloudEnv,
-  computer: Pick<ComputerRow, "user_id" | "instance_id" | "machine_key" | "lane_id">,
+  computer: DeletedComputer & DeletedComputerFacts,
   personDeletedLane: boolean,
   options: AfterDeleteOptions = {},
   runtime?: RunnerReleaseRuntime,
@@ -78,7 +78,7 @@ export async function afterComputerDeleted(
 
 async function deleteBackupsOrReport(
   env: CloudEnv,
-  computer: Pick<ComputerRow, "user_id" | "instance_id" | "machine_key" | "lane_id">,
+  computer: DeletedComputer & DeletedComputerFacts,
   personDeletedLane: boolean,
 ): Promise<boolean> {
   try {
@@ -210,7 +210,7 @@ async function deleteMenusWithComputer(env: CloudEnv, computer: Pick<ComputerRow
 const AFTER_STEPS_REPORT_EVERY = 60;
 
 /** A delete's after-steps, as its mark keeps them (`MacDeleteAfterSave.after`), read loosely. */
-export type AfterSteps = { personDeletedLane?: unknown; laneId?: unknown; machineKey?: unknown; keepChats?: unknown; keepBackups?: unknown; botDeleted?: unknown };
+export type AfterSteps = { personDeletedLane?: unknown; laneId?: unknown; machineKey?: unknown; keepChats?: unknown; keepBackups?: unknown; botDeleted?: unknown; laneName?: unknown; laneOrigin?: unknown; laneBranch?: unknown };
 
 /**
  * Records a retry mark on an already-closed computer row (`deleted_at is not null`)
@@ -261,7 +261,10 @@ export async function runAfterSteps(env: CloudEnv, provider: CloudProvider, comp
     }
     const finished = await afterComputerDeleted(
       env,
-      { ...computer, lane_id: text(after.laneId, computer.lane_id), machine_key: text(after.machineKey, computer.machine_key) },
+      {
+        ...computer, lane_id: text(after.laneId, computer.lane_id), machine_key: text(after.machineKey, computer.machine_key),
+        lane_name: text(after.laneName, computer.lane_name), lane_project_origin: text(after.laneOrigin, computer.lane_project_origin), lane_branch: text(after.laneBranch, computer.lane_branch),
+      },
       after.personDeletedLane === true,
       afterDeleteOptionsFor(effectiveReason, after),
       { provider, now },

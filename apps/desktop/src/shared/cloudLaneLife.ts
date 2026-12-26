@@ -16,28 +16,89 @@ import type { CloudLaneWithoutComputer } from "./cloudLaneLaunch";
 import type { ChatLaunchStageStatus } from "./types/chatLaunch";
 import type { OpenProjectBinding } from "./types/core";
 import { BRAND } from "./brand";
+import { pluralCount } from "./formatting";
+import { SAVED_STASHES_LINE_ID, type CloudDeletedLane } from "../../../account-directory/src/cloud/contract";
 
 export type { CloudLaneWithoutComputer };
 
+/**
+ * What a line of the work check is: the lane, the project's main folder, a
+ * branch no lane uses, a lane's staged version that its files no longer hold,
+ * or the project's stashes.
+ */
+export type CloudWorkKind = "lane" | "main" | "branch" | "staged" | "stash";
+
 /** One lane on a computer as its work check read it (`ade cloud push-work --check`). */
 export type CloudLaneWorkLane = {
+  /** Unset from an older computer: `cloudWorkKind` then goes by the id. */
+  kind?: CloudWorkKind;
+  /** The project it is in, when the computer has more than one. */
+  projectName?: string;
   laneId: string;
   laneName: string;
   branchRef: string;
   primary: boolean;
   dirty: boolean;
   ahead: number;
-  /** Files changed and not committed, when the lane's backup counted them; unset from the computer's own check. */
+  /** Files changed and not committed, when the check or the lane's backup counted them. */
   files?: number;
   state: "clean" | "pushed" | "failed" | "unpushed";
   /** Why GitHub stopped a failed lane (`github_refused`, `github_unreachable`), from the computer's own check. */
   reason?: string | null;
 };
 
-/** A work lane's name for people: the primary lane is the "main checkout". */
+const WORK_KINDS: ReadonlySet<string> = new Set<CloudWorkKind>(["lane", "main", "branch", "staged", "stash"]);
+const WORK_STATES: ReadonlySet<string> = new Set<CloudLaneWorkLane["state"]>(["clean", "pushed", "failed", "unpushed"]);
+
+/** The lanes of a computer's answer (`readPushWorkTally`), each field as this app knows it. */
+export function cloudWorkLanesOf(lanes: ReadonlyArray<Omit<CloudLaneWorkLane, "kind" | "dirty" | "ahead" | "state"> & { kind?: string; dirty: boolean | null; ahead: number | null; state: string }>): CloudLaneWorkLane[] {
+  return lanes.map(({ kind, projectName, files, laneId, laneName, branchRef, primary, dirty, ahead, state, reason }) => ({
+    laneId, laneName, branchRef, primary, reason,
+    ...(kind && WORK_KINDS.has(kind) ? { kind: kind as CloudWorkKind } : {}),
+    ...(projectName ? { projectName } : {}),
+    ...(files ? { files } : {}),
+    dirty: dirty === true,
+    ahead: ahead ?? 0,
+    state: WORK_STATES.has(state) ? state as CloudLaneWorkLane["state"] : "unpushed",
+  }));
+}
+
+export function cloudWorkKind(lane: Pick<CloudLaneWorkLane, "kind" | "laneId" | "primary">): CloudWorkKind {
+  if (lane.kind) return lane.kind;
+  if (lane.primary) return "main";
+  if (lane.laneId.startsWith("staged:")) return "staged";
+  if (lane.laneId === "stashes" || lane.laneId === SAVED_STASHES_LINE_ID || lane.laneId.startsWith("branch:stash-")) return "stash";
+  return lane.laneId.startsWith("branch:") ? "branch" : "lane";
+}
+
+/** A work lane's name for people: the primary lane is the "main folder". */
 export function cloudWorkLaneName(lane: Pick<CloudLaneWorkLane, "laneName" | "branchRef" | "primary">): string {
-  if (lane.primary) return "main checkout";
+  if (lane.primary) return "main folder";
   return lane.laneName || lane.branchRef;
+}
+
+function cloudWorkPlace(lane: CloudLaneWorkLane): string {
+  const name = lane.laneName || lane.branchRef;
+  switch (cloudWorkKind(lane)) {
+    case "main": return "in the main folder";
+    case "branch": return `on the branch ${lane.branchRef || name}, which no lane uses`;
+    case "staged": return `in the staged version of ${name.replace(/ \(staged version\)$/, "")}`;
+    default: return name ? `in the lane ${name}` : "in the lane";
+  }
+}
+
+/** What a line of the check holds and where, as one phrase: "3 changed files in the main folder". */
+export function cloudWorkLine(lane: CloudLaneWorkLane): string {
+  const project = lane.projectName ? ` (${lane.projectName})` : "";
+  // One line for all stashes says "2 stashes, only on this computer"; a saved one has its own message.
+  if (cloudWorkKind(lane) === "stash") return `${/^\d+ stash(?:es)?(?=,|$)/.exec(lane.laneName)?.[0] ?? `the stash ${lane.laneName}`}${project}`;
+  const held = [
+    ...(lane.dirty ? [lane.files ? pluralCount(lane.files, "changed file") : "changed files"] : []),
+    ...(lane.ahead > 0 ? [pluralCount(lane.ahead, "commit")] : []),
+  ].join(" and ");
+  if (!held) return `work ${BRAND.NAME} couldn't read ${cloudWorkPlace(lane)}${project}`;
+  const unsure = lane.reason === "github_unreachable" && !lane.dirty ? ` that ${BRAND.NAME} couldn't look for on GitHub` : "";
+  return `${held}${unsure} ${cloudWorkPlace(lane)}${project}`;
 }
 
 /**
@@ -188,6 +249,11 @@ export type CloudLaneDeleteOptions = {
    * (the computer refuses new work that long). Later, nothing is deleted.
    */
   onlyBefore?: number;
+  /**
+   * Save the lane's work first, for the 30-day undo in Recently deleted. When it can't be saved nothing is deleted, and
+   * the answer says so (`notSaved`). For a check that found work, or couldn't rule it out: it takes up to a few minutes.
+   */
+  saveFirst?: boolean;
 };
 
 export type CloudLaneDeleteResult = {
@@ -201,6 +267,8 @@ export type CloudLaneDeleteResult = {
   chatsKept: boolean;
   /** Refused for now only (a Mac still saving its drive, `CloudMachineActionResult.retryLater`): a notice to wait. */
   retryLater?: boolean;
+  /** With `saveFirst`: nothing was deleted, because the lane's work couldn't be saved (`message` says why). */
+  notSaved?: boolean;
 };
 
 export type CloudLaneFreeResult = {
@@ -383,6 +451,10 @@ export type CloudLaneLifeMethod =
   | "freeLane"
   | "lanesWithoutComputer"
   | "forgetLaneWithoutComputer"
+  | "archiveLane"
+  | "deletedLanes"
+  | "restoreDeletedLane"
+  | "removeDeletedLane"
   | "changeTier"
   | "listJobs"
   | "retryJob"
@@ -392,6 +464,12 @@ export type CloudLaneLifeMethod =
 
 export type CloudLaneLifeCallRequest<M extends CloudLaneLifeMethod = CloudLaneLifeMethod> = { method: M; args?: unknown };
 
+/**
+ * The server's answer to archiving a cloud lane with nothing awake. `awake`: its computer runs, so the lane is
+ * archived there (`lanes.archive`). `unsupported`: an older server, which has no archive of its own.
+ */
+export type CloudLaneArchiveAnswer = "ok" | "awake" | "unsupported";
+
 /** What each `IPC.cloudLaneLifeCall` method answers. */
 export type CloudLaneLifeResults = {
   workState: CloudLaneWorkState;
@@ -399,6 +477,11 @@ export type CloudLaneLifeResults = {
   freeLane: CloudLaneFreeResult;
   lanesWithoutComputer: CloudLaneWithoutComputer[];
   forgetLaneWithoutComputer: { forgotten: boolean };
+  archiveLane: { answer: CloudLaneArchiveAnswer };
+  /** Null from an older server, which keeps no copy of a deleted lane's work. */
+  deletedLanes: CloudDeletedLane[] | null;
+  restoreDeletedLane: { ok: true };
+  removeDeletedLane: { ok: true };
   changeTier: CloudLaneJobSnapshot;
   listJobs: CloudLaneJobSnapshot[];
   retryJob: CloudLaneJobSnapshot | null;

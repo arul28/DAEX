@@ -26918,7 +26918,7 @@ function buildCloudLanesPlan(args: string[], flags: { project: string | null; si
       if (args.includes("--keep-chats")) {
         throw new CliUsageError("--keep-chats is gone: the delete card asks the person. Delete lane deletes the lane, its computer and its saved chats; to keep the lane and its chats, run: daex cloud lanes free <lane>");
       }
-      return cloudStep("lane delete", "lane_delete", { lane }, "cloud-result", true);
+      return cloudStep("lane delete", "lane_delete", { lane, ...(args.includes("--without-copy") ? { withoutCopy: true } : {}) }, "cloud-result", true);
   }
 }
 
@@ -40396,7 +40396,7 @@ async function runServe(
         if (!api || !machineKey) return null;
         // After it, also when it throws: in a project with no commit yet, another branch would hide that from it.
         const outcome = await laneBackup.restoreLaneBackupIfNeeded({ api, instanceId: cloudInstanceId, machineKey, laneId, worktreePath, projectRoot, logger: headlessProjectLogger })
-          .finally(() => laneBackup.restoreUnownedBranches({ api, instanceId: cloudInstanceId, machineKey, laneId, projectRoot, logger: headlessProjectLogger }));
+          .finally(() => laneBackup.restoreUnownedBranches({ api, instanceId: cloudInstanceId, machineKey, laneId, worktreePath, projectRoot, logger: headlessProjectLogger }));
         return outcome === "kept_newer_local_work" || outcome === "kept_branch_differs"
           ? `This lane has other work than its saved work on ${BRAND.CLOUD_NAME}, so ${BRAND.NAME} left the lane as it is. Download the saved work from the lane to compare.`
           : outcome === "applied" ? `${BRAND.NAME} put back this lane's work that wasn't on GitHub.` : null;

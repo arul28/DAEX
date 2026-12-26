@@ -135,9 +135,13 @@ import {
   CLOUD_LAUNCH_CLEANUP_DELETE_REASON,
   CLOUD_REPO_SNAPSHOT_METADATA,
   CLOUD_SNAPSHOT_ENV,
+  CLOUD_WORK_NOT_SAVED_CODE,
+  IGNORED_FILES_ID_PREFIX,
 } from "./contract";
-import { commandWith, overPlanInForce, readPlanCleanupChoiceIds, readPlanCleanupPick, readResult, restingBackupState, unfreezeComputer } from "./planCleanup";
-import { deleteBackupsForLane, markRestedWithBackups, routeLaneBackups } from "./laneBackups";
+import { commandWith, overPlanInForce, readPlanCleanupChoiceIds, readPlanCleanupPick, readResult, restingBackupState, saveBeforeDelete, unfreezeComputer } from "./planCleanup";
+import { BACKUP_MAX_PROBLEMS, backupProblemsOf, deleteBackupsOfMovedLane, markRestedWithBackups, routeLaneBackups } from "./laneBackups";
+import { keepForgottenLaneBackups, routeDeletedLanes } from "./deletedLanes";
+import { routeLaneArchive, routeRunnerChatsArchived } from "./laneArchive";
 import { afterComputerDeleted, afterDeleteOptionsFor, deleteSavedDataWithComputer, runAfterSteps, scheduleAfterDeleteRetry } from "./computerDeleteAfter";
 import { prepareStopBackupReportId } from "./cron";
 import { freeCapRefuses } from "./costReport";
@@ -2774,6 +2778,18 @@ async function claimSavedDelete(env: CloudEnv, computer: ComputerRow, now: numbe
 /** A delete whose work check read a rest that has ended since: someone used the computer after the check. */
 const WORK_CHANGED_MESSAGE = "This computer was used after DAEX checked its work, so it wasn't deleted. Check again, then delete.";
 
+/**
+ * Whether the save before a lane's delete only lacks files that git ignores (too large to save). A delete takes those
+ * anyway, so they are no reason to refuse it.
+ */
+async function onlyIgnoredFilesUnsaved(env: CloudEnv, instanceId: string, code: string): Promise<boolean> {
+  if (code !== "backup_not_current") return false;
+  const row = await env.DB.prepare("select backup_problems_json from cloud_computers where instance_id = ?").bind(instanceId).first<Pick<ComputerRow, "backup_problems_json">>();
+  const problems = row ? backupProblemsOf(row) : [];
+  // A full list may leave others out.
+  return problems.length > 0 && problems.length < BACKUP_MAX_PROBLEMS && problems.every((problem) => problem.laneId.startsWith(IGNORED_FILES_ID_PREFIX));
+}
+
 /** A failed launch's computer someone used: the sweeps keep it (`launchComputerInUse`), with its `request_id`. */
 async function keptByFailedLaunch(env: CloudEnv, computer: ComputerRow): Promise<boolean> {
   const row = await env.DB.prepare(`
@@ -2882,6 +2898,14 @@ export async function deleteComputerAsAsked(
   // a start since (by any device) may have made work the check never saw.
   const restedAt = typeof body.onlyIfRestedAt === "number" && Number.isFinite(body.onlyIfRestedAt) ? body.onlyIfRestedAt : null;
   const onlyIfSaved = keepLane?.onlyIfSaved === true || restedAt != null;
+  // The lane's work is saved first, for the 30-day undo (`deletedLanes.ts`): 409 `work_not_saved` when it can't be, with
+  // nothing deleted, and the person decides. Not for one that rests: its last save is all there is.
+  let frozen = false;
+  if (body.saveFirst === true && !onlyIfSaved && !keepLane) {
+    const saved = await saveBeforeDelete(env, provider, computer, "lane_delete");
+    if (!saved.ok && !await onlyIgnoredFilesUnsaved(env, computer.instance_id, saved.code)) return fail(CLOUD_WORK_NOT_SAVED_CODE, saved.reason, 409);
+    frozen = saved.ok && !saved.resting;
+  }
   if (onlyIfSaved) {
     const rests = await refuseUnlessRestsSaved(env, provider, computer);
     if (rests instanceof Response) return rests;
@@ -2892,11 +2916,15 @@ export async function deleteComputerAsAsked(
   } else {
     // Either end of a running move or copy: deleting one while the other holds half the files could lose both.
     const refused = await claimComputerDelete(env, computer.instance_id, now, { claimed });
-    if (refused) return fail(refused.code, refused.message, 409);
+    if (refused) {
+      if (frozen) await unfreezeComputer(env, provider, computer.instance_id);
+      return fail(refused.code, refused.message, 409);
+    }
   }
   /** Nothing was deleted: the claim goes, so the computer takes work again. */
   const giveBack = async () => {
     await unclaimComputerDelete(env, computer.instance_id, now);
+    if (frozen) await unfreezeComputer(env, provider, computer.instance_id);
   };
   /** For each write before the provider is asked: one that throws gives the claim back too. */
   const failed = async (error: unknown): Promise<never> => {
@@ -2919,7 +2947,7 @@ export async function deleteComputerAsAsked(
   // (including a scout moved off DAEX Cloud, which also keeps its lane backups).
   const afterOptions = afterDeleteOptionsFor(reason, { keepChats: body.keepChats === true });
   /** What runs once the computer is gone, as a mark keeps it for the sweep. */
-  const after = { personDeletedLane: reason === "user", laneId: computer.lane_id ?? null, machineKey: computer.machine_key ?? null, ...afterOptions };
+  const after = { personDeletedLane: reason === "user", laneId: computer.lane_id ?? null, machineKey: computer.machine_key ?? null, laneName: computer.lane_name ?? null, laneOrigin: computer.lane_project_origin ?? null, laneBranch: computer.lane_branch ?? null, ...afterOptions };
   /** Hidden from the person before its provider let it go: release what its chats borrowed, then drop its saved
    * chats, CLI/shell copies, capsules and Git summaries, so no ghost "Computer deleted" lane lingers meanwhile.
    * Backups and @ menus wait for the sweep's `afterComputerDeleted`. */
@@ -4281,20 +4309,23 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     if (edited) return edited;
     return routeSavedChats(request, url, path, env, caller.userId, now, waitUntil, provider);
   }
+  if (path === CLOUD_PATHS.runnerChatsArchived) return routeRunnerChatsArchived(request, env, caller.userId, now);
   if (path === CLOUD_PATHS.runnerChat) return handleRunnerChatMove(request, env, caller.userId, now);
   // Lanes without a computer are rows only: readable with no provider, like saved chats.
   if (path === CLOUD_PATHS.lanesWithoutComputer || path.startsWith(`${CLOUD_PATHS.lanesWithoutComputer}/`)) {
-    // A forgotten lane's saved work and its chats under every computer go with it.
+    // A forgotten lane's chats under every computer go with it; its saved work is kept for the undo.
     // A lane moved to the person's own machine keeps what moved there (and its backups when that lane has other work).
     return routeLanesWithoutComputer(request, path, env, caller.userId, async (laneId, keep) => {
       if (!keep && !await releaseBorrowedComputersForLane(env, caller.userId, laneId, { provider, now, waitUntil })) {
         throw new Error("The computers this lane's chats borrowed could not be released.");
       }
-      // After a move, a staged copy that is still here is one the person's machine couldn't take: it stays.
-      if (!keep?.backups) await deleteBackupsForLane(env, caller.userId, laneId, !keep);
+      if (!keep) await keepForgottenLaneBackups(env, caller.userId, laneId);
+      else if (!keep.backups) await deleteBackupsOfMovedLane(env, caller.userId, laneId);
       await deleteSavedChatsForLaneEverywhere(env, caller.userId, laneId, keep?.machineKey ?? null);
     }, () => macReaches(env, caller.userId));
   }
+  if (path === CLOUD_PATHS.deletedLanes || path.startsWith(`${CLOUD_PATHS.deletedLanes}/`)) return routeDeletedLanes(request, path, env, caller.userId, now);
+  if (path.startsWith(`${CLOUD_PATHS.laneArchive}/`)) return routeLaneArchive(request, path, env, provider, caller.userId, now);
   // The account vault's ADE Cloud sign-ins, for the web (status only), and the model list: no provider needed.
   if (path === CLOUD_PATHS.signIns || path.startsWith(`${CLOUD_PATHS.signIns}/`)) return routeAccountSignIns(request, path, env, now);
   // Account data and integrations with no computer; no provider needed.

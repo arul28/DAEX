@@ -986,6 +986,10 @@ export function pushWorkCommand(check: boolean, options: { afterPush?: boolean }
 
 /** One lane as `ade cloud push-work` left it (`CloudPushWorkLane` in the CLI). */
 export type PushWorkLane = {
+  /** What the line is, the project of several it is in, and its count of changed files. An older DAEX leaves them out. */
+  kind?: string;
+  projectName?: string;
+  files?: number;
   laneId: string;
   laneName: string;
   branchRef: string;
@@ -1014,6 +1018,9 @@ export function readPushWorkTally(stdout: string): { pushed: number; failed: num
         const lane = entry as Record<string, unknown>;
         if (typeof lane.laneId !== "string") return [];
         return [{
+          ...(typeof lane.kind === "string" ? { kind: lane.kind } : {}),
+          ...(typeof lane.projectName === "string" ? { projectName: lane.projectName } : {}),
+          ...(typeof lane.files === "number" ? { files: lane.files } : {}),
           laneId: lane.laneId,
           laneName: typeof lane.laneName === "string" ? lane.laneName : "",
           branchRef: typeof lane.branchRef === "string" ? lane.branchRef : "",

@@ -1,4 +1,5 @@
 import type {
+  CloudLaneArchiveAnswer,
   CloudLaneDeleteOptions,
   CloudLaneDeleteResult,
   CloudLaneFreeResult,
@@ -9,12 +10,13 @@ import type {
   CloudLaneWithoutComputer,
   CloudLaneWorkState,
 } from "../../../shared/cloudLaneLife";
+import type { CloudDeletedLane } from "../../../../../account-directory/src/cloud/contract";
 import type { CloudTierRequestAnswerArgs } from "../../../shared/cloudTierRequest";
 import type { CloudSizeId } from "../../../shared/cloudTiers";
 import type { CloudLaneMachine } from "../../../shared/cloudLaneLaunch";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { rootAppStoreApi } from "../../state/appStore";
-import { adeCloudLaneComputerForMachine, forgetCloudLaneComputer, noteCloudLaneMachines, type AdeCloudLaneComputer } from "../../state/adeCloudLaneIndex";
+import { adeCloudLaneComputerForMachine, adeCloudLaneComputersNow, forgetCloudLaneComputer, noteCloudLaneMachines, type AdeCloudLaneComputer } from "../../state/adeCloudLaneIndex";
 import { resolveAdeCloudLaneBinding } from "../chat/adeCloudLaneBinding";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { connectMachine } from "../../lib/machineConnect";
@@ -109,6 +111,7 @@ export async function deleteCloudLane(instanceId: string, options: CloudLaneDele
     ...(options.keepLane ? { keepLane: true } : {}),
     ...(typeof options.onlyIfRestedAt === "number" ? { onlyIfRestedAt: options.onlyIfRestedAt } : {}),
     ...(typeof options.onlyBefore === "number" ? { onlyBefore: options.onlyBefore } : {}),
+    ...(options.saveFirst ? { saveFirst: true } : {}),
   });
   if (done.ok) forgetCloudLaneComputer(instanceId);
   return done;
@@ -217,6 +220,31 @@ export async function forgetCloudLaneWithoutComputer(laneId: string): Promise<vo
   await call("forgetLaneWithoutComputer", { laneId });
 }
 
+/** Archives or unarchives a cloud lane whose computer is asleep or gone, on the server: nothing wakes. */
+export async function setCloudLaneArchived(laneId: string, archived: boolean): Promise<CloudLaneArchiveAnswer> {
+  return (await call("archiveLane", { laneId, archived })).answer;
+}
+
+/** The cloud lanes deleted in the last 30 days whose work is still saved (a server read). Empty where this window can't ask. */
+export async function listDeletedCloudLanes(): Promise<CloudDeletedLane[]> {
+  if (!cloudLaneLifeAvailable()) return [];
+  return await call("deletedLanes") ?? [];
+}
+
+/** Whether a deleted cloud lane's work is kept for the 30-day undo: an older server keeps none, and one that can't be asked promises none. */
+export async function cloudLaneUndoKept(): Promise<boolean> {
+  return await call("deletedLanes").then((lanes) => lanes != null, () => false);
+}
+
+/** The lane is listed again, with no computer: its next message makes one, with the saved work. */
+export async function restoreDeletedCloudLane(laneId: string): Promise<void> {
+  await call("restoreDeletedLane", { laneId });
+}
+
+export async function removeDeletedCloudLane(laneId: string): Promise<void> {
+  await call("removeDeletedLane", { laneId });
+}
+
 /**
  * Pushes every lane's work on the computer to GitHub (`cloud.pushAllWork`).
  * Account level, like the others. Throws with the computer's own sentence
@@ -230,6 +258,26 @@ export async function pushCloudLaneWork(instanceId: string): Promise<string> {
   return result.message || "Pushed all work to GitHub.";
 }
 
+/** The pin of a lane's DAEX Cloud computer, awake and connected: a person's click wakes one that sleeps. */
+async function wakeAndPin(lane: AdeCloudLaneComputer): Promise<OpenProjectBinding> {
+  const snapshot = await window.ade.remoteRuntime?.getConnectionSnapshot?.().catch(() => null);
+  return await resolveAdeCloudLaneBinding({
+    lane,
+    originUrl: lane.projectOrigin,
+    connections: snapshot?.connections ?? [],
+    knownBindingFor: (targetId) => rootAppStoreApi.getState().crossMachineLanesByMachineId[targetId]?.binding ?? null,
+    stillWanted: () => true,
+    onWaking: () => {},
+  });
+}
+
+/** Wakes and connects the computer of one DAEX Cloud lane, for a person's action that has to run there. */
+export async function connectCloudLaneComputer(laneId: string): Promise<OpenProjectBinding> {
+  const lane = adeCloudLaneComputersNow().find((computer) => computer.laneId === laneId);
+  if (!lane) throw new Error(`${BRAND.NAME} couldn't find this lane's ${BRAND.CLOUD_NAME} computer. Try again in a moment.`);
+  return await wakeAndPin(lane);
+}
+
 /**
  * Clears the lane computer's caches on that computer. The person's click
  * wakes it if it sleeps (the copy says so); ADE never does this on its own.
@@ -239,21 +287,13 @@ export async function clearCloudLaneCaches(input: { instanceId: string | null; m
   const { machine, instanceId } = input;
   if (!isAdeAvailable(clear) || !machine?.lane || !instanceId) throw new Error(CLOUD_LANE_LIFE_UNAVAILABLE);
   try {
-    const snapshot = await window.ade.remoteRuntime?.getConnectionSnapshot?.().catch(() => null);
-    const pin = await resolveAdeCloudLaneBinding({
-      lane: {
-        instanceId,
-        machineKey: machine.machineKey,
-        state: machine.state,
-        laneId: machine.lane.laneId,
-        laneName: machine.lane.laneName,
-        projectOrigin: machine.lane.projectOrigin,
-      },
-      originUrl: machine.lane.projectOrigin,
-      connections: snapshot?.connections ?? [],
-      knownBindingFor: (targetId) => rootAppStoreApi.getState().crossMachineLanesByMachineId[targetId]?.binding ?? null,
-      stillWanted: () => true,
-      onWaking: () => {},
+    const pin = await wakeAndPin({
+      instanceId,
+      machineKey: machine.machineKey,
+      state: machine.state,
+      laneId: machine.lane.laneId,
+      laneName: machine.lane.laneName,
+      projectOrigin: machine.lane.projectOrigin,
     });
     return await clear(pin, instanceId);
   } catch (error) {

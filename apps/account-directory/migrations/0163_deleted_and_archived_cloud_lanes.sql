@@ -1,0 +1,47 @@
+-- The 30-day undo of a deleted cloud lane (src/cloud/deletedLanes.ts), and
+-- the computer of an archived lane that goes once it rests with everything
+-- saved (src/cloud/laneArchive.ts). Additive only: apply before the Worker
+-- that reads it.
+
+-- A lane the person deleted while DAEX held a saved copy of its work: what a
+-- restore needs to list it again as a lane without a computer. Nothing here
+-- says what the work is; that stays sealed on its copies.
+create table if not exists cloud_deleted_lanes (
+  user_id text not null,
+  lane_id text not null,
+  lane_name text not null,
+  project_origin text,
+  branch_ref text,
+  type text not null,
+  cpu integer not null,
+  memory_gb integer not null,
+  former_instance_id text not null,
+  former_machine_key text,
+  deleted_at integer not null,
+  primary key (user_id, lane_id)
+);
+-- The minute cron's look for lanes past their 30 days.
+create index if not exists cloud_deleted_lanes_at on cloud_deleted_lanes (deleted_at);
+
+-- The deleted lane a saved copy is kept for: no list and no computer reads it
+-- then. Null: a lane that is still there.
+alter table cloud_lane_backups add column deleted_lane_id text;
+create index if not exists cloud_lane_backups_deleted on cloud_lane_backups (user_id, deleted_lane_id) where deleted_lane_id is not null;
+
+-- A computer whose lane is archived, as its brain said with the backup report
+-- `report_id`. For a computer that an archived chat borrowed, `lane_id` is ''
+-- and `report_id` is that chat. Beside `cloud_computers`, which is at D1's column limit.
+create table if not exists cloud_lane_archives (
+  instance_id text primary key,
+  user_id text not null,
+  lane_id text not null,
+  report_id text not null,
+  archived_at integer not null,
+  -- When the minute cron may try again to free it.
+  next_at integer not null
+);
+create index if not exists cloud_lane_archives_next on cloud_lane_archives (next_at);
+create index if not exists cloud_lane_archives_user on cloud_lane_archives (user_id);
+
+-- The person archived the lane: its row is listed with the archived lanes.
+alter table cloud_lanes_without_computer add column archived_at integer;

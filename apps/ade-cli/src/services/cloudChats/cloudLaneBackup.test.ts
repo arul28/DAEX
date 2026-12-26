@@ -11,6 +11,8 @@ import { buildAdeGitignore } from "../../../../desktop/src/shared/adeLayout";
 import { windowsScaledTimeout } from "../../../vitest.timeouts";
 import { removeDeletedLaneSnapshot, saveDeletedLaneSnapshot } from "../../../../desktop/src/main/services/lanes/deletedLaneSnapshots";
 import { unownedBranchId } from "../../../../desktop/src/main/services/git/unownedBranches";
+import { putBackRestoredFiles } from "../../../../desktop/src/main/services/git/setupFiles";
+import { ignoredCopyId } from "./cloudIgnoredCopy";
 import { createBackupLaneLister, prepareLaneBranchFromBackup, restoreLaneBackupIfNeeded, restoreUnownedBranches, runLaneBackups } from "./cloudLaneBackup";
 import { symlinksSupported } from "../../test/symlinks";
 import { FIRST_COMMIT } from "../../../../account-directory/src/artifacts/contract";
@@ -235,7 +237,7 @@ describe("lane backups", () => {
     const saved = await save(server, source);
 
     expect(saved).toMatchObject({ state: "current", saved: 1 });
-    expect(server.reports.at(-1)!.lanes).toEqual([expect.objectContaining({ laneId: LANE, state: "saved" })]);
+    expect(server.reports.at(-1)!.lanes).toEqual([expect.objectContaining({ laneId: LANE, state: "saved" }), expect.objectContaining({ laneId: ignoredCopyId(LANE), state: "saved" })]);
     // Nothing pushed, no branch or ref left behind, the person's staging as it was.
     expect(git(origin, "for-each-ref")).toBe(originBefore);
     expect(git(source, "for-each-ref", "--format=%(refname)").split("\n").filter((ref) => ref.includes("ade-backup"))).toEqual([]);
@@ -261,7 +263,8 @@ describe("lane backups", () => {
     git(target, "push", "-q", "origin", BRANCH);
     const clean = await runLaneBackups({ api: server.api, instanceId: "box2", machineKey: "key-new", logger, lanes: backupLanes(target), mayGoOn: () => true });
     expect(clean).toMatchObject({ state: "current", clean: 1 });
-    expect(server.rows.size).toBe(0);
+    // The file git ignores is on no branch: its copy stays until a computer has put it back.
+    expect([...server.rows.keys()]).toEqual([`key-old/${ignoredCopyId(LANE)}`]);
   }, TEST_TIMEOUT_MS);
 
   it.skipIf(!symlinksSupported).each<[string, (target: string) => void]>([
@@ -462,10 +465,10 @@ describe("lane backups", () => {
     git(source, "checkout", "-q", "-f", BRANCH);
     git(source, "commit", "-q", "--allow-empty", "-m", "newer");
     git(source, "checkout", "-q", "-f", "main");
-    const [kept] = [...withFiles.rows.values()];
-    expect(kept!.snapshotSha).not.toBeNull();
+    const kept = [...withFiles.rows.values()];
+    expect(kept[0]!.snapshotSha).not.toBeNull();
     expect(await round(withFiles)).toMatchObject({ state: "failed", failed: 1 });
-    expect([...withFiles.rows.values()]).toEqual([kept]);
+    expect([...withFiles.rows.values()]).toEqual(kept);
     // Its branch is deleted too: nothing of the lane is left here but the backup, which stays.
     git(source, "branch", "-q", "-D", BRANCH);
     expect(await round(server)).toMatchObject({ state: "current", unchanged: 1 });
@@ -606,7 +609,7 @@ describe("lane backups", () => {
     if (own !== "main") return;
     const target = copyBranchClone(origin);
     git(target, "remote", "set-url", "origin", "https://github.com/acme/web.git");
-    await restoreUnownedBranches({ api: server.api, instanceId: "box2", machineKey: "key-new", laneId: LANE, formerMachineKey: "key-old", projectRoot: target, logger });
+    await restoreUnownedBranches({ api: server.api, instanceId: "box2", machineKey: "key-new", laneId: LANE, formerMachineKey: "key-old", worktreePath: target, projectRoot: target, logger });
     const back = git(target, "for-each-ref", "--format=%(objectname)", "refs/heads").split("\n");
     expect(back).toEqual(expect.arrayContaining([plain, wide, acute, grave]));
     expect(git(target, "rev-parse", "refs/heads/fix\u00a0")).toBe(wide);
@@ -614,7 +617,7 @@ describe("lane backups", () => {
     // That computer goes too, before it saved the branches itself: the next one still gets them.
     const next = copyBranchClone(origin, "next");
     git(next, "remote", "set-url", "origin", "https://github.com/acme/web.git");
-    await restoreUnownedBranches({ api: server.api, instanceId: "box3", machineKey: "key-newer", laneId: LANE, formerMachineKey: "key-new", projectRoot: next, logger });
+    await restoreUnownedBranches({ api: server.api, instanceId: "box3", machineKey: "key-newer", laneId: LANE, formerMachineKey: "key-new", worktreePath: next, projectRoot: next, logger });
     expect(git(next, "for-each-ref", "--format=%(objectname)", "refs/heads").split("\n")).toEqual(expect.arrayContaining([plain, wide, acute, grave]));
   }, TEST_TIMEOUT_MS);
 
@@ -675,7 +678,7 @@ describe("lane backups", () => {
     // The lane had no chat and nothing else saved: only this computer's record names the old one, which counts once that is gone.
     const computers = [{ id: "key-new", metadata: { ade_lane_id: LANE, ade_kept_lane_machine_key: "key-old" } }, { id: "old", metadata: { ade_machine_key: "key-old" } }];
     server.api.listComputers = async () => computers as never;
-    const restore = () => restoreUnownedBranches({ api: server.api, instanceId: "key-new", machineKey: "key-new", laneId: LANE, projectRoot: target, logger });
+    const restore = () => restoreUnownedBranches({ api: server.api, instanceId: "key-new", machineKey: "key-new", laneId: LANE, worktreePath: target, projectRoot: target, logger });
     await restore();
     expect(list(target)).toEqual([]);
     computers.pop();
@@ -685,6 +688,36 @@ describe("lane backups", () => {
     expect([git(target, "show", ":README.md"), fs.readFileSync(path.join(target, "README.md"), "utf8"), fs.readFileSync(path.join(target, "two.txt"), "utf8")]).toEqual(["two staged", "two edited\n", "two untracked\n"]);
     await restore();
     expect(list(target)).toEqual(list(source).slice(3));
+  }, TEST_TIMEOUT_MS);
+
+  it("files git ignores are saved apart, come back as they were and stay out of git, and one that is too large keeps the computer", async () => {
+    const { origin, source } = seedOrigin();
+    // Ignored by this clone alone: nothing the new computer gets from GitHub says so.
+    fs.appendFileSync(path.join(source, ".git", "info", "exclude"), "\n.env\n/config/\nnode_modules/\n");
+    write(source, ".env", "TOKEN=mine\n");
+    fs.chmodSync(path.join(source, ".env"), 0o600);
+    write(source, "config/local.json", "{}\n");
+    write(source, "node_modules/big/index.js", Buffer.alloc(3 * 1024 * 1024));
+    const server = fakeServer();
+    expect(await save(server, source)).toMatchObject({ state: "current", ignoredFilesLeft: false });
+    // The lane itself is all on GitHub: only the ignored files are stored, and an app that asks for work sees none.
+    expect([...server.rows.values()].map(({ laneId, commits, files }) => [laneId.split(":")[0], commits, files])).toEqual([["ignored", 0, 0]]);
+    expect(JSON.stringify([...server.rows.values()].map(({ bundle, ...row }) => [row, bundle.includes("TOKEN")]))).not.toMatch(/\.env|local\.json|true/);
+
+    const target = copyBranchClone(origin);
+    write(target, "config/other.json", "here\n");
+    await restoreUnownedBranches({ api: server.api, instanceId: "box2", machineKey: "key-new", laneId: LANE, formerMachineKey: "key-old", worktreePath: target, projectRoot: target, logger });
+    // The setup of the new lane writes its own, and the lane's comes back.
+    write(target, ".env", "TOKEN=template\n");
+    putBackRestoredFiles(target);
+    expect(fs.readFileSync(path.join(target, ".env"), "utf8")).toBe("TOKEN=mine\n");
+    if (process.platform !== "win32") expect(fs.statSync(path.join(target, ".env")).mode & 0o777).toBe(0o600);
+    expect(git(target, "status", "--porcelain", "-uall")).toBe("?? config/other.json");
+
+    write(source, "config/data.sqlite", Buffer.alloc(3 * 1024 * 1024));
+    expect(await save(server, source)).toMatchObject({ state: "failed", ignoredFilesLeft: true });
+    expect(server.reports.at(-1)!.lanes.at(-1)).toMatchObject({ state: "too_large" });
+    expect(JSON.stringify(server.reports)).not.toMatch(/sqlite|\.env/);
   }, TEST_TIMEOUT_MS);
 
   it("a push counts the stashes and fails when they were not saved, so a free keeps the computer", async () => {
@@ -701,10 +734,12 @@ describe("lane backups", () => {
     expect(await end("current")).toEqual(tally);
     // Only this id lets the server's free go on.
     expect(line()).toMatchObject({ laneId: SAVED_STASHES_LINE_ID });
-    // With no stash here, the save still runs (the copy of one taken out goes), and its failure stops nothing.
-    let saves = 0;
-    expect(await saveStashesAfterPush({ ...tally, stashes: [] }, Date.now(), async () => { saves += 1; return { backups: null }; })).toMatchObject({ failed: 0 });
-    expect(saves).toBe(1);
+    // With no stash here, the save still runs (the copy of one taken out goes). Its failure stops the delete only while
+    // files that git ignores may be in no copy.
+    const without = (backups: { state: string; ignoredFilesLeft?: boolean } | null) => saveStashesAfterPush({ ...tally, stashes: [] }, Date.now(), async () => ({ backups }));
+    expect(await without({ state: "failed", ignoredFilesLeft: false })).toMatchObject({ failed: 0 });
+    expect(await without({ state: "failed", ignoredFilesLeft: true })).toMatchObject({ failed: 1 });
+    expect(await without(null)).toMatchObject({ failed: 1 });
   }, TEST_TIMEOUT_MS);
 
   it("a staged version the files went back from is saved once, stays, and comes back on a new computer as a branch", async () => {
@@ -721,7 +756,7 @@ describe("lane backups", () => {
     expect(server.deleted).toEqual([]);
 
     const target = copyBranchClone(origin);
-    await restoreUnownedBranches({ api: server.api, instanceId: "box2", machineKey: "key-new", laneId: LANE, formerMachineKey: "key-old", projectRoot: target, logger });
+    await restoreUnownedBranches({ api: server.api, instanceId: "box2", machineKey: "key-new", laneId: LANE, formerMachineKey: "key-old", worktreePath: target, projectRoot: target, logger });
     expect(git(target, "show", `${BRANCH}-staged:edit.txt`)).toBe("v2 staged");
     expect(git(target, "rev-parse", `${BRANCH}-staged^`)).toBe(git(source, "rev-parse", "HEAD"));
     expect(git(target, "status", "--porcelain")).toBe("");
@@ -825,7 +860,7 @@ describe("lane backups", () => {
 
     const target = copyBranchClone(origin);
     git(target, "remote", "set-url", "origin", "https://github.com/acme/web.git");
-    const restore = (laneId: string) => restoreUnownedBranches({ api: server.api, instanceId: "box2", machineKey: "key-new", laneId, formerMachineKey: "key-old", projectRoot: target, logger });
+    const restore = (laneId: string) => restoreUnownedBranches({ api: server.api, instanceId: "box2", machineKey: "key-new", laneId, formerMachineKey: "key-old", worktreePath: target, projectRoot: target, logger });
     const before = git(target, "for-each-ref", "refs/heads");
     await restore("another-lane");
     expect(git(target, "for-each-ref", "refs/heads")).toBe(before);
@@ -864,8 +899,8 @@ describe("lane backups", () => {
       }),
     })).toMatchObject({ state: "current", failed: 0 });
     // As a lane start does: the lane first, then the other branches.
-    const back = { api: server.api, instanceId: "box2", machineKey: "key-new", laneId: LANE, projectRoot: target, logger };
-    expect(await restoreLaneBackupIfNeeded({ ...back, worktreePath: target })).toBe("applied");
+    const back = { api: server.api, instanceId: "box2", machineKey: "key-new", laneId: LANE, worktreePath: target, projectRoot: target, logger };
+    expect(await restoreLaneBackupIfNeeded(back)).toBe("applied");
     await restoreUnownedBranches({ ...back, formerMachineKey: "key-old" });
     expect(fs.readFileSync(path.join(target, "notes.txt"), "utf8")).toBe("v2\n");
     expect(git(target, "show", "main-staged:notes.txt")).toBe("v1");

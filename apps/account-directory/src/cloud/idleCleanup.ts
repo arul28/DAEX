@@ -375,7 +375,7 @@ export function parseIgnoredFiles(raw: unknown, now: number): CloudIgnoredFiles 
     .filter(Boolean);
   if (paths.length !== record.paths.length) return null;
   const kept = paths.slice(0, CLOUD_IGNORED_FILES_MAX_PATHS);
-  return { checkedAt, paths: kept, more: more + (paths.length - kept.length), rebuildable, ...(record.incomplete === true ? { incomplete: true } : {}) };
+  return { checkedAt, paths: kept, more: more + (paths.length - kept.length), rebuildable, ...(record.incomplete === true ? { incomplete: true } : {}), ...(record.copied === true ? { copied: true } : {}) };
 }
 
 /** The saved report, or null before the first one (or a row the code can't read). */

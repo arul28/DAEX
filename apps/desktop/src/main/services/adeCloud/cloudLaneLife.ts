@@ -416,7 +416,7 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
     now,
     sleep,
   });
-  const { readInstance, workState, agentWork, forgetConnections, deleteLane, freeLane, lanesWithoutComputer, forgetLaneWithoutComputer } = account;
+  const { readInstance, workState, agentWork, forgetConnections, deleteLane, freeLane, lanesWithoutComputer, forgetLaneWithoutComputer, archiveLane, deletedLanes, restoreDeletedLane, removeDeletedLane } = account;
 
   // ---------------------------------------------------------------------------
   // Tier change
@@ -1233,7 +1233,7 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
     running.clear();
   };
 
-  return { workState, deleteLane, freeLane, lanesWithoutComputer, forgetLaneWithoutComputer, changeTier, retryJob, promoteJobNow, cancelJob, dismissJob, listJobs, load, dispose };
+  return { workState, deleteLane, freeLane, lanesWithoutComputer, forgetLaneWithoutComputer, archiveLane, deletedLanes, restoreDeletedLane, removeDeletedLane, changeTier, retryJob, promoteJobNow, cancelJob, dismissJob, listJobs, load, dispose };
 }
 
 export type CloudLaneLife = ReturnType<typeof createCloudLaneLife>;

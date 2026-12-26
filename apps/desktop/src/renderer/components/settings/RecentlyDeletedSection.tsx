@@ -11,9 +11,17 @@ import type {
 import { isUnsupportedAdeActionError } from "../../../shared/codedError";
 import { importProviderLabel } from "../../../shared/externalSessionPolicy";
 import { ipcErrorMessage, relativeWhen } from "../../lib/format";
+import { navigateToAppTarget } from "../../lib/openExternal";
 import { openChatInWork } from "../../lib/workSessionRequests";
 import { isAdeCloudLaneComputerMachine } from "../../state/adeCloudLaneIndex";
+import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
+import { useCloudCopyRead } from "../../state/cloudCopyRead";
 import { useEveryCopyRead, type CopyRead } from "../../state/everyCopyRead";
+import { removeDeletedCloudLane, restoreDeletedCloudLane } from "../cloudLane/cloudLaneActions";
+import { DELETED_CLOUD_COMPUTER_MACHINE_ID } from "../cloudLane/cloudLanesWithoutComputer";
+import { refreshCloudLanesWithoutComputer } from "../cloudLane/cloudLaneStores";
+import { requestCloudSavedChatsRead } from "../../state/crossMachineLanes";
+import { readDeletedCloudLanes } from "./cloudLaneLists";
 import { restoreDeletedLane } from "../app/toast/restoreDeletedLane";
 import { showToast } from "../app/toast/toastStore";
 import { Banner } from "../ui/notice";
@@ -101,6 +109,8 @@ async function readDeleted(
   }
   return out;
 }
+
+const readCloudDeleted = async (origin: string): Promise<Deleted> => ({ lanes: await readDeletedCloudLanes(origin), chats: [], error: null, outdated: false });
 
 type LaneEntry = {
   kind: "lane";
@@ -491,7 +501,16 @@ function DeletedChatDialog({
 }
 
 export function RecentlyDeletedSection() {
-  const { machines, noCopy, reload } = useEveryCopyRead(readDeleted, DELETED_READ_TIMEOUT_MS);
+  const copies = useEveryCopyRead(readDeleted, DELETED_READ_TIMEOUT_MS);
+  const { cloud, reload: reloadCloud } = useCloudCopyRead(readCloudDeleted);
+  const { reload: reloadCopies } = copies;
+  const machines = React.useMemo(() => (cloud ? [...copies.machines, cloud] : copies.machines), [cloud, copies.machines]);
+  const noCopy = copies.noCopy && !cloud?.value?.lanes.length;
+  const cloudKey = cloud?.pin.key;
+  const reload = React.useCallback((pinKey?: string) => {
+    if (!pinKey || pinKey === cloudKey) reloadCloud();
+    if (pinKey !== cloudKey) reloadCopies(pinKey);
+  }, [cloudKey, reloadCloud, reloadCopies]);
   const [query, setQuery] = React.useState("");
   const [kind, setKind] = React.useState<KindFilter>("all");
   const [shownRows, setShownRows] = React.useState(PAGE_ROWS);
@@ -635,6 +654,20 @@ export function RecentlyDeletedSection() {
     const { lane, source } = entry;
     setRunning({ key: entry.key, kind: "restore" });
     try {
+      if (isAdeCloudBinding(source.pin)) {
+        await restoreDeletedCloudLane(lane.laneId);
+        refreshCloudLanesWithoutComputer();
+        requestCloudSavedChatsRead();
+        showToast({
+          id: TOAST_ID,
+          tone: "success",
+          title: `${lane.laneName} is back`,
+          message: "Start it again and its saved work comes back.",
+          replayMask: { title: true },
+          actions: [{ label: "Open lane", onClick: () => navigateToAppTarget({ kind: "lane", laneId: lane.laneId, machineId: DELETED_CLOUD_COMPUTER_MACHINE_ID }) }],
+        });
+        return;
+      }
       showToast({
         id: TOAST_ID,
         ...(await restoreDeletedLane(lane, source.pin, entry.chats, { autoOpen: openAfterRestore })),
@@ -669,7 +702,8 @@ export function RecentlyDeletedSection() {
     if (!ok) return;
     setRunning({ key: entry.key, kind: "drop" });
     try {
-      await window.ade.lanes.removeDeleted({ id: lane.id }, source.pin);
+      if (isAdeCloudBinding(source.pin)) await removeDeletedCloudLane(lane.laneId);
+      else await window.ade.lanes.removeDeleted({ id: lane.id }, source.pin);
     } catch (error) {
       showToast({ id: TOAST_ID, tone: "error", title: "Couldn't drop that lane", message: errorText(error) });
     } finally {

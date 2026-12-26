@@ -54,7 +54,9 @@ import type {
   CloudUpdateChannel,
   CloudUpdateCheck,
   CloudComputerSignInAnswer,
+  CloudDeletedLane,
 } from "../../../../../account-directory/src/cloud/contract";
+import type { CloudLaneArchiveAnswer } from "../../../shared/cloudLaneLife";
 
 import type { CloudResizeResources, CloudSignInAsk } from "../../../shared/cloudMachineActions";
 
@@ -130,13 +132,22 @@ export type CloudProvider = {
    * `reason` and `who` go in the server's delete log. `keepLane` keeps the
    * lane the computer was made for as a lane without a computer.
    */
-  deleteInstance(id: string, context?: { who?: string | null; reason?: string; keepLane?: { branchRef: string | null } | null; keepChats?: boolean; onlyIfRestedAt?: number }): Promise<void>;
+  deleteInstance(id: string, context?: { who?: string | null; reason?: string; keepLane?: { branchRef: string | null } | null; keepChats?: boolean; onlyIfRestedAt?: number; saveFirst?: boolean }): Promise<void>;
   /** What a chat borrowed follows it to its new chat id. A server from before it answers 404. */
   moveRunnerChat(ask: CloudRunnerChatMoveRequest): Promise<CloudRunnerChatMoveResponse>;
+  /** These chats were archived (or came back): what they borrowed goes once it rests with nothing to lose. An older server keeps it asleep. */
+  runnerChatsArchived(chatIds: readonly string[], archived: boolean): Promise<void>;
   /** The account's lanes whose computer is gone while the lane stays. Needs no wake. */
   listLanesWithoutComputer(): Promise<CloudLaneWithoutComputer[]>;
   /** Ends a lane without a computer (the person deleted the lane). True when there was one. */
   forgetLaneWithoutComputer(laneId: string): Promise<boolean>;
+  /** Archives or unarchives a cloud lane with nothing awake. */
+  archiveLane(laneId: string, archived: boolean): Promise<CloudLaneArchiveAnswer>;
+  /** The cloud lanes deleted in the last 30 days, with saved work. Null from an older server, which keeps none. */
+  listDeletedLanes(): Promise<CloudDeletedLane[] | null>;
+  restoreDeletedLane(laneId: string): Promise<void>;
+  /** The deleted lane's saved work goes now. */
+  removeDeletedLane(laneId: string): Promise<void>;
   /** Checkpoints a running machine: memory and processes kept. Answers with the new status. */
   sleepInstance(id: string): Promise<string>;
   /**

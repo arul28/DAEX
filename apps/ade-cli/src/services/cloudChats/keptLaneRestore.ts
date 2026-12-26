@@ -740,7 +740,7 @@ export async function restoreKeptLaneBranch(args: {
     logger,
   }).finally(() =>
     // After it, also when it throws: in a project with no commit yet, another branch would hide that from it.
-    restoreUnownedBranches({ api, instanceId: null, machineKey: args.machineKey, laneId: kept.laneId, formerMachineKey: kept.formerMachineKey, projectRoot, logger }));
+    restoreUnownedBranches({ api, instanceId: null, machineKey: args.machineKey, laneId: kept.laneId, formerMachineKey: kept.formerMachineKey, worktreePath: lane.worktreePath, projectRoot, logger }));
   if (outcome === "failed") throw new Error(`${BRAND.NAME} couldn't read the lane's branch on this computer.`);
   return { localLaneId: lane.id, keepBackups: outcome === "kept_newer_local_work" || outcome === "kept_branch_differs" };
 }

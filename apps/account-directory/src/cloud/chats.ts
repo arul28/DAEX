@@ -1313,6 +1313,7 @@ export async function deleteAllAccountChats(env: Pick<CloudEnv, "DB" | "CLOUD_CH
     env.DB.prepare("delete from cloud_mention_snapshots where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_fork_capsules where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_lane_backups where user_id = ?").bind(userId),
+    env.DB.prepare("delete from cloud_deleted_lanes where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_user_keys where user_id = ?").bind(userId),
     // Their objects went with the account's prefixes above.
     env.DB.prepare("delete from cloud_storage_sweeps where user_id = ?").bind(userId),

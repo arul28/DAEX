@@ -1167,9 +1167,16 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
 
     // 1. The chats' last parts, before anything else: they are what a person reads first.
     const flushMs = Math.max(2_000, Math.min(45_000, Math.floor((deadline - Date.now()) / 3)));
-    if (!options.backupsOnly) await deps.flushChats(flushMs).catch((error: unknown) => {
-      logger.warn("cloud.rest_save_chats_failed", { error: errorText(error) });
-    });
+    /** Every chat, CLI and shell copy is on the account: an archived lane's computer goes only then. */
+    let copiesSaved = false;
+    if (!options.backupsOnly) {
+      const flushed = await deps.flushChats(flushMs).catch((error: unknown) => {
+        logger.warn("cloud.rest_save_chats_failed", { error: errorText(error) });
+        return null;
+      });
+      copiesSaved = flushed != null && flushed.remaining === 0 && !flushed.timedOut;
+    }
+    let tellArchived: (() => Promise<void>) | null = null;
 
     // 0. Each lane's work not on GitHub, and the report a cleanup reads. A lane the time or a use cuts off counts as not saved.
     if (deps.backupLanes) {
@@ -1180,6 +1187,9 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         logger,
         lanes: deps.backupLanes,
         mayGoOn: () => idle() && Date.now() < deadline,
+        onArchived: (tell) => {
+          tellArchived = tell;
+        },
       }).catch((error: unknown) => {
         logger.warn("cloud.rest_save_backups_failed", { error: errorText(error) });
         return null;
@@ -1201,14 +1211,14 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
       return projectKeyOf.get(runtime) ?? null;
     };
 
-    // Each project's open lanes, read once per save: the Git step walks them, and a copy's row carries its lane's color.
+    // Each project's lanes, archived ones too, read once per save: the Git step walks the open ones, and a copy's row carries its lane's color.
     // Null: the list could not be read.
     type RuntimeLanes = Awaited<ReturnType<AdeRuntime["laneService"]["list"]>>;
     const lanesOf = new Map<AdeRuntime, Promise<RuntimeLanes | null>>();
     const runtimeLanes = (runtime: AdeRuntime): Promise<RuntimeLanes | null> => {
       let lanes = lanesOf.get(runtime);
       if (!lanes) {
-        lanes = Promise.resolve().then(() => runtime.laneService.list({ includeArchived: false, includeStatus: false })).catch((error: unknown) => {
+        lanes = Promise.resolve().then(() => runtime.laneService.list({ includeArchived: true, includeStatus: false })).catch((error: unknown) => {
           logger.warn("cloud.rest_save_lanes_read_failed", { error: errorText(error) });
           return null;
         });
@@ -1225,13 +1235,28 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
       return lanes ? cloudLaneColorOf(lanes.find((lane) => lane.id === laneId)?.color) : undefined;
     };
 
+    const openLanes = async (runtime: AdeRuntime): Promise<RuntimeLanes | null> =>
+      (await runtimeLanes(runtime))?.filter((lane) => !lane.archivedAt) ?? null;
+    // The sessions an archived lane took with it are saved like the ones in use: its computer goes after this save, and
+    // Unarchive brings them back. A session archived on its own before that is not.
+    const archivedLanesOf = new Map<AdeRuntime, RuntimeLanes>();
+    await Promise.all(runtimes.map(async (runtime) => {
+      archivedLanesOf.set(runtime, (await runtimeLanes(runtime))?.filter((lane) => lane.archivedAt) ?? []);
+    }));
+    const sessionsToSave = (runtime: AdeRuntime, limit: number): TerminalSessionSummary[] => [
+      ...runtime.sessionService.list({ limit, includeArchived: false }),
+      ...(archivedLanesOf.get(runtime) ?? []).flatMap((lane) =>
+        runtime.sessionService.list({ laneId: lane.id, limit, includeArchived: true }).filter((row) => row.archivedAt != null && row.archivedAt >= lane.archivedAt!)),
+    ];
+
     // 2. Shell and CLI copies: the newest across every open project.
     const terminals: Array<{ runtime: AdeRuntime; row: TerminalSessionSummary }> = [];
     for (const runtime of runtimes) {
       let rows: TerminalSessionSummary[] = [];
       try {
-        rows = runtime.sessionService.list({ limit: 200, includeArchived: false });
+        rows = sessionsToSave(runtime, 200);
       } catch (error) {
+        copiesSaved = false;
         logger.warn("cloud.rest_save_sessions_read_failed", { error: errorText(error) });
       }
       for (const row of rows) {
@@ -1351,6 +1376,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         state.sessions[row.id] = storedMark;
         report.sessions += 1;
       } catch (error) {
+        copiesSaved = false;
         logger.warn("cloud.rest_save_session_failed", { sessionId: row.id, error: errorText(error) });
       }
     });
@@ -1358,7 +1384,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     // 3. A Git summary per lane with its pull requests, when it changed.
     const gitTasks: Array<() => Promise<void>> = [];
     for (const runtime of runtimes) {
-      const lanes = await runtimeLanes(runtime) ?? [];
+      const lanes = await openLanes(runtime) ?? [];
       // One read for every lane, from what the computer already stored. When it fails, the summaries go without
       // `prs`: the account keeps the list it has. An empty list would say "none" and remove it.
       let prsOfLane: Map<string, LanePullRequest[]> | null = null;
@@ -1419,7 +1445,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
           // A kind that failed to read: only a first save goes out without it, marked
           // partial, and the server keeps a copy it already holds (this computer's record can be lost).
           if (!read || (!read.complete && state.mentions?.[key] != null)) return;
-          const lanes = await runtimeLanes(runtime);
+          const lanes = await openLanes(runtime);
           if (!lanes) return;
           // The computer's lane; its main checkout only when it has no other (lane lists leave it out).
           const present = lanes.filter((lane) => lane.worktreePath && fs.existsSync(lane.worktreePath));
@@ -1462,7 +1488,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
       if (!chat) continue;
       let rows: TerminalSessionSummary[] = [];
       try {
-        rows = runtime.sessionService.list({ limit: 500, includeArchived: false });
+        rows = sessionsToSave(runtime, 500);
       } catch (error) {
         logger.warn("cloud.rest_save_sessions_read_failed", { error: errorText(error) });
       }
@@ -1590,7 +1616,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         if (!chat) continue;
         let rows: TerminalSessionSummary[] = [];
         try {
-          rows = runtime.sessionService.list({ limit: 200, includeArchived: false });
+          rows = sessionsToSave(runtime, 200);
         } catch (error) {
           logger.warn("cloud.rest_save_sessions_read_failed", { error: errorText(error) });
         }
@@ -1646,6 +1672,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
       idle,
       findFfmpeg: deps.proofFfmpeg ?? findProofFfmpeg,
       logger,
+      sessions: sessionsToSave,
     });
 
     // Git first (small), then capsules (what a continue needs), then the `@` menus (their file lists can be long),
@@ -1680,6 +1707,12 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     for (const id of Object.keys(state.sessions)) if (!kept.has(id)) delete state.sessions[id];
     writeState(state);
     if (notStarted > 0) report.error = "The save ran out of time; the rest is saved next time.";
+    // Last, with everything of the lanes on the account. Not told, the computer sleeps as any other and the next save tells.
+    if (tellArchived && copiesSaved && notStarted === 0 && idle()) {
+      await (tellArchived as () => Promise<void>)().catch((error: unknown) => {
+        logger.warn("cloud.rest_save_archived_failed", { error: errorText(error) });
+      });
+    }
     logger.info("cloud.rest_save", {
       reason: options.reason,
       capsules: report.capsules,

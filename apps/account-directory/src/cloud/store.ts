@@ -1722,6 +1722,7 @@ export function closedComputerStatements(
     // The topics that woke it at rest and its last event wake (`eventWakes.ts`) go with it.
     env.DB.prepare("delete from cloud_event_wakes where instance_id = ?").bind(computer.instance_id),
     env.DB.prepare("delete from cloud_idle_email_tries where instance_id = ?").bind(computer.instance_id),
+    env.DB.prepare("delete from cloud_lane_archives where instance_id = ?").bind(computer.instance_id),
     env.DB.prepare("delete from cloud_event_wake_state where instance_id = ?").bind(computer.instance_id),
     // The pull requests the server watched for it at rest (`prWakes.ts`).
     env.DB.prepare("delete from cloud_pr_wakes where instance_id = ? and user_id = ?").bind(computer.instance_id, computer.user_id),

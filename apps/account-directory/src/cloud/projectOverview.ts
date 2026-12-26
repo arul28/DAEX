@@ -81,6 +81,7 @@ type LaneKeptRow = {
   type: string;
   cpu: number;
   memory_gb: number;
+  archived_at: number | null;
   former_instance_id: string;
   former_machine_key: string | null;
   created_at: number;
@@ -170,7 +171,7 @@ export async function handleProjectOverview(url: URL, env: CloudEnv, userId: str
   const computersPromise = env.DB.prepare("select * from cloud_computers where user_id = ? and deleted_at is null and mac_delete_after_save_at is null order by created_at desc limit 500").bind(userId).all<ComputerRow>();
   const keptPromise = env.DB.prepare("select * from cloud_lanes_without_computer where user_id = ? order by created_at desc limit ?").bind(userId, OVERVIEW_KEPT_LANES_LIMIT).all<LaneKeptRow>();
   const macShownPromise = macReaches(env, userId);
-  const [computers, kept, chats, sessions, git, macShown] = await Promise.all([
+  const [computers, kept, chats, sessions, git, macShown, archives] = await Promise.all([
     computersPromise,
     keptPromise,
     listSavedChats(env, keys, userId, {
@@ -189,7 +190,10 @@ export async function handleProjectOverview(url: URL, env: CloudEnv, userId: str
     listSessionRows(env, keys, userId, { project: origin, projectKeys: addressList, limit: OVERVIEW_SESSIONS }),
     listGitSummaries(env, keys, userId, origin, addressList),
     macShownPromise,
+    env.DB.prepare("select instance_id, archived_at from cloud_lane_archives where user_id = ?").bind(userId).all<{ instance_id: string; archived_at: number }>(),
   ]);
+  // What a computer said before its last rest. One that is awake again says it itself, and may have been unarchived since.
+  const archivedAtOf = new Map((archives.results ?? []).map((row) => [row.instance_id, row.archived_at]));
 
   // Exclude orphaned shell/CLI copies and Git summaries left behind by computers that were
   // already deleted without keeping the lane or any saved chats.
@@ -244,15 +248,18 @@ export async function handleProjectOverview(url: URL, env: CloudEnv, userId: str
   for (const computer of computers.results ?? []) {
     if (!computer.lane_id || !ofProject(computer.lane_project_origin) || seen.has(computer.lane_id)) continue;
     seen.add(computer.lane_id);
+    const truth = computerTruthOf(computer, now);
+    const archivedAt = truth.state === "asleep" || truth.state === "stopped" ? archivedAtOf.get(computer.instance_id) : undefined;
     lanes.push({
       laneId: computer.lane_id,
       laneName: computer.lane_name ?? null,
       laneColor: laneColors.get(computer.lane_id) ?? null,
       branch: computer.lane_branch ?? null,
       machineKey: computer.machine_key,
-      computer: computerTruthOf(computer, now),
+      computer: truth,
       withoutComputer: null,
       prState: laneWorkOfRow(computer)?.prState ?? null,
+      ...(archivedAt != null ? { archivedAt } : {}),
     });
   }
   for (const lane of kept.results ?? []) {
@@ -272,6 +279,7 @@ export async function handleProjectOverview(url: URL, env: CloudEnv, userId: str
         ...laneSizeOf(lane, macShown),
       },
       prState: null,
+      ...(lane.archived_at != null ? { archivedAt: lane.archived_at } : {}),
     });
   }
 

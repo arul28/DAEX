@@ -25,7 +25,7 @@ import { confirmDialog } from "../ui/dialog";
 import { readBorrowedComputersAgain, readWarningForLaneWithoutComputer } from "./cloudRunnerDeleteNotice";
 import { borrowedLead } from "./borrowedLead";
 import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneLifeAvailable, forgetCloudLaneWithoutComputer } from "./cloudLaneActions";
-import { dropCloudLaneWithoutComputer, useCloudLanesWithoutComputer } from "./cloudLaneStores";
+import { dropCloudLaneWithoutComputer, refreshCloudLanesWithoutComputer, useCloudLanesWithoutComputer } from "./cloudLaneStores";
 import { captureError } from "../../../shared/sentry/capture";
 import { BRAND } from "../../../shared/brand";
 
@@ -113,8 +113,10 @@ function buildRows(
   keptLanes: readonly CloudLaneWithoutComputer[],
   identity: string | null,
   accountProjects: readonly AccountProjectView[] | null,
+  archivedLanes: readonly CloudLaneWithoutComputer[],
 ): CloudLaneWithoutComputerRow[] {
   const byLane = lanesOnDeletedComputers(entries);
+  for (const lane of archivedLanes) byLane.delete(lane.laneId);
   for (const kept of keptLanes) {
     // Kept under an earlier address of this repository (a rename): still this project's.
     if (!identity || !sameRepository(kept.projectOrigin, identity, accountProjects)) continue;
@@ -148,14 +150,14 @@ export function useCloudLanesWithoutComputerRows(): CloudLaneWithoutComputerRow[
   const entries = useRootAppStore((state) => state.crossMachineLanesByMachineId);
   const binding = useAppStore((state) => state.projectBinding);
   const identity = normalizeGitRemoteIdentity(originUrlForBinding(binding));
-  const { lanes: keptLanes } = useCloudLanesWithoutComputer(enabled && cloudLaneLifeAvailable());
+  const { lanes: keptLanes, archived } = useCloudLanesWithoutComputer(enabled && cloudLaneLifeAvailable());
   const accountList = useAccountProjectList();
   const accountProjects = accountList.state === "ready" ? accountList.projects : null;
   const rows = useMemo(() => {
-    const built = enabled ? buildRows(entries ?? {}, keptLanes, identity, accountProjects) : NO_ROWS;
+    const built = enabled ? buildRows(entries ?? {}, keptLanes, identity, accountProjects, archived) : NO_ROWS;
     // None is the common case: one empty list, so memos keyed on it hold.
     return built.length ? built : NO_ROWS;
-  }, [enabled, entries, identity, keptLanes, accountProjects]);
+  }, [enabled, entries, identity, keptLanes, accountProjects, archived]);
   return useRowsWithoutUpstream(rows);
 }
 
@@ -335,11 +337,25 @@ export function useCloudLaneRowNotes(rows: readonly CloudLaneWithoutComputerRow[
 // ---------------------------------------------------------------------------
 
 /**
- * Drops deleted saved chats from the deleted computers' slices: the whole lane
+ * The account archived this cloud lane: it leaves the lists now, and a read
+ * that started before can't list it again.
+ */
+export function noteCloudLaneArchived(laneId: string): void {
+  noteCloudSavedChatsDeleted({ laneIds: [laneId] });
+  const machineIds = Object.values(rootAppStoreApi.getState().crossMachineLanesByMachineId)
+    .filter((entry) => entry.online !== true && entry.lanes.some((lane) => lane.id === laneId))
+    .map((entry) => entry.machineId);
+  dropFromStore({ laneId, machineIds }, null);
+  refreshCloudLanesWithoutComputer();
+  requestCloudSavedChatsRead();
+}
+
+/**
+ * Drops saved chats from the slices of computers that are gone or at rest: the whole lane
  * when every one of its chats went (`removed` null), else only those chats.
  * A slice left with nothing goes too.
  */
-function dropFromStore(row: CloudLaneWithoutComputerRow, removed: ReadonlySet<string> | null): void {
+function dropFromStore(row: Pick<CloudLaneWithoutComputerRow, "laneId" | "machineIds">, removed: ReadonlySet<string> | null): void {
   const store = rootAppStoreApi.getState();
   const drop: string[] = [];
   for (const machineId of row.machineIds) {
@@ -351,7 +367,7 @@ function dropFromStore(row: CloudLaneWithoutComputerRow, removed: ReadonlySet<st
       drop.push(machineId);
       continue;
     }
-    store.mergeCrossMachineLanes({ machineId, machineName: entry.machineName, computerGone: true, lanes, sessions });
+    store.mergeCrossMachineLanes({ machineId, machineName: entry.machineName, ...(entry.computerGone ? { computerGone: true as const } : {}), lanes, sessions });
   }
   if (drop.length) store.dropCrossMachineLanes(drop);
 }

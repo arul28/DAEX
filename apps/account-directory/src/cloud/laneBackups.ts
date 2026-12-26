@@ -7,6 +7,7 @@ import {
   CLOUD_BACKUP_NOT_SAVED_SENTENCE,
   CLOUD_BACKUP_TOO_LARGE_SENTENCE,
   CLOUD_PATHS,
+  IGNORED_FILES_ID_PREFIX,
   type CloudBackupKind,
   type CloudBackupLaneReport,
   type CloudBackupLaneState,
@@ -15,6 +16,8 @@ import {
   type CloudLaneBackupFacts,
 } from "./contract";
 import { runWithConcurrency } from "./concurrency";
+import { dropOldestDeletedLane, keepDeletedLaneStatements, type DeletedLaneFrom } from "./deletedLanes";
+import { laneArchiveStatement } from "./lanesWithoutComputer";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, readJson } from "./http";
 import { openBytes, openJson, sealBytes, sealJson, userKeys, type UserKeys } from "./seal";
 import { callingComputer, segmentsAfter } from "./sessionCopies";
@@ -62,7 +65,7 @@ const FINGERPRINT = /^[0-9a-f]{64}$/;
 const SHA = /^[0-9a-f]{40,64}$/;
 const KINDS: ReadonlySet<string> = new Set(["bundle", "patch"]);
 /** Most problems kept on the row. */
-const MAX_PROBLEMS = 20;
+export const BACKUP_MAX_PROBLEMS = 20;
 /** The account's backups in one list. */
 const LIST_LIMIT = 200;
 
@@ -89,6 +92,8 @@ type BackupRow = {
   pending_at: number | null;
   restored_at: number | null;
   restored_by_machine_key: string | null;
+  /** The person deleted this lane: the copy is kept for the undo only (`deletedLanes.ts`). */
+  deleted_lane_id: string | null;
   updated_at: number;
 };
 
@@ -113,6 +118,23 @@ function bucketOf(env: Pick<CloudEnv, "CLOUD_CHATS">): R2Bucket | null {
 async function readRow(env: CloudDb, userId: string, machineKey: string, laneId: string): Promise<BackupRow | null> {
   return await env.DB.prepare("select * from cloud_lane_backups where user_id = ? and machine_key = ? and lane_id = ?")
     .bind(userId, machineKey, laneId).first<BackupRow>();
+}
+
+/** A copy that is for a deleted lane's undo is not there for anyone who asks for the lane's work. */
+async function readLiveRow(env: CloudDb, userId: string, machineKey: string, laneId: string): Promise<BackupRow | null> {
+  const row = await readRow(env, userId, machineKey, laneId);
+  return row?.deleted_lane_id == null ? row : null;
+}
+
+/**
+ * Whether `bytes` more fit in the account, except this lane's own. Copies of
+ * deleted lanes make room, the lane deleted first before the others.
+ */
+async function fitsAccount(env: CloudEnv, userId: string, bytes: number, except: { machineKey: string; laneId: string }): Promise<boolean> {
+  while (await accountBytes(env, userId, except) + bytes > CLOUD_BACKUP_MAX_ACCOUNT_BYTES) {
+    if (!await dropOldestDeletedLane(env, userId)) return false;
+  }
+  return true;
 }
 
 /** The account's committed backup bytes, and the bytes uploads in progress hold, except this lane's own. */
@@ -234,12 +256,12 @@ async function handleStart(request: Request, env: CloudEnv, userId: string, mach
   }
   const bucket = bucketOf(env);
   if (!bucket) return unavailable();
-  const [usedBytes, keys, before] = await Promise.all([
-    accountBytes(env, userId, { machineKey, laneId }),
+  const [fits, keys, before] = await Promise.all([
+    fitsAccount(env, userId, total, { machineKey, laneId }),
     userKeys(env, userId, now),
     readRow(env, userId, machineKey, laneId),
   ]);
-  if (usedBytes + total > CLOUD_BACKUP_MAX_ACCOUNT_BYTES) {
+  if (!fits) {
     logCloud("cloud.backup_account_full", { userId, limitBytes: CLOUD_BACKUP_MAX_ACCOUNT_BYTES });
     return accountFull();
   }
@@ -332,12 +354,10 @@ async function handleCommit(request: Request, env: CloudEnv, userId: string, mac
   const bucket = bucketOf(env);
   if (!bucket) return unavailable();
   const prefix = uploadPrefix(userId, machineKey, laneId, uploadId);
-  // The sizes in R2 are the truth, not the counts the computer sent. Read bundle/patch sizes,
-  // account byte total, and prefix listing concurrently.
-  const [bundleBytes, patchBytes, usedBytes, listed] = await Promise.all([
+  // The sizes in R2 are the truth, not the counts the computer sent.
+  const [bundleBytes, patchBytes, listed] = await Promise.all([
     storedBytes(bucket, prefix, "bundle", bundleParts),
     storedBytes(bucket, prefix, "patch", patchParts),
-    accountBytes(env, userId, { machineKey, laneId }),
     bucket.list({ prefix, limit: 1000 }),
   ]);
   // All of what the upload declared, not a part of it: a short backup could not be restored.
@@ -346,7 +366,7 @@ async function handleCommit(request: Request, env: CloudEnv, userId: string, mac
     return fail("backup_incomplete", "Some parts of this lane's saved work are missing. Upload it again.", 409);
   }
   if (bundleBytes + patchBytes > CLOUD_BACKUP_MAX_BYTES) return tooLarge();
-  if (usedBytes + bundleBytes + patchBytes > CLOUD_BACKUP_MAX_ACCOUNT_BYTES) return accountFull();
+  if (!await fitsAccount(env, userId, bundleBytes + patchBytes, { machineKey, laneId })) return accountFull();
   // Parts past the counts (a retry that sent fewer) are not part of the backup.
   const extra = listed.objects.map((object) => object.key).filter((key) => {
     const [kind, part] = key.slice(prefix.length).split("/");
@@ -360,7 +380,7 @@ async function handleCommit(request: Request, env: CloudEnv, userId: string, mac
     update cloud_lane_backups set
       instance_id = ?, upload_id = pending_upload_id, r2_prefix = ?, fingerprint = pending_fingerprint, facts_sealed = pending_facts_sealed,
       bundle_bytes = ?, patch_bytes = ?, bundle_parts = ?, patch_parts = ?, saved_at = ?,
-      restored_at = null, restored_by_machine_key = null,
+      restored_at = null, restored_by_machine_key = null, deleted_lane_id = null,
       pending_upload_id = null, pending_bytes = null, pending_bundle_bytes = null, pending_patch_bytes = null,
       pending_fingerprint = null, pending_facts_sealed = null, pending_at = null,
       updated_at = ?
@@ -385,7 +405,7 @@ async function handleReadPart(request: Request, env: CloudEnv, userId: string, m
   // The bundle is the exact restore, for a computer or the desktop; a browser downloads the patch.
   if (kind === "bundle" && fromBrowser(request)) return notFound();
   const [row, keys] = await Promise.all([
-    readRow(env, userId, machineKey, laneId),
+    readLiveRow(env, userId, machineKey, laneId),
     userKeys(env, userId, now),
   ]);
   const parts = kind === "bundle" ? row?.bundle_parts ?? 0 : row?.patch_parts ?? 0;
@@ -503,7 +523,7 @@ async function handleRestored(request: Request, env: CloudEnv, userId: string, m
  * cleanup may count on this backup to delete it without a wake.
  */
 async function handleForget(env: CloudEnv, userId: string, machineKey: string, laneId: string): Promise<Response> {
-  const row = await readRow(env, userId, machineKey, laneId);
+  const row = await readLiveRow(env, userId, machineKey, laneId);
   if (!row) return notFound();
   const live = await env.DB.prepare("select 1 as n from cloud_computers where user_id = ? and machine_key = ? and deleted_at is null limit 1")
     .bind(userId, machineKey).first<{ n: number }>();
@@ -588,11 +608,15 @@ async function handleReport(request: Request, env: CloudEnv, userId: string, now
   if (!body.complete && problems.length === 0) {
     problems.push({ laneId: "", laneName: null, reason: "DAEX couldn't read every project on this computer, so it couldn't save every lane." });
   }
+  const archivedAt = typeof body.archivedAt === "number" && Number.isFinite(body.archivedAt) && body.archivedAt > 0 ? Math.min(body.archivedAt, now) : null;
   // A report comes from a computer that is awake: it no longer rests with any earlier report.
-  await env.DB.prepare(`
-    update cloud_computers set backup_report_id = ?, backup_report_state = ?, backup_report_at = ?, backup_problems_json = ?, backup_rest_at = null
-    where instance_id = ? and deleted_at is null
-  `).bind(reportId, state, now, problems.length ? JSON.stringify(problems.slice(0, MAX_PROBLEMS)) : null, computer.instance_id).run();
+  await env.DB.batch([
+    env.DB.prepare(`
+      update cloud_computers set backup_report_id = ?, backup_report_state = ?, backup_report_at = ?, backup_problems_json = ?, backup_rest_at = null
+      where instance_id = ? and deleted_at is null
+    `).bind(reportId, state, now, problems.length ? JSON.stringify(problems.slice(0, BACKUP_MAX_PROBLEMS)) : null, computer.instance_id),
+    laneArchiveStatement(env, computer, reportId, archivedAt, now),
+  ]);
   logCloud("cloud.backup_report", { userId, instanceId: computer.instance_id, state, lanes: lanes.length, problems: problems.length });
   return json({ state });
 }
@@ -637,7 +661,7 @@ async function handleList(url: URL, env: CloudEnv, userId: string, now: number):
   const laneId = url.searchParams.get("laneId");
   const machineKey = url.searchParams.get("machineKey");
   if ((laneId != null && !ROW_ID.test(laneId)) || (machineKey != null && !ROW_ID.test(machineKey))) return json({ backups: [] });
-  const where = ["user_id = ?", "upload_id is not null"];
+  const where = ["user_id = ?", "upload_id is not null", "deleted_lane_id is null"];
   const binds: unknown[] = [userId];
   if (laneId) {
     where.push("lane_id = ?");
@@ -674,7 +698,7 @@ export async function routeLaneBackups(request: Request, url: URL, path: string,
   if (segments.length === 3 && action === "forget" && request.method === "POST") return handleForget(env, userId, machineKey, laneId);
   if (segments.length === 2) {
     if (request.method === "GET") {
-      const row = await readRow(env, userId, machineKey, laneId);
+      const row = await readLiveRow(env, userId, machineKey, laneId);
       const manifest = row ? await manifestOf(await userKeys(env, userId, now), row) : null;
       return manifest ? json(manifest) : notFound();
     }
@@ -700,6 +724,10 @@ export async function routeLaneBackups(request: Request, url: URL, path: string,
   return notFound();
 }
 
+export type DeletedComputer = Pick<ComputerRow, "user_id" | "instance_id" | "machine_key" | "lane_id">;
+/** The rest of a computer's row that a deleted lane is listed with; a caller that has only its ids lists none. */
+export type DeletedComputerFacts = Partial<Pick<ComputerRow, "lane_name" | "lane_project_origin" | "lane_branch" | "type" | "cpu" | "memory_gb">>;
+
 /**
  * After a delete that keeps no lane: which backups go with the computer.
  * A backup can be a lane's only copy of its work, so this deletes less when in doubt:
@@ -709,66 +737,87 @@ export async function routeLaneBackups(request: Request, url: URL, path: string,
  *   lane (`personDeletedLane`) and no other live computer holds the lane. A
  *   failed create, a cancelled launch, a move or a cleanup keeps them: the lane's
  *   earlier computer may be gone, and its backup is then the only copy.
+ * - When the person deleted the lane, both are kept for its undo
+ *   (`deletedLanes.ts`), all but the copies of files that git ignores.
  */
-export async function deleteBackupsWithComputer(
-  env: CloudEnv,
-  computer: Pick<ComputerRow, "user_id" | "instance_id" | "machine_key" | "lane_id">,
-  personDeletedLane: boolean,
-): Promise<number> {
+export async function deleteBackupsWithComputer(env: CloudEnv, computer: DeletedComputer & DeletedComputerFacts, personDeletedLane: boolean): Promise<void> {
   const liveOther = async (column: "machine_key" | "lane_id", value: string) => Boolean(await env.DB.prepare(
     `select 1 from cloud_computers where user_id = ? and ${column} = ? and instance_id <> ? and deleted_at is null limit 1`,
   ).bind(computer.user_id, value, computer.instance_id).first());
-  let removed = 0;
-  if (computer.machine_key && !(await liveOther("machine_key", computer.machine_key))) {
-    removed += await deleteBackupsForMachines(env, computer.user_id, [computer.machine_key]);
+  const machineKey = computer.machine_key && !(await liveOther("machine_key", computer.machine_key)) ? computer.machine_key : null;
+  const laneId = personDeletedLane && computer.lane_id && !(await liveOther("lane_id", computer.lane_id)) ? computer.lane_id : null;
+  if (laneId) {
+    // A later try of a delete whose lane the person restored since: its work is the lane's again.
+    if (await env.DB.prepare("select 1 from cloud_lanes_without_computer where user_id = ? and lane_id = ?").bind(computer.user_id, laneId).first()) return;
+    await keepBackupsOfDeletedLane(env, {
+      userId: computer.user_id, laneId, laneName: computer.lane_name ?? null, projectOrigin: computer.lane_project_origin ?? null, branch: computer.lane_branch ?? null,
+      type: computer.type ?? "default", cpu: computer.cpu ?? 0, memoryGb: computer.memory_gb ?? 0, instanceId: computer.instance_id, machineKey,
+    });
   }
-  if (personDeletedLane && computer.lane_id && !(await liveOther("lane_id", computer.lane_id))) {
-    removed += await deleteBackupsForLane(env, computer.user_id, computer.lane_id);
-  }
-  return removed;
+  // What is left: with no lane deleted, all of the computer's.
+  if (machineKey) await deleteBackupsWhere(env, computer.user_id, { sql: "machine_key = ? and deleted_lane_id is null", binds: [machineKey] });
 }
 
-/** Throws when one stays, so the caller's next try finishes it. */
-async function deleteBackups(env: CloudEnv, rows: BackupKey[]): Promise<void> {
-  for (const row of rows) {
-    if (!await deleteBackup(env, row)) throw new Error("A lane's saved work changed during its delete.");
-  }
-}
-
-/** Every backup made on these machine keys goes. */
-async function deleteBackupsForMachines(env: CloudEnv, userId: string, machineKeys: ReadonlyArray<string | null | undefined>): Promise<number> {
-  let removed = 0;
-  for (const machineKey of new Set(machineKeys.filter((key): key is string => Boolean(key)))) {
-    for (;;) {
-      const rows = (await env.DB.prepare("select user_id, machine_key, lane_id from cloud_lane_backups where user_id = ? and machine_key = ? limit 500")
-        .bind(userId, machineKey).all<BackupRow>()).results ?? [];
-      await deleteBackups(env, rows);
-      removed += rows.length;
-      if (rows.length < 500) break;
-    }
-  }
-  if (removed) logCloud("cloud.backup_deleted", { userId, reason: "lane_deleted", count: removed });
-  return removed;
-}
-
-/** The id a computer gives the staged version of a lane (`stagedVersionId` in `unownedBranches.ts`). */
-const stagedVersionIdOf = async (laneId: string): Promise<string> => `staged:${(await sha256Hex(laneId)).slice(0, 32)}`;
-
-/**
- * Every backup of one lane, on every machine key, goes, and with `staged` the
- * ones of its staged version (the person deleted the lane). Copies of branches
- * that no lane names (`branch:`) are not a lane's, and stay.
- */
-export async function deleteBackupsForLane(env: CloudEnv, userId: string, laneId: string, staged = true): Promise<number> {
-  const ids = [laneId, staged ? await stagedVersionIdOf(laneId) : laneId];
+/** Every backup that `where` names goes. Throws when one stays, so the caller's next try finishes it. */
+async function deleteBackupsWhere(env: CloudEnv, userId: string, where: { sql: string; binds: unknown[] }): Promise<void> {
   let removed = 0;
   for (;;) {
-    const rows = (await env.DB.prepare("select user_id, machine_key, lane_id from cloud_lane_backups where user_id = ? and lane_id in (?, ?) limit 500")
-      .bind(userId, ...ids).all<BackupRow>()).results ?? [];
-    await deleteBackups(env, rows);
+    const rows = (await env.DB.prepare(`select user_id, machine_key, lane_id from cloud_lane_backups where user_id = ? and ${where.sql} limit 500`)
+      .bind(userId, ...where.binds).all<BackupRow>()).results ?? [];
+    for (const row of rows) {
+      if (!await deleteBackup(env, row)) throw new Error("A lane's saved work changed during its delete.");
+    }
     removed += rows.length;
     if (rows.length < 500) break;
   }
   if (removed) logCloud("cloud.backup_deleted", { userId, reason: "lane_deleted", count: removed });
-  return removed;
+}
+
+/** The ids of a lane's own copies: its work, its staged version (`stagedVersionId` in `unownedBranches.ts`) and its files that git ignores (`cloudIgnoredCopy.ts`). */
+async function copyIdsOf(laneId: string): Promise<{ lane: string; staged: string; ignored: string }> {
+  const hash = (await sha256Hex(laneId)).slice(0, 32);
+  return { lane: laneId, staged: `staged:${hash}`, ignored: `${IGNORED_FILES_ID_PREFIX}${hash}` };
+}
+
+/**
+ * The person deleted the lane. The copies of its work are kept for the undo:
+ * the lane's own on every machine key, and, when `machineKey` is no live
+ * computer's, all that its computer saved (branches no lane names, stashes, the
+ * main folder). The files git ignored go now, on both.
+ */
+export async function keepBackupsOfDeletedLane(env: CloudEnv, lane: DeletedLaneFrom & { laneId: string }): Promise<void> {
+  const ids = await copyIdsOf(lane.laneId);
+  await deleteBackupsWhere(env, lane.userId, {
+    sql: "(lane_id = ? or (machine_key = ? and substr(lane_id, 1, ?) = ?))",
+    binds: [ids.ignored, lane.machineKey ?? "", IGNORED_FILES_ID_PREFIX.length, IGNORED_FILES_ID_PREFIX],
+  });
+  await env.DB.batch(keepDeletedLaneStatements(env, lane, { sql: "(lane_id in (?, ?) or machine_key = ?)", binds: [ids.lane, ids.staged, lane.machineKey ?? ""] }, Date.now()));
+}
+
+/** A lane that moved to the person's own machine: its backups on every machine key go. A staged version that is still here is one that machine couldn't take: it stays. */
+export async function deleteBackupsOfMovedLane(env: CloudEnv, userId: string, laneId: string): Promise<void> {
+  const ids = await copyIdsOf(laneId);
+  await deleteBackupsWhere(env, userId, { sql: "lane_id in (?, ?)", binds: [ids.lane, ids.ignored] });
+}
+
+export const deleteBackupsOfDeletedLane = (env: CloudEnv, userId: string, laneId: string): Promise<void> =>
+  deleteBackupsWhere(env, userId, { sql: "deleted_lane_id = ?", binds: [laneId] });
+
+/** What the kept copies of each deleted lane hold, by lane. */
+export async function workOfDeletedLanes(env: CloudEnv, userId: string, now: number): Promise<Map<string, { commits: number; files: number; bytes: number }>> {
+  const [rows, keys] = await Promise.all([
+    env.DB.prepare("select * from cloud_lane_backups where user_id = ? and deleted_lane_id is not null").bind(userId).all<BackupRow>(),
+    userKeys(env, userId, now),
+  ]);
+  const work = new Map<string, { commits: number; files: number; bytes: number }>();
+  for (const row of rows.results ?? []) {
+    const facts = await manifestOf(keys, row);
+    const sum = work.get(row.deleted_lane_id!) ?? { commits: 0, files: 0, bytes: 0 };
+    work.set(row.deleted_lane_id!, {
+      commits: sum.commits + (facts?.commits ?? 0),
+      files: sum.files + (facts?.files ?? 0),
+      bytes: sum.bytes + row.bundle_bytes + row.patch_bytes,
+    });
+  }
+  return work;
 }

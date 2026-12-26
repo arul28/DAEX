@@ -1,10 +1,14 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { afterComputerDeleted } from "../src/cloud/computerDeleteAfter";
-import { deleteBackupsForLane, routeLaneBackups } from "../src/cloud/laneBackups";
+import { deleteBackupsOfMovedLane, routeLaneBackups } from "../src/cloud/laneBackups";
+import { CLOUD_BACKUP_MAX_ACCOUNT_BYTES, CLOUD_DELETED_LANE_KEEP_MS } from "../src/cloud/contract";
+import { pruneDeletedLanes, routeDeletedLanes } from "../src/cloud/deletedLanes";
+import { listLanesWithoutComputer } from "../src/cloud/lanesWithoutComputer";
 import { sealJson, userKeys } from "../src/cloud/seal";
 import type { CloudEnv } from "../src/cloud/store";
 import { createCloudApiClient } from "../../desktop/src/shared/cloudApiClient";
 import { stagedVersionId, unownedBranchId } from "../../desktop/src/main/services/git/unownedBranches";
+import { ignoredCopyId } from "../../ade-cli/src/services/cloudChats/cloudIgnoredCopy";
 import { sqliteD1 } from "./sqliteD1";
 
 /**
@@ -26,6 +30,9 @@ const ask = async (method: string, path: string) => {
   const response = await routeLaneBackups(new Request(url, { method, body: JSON.stringify({ instanceId: COMPUTER.instance_id }) }), url, url.pathname, env, COMPUTER.user_id, NOW);
   return [response.status, ((await response.json()) as { error?: { code: string } }).error?.code ?? "done"];
 };
+const seedCopy = (machineKey: string, laneId: string) =>
+  exec("insert into cloud_lane_backups (user_id, machine_key, lane_id, upload_id, saved_at, updated_at) values ('user-1', ?, ?, 'upload-0', ?, ?)", machineKey, laneId, NOW, NOW);
+const lanes = async () => (await env.DB.prepare("select lane_id from cloud_lane_backups").all<{ lane_id: string }>()).results.map((row) => row.lane_id).sort();
 const seedBackup = (machineKey: string, restoredBy: string | null) =>
   exec("insert into cloud_lane_backups (user_id, machine_key, lane_id, upload_id, restored_by_machine_key, saved_at, updated_at) values ('user-1', ?, 'lane-1', 'upload-0', ?, ?, ?)", machineKey, restoredBy, NOW, NOW);
 
@@ -72,25 +79,94 @@ describe("a backup delete that an upload overtakes", () => {
     expect([await ask("POST", "key-b/lane-1/forget"), await left()]).toEqual([[200, "done"], []]);
   });
 
-  it("leaves the delete of a computer with its lane unfinished, so the sweep tries again", async () => {
+  it("leaves the delete of a computer unfinished, so the sweep tries again", async () => {
     seedBackup("key-a", null);
     seedBackup("key-b", null);
-    expect([await afterComputerDeleted(env, COMPUTER, true), await left()]).toEqual([false, ["key-a", "key-b"]]);
+    expect([await afterComputerDeleted(env, COMPUTER, false), await left()]).toEqual([false, ["key-a", "key-b"]]);
     uploading = false;
-    expect([await afterComputerDeleted(env, COMPUTER, true), await left()]).toEqual([true, []]);
+    expect([await afterComputerDeleted(env, COMPUTER, false), await left()]).toEqual([true, ["key-b"]]);
   });
 
-  it("takes the lane's staged version along with a deleted lane, and leaves the branches no lane names and other lanes", async () => {
+  it("a lane that moved to the person's own machine leaves the copies that machine couldn't take, and every other lane's", async () => {
     uploading = false;
-    for (const laneId of ["lane-1", stagedVersionId("lane-1"), stagedVersionId("lane-2"), unownedBranchId("/w/web", "old")]) {
-      exec("insert into cloud_lane_backups (user_id, machine_key, lane_id, upload_id, saved_at, updated_at) values ('user-1', 'key-b', ?, 'upload-0', ?, ?)", laneId, NOW, NOW);
+    for (const laneId of ["lane-1", stagedVersionId("lane-1"), stagedVersionId("lane-2"), unownedBranchId("/w/web", "old")]) seedCopy("key-b", laneId);
+    await deleteBackupsOfMovedLane(env, "user-1", "lane-1");
+    expect(await lanes()).toEqual([stagedVersionId("lane-1"), unownedBranchId("/w/web", "old"), stagedVersionId("lane-2")].sort());
+  });
+});
+
+describe("a deleted lane's 30-day undo", () => {
+  const deletedLanes = async (method: string, path = "") => {
+    const response = await routeDeletedLanes(new Request(`https://directory.test/cloud/lanes/deleted${path}`, { method }), `/cloud/lanes/deleted${path}`, env, "user-1", NOW);
+    return [response.status, ((await response.json()) as { lanes?: { laneId: string }[] }).lanes?.map((lane) => lane.laneId) ?? "done"];
+  };
+  const deleteLane = async () => {
+    exec("update cloud_computers set deleted_at = ? where instance_id = ?", NOW, COMPUTER.instance_id);
+    return await afterComputerDeleted(env, { ...COMPUTER, lane_name: "Fix login", lane_project_origin: "github.com/acme/web", lane_branch: "fix-login" }, true);
+  };
+  const readable = async () => {
+    const url = new URL("https://directory.test/cloud/backups/key-b/lane-1");
+    return (await routeLaneBackups(new Request(url), url, url.pathname, env, "user-1", NOW)).status !== 404;
+  };
+
+  it("keeps the lane's work out of every read, and takes the files git ignores at once", async () => {
+    uploading = false;
+    const ignored = ignoredCopyId("lane-1");
+    for (const [key, laneId] of [["key-a", "lane-1"], ["key-b", "lane-1"], ["key-a", unownedBranchId("/w/web", "old")], ["key-a", ignored], ["key-b", ignored], ["key-b", "lane-2"]]) seedCopy(key!, laneId!);
+    expect(await deleteLane()).toBe(true);
+    expect(await lanes()).toEqual(["lane-1", "lane-1", "lane-2", unownedBranchId("/w/web", "old")].sort());
+    expect(await readable()).toBe(false);
+    expect(await deletedLanes("GET")).toEqual([200, ["lane-1"]]);
+    // The after-steps run again when one of them failed: the undo is as it was.
+    expect(await deleteLane()).toBe(true);
+    expect(await lanes()).toHaveLength(4);
+
+    expect(await deletedLanes("POST", "/lane-1/restore")).toEqual([200, "done"]);
+    expect(await deletedLanes("GET")).toEqual([200, []]);
+    expect((await listLanesWithoutComputer(env, "user-1")).map((lane) => [lane.laneId, lane.branchRef, lane.formerMachineKey])).toEqual([["lane-1", "fix-login", "key-a"]]);
+    // A late try of the delete finds the lane restored, and leaves its work.
+    expect(await deleteLane()).toBe(true);
+    expect(await lanes()).toHaveLength(4);
+    expect(await deletedLanes("GET")).toEqual([200, []]);
+  });
+
+  it("goes after 30 days, or at once when the person asks, and never with another lane's work", async () => {
+    uploading = false;
+    seedCopy("key-a", "lane-1");
+    seedCopy("key-b", "lane-2");
+    await deleteLane();
+    const deletedAt = (await env.DB.prepare("select deleted_at from cloud_deleted_lanes").first<{ deleted_at: number }>())!.deleted_at;
+    await pruneDeletedLanes(env, deletedAt + CLOUD_DELETED_LANE_KEEP_MS - 1);
+    expect(await lanes()).toEqual(["lane-1", "lane-2"]);
+    await pruneDeletedLanes(env, deletedAt + CLOUD_DELETED_LANE_KEEP_MS);
+    expect(await lanes()).toEqual(["lane-2"]);
+    seedCopy("key-a", "lane-1");
+    await deleteLane();
+    expect(await deletedLanes("DELETE", "/lane-1")).toEqual([200, "done"]);
+    expect(await lanes()).toEqual(["lane-2"]);
+  });
+
+  it("makes room for a lane that is still there, the lane deleted first before the others", async () => {
+    uploading = false;
+    const third = CLOUD_BACKUP_MAX_ACCOUNT_BYTES / 3;
+    for (const [laneId, deletedAt] of [["old", 1], ["older", 0], ["live", null]] as const) {
+      seedCopy("key-b", laneId);
+      exec("update cloud_lane_backups set bundle_bytes = ?, deleted_lane_id = ? where lane_id = ?", third, deletedAt == null ? null : laneId, laneId);
+      if (deletedAt != null) exec("insert into cloud_deleted_lanes (user_id, lane_id, lane_name, type, cpu, memory_gb, former_instance_id, deleted_at) values ('user-1', ?, ?, 'default', 2, 4, 'gone', ?)", laneId, laneId, deletedAt);
     }
-    const lanes = async () => (await env.DB.prepare("select lane_id from cloud_lane_backups").all<{ lane_id: string }>()).results.map((row) => row.lane_id).sort();
-    // A lane that moved to the person's own machine: a staged copy that is still here is one that machine couldn't take.
-    await deleteBackupsForLane(env, "user-1", "lane-1", false);
-    expect(await lanes()).toContain(stagedVersionId("lane-1"));
-    await deleteBackupsForLane(env, "user-1", "lane-1");
-    expect(await lanes()).toEqual([unownedBranchId("/w/web", "old"), stagedVersionId("lane-2")].sort());
+    const start = async (bytes: number) => {
+      const url = new URL("https://directory.test/cloud/backups/key-a/lane-1/uploads");
+      const facts = { branchRef: "fix", headSha: "a".repeat(40), baseSha: "b".repeat(40), commits: 1, files: 0 };
+      const body = JSON.stringify({ instanceId: COMPUTER.instance_id, fingerprint: "c".repeat(64), bundleBytes: bytes, patchBytes: 0, facts });
+      const sealing = { ...env, CLOUD_CHATS: {}, CLOUD_CHAT_MASTER_KEY: Buffer.alloc(32, 7).toString("base64") } as unknown as CloudEnv;
+      return (await routeLaneBackups(new Request(url, { method: "POST", body }), url, url.pathname, sealing, "user-1", NOW)).status;
+    };
+    expect(await start(1024)).toBe(200);
+    expect(await lanes()).toEqual(["lane-1", "live", "old"]);
+    // No room even without the deleted ones: refused, and a lane that is still there never makes room.
+    exec("update cloud_lane_backups set bundle_bytes = ? where lane_id = 'live'", CLOUD_BACKUP_MAX_ACCOUNT_BYTES);
+    expect(await start(1024)).toBe(413);
+    expect(await lanes()).toContain("live");
   });
 });
 
