@@ -14,6 +14,28 @@ enum LinearOAuthOutcome {
   case failed(String)
 }
 
+/// What a Linear sign-in connects.
+enum LinearOAuthTarget {
+  /// The project a page is about. It must still be the open one, because the
+  /// computer connects the project that is open there.
+  case project(SyncService.OpenProject)
+  /// A chat's project, on the chat's computer.
+  case chat(String)
+
+  var chatSessionId: String? {
+    if case let .chat(id) = self { return id }
+    return nil
+  }
+
+  @MainActor
+  func isStillThere(_ sync: SyncService) -> Bool {
+    guard case let .project(project) = self else { return true }
+    return sync.isSameProject(project, shared: sync.projectConnectionsAreShared)
+  }
+}
+
+let linearOtherProjectOpened = "Another project is open now. Open Linear again to connect it."
+
 /// Drives the phone side of the worker-bounce OAuth flow:
 ///
 ///   `startLinearMobileOAuth()` (desktop mints PKCE session)
@@ -32,9 +54,10 @@ final class LinearOAuthRunner: NSObject, ObservableObject, ASWebAuthenticationPr
   /// Retained for the lifetime of the presentation so the callback fires.
   private var webSession: ASWebAuthenticationSession?
 
-  /// With a chat, the sign-in is for that chat's project, on its computer.
-  func connect(using sync: SyncService, chatSessionId: String? = nil) async -> LinearOAuthOutcome {
+  func connect(using sync: SyncService, for target: LinearOAuthTarget) async -> LinearOAuthOutcome {
     guard !isRunning else { return .canceled }
+    guard target.isStillThere(sync) else { return .failed(linearOtherProjectOpened) }
+    let chatSessionId = target.chatSessionId
     isRunning = true
     defer { isRunning = false }
 
@@ -69,6 +92,8 @@ final class LinearOAuthRunner: NSObject, ObservableObject, ASWebAuthenticationPr
           let state = params.state, !state.isEmpty else {
       return .failed("Linear sign-in didn\u{2019}t return an authorization code.")
     }
+    // The person was in the browser: a link can have opened another project.
+    guard target.isStillThere(sync) else { return .failed(linearOtherProjectOpened) }
 
     do {
       // A chat's computer can be another one than the focused one, whose link

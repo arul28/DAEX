@@ -16268,7 +16268,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   private func linearConnectionChanged(to status: LinearConnectionStatus, of project: OpenProject) {
     // The account's answers of the last minute are about the old connection.
     AccountLinearCache.shared.reset()
-    guard isSameAccountProject(project) else {
+    guard isSameProject(project, shared: connectionIsShared(status.credentialStorage)) else {
       // Another project opened meanwhile, and this answer is not about it.
       Task { await refreshLinearConnection() }
       return

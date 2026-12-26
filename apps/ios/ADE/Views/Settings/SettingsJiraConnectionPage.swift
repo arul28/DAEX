@@ -21,7 +21,7 @@ struct SettingsJiraConnectionPage: View {
   private enum Change { case connect, disconnect }
   private enum Field { case site, email, token }
 
-  /// The project that the page opened on.
+  /// The project that the page is about.
   @State private var project = SyncMenuSafePublisher.shared.service.openProject
   @State private var status: SettingsJiraStatus?
   @State private var reading = false
@@ -51,6 +51,7 @@ struct SettingsJiraConnectionPage: View {
   private var canConnect: Bool { canChange("jira.connect") }
   private var canDisconnect: Bool { canChange("jira.disconnect") }
   private var shared: Bool { syncService.connectionIsShared(status?.credentialStorage) }
+  private var isSameProject: Bool { syncService.isSameProject(project, shared: shared) }
 
   private func canChange(_ action: String) -> Bool {
     isPreview || (syncService.computerCanChangeConnections && syncService.supportsViewerRemoteAction(action))
@@ -81,7 +82,7 @@ struct SettingsJiraConnectionPage: View {
     }
     .scrollDismissesKeyboard(.interactively)
     .task(id: [syncService.screenScope, "\(syncService.computerCanChangeConnections)"]) { await load() }
-    .closes(whenLeaving: project)
+    .stays(with: $project, shared: shared, closes: true)
     .alert("Disconnect Jira?", isPresented: $confirmDisconnect) {
       Button("Disconnect Jira", role: .destructive) { Task { await disconnect() } }
       Button("Cancel", role: .cancel) {}
@@ -234,7 +235,7 @@ struct SettingsJiraConnectionPage: View {
   }
 
   private func load() async {
-    guard !isPreview, change == nil, syncService.isSameAccountProject(project) else { return }
+    guard !isPreview, change == nil, isSameProject else { return }
     turn += 1
     let mine = turn
     reading = true
@@ -243,7 +244,7 @@ struct SettingsJiraConnectionPage: View {
     defer { if turn == mine { reading = false } }
     do {
       let answer = try await syncService.jiraStatusOfOpenProject()
-      guard turn == mine, syncService.isSameAccountProject(project) else { return }
+      guard turn == mine, isSameProject else { return }
       show(answer)
     } catch {
       settingsJiraLog.warning("Jira status read failed: \(error.localizedDescription, privacy: .public)")
@@ -276,16 +277,21 @@ struct SettingsJiraConnectionPage: View {
   }
 
   private func run(_ kind: Change, _ make: () async throws -> SettingsJiraStatus) async {
-    guard !isPreview, change == nil, syncService.isSameAccountProject(project) else { return }
+    guard !isPreview, change == nil, isSameProject else { return }
     change = kind
     actionError = nil
     // A read that still runs would put the old answer back.
     turn += 1
     reading = false
+    let asked = syncService.openProject
     do {
       let answer = try await make()
       change = nil
-      guard syncService.isSameAccountProject(project) else { return }
+      guard syncService.isSameProject(asked, shared: syncService.connectionIsShared(answer.credentialStorage)) else {
+        // Another computer answers now, with a connection of its own.
+        await load()
+        return
+      }
       show(answer)
       ADEHaptics.success()
     } catch {
@@ -305,21 +311,31 @@ struct SettingsJiraConnectionPage: View {
 }
 
 extension View {
-  /// For a page about one project: closes it when another project opens, for
-  /// example from a link, so that nothing on it changes the other one.
-  func closes(whenLeaving project: SyncService.OpenProject) -> some View {
-    modifier(ClosesWithProject(project: project))
+  /// For what is about one project's connection. When another computer answers
+  /// for the project, or none, `project` follows it. When another project opens,
+  /// for example from a link, `project` stays, so that nothing here changes the
+  /// other one, and a page of its own `closes`. `shared`: the account keeps the
+  /// connection (`isSameProject`).
+  func stays(with project: Binding<SyncService.OpenProject>, shared: Bool, closes: Bool) -> some View {
+    modifier(StaysWithProject(project: project, shared: shared, closes: closes))
   }
 }
 
-private struct ClosesWithProject: ViewModifier {
-  let project: SyncService.OpenProject
+private struct StaysWithProject: ViewModifier {
+  @Binding var project: SyncService.OpenProject
+  let shared: Bool
+  let closes: Bool
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @Environment(\.dismiss) private var dismiss
 
   func body(content: Content) -> some View {
     content.onChange(of: syncPublishes.service.screenScope) {
-      if !syncPublishes.service.isSameAccountProject(project) { dismiss() }
+      let service = syncPublishes.service
+      if service.isSameProject(project, shared: shared) {
+        project = service.openProject
+      } else if closes {
+        dismiss()
+      }
     }
   }
 }

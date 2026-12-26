@@ -129,9 +129,10 @@ extension SyncService {
   }
 
   /// `isStillOpen`, or the same project of the account while another computer
-  /// answers for it, or none. What the account keeps for a project, such as its
-  /// Linear and Jira connections, is the same there.
-  func isSameAccountProject(_ project: OpenProject) -> Bool {
-    isStillOpen(project) || (project.origin != nil && project.origin == cloudProjectOrigin)
+  /// answers for it, or none. A Linear or Jira connection is the same there
+  /// only when the account keeps it (`shared`, `connectionIsShared`): one that
+  /// a computer keeps for itself is another one on the next computer.
+  func isSameProject(_ project: OpenProject, shared: Bool) -> Bool {
+    isStillOpen(project) || (shared && project.origin != nil && project.origin == cloudProjectOrigin)
   }
 }

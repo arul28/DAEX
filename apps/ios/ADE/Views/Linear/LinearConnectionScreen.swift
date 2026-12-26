@@ -15,7 +15,7 @@ struct LinearConnectionScreen: View {
   @Environment(\.colorScheme) private var scheme
 
   @StateObject private var runner = LinearOAuthRunner()
-  /// The project that the page opened on.
+  /// The project that the page is about.
   @State private var project = SyncMenuSafePublisher.shared.service.openProject
   @State private var checking = false
   /// The connect form is in use. A check that fails meanwhile must not take it away.
@@ -91,7 +91,7 @@ struct LinearConnectionScreen: View {
     .navigationTitle("Linear")
     .navigationBarTitleDisplayMode(.inline)
     .settingsPageClose()
-    .closes(whenLeaving: project)
+    .stays(with: $project, shared: syncService.projectConnectionsAreShared, closes: true)
     .alert(
       "Disconnect Linear?",
       isPresented: $showDisconnectConfirm
@@ -271,9 +271,8 @@ struct LinearConnectionScreen: View {
   // MARK: Actions
 
   private func reconnect() async {
-    guard syncService.isSameAccountProject(project) else { return }
     actionError = nil
-    let outcome = await runner.connect(using: syncService)
+    let outcome = await runner.connect(using: syncService, for: .project(project))
     switch outcome {
     case let .connected(status):
       ADEHaptics.success()
@@ -295,14 +294,14 @@ struct LinearConnectionScreen: View {
   }
 
   private func disconnect() async {
-    guard syncService.isSameAccountProject(project) else { return }
+    guard syncService.isSameProject(project, shared: syncService.projectConnectionsAreShared) else { return }
     actionError = nil
     confirmation = nil
     disconnecting = true
     defer { disconnecting = false }
     do {
       let status = try await syncService.clearLinearToken()
-      guard syncService.isSameAccountProject(project) else { return }
+      guard syncService.isSameProject(project, shared: syncService.projectConnectionsAreShared) else { return }
       await store.restartAfterConnectionChange()
       guard !status.connected else {
         ADEHaptics.warning()
@@ -341,6 +340,9 @@ struct LinearConnectActions: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
   @StateObject private var runner = LinearOAuthRunner()
+  /// The project that this offer is about. The Linear pane stays open when a
+  /// link opens another one.
+  @State private var project = SyncMenuSafePublisher.shared.service.openProject
   @State private var showApiKey = false
   @State private var apiKey = ""
   @State private var submitting = false
@@ -421,6 +423,7 @@ struct LinearConnectActions: View {
     .frame(maxWidth: 420)
     .frame(maxWidth: .infinity)
     .onChange(of: busy || showApiKey) { _, inUse in onUse(inUse) }
+    .stays(with: $project, shared: syncService.projectConnectionsAreShared, closes: false)
   }
 
   private var apiKeyForm: some View {
@@ -468,7 +471,7 @@ struct LinearConnectActions: View {
 
   private func runOAuth() async {
     errorMessage = nil
-    let outcome = await runner.connect(using: syncService)
+    let outcome = await runner.connect(using: syncService, for: .project(project))
     switch outcome {
     case let .connected(status):
       await store.restartAfterConnectionChange()
@@ -488,6 +491,11 @@ struct LinearConnectActions: View {
   private func submitApiKey() async {
     let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return }
+    guard syncService.isSameProject(project, shared: syncService.projectConnectionsAreShared) else {
+      ADEHaptics.warning()
+      errorMessage = linearOtherProjectOpened
+      return
+    }
     errorMessage = nil
     submitting = true
     defer { submitting = false }
@@ -614,7 +622,7 @@ struct WorkLinearConnectCard: View {
 
   private func runSignIn(_ methodQuestionId: String) async -> Bool {
     guard let sync = SyncService.shared else { return false }
-    switch await runner.connect(using: sync, chatSessionId: chatId) {
+    switch await runner.connect(using: sync, for: .chat(chatId)) {
     case .connected:
       return await card.onSubmitAll([methodQuestionId: .string("oauth")], nil)
     case .canceled:

@@ -764,6 +764,38 @@ final class AccountProjectsJoinTests: XCTestCase {
     XCTAssertNil(service.remoteMachineChat(sessionId: "old-chat"))
   }
 
+  /// A link can open another project over the page that connects Linear or Jira.
+  /// The sign-in must not go to that one. The repository's other copy has the
+  /// same connection only when the account keeps it.
+  @MainActor
+  func testAConnectionIsNeverMadeInAProjectOpenedMeanwhile() async throws {
+    let (service, _, _) = try serviceWithTwoClones()
+    let page = service.openProject
+    var outcome: LinearOAuthOutcome?
+    func signIn() async -> (projectId: String?, args: [String: Any]?)? {
+      await firstSent("cto.startLinearMobileOAuth", by: service) {
+        outcome = await LinearOAuthRunner().connect(using: service, for: .project(page))
+      }
+    }
+    let asked = await signIn()
+    XCTAssertNotNil(asked)
+
+    service.setActiveProjectForTesting(projectId: "clone", rootPath: "/clone/Repo")
+    XCTAssertTrue(service.isSameProject(page, shared: true))
+    XCTAssertFalse(service.isSameProject(page, shared: false))
+
+    service.seedRemoteProjectCatalogForTesting([MobileProjectSummary(
+      id: "other", displayName: "Other", rootPath: "/other", repoOwner: "owner", repoName: "other",
+      laneCount: 1, isAvailable: true, isCached: true
+    )])
+    service.setActiveProjectForTesting(projectId: "other", rootPath: "/other")
+    XCTAssertFalse(service.isSameProject(page, shared: true))
+    outcome = nil
+    let askedOther = await signIn()
+    XCTAssertNil(askedOther)
+    guard case .failed = outcome else { return XCTFail("The sign-in must say that another project is open.") }
+  }
+
   /// The open project "main" and the copy "clone", both on the open computer.
   @MainActor
   private func serviceWithTwoClones(rosterArrives: Bool = true) throws -> (SyncService, DatabaseService, SessionLeadConfig) {
