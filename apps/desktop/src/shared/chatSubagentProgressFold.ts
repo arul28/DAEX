@@ -1,3 +1,4 @@
+import { isSubagentPlaceholderSummary } from "./chatSubagents";
 import type { AgentChatEvent, AgentChatEventEnvelope } from "./types/chat";
 
 /**
@@ -76,8 +77,10 @@ export function subagentProgressRow(event: AgentChatEvent | null | undefined): S
         .filter(([, value]) => value !== undefined && value !== null)
         .map(([key]) => key);
       const usage = event.usage ? Object.keys(event.usage).join(",") : "";
-      // A parked or blocked agent is a different state, not a newer copy.
-      const state = `${event.standby ?? ""}|${event.blockedReason ?? ""}|${text(event.summary) ? "s" : ""}`;
+      // A parked or blocked agent is a different state, not a newer copy, and
+      // a filler ("Task updated") does not replace what the agent reported.
+      const summary = !text(event.summary) ? "" : isSubagentPlaceholderSummary(event.summary) ? "p" : "s";
+      const state = `${event.standby ?? ""}|${event.blockedReason ?? ""}|${summary}`;
       return { kind: "progress", agentKey, shape: `${fields.sort().join(",")}|${usage}|${state}` };
     }
     case "subagent.progress": {

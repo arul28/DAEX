@@ -129,6 +129,10 @@ function isConversationRow(event: RowEvent): boolean {
       return typeof event.status === "string" && ACTION_NOTICE_STATUSES.has(event.status);
     case "auto_approval_review":
       return classifyTurnFoldEvent(event) === "keep";
+    case "context_compact":
+    case "codex_context_compaction":
+      // It says why, and offers Retry.
+      return event.state === "failed";
     case "completion_report":
     case "conversation_reset":
     case "interrupt_receipt":

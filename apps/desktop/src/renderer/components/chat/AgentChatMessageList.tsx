@@ -9598,7 +9598,8 @@ function AgentChatMessageListMain({
     }
     return lifted ?? byRowKey;
   }, [foldIdByHiddenRowKey, hidesLeadBackground, openTurnFolds, thoughtRunKeyByMember, turnProofTimeline.inlineByRowKey]);
-  const unanchoredProofArtifacts = hidesLeadBackground ? EMPTY_PROOF_ARTIFACTS : turnProofTimeline.unanchored;
+  // While a Lead works, its next turn end takes them; after its last turn, nothing else would show them.
+  const unanchoredProofArtifacts = leadTurnLive ? EMPTY_PROOF_ARTIFACTS : turnProofTimeline.unanchored;
 
   // Opens the Files tab for this chat's lane. It is NOT a revert: reverting is
   // checkpoint-scoped and lives on the `turn_diff_summary` panel, which has the

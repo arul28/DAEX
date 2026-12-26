@@ -1,5 +1,6 @@
 import fs from "node:fs";
-import { SupersededProgressTracker, type SubagentProgressRow } from "../../../shared/chatSubagentProgressFold";
+import { subagentProgressRow, SupersededProgressTracker, type SubagentProgressRow } from "../../../shared/chatSubagentProgressFold";
+import { isSubagentPlaceholderSummary } from "../../../shared/chatSubagents";
 import { parseTranscriptLineEnvelope } from "../../../shared/chatTranscript";
 import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
 import {
@@ -25,7 +26,6 @@ const MAX_PARSED_BYTES = 512 * 1024 * 1024;
 /** A row's start as the chat service writes it: `{ sessionId, timestamp, event: { type, … } }`. */
 const SUBAGENT_ROW_START = /^\{"sessionId":"([^"\\]*)","timestamp":"[^"\\]*","event":\{"type":"(subagent[_.](?:started|progress|result|completed))"/;
 const SUBAGENT_ROW_START_BYTES = 240;
-const ROW_END_SEQUENCE = /"sequence":(\d+)\}\s*$/;
 /** What may follow the event in a row of this chat. A row with an owner of its own is a child thread's. */
 const ROW_AFTER_EVENT = /^\}(?:,"sequence":\d+)?\}\s*$/;
 
@@ -110,7 +110,8 @@ export function subagentProgressRowOfLine(line: Buffer, sessionId: string): Suba
       } else if (role === "state") {
         states += `|${line.toString("latin1", value, end)}`;
       } else if (role === "summary") {
-        states += end - value > 2 ? "|s" : "|";
+        const summary = line[value] === QUOTE ? String(JSON.parse(line.toString("utf8", value, end))) : "";
+        states += !summary.trim() ? "|" : isSubagentPlaceholderSummary(summary) ? "|p" : "|s";
       } else if (role === "usage") {
         states += `|${line.toString("latin1", value, end).replace(/:[^,}]*/g, "")}`;
       }
@@ -125,19 +126,32 @@ export function subagentProgressRowOfLine(line: Buffer, sessionId: string): Suba
   return { kind: "progress", agentKey, shape: mirror ? "mirror" : `${fieldsHigh * 0x100000000 + fieldsLow}${states}` };
 }
 
+/** `subagentProgressRowOfLine` with a parse of the whole row, for a caller that deletes rows by the answer. */
+export function parsedSubagentProgressRow(line: Buffer, sessionId: string): SubagentProgressRow | null {
+  if (!subagentProgressRowOfLine(line, sessionId)) return null;
+  const envelope = parseTranscriptLineEnvelope(line.toString("utf8").trim(), sessionId);
+  return envelope && !envelope.provenance ? subagentProgressRow(envelope.event) : null;
+}
+
 export type TranscriptFileRead = {
-  /** Oldest first, without superseded progress. Empty when `tooLarge`. */
+  /** Oldest first, without superseded progress. Only the newest ones when `tooLarge`. */
   envelopes: AgentChatEventEnvelope[];
   /** The highest sequence of any row of this chat, dropped rows included. */
   maxSequence: number;
-  /** Some agent was still reporting progress when the file ends (true when not known). */
+  /** Some agent was still reporting progress when the file ends. */
   endsInProgress: boolean;
   malformed: boolean;
-  /** More text than one read may hold. The sequences are still exact. */
+  /** More text than one read may hold: the oldest rows are left out. The sequences are still exact. */
   tooLarge: boolean;
 };
 
-type KeptRow = { envelope: AgentChatEventEnvelope | null; line: Buffer | null; superseded: boolean };
+type KeptRow = {
+  envelope: AgentChatEventEnvelope | null;
+  line: Buffer | null;
+  /** What its parse added to the budget; nothing for a line not parsed yet. */
+  bytes: number;
+  superseded: boolean;
+};
 
 class TranscriptRowCollector {
   private rows: KeptRow[] = [];
@@ -147,16 +161,17 @@ class TranscriptRowCollector {
   private maxSequence = 0;
   private malformed = false;
   private tooLarge = false;
+  private droppedRows = 0;
 
   constructor(
     private readonly sessionId: string,
-    /** Rows it refuses are left out (their sequence still counts when the row ends with it). */
+    /** Rows it refuses are left out (their sequence still counts). */
     private readonly lineMayMatch?: (line: Buffer) => boolean,
   ) {}
 
   add(chunk: Buffer): void {
     const buffer = this.carry.length > 0 ? Buffer.concat([this.carry, chunk]) : chunk;
-    const firstRow = this.rows.length;
+    const firstRow = this.droppedRows + this.rows.length;
     let lineStart = 0;
     for (;;) {
       const newline = buffer.indexOf(0x0a, lineStart);
@@ -177,9 +192,9 @@ class TranscriptRowCollector {
       if (envelope) envelopes.push(envelope);
     }
     return {
-      envelopes: this.tooLarge ? [] : envelopes,
+      envelopes,
       maxSequence: this.maxSequence,
-      endsInProgress: this.tooLarge || this.progress.hasOpenRun,
+      endsInProgress: this.progress.hasOpenRun,
       malformed: this.malformed,
       tooLarge: this.tooLarge,
     };
@@ -189,28 +204,23 @@ class TranscriptRowCollector {
     if (line.length === 0) return;
     const progressRow = subagentProgressRowOfLine(line, this.sessionId);
     // Progress waits unparsed: a later row most likely replaces it.
-    const sequence = progressRow?.kind === "progress" ? rowEndSequence(line) : null;
+    const sequence = progressRow?.kind === "progress" ? rowSequence(line) : null;
     if (sequence !== null) {
       this.maxSequence = Math.max(this.maxSequence, sequence);
-      if (this.tooLarge || this.lineMayMatch?.(line) === false) return;
-      this.keep({ envelope: null, line, superseded: false }, progressRow);
+      if (this.lineMayMatch?.(line) === false) return;
+      this.keep({ envelope: null, line, bytes: 0, superseded: false }, progressRow);
       return;
     }
-    if (this.tooLarge || this.lineMayMatch?.(line) === false) {
-      this.maxSequence = Math.max(this.maxSequence, rowEndSequence(line) ?? 0);
-      return;
-    }
-    this.parsedBytes += line.length;
-    if (this.parsedBytes > MAX_PARSED_BYTES) {
-      this.tooLarge = true;
-      this.rows = [];
-      this.maxSequence = Math.max(this.maxSequence, rowEndSequence(line) ?? 0);
+    if (this.lineMayMatch?.(line) === false) {
+      this.maxSequence = Math.max(this.maxSequence, rowSequence(line) ?? 0);
       return;
     }
     const envelope = this.parse(line);
     if (!envelope) return;
     if (typeof envelope.sequence === "number") this.maxSequence = Math.max(this.maxSequence, envelope.sequence);
-    this.keep({ envelope, line: null, superseded: false }, progressRow);
+    this.keep({ envelope, line: null, bytes: line.length, superseded: false }, progressRow);
+    this.parsedBytes += line.length;
+    if (this.parsedBytes > MAX_PARSED_BYTES) this.dropOldestHalf();
   }
 
   private keep(row: KeptRow, progressRow: SubagentProgressRow | null): void {
@@ -222,9 +232,21 @@ class TranscriptRowCollector {
     this.rows.push(row);
   }
 
+  /** The newest rows are what a chat needs to go on: what waits, what was sent. */
+  private dropOldestHalf(): void {
+    this.tooLarge = true;
+    let first = 0;
+    while (this.parsedBytes > MAX_PARSED_BYTES / 2 && first < this.rows.length - 1) {
+      this.parsedBytes -= this.rows[first]!.bytes;
+      first += 1;
+    }
+    this.rows = this.rows.slice(first);
+    this.droppedRows += first;
+  }
+
   /** A kept line must not hold its whole chunk in memory. */
   private releaseChunk(firstRow: number): void {
-    for (let index = firstRow; index < this.rows.length; index += 1) {
+    for (let index = Math.max(0, firstRow - this.droppedRows); index < this.rows.length; index += 1) {
       const row = this.rows[index]!;
       if (row.line) row.line = Buffer.from(row.line);
     }
@@ -239,8 +261,14 @@ class TranscriptRowCollector {
   }
 }
 
-function rowEndSequence(line: Buffer): number | null {
-  const match = ROW_END_SEQUENCE.exec(line.toString("latin1", Math.max(0, line.length - 48)));
+const SEQUENCE_FIELD = Buffer.from(',"sequence":');
+
+/** A row's own sequence, without a parse. It follows the event, and only `provenance` can follow it. */
+function rowSequence(line: Buffer): number | null {
+  const at = line.lastIndexOf(SEQUENCE_FIELD);
+  if (at < 0) return null;
+  const digits = at + SEQUENCE_FIELD.length;
+  const match = /^(\d+)[,}]/.exec(line.toString("latin1", digits, digits + 20));
   return match ? Number(match[1]) : null;
 }
 

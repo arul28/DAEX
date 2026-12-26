@@ -9196,7 +9196,13 @@ export function registerIpc({
     if (typeof record.toIndex !== "number" || !Number.isInteger(record.toIndex) || record.toIndex < 0) {
       throw new Error("Agent chat move steer toIndex must be a non-negative integer");
     }
-    return { sessionId: record.sessionId.trim(), steerId: record.steerId.trim(), toIndex: record.toIndex };
+    const inPlaceOfSteerId = typeof record.inPlaceOfSteerId === "string" ? record.inPlaceOfSteerId.trim() : "";
+    return {
+      sessionId: record.sessionId.trim(),
+      steerId: record.steerId.trim(),
+      toIndex: record.toIndex,
+      ...(inPlaceOfSteerId ? { inPlaceOfSteerId } : {}),
+    };
   };
 
   const parseAgentChatDispatchSteerArgs = (

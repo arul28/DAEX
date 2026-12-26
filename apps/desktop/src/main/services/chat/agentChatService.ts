@@ -463,9 +463,9 @@ import {
 import { nativeBundledSkillInvocation, resolveProviderSlashCommandPrompt } from "./slashCommandPromptExpansion";
 import { resolveSmartLinkPreview } from "./smartLinkPreviewService";
 import { buildCanonicalAgentChatRuntimeEvent } from "./runtimeEvents";
-import { createSubagentProgressSaveLimiter, MAX_UNSAVED_PROGRESS_EVENTS } from "./subagentProgressSaveLimiter";
+import { createSubagentProgressSaveLimiter, RESTART_SEQUENCE_GAP } from "./subagentProgressSaveLimiter";
 import { readTranscriptFile, readTranscriptFileSync, type TranscriptFileRead } from "./chatTranscriptFileRead";
-import { COMPACT_MIN_FILE_BYTES, compactTranscriptFile } from "./chatTranscriptCompaction";
+import { COMPACT_MIN_FILE_BYTES, COMPACT_TEMP_SUFFIX, compactTranscriptFile } from "./chatTranscriptCompaction";
 import { dropSupersededSubagentProgress } from "../../../shared/chatSubagentProgressFold";
 import { classifyAgentCliError, isAgentBinaryMissingError, isPinnedToolNotReadyMessage } from "../../../../../ade-cli/src/services/agentRegistry";
 import type {
@@ -21049,7 +21049,7 @@ export function createAgentChatService(args: {
     const read = readRawTranscriptEnvelopesChecked(managed);
     // Progress that only went out live used numbers the file does not show.
     const maxEventSequence = (read.file?.maxSequence ?? 0)
-      + (read.file?.endsInProgress ? MAX_UNSAVED_PROGRESS_EVENTS : 0);
+      + (read.file?.endsInProgress ? RESTART_SEQUENCE_GAP : 0);
     for (const entry of read.envelopes) {
       if (!isParentVisibleTranscriptEnvelope(entry)) continue;
       transcriptEvents.push(entry);
@@ -21494,7 +21494,7 @@ export function createAgentChatService(args: {
       const file = readTranscriptFileSync(transcriptPath, managed.session.id);
       if (file.tooLarge) {
         warnTranscriptReadErrorOnce(managed.session.id, "agent_chat.transcript_read_failed", "Transcript is too large to read whole.");
-        return { ok: false, envelopes: [], file };
+        return { ok: false, envelopes: file.envelopes, file };
       }
       clearTranscriptReadError(managed.session.id, "agent_chat.transcript_read_failed");
       if (file.malformed) {
@@ -34403,7 +34403,7 @@ export function createAgentChatService(args: {
     // Session summaries are generated only when the chat is explicitly ended in ADE,
     // so "done" events intentionally do not produce a summary here.
 
-    progressSaves.beforeCommit(managed, storedEvent);
+    const savedNow = progressSaves.beforeCommit(managed, storedEvent, managed.eventSequence);
     const timestamp = nowIso();
     const sequence = ++managed.eventSequence;
     if (storedEvent.type === "user_message") {
@@ -34439,9 +34439,8 @@ export function createAgentChatService(args: {
           sequence,
         };
 
-    if (progressSaves.admit(managed, storedEvent, sequence)) {
-      writeTranscript(managed, storedEnvelope, { liveBroadcast: true });
-    }
+    if (savedNow) writeTranscript(managed, storedEnvelope, { liveBroadcast: true });
+    else progressSaves.hold(managed, storedEvent, sequence);
     recordChatEventInHistory(storedEnvelope);
     turnEnds.noteWritten(managed.session.id, storedEvent);
     // The person's own words reached the CTO chat (a scheduled wake, an agent
@@ -64635,7 +64634,8 @@ export function createAgentChatService(args: {
    * Takes superseded subagent progress out of the large transcripts of chats
    * at rest (`compactTranscriptFile`), the newest first. A chat with a running
    * turn waits for a later pass. Sequence numbers stay; byte positions do not,
-   * so the history gets a new generation.
+   * so the history gets a new generation: a reader that saved a position (the
+   * search index, the account's saved copy) compares it and starts over.
    */
   const compactLargeTranscripts = async (): Promise<void> => {
     if (compactingTranscripts) return;
@@ -64644,9 +64644,13 @@ export function createAgentChatService(args: {
       const names = await fs.promises.readdir(chatTranscriptsDir).catch(() => []);
       const large: Array<{ id: string; file: string; bytes: number; mtimeMs: number }> = [];
       for (const name of names) {
-        if (!name.endsWith(".jsonl")) continue;
         const file = path.join(chatTranscriptsDir, name);
         const stat = await fs.promises.lstat(file).catch(() => null);
+        // Left by a rewrite that this computer did not finish.
+        if (name.endsWith(COMPACT_TEMP_SUFFIX) && stat && Date.now() - stat.mtimeMs > TRANSCRIPT_COMPACTION_INTERVAL_MS) {
+          await fs.promises.rm(file, { force: true }).catch(() => undefined);
+        }
+        if (!name.endsWith(".jsonl")) continue;
         if (!stat?.isFile() || stat.size < (lookedAtTranscriptBytes.get(file) ?? 0) + COMPACT_MIN_FILE_BYTES) continue;
         large.push({ id: name.slice(0, -".jsonl".length), file, bytes: stat.size, mtimeMs: stat.mtimeMs });
       }
@@ -64658,16 +64662,22 @@ export function createAgentChatService(args: {
         try {
           if (!rests() || !sessionService.get(id) || liveForeignChatRuntimeOwner(id)) continue;
           const startedAt = Date.now();
-          let generation = 0;
-          const result = await runWithTranscriptFileLock(file, () => compactTranscriptFile(file, id, () => {
-            if (!rests()) throw new AdeExpectedError("The chat started to work again.", "user");
-            generation = reserveHistoryGeneration(id, managedSessions.get(id));
+          const generationAtStart = getChatLogState(id)?.historyGeneration;
+          const result = await compactTranscriptFile(file, id, (replace) => runWithTranscriptFileLock(file, async () => {
+            // The chat works again, or something else rewrote the file meanwhile.
+            if (!rests() || liveForeignChatRuntimeOwner(id) || getChatLogState(id)?.historyGeneration !== generationAtStart) return null;
+            const replaced = replace(() => { reserveHistoryGeneration(id, managedSessions.get(id)); });
+            if (!replaced) return null;
+            const live = managedSessions.get(id);
+            if (live) live.transcriptBytesWritten = replaced.afterBytes;
+            // Not announced: no row a client shows changed, and a byte cursor it
+            // holds now points at a newer row, which it has.
+            forgetHistoryCaches(id);
+            return replaced;
           }));
+          if (!result && !rests()) continue;
           lookedAtTranscriptBytes.set(file, result?.afterBytes ?? bytes);
           if (!result) continue;
-          const live = managedSessions.get(id);
-          if (live) live.transcriptBytesWritten = result.afterBytes;
-          announceHistoryRewrite(id, generation);
           logger.info("agent_chat.transcript_compacted", { sessionId: id, ...result, durationMs: Date.now() - startedAt });
         } catch (error) {
           logger.warn("agent_chat.transcript_compaction_failed", { sessionId: id, error: getErrorMessage(error) });
@@ -64678,13 +64688,17 @@ export function createAgentChatService(args: {
     }
   };
 
-  const announceHistoryRewrite = (sessionId: string, historyGeneration: number): void => {
+  const forgetHistoryCaches = (sessionId: string): void => {
     eventHistoryBySession.delete(sessionId);
     childHistoryBySession.delete(sessionId);
     transcriptHistoryCacheBySession.delete(sessionId);
     transcriptPendingInputScanCache.delete(sessionId);
     clearTranscriptReadErrorsForSession(sessionId);
     resolvedTranscriptPathBySession.delete(sessionId);
+  };
+
+  const announceHistoryRewrite = (sessionId: string, historyGeneration: number): void => {
+    forgetHistoryCaches(sessionId);
     emitTransientChatEnvelope(sessionId, {
       type: "session_meta_updated",
       historyInvalidated: true,
@@ -93172,7 +93186,7 @@ export function createAgentChatService(args: {
    * DAEX's rows (`clientUserMessageId` is the steer id) move among themselves;
    * a submission DAEX has no row for keeps its place.
    */
-  const moveCodexQueuedSteer = async (managed: ManagedChatSession, steerId: string, toIndex: number): Promise<void> => {
+  const moveCodexQueuedSteer = async (managed: ManagedChatSession, steerId: string, indexIn: (queuedIds: string[]) => number): Promise<void> => {
     // No thread yet means nothing is queued on the app-server.
     if (!managed.session.threadId) throw steerNoLongerQueued(managed, steerId);
     const runtime = managed.runtime?.kind === "codex" ? managed.runtime : await ensureCodexSessionRuntime(managed);
@@ -93186,7 +93200,8 @@ export function createAgentChatService(args: {
       if (!id) return [];
       return [{ id, steerId: steerIdBySubmission.get(id) ?? (String(submission.clientUserMessageId ?? "").trim() || null) }];
     });
-    const nextSteerIds = moveSteerId(rows.flatMap((row) => (row.steerId ? [row.steerId] : [])), steerId, toIndex);
+    const queuedSteerIds = rows.flatMap((row) => (row.steerId ? [row.steerId] : []));
+    const nextSteerIds = moveSteerId(queuedSteerIds, steerId, indexIn(queuedSteerIds));
     if (!nextSteerIds) throw steerNoLongerQueued(managed, steerId);
     const submissionBySteer = new Map(rows.flatMap((row) => (row.steerId ? [[row.steerId, row.id] as const] : [])));
     let nextOwn = 0;
@@ -93200,14 +93215,18 @@ export function createAgentChatService(args: {
     persistChatState(managed);
   };
 
-  const moveSteer = async ({ sessionId, steerId, toIndex }: AgentChatMoveSteerArgs): Promise<void> => {
+  const moveSteer = async ({ sessionId, steerId, toIndex: requestedIndex, inPlaceOfSteerId }: AgentChatMoveSteerArgs): Promise<void> => {
     const managed = ensureManagedSession(sessionId);
+    const indexIn = (queuedIds: string[]): number => {
+      const place = inPlaceOfSteerId ? queuedIds.indexOf(inPlaceOfSteerId) : -1;
+      return place >= 0 ? place : requestedIndex;
+    };
     const held = managed.usageLimitHeldSteers;
     if (held?.some((steer) => steer.steerId === steerId)) {
       // Held by a usage limit, on the session, whatever the provider. It
       // travels with a move being sent, so it stays as it is until then.
       assertChatNotMovingAway(sessionId, "steer");
-      const reordered = reorderedSteers(held, steerId, toIndex);
+      const reordered = reorderedSteers(held, steerId, indexIn(held.map((steer) => steer.steerId)));
       if (!reordered) throw steerNoLongerQueued(managed, steerId);
       managed.usageLimitHeldSteers = reordered;
       emitChatEvent(managed, { type: "queue_reordered", steerIds: reordered.map((steer) => steer.steerId) });
@@ -93218,13 +93237,14 @@ export function createAgentChatService(args: {
       throw new Error("This provider keeps its own queue, so its order can't be changed.");
     }
     if (managed.session.provider === "codex") {
-      await moveCodexQueuedSteer(managed, steerId, toIndex);
+      await moveCodexQueuedSteer(managed, steerId, indexIn);
       return;
     }
     if (managed.runtime?.kind === "copilot" && managed.runtime.queuedMessageIdBySteerId.has(steerId)) {
       // DAEX's queued rows are Copilot's queue, in the same order.
       const copilot = managed.runtime;
-      const moved = await changeCopilotQueuedSteer(managed, copilot, steerId, { op: "move", toPosition: Number.isFinite(toIndex) ? Math.max(0, Math.trunc(toIndex)) : 0 });
+      const toPosition = indexIn(copilot.pendingSteers.map((steer) => steer.steerId));
+      const moved = await changeCopilotQueuedSteer(managed, copilot, steerId, { op: "move", toPosition: Number.isFinite(toPosition) ? Math.max(0, Math.trunc(toPosition)) : 0 });
       if (!moved?.queued) throw steerNoLongerQueued(managed, steerId);
       emitChatEvent(managed, {
         type: "queue_reordered",
@@ -93240,7 +93260,7 @@ export function createAgentChatService(args: {
       // queue is the only copy, and the next runtime hydrates it in order.
       const persisted = survivingPersistedSteers(managed, readPersistedState(managed.session.id)?.pendingSteers ?? []);
       const ids = persisted.map((steer) => steer.steerId);
-      const nextIds = moveSteerId(ids, steerId, toIndex);
+      const nextIds = moveSteerId(ids, steerId, indexIn(ids));
       if (!nextIds) throw steerNoLongerQueued(managed, steerId);
       persistedSteerOrder.set(managed, nextIds);
       const saved = persistChatState(managed, { sync: true });
@@ -93261,7 +93281,7 @@ export function createAgentChatService(args: {
       throw new Error("This message is already being dispatched.");
     }
     const queue = runtime.pendingSteers;
-    const reordered = reorderedSteers(queue, steerId, toIndex);
+    const reordered = reorderedSteers(queue, steerId, indexIn(queue.map((steer) => steer.steerId)));
     if (!reordered) throw steerNoLongerQueued(managed, steerId);
     queue.splice(0, queue.length, ...reordered);
     emitChatEvent(managed, {
@@ -106324,6 +106344,8 @@ export function createAgentChatService(args: {
     /** The write of its last lines, when it outlasted the wait. */
     let lateTranscriptFlush: Promise<void> | null = null;
     if (managed) {
+      // A kept copy of the chat has its newest progress; a deleted chat saves nothing more.
+      progressSaves.flush(managed);
       // Resolve any outstanding input waiters (plan approvals, questions, etc.)
       // so callers awaiting them unblock with a cancellation instead of hanging
       // forever once the session is gone.

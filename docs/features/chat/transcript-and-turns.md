@@ -589,7 +589,8 @@ when an omitted row may have held a message.
 A workflow with 40 agents reports several times a second for hours; one chat
 grew to 587 MB that way, and its last message sat behind 41,000 such rows.
 `shared/chatSubagentProgressFold.ts` has the one rule: a `subagent_progress` row
-is superseded by a later one of the same agent and the same fields. The first
+is superseded by a later one of the same agent and the same fields (a filler
+summary such as "Task updated" never replaces a real one). The first
 row of a run and the newest of each shape stay; the agent's start or result ends
 the run.
 
@@ -611,7 +612,8 @@ the run.
   progress, up to 64 MiB, until it holds half a page of other rows.
 - **Sequence numbers:** progress that was only sent live used numbers too, at
   most 500 after the last saved row. A chat that loads from a file that ends in
-  progress skips 500, so no client sees a number twice.
+  progress skips 10,000 (rows can still wait in the write queue), so no client
+  sees a number twice.
 
 ### `unavailable` — "could not reach the runtime", not "no such session"
 

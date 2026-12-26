@@ -538,7 +538,7 @@ import {
   subscribeClosingPendingInputs,
   type AskQuestionDraftState,
 } from "./closingPendingInputs";
-import { rememberPendingInputReceipt } from "./closedPendingInputs";
+import { rememberPendingInputAnswered } from "./closedPendingInputs";
 import { useComposerSendStart } from "./useComposerSendStart";
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
 import { accountReadStamp, isAccountReadCurrent, useAccountScope, type AccountReadStamp } from "../../state/accountScopedStorage";
@@ -20877,7 +20877,7 @@ function AgentChatPaneContent({
       // The host took it: this card never opens again, also when the row that
       // records the answer never reaches this window.
       if (targetEntry) {
-        rememberPendingInputReceipt(selectedSessionId, new Date().toISOString(), {
+        rememberPendingInputAnswered(selectedSessionId, targetEntry.raisedAt, {
           type: "pending_input_resolved",
           itemId,
           resolution: decision === "cancel" ? "cancelled" : decision === "decline" ? "declined" : "accepted",
@@ -29378,11 +29378,11 @@ function AgentChatPaneContent({
             }}
             onMoveSteer={selectedSessionId && queuedSteersCanReorder(selectedSession?.provider)
               ? async (steerId, listIndex) => {
-                // The host counts the automatic messages between the listed ones too.
-                const inPlaceOf = pendingSteers[listIndex]?.steerId;
-                const toIndex = inPlaceOf ? queuedMessages.findIndex((steer) => steer.steerId === inPlaceOf) : listIndex;
+                // The host's queue also has the automatic messages, and some that this window did not load.
+                const inPlaceOfSteerId = pendingSteers[listIndex]?.steerId;
+                const toIndex = inPlaceOfSteerId ? queuedMessages.findIndex((steer) => steer.steerId === inPlaceOfSteerId) : listIndex;
                 try {
-                  await withChatPin(chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current), (chatPin) => agentChatApiRef.current.moveSteer({ sessionId: selectedSessionId, steerId, toIndex }, chatPin));
+                  await withChatPin(chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current), (chatPin) => agentChatApiRef.current.moveSteer({ sessionId: selectedSessionId, steerId, toIndex, ...(inPlaceOfSteerId ? { inPlaceOfSteerId } : {}) }, chatPin));
                 } catch (error) {
                   if (isSteerNoLongerQueuedError(error)) {
                     showToast({ tone: "info", title: "That message is no longer queued." });

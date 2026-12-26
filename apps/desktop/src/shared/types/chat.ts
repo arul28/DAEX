@@ -7929,6 +7929,11 @@ export type AgentChatMoveSteerArgs = {
   steerId: string;
   /** Destination position in the queue, 0 = delivered next. Clamped to the queue. */
   toIndex: number;
+  /**
+   * The queued message whose place it takes. It wins over `toIndex` when the
+   * queue has it: a client may not show, or know, every message in the queue.
+   */
+  inPlaceOfSteerId?: string;
 };
 
 export type AgentChatDispatchSteerArgs = {

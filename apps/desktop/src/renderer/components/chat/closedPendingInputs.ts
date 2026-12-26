@@ -12,47 +12,69 @@ type PendingInputReceipt = Extract<AgentChatEvent, { type: "pending_input_resolv
  * card then opened again after its answer. A card that was over stays over, so
  * the fact is kept here, apart from the rows that proved it.
  *
- * `receipt` is null when a later row only implied the end (`sweptWithoutReceipt`).
+ * One card id can be raised again after its close, so each fact has a time, of
+ * the host's clock: it closes what was raised up to then, and nothing later.
  */
-type ClosedPendingInput = { atMs: number; receipt: PendingInputReceipt | null };
+type ClosedPendingInput = {
+  receipt: { atMs: number; row: PendingInputReceipt } | null;
+  /** A later row only implied the end (`sweptWithoutReceipt`). */
+  sweptAtMs: number | null;
+};
 
 const closedBySession = new Map<string, Map<string, ClosedPendingInput>>();
 /** Far more cards than a chat asks in a day. The oldest go first. */
 const MAX_CLOSED_PER_SESSION = 500;
 
-function remember(sessionId: string, itemId: string, next: ClosedPendingInput): void {
-  if (!itemId || !Number.isFinite(next.atMs)) return;
+function closedEntry(sessionId: string, itemId: string): ClosedPendingInput {
   let closed = closedBySession.get(sessionId);
   if (!closed) closedBySession.set(sessionId, closed = new Map());
-  const known = closed.get(itemId);
-  // A receipt says more than a row that implied the end; else the latest wins.
-  if (known && ((known.receipt && !next.receipt) || (known.atMs >= next.atMs && Boolean(known.receipt) === Boolean(next.receipt)))) return;
+  const entry = closed.get(itemId) ?? { receipt: null, sweptAtMs: null };
   closed.delete(itemId);
-  closed.set(itemId, next);
+  closed.set(itemId, entry);
   if (closed.size > MAX_CLOSED_PER_SESSION) closed.delete(closed.keys().next().value!);
+  return entry;
+}
+
+/**
+ * The host took the answer to the card raised at `raisedAt`, and its receipt
+ * may never reach this window. It closes that ask alone: this computer's clock
+ * says nothing about one the host raised meanwhile.
+ */
+export function rememberPendingInputAnswered(sessionId: string, raisedAt: string, receipt: PendingInputReceipt): void {
+  const raisedAtMs = Date.parse(raisedAt);
+  if (Number.isFinite(raisedAtMs)) rememberPendingInputReceipt(sessionId, new Date(raisedAtMs + 1).toISOString(), receipt);
 }
 
 /** A card's receipt was read. */
 export function rememberPendingInputReceipt(sessionId: string, timestamp: string, receipt: PendingInputReceipt): void {
-  remember(sessionId, receipt.itemId, { atMs: Date.parse(timestamp), receipt });
+  const atMs = Date.parse(timestamp);
+  if (!receipt.itemId || !Number.isFinite(atMs)) return;
+  const entry = closedEntry(sessionId, receipt.itemId);
+  if (!entry.receipt || atMs > entry.receipt.atMs) entry.receipt = { atMs, row: receipt };
 }
 
 /** A row that leaves no receipt says the card is over. */
 export function rememberPendingInputSwept(sessionId: string, itemId: string, timestamp: string): void {
-  remember(sessionId, itemId, { atMs: Date.parse(timestamp), receipt: null });
+  const atMs = Date.parse(timestamp);
+  if (!itemId || !Number.isFinite(atMs)) return;
+  const entry = closedEntry(sessionId, itemId);
+  entry.sweptAtMs = Math.max(entry.sweptAtMs ?? atMs, atMs);
 }
 
 /**
  * What closed the card raised at `raisedAt`, or null when nothing read so far
- * did. A card raised again after its close is a new ask.
+ * did. `receipt` is null when a row only implied the end.
  */
 export function pendingInputClosedSince(
   sessionId: string,
   itemId: string,
   raisedAt: string,
-): ClosedPendingInput | null {
-  const closed = closedBySession.get(sessionId)?.get(itemId);
-  return closed && Date.parse(raisedAt) < closed.atMs ? closed : null;
+): { receipt: PendingInputReceipt | null } | null {
+  const entry = closedBySession.get(sessionId)?.get(itemId);
+  const raisedAtMs = Date.parse(raisedAt);
+  if (!entry || !Number.isFinite(raisedAtMs)) return null;
+  if (entry.receipt && raisedAtMs < entry.receipt.atMs) return { receipt: entry.receipt.row };
+  return entry.sweptAtMs !== null && raisedAtMs < entry.sweptAtMs ? { receipt: null } : null;
 }
 
 /** The receipt of the card `envelope` raised, also when no loaded row holds it. */

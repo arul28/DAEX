@@ -98,6 +98,8 @@ export async function readTranscriptHistoryPage(args: {
 
 /** The most bytes one parent page reads past to find rows the chat can show. */
 const PARENT_PAGE_MAX_SCAN_BYTES = 64 * 1024 * 1024;
+/** The most kept progress one page carries on top of its other rows. */
+const PARENT_PAGE_MAX_PROGRESS_BYTES = 2 * 1024 * 1024;
 
 type ParentPageRow = {
   envelope: AgentChatEventEnvelope;
@@ -194,10 +196,16 @@ function withoutReplacedProgress(rows: ParentPageRow[]): ParentPageRow[] {
 function parentPage(rows: ParentPageRow[], startOffset: number, pageBytes: number): TranscriptHistoryPageRead {
   let first = rows.length;
   let bytes = 0;
-  // One row may be larger than the page: the read grew to recover it.
-  while (first > 0 && (bytes === 0 || bytes + contentSize(rows[first - 1]!) <= pageBytes)) {
+  let progressBytes = 0;
+  while (first > 0) {
+    const row = rows[first - 1]!;
+    const size = contentSize(row);
+    // One row may be larger than the page: the read grew to recover it.
+    if (bytes > 0 && bytes + size > pageBytes) break;
+    if (size === 0 && progressBytes > 0 && progressBytes + row.bytes > PARENT_PAGE_MAX_PROGRESS_BYTES) break;
     first -= 1;
-    bytes += contentSize(rows[first]!);
+    bytes += size;
+    if (size === 0) progressBytes += row.bytes;
   }
   const kept = first > 0 ? rows.slice(first) : rows;
   const pageStart = first > 0 ? kept[0]!.offset : startOffset;

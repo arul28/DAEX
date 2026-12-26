@@ -1,4 +1,5 @@
 import { subagentProgressRow } from "../../../shared/chatSubagentProgressFold";
+import { isSubagentStandbyProgress } from "../../../shared/chatSubagents";
 import type { AgentChatEvent, AgentChatEventEnvelope } from "../../../shared/types/chat";
 
 /**
@@ -18,14 +19,16 @@ const SAVED_BYTES_PER_SECOND = 512;
 const MIN_SAVE_INTERVAL_MS = 10_000;
 const MAX_SAVE_INTERVAL_MS = 120_000;
 
+/** Progress that was only sent live still used sequence numbers. After this many, the next event is saved. */
+const MAX_UNSAVED_PROGRESS_EVENTS = 500;
 /**
- * Progress that was only sent live still used sequence numbers. At most this
- * many follow the last saved row, so a chat that loads after a crash skips
- * this many and never gives a client a number it has seen.
+ * What a chat that loads after a crash skips, so that no client sees a number
+ * twice. Much more than may be unsaved: a saved row waits in the write queue
+ * before it is in the file, and a slow drive makes that wait long.
  */
-export const MAX_UNSAVED_PROGRESS_EVENTS = 500;
+export const RESTART_SEQUENCE_GAP = 10_000;
 
-type Slot = { ids: string[]; dueAtMs: number; held: AgentChatEvent | null };
+type Slot = { agentKey: string; ids: string[]; dueAtMs: number; held: { event: AgentChatEvent; order: number } | null };
 
 type ChatState = {
   /** By agent and shape (`subagentProgressRow`). */
@@ -42,7 +45,7 @@ function agentIds(event: AgentChatEvent): string[] {
 }
 
 function agentState(event: AgentChatEvent): string {
-  return event.type === "subagent_progress" ? `${event.standby === true}|${event.blockedReason ?? ""}` : "";
+  return event.type === "subagent_progress" ? `${isSubagentStandbyProgress(event)}|${event.blockedReason ?? ""}` : "";
 }
 
 export function createSubagentProgressSaveLimiter<TChat extends object>(args: {
@@ -51,14 +54,33 @@ export function createSubagentProgressSaveLimiter<TChat extends object>(args: {
 }) {
   const chats = new WeakMap<TChat, ChatState>();
 
+  /**
+   * Saves what the matching agents hold, in the order it came: a reader takes
+   * an agent's last row as its state, so an older one must not follow a newer.
+   */
   const saveHeld = (chat: TChat, state: ChatState, matches: (slot: Slot) => boolean): void => {
-    for (const slot of state.slots.values()) {
-      if (!slot.held || !matches(slot)) continue;
-      const event = slot.held;
+    const agents = new Set<string>();
+    for (const slot of state.slots.values()) if (slot.held && matches(slot)) agents.add(slot.agentKey);
+    const held = [...state.slots.values()]
+      .flatMap((slot) => (slot.held && agents.has(slot.agentKey) ? [{ slot, ...slot.held }] : []))
+      .sort((left, right) => left.order - right.order);
+    for (const { slot, event } of held) {
       slot.held = null;
       args.save(chat, event);
     }
     schedule(chat, state);
+  };
+
+  /** Where `event` waits, or null when it is saved at once. */
+  const slotToWaitIn = (state: ChatState, event: AgentChatEvent, sequence: number): Slot | null => {
+    const row = subagentProgressRow(event);
+    const slot = row?.kind === "progress" ? state.slots.get(`${row.agentKey}\0${row.shape}`) : undefined;
+    return slot
+      && Date.now() < slot.dueAtMs
+      && state.savedStates.get(slot.agentKey) === agentState(event)
+      && sequence - state.lastSavedSequence < MAX_UNSAVED_PROGRESS_EVENTS
+      ? slot
+      : null;
   };
 
   const schedule = (chat: TChat, state: ChatState): void => {
@@ -81,40 +103,45 @@ export function createSubagentProgressSaveLimiter<TChat extends object>(args: {
   };
 
   return {
-    /** Before `event` takes its sequence number: saves what must come before it. */
-    beforeCommit(chat: TChat, event: AgentChatEvent): void {
+    /**
+     * Before `event` takes the number after `lastSequence`: saves what must come
+     * before it. False when the event itself can wait (`hold`).
+     */
+    beforeCommit(chat: TChat, event: AgentChatEvent, lastSequence: number): boolean {
       const state = chats.get(chat);
-      if (!state) return;
+      if (!state) return true;
       if (event.type === "done") {
         flush(chat);
-        return;
+        return true;
       }
-      if (subagentProgressRow(event)?.kind !== "boundary") return;
+      const row = subagentProgressRow(event);
+      if (!row) return true;
+      if (row.kind === "progress") {
+        if (slotToWaitIn(state, event, lastSequence + 1)) return false;
+        // Its own slot has nothing to save: this event is the newer copy.
+        const own = state.slots.get(`${row.agentKey}\0${row.shape}`);
+        if (own) own.held = null;
+        saveHeld(chat, state, (slot) => slot.agentKey === row.agentKey);
+        return true;
+      }
       // Saved after the agent's result, held progress would set it running again.
       const ids = agentIds(event);
       const ofAgent = (slot: Slot): boolean => slot.ids.some((id) => ids.includes(id));
       saveHeld(chat, state, ofAgent);
       for (const [key, slot] of state.slots) if (ofAgent(slot)) state.slots.delete(key);
       for (const id of ids) state.savedStates.delete(id);
+      return true;
     },
 
-    /** Whether to save this event now. A refused one is held, and the newest held one is saved later. */
-    admit(chat: TChat, event: AgentChatEvent, sequence: number): boolean {
-      const row = subagentProgressRow(event);
-      if (row?.kind !== "progress") return true;
+    /** Keeps an event that can wait; the newest one is saved later. */
+    hold(chat: TChat, event: AgentChatEvent, sequence: number): void {
       const state = chats.get(chat);
-      const slot = state?.slots.get(`${row.agentKey}\0${row.shape}`);
-      if (
-        !state
-        || !slot
-        || Date.now() >= slot.dueAtMs
-        || state.savedStates.get(row.agentKey) !== agentState(event)
-        || sequence - state.lastSavedSequence >= MAX_UNSAVED_PROGRESS_EVENTS
-      ) return true;
+      const row = subagentProgressRow(event);
+      const slot = row?.kind === "progress" ? state?.slots.get(`${row.agentKey}\0${row.shape}`) : undefined;
+      if (!state || !slot) return;
       const firstHeld = !slot.held;
-      slot.held = event;
+      slot.held = { event, order: sequence };
       if (firstHeld) schedule(chat, state);
-      return false;
     },
 
     /** Every saved row of the chat, progress or not. */
@@ -131,7 +158,7 @@ export function createSubagentProgressSaveLimiter<TChat extends object>(args: {
       }
       if (row?.kind !== "progress") return;
       const key = `${row.agentKey}\0${row.shape}`;
-      const slot = state.slots.get(key) ?? { ids: agentIds(envelope.event), dueAtMs: 0, held: null };
+      const slot = state.slots.get(key) ?? { agentKey: row.agentKey, ids: agentIds(envelope.event), dueAtMs: 0, held: null };
       state.slots.set(key, slot);
       const intervalMs = (bytes * state.slots.size * 1_000) / SAVED_BYTES_PER_SECOND;
       slot.dueAtMs = Date.now() + Math.min(MAX_SAVE_INTERVAL_MS, Math.max(MIN_SAVE_INTERVAL_MS, intervalMs));

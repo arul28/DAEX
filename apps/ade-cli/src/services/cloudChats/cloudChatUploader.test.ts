@@ -174,6 +174,7 @@ describe("the saved copy of a cloud chat", () => {
     const line = (text: string) => `${JSON.stringify({ sessionId, timestamp: "2026-12-26T00:00:00.000Z", event: { type: "text", text } })}\n`;
     fs.writeFileSync(file, line("progress".repeat(40)));
     let copy = "";
+    let generation = 1;
     const uploader = createCloudChatUploader({
       env: { ADE_CLOUD_INSTANCE_ID: "inst1" },
       adeDir: path.join(root, ".ade"),
@@ -181,6 +182,7 @@ describe("the saved copy of a cloud chat", () => {
       directoryBaseUrl: () => "https://account.test",
       getAccessToken: async () => "token",
       getMachineKey: () => "machine1",
+      historyGeneration: () => generation,
       readChatRow: async () => ({ title: "Chat", laneId: "lane1", laneName: "lane", status: "idle" } as CloudSavedChatRowInput),
       flushTranscript: async () => {},
       redactSecrets: (text) => text,
@@ -194,7 +196,7 @@ describe("the saved copy of a cloud chat", () => {
 
     const rewritten = line("one") + line("two".repeat(60)) + line("three".repeat(60));
     fs.writeFileSync(file, rewritten);
-    uploader.noteHistoryRewritten(sessionId);
+    generation = 2;
     await uploader.uploadPending(5_000);
     expect(copy).toBe(rewritten);
   });

@@ -216,6 +216,7 @@ import {
 } from "./syncRosterFanout";
 import { invalidateLaneExistsCache } from "./rosterBuilder";
 import {
+  eventsNotSentYet,
   readChatTranscriptEventsSince,
   readSubscribedTranscriptHistoryPage,
   readTranscriptLogicalSize,
@@ -7300,6 +7301,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         droppedOversizedRecordBytes,
         reachedEof,
         readFailed,
+        afterRewrite,
       } = await readChatTranscriptEventsSince(transcriptPath, startOffset, scanOffset);
       // Guard against concurrent unsubscribe, re-subscribe, or hydration reset
       // while the transcript read was in flight.
@@ -7319,7 +7321,9 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         });
       }
       let allEventsDelivered = true;
-      for (const event of events) {
+      const sentKeys = peer.chatEventIdsSent.get(sessionId);
+      const unsent = afterRewrite ? eventsNotSentYet(events, (event) => sentKeys?.has(chatEventDeliveryKey(event)) === true) : events;
+      for (const event of unsent) {
         if (event.sessionId !== sessionId || !isParentVisibleTranscriptEnvelope(event)) continue;
         const seq = recordChatEventSeq(event);
         if (sendChatEvent(peer, event, seq) === "failed") {

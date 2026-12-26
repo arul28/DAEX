@@ -317,6 +317,16 @@ export async function readSubscribedTranscriptHistoryPage(args: {
   };
 }
 
+/** The rows after the newest one that was sent; none when no row of `events` was. */
+export function eventsNotSentYet(
+  events: AgentChatEventEnvelope[],
+  wasSent: (event: AgentChatEventEnvelope) => boolean,
+): AgentChatEventEnvelope[] {
+  let newestSent = events.length - 1;
+  while (newestSent >= 0 && !wasSent(events[newestSent]!)) newestSent -= 1;
+  return newestSent < 0 ? [] : events.slice(newestSent + 1);
+}
+
 /**
  * Bounded incremental read of complete JSONL rows appended since
  * `startOffset` — the live-tail half of a file-backed chat subscription.
@@ -333,6 +343,8 @@ export async function readChatTranscriptEventsSince(
   droppedOversizedRecordBytes: number | null;
   reachedEof: boolean;
   readFailed?: boolean;
+  /** The file was rewritten: `events` are its last rows, sent before or not (`eventsNotSentYet`). */
+  afterRewrite?: boolean;
 }> {
   let fh: fs.promises.FileHandle | null = null;
   try {
@@ -341,8 +353,14 @@ export async function readChatTranscriptEventsSince(
     const size = stat.size;
     const durableStart = Math.max(0, Math.floor(startOffset));
     // A truncation/rotation invalidates both cursors. Restart from the new
-    // EOF.
+    // EOF, with the last rows before it: some may be newer than what was sent.
     if (size < durableStart || (scanOffset != null && size < scanOffset)) {
+      const tail = await readChatTranscriptEventsSince(
+        transcriptPath,
+        Math.max(0, size - SYNC_HOST_CHAT_TRANSCRIPT_DELTA_MAX_BYTES),
+        null,
+      );
+      if (tail.reachedEof) return { ...tail, afterRewrite: true };
       return {
         events: [],
         nextOffset: size,
