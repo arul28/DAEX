@@ -358,6 +358,31 @@ describe("appStore", () => {
       ]);
     });
 
+    it("keeps the project in front with its tab when the open reports the same copy in a new folder", async () => {
+      // A copy under a moved data folder (`~/.ade` to `~/.daex`) keeps its id. The
+      // app shows a project whose folder is not its tab's as a folder of this computer.
+      const saved = {
+        kind: "remote" as const,
+        key: "remote:target-1:project-a",
+        targetId: "target-1",
+        runtimeName: "Studio",
+        projectId: "project-a",
+        rootPath: "/Users/me/.ade/a",
+        displayName: "Project A",
+      };
+      const moved = { ...saved, rootPath: "/Users/me/.daex/a" };
+      const surface = createProjectAppStore({ rootPath: saved.rootPath, displayName: saved.displayName, baseRef: "main" }, saved);
+      useAppStore.setState({ openRemoteProjectTabs: [saved] } as any);
+      (window.ade.remoteRuntime.openProject as any).mockResolvedValueOnce(moved);
+
+      await useAppStore.getState().switchRemoteProject(saved.targetId, saved.projectId);
+      const state = useAppStore.getState();
+      releaseProjectAppStore(surface, moved);
+
+      expect(state.projectBinding?.rootPath).toBe(moved.rootPath);
+      expect(state.project?.rootPath).toBe(moved.rootPath);
+    });
+
     it("keeps the stale remote surface intact when a reconnect fails", async () => {
       const binding = {
         kind: "remote" as const,

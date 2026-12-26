@@ -2,6 +2,11 @@ import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type Reac
 import { flushSync } from "react-dom";
 import { Check, Copy, Eye, EyeSlash, LockKey, Prohibit, Sparkle, SpinnerGap } from "@phosphor-icons/react";
 import type { OpenProjectBinding, PendingInputRequest } from "../../../shared/types";
+import {
+  projectSecretCreateRefusal,
+  type ProjectSecretCreateRefusal,
+  type ProjectSecretSetArgs,
+} from "../../../shared/types/projectSecrets";
 import { requireChatPin } from "./chatMachinePin";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { SavedValueKeyButton, type SavedValuePick } from "./SavedValuePicker";
@@ -23,7 +28,7 @@ import { CardError, useCardAsker } from "./composerCardParts";
 import { PromptCard, PromptCardFact, usePromptCardAsker } from "./PromptCard";
 import { SafeArt, secretAppMark } from "./promptCardArt";
 import { copyTextToClipboard } from "../../lib/launchPromptClipboard";
-import { Dialog } from "../ui/dialog";
+import { Dialog, type DialogAction } from "../ui/dialog";
 import { cn } from "../ui/cn";
 import { Banner } from "../ui/notice";
 import { ChatCard, ChatCardRow, ChatCardTitle } from "./chatCardPrimitives";
@@ -44,7 +49,8 @@ import { personErrorText } from "../../lib/format";
  *   as the answer to an `isSecret` question. The host stores it and hands the
  *   agent only the outcome.
  * - The person picks "Add secret…" in the composer's overflow menu. The same
- *   fields open in a dialog and save through `projectSecrets.set`.
+ *   fields open in a dialog and save through `projectSecrets.set`, which only
+ *   replaces a value when the person says so.
  *
  * Nothing here logs, toasts, or echoes the value. It lives only in component
  * state until Save.
@@ -470,19 +476,34 @@ export function ProjectSecretRequestReceipt({
   );
 }
 
+function choiceText(why: ProjectSecretCreateRefusal, name: string): string {
+  if (why === "exists") return `${name} already exists in this project. Use it as it is, or replace its value.`;
+  if (why === "unsupported") {
+    return `That computer runs an older ${BRAND.NAME} that can't check whether ${name} exists while saving. Update it, or save now and replace any value it has.`;
+  }
+  return `Couldn't confirm the save for ${name}. Check again before replacing any value it may have.`;
+}
+
 /**
  * "Add secret…" from the composer: the same fields in a dialog. Saves to this
  * project's secrets and reports only the name back to the caller.
+ *
+ * Save only ever creates. The list is a hint that can be late or wrong, so the
+ * computer that keeps the secrets checks the name again as it saves; a name
+ * that is taken, or can't be checked, comes back here for the person to pick.
  */
 export function AddProjectSecretDialog({
   open,
   onOpenChange,
   onSaved,
+  onUseExisting,
   pin,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onSaved: (name: string) => void;
+  /** The person kept the value the name already has; nothing was saved. */
+  onUseExisting?: (name: string) => void;
   /** The chat's machine, which keeps the project's secrets. Null: none known. */
   pin: OpenProjectBinding | null;
 }) {
@@ -490,6 +511,7 @@ export function AddProjectSecretDialog({
   const [value, setValue] = useState("");
   const [existing, setExisting] = useState<Set<string>>(() => new Set());
   const [listFailed, setListFailed] = useState(false);
+  const [refused, setRefused] = useState<{ name: string; why: ProjectSecretCreateRefusal } | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [nameTouched, setNameTouched] = useState(false);
@@ -507,6 +529,9 @@ export function AddProjectSecretDialog({
     }
     let cancelled = false;
     setListFailed(false);
+    // What another computer, or an earlier opening, said does not count here.
+    setExisting(new Set());
+    setRefused(null);
     if (!pin) {
       setListFailed(true);
       return;
@@ -517,7 +542,7 @@ export function AddProjectSecretDialog({
       })
       .catch(() => {
         // A failed list is not "no secrets": say the check failed so the hint
-        // does not promise the name is free.
+        // does not promise the name is free. Saving checks again.
         if (!cancelled) setListFailed(true);
       });
     return () => { cancelled = true; };
@@ -525,12 +550,21 @@ export function AddProjectSecretDialog({
 
   const trimmedName = name.trim();
   const nameError = nameTouched || trimmedName ? projectSecretNameError(trimmedName) : null;
-  const replaces = !nameError && existing.has(trimmedName);
+  /** Why this name needs the person's pick before anything is saved; null when Save may try it. */
+  const choice: ProjectSecretCreateRefusal | null = nameError || !trimmedName
+    ? null
+    : existing.has(trimmedName)
+      ? "exists"
+      : refused?.name === trimmedName ? refused.why : null;
   const canSave = !saving && !projectSecretNameError(trimmedName) && value.trim().length > 0;
 
-  const save = async () => {
+  /** `replace` is only ever the person's press on the button that says so. */
+  const save = async (mode: "create" | "replace") => {
     setNameTouched(true);
-    if (!canSave) return;
+    if (!canSave || (mode === "create" && choice === "exists")) return;
+    const args: ProjectSecretSetArgs = mode === "replace"
+      ? { name: trimmedName, value }
+      : { name: trimmedName, createOnly: true, secretValue: value };
     setSaving(true);
     setError(null);
     try {
@@ -539,9 +573,9 @@ export function AddProjectSecretDialog({
         ? chatSendReach(savedChatAwareAgentChatApi(window.ade.agentChat))
         : null;
       if (reach) {
-        await reach("", requiredPin, (callPin) => window.ade.projectSecrets.set({ name: trimmedName, value }, callPin));
+        await reach("", requiredPin, (callPin) => window.ade.projectSecrets.set(args, callPin));
       } else {
-        await window.ade.projectSecrets.set({ name: trimmedName, value }, requiredPin);
+        await window.ade.projectSecrets.set(args, requiredPin);
       }
       setValue("");
       onSaved(trimmedName);
@@ -549,11 +583,42 @@ export function AddProjectSecretDialog({
     } catch (cause) {
       // The service's messages carry the name at most, never the value.
       // Preserve `name` and `value` so the user can retry if wake failed.
-      setError(personErrorText(cause) || "Could not save the secret.");
+      const message = personErrorText(cause);
+      const why = mode === "create" ? projectSecretCreateRefusal(message, trimmedName) : null;
+      if (why) setRefused({ name: trimmedName, why });
+      else setError(message || "Could not save the secret.");
     } finally {
       setSaving(false);
     }
   };
+
+  const submit = () => { void save("create"); };
+  const cancelAction = { label: "Cancel", onClick: () => onOpenChange(false), disabled: saving };
+  // The replacing button never takes Save's place, right beside Cancel: the
+  // buttons can change as the person reaches for Save.
+  const actions: DialogAction[] = choice === null
+    ? [{ label: saving ? "Saving…" : "Save", onClick: submit, disabled: !canSave, busy: saving }, cancelAction]
+    : [
+        {
+          label: choice === "exists" ? "Replace value" : "Save or replace",
+          onClick: () => { void save("replace"); },
+          disabled: !canSave,
+          variant: "secondary",
+        },
+        choice === "exists"
+          ? {
+              label: saving ? "Saving…" : "Use existing",
+              onClick: () => {
+                onUseExisting?.(trimmedName);
+                onOpenChange(false);
+              },
+              disabled: saving,
+              busy: saving,
+              variant: "solid",
+            }
+          : { label: saving ? "Saving…" : "Check again", onClick: submit, disabled: !canSave, busy: saving, variant: "solid" },
+        cancelAction,
+      ];
 
   // The composer re-renders on every streamed event and `onSaved` is an inline
   // closure, so a closed dialog would re-render its whole Radix tree each time.
@@ -572,15 +637,7 @@ export function AddProjectSecretDialog({
       dismissible={!saving}
       initialFocusRef={nameRef}
       testId="add-project-secret-dialog"
-      actions={[
-        {
-          label: saving ? "Saving…" : replaces ? "Replace" : "Save",
-          onClick: () => { void save(); },
-          disabled: !canSave,
-          busy: saving,
-        },
-        { label: "Cancel", onClick: () => onOpenChange(false), disabled: saving },
-      ]}
+      actions={actions}
     >
       <div className="flex flex-col gap-3">
         <label className="flex flex-col gap-1.5">
@@ -599,7 +656,7 @@ export function AddProjectSecretDialog({
             onKeyDown={(event) => {
               if (event.key !== "Enter" || isImeComposing(event)) return;
               event.preventDefault();
-              void save();
+              submit();
             }}
             className={cn(
               "rounded-lg border bg-black/20 px-2.5 py-2 font-mono text-[13px] text-fg/88 outline-none placeholder:text-fg/26",
@@ -608,10 +665,10 @@ export function AddProjectSecretDialog({
           />
           {nameError ? (
             <span className="text-[11.5px] text-[var(--color-warning)]">{nameError}</span>
-          ) : replaces ? (
-            <span className="text-[11.5px] text-fg/50">{trimmedName} already exists. Saving replaces its value.</span>
+          ) : choice ? (
+            <span role="status" className="text-[11.5px] text-[var(--color-warning)]">{choiceText(choice, trimmedName)}</span>
           ) : listFailed && trimmedName ? (
-            <span className="text-[11.5px] text-fg/50">{`Couldn't check whether ${trimmedName} exists. Saving replaces any existing value.`}</span>
+            <span className="text-[11.5px] text-fg/50">{`Couldn't check whether ${trimmedName} exists yet. Save checks again and never replaces a value.`}</span>
           ) : null}
         </label>
         <div className="flex flex-col gap-1.5">
@@ -619,7 +676,7 @@ export function AddProjectSecretDialog({
           <SecretValueField
             value={value}
             onChange={setValue}
-            onSubmit={() => { void save(); }}
+            onSubmit={submit}
             disabled={saving}
             suggestGenerate={false}
           />

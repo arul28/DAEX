@@ -1,7 +1,7 @@
 name: Runtime binaries
 
 # Standalone ADE runtime binary build and smoke-test matrix. ci.yml calls it
-# with the matrix picked by runtime-binaries-gate (all five targets on push to
+# with the matrix picked by scope (all five targets on push to
 # main, packaging changes, or PRs carrying `runtime-binaries`; linux-x64 only
 # on ordinary PRs). runtime-binaries-label.yml calls it with all five targets
 # when the `runtime-binaries` label is added to an open PR, so `daex prs create
@@ -68,7 +68,7 @@ jobs:
 
       # Follow release-core's cross-build. Native arm64 Node bundles the JS.
       # Rosetta runs the official x64 SEA host, the binary and the extension
-      # probe. Release still tests the finished product on an Intel Mac.
+      # probe. The Intel job below checks the uploaded artifact natively.
       - name: Prepare the darwin-x64 Node
         if: matrix.target == 'darwin-x64' && runner.arch == 'ARM64'
         shell: bash
@@ -151,3 +151,37 @@ jobs:
             apps/ade-cli/dist-static/ade-${{ matrix.target }}.native.tar.gz
           if-no-files-found: error
           compression-level: 0
+
+  # Use a real Intel Mac for the short native checks. The expensive build
+  # already tested the binary under Rosetta, including its SDK import probe.
+  smoke-intel:
+    name: Smoke darwin-x64 on Intel
+    needs: build
+    if: contains(fromJSON(inputs.matrix).include.*.target, 'darwin-x64')
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: apps/ade-cli/scripts
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: ade-runtime-darwin-x64
+          path: ${{ runner.temp }}/intel-runtime
+      - name: Run the uploaded binary and load its SQLite extension on Intel
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ARCH" = X64
+          test "$(node -p 'process.platform + "-" + process.arch')" = darwin-x64
+          binary="$RUNNER_TEMP/intel-runtime/ade-darwin-x64"
+          chmod +x "$binary"
+          "$binary" --version
+          node apps/ade-cli/scripts/probe-runtime-crsqlite.mjs --archive "$binary.native.tar.gz" --target darwin-x64

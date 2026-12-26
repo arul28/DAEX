@@ -32,14 +32,14 @@
     "test:ci": "npm run tools:manifest:check && npm run mcp-app:check && npm run test --"
   },
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "0.3.354",
+    "@anthropic-ai/claude-agent-sdk": "0.3.358",
     "@cursor/sdk": "1.6.0",
     "@factory/droid-sdk": "0.11.0",
     "@linear/sdk": "^104.2.0",
-    "@microsoft/copilot-sdk": "2.0.12",
+    "@microsoft/copilot-sdk": "2.0.16",
     "@modelcontextprotocol/sdk": "^1.29.0",
-    "@openai/codex": "0.177.4",
-    "@opencode/cli": "2.5.1",
+    "@openai/codex": "0.180.0",
+    "@opencode/cli": "2.6.7",
     "@xterm/addon-serialize": "^0.14.0",
     "@xterm/headless": "^6.0.0",
     "bonjour-service": "^1.4.4",
@@ -56,7 +56,7 @@
   },
   "devDependencies": {
     "@muse-code/sdk": "1.4.28",
-    "@opencode/client": "2.5.1",
+    "@opencode/client": "2.6.7",
     "@sentry/node": "11.25.0",
     "@types/node": "^24.19.2",
     "@types/pngjs": "^6.0.5",

@@ -1,9 +1,10 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ADE_CLOUD_MACHINE_ID } from "../../../../shared/adeCloudMachine";
 import type { OpenProjectBinding } from "../../../../shared/types";
 import type { BrowserAccountClient, BrowserAccountSnapshot } from "../../account/client";
 import type { AdeSyncClient } from "../../sync";
 import { createAttentionNamespace } from "../attention";
-import type { CommandCaller } from "../infra/commandCaller";
+import { CommandCaller } from "../infra/commandCaller";
 import { EventBus } from "../infra/eventBus";
 import { TerminalRegistry } from "../infra/registries";
 import type { AdapterEvents, AdapterInfra } from "../types";
@@ -11,6 +12,7 @@ import { assertWebRuntimePinRoutable } from "../runtimePinGuard";
 import { createGitNamespaces } from "../git";
 import { createJiraNamespace } from "../jira";
 import { createLanesNamespace } from "../lanes";
+import { cancelLinearSignIn, createLinearSignInMembers, disconnectLinear, openLinearSignInPage } from "../linearSignIn";
 import { createMacDesktopNamespace } from "../macDesktop";
 import { createSessionsPtyNamespaces } from "../sessionsPty";
 import { createComputerUseNamespace } from "../computerUse";
@@ -393,5 +395,127 @@ describe("attention namespace on DAEX Cloud stand-in client", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe("Linear sign-in", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("gives the computer only the Linear approval that this browser asked for", async () => {
+    const linearPage = {
+      closed: false,
+      close: vi.fn(),
+      opener: {},
+      document: { title: "", body: null },
+      location: { replace: vi.fn() },
+      focus: vi.fn(),
+    };
+    const open = vi.fn(() => linearPage);
+    vi.stubGlobal("window", { open });
+    vi.stubGlobal("location", { origin: "https://app.ade-app.dev" });
+
+    let hostIsNew = false;
+    let attempt = "";
+    const sent: unknown[] = [];
+    const commands = {
+      knowsActions: () => true,
+      getDescriptor: () => ({ policy: { viewerAllowed: hostIsNew } }),
+      call: async (action: string, args: unknown) => {
+        sent.push([action, args]);
+        return action === "cto.startLinearWebOAuth"
+          ? { sessionId: `session-${attempt}`, authorizeUrl: `https://linear.app/oauth/authorize?state=web-ade.${attempt}`, expiresAt: "" }
+          : { connected: true, message: null };
+      },
+    } as unknown as AdapterInfra["commands"];
+    const cto = createLinearSignInMembers({ commands });
+    if (!cto.startLinearOAuth) throw new Error("DAEX Web's own address has no Linear sign-in.");
+    const { startLinearOAuth, getLinearOAuthSession } = cto;
+    const pin = {
+      kind: "remote", key: "remote:env-1:project-1", targetId: OWN_ENV, runtimeName: "Mac Studio",
+      projectId: OWN_PROJECT, rootPath: "/repo", displayName: "repo",
+    } as const;
+
+    // A computer on an older version says what to do, and no empty tab opens.
+    await expect(startLinearOAuth(pin)).rejects.toThrow("Update DAEX on Mac Studio");
+    expect(open).not.toHaveBeenCalled();
+    hostIsNew = true;
+
+    const start = async (name: string) => {
+      attempt = name;
+      const started = await startLinearOAuth(pin);
+      expect(sent.at(-1)).toEqual(["cto.startLinearWebOAuth", { returnOrigin: "https://app.ade-app.dev" }]);
+      expect(openLinearSignInPage(started.authUrl)).toBe(true);
+      expect(linearPage.location.replace).toHaveBeenLastCalledWith(started.authUrl);
+      expect(linearPage.opener).toBeNull();
+      return { sessionId: started.sessionId };
+    };
+    // `linear-return.html`, in another tab of this browser.
+    const returned = new BroadcastChannel("daex-linear-sign-in");
+    const taken: string[] = [];
+    returned.onmessage = (event: MessageEvent<{ state: string }>) => taken.push(event.data.state);
+    const answer = (name: string) =>
+      returned.postMessage({ type: "answer", state: `web-ade.${name}`, code: `code-${name}`, error: null });
+
+    const cancelled = await start("cancelled");
+    await expect(cancelLinearSignIn(cancelled)).resolves.toMatchObject({ status: "expired" });
+    const wanted = await start("wanted");
+    sent.length = 0;
+    for (const name of ["another-person", "cancelled", "wanted", "wanted"]) answer(name);
+
+    await vi.waitFor(async () => expect(await getLinearOAuthSession(wanted)).toMatchObject({ status: "completed" }));
+    await expect(getLinearOAuthSession(cancelled)).resolves.toMatchObject({ status: "expired" });
+    await vi.waitFor(() => expect(taken).toEqual(["web-ade.wanted", "web-ade.wanted"]));
+    expect(sent).toEqual([
+      ["cto.completeLinearMobileOAuth", { sessionId: "session-wanted", code: "code-wanted", state: "web-ade.wanted" }],
+    ]);
+
+    // A disconnect ends the sign-in that still waits: a late approval connects nothing.
+    const late = await start("late");
+    await expect(disconnectLinear(commands, pin)).resolves.toMatchObject({ connected: true });
+    sent.length = 0;
+    answer("late");
+    await vi.waitFor(() => expect(taken).toContain("web-ade.late"));
+    await expect(getLinearOAuthSession(late)).resolves.toMatchObject({ status: "expired", error: expect.stringContaining("disconnected") });
+    expect(sent).toEqual([]);
+    returned.close();
+  });
+
+  it("changes a connection only where the computer's own policy lets a browser, and never shows an old status after it", async () => {
+    let policy: object = { viewerAllowed: false };
+    const sendCommand = vi.fn(async (_action: string, _args: unknown): Promise<unknown> => ({ connected: true }));
+    const client = {
+      getStatus: () => ({ selectedEnvId: OWN_ENV }),
+      getCommandDescriptors: () => ["cto.clearLinearToken", "jira.connect", "jira.disconnect", "cto.getLinearConnectionStatus", "jira.getConnectionStatus"]
+        .map((action) => ({ action, scope: "project", policy: action.includes("get") ? { viewerAllowed: true } : policy })),
+      sendCommand,
+    } as unknown as AdeSyncClient;
+    const state = { getProjectId: () => OWN_PROJECT } as unknown as AdapterInfra["state"];
+    const commands = new CommandCaller(client, state);
+    const jira = createJiraNamespace({ client, state, commands } as unknown as AdapterInfra);
+    const pin = { ...remotePin(OWN_ENV, OWN_PROJECT), runtimeName: "Mac Studio" } as OpenProjectBinding;
+    const key = { siteUrl: "https://a.atlassian.net", email: "a@example.test", apiToken: "secret-key" };
+    const changes = [
+      () => disconnectLinear(commands, pin),
+      () => jira.connect!(key, pin),
+      () => jira.disconnect!(pin),
+    ];
+
+    // An older computer lists the command for itself only. Nothing goes there, the key least of all.
+    for (const change of changes) await expect(change()).rejects.toThrow("Update DAEX on Mac Studio");
+    expect(sendCommand).not.toHaveBeenCalled();
+    policy = { viewerAllowed: false, controllerAllowed: true, queueable: false };
+    for (const change of changes) await expect(change()).resolves.toEqual({ connected: true });
+    // With no computer online the account answers for the project, and it only reads.
+    await expect(disconnectLinear(commands, remotePin(ADE_CLOUD_MACHINE_ID, OWN_PROJECT))).rejects.toThrow("needs a computer with this project online");
+
+    const read = () => commands.call("jira.getConnectionStatus", {}, { fallback: { connected: false } });
+    await expect(read()).resolves.toEqual({ connected: true });
+    const lost = Object.assign(new Error("Connection lost"), { code: "connection_lost_outcome_unknown" });
+    sendCommand.mockRejectedValueOnce(lost).mockRejectedValueOnce(lost);
+    // The answer to the disconnect is lost, and the computer is still away for the read after it.
+    await expect(jira.disconnect!(pin)).rejects.toThrow("Connection lost");
+    await expect(read()).rejects.toThrow("Connection lost");
   });
 });

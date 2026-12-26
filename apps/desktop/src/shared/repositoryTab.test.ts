@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { pickCtoCheckout } from "./crossMachineHandoff";
-import { buildRepositoryCopies, resolveDefaultCopy, resolveStartOn, startOnDefault, type RepositoryTab } from "./repositoryTab";
+import { buildRepositoryCopies, repositoryTabFromAccountProject, resolveDefaultCopy, resolveStartOn, startOnDefault, type RepositoryTab } from "./repositoryTab";
 
 /**
  * Which folders count as copies of the repository. A Git worktree is none, and
@@ -86,4 +86,17 @@ it("never starts new work in a folder whose drive is not plugged in, also on the
   const choices = resolveStartOn(tab, { copies, machines: [], lastUsedMachineKey: "box" });
   expect(startOnDefault(choices)).toMatchObject({ kind: "copy", copy: { rootPath: "/work/repo-a" } });
   expect(choices.find((choice) => choice.kind === "copy" && choice.copy.rootPath === "/box/main")?.available).toBe(false);
+});
+
+// The launch takes these addresses (`cloudLaneLaunchStartRefusal`), so a project
+// with no computer online still has a place to start work.
+const HOSTED = "repo:git.ade-app.dev/p/abcdefghijklmnopqrstuvwx";
+it.each<[string, { host: string; repoKey: string; aliases?: string[] }, string[]]>([
+  ["on GitHub", { host: "github.com", repoKey: "repo:github.com/acme/repo-a" }, ["cloud"]],
+  ["hosted by DAEX", { host: "daex", repoKey: HOSTED }, ["cloud"]],
+  ["hosted by DAEX, before the account list is read", { host: "git-dev.ade-app.dev", repoKey: HOSTED.replace("git.", "git-dev.") }, ["cloud"]],
+  ["that moved from DAEX to another host", { host: "git.acme.test", repoKey: "repo:git.acme.test/acme/repo-a", aliases: [HOSTED] }, []],
+])("offers DAEX Cloud with no computer online for a project %s", (_label, project, expected) => {
+  const projectTab = repositoryTabFromAccountProject({ id: "ap_1", name: "repo-a", ...project });
+  expect(resolveStartOn(projectTab, { copies: [], machines: [] }).map((choice) => choice.kind)).toEqual(expected);
 });

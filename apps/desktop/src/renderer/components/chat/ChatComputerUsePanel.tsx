@@ -1,6 +1,7 @@
 import {
   ArrowClockwise,
   ArrowSquareOut,
+  Clipboard,
   FileText,
   Funnel,
   ImageSquare,
@@ -52,6 +53,8 @@ import {
   recoverableArtifactSource,
   useArtifactPreview,
 } from "./useArtifactPreview";
+import { useProofFileSource } from "./proofFileSource";
+import { runFileCopy } from "../files/v2/fileTransfer";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { requireChatPin } from "./chatMachinePin";
 import { plainErrorText } from "../../lib/plainError";
@@ -151,6 +154,7 @@ export function ArtifactLightbox({
     async () => window.ade.computerUse.readArtifactPreview({ uri: artifact.uri }, requireChatPin(scope.pin)),
     [artifact.uri, scope.pin],
   );
+  const copySource = useProofFileSource(artifact);
   // A video that plays from main's media server is saved by main, which can
   // stream it whole; the preview read stops at 10 MB.
   const saveMediaAs = window.ade.computerUse.saveMediaAs;
@@ -171,6 +175,7 @@ export function ArtifactLightbox({
       title={artifact.description?.trim() || artifact.title}
       readDataUrl={externalArtifactUrl(artifact.uri) ? undefined : readDataUrl}
       saveToDisk={saveToDisk}
+      copySource={copySource ?? undefined}
       onMediaError={onMediaError}
       failureText={failed ? failureText : null}
       chapters={video ? readDemoChapters(artifact.metadata) : undefined}
@@ -216,6 +221,7 @@ function DrawerProofTile({
   const hasPreviewProblem = storedFileMissing || failed;
   const failureText = externalUrl ? "Stored at its source." : explanation;
   const recoverable = recoverableArtifactSource(artifact) !== null;
+  const copySource = useProofFileSource(artifact);
   const openChatLink = useChatLinkOpener();
   const pullRequest = proofArtifactPullRequest(artifact);
 
@@ -297,6 +303,17 @@ function DrawerProofTile({
               className="inline-flex h-5 w-5 items-center justify-center rounded-md bg-black/78 text-fg/60 transition-colors hover:text-fg/95"
             >
               <ArrowSquareOut size={10} weight="bold" />
+            </button>
+          ) : null}
+          {copySource && !hasPreviewProblem ? (
+            <button
+              type="button"
+              title="Copy file"
+              aria-label={`Copy file ${artifact.title}`}
+              onClick={() => void runFileCopy(copySource)}
+              className="inline-flex h-5 w-5 items-center justify-center rounded-md bg-black/78 text-fg/60 transition-colors hover:text-fg/95"
+            >
+              <Clipboard size={10} weight="bold" />
             </button>
           ) : null}
           {storedFileMissing && recoverable && isAdeAvailable(window.ade.computerUse.recoverArtifact) ? (

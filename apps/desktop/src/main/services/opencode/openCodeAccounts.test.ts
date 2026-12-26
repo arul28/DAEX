@@ -10,12 +10,15 @@ import { resolveAdeOpenCodeStoreDir } from "../../../shared/opencodeDataHome";
  * The accounts service against a real OpenCode credential store (SQLite in a
  * temporary data home) and a stand-in for the OpenCode server process, which
  * changes that store the way OpenCode 2.0.29 does: a new login becomes the one
- * in use, `activate` switches, `remove` deletes.
+ * in use, `activate` switches, `remove` deletes. Since 2.6, `remove` first
+ * revokes an opencode.ai login at the server, found by its method id.
  */
 
 const server = vi.hoisted(() => ({
   failRemoves: 0,
+  onRemove: () => {},
   connects: [] as Array<{ integrationID: string; methodID: string }>,
+  revoked: [] as string[],
   client: null as unknown,
 }));
 
@@ -23,6 +26,11 @@ vi.mock("./openCodeServer", () => ({
   acquireOpenCodeServer: vi.fn(async () => ({ client: server.client, release: () => {} })),
   peekOpenCodeServerUrl: vi.fn(() => null),
   waitForOpenCodeCatalog: vi.fn(async () => ({ settled: true, waited: false })),
+}));
+
+vi.mock("../ai/apiKeyStore", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../ai/apiKeyStore")>()),
+  deleteApiKey: vi.fn(),
 }));
 
 const { DatabaseSync } = createRequire(path.join(process.cwd(), "ade-runtime.cjs"))("node:sqlite") as {
@@ -87,12 +95,19 @@ function fakeOpenCodeClient() {
         }
       },
       remove: async ({ credentialID }: { credentialID: string }) => {
+        server.onRemove();
         if (server.failRemoves > 0) {
           server.failRemoves -= 1;
           throw new Error("database is locked");
         }
         const db = openStore();
         try {
+          const row = db.prepare("SELECT integration_id AS integration, value FROM credential WHERE id = ?").get(credentialID) as
+            { integration: string; value: string };
+          const value = JSON.parse(row.value) as { type: string; methodID?: string; refresh?: string };
+          if (row.integration === "opencode" && value.type === "oauth" && value.methodID === "device") {
+            server.revoked.push(value.refresh ?? "");
+          }
           db.prepare("DELETE FROM credential WHERE id = ?").run(credentialID);
         } finally {
           db.close();
@@ -130,6 +145,17 @@ async function loadAccounts() {
   return await import("./openCodeAccounts");
 }
 
+/** The sign-in carry's own removal, with an OpenCode binary to find. */
+async function carryRemove(id: string): Promise<void> {
+  const binDir = path.join(root, "node_modules", "@opencode", "cli", "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.writeFileSync(path.join(binDir, process.platform === "win32" ? "opencode.exe" : "opencode"), "", { mode: 0o755 });
+  process.env.ADE_OPENCODE_BUNDLE_ROOT = root;
+  const { createOpenCodeCarryWriter } = await import("./openCodeCarryWriter");
+  const { resolveAdeOpenCodeDbPath } = await import("./openCodeCredentials");
+  await createOpenCodeCarryWriter(null).remove(resolveAdeOpenCodeDbPath(), id);
+}
+
 function deps(settings: ReturnType<typeof accountSettings>) {
   return {
     projectRoot: root,
@@ -145,7 +171,9 @@ beforeEach(() => {
   process.env.ADE_HOME = path.join(root, "home");
   process.env.ADE_OPENCODE_XDG_ROOT = path.join(root, "xdg");
   server.failRemoves = 0;
+  server.onRemove = () => {};
   server.connects = [];
+  server.revoked = [];
   server.client = fakeOpenCodeClient();
 });
 
@@ -198,6 +226,43 @@ describe("OpenCode accounts", () => {
     expect(accounts.filter((account) => account.active).map((account) => account.label).sort()).toEqual(["Max", "Work"]);
     expect(accounts.find((account) => account.label === "Personal")?.active).toBe(false);
     expect(accounts.every((account) => account.kind === "subscription")).toBe(true);
+  });
+
+  // A revoke at opencode.ai would sign out every other computer that shares the login.
+  it.each([
+    ["Sign out", 0, async (id: string) => (await loadAccounts()).removeOpenCodeAccount(deps(accountSettings()), { id })],
+    ["Disconnect", 0, async () => (await import("./openCodeAuthService")).clearProviderKey(deps(accountSettings()), { providerId: "opencode" })],
+    ["a copy that moves away", 0, carryRemove],
+    ["a copy OpenCode fails to remove", 1, carryRemove],
+  ])("%s takes the opencode.ai login off this computer without revoking it", async (_label, failRemoves, remove) => {
+    const {
+      readOpenCodeCarryCredential, readOpenCodeCredentials, readOpenCodeLaunchSecret, readOpenCodeSignedInSources, resolveAdeOpenCodeDbPath,
+    } = await import("./openCodeCredentials");
+    const { OPENCODE_DB_REL, carryRow } = await import("../providerLogins/providerLoginCarry");
+    // What the account would take, and a launch would use, if the removal stopped here.
+    const halfway: unknown[] = [];
+    server.onRemove = () => {
+      const row = Buffer.from(JSON.stringify(readOpenCodeCarryCredential(resolveAdeOpenCodeDbPath())));
+      halfway.push(
+        carryRow("opencode").parse!({} as never, new Map([[OPENCODE_DB_REL, row]]), {} as never),
+        readOpenCodeSignedInSources(),
+        readOpenCodeLaunchSecret("opencode"),
+      );
+    };
+    insertCredential({
+      id: "zen",
+      integration: "opencode",
+      label: "Zen",
+      active: true,
+      value: { type: "oauth", methodID: "device", access: "access", refresh: "refresh", expires: 1 },
+    });
+    server.failRemoves = failRemoves;
+
+    await remove("zen");
+
+    expect(readOpenCodeCredentials()).toEqual([]);
+    expect(server.revoked).toEqual([]);
+    expect(halfway).toEqual([{ logins: [], skipped: [] }, [], null]);
   });
 
   it("keeps a synced cloud login signed in when the ADE account cannot be updated", async () => {

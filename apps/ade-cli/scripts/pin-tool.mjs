@@ -148,18 +148,17 @@ async function npmPlatformPin(packageName, version, decompress) {
 // --- per-tool pinners --------------------------------------------------------
 
 /**
- * Factory's npm platform packages. x64 always takes the `-baseline` build,
- * which does not need AVX2: ADE cannot run Factory's CPU probe before it
- * picks a download, and the AVX2 build dies with an illegal instruction on
- * older CPUs and many VMs.
+ * Factory's npm platform packages. Since 1.35.0 there is one x64 build, which
+ * picks AVX2 at runtime (Factory's `platform.js`); the separate `-baseline`
+ * packages, for CPUs without AVX2, stopped at 1.34.0.
  */
 async function pinDroid(resolvedVersion) {
   const packages = {
     "darwin-arm64": "@factory/cli-darwin-arm64",
-    "darwin-x64": "@factory/cli-darwin-x64-baseline",
+    "darwin-x64": "@factory/cli-darwin-x64",
     "linux-arm64": "@factory/cli-linux-arm64",
-    "linux-x64": "@factory/cli-linux-x64-baseline",
-    "win32-x64": "@factory/cli-win32-x64-baseline",
+    "linux-x64": "@factory/cli-linux-x64",
+    "win32-x64": "@factory/cli-win32-x64",
   };
   const targets = {};
   for (const target of TARGETS) targets[target] = await npmPlatformPin(packages[target], resolvedVersion);

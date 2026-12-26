@@ -6436,7 +6436,7 @@ describe("CTO-gated Linear sync commands", () => {
     spawnMock.mockImplementation(() => ({ kill: vi.fn(), once: vi.fn(), unref: vi.fn() }));
   });
 
-  it("advertises them as optional capabilities and forbids the credential writers at the gate", async () => {
+  it("advertises them as optional capabilities and forbids the connection writes to a viewer", async () => {
     const { projectRoot, cleanup } = createTempProjectRoot();
     const base = createHostArgs(projectRoot, []);
     // An `ade serve` brain that can update its machine registers `machine.*`.
@@ -6536,13 +6536,11 @@ describe("CTO-gated Linear sync commands", () => {
         features?: { commandRouting?: { actions?: SyncRemoteCommandDescriptor[] } };
       })?.features?.commandRouting?.actions ?? [];
 
-      // The two direct credential-store writers stay advertised — a phone still
-      // feature-detects them — but are host-local, so the gate rejects them
-      // (C12-sec). Clients hide the affordance by reading the advertised
-      // policy, which is why the descriptor is asserted either way.
+      // A pasted Linear token is host-local (C12-sec); a disconnect is a
+      // controller's. Both stay advertised: clients hide what the policy refuses.
       const viewerBlockedActions = new Set<string>([
         "cto.setLinearToken",
-        "cto.clearLinearToken",
+        "cto.clearLinearToken", "jira.connect", "jira.disconnect",
         // Creating or destroying the lane's display is a host mutation, and
         // takeover posts real CGEvents there: a read-only viewer never gets to
         // make either. A record-backed browser/phone controller may, which is
@@ -6665,6 +6663,7 @@ describe("CTO-gated Linear sync commands", () => {
         "appStoreConnect.setProjectTeam",
       ]);
       const controllerAllowedActions = new Set<string>([
+        "cto.clearLinearToken", "jira.connect", "jira.disconnect",
         "appStoreConnect.connect",
         "appStoreConnect.verify",
         "appStoreConnect.disconnect",
@@ -6776,7 +6775,7 @@ describe("CTO-gated Linear sync commands", () => {
       // Every command goes out before any result is awaited: one at a time,
       // each round trip paid a poll interval, seconds across the whole list.
       const sent: Array<{ requestId: string; viewerBlocked: boolean }> = [];
-      for (const action of MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS) {
+      for (const action of [...MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS, "jira.connect", "jira.disconnect"]) {
         // `apple.*` is registered only by a runtime that built a simulator
         // service — which this fixture does not, and a Windows brain never
         // will. `android.*` is the same: only a runtime with an emulator

@@ -5,15 +5,16 @@
  * - **GitHub**: Account GitHub App + an "On each computer" status card (like
  *   Settings › Providers #2897) when the account has 2+ computers; picking a
  *   computer scopes the local CLI/PAT controls underneath to that computer.
- * - **Linear & Jira**: Explicitly project-scoped ("For <Project> · Synced
- *   across your computers"), automatically picking this computer's copy or the
- *   first online copy without forcing a machine switcher on the user.
+ * - **Linear & Jira**: The project's own, on every computer. The page asks
+ *   this computer's copy or the first online copy, and with no copy online the
+ *   account (`useAccountProjectPage`); it is one page through all of that, and
+ *   its first line says which computers the connection reaches.
  */
 
 import React, { useEffect, useMemo, useState } from "react";
-import { FolderSimple } from "@phosphor-icons/react";
 import type { GitHubStatus } from "../../../../shared/types";
 import { BRAND } from "../../../../shared/brand";
+import { machineScopeUpdateMessage } from "../../../../shared/machineScope";
 import { isWebClientMode } from "../../../lib/webClientMode";
 import { useCurrentProject } from "../../../lib/useCurrentProject";
 import { withMachineTimeout } from "../../../state/projectMachines";
@@ -24,11 +25,12 @@ import { useAutoUpdateSnapshot } from "../../app/useAutoUpdateSnapshot";
 import { MachineAvatar, machineFormFactor } from "../../remoteTargets/MachineIdentity";
 import { GitHubIntegrationSection } from "../GitHubIntegrationSection";
 import type { IntegrationTone } from "./IntegrationChrome";
-import { LinearIntegrationSection } from "../LinearIntegrationSection";
+import { LinearSection } from "../LinearSection";
 import { JiraSection } from "../JiraSection";
-import { ProjectCopyScopeProvider, settingsCopyScope, useProjectCopyPage } from "../ProjectCopyScope";
+import { NoProjectCopyNotice } from "../ProjectComputersNotice";
+import { ProjectCopyScopeProvider, settingsCopyScope, useAccountProjectPage, useOpenProjectKey, useProjectCopyPage } from "../ProjectCopyScope";
 import { SettingsMachineScopeProvider } from "../SettingsMachineScope";
-import { settingsMachinePageFor } from "../SettingsMachinesNav";
+import { machineRouteAnswers, routedPageFor, settingsMachinePageFor } from "../SettingsMachinesNav";
 import { useSettingsMachines } from "../machines/settingsMachinesContext";
 import { useMachineFacts } from "../machines/machineFacts";
 import "./integrationStyles";
@@ -36,14 +38,15 @@ import "./integrationStyles";
 type ComputerGitHubRead =
   | { phase: "loading" }
   | { phase: "offline" }
-  | { phase: "no_copy" }
+  /** Its DAEX is too old to answer for the computer, and it has no copy of this project to ask through. */
+  | { phase: "outdated" }
   | { phase: "error" }
   | { phase: "ok"; status: GitHubStatus };
 
 function describeComputerGitHub(read: ComputerGitHubRead): { tone: IntegrationTone; text: string } {
   if (read.phase === "loading") return { tone: "checking", text: "Checking…" };
   if (read.phase === "offline") return { tone: "neutral", text: "Offline" };
-  if (read.phase === "no_copy") return { tone: "neutral", text: "No checkout of this repo" };
+  if (read.phase === "outdated") return { tone: "neutral", text: `Update ${BRAND.NAME}` };
   if (read.phase === "error") return { tone: "neutral", text: "Couldn't check" };
   const s = read.status;
   if (s.credentialStoreUnreadable || s.authFailure) return { tone: "warn", text: "Needs attention" };
@@ -76,12 +79,14 @@ export function UnifiedGitHubPage() {
       const page = settingsMachinePageFor(machine);
       const name = machineNames.get(machine.machineId) ?? machine.machineName;
       const fact = facts.get(machine.machineId);
-      const pin = machine.isThisMachine
+      const copyPin = machine.isThisMachine
         ? (machine.pin ?? machine.binding ?? (copy.page?.isThisMachine ? copy.page.pin : null))
         : (machine.pin ?? machine.binding ?? null);
+      // The sign-in is the computer's own, so one without a copy of this project answers for itself.
+      const pin = copyPin ?? (machineRouteAnswers(page, "github") ? page.machineRoute : null);
       return {
         machine,
-        page,
+        page: copyPin ? page : routedPageFor(page, "github") ?? page,
         name,
         colorKey: fact?.colorKey ?? machine.machineId,
         platform: fact?.platform ?? "unknown",
@@ -105,7 +110,7 @@ export function UnifiedGitHubPage() {
         continue;
       }
       if (!entry.pin) {
-        setReads((prev) => ({ ...prev, [entry.machine.machineId]: { phase: "no_copy" } }));
+        setReads((prev) => ({ ...prev, [entry.machine.machineId]: { phase: "outdated" } }));
         continue;
       }
       setReads((prev) => ({ ...prev, [entry.machine.machineId]: prev[entry.machine.machineId] ?? { phase: "loading" } }));
@@ -189,7 +194,7 @@ export function UnifiedGitHubPage() {
               const disabledTitle = !entry.machine.isThisMachine && !entry.page.online
                 ? `${entry.name} is offline`
                 : !entry.pin
-                  ? `${entry.name} doesn't have a checkout of this repository`
+                  ? machineScopeUpdateMessage(entry.name)
                   : undefined;
               return (
                 <button
@@ -238,6 +243,10 @@ export function UnifiedProjectTrackerPage({
   const label = kind === "linear" ? "Linear" : "Jira";
   const { name: projectName } = useCurrentProject();
   const copy = useProjectCopyPage(settingsCopyScope("integrations"), !standalone);
+  // On DAEX Web the account only reads the connection; the pages say so.
+  const accountPage = useAccountProjectPage(!standalone);
+  const page = copy.page ?? accountPage;
+  const projectKey = useOpenProjectKey();
 
   if (standalone || !projectName) {
     return (
@@ -247,36 +256,19 @@ export function UnifiedProjectTrackerPage({
           id: `tracker-standalone-${kind}`,
           tone: "neutral",
           title: `Open a project to manage ${label}.`,
-          detail: `${label} connects per project and syncs to every computer that opens it.`,
+          detail: `Each project has its own ${label} connection. Your ${BRAND.NAME} account keeps it for all your computers.`,
         }}
       />
     );
   }
 
-  if (!copy.page) {
-    return (
-      <Banner
-        layout="inline"
-        model={{
-          id: `tracker-offline-${kind}`,
-          tone: "neutral",
-          title: `No computer with ${projectName} is online.`,
-          detail: `${label} settings for ${projectName} return as soon as one of its computers reconnects.`,
-        }}
-      />
-    );
-  }
+  // Signed out, or a project with no Git remote: only its computer has the connection.
+  if (!page) return <NoProjectCopyNotice what={`${label} settings for ${projectName}`} />;
 
   return (
     <div className="ade-ig-unified-builtin">
-      <div className="ade-ig-project-context">
-        <FolderSimple size={14} weight="bold" aria-hidden />
-        <span>
-          Settings for <strong>{projectName}</strong> · synced across your computers and {BRAND.CLOUD_NAME}.
-        </span>
-      </div>
-      <ProjectCopyScopeProvider page={copy.page}>
-        {kind === "linear" ? <LinearIntegrationSection /> : <JiraSection />}
+      <ProjectCopyScopeProvider page={page} project={projectKey}>
+        {kind === "linear" ? <LinearSection /> : <JiraSection />}
       </ProjectCopyScopeProvider>
     </div>
   );

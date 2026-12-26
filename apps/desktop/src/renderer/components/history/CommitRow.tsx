@@ -76,7 +76,8 @@ function ShaCell({ commit }: { commit: GitCommitSummary }) {
 export type RowMenuContext = {
   /** The lane's machine. Null: nothing can be sent there, so actions do nothing. */
   pin: OpenProjectBinding | null;
-  remoteMachineName: string | null;
+  /** That machine in a lane link, when it is not the tab's own. */
+  machineId: string | null;
   onNotice: (message: string) => void;
   onError: (message: string) => void;
   navigate: (path: string) => void;
@@ -154,7 +155,7 @@ export const CommitRow = React.memo(function CommitRow({
       isHead={actionIsHead}
       hasWorktree={actionHasWorktree}
       commitOnLaneHistory={commitOnLaneHistory}
-      remoteMachineName={menu.remoteMachineName}
+      machineId={menu.machineId}
       onNotice={menu.onNotice}
       onError={menu.onError}
       navigate={menu.navigate}

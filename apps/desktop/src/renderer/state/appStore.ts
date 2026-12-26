@@ -3107,6 +3107,7 @@ const createAppState: StateCreator<AppState> = (set, get) => {
       const restoredLaneId = pickRestoredLaneId(laneCache?.lanes ?? [], savedLaneId);
       return {
         projectBinding,
+        ...projectInStepWith(prev, projectBinding),
         ...(bindingChanged ? {
           lanes: laneCache?.lanes ?? [],
           laneSnapshots: laneCache?.laneSnapshots ?? [],
@@ -4668,7 +4669,7 @@ const createAppState: StateCreator<AppState> = (set, get) => {
         set((prev) => {
           const next = reuseTabBinding([prev.projectBinding, ...prev.openRemoteProjectTabs], binding);
           return {
-            projectBinding: prev.projectBinding?.key === binding.key ? next : prev.projectBinding,
+            ...(prev.projectBinding?.key === binding.key ? { projectBinding: next, ...projectInStepWith(prev, next) } : {}),
             // A tab closed while its open ran stays closed.
             openRemoteProjectTabs: withTabEntry(prev.openRemoteProjectTabs, next, { append: false }),
             remoteOpenPendingKey: null,
@@ -5205,6 +5206,18 @@ export function unregisterProjectSurfaceStore(projectKey: string, store: AppStor
     if (covered) _coveredSurfaceStores.set(front, covered);
     else _coveredSurfaceStores.delete(front);
   }
+}
+
+/**
+ * The project of the front tab when a report of the same copy names another
+ * folder (its computer moved its data folder, which keeps the copy's id). The
+ * app takes a project whose folder is not its tab's for a folder of this
+ * computer, and would show and change that one in the tab.
+ */
+function projectInStepWith(prev: AppState, binding: OpenProjectBinding | null): Partial<AppState> {
+  if (binding?.kind !== "remote" || prev.projectBinding?.key !== binding.key) return {};
+  if (!prev.project || prev.project.rootPath === binding.rootPath) return {};
+  return { project: { rootPath: binding.rootPath, displayName: binding.displayName, baseRef: "main" } };
 }
 
 /**

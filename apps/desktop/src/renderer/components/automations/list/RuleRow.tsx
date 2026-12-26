@@ -12,7 +12,7 @@ import { sourceAccent, sourceDef, sourceForTriggerType } from "../triggerCatalog
 import { RuleSentence } from "./RuleSentence";
 import { MachineChip } from "../../shared/MachineChip";
 import type { MachineChipModel } from "../../../state/laneMachineRouting";
-import { followsAccount, ruleSyncLine } from "../ruleSync";
+import { followsAccount, needsNewerAdeDetail, ruleSyncLine } from "../ruleSync";
 import { BRAND } from "../../../../shared/brand";
 
 /** Rules written before `origin` existed read as the user's own. */
@@ -88,6 +88,7 @@ export function RuleRow({
   onOpenHistory,
   onDelete,
   machineChip = null,
+  readFrom = null,
   offlineMessage = null,
   elsewhereReason = null,
 }: {
@@ -96,6 +97,8 @@ export function RuleRow({
   selected: boolean;
   /** The machine the rule runs on; set on every row once the project spans machines. */
   machineChip?: MachineChipModel | null;
+  /** The computer the row was read from; null when it is this one. */
+  readFrom?: string | null;
   /** Set while the rule's machine is unreachable: the row dims and its actions stop. */
   offlineMessage?: string | null;
   /** Set when Run now and History live on a computer this window can't reach; editing still works. */
@@ -120,7 +123,7 @@ export function RuleRow({
   const scopeTitle = rule.scope ? rule.scope.sessionTitle?.trim() || "Untitled chat" : null;
   const retirement = oneShotNote(rule);
   const schedule = scheduleHint(rule);
-  const sync = ruleSyncLine(rule);
+  const sync = ruleSyncLine(rule, readFrom);
   const SyncIcon = sync?.icon ?? null;
   // Shown on the row only when it says where the rule runs or that it is not
   // syncing; the ordinary local cases stay off the row.
@@ -165,7 +168,7 @@ export function RuleRow({
         ) : null}
         {rule.needsNewerAde ? (
           <SmartTooltip
-            content={{ label: `Made with a newer ${BRAND.NAME}`, description: `This ${BRAND.NAME} can't read all of it, so it's view-only here. Update ${BRAND.NAME} to edit or run it.` }}
+            content={{ label: `Made with a newer ${BRAND.NAME}`, description: needsNewerAdeDetail(readFrom) }}
             wrapperClassName="shrink-0"
           >
             <span

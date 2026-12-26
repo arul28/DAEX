@@ -150,6 +150,9 @@ describe("CLIProxyAPI management client", () => {
     })).toEqual({ status_code: 204, header: { "x-test": ["ok"] }, body: "" });
 
     expect(requests.every((request) => request.authorization === "Bearer management-test-key")).toBe(true);
+    // Without the flag no listener takes the browser's way back.
+    expect(requests.filter(({ path }) => path.includes("-auth-url")).map(({ path }) => path.split("?")[1]))
+      .toEqual(["is_webui=true", "is_webui=true"]);
     expect(requests.find((request) => request.method === "DELETE")?.path)
       .toBe("/v0/management/auth-files?name=account%20one.json");
     expect(requests.find((request) => request.path === "/v0/management/auth-files/fields")?.body)

@@ -8,6 +8,7 @@ import { provideAccountProjectPublishNow } from "../../../shared/accountProjectR
 import { createPasswordService, type PasswordsRelay } from "../../../../../ade-cli/src/services/passwords/passwordService";
 import type { PasswordRelayItem, PasswordRelayWrite } from "../../../../../ade-cli/src/services/push/pushRelayClient";
 import type { AccountVaultItem } from "../../../shared/types/accountVault";
+import { projectSecretCreateRefusal } from "../../../shared/types/projectSecrets";
 import { formatProjectSecretEnv, parseProjectSecretEnv } from "./projectSecretEnv";
 import { createProjectSecretService, type LegacySecretVault } from "./projectSecretService";
 import { createSecretTempFileStore } from "./secretTempFiles";
@@ -321,6 +322,164 @@ describe("a project's secrets in Passwords & Secrets", () => {
     expect(() => secrets.get({ name: "TOKEN" })).toThrow(/No secret named TOKEN/);
   });
 
+  it("a folder's secrets follow it when it gets its first remote: once, never over the repository's own value, and never a folder's that already had a remote", async () => {
+    const root = makeProjectRoot(null);
+    const address = "git.ade-app.dev/p/abcdefghijklmnopqrstuvwx";
+    const repository = `repo:${address}`;
+    let signedIn = true;
+    const mac = computer({ signedIn: () => signedIn });
+    const secrets = createProjectSecretService(root, { getPasswordService: () => mac.passwords });
+    await secrets.set({ name: "API_KEY", value: "from-folder" });
+    await secrets.set({ name: "SHARED", value: "folder-value" });
+    await secrets.set({ name: "LOCAL_ONLY", value: "here", storage: "device" });
+    await mac.passwords.saveSecret({ name: "SHARED", value: "team-value", projectScope: repository });
+
+    // A restart later, the project is published. Signed out, only this computer's own secret can move.
+    fs.mkdirSync(path.join(root, ".git"));
+    fs.writeFileSync(path.join(root, ".git", "config"), `[remote "origin"]\n\turl = https://${address}.git\n`);
+    const later = createProjectSecretService(root, { getPasswordService: () => mac.passwords });
+    signedIn = false;
+    expect(later.valuesForProcess()).toEqual({ LOCAL_ONLY: "here" });
+    await later.migrateLegacy();
+    signedIn = true;
+    expect(later.valuesForProcess()).toEqual({ API_KEY: "from-folder", SHARED: "team-value", LOCAL_ONLY: "here" });
+    // Not moved yet: a create must not hide the folder's value.
+    const refused = await later.set({ name: "API_KEY", createOnly: true, secretValue: "typed" }).catch((error: Error) => error);
+    expect(projectSecretCreateRefusal((refused as Error).message, "API_KEY")).toBe("exists");
+    await later.migrateLegacy();
+
+    const at = (scope: string) => mac.passwords.entriesSnapshot().filter((entry) => entry.projectScope === scope).map(({ name, value, deviceOnly }) => ({ name, value, deviceOnly }));
+    expect(at(repository)).toHaveLength(3);
+    expect(at(repository)).toEqual(expect.arrayContaining([
+      { name: "API_KEY", value: "from-folder", deviceOnly: false },
+      { name: "SHARED", value: "team-value", deviceOnly: false },
+      { name: "LOCAL_ONLY", value: "here", deviceOnly: true },
+    ]));
+    expect(at(`path:${root}`)).toEqual([{ name: "SHARED", value: "folder-value", deviceOnly: false }]);
+
+    // Done once: what another computer saves for its own folder at the same path never joins this repository.
+    await mac.passwords.saveSecret({ name: "OTHER_COMPUTER", value: "not-ours", projectScope: `path:${root}` });
+    await later.migrateLegacy();
+    expect(Object.keys(later.valuesForProcess()).sort()).toEqual(["API_KEY", "LOCAL_ONLY", "SHARED"]);
+  });
+
+  it("a create never changes a value the project already gets, wherever it is kept; an explicit set still replaces it", async () => {
+    const mac = computer();
+    const root = makeProjectRoot();
+    await mac.passwords.saveSecret({ name: "OURS", value: "kept", projectScope: SCOPE });
+    await mac.passwords.saveSecret({ name: "SHARED", value: "kept", projectScope: null });
+    await mac.passwords.saveSecret({ name: "LOCAL", value: "kept", projectScope: SCOPE, deviceOnly: true });
+    writeLegacyStore(root, [{ name: "OLD_FILE", value: "kept", storage: "account", updatedAt: "2026-11-01T00:00:00.000Z" }]);
+    const secrets = createProjectSecretService(root, { getPasswordService: () => mac.passwords });
+
+    for (const name of ["OURS", "SHARED", "LOCAL", "OLD_FILE"]) {
+      for (const storage of [undefined, "account", "device"] as const) {
+        const refused = await secrets.set({ name, createOnly: true, secretValue: "typed", storage }).catch((error: Error) => error);
+        expect([name, storage, projectSecretCreateRefusal((refused as Error).message, name)]).toEqual([name, storage, "exists"]);
+      }
+    }
+    expect(secrets.valuesForProcess()).toEqual({ OURS: "kept", SHARED: "kept", LOCAL: "kept", OLD_FILE: "kept" });
+
+    await secrets.set({ name: "OURS", value: "replaced" });
+    expect(secrets.get({ name: "OURS" }).value).toBe("replaced");
+
+    // Renamed, the item keeps its id: making the old name again must not write over it.
+    await secrets.set({ name: "FIRST", createOnly: true, secretValue: "first" });
+    const made = (await mac.passwords.allSecretEntries()).find((entry) => entry.name === "FIRST")!;
+    await mac.passwords.saveSecret({ id: made.id, name: "RENAMED", value: "first", projectScope: SCOPE });
+    await secrets.set({ name: "FIRST", createOnly: true, secretValue: "second" });
+    expect(secrets.valuesForProcess()).toMatchObject({ RENAMED: "first", FIRST: "second" });
+  });
+
+  it("of two creates of one name at once, on one computer or two, one is saved and the other is told", async () => {
+    const relay = fakeRelay();
+    const mac = computer({ relay });
+    const laptop = computer({ relay });
+    const onMac = createProjectSecretService(makeProjectRoot(), { getPasswordService: () => mac.passwords });
+    const onLaptop = createProjectSecretService(makeProjectRoot(), { getPasswordService: () => laptop.passwords });
+
+    for (const [name, second] of [["SAME_COMPUTER", onMac], ["TWO_COMPUTERS", onLaptop]] as const) {
+      const results = await Promise.allSettled([
+        onMac.set({ name, createOnly: true, secretValue: "one" }),
+        second.set({ name, createOnly: true, secretValue: "two" }),
+      ]);
+      expect(results.map((result) => result.status).sort()).toEqual(["fulfilled", "rejected"]);
+      const lost = results.find((result) => result.status === "rejected") as PromiseRejectedResult;
+      expect(projectSecretCreateRefusal(lost.reason.message, name)).toBe("exists");
+      const winner = results[0].status === "fulfilled" ? "one" : "two";
+      for (const { passwords } of [mac, laptop]) {
+        await passwords.sync();
+        expect((await passwords.allSecretEntries()).filter((entry) => entry.name === name).map((entry) => entry.value)).toEqual([winner]);
+      }
+    }
+  });
+
+  it("a create gives way to a value another computer saved between the check and the write, and saves nothing while the account can't answer", async () => {
+    const control = { online: true };
+    const relay = fakeRelay(control);
+    const mac = computer({ relay });
+    let beforePut: (() => Promise<void>) | null = null;
+    const laptop = computer({
+      relay: {
+        ...relay,
+        putPasswordItems: async (items, deviceId) => {
+          const run = beforePut;
+          beforePut = null;
+          await run?.();
+          return await relay.putPasswordItems(items, deviceId);
+        },
+      },
+    });
+    const secrets = createProjectSecretService(makeProjectRoot(), { getPasswordService: () => laptop.passwords });
+    beforePut = async () => {
+      await mac.passwords.saveSecret({ name: "KEY", value: "theirs", projectScope: SCOPE });
+      await mac.passwords.sync();
+    };
+    const lost = await secrets.set({ name: "KEY", createOnly: true, secretValue: "typed" }).catch((error: Error) => error);
+    expect(projectSecretCreateRefusal((lost as Error).message, "KEY")).toBe("exists");
+    for (const { passwords } of [laptop, mac]) {
+      await passwords.sync();
+      expect((await passwords.allSecretEntries()).map((entry) => entry.value)).toEqual(["theirs"]);
+    }
+
+    control.online = false;
+    const offline = await secrets.set({ name: "OTHER", createOnly: true, secretValue: "typed" }).catch((error: Error) => error);
+    expect(projectSecretCreateRefusal((offline as Error).message, "OTHER")).toBe("unconfirmed");
+    expect(secrets.list().secrets.map((secret) => secret.name)).toEqual(["KEY"]);
+  });
+
+  it("a create never hides a value still in the account's old rows, and saves nothing while they can't be read", async () => {
+    const row = (key: string, updatedAt: string, deleted = false): AccountVaultItem =>
+      ({ scope: SCOPE, kind: "project_secret", key, value: deleted ? null : "kept", updatedAt, ...(deleted ? { deleted } : {}) });
+    const vault = legacyVault([row("OLD_ROW", "2026-11-02T00:00:00.000Z"), row("GONE", "2026-11-02T00:00:00.000Z", true)]);
+    let pull: () => Promise<{ ok: true; value: string }> = async () => ({ ok: true, value: "ready" });
+    vault.sync = () => pull();
+    let signedIn = true;
+    const mac = computer({ signedIn: () => signedIn });
+    const secrets = createProjectSecretService(makeProjectRoot(), { getPasswordService: () => mac.passwords, getAccountVault: () => vault });
+    const create = (name: string) => secrets.set({ name, createOnly: true, secretValue: "typed" })
+      .then(() => "saved", (error: Error) => projectSecretCreateRefusal(error.message, name));
+
+    expect(await create("OLD_ROW")).toBe("exists");
+    expect(await create("GONE")).toBe("saved");
+    pull = async () => ({ ok: true, value: "failed" });
+    expect(await create("NEW_NAME")).toBe("unconfirmed");
+    // An account that never answers holds the save only so long.
+    pull = () => new Promise(() => {});
+    vi.useFakeTimers();
+    try {
+      const waiting = create("NEW_NAME");
+      await vi.advanceTimersByTimeAsync(8_000);
+      expect(await waiting).toBe("unconfirmed");
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(secrets.list().secrets.map((secret) => secret.name)).toEqual(["GONE"]);
+    // Signed out there are no account rows to wait for.
+    signedIn = false;
+    expect(await create("NEW_NAME")).toBe("saved");
+  });
+
   it("another process on this computer sees a this-computer-only save at once", async () => {
     const brain = computer();
     const cli = computer({ adeDir: brain.adeDir, relay: brain.relay });
@@ -536,6 +695,32 @@ describe("a project's secrets across its repository's addresses", () => {
 
     expect(await renamedCheckout.valuesForProcessFresh()).toEqual({ DEPLOY_TOKEN: "renamed-value" });
     expect((await mac.passwords.allSecretEntries()).filter((entry) => entry.name === "DEPLOY_TOKEN").map((entry) => entry.projectScope)).toEqual([NEW]);
+  });
+
+  it.each<{ label: string; lookups: Record<string, Lookup>; refreshed?: Record<string, Lookup>; savedAt: string; taken: string; other: string }>([
+    { label: "proves the old address when asked", lookups: { [NEW]: 42 }, refreshed: { [NEW]: 42, [OLD]: 42 }, savedAt: OLD, taken: "exists", other: "saved" },
+    { label: "can't prove the old address", lookups: { [NEW]: 42 }, savedAt: OLD, taken: "unconfirmed", other: "unconfirmed" },
+    { label: "never looked up its own address", lookups: {}, savedAt: OLD, taken: "unconfirmed", other: "unconfirmed" },
+    { label: "knows another repository holds the old address", lookups: { [NEW]: 42, [OLD]: 77 }, savedAt: OLD, taken: "saved", other: "saved" },
+    { label: "can't prove an old address that holds nothing", lookups: { [NEW]: 42 }, savedAt: OTHER, taken: "saved", other: "saved" },
+  ])("a create after a rename, on a computer that $label", async ({ lookups, refreshed, savedAt, taken, other }) => {
+    const home = accountProjectList(renamed, { lookups });
+    vi.stubEnv("ADE_HOME", home);
+    const mac = computer({ now: sharedClock() });
+    await mac.passwords.saveSecret({ name: "DEPLOY_TOKEN", value: "kept", projectScope: savedAt });
+    const secrets = createProjectSecretService(makeProjectRoot("git@github.com:acme/renamed.git"), { getPasswordService: () => mac.passwords });
+    const create = (name: string) => secrets.set({ name, createOnly: true, secretValue: "typed" })
+      .then(() => "saved", (error: Error) => projectSecretCreateRefusal(error.message, name));
+    provideAccountProjectPublishNow(async () => {
+      if (!refreshed) return;
+      fs.renameSync(path.join(accountProjectList(renamed, { lookups: refreshed }), "account-projects.json"), path.join(home, "account-projects.json"));
+    });
+    try {
+      // The same answer for a name the old address lacks: a refusal never tells what is there.
+      expect([await create("DEPLOY_TOKEN"), await create("NEVER_SAVED")]).toEqual([taken, other]);
+    } finally {
+      provideAccountProjectPublishNow(null);
+    }
   });
 
   it("a computer on the old address and one on the new see one set: each write and delete reaches the other", async () => {

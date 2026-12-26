@@ -15,10 +15,10 @@
  * shared sign-in sheet (`AntigravitySignInSheetView`). Closing the sheet
  * mid-flow stops the sign-in on that machine.
  */
-import React, { useCallback, useEffect, useRef, useState } from "react";
-import { SignIn, X } from "@phosphor-icons/react";
-import { COLORS, MONO_FONT, SANS_FONT, outlineButton } from "../../../lanes/laneDesignTokens";
+import React, { useCallback, useEffect, useId, useRef, useState } from "react";
+import { Buildings, CircleNotch, Cloud, GoogleLogo, Key } from "@phosphor-icons/react";
 import { AntigravitySignInSheetView } from "../ProviderSignInSheet";
+import { SignInMethodRows, type SignInMethodRow } from "../SignInMethodRows";
 import { signInMachineWords } from "../signInSheetParts";
 import { Banner } from "../../../ui/notice";
 import { useSettingsMachineScope } from "../../SettingsMachineScope";
@@ -28,22 +28,36 @@ import { retryTransientSignInCall, useSignInPoll } from "../signInTransport";
 import { isAntigravitySignInRunning, type AntigravityAuthMethod, type AntigravitySignInState } from "../../../../../shared/types/config";
 import type { ProvidersViewContext } from "../types";
 import { BRAND } from "../../../../../shared/brand";
+import { signInFinishesHere } from "../../../../../shared/signInReach";
+import { isWebClientMode } from "../../../../lib/webClientMode";
 
 const POLL_MS = 1_000;
 
-const METHODS: ReadonlyArray<{ id: AntigravityAuthMethod; label: string; hint: string }> = [
-  { id: "oauth-personal", label: "Google account", hint: "Sign in with your Google account in a browser on any computer, then paste the code Google shows." },
+/** The suggested way first. */
+const METHODS: ReadonlyArray<{ id: AntigravityAuthMethod; label: string; line: string; icon: React.ReactNode }> = [
+  {
+    id: "oauth-personal",
+    label: "Google account",
+    line: "Opens Google's page. It ends with a code you paste here.",
+    icon: <GoogleLogo size={17} weight="bold" />,
+  },
   {
     id: "oauth-business",
     label: "Gemini Enterprise",
-    hint: "Sign in with your work account. Antigravity opens the browser itself, so this finishes only on the machine that runs it. "
-      + "If it finds no license, set gcp.project and gcp.location (global, us or eu) in its settings.json.",
+    line: "Your work account, with a Gemini Enterprise license.",
+    icon: <Buildings size={17} />,
   },
-  { id: "gemini-api-key", label: "Gemini API key", hint: "Uses the Gemini API key saved under API keys on this page." },
+  {
+    id: "gemini-api-key",
+    label: "Gemini API key",
+    line: "Uses the Gemini key saved under API keys on this page.",
+    icon: <Key size={17} />,
+  },
   {
     id: "agent-platform",
     label: "Agent Platform",
-    hint: "Gemini Enterprise Agent Platform (formerly Vertex AI): an API key, or a project and location with Application Default Credentials on that machine.",
+    line: "Google Cloud: an API key, or a project and a location.",
+    icon: <Cloud size={17} />,
   },
 ];
 
@@ -51,17 +65,52 @@ const METHOD_LABEL: Record<AntigravityAuthMethod, string> = Object.fromEntries(
   METHODS.map((method) => [method.id, method.label]),
 ) as Record<AntigravityAuthMethod, string>;
 
-const textInput: React.CSSProperties = {
-  height: 28,
-  padding: "0 8px",
-  fontSize: 12,
-  fontFamily: MONO_FONT,
-  color: COLORS.textPrimary,
-  background: "transparent",
-  border: `1px solid ${COLORS.border}`,
-  borderRadius: 6,
-  minWidth: 0,
-};
+type AgentPlatformInputs = { project: string; location: string; apiKey: string };
+
+function AgentPlatformFields({
+  inputs,
+  where,
+  busy,
+  onChange,
+  onConnect,
+}: {
+  inputs: AgentPlatformInputs;
+  where: string;
+  busy: boolean;
+  onChange: (patch: Partial<AgentPlatformInputs>) => void;
+  onConnect: () => void;
+}) {
+  const id = useId();
+  return (
+    <form
+      className="ade-sif"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!busy) onConnect();
+      }}
+    >
+      <div className="ade-sif-field">
+        <label className="ade-sif-label" htmlFor={`${id}-key`}>API key<span className="ade-sif-optional">Optional</span></label>
+        <input id={`${id}-key`} type="password" className="ade-sif-input" data-code="true" autoComplete="off" spellCheck={false}
+          placeholder="Paste your key" value={inputs.apiKey} onChange={(event) => onChange({ apiKey: event.target.value })} />
+        <span className="ade-sif-hint">{`Saved in ${BRAND.NAME}'s key store on ${where}. With no key, ${where} must be signed in to Google Cloud.`}</span>
+      </div>
+      <div className="ade-sif-field">
+        <label className="ade-sif-label" htmlFor={`${id}-project`}>Google Cloud project<span className="ade-sif-optional">Optional with a key</span></label>
+        <input id={`${id}-project`} className="ade-sif-input" autoComplete="off" spellCheck={false}
+          placeholder="my-project" value={inputs.project} onChange={(event) => onChange({ project: event.target.value })} />
+      </div>
+      <div className="ade-sif-field">
+        <label className="ade-sif-label" htmlFor={`${id}-location`}>Location<span className="ade-sif-optional">Optional with a key</span></label>
+        <input id={`${id}-location`} className="ade-sif-input" autoComplete="off" spellCheck={false}
+          placeholder="global or us-central1" value={inputs.location} onChange={(event) => onChange({ location: event.target.value })} />
+      </div>
+      <div className="ade-sif-row">
+        <button type="submit" className="ade-sis-button" data-primary="true" disabled={busy}>Connect</button>
+      </div>
+    </form>
+  );
+}
 
 export function AntigravitySignIn({ ctx }: { ctx: ProvidersViewContext }) {
   const { pin } = useSettingsMachineScope();
@@ -82,10 +131,10 @@ function MachineSignIn({ ctx }: { ctx: ProvidersViewContext }) {
   const [state, setState] = useState<AntigravitySignInState | null>(null);
   const [pollError, setPollError] = useState<string | null>(null);
   const [readAttempt, setReadAttempt] = useState(0);
-  const [method, setMethod] = useState<AntigravityAuthMethod>("oauth-personal");
-  const [project, setProject] = useState("");
-  const [location, setLocation] = useState("");
-  const [apiKey, setApiKey] = useState("");
+  /** The way picked last, so "Try again" runs the same one. */
+  const [picked, setPicked] = useState<AntigravityAuthMethod | null>(null);
+  const [platformOpen, setPlatformOpen] = useState(false);
+  const [platform, setPlatform] = useState<AgentPlatformInputs>({ project: "", location: "", apiKey: "" });
   /**
    * The sheet is up. A fresh sheet shows only a state newer than the one on
    * screen when it opened (`since`, the old state itself), so an earlier
@@ -111,9 +160,10 @@ function MachineSignIn({ ctx }: { ctx: ProvidersViewContext }) {
   const apply = useCallback((next: AntigravitySignInState | null) => {
     if (!next) return;
     setState(next);
-    if (next.recordedMethod && !isAntigravitySignInRunning(next)) setMethod(next.recordedMethod);
-    if (next.agentPlatform.project) setProject((current) => current || next.agentPlatform.project || "");
-    if (next.agentPlatform.location) setLocation((current) => current || next.agentPlatform.location || "");
+    const { project, location } = next.agentPlatform;
+    if (project || location) {
+      setPlatform((current) => ({ ...current, project: current.project || project || "", location: current.location || location || "" }));
+    }
     // Open Google's page once per flow, only when the browser is on that machine.
     if (next.phase === "waiting" && next.authorizationUrl && next.flowId && openedFlowRef.current !== next.flowId) {
       openedFlowRef.current = next.flowId;
@@ -170,18 +220,24 @@ function MachineSignIn({ ctx }: { ctx: ProvidersViewContext }) {
     },
   });
 
-  const start = useCallback(() => runAction("start", async () => {
+  const start = useCallback((method: AntigravityAuthMethod) => runAction("start", async () => {
     setPollError(null);
     const begin = window.ade?.ai?.antigravitySignInStart;
     if (!begin) throw new Error(`${BRAND.NAME} on ${where} cannot sign in to Antigravity yet. Update ${BRAND.NAME} there and try again.`);
     apply(await begin({
       method,
       ...(method === "agent-platform"
-        ? { agentPlatform: { project: project.trim() || null, location: location.trim() || null, apiKey: apiKey.trim() || null } }
+        ? {
+            agentPlatform: {
+              project: platform.project.trim() || null,
+              location: platform.location.trim() || null,
+              apiKey: platform.apiKey.trim() || null,
+            },
+          }
         : {}),
     }, pinRef.current));
-    setApiKey("");
-  }), [runAction, apply, apiKey, location, where, method, project]);
+    setPlatform((current) => ({ ...current, apiKey: "" }));
+  }), [runAction, apply, platform, where]);
 
   const cancel = useCallback(() => runAction("cancel", async () => {
     const flowId = state?.flowId;
@@ -200,9 +256,10 @@ function MachineSignIn({ ctx }: { ctx: ProvidersViewContext }) {
     ));
   }), [runAction, apply, state?.flowId]);
 
-  const openSheetAndStart = useCallback(() => {
+  const openSheetAndStart = useCallback((method: AntigravityAuthMethod) => {
+    setPicked(method);
     setSheet({ fresh: true, since: state });
-    void start();
+    void start(method);
   }, [start, state]);
 
   const closeSheet = useCallback(() => {
@@ -211,25 +268,42 @@ function MachineSignIn({ ctx }: { ctx: ProvidersViewContext }) {
   }, [cancel, state]);
 
   if (!supported) {
-    return (
-      <div style={{ fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textMuted }}>
-        This window cannot sign in to Antigravity.
-      </div>
-    );
+    return <p className="ade-sif-hint">This window cannot sign in to Antigravity.</p>;
   }
 
   const busy = isAntigravitySignInRunning(state);
-  const available = METHODS.filter((entry) => state && (state.supportedMethods?.includes(entry.id) ?? true));
-  const selected = available.find((entry) => entry.id === method);
+  const available = METHODS.filter((entry) => state?.supportedMethods?.includes(entry.id) ?? true);
   // Gemini Enterprise opens its browser on the computer that runs Antigravity,
   // so it can't finish from here for another computer.
-  const enterpriseElsewhere = !isThisMachine;
-  const blocked = selected?.id === "oauth-business" && enterpriseElsewhere;
-  const methodHint = blocked
-    ? `Gemini Enterprise has to be signed in on ${where} itself: Antigravity opens the browser there. Google account works from here.`
-    : selected?.hint ?? (state
-    ? "This version of Antigravity no longer offers separate Gemini Enterprise sign-in. Your saved account is unchanged."
-    : "Checking sign-in methods…");
+  const enterpriseHere = signInFinishesHere("own-browser", { isWeb: isWebClientMode(), remote: !isThisMachine });
+  const current = state?.signedIn ? state.recordedMethod : null;
+  const rows = available.map((entry): SignInMethodRow => ({
+    id: entry.id,
+    icon: entry.icon,
+    name: entry.label,
+    line: entry.line,
+    tag: current === entry.id ? "In use" : null,
+    action: entry.id === "oauth-personal" && !platformOpen ? (current === entry.id ? "Sign in again" : "Sign in") : null,
+    blocked: entry.id === "oauth-business" && !enterpriseHere
+      ? `Sign in on ${where} itself: Antigravity opens the browser there.`
+      : null,
+    disabled: !state || action.busy === "start",
+    ...(entry.id === "agent-platform"
+      ? {
+          open: platformOpen,
+          onPick: () => setPlatformOpen((open) => !open),
+          body: (
+            <AgentPlatformFields
+              inputs={platform}
+              where={where}
+              busy={action.busy === "start"}
+              onChange={(patch) => setPlatform((inputs) => ({ ...inputs, ...patch }))}
+              onConnect={() => openSheetAndStart("agent-platform")}
+            />
+          ),
+        }
+      : { onPick: () => openSheetAndStart(entry.id) }),
+  }));
   // A sign-in the account copied here can land before DAEX's Antigravity
   // does: say it is still being set up, not only "Signed in".
   // Only while a download is on its way: a failed or turned-off download is
@@ -237,8 +311,13 @@ function MachineSignIn({ ctx }: { ctx: ProvidersViewContext }) {
   const antigravityConnection = ctx.status?.providerConnections?.antigravity;
   const agentMissing = antigravityConnection?.runtimeDetected === false
     && antigravityConnection.runtimeDownloadPending === true;
-  const signedInLine = state?.signedIn && state.recordedMethod
-    ? `Signed in on ${where} with ${METHOD_LABEL[state.recordedMethod]}.${agentMissing ? ` Setting up Antigravity on ${where}.` : ""}`
+  const stillOffered = available.some((entry) => entry.id === current);
+  const signedInLine = current && (agentMissing || !stillOffered)
+    ? [
+        `Signed in with ${METHOD_LABEL[current]} on ${where}.`,
+        stillOffered ? null : "This version of Antigravity no longer offers it as its own sign-in. Your saved account is unchanged.",
+        agentMissing ? `Setting up Antigravity on ${where}.` : null,
+      ].filter(Boolean).join(" ")
     : null;
   const sheetState = !sheet
     ? null
@@ -247,83 +326,42 @@ function MachineSignIn({ ctx }: { ctx: ProvidersViewContext }) {
       : state;
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 10, maxWidth: 460 }}>
-      {signedInLine && !busy ? (
-        <div style={{ fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textSecondary }}>{signedInLine}</div>
-      ) : null}
+    <div className="ade-sis" style={{ gap: 10 }}>
+      {signedInLine && !busy ? <p className="ade-sif-hint">{signedInLine}</p> : null}
 
       {!state && pollError ? (
-        <button type="button" onClick={() => setReadAttempt((attempt) => attempt + 1)}
-          style={{ ...outlineButton({ height: 30, padding: "0 12px" }), alignSelf: "flex-start" }}>
-          Retry sign-in check
-        </button>
+        <Banner
+          layout="inline"
+          model={{
+            id: "antigravity-sign-in-check",
+            // A warning: an error banner has a ×, and this is all there is until the check works.
+            tone: "warning",
+            title: `Couldn't check the Antigravity sign-in on ${where}.`,
+            detail: pollError,
+            actions: [{ label: "Try again", onClick: () => setReadAttempt((attempt) => attempt + 1), variant: "secondary" }],
+          }}
+        />
       ) : !busy ? (
         <>
-          <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textMuted }}>
-            Sign-in method
-            <select
-              value={selected?.id ?? ""}
-              disabled={!state}
-              onChange={(event) => setMethod(event.target.value as AntigravityAuthMethod)}
-              style={{ ...textInput, fontFamily: SANS_FONT }}
-            >
-              {!selected && <option disabled value="">Choose a sign-in method</option>}
-              {available.map((entry) => (
-                <option key={entry.id} value={entry.id} disabled={entry.id === "oauth-business" && enterpriseElsewhere && entry.id !== selected?.id}>
-                  {entry.id === "oauth-business" && enterpriseElsewhere ? `${entry.label} (sign in on ${where} itself)` : entry.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <div style={{ fontSize: 11, fontFamily: SANS_FONT, color: blocked ? COLORS.warning : COLORS.textMuted, lineHeight: 1.5 }}>{methodHint}</div>
-          {method === "agent-platform" ? (
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              <input aria-label="Google Cloud project" placeholder="Project (optional with an API key)" value={project} onChange={(event) => setProject(event.target.value)} style={textInput} />
-              <input aria-label="Google Cloud location" placeholder="Location, e.g. global or us-central1" value={location} onChange={(event) => setLocation(event.target.value)} style={textInput} />
-              <input aria-label="Agent Platform API key" type="password" placeholder={`API key (optional; saved in ${BRAND.NAME}'s key store there)`} value={apiKey} onChange={(event) => setApiKey(event.target.value)} style={textInput} />
-            </div>
-          ) : null}
-          <button
-            type="button"
-            disabled={!selected || blocked || action.busy === "start"}
-            title={blocked ? `Sign in to Gemini Enterprise on ${where} itself.` : undefined}
-            onClick={openSheetAndStart}
-            style={{ ...outlineButton({ height: 30, padding: "0 14px", fontSize: 12 }), alignSelf: "flex-start" }}
-          >
-            <SignIn size={13} />{" "}
-            {method === "oauth-personal" || method === "oauth-business"
-              ? state?.signedIn ? "Sign in again" : "Sign in"
-              : "Connect"}
-          </button>
-          <div style={{ fontSize: 10, fontFamily: SANS_FONT, color: COLORS.textMuted, lineHeight: 1.5 }}>
-            Runs {BRAND.NAME}'s copy of Antigravity on {where} (downloading it first if needed). The login is the
-            agent's own, shared with other apps that use it there.
-          </div>
+          <SignInMethodRows label="Ways to sign in to Antigravity" rows={rows} />
+          <p className="ade-sif-hint">
+            {`${BRAND.NAME} runs its own copy of Antigravity on ${where}, and gets it first if it is not there. Other apps that use Antigravity on ${where} share this sign-in.`}
+          </p>
         </>
       ) : null}
 
       {busy && state && !sheet ? (
         // A sign-in already running (started from a chat, or before the page opened).
-        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          <div style={{ fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textSecondary, lineHeight: 1.5 }}>
-            A sign-in to Antigravity is running on {where}.
-          </div>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-            <button
-              type="button"
-              onClick={() => setSheet({ fresh: false })}
-              style={outlineButton({ height: 28, padding: "0 12px", fontSize: 12 })}
-            >
-              <SignIn size={13} /> Show the sign-in
-            </button>
-            <button
-              type="button"
-              onClick={() => void cancel()}
-              style={outlineButton({ height: 28, padding: "0 12px", fontSize: 12 })}
-            >
-              <X size={13} /> Cancel
-            </button>
-          </div>
+        <div className="ade-ways-list ade-ways-static" role="status">
+          <span className="ade-ways-well" aria-hidden><CircleNotch size={16} weight="bold" className="animate-spin motion-reduce:animate-none" /></span>
+          <span className="ade-ways-text">
+            <span className="ade-ways-name">A sign-in is running</span>
+            <span className="ade-ways-line">{`It started on ${where}.`}</span>
+          </span>
+          <span className="ade-ways-acts">
+            <button type="button" className="ade-sis-button" onClick={() => void cancel()}>Cancel</button>
+            <button type="button" className="ade-sis-button" data-primary="true" onClick={() => setSheet({ fresh: false })}>Show it</button>
+          </span>
         </div>
       ) : null}
 
@@ -337,7 +375,7 @@ function MachineSignIn({ ctx }: { ctx: ProvidersViewContext }) {
           }}
         />
       ) : null}
-      {(action.error || pollError) && !sheet ? <Banner layout="inline" model={{ id: "antigravity-sign-in-error", tone: "error", title: action.error ?? pollError! }} /> : null}
+      {(action.error || (pollError && state)) && !sheet ? <Banner layout="inline" model={{ id: "antigravity-sign-in-error", tone: "error", title: action.error ?? pollError! }} /> : null}
 
       {sheet ? (
         <AntigravitySignInSheetView
@@ -347,7 +385,7 @@ function MachineSignIn({ ctx }: { ctx: ProvidersViewContext }) {
           submitting={action.busy === "complete"}
           onSubmitAddress={(address) => void complete(address)}
           onClose={closeSheet}
-          onTryAgain={openSheetAndStart}
+          onTryAgain={() => openSheetAndStart(picked ?? state?.method ?? "oauth-personal")}
           error={action.error ?? pollError}
         />
       ) : null}

@@ -279,7 +279,7 @@ function JiraLoadState({
   let showSettingsAction = false;
   if (parsed?.reason === "not-connected") {
     title = "Connect Jira to open this issue";
-    detail = `${jiraRef.siteUrl} is not connected on this machine.`;
+    detail = `${jiraRef.siteUrl} is not connected.`;
     showSettingsAction = true;
   } else if (parsed?.reason === "unauthenticated") {
     title = "Jira rejected the saved API token";

@@ -1096,10 +1096,11 @@ runtime runs. Each action has a `SyncRemoteCommandPolicy` (`viewerAllowed`,
 `queueable`) and a scope; clients read the runtime's descriptors and gate on
 them.
 
-`viewerAllowed: false` covers anything that hands out or mints a credential
-(`sync.getWebPairingInfo`, `sync.getDesktopPairingInfo`,
-`cto.setLinearToken`, `cto.clearLinearToken`). `projectConfig.get` / `.save`
-stay viewer-allowed but drop `ai.apiKeys` and `providers` on read and keep the
+`viewerAllowed: false` covers anything that hands out, mints or ends a credential
+(`sync.getWebPairingInfo`, `sync.getDesktopPairingInfo`, `cto.setLinearToken`).
+The person's own phone or browser may end a project's Linear connection and
+change its Jira one ([connection writes](remote-commands.md)).
+`projectConfig.get` / `.save` stay viewer-allowed but drop `ai.apiKeys` and `providers` on read and keep the
 on-disk values on write. Full list: [remote-commands.md](remote-commands.md).
 
 A slow command never closes the connection. Each command has a budget (60 s,

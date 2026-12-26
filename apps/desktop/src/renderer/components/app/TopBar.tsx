@@ -40,7 +40,6 @@ import { ProjectCopiesMenu } from "../projects/ProjectCopiesMenu";
 import type { RemoveProjectResult } from "../projects/RemoveProjectDialog";
 import { REQUEST_REMOVE_PROJECT_EVENT, notifyProjectCopiesChanged, type RemoveProjectRequest } from "../projects/removeProjectRequest";
 import { remainingCopyOrigins, repoCopyMayRemain, repoKeyForUrl } from "../projects/projectCopies";
-import { basenameCrossPlatform } from "../../../shared/pathDisplay";
 import { subscribeCopyJobReady } from "../projects/projectCopyJobs";
 import { useProjectCopiesMenu } from "../projects/useProjectCopiesMenu";
 import { clearGithubReturnForm, readGithubReturnForm, type PublishFormDraft } from "../../lib/githubReturnForm";
@@ -58,7 +57,7 @@ import {
   setProjectIconCache,
   subscribeProjectIcon,
 } from "../../lib/projectIconCache";
-import { useProjectRecords } from "../../lib/useProjectRecords";
+import { unnamedProjectName, useProjectRecords } from "../../lib/useProjectRecords";
 import {
   PROJECT_RECORD_ICON_KEY,
   PROJECT_RECORD_NAME_KEY,
@@ -74,8 +73,9 @@ import {
   useAdeCloudTabFollowsCopy,
   useAdeCloudTabsTakeTheirOrigin,
 } from "../../state/adeCloudTabs";
+import { isDaexHostedRemote } from "../../../shared/codeHost";
 import { isHostedRepositoryOrigin, normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
-import { useActiveRepositoryReader, useActiveRepositoryTab } from "../../state/repositoryScope";
+import { useActiveRepositoryReader, useActiveRepositoryTab, useOwnCopyPin } from "../../state/repositoryScope";
 import { readThisComputerCatalog, withCatalogFolders } from "../../state/thisComputerCatalog";
 import { useAccountProjectList } from "../../state/useRepositoryCopies";
 import { WorkToolPickerBackdrop } from "../terminals/WorkToolPickerBackdrop";
@@ -864,7 +864,7 @@ export function TopBar({
   const [publishTrigger, setPublishTrigger] = useState<"dialog" | "topbar">("dialog");
   // Held from the open: a publish changes what the tab says about its project.
   const [publishHosted, setPublishHosted] = useState<HostedPublishTarget | null>(null);
-  const openPublishRef = useRef<(trigger: "dialog" | "topbar", projectId?: string | null) => void>(() => undefined);
+  const openPublishRef = useRef<(trigger: "dialog" | "topbar", hosted?: HostedPublishTarget | null) => void>(() => undefined);
   // An explicit user action asked for Publish to GitHub.
   const publishAsks = usePublishAsks();
   // Only a new ask opens it: a header that mounts again must not replay an old one.
@@ -920,12 +920,12 @@ export function TopBar({
   const remoteBinding =
     projectBinding?.kind === "remote" ? projectBinding : null;
   const chromePanelOccludesNativeBrowser = !webMode && connectionsOpen;
-  const workspaceProjectOpen =
+  const projectTabOpen =
     projectHydrated === true &&
     showWelcome !== true &&
     isNewTabOpen !== true &&
-    Boolean(project?.rootPath) &&
-    !remoteBinding;
+    Boolean(project?.rootPath);
+  const workspaceProjectOpen = projectTabOpen && !remoteBinding;
   useAppResourcePressureSampling(!webMode && workspaceProjectOpen);
   // The sidebar toggle only shows while a project surface is on screen: not on
   // the welcome page, a new tab, Chats, or the account page.
@@ -940,7 +940,12 @@ export function TopBar({
   const keybindings = useAppStore((s) => s.keybindings);
   const sidebarToggleShortcut = projectSidebarShortcutLabel(keybindings, PROJECT_SIDEBAR_TOGGLE_KEYBINDING);
 
-  const projectRootForRemote = workspaceProjectOpen
+  // Publish runs on a computer with a copy, this one or another that is
+  // online. With none online, and always on the web, the account publishes a
+  // project DAEX hosts (`activeHostedTarget`).
+  const ownCopyPin = useOwnCopyPin(!webMode);
+  const publishCopyOpen = workspaceProjectOpen || (projectTabOpen && ownCopyPin != null);
+  const projectRootForRemote = publishCopyOpen
     ? (project?.rootPath ?? null)
     : null;
   const {
@@ -955,18 +960,14 @@ export function TopBar({
     const segments = root.split(/[\\/]/).filter(Boolean);
     return segments[segments.length - 1] ?? "";
   }, [project?.rootPath]);
-  // On the web a project is never a folder of this computer. The account
-  // publishes the one DAEX hosts, with every computer off.
   const publishProjectList = useAccountProjectList();
   const activeRepositoryTab = useActiveRepositoryTab();
   const activeHostedTarget = useMemo(
-    () => (webMode && remoteBinding ? hostedPublishTargetFor(activeRepositoryTab?.id, publishProjectList.projects) : null),
-    [activeRepositoryTab?.id, publishProjectList, remoteBinding, webMode],
+    () => (remoteBinding && !ownCopyPin ? hostedPublishTargetFor(activeRepositoryTab?.id, publishProjectList.projects) : null),
+    [activeRepositoryTab?.id, ownCopyPin, publishProjectList, remoteBinding],
   );
-  openPublishRef.current = (trigger, projectId) => {
-    setPublishHosted(projectId && webMode
-      ? hostedPublishTargetFor(projectId, publishProjectList.projects)
-      : activeHostedTarget);
+  openPublishRef.current = (trigger, hosted = activeHostedTarget) => {
+    setPublishHosted(hosted);
     setPublishTrigger(trigger);
     setPublishOpen(true);
   };
@@ -988,9 +989,10 @@ export function TopBar({
     }
     if (!kept) return;
     clearGithubReturnForm();
-    if (!hostedPublishTargetFor(kept.form.accountProjectId, publishProjectList.projects)) return;
+    const hosted = hostedPublishTargetFor(kept.form.accountProjectId, publishProjectList.projects);
+    if (!hosted) return;
     setPublishRestoredForm(kept.form);
-    openPublishRef.current("dialog", kept.form.accountProjectId);
+    openPublishRef.current("dialog", hosted);
   }, [accountUserId, projectHydrated, publishProjectList, webMode]);
   // Show the Publish pill for both local-only projects (no origin) and
   // DAEX-hosted private sync projects (origin on git.ade-app.dev).
@@ -998,7 +1000,7 @@ export function TopBar({
   // project that is not on the screen.
   const showPublishPill =
     projectSurfaceVisible && (activeHostedTarget != null || (
-      workspaceProjectOpen &&
+      publishCopyOpen &&
       hasGitHubRemote === false &&
       (hasOrigin === false || isDaexHosted)
     ));
@@ -1455,7 +1457,7 @@ export function TopBar({
       if (shared) return shared;
       if (scope && recordNames.cleared.has(scope)) {
         const machine = group.machines.find((entry) => entry.isLocal) ?? group.machines[0];
-        return machine?.rootPath ? basenameCrossPlatform(machine.rootPath) || null : null;
+        return unnamedProjectName(machine?.rootPath, machine?.binding);
       }
       const local = group.machines.find((machine) => machine.isLocal && recordNames.byRoot.has(machine.rootPath));
       return local ? recordNames.byRoot.get(local.rootPath) ?? null : null;
@@ -2458,13 +2460,13 @@ export function TopBar({
     copiesMenuView,
     copiesMenuRows,
     copiesMenuComputers,
+    copiesMenuHosted,
   } = useProjectCopiesMenu({
     tabGroups,
     remoteSnapshot,
     webMode,
     recordNameFor,
-    workspaceProjectOpen,
-    projectRootPath: project?.rootPath ?? null,
+    publishCopyKey: publishCopyOpen ? remoteBinding?.key ?? project?.rootPath ?? null : null,
     hasOrigin,
     recentProjects,
     handleClonedLocally,
@@ -3786,14 +3788,14 @@ export function TopBar({
         rows={copiesMenuRows}
         computers={copiesMenuComputers}
         onlyOneMachine={copiesMenuView?.onlyOneMachine ?? null}
-        // The clone call takes only GitHub repositories, on every machine.
-        canAddCopies={!webMode && Boolean(copiesMenuView?.repoKey?.startsWith("github.com/"))}
+        // The clone call takes GitHub and DAEX-hosted repositories, on every machine.
+        canAddCopies={!webMode && Boolean(copiesMenuView?.repoKey?.startsWith("github.com/") || isDaexHostedRemote(copiesMenuView?.repoKey))}
         onAddCopy={(machine) => {
           if (!copiesMenuView?.repoKey) return;
           startCopyForRepo(copiesMenuView.repoKey, copiesMenuView.projectName, machine);
         }}
-        onPublish={copiesMenuView?.canPublish && !isProjectBusy
-          ? () => openPublishRef.current("topbar", copiesMenu?.groupId)
+        onPublish={(copiesMenuView?.canPublish || copiesMenuHosted) && !isProjectBusy
+          ? () => openPublishRef.current("topbar", copiesMenuHosted)
           : null}
         onRemove={!webMode && copiesMenuModel && !isProjectBusy
           ? () => openRemoveDialog(copiesMenuModel.group.id)

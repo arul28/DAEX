@@ -60,6 +60,7 @@ import {
   AcpConnectionClosedError,
   AcpRequestTimeoutError,
   AcpRpcError,
+  acpAgentErrorText,
   type AcpConnection,
 } from "./acpConnection";
 import {
@@ -209,7 +210,8 @@ export type AcpTurnOutcome = {
   usage: AcpUsageSample | null;
   /**
    * Set when the agent answered the turn as finished but it failed upstream
-   * (`dialect.turnOutcome`). Never set on an interrupted turn.
+   * (`dialect.turnOutcome`), or it rejected the prompt because the turn failed
+   * (`dialect.promptErrorFailure`). Never set on an interrupted turn.
    */
   failure?: AcpTurnFailure | null;
   /** Events derived from the prompt result. Publish them after the stream. */
@@ -1204,6 +1206,8 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
         // so its notice waits for the first turn to have a live event path.
         publishSupervision(supervision.drainQueued(turnId));
         let response: AcpPromptResponse | null = null;
+        /** The failed turn a rejected prompt describes (`dialect.promptErrorFailure`). */
+        let promptFailure: AcpTurnFailure | null = null;
         let interrupted = false;
         // A Stop while the dialect prepares its outcome check is kept, and
         // the prompt is then never sent.
@@ -1236,7 +1240,20 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
                 await sendSessionCancel().catch(() => undefined);
                 await midTurn.drainSteers();
               }
-              throw primaryError;
+              // The hook is asked for first: without one, nothing else is read.
+              if (
+                dialect.promptErrorFailure
+                && primaryError instanceof AcpRpcError
+                && !cancelRequested
+                && isInterrupted?.() !== true
+              ) {
+                promptFailure = dialect.promptErrorFailure({
+                  code: primaryError.code,
+                  message: acpAgentErrorText(primaryError),
+                  data: primaryError.data,
+                });
+              }
+              if (!promptFailure) throw primaryError;
             }
             turnPhase = "answered";
             // The verdict, taken once, the moment the agent answered. Client-side
@@ -1256,9 +1273,9 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
           publishSupervision(supervision.endTurn(turnId));
         }
 
-        let failure = outcomeCheck && !interrupted
+        let failure = promptFailure ?? (outcomeCheck && !interrupted
           ? await outcomeCheck(response).catch(() => null)
-          : null;
+          : null);
         // One resume on the same native session. Antigravity reports a
         // transient edge 404 after the model answered; the agent's own
         // `continue` prompt gets the turn back without the user retyping.
@@ -1434,7 +1451,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
         leased.release();
         return;
       }
-      // No `session/close` was advertised by this agent. A shared process must
+      // DAEX sends this agent no `session/close`. A shared process must
       // stay alive for its other sessions; only a private process is safe to
       // evict here, after the agent's own close when it has one.
       const isPrivateProcess = dialect.oneProcessPerSession || args.privateProcess === true;

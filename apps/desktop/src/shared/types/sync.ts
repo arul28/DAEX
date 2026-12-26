@@ -3430,6 +3430,12 @@ export type CtoStartLinearMobileOAuthResult = {
   expiresAt: string;
 };
 
+/** Answers `CtoStartLinearMobileOAuthResult`, and `cto.completeLinearMobileOAuth` finishes it. */
+export type CtoStartLinearWebOAuthArgs = {
+  /** The DAEX Web origin the person is on. Only a known one is taken (`shared/linearWebSignIn.ts`). */
+  returnOrigin: string;
+};
+
 export type CtoCompleteLinearMobileOAuthArgs = {
   sessionId: string;
   code: string;
@@ -3790,6 +3796,7 @@ export type SyncRemoteCommandAction =
   | "cto.setHomeMachine"
   | "cto.getLinearConnectionStatus"
   | "cto.startLinearMobileOAuth"
+  | "cto.startLinearWebOAuth"
   | "cto.completeLinearMobileOAuth"
   | "cto.setLinearToken"
   | "cto.clearLinearToken"

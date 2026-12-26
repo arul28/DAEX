@@ -66,10 +66,12 @@ import { AdeExpectedError } from "../../../shared/expectedError";
 import type { PendingInputRequest } from "../../../shared/types/chat";
 import { simulatorModelQuestion } from "../apple/applePlanSimulatorLine";
 import { firstAnswer, type CardRequestChatInput } from "../chat/chatCardRequest";
+import type { ChatSetDeviceSourceArgs } from "../../../shared/types/deviceSources";
 import type { DevicePickHost } from "../chat/agentChatService";
 import type { DevicePickStore, DevicePickTarget } from "./devicePickStore";
 import {
   devicePickClosedMessage,
+  devicePickAutomationMessage,
   devicePickConflictMessage,
   devicePickMovedMessage,
   devicePickNoMessage,
@@ -591,6 +593,20 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     return aimed ? places.map((entry) => ({ ...entry, option: { ...entry.option, recommended: entry === aimed } })) : [...places];
   };
 
+  /** The usable place an agent names in `--recommend`: by its name, by `here`, or by `cloud`. A wrong name is refused with the right ones. */
+  const recommendedPlace = (places: readonly WherePlace[], wanted: string): DevicePlaceId => {
+    const word = wanted.trim().toLowerCase();
+    const usable = places.filter((entry) => !entry.option.unavailable && entry.option.id !== "check-again");
+    const exact = usable.find((entry) => entry.place.toLowerCase() === word);
+    if (exact) return exact.place;
+    const named = usable.filter((entry) => entry.option.label.toLowerCase() === word);
+    if (named.length > 1) throw new AdeExpectedError(`More than one place is called ${named[0]!.option.label}. Use one of these with --recommend: ${named.map((entry) => entry.place).join(", ")}.`, "user");
+    const found = named[0] ?? (word === "cloud" ? usable.find((entry) => entry.place.startsWith("cloud-")) : undefined);
+    if (found) return found.place;
+    const names = usable.map((entry) => entry.option.label).join(", ");
+    throw new AdeExpectedError(`--recommend takes a place this work can run now${names ? `: ${names}` : ", and there is none"}.`, "user");
+  };
+
   const lineOf = (chatSessionId: string, kind: DevicePickKind): AdeCardPayload | null => {
     const key = keyOf(chatSessionId, kind);
     if (!lines.has(key)) remember(lines, key, chats.lastLine(chatSessionId, kind));
@@ -757,7 +773,7 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
   };
 
   /** `daex devices ask`: the saved pick, or a card. `change` asks for another place, once until the person writes. */
-  const askNow = async ({ sessionId, kind, change, why }: DevicePickAskArgs): Promise<DevicePickAskResult> => {
+  const askNow = async ({ sessionId, kind, change, why, recommend }: DevicePickAskArgs): Promise<DevicePickAskResult> => {
     const target = targetOf(sessionId, kind);
     const root = store.rootOf(sessionId);
     const key = keyOf(root, kind);
@@ -769,10 +785,12 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     if (before && !change) return answer(before, devicePickSavedMessage(before, kind, chats.canTell(sessionId)));
     if (before && !why?.trim()) throw new AdeExpectedError(`Say why ${before.label} can't do it: --why "<reason>".`, "user");
     if (before && settled.has(key)) return answer(before, devicePickSettledMessage(before, kind));
+    const places = await deps.places(target, { fresh: true });
+    const suggested = recommend ? recommendedPlace(places, recommend) : null;
     const outcome = await ask({
       ...target,
-      places: await deps.places(target, { fresh: true }),
-      reread: () => deps.places(target, { fresh: true }),
+      places: highlighted(places, suggested),
+      reread: async () => highlighted(await deps.places(target, { fresh: true }), suggested),
       reason: why ?? null,
       notice: before ? `${before.label} is your pick now.` : null,
     });
@@ -780,12 +798,36 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     return outcome.state === "picked" ? answer(outcome.pick, devicePickPickedMessage(outcome.pick, kind, null, chats.canTell(sessionId))) : outcome;
   };
 
+  /** The place a tool's choice of computer stands for. A machine with no key is no place: `setDeviceSource` refuses it. */
+  const placeOfSource = (kind: "ios" | "android", source: ChatSetDeviceSourceArgs["source"]): DevicePlaceId | null => {
+    if (source.kind === "here") return DEVICE_PLACE_HERE;
+    if (source.kind === "machine") return normalizeDevicePlace(machinePlace(source.machineKey ?? ""), store.selfKey());
+    if (source.os === "mac") return DEVICE_PLACE_CLOUD_MAC;
+    return kind === "ios" ? DEVICE_PLACE_CLOUD_IPHONE : DEVICE_PLACE_CLOUD_LINUX;
+  };
+
+  /**
+   * A No comes before the pick, as in `authorize`. An automation has nobody to
+   * say No, and one command of it may name any place, but a choice it saves
+   * would sit under the pick (`sourcesUnderPicks`), so that is refused too.
+   */
+  const refuseAgainstPick: DevicePickHost["refuseAgainstPick"] = async ({ sessionId, kind, source }) => {
+    if ((kind !== "ios" && kind !== "android") || !source) return;
+    const place = placeOfSource(kind, source);
+    if (!place) return;
+    const automation = await chats.isAutomationRun(sessionId).catch(() => false);
+    const held = automation ? null : heldAnswer(store.rootOf(sessionId), kind);
+    if (held) throw refusal(heldOutcome(kind, held.state));
+    const pick = store.resolve(targetOf(sessionId, kind));
+    // Expo Go on the person's phone is a preview; the work behind it stays where it is.
+    if (!pick || pick.place === DEVICE_PLACE_EXPO_GO || sameDevicePlace(pick.place, place)) return;
+    deps.track?.("blocked", kind);
+    throw new DevicePickRefusal(automation ? devicePickAutomationMessage(pick, kind) : devicePickConflictMessage(pick, kind, chats.canTell(sessionId)), "device_pick_elsewhere");
+  };
+
   const personChose: DevicePickHost["personChose"] = ({ sessionId, kind, source }) => {
     if (kind !== "ios" && kind !== "android") return;
-    const place = source.kind === "here" ? DEVICE_PLACE_HERE
-      : source.kind === "machine" ? normalizeDevicePlace(machinePlace(source.machineKey), store.selfKey())
-        : source.os === "mac" ? DEVICE_PLACE_CLOUD_MAC
-          : kind === "ios" ? DEVICE_PLACE_CLOUD_IPHONE : DEVICE_PLACE_CLOUD_LINUX;
+    const place = placeOfSource(kind, source);
     if (!place) return;
     const target = targetOf(sessionId, kind);
     const root = store.rootOf(sessionId);
@@ -949,6 +991,7 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     set,
     askNow,
     personChose,
+    refuseAgainstPick,
   };
 
   return { ask, authorize, askInstead, noteUse, host, priceHolds, resolve: store.resolve, isAutomationRun: chats.isAutomationRun };

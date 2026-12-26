@@ -13,6 +13,11 @@ export function openLaneInLanesTabPath(laneId: string, sessionId?: string | null
   return `/lanes?${params.toString()}`;
 }
 
+/** The Lanes tab with this lane picked and the other lanes still listed. `machineId` when the lane is not on the tab's own machine. */
+export function laneTabPath(laneId: string, machineId?: string | null): string {
+  return `/lanes?${new URLSearchParams({ laneId, ...(machineId ? { machineId } : {}) }).toString()}`;
+}
+
 /** `openLaneInLanesTabPath` plus the lane's machine, which the Lanes tab resolves. */
 export function openLaneOnMachinePath(
   laneId: string,

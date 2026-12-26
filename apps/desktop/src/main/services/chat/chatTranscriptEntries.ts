@@ -9,7 +9,7 @@ import {
   type ChatEventsResult,
   type ChatLifecycleEvent,
 } from "../../../shared/types/chat";
-import { isParentVisibleTranscriptEnvelope, canonicalSteerRows } from "../../../shared/chatTranscript";
+import { isParentVisibleTranscriptEnvelope, canonicalSteerRows, retractedMessageIds } from "../../../shared/chatTranscript";
 import { canCoalesceBufferedAssistantText, type BufferedAssistantText } from "./chatTextBatching";
 import { redactOutgoingChatText } from "../../utils/redaction";
 import { cutTextAtCodePoint } from "../../../shared/codePointText";
@@ -219,9 +219,11 @@ export function transcriptEntriesFromEnvelopes(
     return `${existing.trimEnd()}\n\n${incoming.trimStart()}`;
   };
 
+  const retracted = retractedMessageIds(envelopes);
   for (let index = 0; index < envelopes.length; index += 1) {
     const entry = envelopes[index]!;
     if (entry.sessionId !== sessionId || !isParentVisibleTranscriptEnvelope(entry)) continue;
+    if (entry.event.type === "text" && retracted.has(entry.event.messageId?.trim() ?? "")) continue;
     if (entry.event.type === "user_message") {
       const steerRow = steerRows.get(index);
       // Another row of this steer carries it. Skipped BEFORE the stream state

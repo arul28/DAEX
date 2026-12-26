@@ -147,7 +147,7 @@ export type McpPlainTextSecretFinding = {
 
 const ENV_REFERENCE = /\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-[^}]*)?\}/;
 const SECRET_WORD = /(?:^|[-_.])(?:api[-_]?key|key|token|secret|password|passwd|pwd|auth|authorization|bearer|signature|sig|credential|credentials)$/i;
-const KNOWN_TOKEN_PREFIX = /^(?:sk-|sk_|pk_|rk_|ghp_|gho_|ghu_|ghs_|github_pat_|glpat-|xox[abprs]-|eyJ|AKIA|AIza|ya29\.|lin_api_|phc_|phx_)[A-Za-z0-9_\-.]{8,}/;
+const KNOWN_TOKEN_PREFIX = /^(?:sk-|sk_|pk_|rk_|ghp_|gho_|ghu_|ghs_|github_pat_|glpat-|xox[abprs]-|eyJ|AKIA|AIza|ya29\.|lin_api_|phc_|phx_)[A-Za-z0-9_\-.]{8,}|^(?:crsr|grok)_[A-Za-z0-9]{24,}/;
 
 /** A long run of letters and digits with no word shape: what a generated token looks like. */
 function looksLikeToken(text: string): boolean {

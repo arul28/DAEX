@@ -42,6 +42,10 @@ const EVERYTHING = [
 
 /** The top-level paths this script understands; another one runs everything. */
 const KNOWN = /^(apps|packages|scripts|docs|changelog|infra|\.github|\.agents|\.claude|\.daex|\.ade)\/|^[^/]+\.mdx?$/;
+// The public docs live at the repository root. Keep unknown code, even in
+// one of these directories, on the full plan.
+const DOC_PAGE = /^(agents|automate|basics|build|cloud|devices|guides|help|sdk|settings|start|tools)\/.+\.mdx$/;
+const DOC_ASSET = /^(?:(?:assets|logo|media)\/.+\.(?:gif|jpg|md|png|svg|webp)|docs(?:-areas)?\.json|favicon\.png|droid\.svg|style\.css|\.mintignore)$/;
 
 const under = (...dirs) => (file) => dirs.some((dir) => file.startsWith(dir));
 const shipped = (...dirs) => (file) => under(...dirs)(file) && !TEST.test(file);
@@ -64,19 +68,17 @@ export const JOBS = {
     checks: under("apps/account-directory/", "apps/password-key-service/", "apps/push-relay/", "apps/tunnel-relay/", "apps/webhook-relay/", "apps/worker-common/"),
   },
   packages: { types: true, checks: under("packages/", "apps/web/", "scripts/posthog/", "scripts/check-package-licenses.mjs") },
-  build: { checks: shipped("apps/desktop/", "apps/ade-cli/", "apps/web/", "scripts/check-brain-start.mjs") },
+  build: { checks: shipped("apps/desktop/", "apps/ade-cli/", "scripts/check-brain-start.mjs") },
   "build-webclient": { checks: shipped("apps/desktop/") },
   // The label asks for every target, whatever the pull request changes.
-  "runtime-binaries-gate": {
+  "build-runtime-binaries": {
     label: "runtime-binaries",
     checks: shipped("apps/ade-cli/", "apps/desktop/scripts/", "apps/desktop/vendor/", "apps/desktop/resources/native/", "scripts/build/",
       "scripts/release-tools/officialNodeBinary.mjs", "scripts/release-tools/lockedPackage.mjs"),
   },
-  "build-runtime-binaries": { sameAs: "runtime-binaries-gate" },
-  // These two read the diff themselves; this only spares their no-op runs.
+  // Platform selection uses the diff directly. Skip both jobs for unrelated changes.
   "linux-desktop-driver": { direct: true, checks: under("apps/desktop/native/", "apps/desktop/scripts/") },
-  "native-helpers-gate": { direct: true, checks: under("apps/desktop/native/", "apps/desktop/scripts/") },
-  "native-helpers": { sameAs: "native-helpers-gate" },
+  "native-helpers": { direct: true, checks: under("apps/desktop/native/", "apps/desktop/scripts/") },
 };
 
 export const SUITES = {
@@ -206,15 +208,15 @@ export function everythingReason(changed) {
   if (changed.length === 0) return "the diff is empty";
   for (const file of changed) {
     if (EVERYTHING.some((rule) => rule.test(file))) return `${file} affects every check`;
-    if (!KNOWN.test(file)) return `${file} is in no known part of the repo`;
+    if (!KNOWN.test(file) && !DOC_PAGE.test(file) && !DOC_ASSET.test(file)) return `${file} is in no known part of the repo`;
   }
   return null;
 }
 
-export function fullPlan() {
+export function fullPlan({ warmCaches = true } = {}) {
   const suites = {};
   for (const [job, suite] of Object.entries(SUITES)) suites[job] = { shards: suite.shards, tests: [] };
-  return { skip: [], suites };
+  return { skip: warmCaches ? [] : ["install"], suites };
 }
 
 /**
@@ -229,8 +231,7 @@ export function plan(changed, { files, read, durationsOf }, labels = []) {
   const reached = { run: graph.reach(changed), types: graph.reach(changed, { types: true }) };
 
   const needed = (job) => {
-    const { sameAs, checks, types, typed, direct, label } = JOBS[job];
-    if (sameAs) return needed(sameAs);
+    const { checks, types, typed, direct, label } = JOBS[job];
     if (labels.includes(label)) return true;
     if (typed && !changed.some((file) => CODE.test(file) || file.endsWith(".json"))) return false;
     return [...(direct ? changed : types ? reached.types : reached.run)].some(checks);
@@ -271,7 +272,7 @@ function main() {
   let changed = null;
   let reason = null;
   if (process.argv[2] === "--files") {
-    changed = fs.readFileSync(0, "utf8").split("\n").filter(Boolean);
+    changed = fs.readFileSync(0, "utf8").split(/\r?\n/).filter(Boolean);
   } else if (process.env.GITHUB_EVENT_NAME === "push") {
     reason = "a push to main runs every check";
   } else {
@@ -280,7 +281,11 @@ function main() {
     else reason = "there is no diff to read";
   }
   reason ??= everythingReason(changed);
-  const result = reason ? fullPlan() : plan(changed, repoAt(root), JSON.parse(process.env.LABELS || "[]"));
+  // Even a lockfile change or unreadable diff only needs to *consume* caches.
+  // Main alone warms them. All validating jobs install on a miss.
+  const result = reason
+    ? fullPlan({ warmCaches: process.env.GITHUB_EVENT_NAME === "push" && process.env.GITHUB_REF === "refs/heads/main" })
+    : plan(changed, repoAt(root), JSON.parse(process.env.LABELS || "[]"));
 
   console.log(reason ? `Running every check: ${reason}.` : `${changed.length} changed files.`);
   console.log(`Skipped jobs: ${result.skip.join(", ") || "none"}`);

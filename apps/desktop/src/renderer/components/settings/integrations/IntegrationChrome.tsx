@@ -12,9 +12,7 @@ import { SolidLogo } from "../providers/ProviderHero";
 import { SettingsToggle } from "../primitives";
 import { SharedSettingsButton } from "../where/SharedSettingsButton";
 import { integrationBrand, integrationThemeVars, type IntegrationHeroBrand, type IntegrationId } from "./integrationBrand";
-import type { IntegrationCredentialStorage } from "../../../../shared/types/integrationCredentialStorage";
 import "./integrationStyles";
-import { BRAND } from "../../../../shared/brand";
 
 /**
  * Colour carries status only: ok, needs attention, broken, nothing to say,
@@ -30,14 +28,6 @@ export type IntegrationFact = {
   tone?: "warn";
   mono?: boolean;
 };
-
-/** The "Saved" fact: whether this credential follows the person to their other machines. */
-export function credentialStorageFact(storage: IntegrationCredentialStorage | null | undefined): IntegrationFact | null {
-  if (!storage) return null;
-  return storage.storage === "account"
-    ? { label: "Saved", value: "All your machines", title: `Your ${BRAND.NAME} account carries this credential to your other machines for this project.` }
-    : { label: "Saved", value: "This computer only", tone: "warn", title: storage.message?.trim() || "This credential stays on this computer." };
-}
 
 export function IntegrationPage({ id, children }: { id: IntegrationId; children: ReactNode }) {
   return (
@@ -88,8 +78,8 @@ export function IntegrationHero({
   status: { tone: IntegrationTone; label: string };
   /** Null while not connected: the bar then says so. */
   account?: IntegrationAccount | null;
-  /** What the bar says with no account, when "not connected yet" would be wrong. */
-  accountNote?: string;
+  /** What the bar says with no account, when "not connected yet" would be wrong. Null for no line at all, also while the status says it checks. */
+  accountNote?: string | null;
   /** The page's main actions, at the right of the bar (Check again, Switch workspace). Never Disconnect: that goes in `IntegrationDangerZone`. */
   actions?: ReactNode;
   facts?: IntegrationFact[];
@@ -118,7 +108,8 @@ export function IntegrationHero({
       <SettingsToggle label={`Show ${topBar.label} in the top bar`} checked={topBar.checked} onChange={topBar.onChange} />
     </div>
   ) : null;
-  const emptyNote = account ? null : accountNote ?? (status.tone === "checking" ? "Checking the connection…" : null);
+  const emptyNote = account ? null
+    : accountNote === undefined && status.tone === "checking" ? "Checking the connection…" : accountNote ?? null;
   const accountBar = account || emptyNote || actions ? (
     <>
       {account ? (
@@ -235,6 +226,7 @@ export function IntegrationDangerZone({
   confirm,
   busy,
   disabled,
+  disabledReason,
   onConfirm,
 }: {
   title: string;
@@ -243,19 +235,21 @@ export function IntegrationDangerZone({
   confirm: { title: string; message: string; confirmLabel?: string };
   busy?: boolean;
   disabled?: boolean;
+  /** Why the action can't be done here. The button stays, dimmed, and this takes the place of `detail`. */
+  disabledReason?: string | null;
   onConfirm: () => void | Promise<void>;
 }) {
   return (
     <section className="ade-ig-danger">
       <div className="ade-ig-danger-text">
         <b>{title}</b>
-        <span>{detail}</span>
+        <span>{disabledReason ?? detail}</span>
       </div>
       <button
         type="button"
         className="ade-modern-btn"
         data-tone="danger"
-        disabled={disabled || busy}
+        disabled={disabled || busy || Boolean(disabledReason)}
         onClick={() => {
           void (async () => {
             const ok = await confirmDialog({
@@ -363,9 +357,19 @@ export function IntegrationCard({
   );
 }
 
-/** A divider with a word in the middle: "or". */
-export function IntegrationOr({ children }: { children: ReactNode }) {
-  return <div className="ade-ig-or"><span>{children}</span></div>;
+/** Ways to do one thing, side by side with "or" between them; one above the other on a narrow page. */
+export function IntegrationChoices({ children }: { children: ReactNode }) {
+  const choices = React.Children.toArray(children);
+  return (
+    <div className="ade-ig-choices">
+      {choices.map((choice, index) => (
+        <React.Fragment key={index}>
+          {index > 0 ? <div className="ade-ig-or"><span>or</span></div> : null}
+          {choice}
+        </React.Fragment>
+      ))}
+    </div>
+  );
 }
 
 /** The page body: two cards of equal width and height, or one across. */

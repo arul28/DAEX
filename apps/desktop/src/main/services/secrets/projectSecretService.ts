@@ -10,9 +10,14 @@ import { resolveAdeLayout } from "../../../shared/adeLayout";
 import type { AccountStoreResult } from "../../../shared/types/accountStore";
 import type { AccountVaultItem } from "../../../shared/types/accountVault";
 import { SECRET_NAME_PATTERN, SECRET_NAME_RULE, SIGN_IN_CONFIG_SECRET_NAMES } from "../../../shared/types/passwords";
+import {
+  projectSecretExistsMessage,
+  projectSecretUnconfirmedMessage,
+} from "../../../shared/types/projectSecrets";
 import type {
   ProjectSecretCopyArgs,
   ProjectSecretCopyResult,
+  ProjectSecretCreateArgs,
   ProjectSecretDeleteArgs,
   ProjectSecretGetArgs,
   ProjectSecretsListResult,
@@ -23,9 +28,10 @@ import type {
 import { readGitConfigOriginUrl, readGitOriginUrl } from "../projects/recentProjectSummary";
 import { BRAND } from "../../../shared/brand";
 import { refreshAccountProjectProofs } from "../../../shared/accountProjectRefresh";
-import { repositoryKeysOnThisComputer } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
+import { accountProjectsOnThisComputer, repositoryKeysOnThisComputer } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
 import type { RepositoryKeys } from "../../../shared/repositoryAliases";
 import { errorMessage } from "../../../shared/runtimeErrors";
+import { createFolderSecrets } from "./folderSecrets";
 
 /**
  * A project's secrets, as its processes and `ade secrets` see them.
@@ -36,7 +42,8 @@ import { errorMessage } from "../../../shared/runtimeErrors";
  * it keeps none of its own.
  *
  * It also moves secrets saved by the old per-project store (and its account
- * vault rows) into Passwords & Secrets, without saying anything.
+ * vault rows) into Passwords & Secrets, and the secrets of a folder with no
+ * remote to its repository when it gets one, without saying anything.
  */
 
 type Logger = {
@@ -65,6 +72,9 @@ export type ProjectSecretServiceOptions = {
   getAccountVault?: () => LegacySecretVault | null | undefined;
   logger?: Logger | null;
 };
+
+/** Passwords & Secrets as this view of it uses it. */
+export type ProjectSecretPasswords = PasswordService;
 
 /** What one move did: secrets saved in the new place, and old ones still waiting. */
 export type LegacySecretMoveResult = { moved: number; waiting: number; done: boolean };
@@ -136,6 +146,8 @@ const LEGACY_ABSENT_RECHECK_MS = 60_000;
 const FRESH_READ_WAIT_MS = 3_000;
 /** Reads within this long of the last account check answer from this computer's copy (a burst of reads asks once). */
 const FRESH_READ_MAX_AGE_MS = 10_000;
+/** How long a create waits to learn whether its name is taken somewhere it can't see yet; past it, nothing is saved. */
+const CREATE_CHECK_WAIT_MS = 8_000;
 
 /** One secret the old store held, from its file or the account's old rows. */
 type LegacyEntry = { name: string; value: string; deviceOnly: boolean; updatedAt: string };
@@ -150,6 +162,18 @@ type LegacyVaultRead = {
   /** When each deleted name was deleted, newest across both keys. */
   deletedAt: Map<string, string>;
 };
+
+/** The answer of `work`, or null when it takes longer than `ms` (it keeps going). */
+async function within<T>(work: Promise<T>, ms: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timedOut = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), ms);
+    timer.unref?.();
+  });
+  return await Promise.race([work, timedOut]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
 
 const noopLogger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} };
 
@@ -215,6 +239,9 @@ export function createProjectSecretService(projectRoot: string, options: Project
   /** Where this project's new names are saved. */
   const accountScope = (): string => scopes().write;
 
+  const folderSecrets = createFolderSecrets({ projectRoot, getPasswordService: options.getPasswordService, passwords, scopes, logger });
+  const { readKeys } = folderSecrets;
+
   /**
    * Where a save of `name` goes: only ever this folder's own key or the
    * repository's current address, never another address (which a different
@@ -233,6 +260,12 @@ export function createProjectSecretService(projectRoot: string, options: Project
     return atOwn && !atWrite ? keys.own : keys.write;
   };
 
+  /** Ask the brain to prove this repository's addresses again when `keys` is not settled; undefined when there is nothing to ask. */
+  const refreshProofs = (account: string | null, keys: ProjectSecretScopes): Promise<void> | undefined =>
+    account && (!keys.aliasesKnown || keys.unproven.length)
+      ? refreshAccountProjectProofs(account)?.catch(() => logger?.warn?.("project_secret.alias_refresh_failed", {}))
+      : undefined;
+
   let lastAccountCheckAt = 0;
   /**
    * The project's secrets after asking the account what changed, so a secret
@@ -243,12 +276,10 @@ export function createProjectSecretService(projectRoot: string, options: Project
     const service = passwords();
     const account = service.accountUserId();
     const initial = keys ? null : scopes();
-    const refresh = account && initial && (!initial.aliasesKnown || initial.unproven.length)
-      ? refreshAccountProjectProofs(account)?.catch(() => logger?.warn?.("project_secret.alias_refresh_failed", {}))
-      : undefined;
+    const refresh = initial ? refreshProofs(account, initial) : undefined;
     // A heartbeat is only a hint to re-read the local account and GitHub
     // facts. Never use its response or an unproved address as a read key.
-    const scope = () => ({ ordered: keys ?? scopes().read });
+    const scope = () => ({ ordered: keys ?? readKeys() });
     // Only the runtime that owns the project syncs: the machine's shared
     // service in another process would write the same Passwords cache.
     const shouldSync = Boolean(options.getPasswordService) && Date.now() - lastAccountCheckAt >= FRESH_READ_MAX_AGE_MS;
@@ -262,17 +293,11 @@ export function createProjectSecretService(projectRoot: string, options: Project
           logger?.warn?.("project_secret.fresh_sync_failed", { error: errorMessage(error) });
         }),
       ]);
+      if (!keys && folderSecrets.hasMark()) await oneAtATime(folderSecrets.move);
       if (account !== service.accountUserId()) return new Map<string, ProjectSecretEntry>();
       return await service.secretsForProject(scope());
     })();
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const timedOut = new Promise<null>((resolve) => {
-      timer = setTimeout(() => resolve(null), FRESH_READ_WAIT_MS);
-      timer.unref?.();
-    });
-    const settled = await Promise.race([read, timedOut]).finally(() => {
-      if (timer) clearTimeout(timer);
-    });
+    const settled = await within(read, FRESH_READ_WAIT_MS);
     if (account !== passwords().accountUserId()) return new Map();
     if (settled) return settled;
     // The read keeps going for the next call; a late failure is only logged.
@@ -280,7 +305,7 @@ export function createProjectSecretService(projectRoot: string, options: Project
     return passwords().secretsSnapshot(scope());
   };
   const fresh = () => freshFor();
-  const snapshot = () => passwords().secretsSnapshot({ ordered: scopes().read });
+  const snapshot = () => passwords().secretsSnapshot({ ordered: readKeys() });
 
   /** Names saved under an address this computer has not proved that `present` lacks, and where. */
   const unconfirmed = (present: ReadonlyMap<string, unknown>): { names: string[]; addresses: string[] } => {
@@ -403,37 +428,54 @@ export function createProjectSecretService(projectRoot: string, options: Project
     return scopes;
   };
 
-  /**
-   * The account's old rows for this repository (and the SSH-alias key older
-   * ADE wrote), deleted ones included. Null while they cannot be read, or
-   * when the account's rows could not be pulled just now: a stale copy could
-   * miss a deletion another computer made.
-   */
-  const readLegacyVault = async (vault: LegacySecretVault, canonical: string | null): Promise<LegacyVaultRead | null> => {
-    if (vault.sync) {
-      const synced = await vault.sync({ maxAgeMs: LEGACY_VAULT_PULL_MAX_AGE_MS });
-      if (!synced.ok || synced.value !== "ready") return null;
-    }
-    const scopes = legacyVaultScopes(canonical);
-    const read: LegacyVaultRead = { live: [], deletedAt: new Map() };
+  /** Whether the account's rows were pulled within `maxAgeMs`: a stale copy could miss what another computer changed. */
+  const pullLegacyVault = async (vault: LegacySecretVault, maxAgeMs: number): Promise<boolean> => {
+    if (!vault.sync) return true;
+    const synced = await vault.sync({ maxAgeMs });
+    return synced.ok && synced.value === "ready";
+  };
+
+  /** The old rows under `scopes`, without values, and when each deleted name was deleted. Null while they cannot be read. */
+  const listLegacyVault = async (
+    vault: LegacySecretVault,
+    scopes: Iterable<string>,
+  ): Promise<{ live: AccountVaultItem[]; deletedAt: Map<string, string> } | null> => {
+    const live: AccountVaultItem[] = [];
+    const deletedAt = new Map<string, string>();
     for (const scope of scopes) {
       const listed = await vault.list(scope);
       if (!listed.ok) return null;
       for (const item of listed.value) {
         if (item.scope !== scope || item.kind !== LEGACY_VAULT_KIND || !SECRET_NAME_PATTERN.test(item.key)) continue;
-        if (item.deleted) {
-          const known = read.deletedAt.get(item.key);
-          if (!known || item.updatedAt > known) read.deletedAt.set(item.key, item.updatedAt);
+        if (!item.deleted) {
+          live.push(item);
           continue;
         }
-        let value = item.value;
-        if (typeof value !== "string") {
-          const fetched = await vault.get(scope, LEGACY_VAULT_KIND, item.key);
-          if (!fetched.ok) return null;
-          value = fetched.value;
-        }
-        if (value) read.live.push({ scope, name: item.key, value, deviceOnly: false, updatedAt: item.updatedAt, revision: item.revision });
+        const known = deletedAt.get(item.key);
+        if (!known || item.updatedAt > known) deletedAt.set(item.key, item.updatedAt);
       }
+    }
+    return { live, deletedAt };
+  };
+
+  /**
+   * The account's old rows for this repository (and the SSH-alias key older
+   * ADE wrote), deleted ones included. Null while they cannot be read, or
+   * when the account's rows could not be pulled just now.
+   */
+  const readLegacyVault = async (vault: LegacySecretVault, canonical: string | null): Promise<LegacyVaultRead | null> => {
+    if (!(await pullLegacyVault(vault, LEGACY_VAULT_PULL_MAX_AGE_MS))) return null;
+    const rows = await listLegacyVault(vault, legacyVaultScopes(canonical));
+    if (!rows) return null;
+    const read: LegacyVaultRead = { live: [], deletedAt: rows.deletedAt };
+    for (const item of rows.live) {
+      let value = item.value;
+      if (typeof value !== "string") {
+        const fetched = await vault.get(item.scope, LEGACY_VAULT_KIND, item.key);
+        if (!fetched.ok) return null;
+        value = fetched.value;
+      }
+      if (value) read.live.push({ scope: item.scope, name: item.key, value, deviceOnly: false, updatedAt: item.updatedAt, revision: item.revision });
     }
     return read;
   };
@@ -462,6 +504,7 @@ export function createProjectSecretService(projectRoot: string, options: Project
    */
   const migrateLegacy = (): Promise<LegacySecretMoveResult> => {
     migrating ??= oneAtATime(async (): Promise<LegacySecretMoveResult> => {
+      await folderSecrets.move();
       // Only the runtime that owns this project moves it: two processes
       // writing the same Passwords cache would lose each other's writes.
       const service = options.getPasswordService?.() ?? null;
@@ -668,6 +711,130 @@ export function createProjectSecretService(projectRoot: string, options: Project
     return note ? { ...result, note } : result;
   };
 
+  const requireOn = (status: { enabled: boolean }): void => {
+    if (!status.enabled) {
+      throw new AdeExpectedError("Passwords & Secrets is off here. The person can turn it on in Settings › Passwords & Secrets.", "user");
+    }
+  };
+
+  /**
+   * What was just saved, from what this computer holds: a read that asks the
+   * account could fail after the save worked.
+   */
+  const savedSummary = (name: string): ProjectSecretSummary => {
+    const saved = snapshot().get(name);
+    if (!saved) throw notFound(name);
+    return toSummary(saved);
+  };
+
+  /**
+   * The addresses that may be this repository's but that this computer can't
+   * confirm, so their secrets are hidden here. An address it knows another
+   * repository holds now is not one. Null when the account's list is unread.
+   */
+  const hiddenAddresses = (keys: ProjectSecretScopes, account: string): string[] | null => {
+    let listed = keys.unproven;
+    if (!keys.aliasesKnown && !listed.length) {
+      const projects = accountProjectsOnThisComputer(account);
+      if (!projects) return null;
+      listed = projects
+        .filter((project) => project.repoId != null && project.mergedInto === null && project.removedAt === null && project.aliases.includes(keys.own))
+        .flatMap((project) => project.aliases.filter((alias) => alias !== keys.own));
+    }
+    return listed.filter((address) => {
+      const theirs = projectSecretScopes(address, account);
+      return !theirs.aliasesKnown || theirs.read.includes(keys.own) || theirs.unproven.includes(keys.own);
+    });
+  };
+
+  /**
+   * Whether a create of `name` may go on, by what `createSecret` can't see:
+   * the account's old rows that have not moved in, and secrets under an
+   * earlier address of the repository. The second answer is the same whatever
+   * the name is (`unconfirmedNote`): it never tells what a hidden address holds.
+   */
+  const createCheck = async (service: PasswordService, account: string, name: string): Promise<"free" | "exists" | "unconfirmed"> => {
+    const vault = options.getAccountVault?.() ?? null;
+    const oldScopes = legacyVaultScopes(repoScopeForRoot(projectRoot));
+    const before = scopes();
+    const refresh = refreshProofs(account, before);
+    const [pulled] = await Promise.all([
+      vault && oldScopes.size ? pullLegacyVault(vault, 0) : true,
+      refresh && within(refresh, FRESH_READ_WAIT_MS),
+    ]);
+    if (!pulled) return "unconfirmed";
+    const keys = refresh ? scopes() : before;
+    if (vault && oldScopes.size) {
+      const own = await listLegacyVault(vault, oldScopes);
+      const proved = await listLegacyVault(vault, keys.read.filter((key) => !oldScopes.has(key)));
+      if (!own || !proved) return "unconfirmed";
+      // A row a newer deletion replaced never moves in (`migrateLegacy`).
+      const deletedAt = own.deletedAt.get(name);
+      if (own.live.some((item) => item.key === name && !(deletedAt && deletedAt > item.updatedAt))) return "exists";
+      if (proved.live.some((item) => item.key === name)) return "exists";
+    }
+    const hidden = hiddenAddresses(keys, account);
+    // No list, and no brain here to read one: this folder's own key only, as every read does.
+    if (hidden ? !hidden.length : !refresh) return "free";
+    // What other computers saved there. A sync that fails refuses the create in `createSecret`.
+    await service.sync();
+    const entries = await service.allSecretEntries();
+    const isHidden = (scope: string | null): boolean =>
+      scope !== null && (hidden ? hidden.includes(scope) : scope.startsWith("repo:") && !keys.read.includes(scope));
+    let holdsSecrets = entries.some((entry) => isHidden(entry.projectScope));
+    if (!holdsSecrets && vault && hidden) {
+      const rows = await listLegacyVault(vault, hidden);
+      if (!rows) return "unconfirmed";
+      holdsSecrets = rows.live.length > 0;
+    }
+    if (!holdsSecrets) return "free";
+    const readable = readKeys();
+    const visible = entries.some((entry) => entry.name === name && (entry.projectScope === null || readable.includes(entry.projectScope)));
+    return visible ? "exists" : "unconfirmed";
+  };
+
+  /**
+   * `set` with `createOnly`: saves a name the project does not have, under any
+   * address, for every project or in the old store (its file or the account's
+   * old rows), and never replaces one. What can't be checked is not saved.
+   */
+  const create = async (args: Partial<ProjectSecretCreateArgs>): Promise<ProjectSecretSummary> => {
+    const name = normalizeSecretName(args.name);
+    const value = typeof args.secretValue === "string" ? args.secretValue : "";
+    if (!value.length) throw new AdeExpectedError(`${name} has no value to save.`, "user");
+    const service = passwords();
+    const status = await service.status();
+    requireOn(status);
+    let legacy: LegacyFileEntry[] | null;
+    try {
+      legacy = usableLegacy();
+    } catch (error) {
+      // The name may be in there, and the move would drop its value for this newer one.
+      logger?.warn?.("project_secret.legacy_unreadable", { error: errorMessage(error) });
+      throw new AdeExpectedError(projectSecretUnconfirmedMessage(name), "environment");
+    }
+    if (legacy?.some((entry) => entry.name === name)) throw new AdeExpectedError(projectSecretExistsMessage(name), "user");
+    const account = service.accountUserId();
+    if (account) {
+      const answer = await within(createCheck(service, account, name), CREATE_CHECK_WAIT_MS).catch((error: unknown) => {
+        logger?.warn?.("project_secret.create_check_failed", { error: errorMessage(error) });
+        return null;
+      });
+      if (answer === "exists") throw new AdeExpectedError(projectSecretExistsMessage(name), "user");
+      if (answer !== "free" || service.accountUserId() !== account) throw new AdeExpectedError(projectSecretUnconfirmedMessage(name), "network");
+    }
+    const keys = scopes();
+    await service.createSecret({
+      name,
+      value,
+      projectScope: keys.write,
+      // `readKeys`: a folder's own secrets count until they moved to its repository.
+      readScopes: [keys.own, ...readKeys()],
+      deviceOnly: args.storage === "device" || (args.storage !== "account" && !status.signedIn),
+    });
+    return savedSummary(name);
+  };
+
   return {
     accountScope,
 
@@ -701,17 +868,16 @@ export function createProjectSecretService(projectRoot: string, options: Project
      * `storage` picks the place; without it, a name this computer already
      * keeps for itself (under any address of the repository) stays there, and
      * anything else goes to the account (or this computer while nobody is
-     * signed in).
+     * signed in). With `createOnly` it never replaces a value (`create`).
      */
     async set(args: ProjectSecretSetArgs): Promise<ProjectSecretSummary> {
+      if (args?.createOnly !== undefined || args?.secretValue !== undefined) return await create(args);
       const name = normalizeSecretName(args?.name);
       const value = typeof args?.value === "string" ? args.value : "";
       if (!value.length) throw new AdeExpectedError(`${name} needs a value.`, "user");
       const service = passwords();
       const status = await service.status();
-      if (!status.enabled) {
-        throw new AdeExpectedError("Passwords & Secrets is off here. The person can turn it on in Settings › Passwords & Secrets.", "user");
-      }
+      requireOn(status);
       const keys = scopes();
       // This computer's own copy wins over the account's, so a name it keeps
       // for itself under an earlier address stays on this computer.
@@ -724,11 +890,7 @@ export function createProjectSecretService(projectRoot: string, options: Project
       // Saved to the account on purpose, this computer's own copies under the
       // repository's other addresses go too: they would keep winning here.
       await service.saveSecret({ name, value, projectScope: target, deviceOnly, aliasScopes: keys.read.filter((key) => key !== target) });
-      // From what this computer holds: the save just put it there, and a read
-      // that asks the account could fail after the save worked.
-      const saved = snapshot().get(name);
-      if (!saved) throw notFound(name);
-      return toSummary(saved);
+      return savedSummary(name);
     },
 
     /**
@@ -743,7 +905,7 @@ export function createProjectSecretService(projectRoot: string, options: Project
       if (confirmName !== name) throw new AdeExpectedError(`Deleting ${name} needs confirmName set to the same name.`, "user");
       const service = passwords();
       const where = scopes();
-      const keys = new Set(where.read);
+      const keys = new Set(readKeys());
       return await oneAtATime(async () => {
         // The old store's copies first (its file and its account rows), or the
         // name would come back from them. A failure here stops the delete before
@@ -792,7 +954,7 @@ export function createProjectSecretService(projectRoot: string, options: Project
       const ownScopes = scopes();
       const sourceScopes = projectSecretScopes(copySourceScope(from), passwords().accountUserId());
       const sourceKeys = sourceScopes.read;
-      const ownKeys = ownScopes.read;
+      const ownKeys = readKeys();
       if (sourceKeys.some((key) => ownKeys.includes(key))) throw new AdeExpectedError("That is this project, so there is nothing to copy.", "user");
       // A list that names nothing is a mistake, never "copy them all": only no list copies all.
       if (Array.isArray(args?.names) && !args.names.length) throw new AdeExpectedError("Name at least one secret to copy, or leave out names to copy them all.", "user");
@@ -801,10 +963,7 @@ export function createProjectSecretService(projectRoot: string, options: Project
         : null;
       const overwrite = args?.overwrite === true;
       const service = passwords();
-      const status = await service.status();
-      if (!status.enabled) {
-        throw new AdeExpectedError("Passwords & Secrets is off here. The person can turn it on in Settings › Passwords & Secrets.", "user");
-      }
+      requireOn(await service.status());
       return await oneAtATime(async () => {
         // The account whose secrets are read is the one every write must go to.
         const accountId = service.accountUserId();

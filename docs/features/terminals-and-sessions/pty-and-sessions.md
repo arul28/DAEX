@@ -157,7 +157,7 @@ module per source in `pty/turnSignals/`, all feeding `turnState.ts`) with phase 
 | Claude Code | `UserPromptSubmit` hook | `Stop` / `StopFailure` (background work while `SubagentStart` agents lack a `SubagentStop`) | `PermissionRequest` hook, `Notification` `permission_prompt` / `elicitation_dialog`, `Elicitation` |
 | Codex 0.167+ | OSC `7501;state=working`, or a launch that carries the prompt | `state=done`, or `idle` after working | `state=blocked` (`kind=permission`) |
 | Copilot 1.0.117 | `userPromptSubmitted` hook | `agentStop` (background work while `subagentStart` agents lack a `subagentStop`) | `permissionRequest` hook. Not yet seen live. |
-| Antigravity 1.5.x | OSC `7501;state=working` (DAEX sets `AGY_CLI_OSC7501=on`, since its PTY does not answer agy's `7501;?` probe) | `state=done`, `error` (failure), or `idle` | `state=blocked` (question or approval, not told apart). The words are the OSC 7501 proposal's, not yet seen live from agy; any other word keeps the heuristic. |
+| Antigravity 1.6.4 | OSC `7501;state=working` (DAEX sets `AGY_CLI_OSC7501=on`, since its PTY does not answer agy's `7501;?` probe) | `state=done`, `error` (failure), or `idle` | `state=blocked` with `kind=question`, `kind=permission` or `kind=auth`. `blocked` and `idle` were seen live, `kind=permission` was not; any other word keeps the heuristic. |
 | OpenCode 2.4 | `session.execution.started` for the TUI's session on DAEX's OpenCode server (`openCodeEventTurnSignal`; the listener is the terminal's server lease, so the lease's release on exit drops it) | `execution.succeeded`, `failed` (failure), `interrupted`; after a stream gap one `session.active()` read settles it | `permission.asked` (approval), `form.created` (question); the reply resumes working. A child session's ask is not counted. |
 | Droid 1.23 | OSC `7501;state=working:app=droid`, sent only after the PTY answers its startup `7501;?` probe within 150 ms (`VENDOR_OSC_TURN_CLIS`); no env switch | `state=done`, `error` (failure), `idle` | `state=blocked` with `kind=permission` or `kind=question` |
 | Pi 1.7 | OSC `7501;state=working` (pi-tui program status; DAEX sets `PI_PROGRAM_STATUS=1`) | `state=done`, `error`, `idle` | `state=blocked`: an extension dialog or login (Pi asks no tool approvals) |
@@ -186,10 +186,10 @@ would write itself. A launch carries those settings as data
 metadata); only a session saved with no resume metadata has them read off its
 saved line. No server value reaches the command line.
 
-Cursor's CLI (cursor-agent 2026.11.22 and 2026.12.04 send no OSC 7501), and any other CLI
+Cursor's CLI (cursor-agent 2026.11.22 to 2026.12.23 send no OSC 7501), and any other CLI
 without a row above, use the heuristic row. Cursor's plugin hooks
 (`beforeSubmitPrompt` / `stop` through `--plugin-dir`) are left out on
-purpose: cursor-agent 2026.11.22 and 2026.12.04 have only command and prompt hooks (no HTTP,
+purpose: cursor-agent 2026.11.22 to 2026.12.23 have only command and prompt hooks (no HTTP,
 no `async`), run a command hook through their shell transport (PowerShell on
 Windows) and wait for it, and `beforeSubmitPrompt` gates the prompt. Measured
 on Windows 11 (2026-11-29): bare PowerShell start 215 ms, DAEX's hook command

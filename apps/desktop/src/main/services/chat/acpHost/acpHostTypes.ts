@@ -31,6 +31,7 @@ import type {
   AcpPromptCapabilities,
   AcpPromptResponse,
   AcpPromptUsage,
+  AcpRpcErrorPayload,
   AcpSessionConfigOption,
   AcpSessionId,
   AcpSessionUpdate,
@@ -98,10 +99,10 @@ export type AcpCancelStyle = "request" | "notification";
 /**
  * How to end a session.
  *
- * `kill_process` means the agent has no `session/close`. Qwen 0.22.3/0.24.0/
- * 0.25.0 is in that group: it does not advertise close and answers -32601.
- * Each such chat owns its own process and the host ends the chat by ending the
- * process.
+ * `kill_process` means DAEX ends the chat by ending its own private process,
+ * because the agent has no `session/close` or DAEX does not use it. Qwen is in
+ * that group: builds before 0.30.8 answer -32601, and later ones have it but
+ * still get one process per session.
  * Kimi advertises and implements close on 0.39.1 and 2.1.1, so it is
  * `close_request`.
  */
@@ -955,6 +956,18 @@ export type AcpDialectBase = {
   }) => Promise<AcpTurnOutcomeCheck | null>;
 
   /**
+   * For an agent that rejects `session/prompt` when the turn it ran failed
+   * (Kimi 2.10): the failure that error describes, or `null` when the error is
+   * something else (a refused prompt, a sign-in), which then fails the turn as
+   * before. `message` is the agent's own text. Never asked about a turn the
+   * person stopped. Only for an agent that keeps the failed prompt in its
+   * session (Kimi 2.10.0 does, checked with a stub model server): DAEX does not
+   * send that prompt's earlier-conversation text again.
+   * Absent: every rejected prompt fails the turn as an error.
+   */
+  readonly promptErrorFailure?: (error: AcpRpcErrorPayload) => AcpTurnFailure | null;
+
+  /**
    * Correct an agent's known protocol quirks in one `session/update` before
    * ADE reads it. Pure, and returns the update unchanged when nothing applies.
    */
@@ -1088,8 +1101,7 @@ export type AcpDialectBase = {
   readonly oneProcessPerSession: boolean;
 
   /**
-   * For an agent with no `session/close` whose process ends with the chat: the
-   * request that closes the session first, so the agent saves it before the
+   * For a `kill_process` agent: the request that closes the session first, so the agent saves it before the
    * kill (Qwen's `qwen/control/session/close`). Bounded; a failure still kills.
    */
   readonly closeBeforeKill?: (args: { sessionId: AcpSessionId }) => { method: string; params: Record<string, unknown> };

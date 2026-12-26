@@ -32,10 +32,12 @@ import {
   Trash,
   UploadSimple,
 } from "@phosphor-icons/react";
+import { accountRepoScopeKey } from "../../../../shared/accountSettingsScope";
 import type { PasswordEnvFile, PasswordItemSummary, PasswordLaneEnvPreview, PasswordsProject, PasswordsStatus, PasswordUseRecord } from "../../../../shared/types/passwords";
 import { useAppStore } from "../../../state/appStore";
 import { showToast } from "../../app/toast/toastStore";
 import { AnchoredMenu } from "../../ui/AnchoredMenu";
+import { originUrlForBinding } from "../../lanes/laneMachines";
 import { confirmDialog } from "../../ui/dialog";
 import { Banner } from "../../ui/notice";
 import { relativeWhen } from "../../../lib/format";
@@ -179,6 +181,10 @@ function PasswordsSectionBody() {
   const location = useLocation();
   const openProjectRoot = useAppStore((state) => state.project?.rootPath ?? null);
   const openProjectBindingKey = useAppStore((state) => state.projectBinding?.key ?? null);
+  // A tab on another computer or DAEX Cloud: its folder is not on this
+  // computer, so its repository says which project it is.
+  const remoteProjectKey = useAppStore((state) => (state.projectBinding?.kind === "remote" ? accountRepoScopeKey(originUrlForBinding(state.projectBinding)) : null));
+  const remoteProjectName = useAppStore((state) => (state.projectBinding?.kind === "remote" ? state.projectBinding.displayName : null));
 
   const [status, setStatus] = useState<PasswordsStatus | null>(null);
   const [items, setItems] = useState<PasswordItemSummary[]>([]);
@@ -214,7 +220,7 @@ function PasswordsSectionBody() {
     void load();
     void window.ade.passwords.projects().then(setProjects).catch((err: unknown) => {
       setProjects([]);
-      showToast({ tone: "error", title: "Couldn't list this computer's projects", message: errorText(err, "Secrets can still be saved for every project.") });
+      showToast({ tone: "error", title: "Couldn't list your projects", message: errorText(err, "Secrets can still be saved for every project.") });
     });
   }, [load]);
 
@@ -272,17 +278,22 @@ function PasswordsSectionBody() {
     [items],
   );
   const rows = useMemo(() => secretRows(secrets), [secrets]);
-  const openProjectScope = projects.find((project) => project.rootPath === openProjectRoot)?.scope ?? null;
-  // Projects to offer: this computer's, then any a saved secret is for.
+  const openProjectScope = remoteProjectKey
+    ? groupScope(remoteProjectKey, projects)
+    : projects.find((project) => project.rootPath && project.rootPath === openProjectRoot)?.scope ?? null;
+  // Projects to offer: this computer's and the account's, the open one, then any a saved secret is for.
   const knownProjects = useMemo(() => {
     const out = [...projects];
+    if (remoteProjectKey && remoteProjectName && !projectForScope(remoteProjectKey, out)) {
+      out.push({ scope: remoteProjectKey, name: remoteProjectName, rootPath: "" });
+    }
     for (const secret of secrets) {
       if (secret.projectScope && !projectForScope(secret.projectScope, out)) {
         out.push({ scope: secret.projectScope, name: scopeLabel(secret.projectScope, []), rootPath: "" });
       }
     }
     return out;
-  }, [projects, secrets]);
+  }, [projects, remoteProjectKey, remoteProjectName, secrets]);
 
   const setEnabledHere = async (next: boolean) => {
     if (!next) {

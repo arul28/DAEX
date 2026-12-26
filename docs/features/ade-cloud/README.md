@@ -655,6 +655,9 @@ is `cloudChatFreeDefaultModelId` in `apps/desktop/src/shared/freeModels.ts`
   the day (`usage`) and not answered `declined` (a yes, or no answer yet); otherwise OpenCode Zen's free model
   (`zenFreeDefaultModelId`: the manifest's `defaults.free`, else Big Pickle;
   the phone has no manifest list and prefers Big Pickle).
+- **Home** (`resolveHomeDefaultModel` in `HomeComposer.tsx`) reads no sign-ins:
+  a new project on DAEX Cloud starts on the DAEX Free Model by this rule, then
+  the last-used model if DAEX Cloud lists it, then OpenCode Zen's free model.
 - **The yes is asked at the first message.** When a person sends the first
   message of a new DAEX Cloud chat on a DAEX Free Model, the account state
   lists them as available and not locked, and `freeModels.consent` is not
@@ -928,7 +931,8 @@ for the current branch tips.
   restored, then deleted once the new computer's own copy is stored. A lane
   moved to the person's own computer deletes it as soon as the branch is there.
 - **Get this lane's work** (`CloudLaneSavedWork.tsx`): download the patch, or on
-  desktop open it as a new `ade-saved/...` branch.
+  desktop open it as a new `ade-saved/...` branch in this computer's own copy of
+  the project, whichever copy the tab shows.
 - **What people are told**: backups are always on, with no switch. The **Saved
   lane work** card in Settings > DAEX Cloud (desktop and web) always shows,
   with or without saved work, and says what is saved, that ignored files are
@@ -1816,9 +1820,9 @@ the only caller of `inference.trygravity.ai`.
 - **Attachments**: all three models read images and PDFs through Gravity
   (checked live on 2026-12-10, 1214 on 2026-12-15). Audio fails on GLM and 1017 in every format (502, or
   ignored). GLM 5.3 Flash reads video (`video_url`), DeepSeek V4.1 Flash does
-  not (502); OpenCode drops every video and audio file part anyway, so both go
-  to the agent as a path (`mediaInput` in `adeFreeModels.ts`,
-  `OPENCODE_DROPS_MEDIA`). OpenCode sends every earlier attachment again with
+  not (502); DAEX passes no video file part to OpenCode, and these models list no
+  audio, so both go to the agent as a path (`mediaInput` in `adeFreeModels.ts`,
+  `openCodeMediaFiles`). OpenCode sends every earlier attachment again with
   each call: a call past Gravity's 8 MiB loses its oldest attachments first,
   each as a short note (`fitAttachments`); text alone past it is
   `free_models_too_large`. The server reads up to 16 MiB, the desktop relay's
@@ -2354,8 +2358,10 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   (`integration/github-cli`), which Settings > Integrations manages.
 - **OpenCode** (`providerLoginCarry.ts`, `openCodeCarryWriter.ts`): only the
   opencode.ai credential travels, written through OpenCode's own API as an
-  access-only copy; the computer that signed in renews ahead of expiry (it
-  makes OpenCode renew by loading an empty folder; checked on 2.0.29 and 2.4.2).
+  access-only copy, and detached before it is removed, because OpenCode 2.6
+  revokes a removed login at the server; the computer that signed in renews
+  ahead of expiry (it makes OpenCode renew by loading an empty folder; checked
+  on 2.0.29 and 2.4.2).
 - A card per account picks the freshest usable copy (`cloudPlacePicks`).
 - **Where each sign-in is** (read-only): a provider's page has one Accounts
   list, each account once with the computers it is on (a click shows how it got

@@ -2567,8 +2567,10 @@ export function createAutomationService({
    * What a rule that follows the account needs from this computer and does
    * not find here, in plain words. A rule made on one computer can name that
    * computer's lanes, test suites and webhook gateway; when it is moved here
-   * it says so instead of failing at its first run. Secrets are checked when a
-   * delivery is verified, and not moved between computers.
+   * it says so instead of failing at its first run. A signing secret is the
+   * project's own and follows the account; a `secretRef` one stays in this
+   * computer's secrets file. The person can read these lines from any computer,
+   * under a title that names this one, so no line says "here" or "this computer".
    */
   const homeGaps = (rule: AutomationRule, suiteIds: ReadonlySet<string>): string[] => {
     if (!rule.home || !ruleRunsHere(rule)) return [];
@@ -2582,15 +2584,15 @@ export function createAutomationService({
           "select hook_id from automation_webhook_hooks where project_id = ? and hook_id = ? and token <> '' limit 1",
           [projectId, hookId],
         );
-        if (!known) gaps.push("Its webhook URL was made on another computer. Make a new URL here and give it to the service that calls it.");
+        if (!known) gaps.push("Its webhook URL was made on another computer. Make a new URL in the trigger and give it to the service that calls it.");
       }
       const secretName = trigger.webhook?.signature?.secretName?.trim();
       if (secretName && secretAvailable && !secretAvailable({ projectSecret: secretName })) {
-        gaps.push(`Secret '${secretName}' is not on this computer. Add it in Settings so deliveries can be checked.`);
+        gaps.push(`Secret '${secretName}' is missing. Add it in Settings so deliveries can be checked.`);
       }
       const secretRef = trigger.secretRef?.trim();
       if (secretRef && secretAvailable && !secretAvailable({ secretRef })) {
-        gaps.push(`Secret '${secretRef}' is not on this computer.`);
+        gaps.push(`Secret '${secretRef}' is missing.`);
       }
     }
     const steps = [
@@ -2598,7 +2600,7 @@ export function createAutomationService({
       ...(rule.actions ?? []),
     ];
     for (const suiteId of new Set(steps.map((step) => step.suiteId?.trim()).filter((id): id is string => Boolean(id)))) {
-      if (!suiteIds.has(suiteId)) gaps.push(`Test suite '${suiteId}' is not set up on this computer.`);
+      if (!suiteIds.has(suiteId)) gaps.push(`Test suite '${suiteId}' is not set up.`);
     }
     const laneIds = new Set(
       [rule.execution?.targetLaneId, ...steps.map((step) => step.targetLaneId)]
@@ -2609,11 +2611,11 @@ export function createAutomationService({
       try {
         laneService.getLaneBaseAndBranch(laneId);
       } catch {
-        gaps.push(`Lane '${laneId}' is not on this computer; pick a lane here.`);
+        gaps.push(`Lane '${laneId}' is missing. Pick another lane.`);
       }
     }
     for (const cwd of new Set(steps.map((step) => step.cwd?.trim()).filter((value): value is string => Boolean(value)))) {
-      if (path.isAbsolute(cwd) && !fs.existsSync(cwd)) gaps.push(`Folder '${cwd}' does not exist on this computer.`);
+      if (path.isAbsolute(cwd) && !fs.existsSync(cwd)) gaps.push(`Folder '${cwd}' is missing.`);
     }
     return gaps;
   };

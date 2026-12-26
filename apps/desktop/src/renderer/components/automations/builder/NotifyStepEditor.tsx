@@ -807,7 +807,7 @@ export function NotifyStepEditor({
     <div className="space-y-3" data-testid="notify-step-editor">
       <p className="text-[11px] leading-relaxed text-muted-fg/70">
         Sends a push to the {BRAND.NAME} app on every phone signed in to your account. Phones with notifications off, in quiet
-        hours, or that muted this computer stay quiet. Up to {CUSTOM_NOTIFICATION_HOURLY_LIMIT} an hour.
+        hours, or that muted {gate.machineName ?? "this computer"} stay quiet. Up to {CUSTOM_NOTIFICATION_HOURLY_LIMIT} an hour.
       </p>
 
       <CountedField

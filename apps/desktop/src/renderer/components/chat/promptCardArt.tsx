@@ -163,15 +163,18 @@ export function CloudComputerArt({ os, price }: { os: "linux" | "mac" | "iphone"
 }
 
 /** An app being plugged in: its own icon is the plug. */
-export function PlugArt({ app }: { app: ReactNode }) {
+export function PlugArt({ app, state = "apart" }: { app: ReactNode; state?: "apart" | "near" | "in" }) {
+  const moved = { transform: `translateX(${{ apart: 0, near: 13, in: 24 }[state]}px)` };
   return (
     <Thing width={132} height={84}>
       <svg width="132" height="84" viewBox="0 0 132 84">
-        <path d="M-320 104C-190 70-120 112-60 92-14 77-8 44 18 42" stroke="#1d1b26" strokeWidth="7" fill="none" strokeLinecap="round" />
-        <g className="ade-pc-lift">
-          <rect x="66" y="22" width="7" height="40" rx="2.5" fill="#3b3848" />
-          <rect x="73" y="28" width="15" height="6" rx="2" fill="#dfe1e9" />
-          <rect x="73" y="50" width="15" height="6" rx="2" fill="#dfe1e9" />
+        <g className="ade-pc-plug" style={moved}>
+          <path d="M-320 104C-190 70-120 112-60 92-14 77-8 44 18 42" stroke="#1d1b26" strokeWidth="7" fill="none" strokeLinecap="round" />
+          <g className="ade-pc-lift">
+            <rect x="66" y="22" width="7" height="40" rx="2.5" fill="#3b3848" />
+            <rect x="73" y="28" width="15" height="6" rx="2" fill="#dfe1e9" />
+            <rect x="73" y="50" width="15" height="6" rx="2" fill="#dfe1e9" />
+          </g>
         </g>
         <g className="ade-pc-lift">
           <rect x="97" y="8" width="60" height="68" rx="13" fill="#f6f4ef" />
@@ -180,7 +183,9 @@ export function PlugArt({ app }: { app: ReactNode }) {
           <rect x="113" y="50" width="8" height="6" rx="2" fill="#33302a" />
         </g>
       </svg>
-      <On x={12} y={14} size={56} style={{ filter: "drop-shadow(0 7px 7px rgba(12, 8, 50, .45))" }}>{app}</On>
+      <span className="ade-pc-plug" style={{ position: "absolute", inset: 0, ...moved }}>
+        <On x={12} y={14} size={56} style={{ filter: "drop-shadow(0 7px 7px rgba(12, 8, 50, .45))" }}>{app}</On>
+      </span>
     </Thing>
   );
 }

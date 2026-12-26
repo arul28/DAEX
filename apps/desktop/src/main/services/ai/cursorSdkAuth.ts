@@ -78,7 +78,6 @@ function isAbortError(error: unknown): boolean {
   const name = "name" in error ? String((error as { name?: unknown }).name ?? "") : "";
   const message = errorMessage(error);
   return name === "AbortError"
-    || name === "AuthenticationError"
     || /abort(ed)?/i.test(message)
     || /cancel(led)?/i.test(message);
 }

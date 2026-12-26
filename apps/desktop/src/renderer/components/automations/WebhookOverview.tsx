@@ -158,7 +158,7 @@ export function WebhookOverview({ intro }: { intro?: string }) {
                         </span>
                       )}
                     </div>
-                    <WebhookDeliveries hookId={entry.hookId} deliveries={deliveries} runtimePin={tabPin} readOnly onChanged={() => undefined} />
+                    <WebhookDeliveries hookId={entry.hookId} deliveries={deliveries} runtimePin={tabPin} machineName={tabPin?.kind === "remote" ? tabPin.runtimeName : null} readOnly onChanged={() => undefined} />
                   </div>
                 ) : null}
               </li>

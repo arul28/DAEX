@@ -36,6 +36,8 @@ import { selectActiveProjectRoot, useAppStore } from "../../state/appStore";
 import { requirePin } from "../../state/repositoryScope";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
+import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
+import { NEEDS_ONLINE_COMPUTER } from "./ProjectComputersNotice";
 import { readableLaneTemplate, UNREADABLE_MARK } from "../../../shared/readableLaneTemplate";
 import {
   codeStyle,
@@ -200,7 +202,8 @@ export function useLaneTemplates() {
     try {
       await window.ade.lanes.setDefaultTemplate({ templateId: newId }, requirePin(pinRef.current));
       setDefaultId(newId);
-    } catch {
+    } catch (err: unknown) {
+      showToast({ title: "Couldn't save the template choice", message: plainErrorText(err, `${BRAND.NAME} couldn't save the template choice.`), tone: "error" });
       await refresh();
     }
     refreshNewLaneDefaults();
@@ -232,6 +235,8 @@ export function useLaneTemplates() {
   return {
     pin,
     machineName,
+    /** Read from the account, with no computer on: a template can be picked, not made or edited. */
+    accountOnly: isAdeCloudBinding(pin),
     templates,
     defaultId,
     loading,
@@ -262,7 +267,8 @@ export function LaneAccountNotices({ templates }: { templates: LaneTemplates }) 
   return (
     <AccountSettingNotices
       key={templates.templates.map((template) => template.id).join("|")}
-      pin={templates.pin}
+      // Only a computer can have a notice about its own old value.
+      pin={templates.accountOnly ? null : templates.pin}
       keys={RECIPE_ACCOUNT_KEYS}
       onResolved={templates.accountAnswered}
     />
@@ -272,15 +278,23 @@ export function LaneAccountNotices({ templates }: { templates: LaneTemplates }) 
 /** Which template sets up a new lane. With none, the one step most people want: an agent writes it. */
 export function LaneTemplateRow({ templates }: { templates: LaneTemplates }) {
   const { loading, defaultId } = templates;
+  // The project's own files can hold a template too, and only a computer reads those.
+  const inProjectFiles = templates.accountOnly && defaultId && !templates.templates.some((template) => template.id === defaultId)
+    ? defaultId
+    : null;
+  const none = !templates.templates.length && !inProjectFiles;
+  let hint = "Copies files in, installs packages, runs a script.";
+  if (templates.failed) hint = `${BRAND.NAME} couldn't read the lane templates.`;
+  else if (!loading && none && templates.accountOnly) hint = `No template is saved for this project yet. Making one needs a computer with it online.`;
   return (
     <ModernRow
       title="Set up new lanes with"
-      hint={templates.failed ? `${BRAND.NAME} couldn't read the lane templates.` : "Copies files in, installs packages, runs a script."}
+      hint={hint}
       control={loading ? (
         <span className="ade-st-shimmer ade-nl-wait" />
       ) : templates.failed ? (
         <button type="button" className="ade-modern-btn" data-size="sm" onClick={() => void templates.retry()}>Try again</button>
-      ) : templates.templates.length === 0 ? (
+      ) : none ? (
         <AgentSetupButton templates={templates} />
       ) : (
         <SettingsSelect
@@ -290,6 +304,7 @@ export function LaneTemplateRow({ templates }: { templates: LaneTemplates }) {
           options={[
             { value: "", label: "Nothing" },
             ...templates.templates.map((template) => ({ value: template.id, label: readableLaneTemplate(template).name || "Untitled" })),
+            ...(inProjectFiles ? [{ value: inProjectFiles, label: "A template in the project's files" }] : []),
           ]}
           style={{ minWidth: 200 }}
         />
@@ -307,8 +322,8 @@ function AgentSetupButton({ templates }: { templates: LaneTemplates }) {
     <button
       type="button"
       className="ade-modern-btn"
-      disabled={templates.templateChatBusy}
-      title={`Opens a new chat in the main checkout on ${templates.machineName} with a setup prompt. You pick the model and press Send.`}
+      disabled={templates.templateChatBusy || templates.accountOnly}
+      title={templates.accountOnly ? NEEDS_ONLINE_COMPUTER : `Opens a new chat in the main checkout on ${templates.machineName} with a setup prompt. You pick the model and press Send.`}
       onClick={() => void templates.startTemplateChat()}
     >
       <ChatCircleText size={12} weight="bold" />

@@ -11,6 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { readCheckoutOrigins } from "./recentProjectSummary";
+import { accountProjectAtOlderAddress } from "./repoProjectResolver";
 import { readLinkedWorktreeParentRoot } from "./worktreeParent";
 import { browseProjectDirectories } from "./projectBrowserService";
 import { absoluteFolder, getDefaultFolder, setDefaultFolder } from "./defaultProjectsFolder";
@@ -43,6 +44,8 @@ type Plan = CopyPlan & {
   url: string;
   parent: string;
   aliases: Set<string>;
+  /** The account project the plan found by an older address of it (`accountProjectAtOlderAddress`), else null. */
+  olderAddressOf: string | null;
 };
 type Job = {
   owner: string | null;
@@ -187,13 +190,22 @@ export function createProjectCopyService(deps: {
   const home = typeof registry.path === "string" && registry.path.length > 0
     ? path.dirname(registry.path)
     : path.join(os.homedir(), ".ade");
-  function source(request: CopyRequest) {
+  /**
+   * `planned`: a check of a plan made before. It keeps the project that plan
+   * found, or none: the account's list, or a lookup, can come in meanwhile.
+   */
+  function source(request: CopyRequest, planned?: Pick<Plan, "olderAddressOf">) {
     const owner = user();
-    const id = request.source && "accountProjectId" in request.source ? request.source.accountProjectId : request.accountProjectId;
+    const asked = request.source && "accountProjectId" in request.source ? request.source.accountProjectId : request.accountProjectId;
     const explicit = request.source && "explicitCloneUrl" in request.source ? request.source.explicitCloneUrl : null;
     const rows = readAccountProjects(home, owner);
     const given = parseCodeHostRemote(canonicalGitOriginUrl(explicit));
-    const row = id ? rows.find((p) => p.id === id) : rows.find((p) => p.repoKey === given?.repoKey);
+    const current = asked ? undefined : rows.find((p) => p.repoKey === given?.repoKey);
+    // Not with `refresh`: it brings a saved copy up to date only at the address that was asked for.
+    const olderAddressOf = planned ? planned.olderAddressOf
+      : asked || current || refresh ? null : accountProjectAtOlderAddress(rows, given)?.id ?? null;
+    const id = asked || olderAddressOf;
+    const row = id ? rows.find((p) => p.id === id) : current;
     if (id && !row) throw new Error("Refresh this computer's project list and try again.");
     if (row?.storageKind === "local") throw new Error("Publish to GitHub on the original computer first.");
     const ref = row ? parseCodeHostRemote(accountProjectOriginUrl(row)) : given;
@@ -209,12 +221,15 @@ export function createProjectCopyService(deps: {
       && !/^(?:git@[a-z0-9_.-]+:|ssh:\/\/(?:git@)?[a-z0-9_.-]+(?::\d+)?\/)[a-z0-9_.-]+\/[a-z0-9_.-]+\/?$/i.test(ssh)) {
       throw new Error("Invalid GitHub SSH repository URL.");
     }
-    const url = ssh && /^(?:git@|ssh:\/\/)/i.test(ssh) && given?.kind === "github" && given.repoKey === ref.repoKey
-      ? ssh : canonicalCloneUrl(ref)!;
-    return { owner, key, aliases, url, name: validName(request.projectName?.trim() || row?.name || ref.name) };
+    const sshAddress = ssh && /^(?:git@|ssh:\/\/)/i.test(ssh) && given?.kind === "github" && ref.kind === "github" ? ssh : null;
+    const url = sshAddress && given?.repoKey === ref.repoKey ? sshAddress
+      // The current address, still over the ssh host that was asked for.
+      : sshAddress && olderAddressOf ? sshAddress.replace(/[^/:]+\/[^/]+\/?$/, `${ref.path}.git`)
+        : canonicalCloneUrl(ref)!;
+    return { owner, key, aliases, olderAddressOf, url, name: validName(request.projectName?.trim() || row?.name || ref.name) };
   }
   async function planCopy(request: CopyRequest): Promise<CopyPlan> {
-    const { owner, key, url, name, aliases } = source(request);
+    const { owner, key, url, name, aliases, olderAddressOf } = source(request);
     if (request.parentOverride && request.exactDestination) throw new Error("Choose one destination.");
     const exact = request.exactDestination ? absoluteFolder(request.exactDestination) : null;
     if (exact) validName(path.basename(exact));
@@ -230,7 +245,7 @@ export function createProjectCopyService(deps: {
         expiresAt: Date.now() + 10 * 60_000, foundMatchPath: placement === "found" ? displayPath : null };
       for (const [id, old] of plans) if (old.expiresAt <= Date.now()) plans.delete(id);
       if (plans.size >= 512) plans.delete(plans.keys().next().value!);
-      plans.set(plan.planId, { ...plan, key, owner, request, url, parent: canonical, aliases });
+      plans.set(plan.planId, { ...plan, key, owner, request, url, parent: canonical, aliases, olderAddressOf });
       return plan;
     };
     const records = registry.list({ skipOrigins: true });
@@ -281,7 +296,7 @@ export function createProjectCopyService(deps: {
 
   function ensureCopy(input: EnsureCopyRequest, executor = clone) {
     const plan = plans.get(input.planId);
-    if (!plan || plan.owner !== user() || source(plan.request).key !== plan.key) throw new Error("Check the project again.");
+    if (!plan || plan.owner !== user() || source(plan.request, plan).key !== plan.key) throw new Error("Check the project again.");
     const requestId = input.requestId || input.planId;
     const token = JSON.stringify([plan.key, requestId]);
     const existing = requests.get(token);
@@ -303,7 +318,7 @@ export function createProjectCopyService(deps: {
       job.state = { ...job.state, ...patch, stage, sequence: job.state.sequence + 1 };
     };
     const check = () => {
-      if (job.state.stage === "cancelled" || user() !== plan.owner || source(plan.request).url !== plan.url) throw new Error("Project changed. Check again.");
+      if (job.state.stage === "cancelled" || user() !== plan.owner || source(plan.request, plan).url !== plan.url) throw new Error("Project changed. Check again.");
     };
     running.set(plan.key, job);
     requests.set(token, job);

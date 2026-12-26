@@ -82,6 +82,8 @@
 .ade-pc-thing svg { display: block; overflow: visible; }
 .ade-pc-tilt { position: absolute; inset: 0; transform: rotate(-4deg); }
 .ade-pc-on { position: absolute; display: grid; place-items: center; }
+/* A plug on its way into the socket (`PlugArt`): it moves with the connection. */
+.ade-pc-plug { transition: transform 520ms cubic-bezier(0.3, 0.9, 0.3, 1); }
 .ade-pc-lift { filter: drop-shadow(0 9px 10px rgba(12, 8, 50, 0.45)); }
 .ade-pc-lift-near { filter: drop-shadow(0 5px 6px rgba(12, 8, 50, 0.5)); }
 .ade-pc-app-tile { display: grid; place-items: center; }
@@ -301,31 +303,61 @@
 .ade-pc .ade-icc-link { height: 34px; padding: 0 6px; border-radius: 8px; color: var(--color-accent-text); font-size: 12.5px; }
 .ade-icc-primary-mark { display: inline-flex; line-height: 0; }
 
-/* GitHub's device code, while it waits for the person on github.com. */
-.ade-icc-code { display: inline-flex; align-items: center; flex: 1 1 auto; gap: 10px; min-width: 0; }
+/* The connect card wears the integration's color: its buttons, the way that is picked, its fields and links. */
+.ade-pc.ade-icc-connect {
+  --pc-accent: color-mix(in srgb, var(--ig-accent) 78%, #000);
+  --pc-accent-ink: #fff;
+  --pc-tint: color-mix(in srgb, var(--ig-accent) 22%, var(--color-card));
+  --pc-tint-ink: color-mix(in srgb, var(--ig-accent) 62%, var(--color-fg));
+}
+.ade-icc-connect .ade-icc-tabs { align-self: flex-start; flex-wrap: wrap; max-width: 100%; }
+.ade-icc-connect .ade-icc-tab { display: inline-flex; align-items: center; gap: 7px; }
+.ade-icc-connect .ade-icc-tab > svg { flex: none; opacity: 0.75; }
+.ade-pc.ade-icc-connect .ade-icc-tab[aria-selected="true"] { background: var(--pc-tint); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ig-accent) 55%, var(--color-card)); font-weight: 600; }
+.ade-icc-connect .ade-icc-tab[aria-selected="true"] > svg { color: var(--pc-tint-ink); opacity: 1; }
+.ade-icc-connect .ade-icc-input:focus-within { box-shadow: inset 0 0 0 1.5px var(--ig-accent); }
+.ade-icc-connect .ade-pc-text-link { display: inline-flex; align-items: center; gap: 3px; color: var(--pc-tint-ink); font-weight: 600; white-space: nowrap; }
+.ade-icc-ways { display: flex; flex-direction: column; align-items: flex-start; gap: 9px; min-width: 0; margin-top: 10px; }
+.ade-icc-ways > .ade-pc-fact { margin: 0; }
+/* In the column the fields take their own height, not the row's flex basis. */
+.ade-icc-ways > .ade-icc-fields { flex: none; width: 100%; }
+.ade-icc-ways > .ade-pc-actions { margin-top: 3px; }
+
+/* A sign-in that runs, and GitHub's code while it waits for the person on github.com. */
+.ade-icc-run { display: flex; align-items: flex-start; gap: 10px; min-width: 0; margin-top: 12px; outline: none; }
+.ade-icc-run > svg { flex: none; margin-top: 2px; }
+.ade-icc-run-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; overflow-wrap: anywhere; }
+.ade-icc-run-text > b { font-weight: 600; }
+.ade-icc-run-text > span { color: var(--pc-dim); }
+.ade-icc-connect .ade-icc-wait { color: var(--pc-tint-ink); }
+.ade-icc-code { display: flex; margin-top: 10px; }
 .ade-icc-code-value {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  height: 36px;
-  padding: 0 11px;
+  gap: 10px;
+  height: 44px;
+  padding: 0 14px;
   border: 0;
   border-radius: 10px;
   background: var(--pc-field);
   box-shadow: inset 0 0 0 1px var(--pc-line);
   color: var(--pc-ink);
   font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 14px;
+  font-size: 20px;
   font-weight: 650;
   letter-spacing: 0.12em;
   cursor: pointer;
 }
+.ade-icc-code-value:hover { box-shadow: inset 0 0 0 1px var(--pc-secline); }
 .ade-icc-code-value > svg,
 .ade-icc-wait { color: var(--pc-dim); }
 
+/* Where the credential goes. */
+.ade-icc-saved { display: flex; align-items: flex-start; gap: 6px; margin: 11px 0 0; color: var(--pc-dim); font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; text-wrap: pretty; }
+.ade-icc-saved > svg { flex: none; margin-top: 2px; }
+
 /* App Store Connect: the ways in, then the key already on this computer. */
 .ade-icc-asc-body { display: flex; flex-direction: column; gap: 10px; min-width: 0; margin-top: 10px; }
-.ade-icc-asc-bar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
 .ade-icc-asc-local { display: flex; flex-direction: column; gap: 8px; padding-top: 10px; border-top: 1px solid var(--pc-line); }
 .ade-icc-asc-local-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .ade-icc-asc-local-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
@@ -443,6 +475,11 @@ button.ade-pc-option:focus-visible { outline: 2px solid var(--pc-accent); outlin
   .ade-pc-option-text > span { margin-left: 0; }
 }
 
-@media (prefers-reduced-motion: reduce) { .ade-pc, .ade-pc-thing { animation: none; } .ade-pc-turn { transition: none; } }
+/* So narrow that two tabs with pictures do not fit on one line. */
+@container (max-width: 360px) {
+  .ade-icc-connect .ade-icc-tab > svg { display: none; }
+}
+
+@media (prefers-reduced-motion: reduce) { .ade-pc, .ade-pc-thing { animation: none; } :is(.ade-pc-turn, .ade-pc-plug) { transition: none; } }
 html[data-motion="reduced"] :is(.ade-pc, .ade-pc-thing) { animation: none; }
-html[data-motion="reduced"] .ade-pc-turn { transition: none; }
+html[data-motion="reduced"] :is(.ade-pc-turn, .ade-pc-plug) { transition: none; }
