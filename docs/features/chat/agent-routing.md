@@ -367,9 +367,10 @@ bypassPermissions`; `auto` uses the SDK's automatic gate. Changes mid-session vi
 - Codex starts a goal's turns and its queued messages itself, so DAEX puts the
   mode on the thread (`thread/settings/update`, `syncCodexThreadPolicy`) after
   each resume and each mode change, and before it sets or resumes a goal. When
-  Codex refuses it, a running goal pauses. One gap: a chat that goes from Full
-  access to `config-toml` keeps full access on its thread, because DAEX does not
-  know the sandbox Codex picks from the config.
+  Codex refuses it, a running goal pauses. A turn in `config-toml` names no
+  mode, so the same update carries what Codex picks from the config: a
+  throwaway thread says it (`readCodexConfigModePolicy`), because `config/read`
+  answers null for a key nobody set.
 - **Network** is on in every chat mode (`sandboxPolicy.networkAccess: true`,
   `codexTurnSandboxPolicy`) and in terminal Default/Edit; terminal Plan stays
   offline.

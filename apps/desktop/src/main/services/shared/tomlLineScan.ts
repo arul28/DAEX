@@ -42,6 +42,8 @@ export function maskTomlForLineScan(text: string): string | null {
       let end = index + 3;
       while (end < text.length && !text.startsWith(quote, end)) end += quote === "\"\"\"" && text[end] === "\\" ? 2 : 1;
       if (end >= text.length) return null;
+      // One or two more quotes belong to the string: `""""` ends one whose last character is a quote.
+      for (let extra = 0; extra < 2 && text[end + 3] === quote[0]; extra += 1) end += 1;
       out += `${quote}${blank(text.slice(index + 3, end))}${quote}`;
       index = end + 3;
     } else if (char === "\"" || char === "'") {
@@ -101,14 +103,16 @@ export function readTopLevelTomlString(file: string, key: string): string | null
     return null;
   }
   // Found in the masked text, so a line inside a multi-line string is neither.
-  const masked = maskTomlForLineScan(text) ?? text;
+  // A string that never closes: Codex refuses to start on that file.
+  const masked = maskTomlForLineScan(text);
+  if (masked === null) return null;
   const firstTable = masked.search(/^\s*\[/m);
   const end = firstTable >= 0 ? firstTable : text.length;
   const head = text.slice(0, end);
   const match = new RegExp(`^[ \\t]*(?:${key}|"${key}"|'${key}')[ \\t]*=[ \\t]*`, "m").exec(masked.slice(0, end));
   if (!match) return null;
   const rest = head.slice(match.index + match[0].length);
-  const multi = /^("""|''')\r?\n?([\s\S]*?)\1/.exec(rest);
+  const multi = /^("""|''')\r?\n?([\s\S]*?)\1(?!["'])/.exec(rest);
   if (multi) {
     const body = multi[2]!;
     if (multi[1] === "'''") return body;

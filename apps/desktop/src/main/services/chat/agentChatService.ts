@@ -12969,7 +12969,12 @@ function applyCodexEffectiveThreadState(
   };
   const preserveRequestedPolicy = shouldPreserveRequestedCodexPolicy(requestedCodexPolicy, runtime);
 
-  if (preserveRequestedPolicy && requestedCodexPolicy) {
+  if (options.requestedCodexPolicy !== undefined && (
+    managed.session.codexApprovalPolicy !== requestedCodexPolicy?.approvalPolicy
+    || managed.session.codexSandbox !== requestedCodexPolicy?.sandbox
+  )) {
+    // The person picked another mode while this request was out: that one is newer.
+  } else if (preserveRequestedPolicy && requestedCodexPolicy) {
     managed.session.codexApprovalPolicy = requestedCodexPolicy.approvalPolicy;
     managed.session.codexSandbox = requestedCodexPolicy.sandbox;
   } else {
@@ -42742,6 +42747,8 @@ export function createAgentChatService(args: {
       managed.session.codexSandbox = "read-only";
       persistChatState(managed);
       if (!planPrompt) {
+        managed.codexPendingCollaborationMode = "plan";
+        await syncCodexThreadPolicy(managed, runtime);
         completeInlineCodexSlash("Codex plan mode is on.");
         return;
       }
@@ -62020,9 +62027,13 @@ export function createAgentChatService(args: {
     return read?.config?.approvals_reviewer === "auto_review" ? {} : { approvalsReviewer: "user" };
   };
 
-  const codexCollaborationModeOf = (managed: ManagedChatSession, runtime: CodexRuntime): CodexCollaborationModePayload | null =>
+  const codexCollaborationModeOf = (
+    managed: ManagedChatSession,
+    runtime: CodexRuntime,
+    session: AgentChatSession = managed.session,
+  ): CodexCollaborationModePayload | null =>
     buildCodexCollaborationMode(
-      managed.session,
+      session,
       runtime.collaborationModes,
       managed.laneWorktreePath,
       resolveSessionLinearDirective(managed.session.id),
@@ -62047,50 +62058,81 @@ export function createAgentChatService(args: {
   });
 
   /**
+   * What Codex picks from the person's config for this chat's folder. Nothing
+   * else says it: `config/read` answers null for a key nobody set. A throwaway
+   * thread does, in about 20 ms on 0.180; no turn runs and nothing is saved.
+   */
+  const readCodexConfigModePolicy = async (
+    managed: ManagedChatSession,
+    runtime: CodexRuntime,
+  ): Promise<{ approvalPolicy: unknown; sandboxPolicy: unknown }> => {
+    const { thread, approvalPolicy, sandbox } = await runtime.request<CodexThreadLifecycleResponse>(
+      "thread/start",
+      { cwd: managed.laneWorktreePath, ephemeral: true },
+      { timeoutMs: CODEX_INLINE_COMMAND_TIMEOUT_MS },
+    );
+    if (thread?.id) void runtime.request("thread/unsubscribe", { threadId: thread.id }).catch(() => {});
+    if (!approvalPolicy || !sandbox) throw new Error("Codex did not say which mode its config gives.");
+    return { approvalPolicy, sandboxPolicy: sandbox };
+  };
+
+  /**
    * Puts the chat's permission mode on its thread. Codex starts a goal's turns
-   * and its own queued messages itself, so no `turn/start` carries the mode,
-   * and `thread/resume` changes nothing on a thread that is already loaded.
-   *
-   * Config mode sets the reviewer only: DAEX does not know the sandbox Codex
-   * picks from the person's config, so a thread that had Full access keeps it.
+   * and its own queued messages itself, so no `turn/start` carries the mode;
+   * `thread/resume` changes nothing on a thread that is already loaded; and a
+   * turn in Config mode names no mode, so the thread would keep the one before.
    */
   const applyCodexThreadPolicy = async (managed: ManagedChatSession, runtime: CodexRuntime): Promise<void> => {
     if (!codexServerSupportsThreadSettings(runtime.serverVersion)) return;
     const person = await codexReviewerUnlessConfigured(managed, runtime);
     await runtime.collaborationModesReady?.catch(() => {});
+    const configPolicy = resolveSessionCodexConfigSource(managed.session) === "config-toml"
+      ? await readCodexConfigModePolicy(managed, runtime)
+      : null;
     // No wait from here to the request: of two quick changes, the newer mode must be the last one sent.
     const { codexPolicy } = resolveCodexThreadParams(managed);
+    // Config was picked while this waited: that change sends its own.
+    if (!codexPolicy && !configPolicy) return;
     const reviewerArgs = codexPolicy?.approvalPolicy === "auto-review" ? { approvalsReviewer: "auto_review" } : person;
-    const collaborationMode = codexCollaborationModeOf(managed, runtime);
-    const settings = { ...codexTurnPolicyArgs(codexPolicy), ...reviewerArgs, ...(collaborationMode ? { collaborationMode } : {}) };
-    if (!Object.keys(settings).length) return;
+    // Config names no collaboration mode, so a thread that was in Plan has to be told to leave it.
+    const collaborationMode = codexCollaborationModeOf(managed, runtime, {
+      ...managed.session,
+      ...(!codexPolicy && managed.codexPendingCollaborationMode === "default" ? { codexConfigSource: "flags" as const } : {}),
+    });
     await runtime.request(
       "thread/settings/update",
-      { threadId: managed.session.threadId, ...settings },
+      {
+        threadId: managed.session.threadId,
+        ...(codexPolicy ? codexTurnPolicyArgs(codexPolicy) : configPolicy),
+        ...reviewerArgs,
+        ...(collaborationMode ? { collaborationMode } : {}),
+      },
       { timeoutMs: CODEX_INLINE_COMMAND_TIMEOUT_MS },
     );
     if (reviewerArgs.approvalsReviewer) managed.codexThreadReviewer = reviewerArgs.approvalsReviewer;
   };
 
   /**
-   * `applyCodexThreadPolicy` after a resume or a mode change. DAEX's own next
-   * turn names its mode either way, so a refusal matters only for what Codex
-   * starts itself: a running goal pauses, and a Codex that takes neither stops.
+   * `applyCodexThreadPolicy` after a resume or a mode change. When Codex
+   * refuses it, a running goal must not go on in the mode before: it pauses, or
+   * this chat's Codex stops.
    */
   const syncCodexThreadPolicy = async (managed: ManagedChatSession, runtime: CodexRuntime): Promise<void> => {
     const threadId = managed.session.threadId;
     if (!threadId) return;
+    const textOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
     try {
       await applyCodexThreadPolicy(managed, runtime);
     } catch (error) {
-      logger.warn("agent_chat.codex_thread_settings_update_failed", {
-        sessionId: managed.session.id,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      // Not loaded on this server, so nothing runs: its resume names the mode.
-      if (error instanceof Error && error.message.includes("thread not found")) return;
+      logger.warn("agent_chat.codex_thread_settings_update_failed", { sessionId: managed.session.id, error: textOf(error) });
+      // The chat has moved on, or this server has not loaded the thread: nothing
+      // runs there, and the next resume brings the mode.
+      if (managed.runtime !== runtime || textOf(error).includes("thread not found")) return;
       const goal = managed.session.codexGoal;
-      if (goal?.status !== "active" && !runtime.queuedSteerRowsBySteerId.size) return;
+      // Otherwise DAEX's own next turn names the mode. In Config it names none.
+      let message = runtime.queuedSteerRowsBySteerId.size || resolveSessionCodexConfigSource(managed.session) === "config-toml"
+        ? "Codex did not take this chat's permission mode. The next message can still run in the mode before."
+        : null;
       if (goal?.status === "active") {
         try {
           const paused = await runtime.request<{ goal?: unknown }>(
@@ -62099,18 +62141,20 @@ export function createAgentChatService(args: {
             { timeoutMs: CODEX_INLINE_COMMAND_TIMEOUT_MS },
           );
           applyCodexGoalRpcResponse(managed, runtime, paused, { ...goal, status: "paused", tokenBudget: null }, "status");
-        } catch {
-          teardownRuntime(managed, "handle_close", { codexAppServerUnresponsive: true });
+          message = "Codex did not take this chat's permission mode, so the goal is paused. Resume it to go on in this mode.";
+        } catch (pauseError) {
+          if (managed.runtime !== runtime) return;
+          if (textOf(pauseError).includes("no goal exists")) {
+            clearKnownCodexGoal(managed, runtime);
+          } else {
+            teardownRuntime(managed, "handle_close", {
+              codexAppServerUnresponsive: (pauseError as { code?: unknown }).code === CODEX_REQUEST_TIMEOUT_CODE,
+            });
+            message = `Codex did not take this chat's permission mode, so ${BRAND.NAME} stopped it. Your next message starts it again in this mode.`;
+          }
         }
       }
-      emitChatEvent(managed, {
-        type: "system_notice",
-        noticeKind: "warning",
-        severity: "warning",
-        message: goal?.status === "active"
-          ? "Codex did not take this chat's permission mode, so the goal is paused. Resume it to go on in this mode."
-          : "Codex did not take this chat's permission mode. A message that is already waiting can still run in the mode before.",
-      });
+      if (message) emitChatEvent(managed, { type: "system_notice", noticeKind: "warning", severity: "warning", message });
     }
   };
 
@@ -108618,11 +108662,10 @@ export function createAgentChatService(args: {
           codexModeChanged = true;
         }
       }
-      if (codexModeChanged && managed.runtime?.kind === "codex") {
-        await syncCodexThreadPolicy(managed, managed.runtime);
-      }
       if (managed.runtime?.kind === "codex") {
-        autoApprovePendingCodexRuntimeApprovals(managed, managed.runtime);
+        const codexRuntime = managed.runtime;
+        autoApprovePendingCodexRuntimeApprovals(managed, codexRuntime);
+        if (codexModeChanged) await syncCodexThreadPolicy(managed, codexRuntime);
       }
       if (
         managed.runtime?.kind === "claude"

@@ -45,13 +45,15 @@ export function withoutPiFileMentionMarkers(text: string, cwd: string): string {
   };
   // A path in brackets or before punctuation.
   const markers = new Set(parsePathMentions(text).filter((chip) => isFile(chip.token)).map((chip) => chip.start));
-  // A path with spaces, or a root file with no extension. Line by line, and
-  // with a space for an opening bracket: the finder starts a token after a
-  // space and ends it at one, or at an end of its text.
+  // A path with spaces, or a root file with no extension. Line by line: the
+  // finder starts a token after a space and ends it at one, or at an end of its
+  // text. A second look with a space for each opening bracket finds `(@README)`.
   for (const { 0: line, index } of text.matchAll(/[^\r\n]+/g)) {
     if (!line.includes("@") || line.length > MAX_FINDER_LINE) continue;
-    for (const token of findConfirmedComposerTokens(line.replace(/[([{]@/g, " @"), { isFile, isCommand: () => false, isMention: isChatMentionTokenBody })) {
-      if (token.kind === "file") markers.add(index + token.start);
+    for (const source of new Set([line, line.replace(/[([{]@/g, " @")])) {
+      for (const token of findConfirmedComposerTokens(source, { isFile, isCommand: () => false, isMention: isChatMentionTokenBody })) {
+        if (token.kind === "file") markers.add(index + token.start);
+      }
     }
   }
   let out = "";

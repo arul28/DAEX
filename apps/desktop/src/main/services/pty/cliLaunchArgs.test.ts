@@ -19,19 +19,19 @@ describe("who approves in a Codex terminal", () => {
     ["Config names the person", "config-toml", "", ["approvals_reviewer=user"]],
     ["the person's own config decides", "default", '"approvals_reviewer" = "auto_review"\n', []],
     ["a config that names the person changes nothing", "default", 'approvals_reviewer = "user"\n', ["approvals_reviewer=user"]],
-    ["a line inside a long text is not the setting", "default", 'developer_instructions = """\n[note]\napprovals_reviewer = "auto_review"\n"""\n', ["approvals_reviewer=user"]],
+    ["a line inside a long text is not the setting", "default", 'developer_instructions = """\n[note]\n"approvals_reviewer" = "auto_review"\n""""\n', ["approvals_reviewer=user"]],
     ["Auto keeps Codex's reviewer", "auto", "", ["approvals_reviewer=auto_review"]],
     ["Full access asks nobody", "full-auto", "", []],
   ] as const)("%s", (_label, permissionMode, config, expected) => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-codex-reviewer-"));
     homes.push(home);
     fs.writeFileSync(path.join(home, "config.toml"), config);
-    const { command, args, startupCommand } = buildTrackedCliLaunchCommand({ provider: "codex", permissionMode, initialPrompt: "approvals_reviewer=x" });
+    const { command, args, startupCommand } = buildTrackedCliLaunchCommand({ provider: "codex", permissionMode, initialPrompt: "hi" });
 
-    const launch = withCodexPersonReviewer({ directCommand: command!, directArgs: args, startupCommand }, ["codex"], { CODEX_HOME: home });
+    const launch = withCodexPersonReviewer({ directCommand: command!, directArgs: [...args, "approvals_reviewer=x"], startupCommand }, ["codex"], { CODEX_HOME: home });
 
-    // The spawned command, and the line a shell fallback types. The prompt
-    // (`approvals_reviewer=x`) sets nothing, so it must not stop the flag.
+    // The spawned command, and the line a shell fallback types. The bare
+    // `approvals_reviewer=x` is a prompt: it sets nothing, so the flag stays.
     for (const line of [launch.directArgs.join(" "), launch.startupCommand]) {
       expect(line.match(/approvals_reviewer=\w{4,}/g) ?? []).toEqual(expected);
     }
