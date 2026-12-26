@@ -273,13 +273,16 @@ const isBotCheck = (check) => check.app !== "github-actions" && REVIEW_BOT_CHECK
 // A check can lag the submitted review. Never infer completion from the PR
 // description alone (the author can edit it), a score on another commit, or
 // a review from before the latest check started.
-function greptileDelivered(pr, check, reviews) {
+function greptileDelivered(pr, check, reviews, nowMs = Date.now()) {
   if (check.app !== "greptile-apps" || check.name !== "Greptile Review" || check.state !== "IN_PROGRESS"
     || !pr.headRefOid || !check.startedAt) return false;
   const submitted = reviews.filter((review) => isGreptileBot(review.user?.login)
     && review.commit_id === pr.headRefOid && Date.parse(review.submitted_at) > Date.parse(check.startedAt))
     .sort((a, b) => Date.parse(b.submitted_at) - Date.parse(a.submitted_at))[0];
   if (!submitted || !["COMMENTED", "APPROVED"].includes(submitted.state) || BOT_NOTICE.test(submitted.body)) return false;
+  // The review can be visible before its inline comments. Allow time for
+  // those to arrive before treating a still-running optional check as stuck.
+  if (nowMs - Date.parse(submitted.submitted_at) < 60_000) return false;
   if (/\bConfidence Score:\s*5\/5\b/i.test(submitted.body)) return true;
   // Greptile also submits empty reviews with the result in its summary.
   const summary = pr.body?.match(/<!-- greptile_comment -->([\s\S]*?)<!-- \/greptile_comment -->/)?.[1];
@@ -316,7 +319,7 @@ function canonicalBotIdentity(name) {
  */
 export function summarizePoll({
   pr, checks, workflowRuns = [], issueComments, reviews, threads, behindBy, localAhead, state,
-  threadsUnavailable = null, rateLimitNotes = [], requiredChecks = null,
+  threadsUnavailable = null, rateLimitNotes = [], requiredChecks = null, nowMs = Date.now(),
 }) {
   const addressedComments = new Set((state?.addressedCommentIds ?? []).map(Number));
   const addressedFindings = new Set(state?.addressedReviewFindings ?? []);
@@ -381,7 +384,7 @@ export function summarizePoll({
     }
   }
   const pendingReviewBots = botChecks.filter(pending).filter((check) => {
-    if (!greptileDelivered(pr, check, reviews)) return true;
+    if (!greptileDelivered(pr, check, reviews, nowMs)) return true;
     if (ciFailed.length || ciInterrupted.length) return false; // repair CI first
     // A missing policy read is not evidence that a check is optional.
     return !requiredChecks?.some((item) => item.name === CI_GATE_CHECK)
@@ -984,6 +987,7 @@ export function formatText(summary) {
 }
 
 function main() {
+  const pollStartedAt = Date.now();
   const options = parseArgs(process.argv.slice(2));
   if (options.help) {
     process.stdout.write(USAGE);
@@ -1109,7 +1113,7 @@ function main() {
     }
   }
   let requiredChecks = null;
-  if (checks.some((check) => greptileDelivered(pr, check, reviews)
+  if (checks.some((check) => greptileDelivered(pr, check, reviews, pollStartedAt)
     || (isBotCheck(check) && ["fail", "cancel"].includes(check.bucket)))) {
     let output;
     try {
@@ -1123,7 +1127,7 @@ function main() {
   }
   const summary = summarizePoll({
     pr, checks, workflowRuns, issueComments, reviews, threads, behindBy, localAhead, state: readState(statePath),
-    threadsUnavailable, rateLimitNotes, requiredChecks,
+    threadsUnavailable, rateLimitNotes, requiredChecks, nowMs: pollStartedAt,
   });
   process.stdout.write(options.text ? `${formatText(summary)}\n` : `${JSON.stringify(summary, null, 2)}\n`);
 }

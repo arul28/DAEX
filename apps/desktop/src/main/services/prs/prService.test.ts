@@ -5918,13 +5918,13 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
           await watcher.evaluate({ force: true });
           expect(messageSession).toHaveBeenCalledTimes(expected);
         }
-        await edit(comment, comment.body, 1);
         await edit(comment, "CodeRabbit is reviewing your changes", 1);
-        await edit(comment, limit, 1);
-        await edit(comment, limit + "\nNew issue with the cache", 2, 0);
+        await edit(comment, limit, 2, 0);
+        await edit(comment, limit + "\nNew issue with the cache", 3, 0);
+        await edit(comment, comment.body, 3);
         pr.headSha = "next-head";
-        await edit(inline, inline.body, 2);
-        await edit(inline, "Updated finding", 3);
+        await edit(inline, inline.body, 3);
+        await edit(inline, "Updated finding", 4);
       } finally {
         watcher.dispose();
         expect(onPresence).toHaveBeenLastCalledWith(false);

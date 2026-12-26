@@ -241,20 +241,11 @@ export function isAgentReviewer(remark: PrWatchRemark): boolean {
   return classifyPrAuthor(remark.author, remark.authorIsBot).role === "agent-reviewer";
 }
 
-// Only suppress standalone status comments. A review, inline finding or
-// walkthrough alongside a limit notice still deserves the agent's attention.
+// A quota notice means the review didn't happen. Only a standalone
+// progress message can safely wait for another update.
 function isReviewStatusOnly(remark: PrWatchRemark): boolean {
   if (remark.kind !== "comment" || !isAgentReviewer(remark)) return false;
-  const body = remark.body?.trim() ?? "";
-  if (/^(?:review in progress|review limit reached|(?:greptile|coderabbit|devin|bugbot) is reviewing(?: (?:this (?:pr|pull request)|your changes))?)[.!… ]*$/i.test(body)) return true;
-  if (classifyPrAuthor(remark.author, remark.authorIsBot).kind !== "coderabbit"
-    || !body.includes("<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->")) return false;
-  return !body
-    .replace(/<!-- This is an auto-generated comment: rate limited by coderabbit\.ai -->[\s\S]*?<!-- end of auto-generated comment: rate limited by coderabbit\.ai -->/, "")
-    .replace(/<!-- autopilot:start -->[\s\S]*?<!-- autopilot:end -->/, "")
-    .replace(/<!-- tips_start -->[\s\S]*?<!-- tips_end -->/, "")
-    .replace(/<!-- (?:coderabbit-ai-generated:v1|This is an auto-generated comment: summarize by coderabbit\.ai) -->/g, "")
-    .trim();
+  return /^(?:review in progress|(?:greptile|coderabbit|devin|bugbot) is reviewing(?: (?:this (?:pr|pull request)|your changes))?)[.!… ]*$/i.test(remark.body?.trim() ?? "");
 }
 
 /** The instant a remark last said something: a review bot's edit when it has one. */

@@ -270,8 +270,10 @@ test("Greptile start notices wait, and only a verified optional review can super
   assert.equal(poll({ issueComments: [start], reviews: [{ ...review, body: start.body }] }).next, "wait");
   assert.equal(poll({ issueComments: [start, { ...start, body: "Review limit reached", created_at: review.submitted_at }] }).next, "merge");
   assert.equal(poll({ checks: [CI_PASS, { name: "Greptile Review", state: "FAILURE", bucket: "fail" }] }).next, "wait");
+  assert.equal(poll({ checks: [CI_PASS, { name: "Greptile Review", state: "FAILURE", bucket: "fail" }], requiredChecks: [] }).next, "wait");
   const [check] = normalizeRestChecks([{ app: { slug: "greptile-apps" }, name: "Greptile Review", started_at: start.created_at, status: "in_progress" }]);
-  const data = { checks: [CI_PASS, check], reviews: [review], requiredChecks: [CI_PASS] };
+  const data = { checks: [CI_PASS, check], reviews: [review], requiredChecks: [CI_PASS], nowMs: Date.parse(review.submitted_at) + 60_000 };
+  assert.equal(poll({ ...data, nowMs: data.nowMs - 1 }).next, "wait");
   assert.equal(poll(data).next, "merge");
   assert.equal(poll({ ...data, requiredChecks: null }).next, "wait");
   assert.equal(poll({ ...data, requiredChecks: [CI_PASS, check] }).next, "wait");

@@ -568,19 +568,24 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
     const waitedOut = waitedOutAt(mem, nowMs);
     await readThreadStates(record, pr.id, remarks, ignored, waitedOut, nowMs);
     const botSummaryDigests: Record<string, string> = {};
+    let remarkIds = record.state.remarkIds;
     if (headSha && comments !== null) {
       for (const remark of remarks ?? []) {
         if (remark.kind !== "comment" || !remark.body || !isAgentReviewer(remark)) continue;
         const digest = createHash("sha256").update(remark.author).update("\0").update(remark.body).digest("hex");
         botSummaryDigests[remark.id] = digest;
-        if (headSha === record.state.headSha && record.state.botSummaryDigests?.[remark.id] === digest) {
-          ignored.add(remark.id);
+        if (headSha === record.state.headSha) {
+          const prior = record.state.botSummaryDigests?.[remark.id];
+          if (prior === digest) ignored.add(remark.id);
+          // GitHub rounds timestamps to seconds. The same summary can gain
+          // a finding in the second we delivered its earlier version.
+          else if (prior) remarkIds = remarkIds.filter(id => id !== remark.id);
         }
       }
     }
     const evaluated = evaluatePrWatch({
       mode: record.mode,
-      state: record.state,
+      state: { ...record.state, remarkIds },
       pr: current,
       checks,
       checksComplete: headChecks?.complete,

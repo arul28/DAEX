@@ -317,8 +317,8 @@ gets a direct review ping. For a >250-file diff only, ping `@greptile` and
 signals to settle before fixing. This is the playbook's Phase 4 rule — defer to
 it for exact bodies.
 
-**Respect merge policy.** Follow Phase 3c. Never assume permission for
-an admin exception. A policy exception cannot waive CI or unresolved
+**Respect merge policy.** Follow Phase 3c. Honor standing authorization for
+the specific exception it covers. A policy exception cannot waive CI or unresolved
 feedback. Verify the merged result before reporting success. Leave
 remote branch cleanup to repository settings unless the user authorized it.
 
