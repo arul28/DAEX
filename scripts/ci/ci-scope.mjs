@@ -67,7 +67,11 @@ export const JOBS = {
   build: { checks: shipped("apps/desktop/", "apps/ade-cli/", "apps/web/", "scripts/check-brain-start.mjs") },
   "build-webclient": { checks: shipped("apps/desktop/") },
   // The label asks for every target, whatever the pull request changes.
-  "runtime-binaries-gate": { label: "runtime-binaries", checks: shipped("apps/ade-cli/", "apps/desktop/scripts/", "apps/desktop/vendor/", "apps/desktop/resources/native/", "scripts/build/") },
+  "runtime-binaries-gate": {
+    label: "runtime-binaries",
+    checks: shipped("apps/ade-cli/", "apps/desktop/scripts/", "apps/desktop/vendor/", "apps/desktop/resources/native/", "scripts/build/",
+      "scripts/release-tools/officialNodeBinary.mjs", "scripts/release-tools/lockedPackage.mjs"),
+  },
   "build-runtime-binaries": { sameAs: "runtime-binaries-gate" },
   // These two read the diff themselves; this only spares their no-op runs.
   "linux-desktop-driver": { direct: true, checks: under("apps/desktop/native/", "apps/desktop/scripts/") },

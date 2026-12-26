@@ -66,6 +66,20 @@ jobs:
         if: runner.os == 'macOS'
         run: echo "PYTHON=$(python3 -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
 
+      # Follow release-core's cross-build. Native arm64 Node bundles the JS.
+      # Rosetta runs the official x64 SEA host, the binary and the extension
+      # probe. Release still tests the finished product on an Intel Mac.
+      - name: Prepare the darwin-x64 Node
+        if: matrix.target == 'darwin-x64' && runner.arch == 'ARM64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/arch -x86_64 /usr/bin/true
+          node_x64="$(node scripts/release-tools/officialNodeBinary.mjs --target darwin-x64 --cache-dir "$RUNNER_TEMP/official-node")"
+          # Translate once while npm installs. build:static validates the host.
+          nohup "$node_x64" -p 'process.version + " " + process.arch' > "$RUNNER_TEMP/node-x64-warmup.log" 2>&1 &
+          echo "ADE_STATIC_NODE_BINARY=$node_x64" >> "$GITHUB_ENV"
+
       - name: Install ADE CLI dependencies
         shell: bash
         # A second try: npm does not repeat a download that stops in the middle.
@@ -80,9 +94,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: scripts/ci/prune-cache-entries.sh "npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-" "npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-none" || true
 
+      # Both Mac targets restore the same arm64 npm cache. Only the native
+      # leg owns its replacement, so two jobs cannot race a prune and save.
       - name: Delete main's npm download entry this save replaces
         id: prune_npm
-        if: runner.os != 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.npm_cache.outputs.cache-hit != 'true'
+        if: runner.os != 'Linux' && matrix.target != 'darwin-x64' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.npm_cache.outputs.cache-hit != 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -90,7 +106,7 @@ jobs:
         run: scripts/ci/prune-cache-entries.sh "npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-" "$KEY"
 
       - name: Save npm download cache
-        if: runner.os != 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.npm_cache.outputs.cache-hit != 'true' && steps.prune_npm.outputs.save != 'false'
+        if: steps.prune_npm.outcome == 'success' && steps.prune_npm.outputs.save != 'false'
         uses: actions/cache/save@v6
         with:
           path: ${{ steps.npm_cache_dir.outputs.dir }}
@@ -116,7 +132,12 @@ jobs:
             echo "Unexpected duplicate OpenCode platform package in native runtime archive"
             exit 1
           fi
-          node apps/ade-cli/scripts/probe-runtime-crsqlite.mjs --archive "$archive" --target "${{ matrix.target }}"
+          # The probe skips its live load on an architecture mismatch.
+          probe_node="${ADE_STATIC_NODE_BINARY:-node}"
+          if [[ "${{ matrix.target }}" == "darwin-x64" ]]; then
+            test "$("$probe_node" -p 'process.platform + "-" + process.arch')" = "darwin-x64"
+          fi
+          "$probe_node" apps/ade-cli/scripts/probe-runtime-crsqlite.mjs --archive "$archive" --target "${{ matrix.target }}"
           # Android streaming on a standalone brain, every OS (package-native-deps.mjs).
           grep -q '^\./android/scrcpy-server$' "$archive_listing"
           grep -q '^\./android/scrcpy-LICENSE$' "$archive_listing"
