@@ -1,6 +1,6 @@
 import { cancelEventWaitSchema, createEventWaitSchema, listEventWaitsSchema } from "../../../../desktop/src/main/services/chat/eventWaitInput";
 import { parseGenerateLeadAvatarArgs, parseSetSessionLeadArgs } from "../../../../desktop/src/shared/lead";
-import { unwrapParentSessionId } from "../../../../desktop/src/shared/sessionSpawnNesting";
+import { spawnTakeoverMark, unwrapParentSessionId } from "../../../../desktop/src/shared/sessionSpawnNesting";
 import {
   assertVoicePayloadSize,
   parseCodexRealtimeStateArgs,
@@ -2858,6 +2858,7 @@ function projectChatLineage(
       : {}),
     ...(chat.launchedBySessionId ? { launchedBySessionId: chat.launchedBySessionId } : {}),
     ...(chat.spawnKind ? { spawnKind: chat.spawnKind } : {}),
+    ...spawnTakeoverMark(chat),
     // A chat the CTO or a scout started links to that page, never to a chat row.
     ...(chat.parentIdentityKey ? { parentIdentityKey: chat.parentIdentityKey } : {}),
     ...(chat.parentBotId ? { parentBotId: chat.parentBotId } : {}),

@@ -12,7 +12,7 @@ import {
   Trash,
 } from "@phosphor-icons/react";
 import { laneDisplayName, sessionLaneDisplayName } from "../../../shared/laneDisplayName";
-import { chatToolProvider } from "../../../shared/sessionSpawnNesting";
+import { chatToolProvider, unwrapParentSessionId } from "../../../shared/sessionSpawnNesting";
 import type { OpenProjectBinding, PrSummary } from "../../../shared/types";
 import { openLanePr, selectPrimaryLanePr } from "../../lib/lanePrBadge";
 import { plainErrorText } from "../../lib/plainError";
@@ -169,7 +169,10 @@ export const ManagedChildRow = React.memo(function ManagedChildRow({
       kind: "item",
       key: "release",
       label: `Release from ${leadTitle}`,
-      title: "It stops reporting to the Lead and goes back to the normal Work sidebar.",
+      title: session.spawnKind === "subagent" && unwrapParentSessionId(session.orchestrationParentSessionId) === scope.sessionId
+        ? "It stops reporting to the Lead and goes back to the normal Work sidebar."
+        // Started by the crew, or a chat of its own: it never reported to the Lead.
+        : "It leaves the Lead and goes back to the normal Work sidebar.",
       icon: ArrowUpRight,
       onSelect: () => void setChatSpawnKind(session, "peer", childBinding, leadTitle),
     },
