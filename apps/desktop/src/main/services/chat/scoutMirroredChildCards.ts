@@ -1,3 +1,5 @@
+import { APPLE_PLAN_CARD_METADATA_KEY, readApplePlanCard } from "../../../shared/applePlan";
+import { readRecord } from "../../../shared/guards";
 import type { PendingInputRequest } from "../../../shared/types";
 
 const MIRRORED_CHILD_CARD_PREFIX = "child_card:";
@@ -35,8 +37,17 @@ export function buildMirroredChildPendingRequest(
 ): PendingInputRequest {
   const rawItemId = (request.itemId ?? request.requestId).trim();
   const mirroredId = mirroredChildCardItemId(childSessionId, rawItemId);
+  const name = childTitle.trim() || "Subagent";
+  // A child on another computer does not know it is a helper, so its "Where
+  // should it run?" card would read as this chat's own question.
+  const where = readApplePlanCard(request)?.where;
+  const plan = readRecord(request.providerMetadata?.[APPLE_PLAN_CARD_METADATA_KEY]);
+  const asHelper = where && !where.helper
+    ? { [APPLE_PLAN_CARD_METADATA_KEY]: { ...plan, where: { ...readRecord(plan?.where), helper: true, askerName: name } } }
+    : null;
   return {
     ...request,
+    ...(asHelper ? { providerMetadata: { ...request.providerMetadata, ...asHelper } } : {}),
     requestId: mirroredId,
     itemId: mirroredId,
     // Decoupled from the parent scout's own turn so a scout `done` event
@@ -44,7 +55,7 @@ export function buildMirroredChildPendingRequest(
     turnId: null,
     subagent: {
       key: childSessionId,
-      name: childTitle.trim() || "Subagent",
+      name,
       background: true,
     },
   };

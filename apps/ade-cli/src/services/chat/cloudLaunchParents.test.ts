@@ -17,6 +17,7 @@ import {
   chatLaunchAlreadyStartedMessage,
   isChatLaunchAlreadyStartedMessage,
 } from "../../../../desktop/src/shared/chatLaunch";
+import { APPLE_PLAN_CARD_METADATA_KEY } from "../../../../desktop/src/shared/applePlan";
 import { expectedErrorKind } from "../../../../desktop/src/shared/expectedError";
 import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
 import { CloudApiError } from "../../../../desktop/src/shared/cloudApiClient";
@@ -410,12 +411,7 @@ it("deterministically closes a remote mirrored card after child restart/sleep on
     childProjectRoot: "",
     childSessionId: LAUNCH,
     childItemId: "ask-decline",
-    response: {
-      sessionId: PARENT,
-      itemId: "mirrored",
-      decision: "decline",
-      answers: { q: "no", api_key: "sk-declined-secret" },
-    },
+    response: { sessionId: PARENT, itemId: "mirrored", decision: "decline", answers: { q: "no", api_key: "sk-declined-secret" } },
   });
   expect(here.service.router.collectExternalChildPendingInputs!(PARENT)).toEqual([]);
   const declinedEvent = here.chat.receiveExternalChildPendingInput.mock.calls.at(-1)![0] as Record<string, unknown>;
@@ -450,12 +446,19 @@ it("deterministically closes a remote mirrored card after child restart/sleep on
   }
   expect(here.service.router.collectExternalChildPendingInputs!(PARENT)).toHaveLength(1);
   resolveSlow();
+  // "Where should iPhone work run?", asked in `turn-new`, waits past that turn's end.
+  const devicePick = openCard("device-pick", "turn-new") as { request: object };
+  Object.assign(devicePick.request, { blocking: false, providerMetadata: { [APPLE_PLAN_CARD_METADATA_KEY]: { v: 1 } } });
+  cloud.service.router.mirrorChildPendingInput!(devicePick as ReturnType<typeof openCard>);
   // Child finishes a new turn `turn-new` (mismatched turnId) without pushing "resolved".
   const wakeNewTurn = report();
   wakeNewTurn.spawnCompletion = { ...wakeNewTurn.spawnCompletion, childTurnId: "turn-new" };
   cloud.service.router.route(wakeNewTurn);
   await cloud.service.pump();
-  expect(here.service.router.collectExternalChildPendingInputs!(PARENT)).toEqual([]);
+  expect(here.service.router.collectExternalChildPendingInputs!(PARENT)).toEqual([expect.objectContaining({ childItemId: "device-pick" })]);
+  const picked = { kind: "resolved", parentSessionId: FOREIGN_PARENT, childSessionId: LAUNCH, childItemId: "device-pick", resolution: "accepted" } as const;
+  cloud.service.router.mirrorChildPendingInput!(picked);
+  await vi.waitFor(() => expect(here.service.router.collectExternalChildPendingInputs!(PARENT)).toEqual([]));
 
   // Case 3: Child machine restarts (empty remoteCardSender state) and resolves a card still open on the remote parent.
   cloud.service.router.mirrorChildPendingInput!(openCard("ask-post-restart", "turn-restart"));

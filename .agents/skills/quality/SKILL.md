@@ -1,19 +1,11 @@
 ---
 name: quality
 description: >-
-  Make the code correct, clean, and current. Opens the PR first so CI and
-  review bots run during the review, then harvests their results before it
-  finishes. A thermo dual-review: a
-  correctness/security track and a maintainability/code-judo track run in
-  parallel, then a synthesis step dedupes, severity-ranks (Blocker/High/Medium/
-  Low), verifies each finding against the real code, and FIXES EVERY VERIFIED
-  FINDING at any severity — re-reviewing only the fix delta, with a cap. Windows parity is a
-  default requirement for all new code. Only findings needing a product
-  decision, a behavior change this branch was not asked to make, or a
-  capability whose Windows parity is not achievable, reach the merge-blocking
-  gate. Grounded in DAEX's
-  own bug classes (runtime-backed null services, daemon action-domain wiring,
-  cr-sqlite CRR, IPC contract drift, fast-tier loading).
+  Review and fix the local change before /test. Allocate independent review by
+  risk across correctness, security, maintainability and platform parity.
+  Trace failure paths and consumers, verify findings, and recheck the fixes.
+  Report the reviewed tree, concrete evidence and any blocking decisions.
+  Leave pushing and opening a pull request to the publishing step.
 ---
 
 # Quality Skill
@@ -27,45 +19,44 @@ case. Do not duplicate full suites. Platform limitations must be capability-gate
 without hiding features on a pinned remote machine.
 
 
-The loop's quality gate: find the bugs, clean up the code. Run after the work is
-implemented (`/context → work → /quality`), before `/test`. It opens the PR as
-its first step so CI and the review bots run while it reviews, and it acts on
-their results before it finishes. This skill is correctness + maintainability
-only — docs, CLI, and mobile **parity** are
-owned by `/test`'s parity passes, so it does not touch them. One exception: a
-bug fix or a behavior change to a flow that desktop, the web client and the
-iPhone app all have is reviewed here on all three (**Shared-flow parity**
-below).
+Run after implementation and before `/test`. Stay local even on a branch
+with an existing PR. Do not push, open a PR, request bot reviews or start
+a merge loop. Keep existing ship state intact. `/test` owns docs, CLI and
+mobile parity passes. Check shared behavior on desktop, web and iPhone
+here too (see **Shared-flow parity**).
 
 Print a one-line phase status as you go (no banner). Update it after each phase:
 
 ```
-quality · Phase 1 Thermo Dual-Review → Synthesize + Fix · ACTIVE
+quality · Review affected behavior → Verify findings → Fix · ACTIVE
 ```
 
 ---
 
-## Execution Model (parallel by default, teams on Claude)
+## Plan independent review
 
-Both tracks run **in parallel**. Reviewers **return findings** (severity +
-`file:line` + evidence + proposed fix); they do **not** apply fixes — the
-synthesis step owns all edits so dedupe and severity-gating happen in one place.
+Inspect the change yourself first. Identify affected contracts and what
+could still go wrong after a green CI run. Cover both tracks below. They
+describe what to review, with no fixed reviewer count or diff-size cutoff.
 
-- **Subagent limits.** Follow the **Subagents** rules in `AGENTS.md`. A track
-  agent is a leaf: it reviews its track itself and does not start parallel
-  reviewers or other subagents. Put that sentence in each track's brief. When
-  the user has asked to limit agents, run both tracks yourself, one after the
-  other, and the delta re-reviews in step 7 are always yours.
-- **Any runtime** — spawn one agent per track; the lead runs synthesis.
-- **Claude Code with agent teams** (`CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1`,
-  already set in `.claude/settings.json`) — realize the tracks as a team, one
-  teammate per track, lead runs synthesis. Per the global git-worktrees policy,
-  do **not** pass worktree isolation. Never *require* a team to run this skill.
+- For meaningful behavior or workflow changes, get independent review.
+  Give reviewers distinct risks and enough context to challenge your
+  assumptions. For example, one may trace data ownership across clients
+  while another investigates reconnects and late replies. Combine related
+  responsibilities when one reviewer can cover them well.
+- Run independent investigations concurrently in this lane. Follow
+  `AGENTS.md` and the user's limits. Each brief must say "Do not start
+  subagents. Do all the work yourself." Reviewers report findings with
+  severity, file and line, evidence and a proposed fix. The lead edits.
+- For trivial copy or mechanical changes, a lead review can suffice. If
+  delegation is unavailable or prohibited, take a separate pass from
+  the caller's perspective. Say when and why independent review was skipped.
 
-Each reviewer receives the same scoped context: `git diff "$QUALITY_REVIEW_BASE"`
-plus the full
-contents of the changed files — **including new untracked files**, which
-the tracked diff omits — so it evaluates without guessing.
+Give each reviewer the resolved diff (`git diff "$QUALITY_REVIEW_BASE"`),
+the relevant untracked files, and the surrounding implementation. Ask
+them to trace consequences through real callers and consumers, including
+unchanged code. Start from observed symptoms or likely failure conditions
+before reading the author's explanation.
 
 ---
 
@@ -99,9 +90,10 @@ command. Fetch the normalized name into its exact remote-tracking ref:
 # above. QUALITY_EXACT_BASE is true for --base, stack metadata, or trusted
 # stack ship state, a non-default PR base, or a PR confirmed in gh-stack;
 # ordinary unstacked /quality against the default branch keeps it false.
-git check-ref-format --branch "$QUALITY_BASE_REF"
-git fetch origin "refs/heads/$QUALITY_BASE_REF:refs/remotes/origin/$QUALITY_BASE_REF"
-QUALITY_BASE_SHA=$(git rev-parse "origin/$QUALITY_BASE_REF")
+git check-ref-format --branch "$QUALITY_BASE_REF" || exit 1
+# A parent may have been rebased. Refresh only its remote-tracking ref.
+git fetch origin "+refs/heads/${QUALITY_BASE_REF}:refs/remotes/origin/${QUALITY_BASE_REF}" || exit 1
+QUALITY_BASE_SHA=$(git rev-parse --verify "refs/remotes/origin/$QUALITY_BASE_REF^{commit}") || exit 1
 if [ "$QUALITY_EXACT_BASE" = true ]; then
   git merge-base --is-ancestor "$QUALITY_BASE_SHA" HEAD || {
     echo "stack-coordinator-sync-required: direct parent is not an ancestor of HEAD"
@@ -109,7 +101,7 @@ if [ "$QUALITY_EXACT_BASE" = true ]; then
   }
   QUALITY_REVIEW_BASE="$QUALITY_BASE_SHA"
 else
-  QUALITY_REVIEW_BASE=$(git merge-base HEAD "$QUALITY_BASE_SHA")
+  QUALITY_REVIEW_BASE=$(git merge-base HEAD "$QUALITY_BASE_SHA") || exit 1
 fi
 git diff "$QUALITY_REVIEW_BASE" --name-only
 git status --short                 # NEW (untracked) files — git diff omits these
@@ -126,11 +118,25 @@ cannot be fetched or sources disagree, stop; silently widening or narrowing a
 stacked review is not valid evidence. A parent-head or branch change invalidates
 this result and every result above it in the stack.
 
-Run quality once per layer against its direct parent. For the fifth/top layer,
-also run both review tracks cumulatively against `origin/main`; the layer passes
-only when both the incremental and cumulative gates are empty. Record both
-bindings. A lower-parent change cascades invalidation through all higher-layer
-bindings, so the coordinator must sync/rebase the stack and rerun them in order.
+Run quality once per layer against its direct parent. For the top layer,
+also fetch `main` immediately before the cumulative review. Stop if the
+fetch or SHA lookup fails.
+
+```bash
+git fetch origin +refs/heads/main:refs/remotes/origin/main || exit 1
+QUALITY_MAIN_SHA=$(git rev-parse --verify 'refs/remotes/origin/main^{commit}') || exit 1
+git merge-base --is-ancestor "$QUALITY_MAIN_SHA" HEAD || {
+  echo "stack-coordinator-sync-required: main is not an ancestor of HEAD"
+  exit 1
+}
+git diff "$QUALITY_MAIN_SHA" --name-only || exit 1
+```
+
+Review the full stack against `QUALITY_MAIN_SHA`. Record that fetched SHA,
+the reviewed head and the content tree separately from the direct-parent
+binding. Both gates must be empty on the same head and tree. If `main` moves,
+the coordinator must sync the stack and repeat the affected reviews in order.
+A lower-parent change invalidates every higher layer.
 
 A new service or module added but not yet committed will not appear in
 the tracked diff. Fold the untracked files from `git status` into the review set
@@ -256,45 +262,20 @@ the user explicitly accepts a `NOT PROVEN` screen by name).
 
 ---
 
-## Step 0: Open the PR early
+## Review the actual change
 
-Before the review starts, follow **Early PR and harvests → Open** in
-`docs/playbooks/ship-lane.md`: checkpoint commit, push, open the PR ready for
-review (not a draft), and write the ship state with `status: "prepping"`. Then
-start Phase 1 immediately — do not wait for CI or the bots.
+For a fix, recreate the reported failure where practical. Look for the
+prior fix or production issue when relevant. Compare the affected build,
+platform, state and trigger before concluding a Sentry recurrence has the
+same cause. Keep raw events and personal data out of the PR.
 
-When the diff touches Windows-specific code (named pipes, PowerShell, the
-Windows service manager or installer, path/drive handling, `win32` branches),
-open the PR with `--label windows` so CI runs the native Windows job; other PRs
-skip it.
-
-When the diff is a heavy or high-risk change in a surface Greptile TREX can run
-in its offline Linux sandbox — desktop renderer UI (`apps/desktop/src/renderer/**`),
-marketing site (`apps/web/**`), CLI/headless runtime (`apps/ade-cli/**`), or
-Cloudflare Workers (`apps/account-directory/**`, `apps/push-relay/**`,
-`apps/tunnel-relay/**`, `apps/webhook-relay/**`, `apps/password-key-service/**`) —
-open the PR with `--label trex` so TREX runs sandbox QA (only triggers on PRs
-authored by `arul28`; costs extra credits and ~25 min). Skip `--label trex` for
-small fixes, docs, dependency pins, iOS-only changes, or flows that require live
-external APIs (Clerk, Stripe, GitHub, cloud VMs, macOS/Windows native helpers).
-If adding `--label trex` after open does not trigger the `On PR opened` hook
-(including via `daex prs create --label trex`, which applies labels right after
-creating the PR), check whether TREX started and comment `@greptileai trex` once
-if it did not.
-
-Skip this step only when the branch is `main`, the tree holds changes that do
-not belong to this lane, or the user asked for no PR. Say which one applied.
-When a PR already exists, push the checkpoint only if HEAD is ahead of the
-remote and the push rule allows it. When a ship state file already exists (a
-re-run on a lane in `prepping` or `running`), keep its status, iteration, and
-handled comment ids; the playbook's Open step 5 says which fields change.
-
-Do not push again while the review runs. Each push restarts Greptile's
-15–25-minute review.
-
----
-
-## Phase 1: Thermo Dual-Review → Synthesize + Fix
+Trace one plausible way the fix could still fail. Follow the producer
+through storage and transport to the last consumer. For example, a server
+can correctly shorten retention while a reconnecting client still assumes
+a full day of replay. Check the behavior at that boundary. Pick realistic
+transitions such as an edit during save, a late response after switching
+accounts, a retry with partial state, or a view left open without events.
+Record the strongest counterexample tried and what ruled it out or broke.
 
 ### Track A — Correctness & Security (always runs)
 
@@ -367,11 +348,10 @@ primary lane "Main checkout" through `laneDisplayName` (see **Main checkout**
 in `AGENTS.md`). The stored name "Primary" and the name match in
 `useDraftMachineRouting.ts` stay as they are.
 
-### Synthesis (lead step, after both tracks finish)
+### Synthesis (lead)
 
-1. **Collect** all findings from Tracks A and B.
-2. **Dedupe** — when both tracks report the same `file:line`/issue, merge into
-   one finding and weight it more heavily (overlap = higher signal).
+1. **Collect** the reviewers' findings across both tracks.
+2. **Dedupe** repeated reports by failure and cause. Confirm each independently.
 3. **Severity-rank** every finding: **Blocker / High / Medium / Low** (see the
    definitions in `references/correctness-security-review.md`).
 4. **Verify before applying.** Findings are advisory, not orders. For each one,
@@ -392,53 +372,21 @@ in `AGENTS.md`). The stored name "Primary" and the name match in
    no gap. Do not add tests in `/quality`. `/test` adds one only when it can
    name the critical path, the silent failure that turns the test red, and why
    no existing test catches it.
-5. **Sweep the bug class.** When an accepted finding is a repeated pattern, scan
-   the diff scope for sibling instances and fix them together — stop at touched
-   surfaces and owner boundaries; no refactor beyond the class.
-6. **Apply every finding you accepted in step 4 — all of them, whatever the
-   severity.** Verified means valid; valid means fix it. Medium and Low are not a
-   backlog, and "behavior-preserving" describes *how* you apply a fix, not which
-   findings earn one. This is the entire point of the skill: a run that surfaces
-   real problems and leaves them in the code has cost the user tokens and
-   returned nothing.
-
-   Fix correctness findings and Track B judo moves alike. If a fix is genuinely
-   large (a multi-file extraction, a schema migration), it is still yours to do —
-   do it here, in this run, not "as a follow-up".
-7. **Re-review the fix delta, with a cap.** If step 6 changed code, re-run
-   **both mandatory tracks, A and B,** on the *fix delta* — the changes step 6
-   made, with the full touched files as context. The rest of the branch was
-   already reviewed in this run; do not review it again. New accepted findings
-   → verify (4), apply (6), and re-check the new fix delta. This catches
-   fix-induced correctness regressions and maintainability debt before `/test`
-   or `/ship`.
-
-   **Cap: one full review, then at most two delta re-reviews.** The cap limits
-   how many times you *review*. It never limits what you *fix*. If the second
-   delta re-review still finds anything, run one last delta check, then stop
-   reviewing:
-   - Fix every accepted finding from the last check, at any severity, Low
-     included. Leave those fixes out of the reviewed range: set
-     `qualityReviewedSha` (step 10) to the commit before them, so the next
-     delta review at push time covers them.
-   - **Leftovers** is only for a Low you could not fix in this run, with the
-     reason (for example, the code it needs to change is owned by another
-     lane). A small, clear fix is never a leftover. A finding that matches one
-     of step 8's three gate reasons goes to the gate, not to Leftovers.
-     Leftovers are not gate rows and do not block `/ship`.
-
-   A long chain of re-reviews usually chases fix-induced regressions, not real
-   progress. The cap never moves a finding to the gate; only step 8's three
-   reasons do that.
-
-   **Check pass — once, here.** Do not typecheck or run tests after each fix in
-   steps 6–7. When the last fix is in, run one pass (see **Running checks** in
-   `AGENTS.md`): the typecheck of each package the branch touched, and the test
-   files that cover the touched code (colocated `*.test.ts(x)` and the tests
-   that import it). Never the full suite or all shards; CI is the full gate.
-   On a failure, fix it and re-run only the failed files and the typecheck that
-   failed. This is the branch's only local check pass; `/test` and `/ship`
-   re-check only their own fixes.
+5. **Sweep the bug class.** Search for sibling producers, alternate entry
+   points and downstream assumptions even outside the diff. Follow the
+   affected behavior across clients and hosts. Stop when a path cannot
+   exhibit this failure. Keep unrelated cleanup out of this change. On a
+   stack, report cross-layer fixes to the coordinator and block until resolved.
+6. **Fix every verified finding** in the change at any severity, including
+   maintainability findings and confirmed instances of the same bug. Preserve
+   unrelated work. Use step 8 for decisions you cannot make.
+7. **Review the fix delta.** Recheck what changed and the contracts it can
+   affect. A straightforward correction may need only focused verification.
+   Use fresh independent scrutiny for a new interaction, wider behavior
+   change or repeated failure. If new findings recur, revisit the assumed
+   cause and reproduce the failing sequence before another patch. Continue
+   until clean or explicitly blocked. A round count cannot clear a finding.
+   Pass every accepted correctness finding and its verification to `/test`.
 8. **Gate — the narrow exception, not the escape hatch.** Only three kinds of
    accepted finding may go to the gate unfixed:
    - it needs a **product decision you cannot make** (which of two valid
@@ -453,38 +401,24 @@ in `AGENTS.md`). The stored name "Primary" and the name match in
      capability that merely *has not been ported yet* is not this reason — that
      is a fix you owe under step 6.
 
-   "Structural", "large", "risky", "pre-existing", "out of scope for this PR",
-   and "worth doing deliberately" are **not** gate reasons — those are fixes you
-   owe. If you gate a finding, the report must say which of the three reasons
-   applies and what decision you need. Anything in the Gate table blocks the
-   merge until the author resolves it; `/ship` treats a non-empty gate as a stop.
+   Size alone cannot excuse a verified bug. For an unrelated pre-existing
+   problem, report it separately with evidence and leave it out of this
+   change. For a gate item, name the reason and the decision needed.
+   Anything in the Gate table blocks publication until the author resolves it.
 
    A finding you neither fixed nor gated is a bug in your run.
-9. **Harvest the PR (mandatory when a PR exists).** *After* the independent
-   review, follow **Early PR and harvests → Harvest** in the ship playbook.
-   Run `node scripts/ship-poll.mjs --pr <n> --text` and act on all of it: CI,
-   open review threads, review-body findings (bots put findings outside the
-   diff there, not in a thread), new comments and bot notices. Do not wait for
-   anything still running, and do not substitute a hand-written check. Drop comments
-   this run already fixed. Verify each remaining comment like a Track A/B
-   finding (step 4), then fix it (step 6) and re-review the fix delta (step 7).
-   Rerun each failed CI test file locally. Fix the failures the code causes, and
-   pass any failure caused by a brittle/UI/copy/flaky test to `/test` to delete
-   (or fix setup only if it guards an allowed critical path).
-10. **Commit and apply the push rule.** Commit the reviewed tree
-    (`quality: apply review fixes`) and record its SHA as `qualityReviewedSha`
-    in the ship state — but only when every change in that commit passed a
-    clean review. When step 7's cap left a final fix unreviewed, keep
-    `qualityReviewedSha` at the commit before that fix, so the delta review at
-    push time covers it. Stage only this lane's files; never commit changes that
-    belong to another lane. When Step 0 was skipped and no ship state exists,
-    only commit, print `qualityReviewedSha` in the summary, and do not push —
-    `/ship` Phase 0 reads it from the summary. If every signal on the remote head is terminal, run the
-    playbook's Commit-bound quality revalidation. When `qualityReviewedSha`
-    is HEAD, the delta is empty and this only binds and pushes. When the cap
-    left a fix outside it, review that delta first, like any other push. This starts round 2, which runs while `/test`
-    works. If a bot is still in flight, hold the commit and let `/test` push
-    it.
+9. **Check once.** In the dev loop, hand the focused checks to `/test`
+   so they run on the final combined change. When running standalone, run
+   affected tests and the touched packages' typechecks once, following
+   `AGENTS.md`. Fix failures, review that delta and rerun affected checks.
+   A failure or missing required evidence blocks publication.
+10. **Record the local result.** When clean, commit only this lane's
+    reviewed changes locally and record `qualityReviewedSha` and
+    `HEAD^{tree}` alongside the base and merge-base. Verify the commit
+    contains exactly what was reviewed. If the user requested no commit,
+    report the uncommitted scope and leave the SHA unset. Never claim
+    HEAD covers dirty files. On a blocker, report the reason and omit the
+    clean binding. `/ship` revalidates any later changes before publication.
 
 ---
 
@@ -497,13 +431,13 @@ the three permitted reasons — not findings you chose to defer.
 ```markdown
 ## Quality Summary
 
-### Thermo Dual-Review
-- Findings: [total] (Blocker [n] / High [n] / Medium [n] / Low [n])
-- Auto-applied: [count] (safe correctness fixes + structural judo moves)
-- Re-review passes: [n]
-- Reviewed head: `qualityReviewedSha` [sha]
-- Leftovers (Low from the last capped check that could not be fixed, each with the reason): [list | none]
-- Check pass: typecheck [packages] [PASS | FAIL]; tests [n files, n tests] [PASS | FAIL]
+### Local review
+- Coverage and independent assignments or reason skipped: [...]
+- Failure sequence, sibling paths and consumer evidence: [...]
+- Accepted correctness findings and fixes (one per finding, file:line): [...]
+- Other findings fixed, delta reviews and any blockers: [...]
+- Branch, base branch/SHA, merge-base, qualityReviewedSha and tree: [...]
+- Focused checks: [results | targets handed to /test | blocked, reason]
 
 ### Shared-flow parity
 | Change | Desktop | Web | iPhone |
@@ -511,19 +445,16 @@ the three permitted reasons — not findings you chose to defer.
 | [flow and what changed] | [changed / already equal (file:line) / not supported — reason] | [same] | [same] |
 - Or "not applicable — [reason: no flow on this branch exists on a second client]"
 
-### PR harvest
-- PR: #[n] ([opened by this run | existing | skipped — reason])
-- CI: [n failed → n fixed here, n passed to /test | all green | n jobs still running]
-- Bots: [n comments → n fixed, n already fixed, n rejected with reason | pending: names]
-- Push: [pushed [sha], round 2 running | held — [bot] in flight on [sha]]
-- For /test: [failing test files caused by the test itself, and coverage gaps from step 4 | none]
+### For /test
+- Coverage gaps and affected checks: [targets | none]
+- Existing PR, if any: [number, pending signals or known failed checks]
 
 ### Gate (MERGE-BLOCKING — every row needs an author decision)
 Only three reasons belong here: a product decision you cannot make; a fix that
 is not behavior-preserving on a branch that was not asked to change behavior; or
 a capability whose Windows parity is not achievable. Empty is the expected
-outcome. "Structural / large / out of scope" is not a gate reason — those get
-fixed above.
+outcome. Fix confirmed instances of the same failure even when they
+cross files. Report unrelated pre-existing defects separately.
 
 When empty, print exactly:
 
@@ -540,6 +471,8 @@ Next: /test (pass it the "For /test" list and the accepted correctness
 findings; it adds a test only for a critical path that no existing test
 catches — most branches get none).
 
-**Before you print this:** every accepted finding is in "Auto-applied", the
-Gate section, or (an unfixable Low from the last capped check only, with its reason) Leftovers. If one is in neither, go back to step 6 and fix it.
 ```
+
+Before reporting a clean result, verify that every accepted finding has
+a fix and every decision or blocker is explicit. An unfixed blocker always
+prevents publication.

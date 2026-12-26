@@ -225,6 +225,14 @@ old pairs collapse on read (`collapseLegacySubagentEndEvents`; iOS
   Agent SDK `WebSearch`/`WebFetch` results and citations become sources; MCP
   blocks become paired tool events.
 - Codex `mcpToolCall` keeps plugin/app metadata.
+- **How far a running tool is.** Codex `item/mcpToolCall/progress`, Copilot
+  `tool.execution_progress` and Droid `tool_progress` become a running
+  `tool_result` with `progress: true`. It goes out live only, never into the
+  transcript, and at most twice a second for each tool (`queueToolProgress`);
+  the tool's own result always comes after it. The desktop shows the last line
+  in the working line and on the tool's row (`runningToolProgress`), and drops
+  it when the tool ends. Command rows show their output instead. The iPhone
+  shows it inside the opened tool row only.
 - Cursor `updateTodos` folds into `todo_update` + `plan`.
 - Every event uses the provider item id (plus turn id) as its lifecycle key, so
   updates change one row.

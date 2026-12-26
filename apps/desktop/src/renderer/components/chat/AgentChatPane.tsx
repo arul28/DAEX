@@ -509,6 +509,7 @@ import { deriveRuntimeState, userMessageVisibleText, type PendingSteerEntry } fr
 export { deriveRuntimeState, type PendingSteerEntry } from "./chatRuntimeState";
 import { AskQuestionComposer } from "./AskQuestionComposer";
 import { ApplePlanComposer } from "./ApplePlanCard";
+import { PendingInputStack } from "./PendingInputStack";
 import {
   findUserMessageForTurn,
   parentUserMessageAt,
@@ -9133,9 +9134,14 @@ function AgentChatPaneContent({
   // above-composer slot and leave the composer live. The partition is
   // `blocking === false` rather than "is it steering", because the placement
   // follows from the card not gating sends, not from which provider raised it.
-  const steeringPendingInput = selectedPendingInputs.find((entry) =>
-    isNonBlockingPendingRequest(entry.request),
-  ) ?? null;
+  const nonBlockingPendingInputs = useMemo(
+    () => selectedPendingInputs.filter((entry) => isNonBlockingPendingRequest(entry.request)),
+    [selectedPendingInputs],
+  );
+  const [focusedSteeringItemId, setFocusedSteeringItemId] = useState<string | null>(null);
+  const steeringPendingInput = nonBlockingPendingInputs.find((entry) => entry.itemId === focusedSteeringItemId)
+    ?? nonBlockingPendingInputs[0]
+    ?? null;
   const steeringNativeCard = readNativeInputCard(steeringPendingInput?.request);
   const blockingPendingInputs = useMemo(
     () => selectedPendingInputs.filter((entry) => !isNonBlockingPendingRequest(entry.request)),
@@ -29746,6 +29752,8 @@ function AgentChatPaneContent({
           // Opaque: it can float over transcript text (ChatSurfaceShell `overlayFooter`).
           className="mx-auto w-full max-w-[var(--chat-column,52rem)] bg-[color:var(--chat-canvas-bg)]"
         >
+          {/* Two helpers can ask at once; it draws nothing for one card. */}
+          <PendingInputStack entries={nonBlockingPendingInputs} activeItemId={steeringPendingInput.itemId} onSelect={setFocusedSteeringItemId} />
           {steeringNativeCard?.kind === "apple-plan" ? (
             <ApplePlanComposer
               key={`${composerSessionId}:${steeringPendingInput.itemId}`}
