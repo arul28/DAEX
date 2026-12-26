@@ -961,6 +961,21 @@ describe("the person's device pick", () => {
         approved: true,
         alwaysAllowed: async () => ({ allow: false, reason: "not_eligible" }),
       })).resolves.toMatchObject({ picked: true });
+
+      // 5. Non-auto-eligible picks (`mac` / Cloud host) pass `alwaysAllowed: null` so explicit saved picks do not expire at 2m.
+      cloudAt.chatPicks.set("mac-c:mac", {
+        place: `machine:${STUDIO}`,
+        label: "Mac Studio",
+        price: null,
+        at: new Date(currentNowMs).toISOString(),
+      });
+      await expect(cloudAt.service.authorize({
+        kind: "mac",
+        chatSessionId: "mac-c",
+        laneId: "L1",
+        target: `machine:${STUDIO}`,
+        alwaysAllowed: null,
+      })).resolves.toMatchObject({ picked: true });
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

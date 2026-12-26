@@ -223,9 +223,9 @@ describe("createCtoOperatorTools", () => {
       const interrupted = await (tools.interruptChat as any).execute({ sessionId: "chat-7", machine: "Studio" });
 
       expect(runAction.mock.calls.map(([target, call]) => [(target as typeof studio).machineId, call])).toEqual([
-        ["studio-id", { domain: "chat", action: "steer", args: { sessionId: "chat-7", text: "stop", dispatchMode: "inline", metadata: { sentBy: { kind: "cto", sessionId: "cto-current" } } } }],
-        ["studio-id", { domain: "chat", action: "cancelSteer", args: { sessionId: "chat-7", steerId: "steer-9" } }],
-        ["studio-id", { domain: "chat", action: "interrupt", args: { sessionId: "chat-7" } }],
+        ["studio-id", { domain: "chat", action: "steer", args: { sessionId: "chat-7", text: "stop", dispatchMode: "inline", metadata: { sentBy: { kind: "cto", sessionId: "cto-current" } } }, callerChatSessionId: "cto-current" }],
+        ["studio-id", { domain: "chat", action: "cancelSteer", args: { sessionId: "chat-7", steerId: "steer-9" }, callerChatSessionId: "cto-current" }],
+        ["studio-id", { domain: "chat", action: "interrupt", args: { sessionId: "chat-7" }, callerChatSessionId: "cto-current" }],
       ]);
       expect(deps.steerChat).not.toHaveBeenCalled();
       expect(deps.interruptChat).not.toHaveBeenCalled();

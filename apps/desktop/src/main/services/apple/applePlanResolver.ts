@@ -1627,7 +1627,7 @@ export function resolveMobilePlan(input: {
         // local peer was explicitly turned OFF after the pick or is currently busy
         // past the 2-minute immediate-override grace window.
         if (!price || (price !== APPLE_PLAN_UNPRICED && devicePickPriceHolds(savedPref.price, price))) {
-          if (!price && saved.id.startsWith("peer-mac:") && saved.machineKey) {
+          if (!facts.host.isCloudHost && !price && saved.id.startsWith("peer-mac:") && saved.machineKey) {
             const peer = facts.fleet.peers.find((p) => !p.isCloudMac && p.machineKey === saved.machineKey) ?? null;
             if (peer) {
               const decision = peerDecision(peer);

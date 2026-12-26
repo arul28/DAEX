@@ -5847,10 +5847,14 @@ export function createMultiProjectRpcRequestHandler(
           if (!located) {
             throw new Error("DAEX couldn't verify where this chat's device work is allowed to run. Ask the person first.");
           }
-          const [{ deviceWorkFor }, { readHydratedMachineChecksSetting }] = await Promise.all([
+          const [{ deviceWorkFor }, { isAutoAllowedChecksDomain, readHydratedMachineChecksSetting }] = await Promise.all([
             import("../../desktop/src/main/services/adeActions/registry"),
             import("../../desktop/src/shared/machineChecksTrust"),
           ]);
+          const eligibleForAutoChecks = !target.ownRunner
+            && !target.isCloud
+            && !isAdeCloudComputer()
+            && isAutoAllowedChecksDomain(work.domain, kind);
           const autoAllowChecks = async () => {
             const [setting, health]: [
               Awaited<ReturnType<typeof readHydratedMachineChecksSetting>>,
@@ -5884,7 +5888,7 @@ export function createMultiProjectRpcRequestHandler(
             targetLabel: target.ownRunner ? undefined : target.machineName,
             why: devicePickReasonOfAction(work.action),
             approved: target.ownRunner,
-            alwaysAllowed: target.ownRunner ? null : autoAllowChecks,
+            alwaysAllowed: eligibleForAutoChecks ? autoAllowChecks : null,
           });
         }
         : undefined;

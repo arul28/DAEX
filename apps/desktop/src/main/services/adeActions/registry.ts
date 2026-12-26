@@ -957,25 +957,34 @@ function buildAccountSettingsDomainService(
     list: (...args: Parameters<Store["list"]>) => store.list(...args),
     deletedKeys: (...args: Parameters<Store["deletedKeys"]>) => store.deletedKeys(...args),
     get: (...args: Parameters<Store["get"]>) => store.get(...args),
-    set: async (...args: Parameters<Store["set"]>) => {
+    set: (...args: Parameters<Store["set"]>) => {
       const [scope, key, value] = args;
       guard(key);
-      await assertNotCloudChecksKey(scope, key, value, false);
+      const plainKey = splitAccountDeviceSettingKey(typeof key === "string" ? key.trim() : "")?.key
+        ?? (typeof key === "string" ? key.trim() : "");
+      if (machineChecksKeyFromSetting(plainKey)) {
+        return assertNotCloudChecksKey(scope, key, value, false).then(() => store.set(...args));
+      }
       if (scope === "all" && key === MCP_SERVERS_SETTING_KEY && store.hasRelay()
         && store.get(scope, key) === undefined && !store.health().lastSyncedAt) {
         // The caller composed a replacement from an empty cache. If the first
         // pull finds anything, the caller must rebuild its edit from that list.
-        const result = await store.sync();
-        if (result !== "ready" || store.get(scope, key) !== undefined) {
-          throw new AdeExpectedError(`Check the MCP server list again before saving. ${BRAND.NAME} needs the latest list from your account.`, "user");
-        }
-        return store.set(...args);
+        return store.sync().then((result) => {
+          if (result !== "ready" || store.get(scope, key) !== undefined) {
+            throw new AdeExpectedError(`Check the MCP server list again before saving. ${BRAND.NAME} needs the latest list from your account.`, "user");
+          }
+          return store.set(...args);
+        });
       }
       return store.set(...args);
     },
-    remove: async (...args: Parameters<Store["remove"]>) => {
+    remove: (...args: Parameters<Store["remove"]>) => {
       guard(args[1]);
-      await assertNotCloudChecksKey(args[0], args[1], undefined, true);
+      const plainKey = splitAccountDeviceSettingKey(typeof args[1] === "string" ? args[1].trim() : "")?.key
+        ?? (typeof args[1] === "string" ? args[1].trim() : "");
+      if (machineChecksKeyFromSetting(plainKey)) {
+        return assertNotCloudChecksKey(args[0], args[1], undefined, true).then(() => store.remove(...args));
+      }
       return store.remove(...args);
     },
     sync: () => store.sync(),

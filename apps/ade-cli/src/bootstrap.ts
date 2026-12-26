@@ -2731,7 +2731,7 @@ export async function createAdeRuntime(args: {
             { devicePickKindOfAction, devicePickReasonOfAction },
             { DEVICE_PLACE_CLOUD_LINUX, DEVICE_PLACE_CLOUD_MAC, DEVICE_PLACE_HERE, machinePlace },
             { isAdeCloudComputer },
-            { evaluatePeerAutoChecks, readHydratedMachineChecksSetting },
+            { evaluatePeerAutoChecks, isAutoAllowedChecksDomain, readHydratedMachineChecksSetting },
           ] = await Promise.all([
             import("../../desktop/src/main/services/adeActions/registry"),
             import("../../desktop/src/main/services/devicePicks/devicePickActions"),
@@ -2750,13 +2750,17 @@ export async function createAdeRuntime(args: {
             });
             return;
           }
+          const eligibleForAutoChecks = !target.ownRunner
+            && !target.isCloud
+            && !isAdeCloudComputer()
+            && isAutoAllowedChecksDomain(target.domain, kind);
           const autoAllowChecks = async () => {
             const [setting, health] = await Promise.all([
               readHydratedMachineChecksSetting(runtime.accountSettingsStore, target.machineKey, { logger }),
               readRegisteredPeerHealth(target.machineKey, 2_500),
             ]);
             return evaluatePeerAutoChecks({
-              verifiedOwn: target.verifiedOwn === true,
+              verifiedOwn: target.verifiedOwn,
               isCloud: target.isCloud,
               ownRunner: target.ownRunner,
               hostIsCloud: isAdeCloudComputer(),
@@ -2777,7 +2781,7 @@ export async function createAdeRuntime(args: {
             targetLabel: target.ownRunner ? undefined : target.machineName,
             why: devicePickReasonOfAction(target.action),
             approved: target.ownRunner,
-            alwaysAllowed: target.ownRunner ? null : autoAllowChecks,
+            alwaysAllowed: eligibleForAutoChecks ? autoAllowChecks : null,
           });
         },
         // Another project open on this machine, reached through the brain.
