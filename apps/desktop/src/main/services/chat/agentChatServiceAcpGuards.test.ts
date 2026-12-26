@@ -818,7 +818,7 @@ describe("Qwen's own Plan mode", () => {
         sessionId,
         toolCall: { toolCallId: "plan-1", title: "Plan:", kind: "switch_mode", rawInput: { plan: "# The plan" }, _meta: { toolName: "exit_plan_mode" } },
         options: [
-          { optionId: "restore_previous", name: "Yes, restore previous mode", kind: "allow_once" },
+          { optionId: "restore_previous", name: `Yes, restore previous mode (${permissionMode === "plan" ? "auto" : "yolo"})`, kind: "allow_once" },
           { optionId: "proceed_always", name: "Yes, and auto-accept edits", kind: "allow_always" },
           { optionId: "proceed_once", name: "Yes, and manually approve edits", kind: "allow_once" },
           { optionId: "cancel", name: "No, keep planning", kind: "reject_once" },

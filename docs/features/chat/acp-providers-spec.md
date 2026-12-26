@@ -179,7 +179,9 @@ quirks, cancel/close/usage behavior and the slash-command allowlist.
   no `current_mode_update`, so DAEX records the mode it set.
 - Leaving Plan: `exit_plan_mode` asks through `session/request_permission` with
   the Markdown in `rawInput.plan`. DAEX shows the shared plan card, also in Full
-  access. Implement answers `restore_previous` (the mode before Plan), or
+  access. The bridge drops options that switch the mode, but keeps them here
+  (`asksToLeavePlan`): Qwen's label is "Yes, restore previous mode (yolo)".
+  Implement answers `restore_previous` (the mode before Plan), or
   `proceed_always` when the person put the chat in Plan: Qwen's own "previous"
   there is its broader `auto`, and the chat then shows Edit, the lowest mode
   above Plan that a Qwen chat offers. Keep planning answers `cancel`: Qwen ends

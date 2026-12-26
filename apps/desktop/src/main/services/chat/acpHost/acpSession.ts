@@ -765,7 +765,9 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
     if (seenToolCallIds.size > 256) seenToolCallIds.delete(seenToolCallIds.values().next().value as string);
   };
 
+  const ownPlanMode = dialect.ownPlanMode;
   const permissionBridge: AcpPermissionBridge = createAcpPermissionBridge({
+    ...(ownPlanMode ? { asksToLeavePlan: (toolCall) => ownPlanMode.readPlanExit(toolCall) !== null } : {}),
     callbacks: {
       onPermissionRequested: (pending) => {
         // Counted before the card is raised. Whether the user answers is the

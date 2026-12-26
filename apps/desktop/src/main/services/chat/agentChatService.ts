@@ -34823,9 +34823,10 @@ export function createAgentChatService(args: {
       ...(session.cursorModeId != null ? { cursorModeId: session.cursorModeId } : {}),
       ...(session.cursorModeSnapshot ? { cursorModeSnapshot: session.cursorModeSnapshot } : {}),
       // An ACP session has no interaction mode of its own, so the word that ends the plan is said here.
-      ...(managed.runtime?.kind === "acp" && managed.runtime.dialect.ownPlanMode
-        ? managed.acpAgentPlans ? ACP_AGENT_PLANS_FIELDS : { interactionMode: "default" as const }
-        : {}),
+      ...(managed.acpAgentPlans ? ACP_AGENT_PLANS_FIELDS
+        : managed.runtime?.kind === "acp" && managed.runtime.dialect.ownPlanMode && resolveAcpPermissionMode(session) !== "plan"
+          ? { interactionMode: "default" as const }
+          : {}),
     });
   };
 
@@ -49029,7 +49030,8 @@ export function createAgentChatService(args: {
         if (answered) return;
         answered = true;
         runtime.openPermissionIds.delete(cardItemId);
-        if (planApproval && planAnswerApproves(response)) {
+        const approvesPlan = plan !== null && planAnswerApproves(response);
+        if (planApproval && approvesPlan) {
           pending.select(planApproval.optionId);
           return;
         }
@@ -49039,7 +49041,7 @@ export function createAgentChatService(args: {
         const option = chooseProviderOption(
           acpProviderOptions(pending),
           plan && response.decision !== "cancel"
-            ? planAnswerApproves(response) ? "accept" : "decline"
+            ? approvesPlan ? "accept" : "decline"
             : response.decision ?? "decline",
           plan ? null : pickedOptionCandidates(response),
         );
@@ -49051,7 +49053,7 @@ export function createAgentChatService(args: {
         // The agent's "keep planning" has no room for words and ends the turn:
         // what the person wrote on the plan card is their next message. Queued,
         // because the ending turn would take it and never answer.
-        const feedback = plan && response.decision === "decline" ? response.responseText?.trim() : "";
+        const feedback = plan && !approvesPlan && response.decision !== "cancel" ? response.responseText?.trim() : "";
         if (feedback) {
           queueMicrotask(() => {
             void messageSession({ sessionId: managed.session.id, text: feedback, kind: "queue" }, { sentByUser: true })

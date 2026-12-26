@@ -530,7 +530,7 @@ export type AcpTurnOutcomeCheck = (response: AcpPromptResponse | null) => Promis
 export type AcpOwnPlanMode = {
   /** The `mode` value of the agent's Plan mode. */
   modeId: string;
-  /** The plan (Markdown) in a request to leave Plan mode; null for any other request. */
+  /** The plan (Markdown) in a request to leave Plan mode, or a line that says it has none; null for any other request. */
   readPlanExit(toolCall: AcpToolCallUpdate): string | null;
   /**
    * The options that approve the plan, the best one first. `pickedByPerson`: the

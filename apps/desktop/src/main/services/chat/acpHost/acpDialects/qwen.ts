@@ -386,7 +386,11 @@ export const qwenPlanMode: AcpOwnPlanMode = {
   modeId: "plan",
   readPlanExit: (toolCall) => {
     if (asRecord(toolCall._meta)?.toolName !== "exit_plan_mode") return null;
-    return toOptionalString(asRecord(toolCall.rawInput)?.plan);
+    const block = Array.isArray(toolCall.content) ? asRecord(asRecord(toolCall.content[0])?.content) : null;
+    return toOptionalString(asRecord(toolCall.rawInput)?.plan)
+      ?? toOptionalString(block?.text)
+      // Still the person's to answer, in Full access too.
+      ?? "Qwen did not send the text of its plan.";
   },
   approveOptionIds: ({ pickedByPerson }) => (pickedByPerson ? ["proceed_always", "proceed_once"] : ["restore_previous", "proceed_once"]),
 };
