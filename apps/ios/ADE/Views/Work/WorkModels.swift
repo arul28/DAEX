@@ -318,6 +318,8 @@ struct WorkAgentCardModel: Hashable {
   var allow: Bool = true
   /// `approve`: what the command does, in the provider's own words.
   var summary: WorkAgentCardCommandSummary? = nil
+  /// The agent stops waiting after a while (`providerMetadata.timeLimit`).
+  var timeLimit: WorkAgentCardTimeLimit? = nil
 }
 
 /// `AgentCardCommandSummary` in agentCard.ts. The strip draws it first, then
@@ -372,6 +374,16 @@ enum WorkAgentCardLabels {
   static let receiptDeclined = "Declined"
   static let receiptCancelled = "Cancelled"
   static let receiptFailed = "Failed"
+  static func timeWaits(_ waits: TimeInterval) -> String { "Waits ~\(max(1, Int((waits / 60).rounded()))) min" }
+  static let timeEnding = "Expires in ~15 s"
+  static let timedOut = "Timed out"
+  static func stoppedWaiting(_ asker: String, _ waits: TimeInterval, _ without: String) -> String {
+    "\(asker) stopped waiting after \(Int(waits.rounded())) s and continued without \(without)."
+  }
+  static let withoutCommand = "running this command"
+  static let withoutAnswer = "this permission"
+  static let askToRetry = "Ask to retry"
+  static let dismiss = "Dismiss"
   static func answeredOn(_ device: String) -> String { "Answered on \(device)" }
   static let answeredElsewhere = "Answered elsewhere"
   static func waking(_ machine: String) -> String { "Waking \(machine)…" }

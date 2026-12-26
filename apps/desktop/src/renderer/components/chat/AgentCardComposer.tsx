@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type ComponentProps, type ReactNode } from "react";
 import type { AgentChatApprovalDecision, OpenProjectBinding, PendingInputRequest } from "../../../shared/types";
-import { AGENT_CARD_LABELS, type AgentCardV1 } from "../../../shared/agentCard";
+import { AGENT_CARD_LABELS, stoppedWaitingText, type AgentCardV1 } from "../../../shared/agentCard";
+import { readPendingInputTimeLimit } from "../../../shared/pendingInputTimeLimit";
 import { readNativeInputCard } from "../../../shared/nativeInputCards";
 import { mcpCatalogueEntry } from "../../../shared/mcpCatalogue";
 import { PublishProjectCard } from "./PublishProjectCard";
@@ -10,6 +11,7 @@ import { ApprovalText } from "./ApprovalText";
 import { approvalDescriptionText, approvalDetailIsRedundant, approvalRequestDetail, type ApprovalRequestDetail } from "./approvalRequestDetail";
 import { PromptCard, PromptCardChip, usePromptCardAsker } from "./PromptCard";
 import { McpTile, PlugArt } from "./promptCardArt";
+import { CardTimeLine, CardTimeNote, useCardTimeLimit } from "./CardTimeLimit";
 import {
   CardActionRow,
   CardError,
@@ -38,6 +40,10 @@ function asWords(text: string): string {
 
 export function AgentCardComposer(props: {
   request: PendingInputRequest;
+  /** The chat, for its computer's clock (`hostClock.ts`). */
+  sessionId?: string | null;
+  /** Set once the agent stopped waiting: the card says so, and answers nothing any more. */
+  timedOut?: TimedOutActions | null;
   card: AgentCardV1;
   chatProvider?: string | null;
   runtimePin?: OpenProjectBinding | null;
@@ -67,8 +73,12 @@ export function AgentCardComposer(props: {
   return <AgentCardComposerBody {...props} />;
 }
 
+type TimedOutActions = { onRetry: () => void; onDismiss: () => void };
+
 function AgentCardComposerBody({
   request,
+  sessionId,
+  timedOut,
   card,
   chatProvider,
   runtimePin,
@@ -76,21 +86,7 @@ function AgentCardComposerBody({
   error,
   restoredNote,
   onAnswer,
-}: {
-  request: PendingInputRequest;
-  card: AgentCardV1;
-  chatProvider?: string | null;
-  runtimePin?: OpenProjectBinding | null;
-  responding: boolean;
-  error: string | null;
-  /** A Deny's reason from an answer that failed, so the retry keeps it. */
-  restoredNote?: string | null;
-  /**
-   * `answers` carries a provider option the card picked (ACP's reject always,
-   * Copilot's whole-site allow); `note` is a Deny's typed reason.
-   */
-  onAnswer: (decision: AgentChatApprovalDecision, answers?: Record<string, string[]>, note?: string | null) => void | Promise<boolean>;
-}) {
+}: ComponentProps<typeof AgentCardComposer>) {
   const itemId = request.itemId ?? request.requestId;
   const [clicked, setClicked] = useState<string | null>(null);
   const [opened, setOpened] = useState(false);
@@ -143,10 +139,27 @@ function AgentCardComposerBody({
   // An MCP server's sign-in plugs that app in. A command or a tool comes up
   // all day, so it has no picture.
   const signInTo = card.body.kind === "link" ? mcpCatalogueEntry(serverName) : null;
-  const onKeyDown = cardEscapeHandler({ responding: busyId != null, onDecline: decline });
+  const close = timedOut?.onDismiss ?? decline;
+  const onKeyDown = cardEscapeHandler({ responding: !timedOut && busyId != null, onDecline: close });
+  const limit = readPendingInputTimeLimit(request);
+  const time = useCardTimeLimit(limit, sessionId);
 
   let body: ReactNode = null;
-  if (card.body.kind === "link") {
+  if (timedOut) {
+    body = (
+      <>
+        {card.body.kind === "approve" ? <ApproveSubject request={request} card={card} /> : null}
+        <p className="ade-pc-foot" role="status">{stoppedWaitingText(request, limit?.waitsMs ?? 60_000)}</p>
+        <CardActionRow
+          actions={[
+            { id: "retry", label: AGENT_CARD_LABELS.askToRetry, tone: "secondary", onClick: timedOut.onRetry, testId: "agent-card-ask-to-retry" },
+            { id: "dismiss", label: AGENT_CARD_LABELS.dismiss, tone: "quiet", onClick: timedOut.onDismiss, testId: "agent-card-dismiss" },
+          ]}
+          busyId={null}
+        />
+      </>
+    );
+  } else if (card.body.kind === "link") {
     const link = card.body;
     const open = () => {
       // The browser opens beside the chat (Work's tools pane) or in the
@@ -250,17 +263,22 @@ function AgentCardComposerBody({
         <CardActionRow
           actions={actions}
           busyId={busyId}
-          trail={approve.denyNote && !noteOpen ? (
-            <button
-              type="button"
-              className="ade-pc-btn"
-              data-kind="quiet"
-              data-testid="agent-card-deny-note-toggle"
-              disabled={busyId != null}
-              onClick={() => setNoteOpen(true)}
-            >
-              {AGENT_CARD_LABELS.denyWithNote}
-            </button>
+          trail={(approve.denyNote && !noteOpen) || limit ? (
+            <>
+              {approve.denyNote && !noteOpen ? (
+                <button
+                  type="button"
+                  className="ade-pc-btn"
+                  data-kind="quiet"
+                  data-testid="agent-card-deny-note-toggle"
+                  disabled={busyId != null}
+                  onClick={() => setNoteOpen(true)}
+                >
+                  {AGENT_CARD_LABELS.denyWithNote}
+                </button>
+              ) : null}
+              {limit ? <CardTimeNote limit={limit} ending={time.ending} /> : null}
+            </>
           ) : null}
         />
         {request.subagent && approve.allowForChat ? (
@@ -295,13 +313,20 @@ function AgentCardComposerBody({
       question={card.headline}
       art={signInTo ? <PlugArt app={<McpTile entry={signInTo} size={56} />} /> : undefined}
       sky="60% 35%"
-      chips={via.map((name, index) => <PromptCardChip key={`${index}:${name}`} title={name}>{name}</PromptCardChip>)}
-      onClose={decline}
-      closeLabel="Not now (Esc)"
+      chips={(
+        <>
+          {via.map((name, index) => <PromptCardChip key={`${index}:${name}`} title={name}>{name}</PromptCardChip>)}
+          {timedOut ? <PromptCardChip testId="agent-card-timed-out">{AGENT_CARD_LABELS.timedOut}</PromptCardChip> : null}
+        </>
+      )}
+      rootProps={timedOut ? { "data-timed-out": "" } : undefined}
+      onClose={close}
+      closeLabel={timedOut ? "Dismiss (Esc)" : "Not now (Esc)"}
       closeTestId={`agent-card-${card.body.kind}-close`}
-      closeDisabled={busyId != null || responding}
+      closeDisabled={!timedOut && (busyId != null || responding)}
       onKeyDown={onKeyDown}
     >
+      {limit && !timedOut ? <CardTimeLine limit={limit} goneMs={time.goneMs} ending={time.ending} /> : null}
       {card.detail && card.body.kind !== "approve" ? (
         <div className="ade-acf-detail" data-testid="agent-card-detail">
           <ApprovalText as="div" text={redactCommandLine(card.detail)} />

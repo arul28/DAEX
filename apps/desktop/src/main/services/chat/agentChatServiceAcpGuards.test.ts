@@ -356,6 +356,49 @@ describe("Antigravity chats", () => {
     expect(answers).toEqual(["allow", "allow", "deny", "deny"].map((optionId) => ({ outcome: { outcome: "selected", optionId } })));
   });
 
+  // agy stops waiting on a subagent's question after a minute, sends no cancel, and ignores a later answer.
+  it("closes a subagent's question that agy stopped waiting on, and lets a late answer send and save nothing", async () => {
+    const childCall = "0f3c2a1b-1111-4222-8333-444455556666:call-1";
+    const rawInput = { CommandLine: "npm test" };
+    const options = [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }];
+    const answered: string[] = [];
+    let timeOut = () => {};
+    const { service, ofType } = open(async (agent, sessionId) => {
+      const ask = (toolCallId: string) => agent.callClient("session/request_permission", {
+        sessionId, toolCall: { toolCallId, title: "run_command", kind: "execute", rawInput }, options,
+      }).then(() => { answered.push(toolCallId); });
+      timeOut = () => {
+        agent.emitUpdate(sessionId, { sessionUpdate: "tool_call_update", toolCallId: childCall, status: "in_progress" });
+        agent.emitUpdate(sessionId, {
+          sessionUpdate: "tool_call_update", toolCallId: childCall, status: "failed",
+          content: [{ type: "content", content: { type: "text", text: "Permission prompt timed out waiting for user response after 60s" } }],
+        });
+      };
+      void ask(childCall);
+      // The same command, asked by the main agent: "Allow for this chat" on the late card must not cover it.
+      await vi.waitFor(() => expect(ofType("pending_input_resolved")).toHaveLength(1));
+      await ask("main-call");
+    });
+    const { id: sessionId } = await service.createSession({
+      laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon", modelId: "antigravity/gemini-4-neon", acpPermissionMode: "default",
+    });
+    const send = service.sendMessage({ sessionId, text: "test it" });
+    await vi.waitFor(() => expect(ofType("approval_request")).toHaveLength(1));
+    timeOut();
+    await vi.waitFor(() => expect(ofType("approval_request")).toHaveLength(2));
+    const [child, main] = ofType("approval_request").map((event) => event.detail.request);
+    expect(child).toMatchObject({ subagent: { key: childCall.split(":")[0] }, providerMetadata: { timeLimit: { waitsMs: 60_000 } } });
+    expect([main.subagent, main.providerMetadata?.timeLimit]).toEqual([undefined, undefined]);
+
+    await expect(service.respondToInput({ sessionId, itemId: childCall, decision: "accept_for_session" })).rejects.toThrow("timed out");
+    await service.respondToInput({ sessionId, itemId: "main-call", decision: "decline" });
+    await vi.waitFor(() => expect(ofType("done")).toHaveLength(1));
+    await send;
+    expect(ofType("pending_input_resolved").filter((event) => event.itemId === childCall))
+      .toEqual([expect.objectContaining({ resolution: "cancelled", answers: { __closed: "timed_out" } })]);
+    expect(answered).toEqual(["main-call"]);
+  });
+
   it("runs a read in plan mode without a card, except when the host's policy asks", async () => {
     const answers: unknown[] = [];
     const { service, ofType } = open(async (agent, sessionId) => {

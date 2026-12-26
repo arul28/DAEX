@@ -147,6 +147,8 @@ export type AcpPendingPermission = {
   toolCall: AcpToolCallUpdate;
   options: AcpNormalizedPermissionOption[];
   turnId: string | null;
+  /** When the agent asked, by this computer's clock. */
+  askedAtMs: number;
   /** Optional vendor `_meta` on the `session/request_permission` params (e.g. Antigravity 1.5.25 `autoReview`). */
   meta?: Readonly<Record<string, unknown>>;
   /** Answer with one of the offered option ids. Safe to call twice. */
@@ -159,8 +161,14 @@ export type AcpPermissionBridgeCallbacks = {
   /** Raise a card. The bridge is waiting for `select` or `cancel`. */
   onPermissionRequested: (pending: AcpPendingPermission) => void;
   /** The request settled. Drop the card. */
-  onPermissionSettled: (requestId: string, outcome: "selected" | "cancelled" | "closed") => void;
+  onPermissionSettled: (requestId: string, outcome: AcpPermissionOutcome) => void;
 };
+
+/**
+ * How a request ended. `timed_out` and `dropped`: the agent stopped waiting by
+ * itself (`stoppedWaiting`), so nobody's answer closed it.
+ */
+export type AcpPermissionOutcome = "selected" | "cancelled" | "closed" | "timed_out" | "dropped";
 
 export type AcpPermissionBridge = {
   /** Wire this into `connection.onRequest("session/request_permission", ...)`. */
@@ -169,6 +177,12 @@ export type AcpPermissionBridge = {
   cancelAll(reason: string): void;
   /** Reject every open request. Call this when the connection goes away. */
   rejectAll(reason: string): void;
+  /**
+   * The agent said that it no longer waits on the open request about this tool
+   * call. Nothing is sent: the agent has moved on, and Antigravity reads a
+   * `cancelled` answer as a refusal, which stops the whole subagent.
+   */
+  stoppedWaiting(toolCallId: string, outcome: "timed_out" | "dropped"): void;
   /** Open request ids, oldest first. Diagnostics and tests. */
   openRequestIds(): string[];
   /** Current turn id stamped onto new requests. */
@@ -176,6 +190,7 @@ export type AcpPermissionBridge = {
 };
 
 type OpenRequest = {
+  toolCallId: string;
   settle: (response: AcpRequestPermissionResponse) => void;
   fail: (error: Error) => void;
   settled: boolean;
@@ -257,7 +272,7 @@ export function createAcpPermissionBridge(args: CreateAcpPermissionBridgeArgs): 
           return;
         }
         const requestId = nextId();
-        open.set(requestId, { settle: resolve, fail: reject, settled: false });
+        open.set(requestId, { toolCallId: request.toolCall.toolCallId, settle: resolve, fail: reject, settled: false });
         const modeAnswers = args.asksToLeavePlan?.(request.toolCall) === true;
         const options = request.options.filter((option) => modeAnswers || !isModeSwitchPermissionOption(option)).map(normalizePermissionOption);
         const offered = new Set(options.map((option) => option.optionId));
@@ -268,6 +283,7 @@ export function createAcpPermissionBridge(args: CreateAcpPermissionBridgeArgs): 
           toolCall: request.toolCall,
           options,
           turnId,
+          askedAtMs: Date.now(),
           ...(requestMeta ? { meta: requestMeta } : {}),
           select: (optionId: string) => {
             // Only an offered option answers the agent: a mode switch, or any
@@ -303,6 +319,14 @@ export function createAcpPermissionBridge(args: CreateAcpPermissionBridgeArgs): 
         open.delete(requestId);
         entry.fail(new Error(`ACP permission request abandoned: ${reason}`));
         args.callbacks.onPermissionSettled(requestId, "closed");
+      }
+    },
+    stoppedWaiting: (toolCallId, outcome) => {
+      for (const [requestId, entry] of [...open.entries()]) {
+        if (entry.toolCallId !== toolCallId || entry.settled) continue;
+        entry.settled = true;
+        open.delete(requestId);
+        args.callbacks.onPermissionSettled(requestId, outcome);
       }
     },
     openRequestIds: () => [...open.keys()],

@@ -2320,7 +2320,8 @@ func workReadAgentCard(detail: String?) -> WorkAgentCardModel? {
     kind: kind,
     headline: headline,
     detail: optionalString(card["detail"]),
-    serverName: optionalString(asker?["serverName"])
+    serverName: optionalString(asker?["serverName"]),
+    timeLimit: workReadAgentCardTimeLimit(metadata)
   )
   switch kind {
   case .link:
@@ -2877,6 +2878,8 @@ struct WorkPendingInputQueue: Equatable {
   /// The provider-native subagent that raised each card (`detail.request.subagent`),
   /// by item id. A card missing here is the chat's own agent's.
   var subagentByItemId: [String: WorkPendingSubagent] = [:]
+  /// Closed cards that still say "Timed out" (`WorkTimedOutCardFold`). Never answerable.
+  var timedOut: [WorkPendingInputItem] = []
 
   static let empty = WorkPendingInputQueue(items: [], sweptItemIds: [])
 
@@ -2915,7 +2918,10 @@ func derivePendingWorkInputs(from transcript: [WorkChatEnvelope]) -> [WorkPendin
 
 func deriveWorkPendingInputQueue(from transcript: [WorkChatEnvelope]) -> WorkPendingInputQueue {
   let sweepState = workPendingInputSweepState(from: transcript)
-  let openIds = sweepState.allItemIds
+  var timedOutCards = WorkTimedOutCardFold()
+  for envelope in sortedWorkChatEnvelopes(transcript) { timedOutCards.consume(envelope) }
+  let timedOutIds = timedOutCards.itemIds
+  let openIds = sweepState.allItemIds.union(timedOutIds)
   var seen = Set<String>()
   var results: [WorkPendingInputItem] = []
   // Question text of every gate that arrived wrapped in an `approval_request` /
@@ -2980,6 +2986,8 @@ func deriveWorkPendingInputQueue(from transcript: [WorkChatEnvelope]) -> WorkPen
       continue
     }
   }
+  let timedOut = timedOutIds.compactMap { itemId in results.first { $0.itemId == itemId } }
+  if !timedOut.isEmpty { results.removeAll { timedOutIds.contains($0.itemId) } }
   let items: [WorkPendingInputItem]
   if rawToolCallQuestionTexts.isEmpty || wrappedQuestionTexts.isEmpty {
     items = results
@@ -2994,12 +3002,13 @@ func deriveWorkPendingInputQueue(from transcript: [WorkChatEnvelope]) -> WorkPen
     }
   }
   guard !sweepState.sweptItemIds.isEmpty else {
-    return WorkPendingInputQueue(items: items, sweptItemIds: [], subagentByItemId: subagentByItemId)
+    return WorkPendingInputQueue(items: items, sweptItemIds: [], subagentByItemId: subagentByItemId, timedOut: timedOut)
   }
   return WorkPendingInputQueue(
     items: items,
     sweptItemIds: sweepState.sweptItemIds.intersection(items.map(\.itemId)),
-    subagentByItemId: subagentByItemId
+    subagentByItemId: subagentByItemId,
+    timedOut: timedOut
   )
 }
 

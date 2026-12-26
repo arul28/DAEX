@@ -5882,6 +5882,20 @@ private struct WorkAgentCardPreviewGallery: View {
     subjectLabel: "npm test -- --watch=false rm -rf build"
   )
 
+  /// An Antigravity subagent waits 60 s (`WorkAgentCardTimeLimit`).
+  private func timed(elapsed: TimeInterval) -> WorkAgentCardModel {
+    WorkAgentCardModel(
+      kind: .approve,
+      headline: "Allow run_command?",
+      detail: nil,
+      serverName: nil,
+      subjectVerbatim: "npm run test -- --coverage",
+      allowForChatLabel: "Allow this command for this chat",
+      subjectLabel: "npm run test -- --coverage",
+      timeLimit: WorkAgentCardTimeLimit(askedAt: Date().addingTimeInterval(-elapsed), waits: 60, runsCommand: true)
+    )
+  }
+
   /// Copilot explains a long command itself (`commandSummary`).
   private let copilotSummary = WorkAgentCardModel(
     kind: .approve,
@@ -5948,6 +5962,16 @@ private struct WorkAgentCardPreviewGallery: View {
           busy: false,
           fallbackProvider: "grok",
           onAnswer: { _, _, _ in }
+        ) { _ in }
+        WorkAgentCardStrip(itemId: "time-waits", card: timed(elapsed: 5), subagentName: "Test Runner", busy: false, fallbackProvider: "antigravity") { _ in }
+        WorkAgentCardStrip(itemId: "time-ending", card: timed(elapsed: 50), subagentName: "Test Runner", busy: false, fallbackProvider: "antigravity") { _ in }
+        WorkAgentCardStrip(
+          itemId: "timed-out",
+          card: timed(elapsed: 60),
+          subagentName: "Test Runner",
+          busy: false,
+          fallbackProvider: "antigravity",
+          timedOut: WorkAgentCardStrip.TimedOutActions(retry: {}, dismiss: {})
         ) { _ in }
         WorkAgentCardStrip(itemId: "link", card: link, busy: false, fallbackProvider: "claude") { _ in }
         WorkAgentCardStrip(itemId: "blocked", card: blocked, busy: false, fallbackProvider: "codex") { _ in }

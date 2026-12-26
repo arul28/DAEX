@@ -610,8 +610,16 @@ enum WorkAgentCardNoteDrafts {
 }
 
 struct WorkAgentCardStrip: View {
+  /// What a card whose agent stopped waiting still offers.
+  struct TimedOutActions {
+    let retry: @MainActor () -> Void
+    let dismiss: @MainActor () -> Void
+  }
+
   /// The card's item id: a new card starts fresh.
   let itemId: String
+  /// The chat, for its computer's clock (`WorkHostClock`).
+  var sessionId = ""
   let card: WorkAgentCardModel
   /// The provider's own words about the ask (the request's description).
   var prose: String? = nil
@@ -623,6 +631,8 @@ struct WorkAgentCardStrip: View {
   var requestDetail: String? = nil
   let busy: Bool
   var fallbackProvider: String? = nil
+  /// Set once the agent stopped waiting: the card says so, and answers nothing any more.
+  var timedOut: TimedOutActions? = nil
   /// Sends a picked choice (`answers`) or a Deny's typed reason. Without it the
   /// strip offers only the plain decisions.
   var onAnswer: (@MainActor (AgentChatApprovalDecision, [String: AgentChatInputAnswerValue]?, String?) async -> Void)? = nil
@@ -637,6 +647,7 @@ struct WorkAgentCardStrip: View {
   @State private var status: String? = nil
   @State private var noteOpen = false
   @State private var note = ""
+  @State private var ending = false
   @FocusState private var noteFocused: Bool
 
   private var accent: Color { ADEColor.providerChatAccent(for: fallbackProvider) }
@@ -673,10 +684,14 @@ struct WorkAgentCardStrip: View {
         .frame(maxHeight: 96)
         .fixedSize(horizontal: false, vertical: true)
       }
-      switch card.kind {
-      case .link: linkBody
-      case .approve: approveBody
-      case .answer, .plan: EmptyView()
+      if let timedOut {
+        timedOutBody(timedOut)
+      } else {
+        switch card.kind {
+        case .link: linkBody
+        case .approve: approveBody
+        case .answer, .plan: EmptyView()
+        }
       }
       if let status {
         Text(status)
@@ -686,7 +701,24 @@ struct WorkAgentCardStrip: View {
       }
     }
     .padding(12)
-    .workTranscriptSurface(stripe: card.kind == .approve ? ADEColor.warningText : ADEColor.accentText)
+    .workTranscriptSurface(stripe: timedOut != nil ? nil : card.kind == .approve ? ADEColor.warningText : ADEColor.accentText)
+    .overlay(alignment: .top) {
+      if let limit = card.timeLimit, timedOut == nil {
+        WorkAgentCardTimeLine(limit: limit, sessionId: sessionId, ending: ending, accent: ink.fill)
+          .frame(maxHeight: .infinity, alignment: .top)
+          .clipShape(RoundedRectangle(cornerRadius: ADEKit.radius, style: .continuous))
+          .allowsHitTesting(false)
+          .id(itemId)
+      }
+    }
+    .task(id: itemId) {
+      guard let limit = card.timeLimit, timedOut == nil else { return }
+      let untilEnding = limit.remaining(sessionId: sessionId) - WorkAgentCardTimeLimit.ending
+      ending = untilEnding <= 0
+      guard !ending else { return }
+      try? await Task.sleep(for: .seconds(untilEnding))
+      if !Task.isCancelled { ending = true }
+    }
     .accessibilityElement(children: .contain)
     .accessibilityLabel(card.headline)
     .onChange(of: itemId) { _, newId in
@@ -745,15 +777,24 @@ struct WorkAgentCardStrip: View {
               .background(ADEColor.textSecondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
               .lineLimit(1)
           }
+          if timedOut != nil {
+            Text(WorkAgentCardLabels.timedOut)
+              .font(.caption2.weight(.medium))
+              .foregroundStyle(ADEColor.textSecondary)
+              .padding(.horizontal, 5)
+              .padding(.vertical, 1)
+              .background(ADEColor.textSecondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+              .fixedSize()
+          }
         }
         Text(card.headline)
           .font(.subheadline.weight(.semibold))
-          .foregroundStyle(ADEColor.textPrimary)
+          .foregroundStyle(timedOut == nil ? ADEColor.textPrimary : ADEColor.textSecondary)
           .lineLimit(2)
       }
       Spacer(minLength: 0)
       Button {
-        answer("decline", .decline)
+        if let timedOut { timedOut.dismiss() } else { answer("decline", .decline) }
       } label: {
         Image(systemName: "xmark")
           .font(.system(size: 11, weight: .bold))
@@ -764,8 +805,27 @@ struct WorkAgentCardStrip: View {
           .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
-      .disabled(locked)
-      .accessibilityLabel(WorkAgentCardLabels.notNow)
+      .disabled(timedOut == nil && locked)
+      .accessibilityLabel(timedOut == nil ? WorkAgentCardLabels.notNow : WorkAgentCardLabels.dismiss)
+    }
+  }
+
+  @ViewBuilder
+  private func timedOutBody(_ actions: TimedOutActions) -> some View {
+    if card.kind == .approve {
+      WorkAgentApprovalText(card: card, prose: prose)
+        .equatable()
+        .opacity(0.6)
+    }
+    if let limit = card.timeLimit {
+      Text(workStoppedWaitingText(limit: limit, subagentName: subagentName))
+        .font(.footnote)
+        .foregroundStyle(ADEColor.textSecondary)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+    WorkPillWrapLayout(spacing: 8, lineSpacing: 6, wrapsBeforeCutting: true) {
+      quietButton(WorkAgentCardLabels.dismiss) { actions.dismiss() }
+      secondaryButton(WorkAgentCardLabels.askToRetry, id: "retry") { actions.retry() }
     }
   }
 
@@ -896,6 +956,9 @@ struct WorkAgentCardStrip: View {
       // own choices above can approve, so no Allow goes out as a cancel.
       if !(card.allow == false && onAnswer != nil) {
         primaryButton(WorkAgentCardLabels.allow, icon: "checkmark", id: "accept") { answer("accept", .accept) }
+      }
+      if let limit = card.timeLimit {
+        WorkAgentCardTimeNote(limit: limit, ending: ending)
       }
     }
     if subagentName != nil, let label = card.allowForChatLabel {

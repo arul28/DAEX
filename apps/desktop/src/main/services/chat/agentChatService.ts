@@ -1,4 +1,5 @@
 import { APPLE_PLAN_CARD_METADATA_KEY, APPLE_PLAN_CLOSED_ANSWER_KEY, APPLE_PLAN_REPLACED, readApplePlanCard } from "../../../shared/applePlan";
+import { closedAsTimedOut, PENDING_INPUT_TIMED_OUT, PENDING_INPUT_TIME_LIMIT_KEY, type PendingInputTimeLimit } from "../../../shared/pendingInputTimeLimit";
 import { DAEX_ENV_MIRROR_KEY, applyDaexEnvAliases, daexEnvCopies, withDaexEnvAliases } from "../../../shared/envAliases";
 import {
   buildMirroredChildPendingRequest,
@@ -22736,6 +22737,7 @@ export function createAgentChatService(args: {
       windowTruncated,
       hasOlderHistory,
       sessionFound: true,
+      capturedAt: nowIso(),
       tailStartOffset,
       ...(pinnedEvents ? { pinnedEvents } : {}),
     };
@@ -39411,6 +39413,8 @@ export function createAgentChatService(args: {
       responseText?: string | null | undefined;
       /** A cancelled card a newer one from the same asker replaced (one open plan card per chat). */
       replaced?: boolean;
+      /** A cancelled card whose agent stopped waiting for the answer (`providerMetadata.timeLimit`). */
+      timedOut?: boolean;
       /**
        * The request's questions. REQUIRED, not optional: it is the only way to
        * know which answers are secret, and a defaulted `[]` would fail open —
@@ -39440,9 +39444,10 @@ export function createAgentChatService(args: {
       type: "pending_input_resolved",
       itemId: args.itemId,
       resolution,
-      // A replaced card's receipt reads "Replaced", not "Request closed".
+      // A replaced card's receipt reads "Replaced", not "Request closed"; a timed-out one "Timed out".
       ...(recordedAnswers
         ? { answers: recordedAnswers }
+        : resolution === "cancelled" && args.timedOut ? { answers: { [APPLE_PLAN_CLOSED_ANSWER_KEY]: PENDING_INPUT_TIMED_OUT } }
         : resolution === "cancelled" && args.replaced ? { answers: { [APPLE_PLAN_CLOSED_ANSWER_KEY]: APPLE_PLAN_REPLACED } } : {}),
       ...(typeof args.turnId === "string" && args.turnId.trim().length ? { turnId: args.turnId.trim() } : {}),
     });
@@ -40097,7 +40102,7 @@ export function createAgentChatService(args: {
    * waiter with `cancel`, and writes the `pending_input_resolved` receipt.
    * A card that is already gone is left alone.
    */
-  function cancelLocalPendingInput(managed: ManagedChatSession, itemId: string, options: { replaced?: boolean } = {}): void {
+  function cancelLocalPendingInput(managed: ManagedChatSession, itemId: string, options: { replaced?: boolean; timedOut?: boolean } = {}): void {
     const pending = managed.localPendingInputs.get(itemId);
     if (!pending) return;
     managed.localPendingInputs.delete(itemId);
@@ -40108,6 +40113,7 @@ export function createAgentChatService(args: {
       turnId: pending.request.turnId ?? null,
       questions: pending.request.questions,
       ...(options.replaced ? { replaced: true } : {}),
+      ...(options.timedOut ? { timedOut: true } : {}),
     });
   }
 
@@ -48751,6 +48757,25 @@ export function createAgentChatService(args: {
    */
   const parkedAcpPermissions = new WeakMap<ManagedChatSession, Array<{ from: AcpRuntime; pending: AcpPendingPermission }>>();
 
+  /**
+   * The agent itself stopped waiting on this request (`AcpDialect.childQuestions`).
+   * Its card closes now, with its waiter, so a later click can send nothing and
+   * save no grant for the chat.
+   */
+  const closeAcpCardNobodyWaitsOn = (managed: ManagedChatSession, requestId: string, outcome: "timed_out" | "dropped"): void => {
+    const parked = parkedAcpPermissions.get(managed);
+    if (parked) parkedAcpPermissions.set(managed, parked.filter(({ pending }) => pending.requestId !== requestId));
+    for (const [itemId, { request }] of [...managed.localPendingInputs]) {
+      if (request.source !== "acp" || request.requestId !== requestId) continue;
+      logger.info("agent_chat.acp_card_agent_stopped_waiting", {
+        sessionId: managed.session.id,
+        provider: managed.session.provider,
+        outcome,
+      });
+      cancelLocalPendingInput(managed, itemId, { timedOut: outcome === "timed_out" });
+    }
+  };
+
   /** Hand parked requests to the chat's new runtime, or cancel them when the start failed. */
   const settleParkedAcpPermissions = (managed: ManagedChatSession, runtime: AcpRuntime | null): void => {
     const waiting = parkedAcpPermissions.get(managed);
@@ -49059,6 +49084,17 @@ export function createAgentChatService(args: {
       }
     }
     if (sessionGrant) request.providerMetadata = { ...request.providerMetadata, sessionGrant: sessionGrant.scope };
+    // A subagent asks: the card names it, and says how long the agent waits.
+    const childQuestions = runtime.dialect.childQuestions;
+    const childId = childQuestions?.askedBy(pending.toolCall.toolCallId, pending.sessionId) ?? null;
+    if (childQuestions && childId) {
+      request.subagent = subagentForCard(managed, childId)
+        ?? { key: childId, name: runtime.backgroundWork?.subagentName?.(childId) ?? "Subagent" };
+      request.providerMetadata = {
+        ...request.providerMetadata,
+        [PENDING_INPUT_TIME_LIMIT_KEY]: { askedAtMs: pending.askedAtMs, waitsMs: childQuestions.waitsMs } satisfies PendingInputTimeLimit,
+      };
+    }
     const canRememberForChat = !plan
       && (sessionGrant !== null || pending.options.some((option) => option.kind === "allow_always"));
 
@@ -49502,8 +49538,9 @@ export function createAgentChatService(args: {
           if (!runtime) return { action: "cancel" };
           return answerAcpElicitation(managed, runtime, request, signal);
         },
-        onPermissionSettled: (runtime, requestId) => {
+        onPermissionSettled: (runtime, requestId, outcome) => {
           runtime?.openPermissionIds.delete(requestId);
+          if (outcome === "timed_out" || outcome === "dropped") closeAcpCardNobodyWaitsOn(managed, requestId, outcome);
         },
         onSlashCommands: (runtime, commands) => {
           if (!runtime || managed.runtime !== runtime) return;
@@ -68765,7 +68802,9 @@ export function createAgentChatService(args: {
       : undefined;
     const outcome = {
       resolution: event.resolution,
-      ...(sanitizedAnswers ? { answers: sanitizedAnswers } : {}),
+      ...(sanitizedAnswers
+        ? { answers: sanitizedAnswers }
+        : closedAsTimedOut(event.answers) ? { answers: event.answers } : {}),
     };
     const tracked = mirroredChildCardIdsByChild.get(child.session.id);
     if (tracked?.itemIds.delete(event.itemId)) {
@@ -103038,7 +103077,7 @@ export function createAgentChatService(args: {
         populateLoadedWaitIdsFromEvents(managed, recovered.envelopes);
       }
     }
-    const { request, resolvedAs, latestWork } = await getChatEventHistory(sessionId, {
+    const { request, resolvedAs, timedOut, latestWork } = await getChatEventHistory(sessionId, {
       maxEvents: 512,
       includeOlderPendingInputs: true,
     })
@@ -103046,7 +103085,7 @@ export function createAgentChatService(args: {
         ...readPendingInputRecord(history.events, itemId),
         latestWork: pendingInputIsLatestWork(history.events, itemId),
       }))
-      .catch(() => ({ request: null, resolvedAs: null, latestWork: false }));
+      .catch(() => ({ request: null, resolvedAs: null, timedOut: false, latestWork: false }));
     if (answer?.byPerson === false && (isDevicePickCard(request) || isUserOnlyConsentCard(request?.providerMetadata ?? null))) {
       throw new Error(USER_ONLY_CONSENT_CARD_REFUSAL);
     }
@@ -103068,6 +103107,12 @@ export function createAgentChatService(args: {
       }
       persistChatState(managed);
       return;
+    }
+    if (timedOut) {
+      // The agent went on without this answer, and the card already says so. A
+      // late click must not add a second outcome, or read as taken.
+      endLoadedWait(managed, itemId);
+      throw new AdeExpectedError("This request timed out before it was answered. Ask the agent to request permission again.", "user");
     }
     if (isCopilotRecoveryCard(request)) {
       // The message this card held did not outlive the restart, so its answer

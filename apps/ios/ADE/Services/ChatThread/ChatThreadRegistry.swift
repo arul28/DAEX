@@ -254,6 +254,7 @@ final class ChatThreadRegistry {
   func routeSnapshot(_ input: ChatThreadSnapshotInput, key: ChatThreadKey) {
     guard models[key] != nil else { return }
     snapshotCounts[key, default: 0] += 1
+    WorkHostClock.note(sessionId: key.sessionId, hostTime: input.capturedAt)
     if pendingRecoveryKeys.contains(key) {
       recoverySnapshotRoutedKeys.insert(key)
     }
@@ -273,6 +274,9 @@ final class ChatThreadRegistry {
     guard models[key] != nil else { return }
     if (attachCounts[key] ?? 0) > 0 {
       ChatThreadSignposts.noteLiveIngest(sessionId: key.sessionId)
+    }
+    if case .approvalRequest = event.envelope.event {
+      WorkHostClock.note(sessionId: key.sessionId, hostTime: event.envelope.timestamp)
     }
     liveBatches[key, default: []].append(event)
     if catchUps[key] != nil {

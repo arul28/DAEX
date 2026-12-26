@@ -68,6 +68,8 @@ function eventAffectsRuntimeState(event: AgentChatEvent, before: DerivedRuntimeS
     case "pending_input_resolved":
       return true;
     case "user_message":
+      // The person's next message also takes a timed-out card away.
+      return Boolean(event.steerId) || before.pendingInputs.some((entry) => entry.timedOut);
     case "system_notice":
     case "command_lifecycle":
       return Boolean(event.steerId);

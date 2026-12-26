@@ -130,6 +130,7 @@ import {
   type AgentChatDevinPermissionMode,
   type ChatReactionEmoji,
   type ChatReactionPart,
+  type PendingInputRequest,
 } from "../../../shared/types/chat";
 import {
   devinPermissionModeFromAcpPermissionMode,
@@ -504,6 +505,9 @@ import { hasAttachedTerminalShell, useAttachedTerminalShells } from "../terminal
 import { WORK_HEADER_ICON_BUTTON_CLASS } from "../work/WorkHeaderPaneToggles";
 import { deriveMissionSnapshot, missionHasContent } from "./chatMission";
 import { resolvePendingInputs, type DerivedPendingInput } from "./pendingInput";
+import { useTimedOutCard } from "./timedOutCard";
+import { noteHostTime } from "./hostClock";
+import { agentCardForRequest, askToRetryMessage } from "../../../shared/agentCard";
 import { deriveRuntimeState, userMessageVisibleText, type PendingSteerEntry } from "./chatRuntimeState";
 export { deriveRuntimeState, type PendingSteerEntry } from "./chatRuntimeState";
 import { AskQuestionComposer } from "./AskQuestionComposer";
@@ -2708,6 +2712,7 @@ function sameDerivedPendingInputs(
       a.sessionId !== b.sessionId
       || a.itemId !== b.itemId
       || a.sweptWithoutReceipt !== b.sweptWithoutReceipt
+      || a.timedOut !== b.timedOut
       || a.request.kind !== b.request.kind
       || a.request.blocking !== b.request.blocking
       || a.request.description !== b.request.description
@@ -9149,6 +9154,8 @@ function AgentChatPaneContent({
     ?? null;
   const pendingInputQueue = blockingPendingInputs.length > 1 ? blockingPendingInputs : undefined;
   const composerPendingInput = pendingInput ? pendingInput.request : null;
+  // A card whose agent stopped waiting, until the person sends a message or the turn ends.
+  const timedOut = useTimedOutCard(composerSessionId, composerSessionId ? pendingInputsBySession[composerSessionId] : undefined);
   const selectedSessionHasUnresolvedBrainWait = selectedSessionId != null
     && selectedSessionId.length > 0
     && selectedSession?.awaitingInput === true
@@ -12169,6 +12176,7 @@ function AgentChatPaneContent({
             bundledSummaryValue = result.summary;
           }
           let snapshot: AgentChatEventHistorySnapshot = result.snapshot;
+          noteHostTime(sessionId, snapshot?.capturedAt);
           if (resume && snapshot?.sessionId === sessionId && snapshot.resumedFromOffset === resume.offset) {
             // The delta opens with the last event this pane already had; if that
             // seam is gone (the view was trimmed or replaced meanwhile), read
@@ -14488,6 +14496,7 @@ function AgentChatPaneContent({
     }
 
     for (const [sessionId, sessionQueue] of queuedBySession) {
+      noteHostTime(sessionId, sessionQueue.at(-1)?.timestamp);
       const sessionEvents = eventsBySessionRef.current[sessionId] ?? [];
       if (quiet) {
         const kind = classifyLiveEventBatch(sessionEvents, sessionQueue);
@@ -20917,6 +20926,37 @@ function AgentChatPaneContent({
     if (!planAction) await refreshSessions().catch(() => {});
     return true;
   }, [cardIsOpen, chatScopeLaneId, completePlanHandoff, raiseCardError, refreshSessions, selectedSessionId, touchSession]);
+
+  /**
+   * "Ask to retry" on a timed-out card: the person's own short message, into the
+   * running turn when the agent takes one, else as the next turn. Null once it
+   * went out, or why it did not.
+   */
+  const sendAskToRetry = useLatestCallback(async (request: PendingInputRequest): Promise<string | null> => {
+    const sessionId = composerSessionId;
+    if (!sessionId) return null;
+    const provider = selectedSession?.provider;
+    const text = askToRetryMessage(request, agentCardForRequest(request, provider));
+    const pin = chatRuntimePinRef.current;
+    const proofTargetAtSend = cloudAdsProofRef.current;
+    const clientSendId = newClientSendId();
+    const message = { sessionId, text, displayText: text, sentByUser: true, clientSendId };
+    const steers = turnActive;
+    try {
+      touchSession(sessionId);
+      await sendWithCloudWakeMark(sessionId, pin, () => withChatPin(chatApiPin(pin, isBoundScopePaneRef.current), async (chatPin) => {
+        if (!steers) return await agentChatApiRef.current.send(message, chatPin);
+        return await agentChatApiRef.current.steer({
+          ...message,
+          ...(supportsActiveTurnDispatchMode(provider, "inline") ? { dispatchMode: "inline" as const } : {}),
+        }, chatPin);
+      }));
+      noteCloudAdsSent(proofTargetAtSend, sessionId, clientSendId);
+      return null;
+    } catch (sendError) {
+      return plainErrorText(sendError, `${BRAND.NAME} couldn't send your message.`);
+    }
+  });
 
   /**
    * Throw a dismissible card away.
@@ -29115,6 +29155,10 @@ function AgentChatPaneContent({
             }
             pinnedLinearIssue={pinnedLinearIssue}
             pendingInput={composerPendingInput}
+            timedOutInput={timedOut.card?.request ?? null}
+            timedOutError={timedOut.card?.error ?? null}
+            onDismissTimedOut={timedOut.dismiss}
+            onRetryTimedOut={() => timedOut.retry(sendAskToRetry)}
             pendingInputQueue={pendingInputQueue}
             onSelectPendingInput={setFocusedPendingItemId}
             pendingInputLoading={composerSessionId == null ? null
