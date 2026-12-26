@@ -492,7 +492,8 @@ function compactCachedProofArtifacts(
   artifacts: readonly ComputerUseArtifactView[] | null | undefined,
 ): ComputerUseArtifactView[] | null {
   if (!Array.isArray(artifacts) || artifacts.length === 0) return null;
-  const sliced = artifacts.slice(-MAX_CACHED_PROOF_ARTIFACTS);
+  // Snapshots list artifacts newest-first (`created_at desc`), so keep the head.
+  const sliced = artifacts.slice(0, MAX_CACHED_PROOF_ARTIFACTS);
   return sliced.map((artifact) => {
     const rawMeta = artifact.metadata && typeof artifact.metadata === "object" ? artifact.metadata : {};
     const compactMeta: Record<string, unknown> = {};
@@ -535,16 +536,12 @@ function normalizeCachedActions(
   const cleaned: CloudTranscriptCachedActions = {};
   if (typeof actions.orchestrationParentSessionId === "string" && actions.orchestrationParentSessionId.trim()) {
     cleaned.orchestrationParentSessionId = actions.orchestrationParentSessionId.trim();
-  } else if (actions.orchestrationParentSessionId === null) {
-    cleaned.orchestrationParentSessionId = null;
   }
   if (typeof actions.orchestrationParentReachable === "boolean") {
     cleaned.orchestrationParentReachable = actions.orchestrationParentReachable;
   }
   if (actions.spawnKind === "subagent" || actions.spawnKind === "peer") {
     cleaned.spawnKind = actions.spawnKind;
-  } else if (actions.spawnKind === null) {
-    cleaned.spawnKind = null;
   }
   if (typeof actions.parentIdentityKey === "string" && actions.parentIdentityKey.trim()) {
     cleaned.parentIdentityKey = actions.parentIdentityKey.trim();
@@ -552,20 +549,14 @@ function normalizeCachedActions(
   if (typeof actions.parentBotId === "string" && actions.parentBotId.trim()) {
     cleaned.parentBotId = actions.parentBotId.trim();
   }
-  if (actions.fallbackChain !== undefined) {
-    cleaned.fallbackChain = actions.fallbackChain
-      ? (scrubSensitiveValue(actions.fallbackChain, 4) as AgentChatFallbackChain)
-      : null;
+  if (actions.fallbackChain) {
+    cleaned.fallbackChain = scrubSensitiveValue(actions.fallbackChain, 4) as AgentChatFallbackChain;
   }
-  if (actions.fallbackChainState !== undefined) {
-    cleaned.fallbackChainState = actions.fallbackChainState
-      ? (scrubSensitiveValue(actions.fallbackChainState, 4) as AgentChatFallbackChainState)
-      : null;
+  if (actions.fallbackChainState) {
+    cleaned.fallbackChainState = scrubSensitiveValue(actions.fallbackChainState, 4) as AgentChatFallbackChainState;
   }
   if (typeof actions.sideChatSessionId === "string" && actions.sideChatSessionId.trim()) {
     cleaned.sideChatSessionId = actions.sideChatSessionId.trim();
-  } else if (actions.sideChatSessionId === null) {
-    cleaned.sideChatSessionId = null;
   }
   if (typeof actions.sideChatTurnsBehind === "number" && Number.isFinite(actions.sideChatTurnsBehind)) {
     cleaned.sideChatTurnsBehind = Math.max(0, Math.floor(actions.sideChatTurnsBehind));
@@ -576,16 +567,16 @@ function normalizeCachedActions(
   if (typeof actions.credentialId === "string" && actions.credentialId.trim()) {
     cleaned.credentialId = actions.credentialId.trim();
   }
-  if (actions.codexGoal !== undefined) {
-    cleaned.codexGoal = actions.codexGoal ? (scrubSensitiveValue(actions.codexGoal, 4) as CodexThreadGoal) : null;
+  if (actions.codexGoal) {
+    cleaned.codexGoal = scrubSensitiveValue(actions.codexGoal, 4) as CodexThreadGoal;
   }
-  if (actions.claudeGoal !== undefined) {
-    cleaned.claudeGoal = actions.claudeGoal ? (scrubSensitiveValue(actions.claudeGoal, 4) as ClaudeActiveGoal) : null;
+  if (actions.claudeGoal) {
+    cleaned.claudeGoal = scrubSensitiveValue(actions.claudeGoal, 4) as ClaudeActiveGoal;
   }
-  if (actions.chatGoal !== undefined) {
-    cleaned.chatGoal = actions.chatGoal ? (scrubSensitiveValue(actions.chatGoal, 4) as ChatGoal) : null;
+  if (actions.chatGoal) {
+    cleaned.chatGoal = scrubSensitiveValue(actions.chatGoal, 4) as ChatGoal;
   }
-  if (Array.isArray(actions.scheduledWork)) {
+  if (Array.isArray(actions.scheduledWork) && actions.scheduledWork.length > 0) {
     cleaned.scheduledWork = scrubSensitiveValue(
       actions.scheduledWork.slice(-MAX_CACHED_SCHEDULED_WORK),
       4,
@@ -603,41 +594,59 @@ function normalizeCachedActions(
       detail: typeof actions.account.detail === "string" ? actions.account.detail : "",
     };
   }
-  if (actions.proofArtifacts !== undefined) {
-    cleaned.proofArtifacts = compactCachedProofArtifacts(actions.proofArtifacts);
+  const compactProof = compactCachedProofArtifacts(actions.proofArtifacts);
+  if (compactProof) {
+    cleaned.proofArtifacts = compactProof;
   }
   return Object.keys(cleaned).length > 0 ? cleaned : null;
 }
 
-/** Extract compact Chat Actions metadata from a live session summary for offline fallback. */
+/**
+ * Extract compact Chat Actions metadata from a live session summary for offline
+ * fallback. Pass `authoritative: true` for a full live summary so omitted
+ * fields (such as a cleared fallback chain or cleared goal) overwrite stale
+ * cached values with `null` rather than sticking around after sleep.
+ */
 export function cachedActionsFromSessionSummary(
   summary: Partial<AgentChatSessionSummary> | null | undefined,
+  options?: { authoritative?: boolean },
 ): CloudTranscriptCachedActions | null {
   if (!summary) return null;
+  const authoritative = options?.authoritative === true;
   const patch: CloudTranscriptCachedActions = {};
-  if (summary.orchestrationParentSessionId !== undefined) {
+  if (authoritative || summary.orchestrationParentSessionId !== undefined) {
     patch.orchestrationParentSessionId = summary.orchestrationParentSessionId ?? null;
   }
   if (typeof summary.orchestrationParentReachable === "boolean") {
     patch.orchestrationParentReachable = summary.orchestrationParentReachable;
+  } else if (authoritative) {
+    patch.orchestrationParentReachable = null;
   }
   if (summary.spawnKind === "subagent" || summary.spawnKind === "peer") {
     patch.spawnKind = summary.spawnKind;
+  } else if (authoritative) {
+    patch.spawnKind = null;
   }
   if (summary.parentIdentityKey) patch.parentIdentityKey = summary.parentIdentityKey;
+  else if (authoritative) patch.parentIdentityKey = null;
   if (summary.parentBotId) patch.parentBotId = summary.parentBotId;
-  if (summary.fallbackChain !== undefined) patch.fallbackChain = summary.fallbackChain ?? null;
-  if (summary.fallbackChainState !== undefined) patch.fallbackChainState = summary.fallbackChainState ?? null;
-  if (summary.sideChatSessionId !== undefined) patch.sideChatSessionId = summary.sideChatSessionId ?? null;
+  else if (authoritative) patch.parentBotId = null;
+  if (authoritative || summary.fallbackChain !== undefined) patch.fallbackChain = summary.fallbackChain ?? null;
+  if (authoritative || summary.fallbackChainState !== undefined) patch.fallbackChainState = summary.fallbackChainState ?? null;
+  if (authoritative || summary.sideChatSessionId !== undefined) patch.sideChatSessionId = summary.sideChatSessionId ?? null;
   if (typeof summary.sideChatTurnsBehind === "number") patch.sideChatTurnsBehind = summary.sideChatTurnsBehind;
+  else if (authoritative) patch.sideChatTurnsBehind = null;
   if (summary.instanceId) patch.instanceId = summary.instanceId;
+  else if (authoritative) patch.instanceId = null;
   if (summary.credentialId) patch.credentialId = summary.credentialId;
-  if (summary.codexGoal !== undefined) patch.codexGoal = summary.codexGoal ?? null;
-  if (summary.claudeGoal !== undefined) patch.claudeGoal = summary.claudeGoal ?? null;
-  if (summary.chatGoal !== undefined) patch.chatGoal = summary.chatGoal ?? null;
-  if (summary.scheduledWork !== undefined) patch.scheduledWork = summary.scheduledWork ?? null;
+  else if (authoritative) patch.credentialId = null;
+  if (authoritative || summary.codexGoal !== undefined) patch.codexGoal = summary.codexGoal ?? null;
+  if (authoritative || summary.claudeGoal !== undefined) patch.claudeGoal = summary.claudeGoal ?? null;
+  if (authoritative || summary.chatGoal !== undefined) patch.chatGoal = summary.chatGoal ?? null;
+  if (authoritative || summary.scheduledWork !== undefined) patch.scheduledWork = summary.scheduledWork ?? null;
   if (typeof summary.scheduledWorkPaused === "boolean") patch.scheduledWorkPaused = summary.scheduledWorkPaused;
-  return normalizeCachedActions(patch);
+  else if (authoritative) patch.scheduledWorkPaused = null;
+  return authoritative ? patch : normalizeCachedActions(patch);
 }
 
 /** Extract compact proof artifact metadata from a live computer-use snapshot. */
@@ -1282,9 +1291,13 @@ export function updateCloudTranscriptDiskCacheActions(
   const existing = hotCache.get(sessionId);
   const previous = existing?.actions ?? inMemoryActionsCache.get(sessionId)?.actions ?? null;
   const merged = normalizeCachedActions({ ...(previous ?? {}), ...patch });
-  if (!merged) return;
+  if (!merged && !previous) return;
   const accountId = owner.kind === "user" ? owner.userId : null;
-  setInMemoryActions(sessionId, accountId, merged);
+  if (merged) {
+    setInMemoryActions(sessionId, accountId, merged);
+  } else {
+    inMemoryActionsCache.delete(sessionId);
+  }
   if (!existing) return;
   const pendingStreaming = pendingStreamingWrites.get(sessionId);
   if (pendingStreaming) {

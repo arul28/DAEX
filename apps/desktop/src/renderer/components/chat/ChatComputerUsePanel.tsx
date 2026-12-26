@@ -224,7 +224,11 @@ function DrawerProofTile({
       ? helperProof.proof
       : null;
   const savedLoading = savedProof.status === "loading" || helperProof.status === "loading";
-  const livePreviewEnabled = !readySaved && !savedLoading && !computerAway;
+  const savedIsVideoStill = readySaved?.source === "video";
+  // Saved copies of videos are static stills: use them while the computer is
+  // asleep/unreachable, and let live video preview + playback take over once awake.
+  const useSavedForDisplay = readySaved != null && (computerAway || !savedIsVideoStill);
+  const livePreviewEnabled = !useSavedForDisplay && (!savedLoading || video) && !computerAway;
   const {
     containerRef,
     preview: livePreview,
@@ -239,12 +243,11 @@ function DrawerProofTile({
   const [savedLightboxOpen, setSavedLightboxOpen] = useState(false);
   const externalUrl = externalArtifactUrl(artifact.uri);
   const storedFileMissing = isBrokenArtifact(artifact);
-  const savedIsVideoStill = readySaved?.source === "video";
-  const preview = readySaved ? readySaved.dataUrl : livePreview;
-  const fullPreview = readySaved ? readySaved.dataUrl : liveFullPreview;
-  const loading = !readySaved && (savedLoading || liveLoading);
-  const awayWithoutSaved = computerAway && !readySaved && !savedLoading && !storedFileMissing && !externalUrl;
-  const failed = !readySaved && !awayWithoutSaved && liveFailed;
+  const preview = useSavedForDisplay && readySaved ? readySaved.dataUrl : livePreview;
+  const fullPreview = useSavedForDisplay && readySaved ? readySaved.dataUrl : liveFullPreview;
+  const loading = !useSavedForDisplay && ((savedLoading && (!video || computerAway)) || liveLoading);
+  const awayWithoutSaved = computerAway && !useSavedForDisplay && !savedLoading && !storedFileMissing && !externalUrl;
+  const failed = !useSavedForDisplay && !awayWithoutSaved && liveFailed;
   const hasPreviewProblem = storedFileMissing || failed;
   const failureText = externalUrl ? "Stored at its source." : explanation;
   const recoverable = recoverableArtifactSource(artifact) !== null;
@@ -294,7 +297,7 @@ function DrawerProofTile({
           <div className="flex h-[50px] items-center justify-center text-muted-fg/30">
             <SpinnerGap size={15} className="animate-spin" aria-label="Loading proof preview" />
           </div>
-        ) : readySaved ? (
+        ) : useSavedForDisplay && readySaved ? (
           <button
             type="button"
             className="relative block w-full focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-violet-300/45"
@@ -443,7 +446,7 @@ function DrawerProofTile({
         ) : null}
       </div>
 
-      {savedLightboxOpen && readySaved ? (
+      {savedLightboxOpen && useSavedForDisplay && readySaved ? (
         <MediaLightbox
           src={readySaved.dataUrl}
           kind="image"
@@ -452,7 +455,7 @@ function DrawerProofTile({
         />
       ) : null}
 
-      {lightboxOpen && preview && (image || video) && !readySaved ? (
+      {lightboxOpen && preview && (image || video) && !useSavedForDisplay ? (
         <ArtifactLightbox
           artifact={artifact}
           preview={fullPreview ?? preview}

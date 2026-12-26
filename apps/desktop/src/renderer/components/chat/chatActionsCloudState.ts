@@ -149,6 +149,15 @@ export function useChatActionsAvailability(): ChatActionsAvailability {
   pinRef.current = scope.pin;
   const machineErrorRef = useRef(machine.error);
   machineErrorRef.current = machine.error;
+  // Share one in-flight wake per session so a second action submitted during
+  // wake joins the same wake instead of being silently dropped.
+  const wakeInFlightRef = useRef<{
+    sessionId: string | null;
+    promise: Promise<{ ok: true; livePin: OpenProjectBinding | null } | { ok: false }>;
+  } | null>(null);
+  // Cancel any pending follow-to-live-machine subscription if the user leaves
+  // the originating chat or unmounts the pane.
+  const followCancelRef = useRef<(() => void) | null>(null);
 
   // Switching chats or coming online clears any stale row-level waking badge.
   const gone = scope.computerGone || machine.gone || cloudComputerGone(scope.pin);
@@ -161,6 +170,11 @@ export function useChatActionsAvailability(): ChatActionsAvailability {
   useEffect(() => {
     if (!away || !scope.sessionId) setWakingRow(null);
   }, [away, scope.sessionId]);
+
+  useEffect(() => () => {
+    followCancelRef.current?.();
+    followCancelRef.current = null;
+  }, [scope.sessionId]);
 
   const hasCloudConnectApi = isAdeAvailable(window.ade?.machines?.connect);
   const hasRemoteConnectApi = isAdeAvailable(window.ade?.remoteRuntime?.connect);
@@ -204,47 +218,82 @@ export function useChatActionsAvailability(): ChatActionsAvailability {
     if (!away) {
       return await action(currentPin);
     }
-    if (!canWake || wakingRowRef.current !== null) return undefined;
+    if (!canWake) return undefined;
 
-    setWakingRow(rowKey);
     const reportError = (message: string) => {
       if (options?.onError) options.onError(message);
       else showToast({ tone: "error", title: options?.errorTitle ?? `Couldn't ${isMac ? "start" : "wake"}`, message });
     };
 
-    try {
-      let livePin: OpenProjectBinding | null = currentPin;
-      const restingMachineKey = cloudMachineKeyAtRest(currentPin) ?? (machine.resting ? (machine.cloudMachineKey ?? null) : null);
-      if (currentPin && restingMachineKey && startSessionId && hasCloudConnectApi) {
-        await noteCloudPersonStart(null);
-        livePin = await awakeSessionPin(currentPin, startSessionId);
-        // If this chat was pinned to a synthetic `cloud-saved:` slice, follow it
-        // to the newly connected live machine in the background.
-        if (isSavedChatsPin(currentPin)) {
-          void import("../../lib/otherMachineNavigation")
-            .then(({ followSessionToMachine }) => followSessionToMachine(startSessionId, restingMachineKey))
-            .catch(() => undefined);
+    // If a wake for this same chat is already in flight, join it instead of
+    // dropping the second action or starting a duplicate wake.
+    const existingWake = wakeInFlightRef.current;
+    if (existingWake && existingWake.sessionId === startSessionId) {
+      // Ignore duplicate clicks on the same row that already started waking.
+      if (wakingRowRef.current === rowKey) return undefined;
+      const result = await existingWake.promise;
+      if (!result.ok || sessionIdRef.current !== startSessionId) return undefined;
+      try {
+        return await action(result.livePin);
+      } catch (error) {
+        if (sessionIdRef.current === startSessionId) {
+          reportError(plainErrorText(error, "Please try again."));
         }
-      } else {
-        const woke = await machine.wake({ pressed: true });
-        if (!woke) {
-          const message = machineErrorRef.current || cloudWakeFailureSentence(null, isMac);
-          reportError(message);
-          return undefined;
-        }
-        livePin = pinRef.current;
+        return undefined;
       }
+    }
 
-      // The person switched to another chat while waiting: drop the action.
-      if (sessionIdRef.current !== startSessionId) return undefined;
-      return await action(livePin);
+    setWakingRow(rowKey);
+    const wakePromise = (async (): Promise<{ ok: true; livePin: OpenProjectBinding | null } | { ok: false }> => {
+      try {
+        let livePin: OpenProjectBinding | null = currentPin;
+        const restingMachineKey = cloudMachineKeyAtRest(currentPin) ?? (machine.resting ? (machine.cloudMachineKey ?? null) : null);
+        if (currentPin && restingMachineKey && startSessionId && hasCloudConnectApi) {
+          await noteCloudPersonStart(null);
+          livePin = await awakeSessionPin(currentPin, startSessionId);
+          // Only follow the session to the newly connected machine if the
+          // person is still viewing the same chat; cancel if they leave later.
+          if (isSavedChatsPin(currentPin) && sessionIdRef.current === startSessionId) {
+            void import("../../lib/otherMachineNavigation")
+              .then(({ followSessionToMachine }) => {
+                if (sessionIdRef.current !== startSessionId) return;
+                followCancelRef.current?.();
+                followCancelRef.current = followSessionToMachine(startSessionId, restingMachineKey);
+              })
+              .catch(() => undefined);
+          }
+        } else {
+          const woke = await machine.wake({ pressed: true });
+          if (!woke) {
+            const message = machineErrorRef.current || cloudWakeFailureSentence(null, isMac);
+            reportError(message);
+            return { ok: false };
+          }
+          livePin = pinRef.current;
+        }
+        return { ok: true, livePin };
+      } catch (error) {
+        if (sessionIdRef.current === startSessionId) {
+          const message = cloudWakeFailureSentence(error, isMac) || plainErrorText(error, "Please try again.");
+          reportError(message);
+        }
+        return { ok: false };
+      }
+    })();
+
+    const inFlightEntry = { sessionId: startSessionId, promise: wakePromise };
+    wakeInFlightRef.current = inFlightEntry;
+    try {
+      const result = await wakePromise;
+      if (!result.ok || sessionIdRef.current !== startSessionId) return undefined;
+      return await action(result.livePin);
     } catch (error) {
       if (sessionIdRef.current === startSessionId) {
-        const message = cloudWakeFailureSentence(error, isMac) || plainErrorText(error, "Please try again.");
-        reportError(message);
+        reportError(plainErrorText(error, "Please try again."));
       }
       return undefined;
     } finally {
+      if (wakeInFlightRef.current === inFlightEntry) wakeInFlightRef.current = null;
       setWakingRow((current) => (current === rowKey ? null : current));
     }
   }, [away, canWake, hasCloudConnectApi, isMac, machine]);
@@ -291,7 +340,7 @@ export function useRecordChatActionsLastKnown(args: {
   useEffect(() => {
     if (!sessionId || !liveSession || computerAway) return;
     if (liveSession.sessionId !== sessionId) return;
-    const actions = cachedActionsFromSessionSummary(liveSession);
+    const actions = cachedActionsFromSessionSummary(liveSession, { authoritative: true });
     if (actions) updateCloudTranscriptDiskCacheActions(sessionId, actions);
   }, [
     computerAway,
@@ -318,10 +367,10 @@ export function useRecordChatActionsLastKnown(args: {
   useEffect(() => {
     if (!sessionId || !liveProofSnapshot || computerAway) return;
     if (liveProofSnapshot.owner?.kind !== "chat_session" || liveProofSnapshot.owner.id !== sessionId) return;
+    // Persist explicit `null` when an authoritative live snapshot has zero
+    // artifacts so deleted proofs are cleared instead of reappearing on sleep.
     const proofArtifacts = cachedProofArtifactsFromSnapshot(liveProofSnapshot);
-    if (proofArtifacts) {
-      updateCloudTranscriptDiskCacheActions(sessionId, { proofArtifacts });
-    }
+    updateCloudTranscriptDiskCacheActions(sessionId, { proofArtifacts });
   }, [computerAway, liveProofSnapshot, sessionId]);
 }
 
