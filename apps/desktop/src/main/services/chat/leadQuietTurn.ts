@@ -25,10 +25,12 @@ export type LeadWakeTurn = {
   runningWork: Set<string>;
   /** The Lead's own words to DAEX that still run: later events of one may not repeat its command text. */
   housekeeping: Set<string>;
+  /** The text each running command was last judged by: a provider can repeat it with every piece of output. */
+  judged: Map<string, string>;
 };
 
 export function newLeadWakeTurn(): LeadWakeTurn {
-  return { silent: false, reopened: false, surfaced: false, replyChars: 0, reply: "", held: null, runningWork: new Set(), housekeeping: new Set() };
+  return { silent: false, reopened: false, surfaced: false, replyChars: 0, reply: "", held: null, runningWork: new Set(), housekeeping: new Set(), judged: new Map() };
 }
 
 /**
@@ -63,6 +65,10 @@ function leadWorkEnded(wake: LeadWakeTurn, event: AgentChatEvent): boolean {
       : null;
   if (!key) return false;
   if (event.type === "subagent_started" || (event.type === "command" && event.status === "running")) {
+    if (event.type === "command") {
+      if (wake.judged.get(key) === event.command) return false;
+      wake.judged.set(key, event.command);
+    }
     if (event.type === "command" && commandIsOnlyLeadStatus(event.command)) {
       wake.housekeeping.add(key);
       // Its first events may have come without the text.
@@ -72,6 +78,7 @@ function leadWorkEnded(wake: LeadWakeTurn, event: AgentChatEvent): boolean {
     }
     return false;
   }
+  wake.judged.delete(key);
   if (wake.housekeeping.delete(key)) return false;
   return wake.runningWork.delete(key);
 }

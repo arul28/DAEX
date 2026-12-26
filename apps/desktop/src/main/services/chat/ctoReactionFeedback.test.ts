@@ -201,7 +201,7 @@ describe("silent reaction wakes", () => {
 
 describe("a Lead's no-reply", () => {
   // The end of any other command is news, so a doubt is a "no": news must not stay hidden.
-  it.each([
+  it.each<[string, boolean, NodeJS.Platform?]>([
     ["daex chat no-reply", true],
     ["ade chat note 'npm test && done'", true],
     ['"$DAEX_CLI_PATH" chat note "Tests pass"', true],
@@ -227,8 +227,13 @@ describe("a Lead's no-reply", () => {
     ["/bin/bash -lc 'daex chat note a'; npm test 'x'", false],
     ["/bin/bash -lc 'npm test && daex chat no-reply'", false],
     ["ssh box 'daex chat no-reply'", false],
-  ])("takes %j for the Lead's own status words only: %s", (text, isStatus) => {
-    expect(commandIsOnlyLeadStatus(text, "linux")).toBe(isStatus);
+    // With no wrapper on Windows the shell can be PowerShell, where a `\` escapes nothing.
+    ['cd C:\\repo && "$DAEX_CLI_PATH" chat note "Tests pass"', true, "win32"],
+    ["daex chat note Checking C:\\; npm test", false, "win32"],
+    ["daex chat note Checking C:\\\nnpm test", false, "win32"],
+    ["daex chat note Checking C:\\| npm test", false, "win32"],
+  ])("takes %j for the Lead's own status words only: %s", (text, isStatus, platform = "linux") => {
+    expect(commandIsOnlyLeadStatus(text, platform)).toBe(isStatus);
   });
 
   it("shows what a Lead writes about news that came after its no-reply, and stays quiet without it", () => {

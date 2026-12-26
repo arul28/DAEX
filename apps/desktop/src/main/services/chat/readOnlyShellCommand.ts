@@ -1150,20 +1150,23 @@ export function shellInvocationIsReadOnly(
  * more of them, all joined by `&&`. A shell wrapper (`/bin/zsh -lc '…'`, which
  * Codex puts around every command) is opened. Any other operator, a
  * redirection, a substitution, another program or a line that can't be read is
- * a no.
+ * a no. With no wrapper on Windows the shell is not known (Copilot runs
+ * PowerShell, where the `\` of `C:\; npm test` escapes nothing), so the line
+ * must be a yes in Bash and in PowerShell.
  */
 export function commandIsOnlyLeadStatus(command: string, platform: NodeJS.Platform = process.platform): boolean {
-  let script = command;
-  let dialect: ReadOnlyShellDialect = "bash";
   const run = shellInvocation(command, platform === "win32" ? "powershell" : "bash", platform);
   if (run) {
     const flags = run.words.slice(0, -1).map((word) => word.text);
     const inner = run.words.at(-1);
     const posix = POSIX_SHELLS.has(run.shell);
     if (!inner || inner.unsafe || !flags.length || !(posix ? posixShellRunsScript(flags) : powerShellRunsScript(flags))) return false;
-    script = inner.text;
-    dialect = posix ? "bash" : "powershell";
+    return scriptIsOnlyLeadStatus(inner.text, posix ? "bash" : "powershell");
   }
+  return scriptIsOnlyLeadStatus(command, "bash") && (platform !== "win32" || scriptIsOnlyLeadStatus(command, "powershell"));
+}
+
+function scriptIsOnlyLeadStatus(script: string, dialect: ReadOnlyShellDialect): boolean {
   if (/[<>]/.test(script)) return false;
   const segments = splitCommand(script, dialect) ?? [];
   if (segments.some((words, index) => words.piped || words.joined !== (index ? "&&" : undefined))) return false;
