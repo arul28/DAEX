@@ -473,6 +473,15 @@ are fitted by `fitImageForProviderInline` (Claude behind Copilot rejects > 5 MB
 base64) and sent only to `vision` models; a skipped image becomes a note in the
 prompt.
 
+Audio (WAV, MP3, M4A, OGG, WebM, up to 10 MB) also goes as a `blob`, for every
+model (`copilotAudioDecision`). `listModels` has no audio flag. The runtime (SDK
+2.0.15+) sends the sound to GPT-6.3 Astra on the Responses API; for any other
+model or API it writes "Audio omitted: audio input is unavailable for this
+model or protocol." into the request instead, and it retries without audio when
+the model refuses it (both strings are in 2.0.16's runtime). DAEX's note always
+names the path. Other formats and bigger files go as the path with the reason.
+Video goes as a path.
+
 ## MCP servers
 
 - DAEX's servers and the MCP registry's go as `mcpServers` (stdio, HTTP, SSE;

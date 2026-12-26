@@ -1532,7 +1532,7 @@ less, and the message holds no more than 20 MB of inline media as base64
 Claude or Droid PDF must also fit the session's retained-media budget
 (`readRetainedPdf`, reset on compaction). Every other file goes as a path hint
 that names the type and the reason, so the agent opens it with its own tools.
-An inline audio block also carries its path. A media file is never dropped.
+A message with inline audio also names its path. A media file is never dropped.
 
 | Provider | PDF | Audio | Video |
 |---|---|---|---|
@@ -1540,11 +1540,17 @@ An inline audio block also carries its path. A media file is never dropped.
 | ACP (Antigravity 1.5.27+) | resource blob | `audio` block | resource blob |
 | ACP (Qwen, any agent with `promptCapabilities.audio`) | path | `audio` block | path |
 | Droid on a Claude model | native `files` document | path | path |
-| Copilot | Copilot's own file attachment | path | path |
-| OpenCode | file part when the model lists `pdf` (or OpenCode never reported its inputs) | path hint (`OPENCODE_DROPS_MEDIA`: OpenCode 2.4.3 dropped audio file parts for every provider, checked 2026-12-10; 2.6 sends them for some, not checked yet) | path hint (the same, for video) |
+| Copilot | Copilot's own file attachment | `blob` in WAV, MP3, M4A, OGG or WebM, for every model: Copilot reports no audio flag, and its runtime passes the sound to a model that takes it (GPT-6.3 Astra) and leaves it out for the rest (`copilotAudioDecision`) | path |
+| OpenCode | file part when the model lists `pdf` (or OpenCode never reported its inputs) | file part when the model lists `audio` and its route carries it (`openCodeAudioTypes`): OpenAI and Azure Responses (WAV, MP3, M4A, OGG), Meta (WAV, MP3), Gemini (those four, AAC, AIFF, FLAC); else path | path (OpenCode 2.4.3 dropped video without a word; which 2.6 routes send it is not checked) |
 | Muse | path | path | `media/upload` (MP4, MOV) |
 | Codex | path | `localAudio` on audio-capable models (e.g. GPT-6.3 Astra) for WAV, MP3, M4A, OGG and WebM up to 50 MB, else path hint | path |
 | Cursor, Pi, other ACP agents | path | path | path |
+
+OpenCode blocks audio on every other API and tells the model it cannot read
+the file, also for a model that lists audio (the free MiMo on
+`openai-compatible`), so the model's list alone is not enough. It trusts a
+file's bytes over its name: WebM, and an M4A without the `M4A ` brand, are video
+to it and stay a path.
 
 ACP has a capability flag for audio only, so video and PDF go inline only for
 a dialect that lists them in `embeddedMediaKinds`. An agent that refuses a

@@ -2,7 +2,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { codexAudioAttachmentDecision, droidPdfDocuments, openCodeMediaFiles } from "./attachmentMediaRouting";
+import { newInlineMediaBudget } from "./attachmentInlineGuard";
+import {
+  codexAudioAttachmentDecision,
+  copilotAudioDecision,
+  droidPdfDocuments,
+  openCodeAudioTypes,
+  openCodeMediaFiles,
+} from "./attachmentMediaRouting";
 import { retainedBytesForInline } from "./claudeInlineDocument";
 import { materializeWorkerPdfDocuments } from "./workerAttachmentDocuments";
 
@@ -117,29 +124,59 @@ describe("materializeWorkerPdfDocuments", () => {
 });
 
 describe("openCodeMediaFiles", () => {
-  it("never hands OpenCode an audio or video file part, which its server drops: each goes as a path hint", () => {
+  it("hands OpenCode an audio file part only on a route that carries it, in a type it takes; video and the rest keep their path", () => {
     const root = makeTempDir();
+    const write = (name: string, bytes: Buffer) => {
+      const file = path.join(root, name);
+      fs.writeFileSync(file, bytes);
+      return file;
+    };
+    const ftyp = (brand: string) => Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from(`ftyp${brand}`), Buffer.alloc(64)]);
     const pdf = path.join(root, "spec.pdf");
-    const image = path.join(root, "shot.png");
-    const video = path.join(root, "clip.mp4");
-    const audio = path.join(root, "voice.mp3");
     writePdf(pdf, 1);
-    fs.writeFileSync(image, Buffer.alloc(3000, 1));
-    fs.writeFileSync(video, Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from("ftypisom"), Buffer.alloc(64)]));
-    fs.writeFileSync(audio, Buffer.concat([Buffer.from("ID3"), Buffer.alloc(64)]));
-    const attachment = (file: string) => ({ type: "file" as const, path: file, _resolvedPath: file, _rootPath: root });
-
-    // The model lists every kind (a catalog that says it reads audio and video): OpenCode still drops them.
-    const routed = openCodeMediaFiles({
-      attachments: [attachment(pdf), { ...attachment(image), type: "image" as const }, attachment(video), attachment(audio)],
-      mediaInput: ["audio", "video", "pdf"],
-      byteSize: (entry) => fs.statSync(entry._resolvedPath).size,
+    const video = write("clip.mp4", ftyp("isom"));
+    const mp3 = write("voice.mp3", Buffer.concat([Buffer.from("ID3"), Buffer.alloc(64)]));
+    const flac = write("music.flac", Buffer.concat([Buffer.from("fLaC"), Buffer.alloc(64)]));
+    // OpenCode reads this brand as video, whatever the file is called.
+    const mp4Brand = write("memo.m4a", ftyp("isom"));
+    const big = write("long.mp3", Buffer.from("ID3"));
+    const route = (modelPackage: string, mediaInput: Array<"audio" | "video" | "pdf"> = ["audio", "video", "pdf"]) => openCodeMediaFiles({
+      attachments: [pdf, video, mp3, flac, mp4Brand, big].map((file) => ({ type: "file" as const, path: file, _resolvedPath: file, _rootPath: root })),
+      mediaInput,
+      audioTypes: openCodeAudioTypes(modelPackage),
+      byteSize: (entry) => entry._resolvedPath === big ? 12 * 1024 * 1024 : fs.statSync(entry._resolvedPath).size,
     });
 
-    expect(routed.filePaths).toEqual([pdf, image]);
-    expect(routed.hints).toHaveLength(2);
-    expect(routed.hints[0]).toContain(video);
-    expect(routed.hints[1]).toContain(audio);
+    const openai = route("@opencode/ai/providers/openai/responses");
+    expect(openai.filePaths).toEqual([pdf, mp3]);
+    expect(openai.hints).toHaveLength(4);
+    expect(openai.hints.join("\n")).toContain(`${flac}] Not sent inline: OpenCode sends this model WAV, MP3, M4A and OGG audio only.`);
+    expect(openai.hints[3]).toContain(`${big}] Not sent inline: it is 12 MB, over the 10 MB inline limit.`);
+    expect(route("@opencode/ai/providers/google/interactions").filePaths).toEqual([pdf, mp3, flac]);
+    // The model lists audio, but OpenCode blocks it on this API.
+    expect(route("@opencode/ai/providers/openai-compatible").filePaths).toEqual([pdf]);
+    expect(route("@opencode/ai/providers/openai/responses", ["pdf"]).filePaths).toEqual([pdf]);
+  });
+});
+
+describe("copilotAudioDecision", () => {
+  it("sends sound Copilot reads, and keeps the path in the note either way", async () => {
+    const mp3 = Buffer.concat([Buffer.from("ID3"), Buffer.alloc(64)]);
+    const decide = (name: string, type: string, bytes: Buffer, byteLength = bytes.byteLength) => copilotAudioDecision({
+      media: { kind: "audio", type }, agentPath: `/workspace/${name}`, byteLength, readBytes: async () => bytes, budget: newInlineMediaBudget(),
+    });
+
+    const sent = await decide("memo.mp3", "audio/mpeg", mp3);
+    expect(sent.bytes).toEqual(mp3);
+    expect(sent.note).toContain("/workspace/memo.mp3");
+    for (const [skipped, reason] of [
+      [await decide("a.flac", "audio/flac", Buffer.concat([Buffer.from("fLaC"), Buffer.alloc(64)])), "Copilot reads WAV, MP3, M4A, OGG and WebM audio inline"],
+      [await decide("a.mp3", "audio/mpeg", Buffer.from("just plain text!")), "not a readable audio file"],
+      [await decide("a.mp3", "audio/mpeg", mp3, 12 * 1024 * 1024), "it is 12 MB, over the 10 MB inline limit"],
+    ] as const) {
+      expect(skipped.bytes).toBeNull();
+      expect(skipped.note).toContain(reason);
+    }
   });
 });
 
