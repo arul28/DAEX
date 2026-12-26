@@ -33,8 +33,8 @@ export type GoalCardProps = {
   controlsLocked?: boolean;
   /** A change is on its way to the chat's machine. */
   pending?: boolean;
-  /** True when only a shortened cached objective is loaded while away; row stays read-only until awake. */
-  readOnlyCached?: boolean;
+  /** The shown text is a saved, cut one: no edit until the complete live goal replaces it. */
+  cutUntilLive?: boolean;
   onSet?: (objective: string) => void;
   onEdit?: (objective: string) => void;
   onPause?: () => void;
@@ -266,7 +266,7 @@ export function GoalCard({
   locked = false,
   controlsLocked = locked,
   pending = false,
-  readOnlyCached = false,
+  cutUntilLive = false,
   onSet,
   onEdit,
   onPause,
@@ -276,11 +276,11 @@ export function GoalCard({
 }: GoalCardProps) {
   const availability = useChatActionsAvailabilityContext();
   const waking = availability.isRowWaking("goal");
-  const blockedReason = availability.blockedReason ?? (readOnlyCached ? "Read-only" : null);
+  const blockedReason = availability.blockedReason ?? (cutUntilLive ? "Read-only" : null);
   const blockedTitle = availability.blockedReason
     ? (availability.blockedTitle ?? availability.blockedReason)
-    : readOnlyCached
-      ? "Goal text is shortened while offline. Wake the computer to edit."
+    : cutUntilLive
+      ? "Only the start of this goal is saved. Wake the computer to change it."
       : null;
   const objective = goal?.objective.trim() ?? "";
   const [editing, setEditing] = useState(false);

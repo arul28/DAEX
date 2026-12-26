@@ -20,6 +20,7 @@ import type { ChatScheduledWorkSnapshot } from "../../../shared/chatScheduledWor
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { plainErrorText } from "../../lib/plainError";
 import { useAccountOwnedDropEpoch } from "../../state/accountOwnedCaches";
+import { cutSavedText, type SavedChatSummary } from "../../state/chatActionsCache";
 import {
   adeCloudCloudComputersNow, adeCloudInstanceIdForMachine, adeCloudLaneComputerForMachine,
   adeCloudLaneComputersNow, subscribeAdeCloudLaneComputers,
@@ -27,13 +28,10 @@ import {
 } from "../../state/adeCloudLaneIndex";
 import { noteCloudPersonStart } from "../../state/cloudAdsSent";
 import {
-  isSavedChatsPin, savedChatLocationForSession, savedChatSummary, type SavedChatLocation,
+  cloudConnectionMachineKey, isSavedChatsPin, savedChatLocationForSession, savedChatSummary,
 } from "../../state/cloudSavedChats";
+import { savedChatsMachineKey } from "../../../shared/cloudSavedChats";
 import { awakeSessionPin, cloudComputerGone, cloudMachineKeyAtRest } from "../../state/cloudSavedChatsSync";
-import {
-  cachedActionsSummaryFields, peekCachedChatActions, recordChatActionsProof, recordChatActionsSummary,
-  type ChatActionsCachedData,
-} from "../../state/chatActionsCache";
 import { showToast } from "../app/toast/toastStore";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { cloudWakeFailureSentence, useChatMachineWake } from "./useChatMachineWake";
@@ -81,19 +79,59 @@ export function awayRunningWorkLabel(state: ChatMachineReachState): "paused" | "
   return state === "asleep" ? "paused" : state === "disconnected" ? "last seen running" : state === "deleted" ? "stopped" : null;
 }
 
-/** True when a live schedule matches the cached item the person clicked to cancel. */
-export function liveScheduleMatchesCached(
-  live: AgentChatScheduledWorkItem | null | undefined,
-  cached: Pick<ChatScheduledWorkSnapshot, "id" | "kind" | "nextRunAt" | "cron" | "createdAt">,
-): boolean {
+/** Whether the live schedule is still the one on the row the person clicked. A saved row's long texts are cut, so both are compared cut. */
+export function liveScheduleMatchesShown(live: AgentChatScheduledWorkItem | undefined, shown: ChatScheduledWorkSnapshot): boolean {
   return live != null
-    && live.id === cached.id
     && live.status !== "cancelled"
     && live.status !== "completed"
-    && live.kind === cached.kind
-    && (live.nextRunAt ?? null) === (cached.nextRunAt ?? null)
-    && (live.cron ?? null) === (cached.cron ?? null)
-    && (live.createdAt ?? null) === (cached.createdAt ?? null);
+    && live.id === shown.id
+    && live.kind === shown.kind
+    && (live.nextRunAt ?? null) === (shown.nextRunAt ?? null)
+    && (live.cron ?? null) === (shown.cron ?? null)
+    && live.createdAt === shown.createdAt
+    && cutSavedText(live.title) === cutSavedText(shown.title)
+    && cutSavedText(live.prompt) === cutSavedText(shown.prompt);
+}
+
+/** The account key of the cloud computer behind a pin: a saved chats pin and the live pin it becomes have the same one. */
+const pinMachineKey = (pin: OpenProjectBinding | null | undefined): string | null => (pin?.kind === "remote"
+  ? (savedChatsMachineKey(pin.targetId) ?? cloudConnectionMachineKey(pin.targetId))?.toLowerCase() ?? null
+  : null);
+
+/** Whether two pins of one chat reach the same computer. */
+export function sameChatComputer(a: OpenProjectBinding | null | undefined, b: OpenProjectBinding | null | undefined): boolean {
+  if (a?.kind !== "remote" || b?.kind !== "remote") return a?.key === b?.key;
+  const key = pinMachineKey(a);
+  return a.targetId === b.targetId || (key != null && key === pinMachineKey(b));
+}
+
+export type ChatListGeneration = {
+  /** Goes up each time the chat's computer goes away, and for another chat, account or computer. */
+  generation: number;
+  /** The computer was away while this chat was open: a list with no live read since is the saved one. */
+  slept: boolean;
+};
+
+/**
+ * The one answer to "is this list live?". Each list on the screen (the summary,
+ * the proof) carries the generation of the read that produced it. A list whose
+ * generation is not the current one is saved: a change on one of its items
+ * reads the whole list again first.
+ */
+export function useChatListGeneration(sessionId: string | null, pin: OpenProjectBinding | null, away: boolean): ChatListGeneration {
+  const accountEpoch = useAccountOwnedDropEpoch();
+  const ref = useRef({ sessionId, accountEpoch, pin, away: false, generation: 0, slept: false });
+  const previous = ref.current;
+  if (previous.sessionId !== sessionId || previous.accountEpoch !== accountEpoch || previous.pin !== pin || previous.away !== away) {
+    const sameChat = previous.sessionId === sessionId && previous.accountEpoch === accountEpoch;
+    const changed = !sameChat || !sameChatComputer(previous.pin, pin) || (away && !previous.away);
+    ref.current = {
+      sessionId, accountEpoch, pin, away,
+      generation: previous.generation + (changed ? 1 : 0),
+      slept: away || (sameChat && previous.slept),
+    };
+  }
+  return ref.current;
 }
 
 export type ChatActionWakeRowKey = "goal" | "side-chat" | "fallback-chain" | "account" | "schedule" | "proof";
@@ -142,7 +180,7 @@ const ChatActionsAvailabilityContext = createContext<ChatActionsAvailability>(DE
 export const useChatActionsAvailabilityContext = () => useContext(ChatActionsAvailabilityContext);
 
 type WakeOutcome = { ok: true; livePin: OpenProjectBinding | null } | { ok: false; error: string };
-type PendingEntry = { rowKey: ChatActionWakeRowKey; itemKey: string; waking: boolean; promise: Promise<unknown> };
+type PendingEntry = { rowKey: ChatActionWakeRowKey; itemKey: string; waking: boolean; isCurrent: () => boolean; promise: Promise<unknown> };
 const makeItemKey = (rowKey: ChatActionWakeRowKey, itemId?: string | null) => (itemId ? `${rowKey}\0${itemId}` : rowKey);
 
 function sameSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
@@ -160,13 +198,14 @@ export function useChatActionsAvailability(): ChatActionsAvailability {
   );
   const opGenRef = useRef(0);
   const pendingOpsRef = useRef<Map<string, PendingEntry>>(new Map());
-  const wakeInFlightRef = useRef<{ gen: number; promise: Promise<WakeOutcome> } | null>(null);
+  const wakeInFlightRef = useRef<{ isCurrent: () => boolean; promise: Promise<WakeOutcome> } | null>(null);
   const followCancelRef = useRef<(() => void) | null>(null);
   const sessionIdRef = useRef(scope.sessionId);
   sessionIdRef.current = scope.sessionId;
   const pinRef = useRef(scope.pin);
   pinRef.current = scope.pin;
-  const pinKey = scope.pin?.key ?? scope.binding?.key ?? null;
+  /** The woken computer to show the chat on, once no click is still under way. */
+  const followRef = useRef<{ sessionId: string; machineKey: string } | null>(null);
   const machineErrorRef = useRef(machine.error);
   machineErrorRef.current = machine.error;
 
@@ -211,8 +250,12 @@ export function useChatActionsAvailability(): ChatActionsAvailability {
     ));
   }, []);
 
+  // An operation belongs to the account and the chat; `isCurrent` adds the
+  // computer. The pin is not here: a saved pin that becomes the live pin of the
+  // same computer is still the same operation.
   useEffect(() => () => {
     opGenRef.current += 1;
+    followRef.current = null;
     followCancelRef.current?.();
     followCancelRef.current = null;
     wakeInFlightRef.current = null;
@@ -220,7 +263,7 @@ export function useChatActionsAvailability(): ChatActionsAvailability {
       pendingOpsRef.current.clear();
       setPendingUi((prev) => (prev.waking.size === 0 && prev.pending.size === 0 ? prev : { waking: new Set(), pending: new Set() }));
     }
-  }, [accountEpoch, pinKey, scope.sessionId]);
+  }, [accountEpoch, scope.sessionId]);
 
   const hasCloudConnectApi = isAdeAvailable(window.ade?.machines?.connect);
   const hasRemoteConnectApi = isAdeAvailable(window.ade?.remoteRuntime?.connect);
@@ -242,14 +285,14 @@ export function useChatActionsAvailability(): ChatActionsAvailability {
     const startGen = opGenRef.current;
     const startSessionId = sessionIdRef.current;
     const currentPin = pinRef.current;
-    const isCurrent = () => opGenRef.current === startGen;
+    const isCurrent = () => opGenRef.current === startGen && sameChatComputer(currentPin, pinRef.current);
     const itemKey = makeItemKey(rowKey, options?.itemId);
     const opKey = `${accountEpoch}\0${startSessionId ?? ""}\0${itemKey}`;
 
     // Always dedupe against any in-flight operation FIRST — even if the computer
     // just flipped online while a previous wake/verification is still running.
     const existingOp = pendingOpsRef.current.get(opKey);
-    if (existingOp) return existingOp.promise as Promise<T | undefined>;
+    if (existingOp?.isCurrent()) return existingOp.promise as Promise<T | undefined>;
     if (away && !canWake) return Promise.resolve(undefined);
 
     const reportError = (message: string) => {
@@ -261,7 +304,7 @@ export function useChatActionsAvailability(): ChatActionsAvailability {
     const needsWake = away;
     let wakePromise: Promise<WakeOutcome> | null = null;
     if (needsWake) {
-      wakePromise = wakeInFlightRef.current?.gen === startGen ? wakeInFlightRef.current.promise : null;
+      wakePromise = wakeInFlightRef.current?.isCurrent() ? wakeInFlightRef.current.promise : null;
       if (!wakePromise) {
         wakePromise = (async (): Promise<WakeOutcome> => {
           try {
@@ -270,13 +313,7 @@ export function useChatActionsAvailability(): ChatActionsAvailability {
             if (currentPin && restingKey && startSessionId && hasCloudConnectApi) {
               await noteCloudPersonStart(null);
               livePin = await awakeSessionPin(currentPin, startSessionId);
-              if (isCurrent() && isSavedChatsPin(currentPin)) {
-                void import("../../lib/otherMachineNavigation").then(({ followSessionToMachine }) => {
-                  if (!isCurrent()) return;
-                  followCancelRef.current?.();
-                  followCancelRef.current = followSessionToMachine(startSessionId, restingKey);
-                }).catch(() => undefined);
-              }
+              if (isCurrent() && isSavedChatsPin(currentPin)) followRef.current = { sessionId: startSessionId, machineKey: restingKey };
             } else {
               const woke = await machine.wake({ pressed: true });
               if (!woke) return { ok: false, error: machineErrorRef.current || cloudWakeFailureSentence(null, isMac) };
@@ -287,13 +324,13 @@ export function useChatActionsAvailability(): ChatActionsAvailability {
             return { ok: false, error: cloudWakeFailureSentence(error, isMac) || plainErrorText(error, "Please try again.") };
           }
         })();
-        const wakeSlot = { gen: startGen, promise: wakePromise };
+        const wakeSlot = { isCurrent, promise: wakePromise };
         wakeInFlightRef.current = wakeSlot;
         void wakePromise.finally(() => { if (wakeInFlightRef.current === wakeSlot) wakeInFlightRef.current = null; });
       }
     }
 
-    const entry: PendingEntry = { rowKey, itemKey, waking: needsWake, promise: Promise.resolve(undefined) };
+    const entry: PendingEntry = { rowKey, itemKey, waking: needsWake, isCurrent, promise: Promise.resolve(undefined) };
     const opPromise = (async (): Promise<T | undefined> => {
       try {
         let livePin = currentPin;
@@ -310,7 +347,16 @@ export function useChatActionsAvailability(): ChatActionsAvailability {
       } finally {
         if (pendingOpsRef.current.get(opKey) === entry) {
           pendingOpsRef.current.delete(opKey);
-          if (isCurrent()) syncPendingUi();
+          if (opGenRef.current === startGen) syncPendingUi();
+          const follow = pendingOpsRef.current.size === 0 ? followRef.current : null;
+          if (follow) {
+            followRef.current = null;
+            void import("../../lib/otherMachineNavigation").then(({ followSessionToMachine }) => {
+              if (opGenRef.current !== startGen) return;
+              followCancelRef.current?.();
+              followCancelRef.current = followSessionToMachine(follow.sessionId, follow.machineKey);
+            }).catch(() => undefined);
+          }
         }
       }
     })();
@@ -349,87 +395,61 @@ export function ChatActionsAvailabilityProvider({
   return createElement(ChatActionsAvailabilityContext.Provider, { value: availability }, children);
 }
 
-/** Record live Chat Actions metadata into the dedicated actions cache for remote chats only. */
-export function useRecordChatActionsLastKnown(args: {
+/**
+ * The chat's summary while its shown one is saved: what this pane holds, with
+ * each missing action field filled from the part this device saved. Never
+ * called for an awake chat with a live summary.
+ */
+export function resolveSavedChatSummary(args: {
   sessionId: string | null;
-  liveSession: AgentChatSessionSummary | null;
-  liveProofSnapshot: ComputerUseOwnerSnapshot | null;
-  isRemote: boolean;
-  computerAway: boolean;
-}): void {
-  const { sessionId, liveSession, liveProofSnapshot, isRemote, computerAway } = args;
-  useEffect(() => {
-    if (!isRemote || !sessionId || !liveSession || computerAway || liveSession.sessionId !== sessionId) return;
-    recordChatActionsSummary(sessionId, liveSession);
-  }, [
-    computerAway, isRemote, sessionId, liveSession,
-  ]);
-  useEffect(() => {
-    if (!isRemote || !sessionId || !liveProofSnapshot || computerAway) return;
-    if (liveProofSnapshot.owner?.kind !== "chat_session" || liveProofSnapshot.owner.id !== sessionId) return;
-    recordChatActionsProof(sessionId, liveProofSnapshot);
-  }, [computerAway, isRemote, liveProofSnapshot, sessionId]);
-}
-
-/** Resolve the authoritative summary for a chat. Zero saved/cache lookups on awake chats. */
-export function resolveEffectiveChatSummary(args: {
-  sessionId: string | null;
-  liveSession: AgentChatSessionSummary | null;
-  savedLocation?: SavedChatLocation | null;
-  cachedActions?: ChatActionsCachedData | null;
+  held: AgentChatSessionSummary | null;
+  saved: SavedChatSummary | null;
   fallbackRow?: TerminalSessionSummary | null;
   fallbackProvider?: string | null;
   laneId?: string | null;
-  computerAway: boolean;
+  away: boolean;
 }): AgentChatSessionSummary | null {
-  const { sessionId, liveSession, computerAway } = args;
+  const { sessionId, saved, away } = args;
   if (!sessionId) return null;
-  if (!computerAway) return liveSession && liveSession.sessionId === sessionId ? liveSession : null;
-
-  const cached = args.cachedActions !== undefined ? args.cachedActions : peekCachedChatActions(sessionId);
-  const savedLocation = args.savedLocation !== undefined ? args.savedLocation : savedChatLocationForSession(sessionId);
+  const location = savedChatLocationForSession(sessionId);
   const row = args.fallbackRow ?? null;
-  let base: AgentChatSessionSummary | null = liveSession && liveSession.sessionId === sessionId ? liveSession : null;
-  if (!base && savedLocation) base = savedChatSummary(savedLocation);
-  if (!base && (row || cached)) {
+  let base = args.held?.sessionId === sessionId ? args.held : location ? savedChatSummary(location) : null;
+  if (!base && (row || saved)) {
     const iso = row?.lastActivityAt ?? row?.startedAt ?? "";
     base = {
       sessionId, laneId: row?.laneId ?? args.laneId ?? "",
-      provider: args.fallbackProvider ?? (row?.toolType?.replace(/-(?:chat|cli|orchestrated)$/, "") || null) ?? cached?.account?.provider ?? "claude",
+      provider: args.fallbackProvider ?? (row?.toolType?.replace(/-(?:chat|cli|orchestrated)$/, "") || "claude"),
       model: "", title: row?.title ?? null, status: "idle", startedAt: row?.startedAt ?? iso, lastActivityAt: iso,
       endedAt: row?.endedAt ?? null, lastOutputPreview: row?.lastOutputPreview ?? null,
       summary: row?.summary ?? null, nextWakeAt: row?.nextWakeAt ?? null,
     };
   }
   if (!base) return null;
-
-  const cachedFields = cachedActionsSummaryFields(cached);
-  const parentId = base.orchestrationParentSessionId
-    ?? (savedLocation?.row.parentChatId && savedLocation.row.parentChatId !== sessionId ? savedLocation.row.parentChatId : null)
-    ?? row?.orchestrationParentSessionId ?? cachedFields.orchestrationParentSessionId;
-  const spawnKind = base.spawnKind
-    ?? (savedLocation?.row.spawnKind === "subagent" || savedLocation?.row.spawnKind === "peer" ? savedLocation.row.spawnKind : undefined)
-    ?? (row?.spawnKind === "subagent" || row?.spawnKind === "peer" ? row.spawnKind : undefined)
-    ?? cachedFields.spawnKind;
-  const sideChatSessionId = base.sideChatSessionId ?? row?.sideChatSessionId ?? cachedFields.sideChatSessionId;
-  const sideChatTurnsBehind = base.sideChatTurnsBehind ?? row?.sideChatTurnsBehind ?? cachedFields.sideChatTurnsBehind;
-  return {
-    ...cachedFields, ...base,
-    status: base.status === "active" ? "idle" : base.status,
-    sideChatAnswering: false,
-    ...(parentId ? { orchestrationParentSessionId: parentId } : {}),
-    ...(spawnKind ? { spawnKind } : {}),
-    ...(sideChatSessionId ? { sideChatSessionId } : {}),
-    ...(sideChatTurnsBehind !== undefined ? { sideChatTurnsBehind } : {}),
+  const parentId = location?.row.parentChatId ?? row?.orchestrationParentSessionId;
+  const spawnKind = location?.row.spawnKind ?? row?.spawnKind;
+  const next: AgentChatSessionSummary = {
+    ...base,
+    ...(away ? { sideChatAnswering: false, ...(base.status === "active" ? { status: "idle" as const } : {}) } : {}),
   };
+  const fill = (fields: Partial<AgentChatSessionSummary>) => {
+    for (const [key, value] of Object.entries(fields)) if (value != null) (next as Record<string, unknown>)[key] ??= value;
+  };
+  fill({
+    ...(parentId && parentId !== sessionId ? { orchestrationParentSessionId: parentId } : {}),
+    ...(spawnKind === "subagent" || spawnKind === "peer" ? { spawnKind } : {}),
+    sideChatSessionId: row?.sideChatSessionId ?? undefined,
+    sideChatTurnsBehind: row?.sideChatTurnsBehind ?? undefined,
+  });
+  fill(saved?.fields ?? {});
+  return next;
 }
 
 export const isCitationOnlyProofArtifact = (artifact: ComputerUseArtifactView) =>
   artifact.metadata?.citationOnly === true || artifact.metadata?.fromSavedTranscript === true;
 
-/** True when a cached proof tile cannot be mutated offline (citation-only OR truncated address). */
-export const isReadOnlyCachedProofArtifact = (artifact: ComputerUseArtifactView) =>
-  isCitationOnlyProofArtifact(artifact) || artifact.metadata?.truncatedAddress === true;
+/** A saved tile that only shows: it came from the transcript alone, or its address was too long to save. */
+export const isShowOnlyProofArtifact = (artifact: ComputerUseArtifactView) =>
+  isCitationOnlyProofArtifact(artifact) || artifact.metadata?.addressLeftOut === true;
 
 const citedProofCacheByEvents = new WeakMap<readonly AgentChatEventEnvelope[], Map<string, ComputerUseArtifactView[]>>();
 
@@ -476,30 +496,22 @@ const EMPTY_BACKEND_STATUS: ComputerUseOwnerSnapshot["backendStatus"] = {
   localFallback: { available: false, detail: "Saved copy", supportedKinds: ["screenshot", "video_recording"] },
 };
 
-/** Resolve the Proof drawer's snapshot. Zero cache peeks or citation scans on awake chats. */
-export function resolveEffectiveProofSnapshot(args: {
+/** The Proof section while its list is saved: the last snapshot this window read, else the saved part and what the transcript cites. */
+export function resolveSavedProofSnapshot(args: {
   sessionId: string | null;
-  liveSnapshot: ComputerUseOwnerSnapshot | null;
-  cachedSnapshot: ComputerUseOwnerSnapshot | null;
-  cachedArtifacts?: readonly ComputerUseArtifactView[] | null;
+  held: ComputerUseOwnerSnapshot | null;
+  saved: readonly ComputerUseArtifactView[] | null;
   events: readonly AgentChatEventEnvelope[];
-  computerAway: boolean;
 }): ComputerUseOwnerSnapshot | null {
-  if (args.liveSnapshot) return args.liveSnapshot;
-  if (args.cachedSnapshot) return args.cachedSnapshot;
-  if (!args.computerAway) return null;
-  const sessionId = args.sessionId?.trim();
-  if (!sessionId) return null;
-  const diskArtifacts = args.cachedArtifacts !== undefined
-    ? args.cachedArtifacts
-    : (peekCachedChatActions(sessionId)?.proofArtifacts ?? null);
-  const merged = new Map<string, ComputerUseArtifactView>();
-  for (const a of diskArtifacts ?? []) merged.set(a.id, a);
-  for (const a of synthesizeProofArtifactsFromEvents(args.events, sessionId)) if (!merged.has(a.id)) merged.set(a.id, a);
-  if (merged.size === 0) return null;
-  const artifacts = [...merged.values()];
+  if (args.held || !args.sessionId) return args.held;
+  const byId = new Map((args.saved ?? []).map((artifact) => [artifact.id, artifact]));
+  for (const artifact of synthesizeProofArtifactsFromEvents(args.events, args.sessionId)) {
+    if (!byId.has(artifact.id)) byId.set(artifact.id, artifact);
+  }
+  if (byId.size === 0) return null;
+  const artifacts = [...byId.values()];
   return {
-    owner: { kind: "chat_session", id: sessionId }, backendStatus: EMPTY_BACKEND_STATUS,
+    owner: { kind: "chat_session", id: args.sessionId }, backendStatus: EMPTY_BACKEND_STATUS,
     summary: `${artifacts.length} saved proof item${artifacts.length === 1 ? "" : "s"}`,
     activeBackend: null, artifacts, recentArtifacts: artifacts, activity: [],
   };

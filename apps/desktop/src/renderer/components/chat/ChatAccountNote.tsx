@@ -23,7 +23,7 @@ import { extractError } from "../../lib/format";
 import { registerAccountOwnedCache, useAccountOwnedDropEpoch } from "../../state/accountOwnedCaches";
 import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
 import { usePinTargetsTab } from "../../state/crossMachineLanes";
-import { peekCachedChatActions, recordChatActionsAccount } from "../../state/chatActionsCache";
+import { useSavedChatPart, useSaveChatPart } from "../../state/chatActionsCache";
 import { withChatPin } from "./chatMachinePin";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { useChatActionsAvailabilityContext } from "./chatActionsCloudState";
@@ -322,23 +322,18 @@ export function ChatAccountNote({
     }),
     [provider, instanceId, credentialId, turnAccount, instances, preset, credentialLabel, subject],
   );
+  const savePart = useSaveChatPart();
+  const livePrimary = scope.isRemote && !computerAway ? liveModel?.primary ?? null : null;
+  const liveDetail = liveModel?.detail ?? "";
   useEffect(() => {
-    if (!scope.isRemote || !sessionId || computerAway || !liveModel) return;
-    recordChatActionsAccount(sessionId, {
-      provider,
-      instanceId: instanceId ?? null,
-      credentialId: credentialId ?? null,
-      primary: liveModel.primary,
-      detail: liveModel.detail,
-    });
-  }, [computerAway, credentialId, instanceId, liveModel, provider, scope.isRemote, sessionId]);
-  const cachedFallbackModel = useMemo<ChatAccountNoteModel | null>(() => {
-    if (liveModel || !computerAway) return null;
-    const cached = peekCachedChatActions(sessionId)?.account ?? null;
-    if (!cached || (clean(provider) && cached.provider !== clean(provider))) return null;
-    return { family: cached.provider, primary: cached.primary, detail: cached.detail };
-  }, [accountEpoch, computerAway, liveModel, provider, sessionId]);
-  const model = liveModel ?? cachedFallbackModel;
+    if (!sessionId || !livePrimary) return;
+    savePart(sessionId, "account", { provider, primary: livePrimary, detail: liveDetail }, { atMs: Date.now(), account: accountReadStamp() });
+  }, [liveDetail, livePrimary, provider, savePart, sessionId]);
+  const saved = useSavedChatPart(sessionId, "account", computerAway && !liveModel);
+  const savedModel = saved && (!clean(provider) || saved.provider === clean(provider))
+    ? { family: saved.provider, primary: saved.primary, detail: saved.detail }
+    : null;
+  const model = liveModel ?? savedModel;
   const current = multi && boundInstanceId ? findInstance(instances, multi, boundInstanceId) : null;
   const targets = useMemo(
     () => switchTargets(instances, multi, current?.id ?? null),

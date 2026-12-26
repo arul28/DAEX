@@ -21,6 +21,7 @@ import type {
   ComputerUseArtifactDeleteResult,
   ComputerUseArtifactView,
   ComputerUseOwnerSnapshot,
+  OpenProjectBinding,
 } from "../../../shared/types";
 import {
   proofRecordedBeforeRequestLine,
@@ -46,7 +47,7 @@ import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import {
   CHANGED_WHILE_ASLEEP_MESSAGE,
   isCitationOnlyProofArtifact,
-  isReadOnlyCachedProofArtifact,
+  isShowOnlyProofArtifact,
   useChatActionsAvailabilityContext,
 } from "./chatActionsCloudState";
 import { useChatLinkOpener } from "./useChatLinkOpener";
@@ -216,7 +217,7 @@ function DrawerProofTile({
   const image = isImageArtifact(artifact);
   const video = isVideoArtifact(artifact);
   const storedFileMissing = isBrokenArtifact(artifact);
-  const readOnlyCached = isReadOnlyCachedProofArtifact(artifact);
+  const showOnly = isShowOnlyProofArtifact(artifact);
   // Awake chats load live previews immediately with zero saved/helper lookups.
   // Saved copies are queried only when away, or after a live miss on cloud/helper-eligible proof.
   const livePreviewEnabled = !computerAway && !storedFileMissing;
@@ -258,7 +259,7 @@ function DrawerProofTile({
   const failed = !useSavedForDisplay && !awayWithoutSaved && !savedLoading && liveFailed;
   const hasPreviewProblem = storedFileMissing || failed;
   const failureText = externalUrl ? "Stored at its source." : explanation;
-  const recoverable = !readOnlyCached && recoverableArtifactSource(artifact) !== null;
+  const recoverable = !showOnly && recoverableArtifactSource(artifact) !== null;
   const copySource = useProofFileSource(artifact);
   const openChatLink = useChatLinkOpener();
   const pullRequest = proofArtifactPullRequest(artifact);
@@ -411,7 +412,7 @@ function DrawerProofTile({
               <MagnifyingGlass size={10} weight="bold" />
             </button>
           ) : null}
-          {!readOnlyCached && isAdeAvailable(window.ade.computerUse.deleteArtifacts) ? (
+          {!showOnly && isAdeAvailable(window.ade.computerUse.deleteArtifacts) ? (
             <button
               type="button"
               disabled={mutateBlocked || itemPending}
@@ -581,17 +582,18 @@ export function ChatComputerUsePanel({
   events = EMPTY_EVENTS,
   onRefresh,
   allowLocalArtifactProtocol = false,
-  requireLiveVerification = false,
+  listIsSaved = false,
   focus = null,
   onClearFocus,
 }: {
   snapshot: ComputerUseOwnerSnapshot | null;
   /** The chat's transcript, which says what each turn's answer showed. */
   events?: readonly AgentChatEventEnvelope[];
-  onRefresh: () => void | Promise<void>;
+  /** Reads the list again and replaces it. `livePin`: through the pin a click just woke, past every cache. */
+  onRefresh: (livePin?: OpenProjectBinding) => Promise<ComputerUseOwnerSnapshot | null> | void;
   allowLocalArtifactProtocol?: boolean;
-  /** True when the displayed snapshot came from retained/cached state or has not refreshed live since wake. */
-  requireLiveVerification?: boolean;
+  /** The shown list has no live read since the computer was last away: a change reads it again first. */
+  listIsSaved?: boolean;
   /** Narrowed to the records a thread link counted; its chip clears it. */
   focus?: ProofDrawerFocus | null;
   onClearFocus?: () => void;
@@ -624,101 +626,70 @@ export function ChatComputerUsePanel({
   );
 
   const brokenArtifacts = useMemo(
-    () => artifacts.filter((artifact) => isBrokenArtifact(artifact) && !isReadOnlyCachedProofArtifact(artifact)),
+    () => artifacts.filter((artifact) => isBrokenArtifact(artifact) && !isShowOnlyProofArtifact(artifact)),
     [artifacts],
   );
   const brokenCount = brokenArtifacts.length;
 
-  const withBusy = useCallback(
-    async (
-      itemId: string,
-      ids: string[],
-      run: (livePin: ReturnType<typeof requireChatPin>, woke: boolean, isCurrent: () => boolean) => Promise<unknown>,
-    ) => {
+  /**
+   * One change to `targets`, from a click. It wakes the computer first. When the
+   * shown list is a saved one, a complete live list replaces it, and the change
+   * goes on only if each target is still there in the same form.
+   */
+  const changeProof = useCallback(
+    async (itemId: string, targets: ComputerUseArtifactView[], change: (pin: OpenProjectBinding) => Promise<void>) => {
+      if (targets.length === 0 || targets.some(isShowOnlyProofArtifact) || availability.isItemPending("proof", itemId)) return;
       setError(null);
-      setBusyIds((current) => new Set([...current, ...ids]));
+      setBusyIds((current) => new Set([...current, ...targets.map((target) => target.id)]));
       try {
-        await availability.runOnAwakeComputer(
-          "proof",
-          async ({ livePin, woke, isCurrent }) => {
-            await run(requireChatPin(livePin ?? scope.pin), woke, isCurrent);
-            if (isCurrent()) await onRefresh();
-          },
-          { itemId, onError: setError },
-        );
+        await availability.runOnAwakeComputer("proof", async ({ livePin, woke, isCurrent }) => {
+          const pin = requireChatPin(livePin ?? scope.pin);
+          if (woke || listIsSaved) {
+            const live = await onRefresh(pin);
+            if (!isCurrent()) return;
+            if (!live) throw new Error(`${BRAND.NAME} couldn't read this chat's proof from its computer. Try again.`);
+            const byId = new Map(live.artifacts.map((artifact) => [artifact.id, artifact]));
+            if (!targets.every((target) => {
+              const now = byId.get(target.id);
+              return now != null && isBrokenArtifact(now) === isBrokenArtifact(target) && now.uri === target.uri;
+            })) {
+              setError(CHANGED_WHILE_ASLEEP_MESSAGE);
+              return;
+            }
+          }
+          await change(pin);
+          if (isCurrent()) await onRefresh(pin);
+        }, { itemId, onError: setError });
       } catch (cause) {
         setError(plainErrorText(cause, `${BRAND.NAME} couldn't finish that action.`));
       } finally {
         setBusyIds((current) => {
           const next = new Set(current);
-          for (const id of ids) next.delete(id);
+          for (const target of targets) next.delete(target.id);
           return next;
         });
       }
     },
-    [availability, onRefresh, scope.pin],
+    [availability, listIsSaved, onRefresh, scope.pin],
   );
 
-  const verifyLiveProofMatches = useCallback(
-    async (
-      livePin: ReturnType<typeof requireChatPin>,
-      isCurrent: () => boolean,
-      matches: (live: ComputerUseArtifactView[]) => boolean,
-    ): Promise<boolean> => {
-      const sessionId = scope.sessionId?.trim();
-      const liveSnapshot = sessionId
-        ? await window.ade.computerUse.getOwnerSnapshot({ owner: { kind: "chat_session", id: sessionId } }, livePin).catch(() => null)
-        : null;
-      if (!isCurrent()) return false;
-      if (liveSnapshot && matches(liveSnapshot.artifacts)) return true;
-      setError(CHANGED_WHILE_ASLEEP_MESSAGE);
-      return false;
-    },
-    [scope.sessionId],
-  );
+  const handleDelete = useCallback((artifact: ComputerUseArtifactView) => {
+    void changeProof(artifact.id, [artifact], async (pin) => {
+      assertArtifactDeletionSucceeded(await window.ade.computerUse.deleteArtifacts({ artifactId: artifact.id }, pin));
+    });
+  }, [changeProof]);
 
-  const handleDelete = useCallback(
-    (artifact: ComputerUseArtifactView) => {
-      if (isReadOnlyCachedProofArtifact(artifact)) return;
-      void withBusy(artifact.id, [artifact.id], async (livePin, woke, isCurrent) => {
-        if ((woke || requireLiveVerification) && !(await verifyLiveProofMatches(livePin, isCurrent, (live) => {
-          const match = live.find((entry) => entry.id === artifact.id);
-          return match != null && match.availability === artifact.availability && match.uri === artifact.uri;
-        }))) return;
-        if (!isCurrent()) return;
-        const result = await window.ade.computerUse.deleteArtifacts({ artifactId: artifact.id }, livePin);
-        if (isCurrent()) assertArtifactDeletionSucceeded(result);
-      });
-    },
-    [requireLiveVerification, verifyLiveProofMatches, withBusy],
-  );
-
-  const handleRecover = useCallback(
-    (artifact: ComputerUseArtifactView) => {
-      if (isReadOnlyCachedProofArtifact(artifact)) return;
-      void withBusy(artifact.id, [artifact.id], async (livePin, _woke, isCurrent) => {
-        if (!isCurrent()) return;
-        await window.ade.computerUse.recoverArtifact({ artifactId: artifact.id }, livePin);
-      });
-    },
-    [withBusy],
-  );
+  const handleRecover = useCallback((artifact: ComputerUseArtifactView) => {
+    void changeProof(artifact.id, [artifact], async (pin) => {
+      await window.ade.computerUse.recoverArtifact({ artifactId: artifact.id }, pin);
+    });
+  }, [changeProof]);
 
   const handlePruneBroken = useCallback(() => {
-    if (availability.isItemPending("proof", "prune-broken")) return;
-    const targets = brokenArtifacts;
-    if (!targets.length) return;
-    const ids = targets.map((artifact) => artifact.id);
-    void withBusy("prune-broken", ids, async (livePin, woke, isCurrent) => {
-      if ((woke || requireLiveVerification) && !(await verifyLiveProofMatches(livePin, isCurrent, (live) => {
-        const byId = new Map(live.map((entry) => [entry.id, entry]));
-        return targets.every((t) => { const m = byId.get(t.id); return m != null && isBrokenArtifact(m) && m.uri === t.uri; });
-      }))) return;
-      if (!isCurrent()) return;
-      const result = await window.ade.computerUse.deleteArtifacts({ artifactIds: ids }, livePin);
-      if (isCurrent()) assertArtifactDeletionSucceeded(result);
+    void changeProof("prune-broken", brokenArtifacts, async (pin) => {
+      assertArtifactDeletionSucceeded(await window.ade.computerUse.deleteArtifacts({ artifactIds: brokenArtifacts.map((artifact) => artifact.id) }, pin));
     });
-  }, [availability, brokenArtifacts, requireLiveVerification, verifyLiveProofMatches, withBusy]);
+  }, [brokenArtifacts, changeProof]);
 
   if (!snapshot) return null;
 

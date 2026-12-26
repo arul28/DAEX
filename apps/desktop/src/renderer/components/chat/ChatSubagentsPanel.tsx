@@ -780,13 +780,11 @@ function formatScheduleClock(value: string | null | undefined): string | null {
 function ScheduledWorkRow({
   snapshot,
   schedulesPaused = false,
-  readOnlyCached = false,
   onCancel,
   onStop,
 }: {
   snapshot: ChatScheduledWorkSnapshot;
   schedulesPaused?: boolean;
-  readOnlyCached?: boolean;
   onCancel?: () => void;
   onStop?: () => void;
 }) {
@@ -804,12 +802,8 @@ function ScheduledWorkRow({
   const pending = waking
     || availability.isItemPending("schedule", snapshot.id)
     || availability.isItemPending("schedule", "toggle-pause");
-  const blockedReason = availability.blockedReason ?? (readOnlyCached ? "Read-only" : null);
-  const blockedTitle = availability.blockedReason
-    ? (availability.blockedTitle ?? availability.blockedReason)
-    : readOnlyCached
-      ? "Schedule prompt is shortened while offline. Wake the computer to change it."
-      : null;
+  const blockedReason = availability.blockedReason;
+  const blockedTitle = blockedReason ? (availability.blockedTitle ?? blockedReason) : null;
   const detail = scheduledDetail(snapshot);
   const prompt = snapshot.prompt?.trim();
   // Relative next-fire label for cron/wakeup rows (e.g. "next in 3h · 9:00 AM").
@@ -1603,7 +1597,6 @@ export function ChatSubagentsPanel({
   goalCard = null,
   taskList: taskListProp,
   scheduleItems = [],
-  readOnlyScheduleIds,
   backgroundItems = [],
   schedulesPaused = false,
   onToggleSchedulesPaused,
@@ -1674,8 +1667,6 @@ export function ChatSubagentsPanel({
   taskList?: ChatTaskListSnapshot | null;
   /** Schedule kinds only (wakeup/cron/loop/remote_trigger) — background tasks live in `backgroundItems`. */
   scheduleItems?: ChatScheduledWorkSnapshot[];
-  /** Schedule IDs whose cached prompt was shortened while away (read-only until awake). */
-  readOnlyScheduleIds?: ReadonlySet<string> | null;
   /** Background command tasks (kind background_task). */
   backgroundItems?: ChatScheduledWorkSnapshot[];
   /** Whether all durable schedules for this chat are currently paused. */
@@ -2550,7 +2541,6 @@ export function ChatSubagentsPanel({
             <ScheduledWorkRow
               snapshot={item}
               schedulesPaused={schedulesPaused}
-              readOnlyCached={Boolean(readOnlyScheduleIds?.has(item.id))}
               onCancel={onCancelScheduledWork ? () => onCancelScheduledWork(item) : undefined}
               onStop={
                 item.sourceTaskId && onStopBackgroundTask

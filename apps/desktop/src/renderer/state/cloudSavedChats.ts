@@ -45,10 +45,6 @@ import { getModelById, resolveProviderGroupForModel } from "../../shared/modelRe
 import { capPermissionsForProviderSwitch, sessionPermissionLevel, SESSION_PERMISSION_FIELDS, type SessionPermissionFields } from "../../shared/permissionLadder";
 import { resolveModelDescriptorWithRuntimeCatalog } from "../components/shared/ModelPicker/modelCatalog";
 import {
-  cachedActionsSummaryFields,
-  peekCachedChatActions,
-} from "./chatActionsCache";
-import {
   cachedModelFromSessionSummary,
   fallbackSessionSummaryFromDiskCache,
   peekCloudTranscriptDiskCache,
@@ -468,7 +464,6 @@ function launchedChatFields(launch: ChatLaunchSnapshot | null | undefined, scope
 export function savedChatSummary(location: SavedChatLocation): AgentChatSessionSummary {
   const row = location.row;
   const picks = shownChatPicks(location);
-  const cached = peekCachedChatActions(location.chatId);
   const fields: Partial<AgentChatSessionSummary> = { ...savedChatSettingsSummaryFields(row) };
   if (picks.modelId) fields.modelId = picks.modelId;
   // A null preset pick leaves the preset: the saved one must not show beside the new model.
@@ -478,17 +473,8 @@ export function savedChatSummary(location: SavedChatLocation): AgentChatSessionS
   if (picks.fastMode !== undefined) fields.fastMode = picks.fastMode;
   if (picks.fastTier !== undefined) fields.fastTier = picks.fastTier;
   Object.assign(fields, controlPicksOf(picks));
-  const parentId = (row.parentChatId && row.parentChatId !== location.chatId ? row.parentChatId : null)
-    ?? (cached?.orchestrationParentSessionId && cached.orchestrationParentSessionId !== location.chatId
-      ? cached.orchestrationParentSessionId
-      : null);
-  const spawnKind = (row.spawnKind === "subagent" || row.spawnKind === "peer" ? row.spawnKind : null)
-    ?? (cached?.spawnKind === "subagent" || cached?.spawnKind === "peer" ? cached.spawnKind : null);
   return {
     ...fields,
-    ...cachedActionsSummaryFields(cached),
-    ...(parentId ? { orchestrationParentSessionId: parentId } : {}),
-    ...(spawnKind ? { spawnKind } : {}),
     sessionId: location.chatId,
     laneId: row.laneId ?? "unknown",
     // A picked model of another agent moves the chat there (the computer
@@ -497,7 +483,6 @@ export function savedChatSummary(location: SavedChatLocation): AgentChatSessionS
     model: picks.modelId ?? row.model ?? "",
     title: row.title,
     status: "idle",
-    sideChatAnswering: false,
     startedAt: row.lastActivityAt ?? "",
     lastActivityAt: row.lastActivityAt ?? "",
     endedAt: null,
@@ -766,6 +751,12 @@ function notePicks(chatId: string, args: AgentChatUpdateSessionArgs): QueuedChat
 function sessionControlsOf(controls: Pick<QueuedChatPicks, ControlField>): Omit<Pick<QueuedChatPicks, ControlField>, "cursorConfigValues"> & { cursorConfigValues?: NonNullable<QueuedChatPicks["cursorConfigValues"]> } {
   const { cursorConfigValues, ...rest } = controls;
   return { ...rest, ...(cursorConfigValues ? { cursorConfigValues } : {}) };
+}
+
+const savedCopySummaries = new WeakSet<AgentChatSessionSummary>();
+/** Whether a `getSummary` answer came from the saved copy: the chat's computer did not say it. */
+export function isSavedCopySummary(summary: AgentChatSessionSummary): boolean {
+  return savedCopySummaries.has(summary);
 }
 
 /** The chat as its saved copy knows it, with the picks the next send carries (`notePicks` stored them). */
@@ -1298,6 +1289,11 @@ export function withSavedChatReads(
     },
     getSummary: async (args, pin) => {
       const savedOrCachedSummary = (location: SavedChatLocation): AgentChatSessionSummary => {
+        const summary = newestSavedSummary(location);
+        savedCopySummaries.add(summary);
+        return summary;
+      };
+      const newestSavedSummary = (location: SavedChatLocation): AgentChatSessionSummary => {
         // A row the account never saved (`updatedAt` 0) knows at most the launch: this device's copy is newer.
         if (location.row.updatedAt > 0 && (location.row.model || location.row.provider || location.row.title)) {
           return savedChatSummary(location);
