@@ -1392,7 +1392,7 @@ describe("daex new chat --machine cloud", () => {
 
   it.each([
     ["new chat", ["new", "chat", "--mode", "chat", "--size", "medium"], { sizeId: "medium" }],
-    ["new chat, with a reason that starts with dashes", ["new", "chat", "--size", "medium", "--why", "--os mac can't run the tests"], { sizeId: "medium" }],
+    ["new chat, with a reason that starts with dashes", ["new", "chat", "--size", "medium", "--why", "--machine=mac-mini can't run the tests"], { sizeId: "medium" }],
     ["new chat, on a Mac", ["new", "chat", "--os", "mac"], { os: "mac" }],
     ["chat create", ["chat", "create", "--size", "medium"], { sizeId: "medium" }],
     ["new chat, by kind and memory", ["new", "chat", "--type", "container", "--memory", "16"], { sizeId: "standard-16gb" }],
@@ -1403,8 +1403,9 @@ describe("daex new chat --machine cloud", () => {
     const run = await runCli(["--socket", socketPath, "--project-root", repo, "--json", ...command, "--machine", "cloud", "--no-wait", "--launch-id", LAUNCH, ...chat]);
 
     expect(sent.map((call) => call.action)).toEqual(["lane_launch_status", "lane_launch"]);
-    const { launch } = sent[1]!.args;
+    const { launch, why } = sent[1]!.args;
     expect(launch).toMatchObject({ launchId: LAUNCH, cloud, prompt: "Fix it" });
+    expect(why).toBe(command.includes("--why") ? command.at(-1) : undefined);
     expect(launch.chat.create).toMatchObject({ orchestrationParentSessionId: "lead-1", spawnKind: "subagent" });
     // Started, not finished; and the file no push carried there is named.
     expect(run.exitCode).toBe(0);
