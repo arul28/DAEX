@@ -235,8 +235,9 @@ const stoppedForRest = new Set<string>();
 
 /**
  * Hears each chat whose newly saved part cites proof (`ade-proof://` or a
- * proof-compare block), so the cited pictures go up soon after, not only at
- * the next rest (`CloudRestSave.saveProof`).
+ * proof-compare block), or whose proof went into a pull request, so those
+ * pictures go up soon after, not only at the next rest
+ * (`CloudRestSave.saveProof`).
  */
 const citedProofListeners = new Set<(sessionId: string) => void>();
 
@@ -248,6 +249,20 @@ export function onCloudChatCitedProof(listener: (sessionId: string) => void): ()
 /** Whether a saved part's text may cite proof; the proof save reads the citations itself. */
 function partCitesProof(text: string): boolean {
   return text.includes("ade-proof:") || text.includes(PROOF_COMPARE_FENCE_LANGUAGE);
+}
+
+/** Chats whose proof went into a pull request since their last saved part. */
+const publishedProofChats = new Set<string>();
+
+/**
+ * This chat's proof was posted to a pull request: it goes up soon, like cited
+ * proof. And again after the chat's next saved part, since a chat in its first
+ * turn has no saved copy to keep proof with yet.
+ */
+export function noteCloudChatPublishedProof(sessionId: string): void {
+  if (!sessionId) return;
+  publishedProofChats.add(sessionId);
+  noteCitedProof(sessionId);
 }
 
 function noteCitedProof(sessionId: string): void {
@@ -810,7 +825,8 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
       entry.dirty = delta.more || rowIsStale(entry);
       persist();
       sent = true;
-      if (partCitesProof(delta.text)) noteCitedProof(sessionId);
+      const published = publishedProofChats.delete(sessionId);
+      if (published || partCitesProof(delta.text)) noteCitedProof(sessionId);
       if (mode === "turn" || !delta.more) return sent;
     }
   }

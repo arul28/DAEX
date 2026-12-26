@@ -267,6 +267,24 @@ export function parseGreptileOutsideDiffFindings(commentBody, sourceId) {
 
 const isBot = (login) => /\[bot\]$/.test(login ?? "");
 const isGreptileBot = (login) => /^greptile(?:-apps)?\[bot\]$/i.test(String(login ?? ""));
+const greptileStarting = (body) => /^[\s#*>]*Greptile is reviewing\b/i.test(body ?? "");
+const isBotCheck = (check) => check.app !== "github-actions" && REVIEW_BOT_CHECK.test(check.name);
+
+// A check can lag the submitted review. Only the bot's own verdict counts.
+// The PR description is editable even when a real empty review exists.
+function greptileDelivered(pr, check, reviews, nowMs = Date.now()) {
+  if (check.app !== "greptile-apps" || check.name !== "Greptile Review" || check.state !== "IN_PROGRESS"
+    || !pr.headRefOid || !check.startedAt) return false;
+  const submitted = reviews.filter((review) => isGreptileBot(review.user?.login)
+    && review.commit_id === pr.headRefOid && Date.parse(review.submitted_at) > Date.parse(check.startedAt))
+    .sort((a, b) => Date.parse(b.submitted_at) - Date.parse(a.submitted_at))[0];
+  if (!submitted || !["COMMENTED", "APPROVED"].includes(submitted.state)
+    || greptileStarting(submitted.body) || BOT_NOTICE.test(submitted.body)) return false;
+  // The review can be visible before its inline comments. Allow time for
+  // those to arrive before treating a still-running optional check as stuck.
+  if (nowMs - Date.parse(submitted.submitted_at) < 60_000) return false;
+  return /^[#* \t]*Confidence Score:[* \t]*5\/5[* \t]*$/im.test(submitted.body);
+}
 
 /** Canonical identity so check names ("Cursor Bugbot") and bot logins ("cursor[bot]") dedupe cleanly without substring collisions. */
 function canonicalBotIdentity(name) {
@@ -297,14 +315,14 @@ function canonicalBotIdentity(name) {
  */
 export function summarizePoll({
   pr, checks, workflowRuns = [], issueComments, reviews, threads, behindBy, localAhead, state,
-  threadsUnavailable = null, rateLimitNotes = [],
+  threadsUnavailable = null, rateLimitNotes = [], requiredChecks = null, nowMs = Date.now(),
 }) {
   const addressedComments = new Set((state?.addressedCommentIds ?? []).map(Number));
   const addressedFindings = new Set(state?.addressedReviewFindings ?? []);
   const lastPushAt = state?.lastPushAt ?? null;
 
-  const ciChecks = checks.filter((check) => !REVIEW_BOT_CHECK.test(check.name));
-  const botChecks = checks.filter((check) => REVIEW_BOT_CHECK.test(check.name));
+  const ciChecks = checks.filter((check) => !isBotCheck(check));
+  const botChecks = checks.filter(isBotCheck);
   const pending = (check) => PENDING_CHECK_STATES.has(String(check.state).toUpperCase()) || check.bucket === "pending";
   const interrupted = (check) => check.bucket === "cancel" || INTERRUPTED_CHECK_STATE.test(check.state);
   const failed = (check) => !interrupted(check) && (check.bucket === "fail" || /^(FAILURE|ERROR|ACTION_REQUIRED)$/i.test(check.state));
@@ -349,7 +367,30 @@ export function summarizePoll({
   const ciDispatch = !ciSeen && pr.baseRefName !== CI_PR_BASE && pr.headRefName
     ? `gh workflow run ci.yml --ref ${shellQuote(pr.headRefName)}`
     : null;
-  const pendingReviewBots = botChecks.filter(pending).map((check) => check.name);
+  const gates = ciChecks.filter((check) => check.name === CI_GATE_CHECK);
+  const ciRuns = latestRuns.filter((run) => run.name === CI_WORKFLOW);
+  const ciPassed = gates.length > 0 && gates.every((check) => check.state === "SUCCESS"
+    && check.app === "github-actions" && check.suiteId != null)
+    && ciRuns.every((run) => run.conclusion === "success" && (run.suiteId == null
+      || gates.some((gate) => gate.suiteId === run.suiteId)));
+  // A terminal required review failure needs repair or escalation even if
+  // the other statuses are green. It is not an Actions job we can rerun.
+  for (const check of requiredChecks ?? []) {
+    if (REVIEW_BOT_CHECK.test(check.name) && ["fail", "cancel", "skipping"].includes(check.bucket)) {
+      ciFailed.push({ name: `${check.name} (required review: ${check.bucket})`, link: check.link ?? null });
+    }
+  }
+  const pendingReviewBots = botChecks.filter(pending).filter((check) => {
+    if (!greptileDelivered(pr, check, reviews, nowMs)) return true;
+    // Even a corrective push must wait for a required review. A failed
+    // ci-pass can still establish the policy for repairing or rerunning CI.
+    if (!requiredChecks?.some((item) => item.name === CI_GATE_CHECK)
+      || requiredChecks.some((item) => item.name === check.name)) return true;
+    const repairing = ciFailed.length > 0 || ciInterrupted.length > 0;
+    return requiredChecks.some((item) => item.bucket === "pending" || (!repairing && item.bucket !== "pass"));
+  }).map((check) => check.name);
+  const failedBot = botChecks.some((check) => failed(check) || interrupted(check));
+  const unverifiedSkip = requiredChecks == null && botChecks.some((check) => check.bucket === "skipping");
 
   const openThreads = threads
     .filter((thread) => !thread.isResolved)
@@ -399,6 +440,25 @@ export function summarizePoll({
     .filter((finding) => !addressedFindings.has(finding.key));
 
   const sincePush = (timestamp) => !lastPushAt || (timestamp && timestamp > lastPushAt);
+  // A start notice can precede registration of the check. It must not
+  // become a permanent wait after a newer review or terminal check.
+  const second = (date) => Math.floor(Date.parse(date) / 1000);
+  const starts = [
+    ...issueComments.map((item) => [item, item.updated_at ?? item.created_at]),
+    ...reviews.filter((item) => item.commit_id === pr.headRefOid && item.state !== "DISMISSED")
+      .map((item) => [item, item.submitted_at]),
+  ];
+  for (const [comment, start] of starts) {
+    if (!isGreptileBot(comment.user?.login) || !start || (lastPushAt && second(start) < second(lastPushAt))
+      || !greptileStarting(comment.body)) continue;
+    const finished = reviews.some((review) => isGreptileBot(review.user?.login)
+      && review.commit_id === pr.headRefOid && second(review.submitted_at) >= second(start)
+      && ["COMMENTED", "APPROVED", "CHANGES_REQUESTED"].includes(review.state) && !greptileStarting(review.body))
+      || issueComments.some((item) => item.user?.login === comment.user.login
+        && second(item.updated_at ?? item.created_at) > second(start) && CHECK_BOT_NOTICE.test(item.body ?? ""))
+      || botChecks.some((check) => check.app === "greptile-apps" && !pending(check) && second(check.completedAt) >= second(start));
+    if (!finished && !pendingReviewBots.includes("Greptile Review")) pendingReviewBots.push("Greptile Review");
+  }
   const newComments = [
     ...issueComments
       .filter((comment) => !isBot(comment.user?.login) && !addressedComments.has(Number(comment.id)))
@@ -548,7 +608,8 @@ export function summarizePoll({
   else if (fixWork) next = "fix";
   else if (ciInterrupted.length > 0) next = "rerun";
   else if (openThreads.length > 0) next = "resolve-threads";
-  else if (mergeableUnknown) next = "wait";
+  else if (!ciPassed || mergeableUnknown || unverifiedSkip || (failedBot && !requiredChecks?.length)
+    || requiredChecks?.some((item) => item.bucket !== "pass")) next = "wait";
   else if (pr.isDraft) next = "mark-ready";
   else next = "merge";
   // Unread threads are not zero threads: never call the PR ready on them.
@@ -567,6 +628,7 @@ export function summarizePoll({
     ciInterrupted,
     ciReruns,
     ciSeen,
+    ciPassed,
     ciDispatch,
     reviewBotsRunning: pendingReviewBots.length > 0,
     pendingReviewBots,
@@ -587,6 +649,22 @@ function run(command, args, options = {}) {
 }
 
 const THREADS_QUERY = `query($o:String!,$r:String!,$n:Int!,$after:String){repository(owner:$o,name:$r){pullRequest(number:$n){reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor}nodes{id isResolved isOutdated comments(first:1){nodes{databaseId author{login} path}}}}}}}`;
+
+const CHECKS_QUERY = `query($o:String!,$r:String!,$oid:GitObjectID!,$after:String){
+  repository(owner:$o,name:$r){object(oid:$oid){... on Commit{
+    oid statusCheckRollup{contexts(first:100,after:$after){
+      pageInfo{hasNextPage endCursor}
+      nodes{
+        __typename
+        ... on CheckRun{
+          id:databaseId name status conclusion started_at:startedAt completed_at:completedAt
+          details_url:detailsUrl title summary check_suite:checkSuite{id:databaseId app{id:databaseId slug}}
+        }
+        ... on StatusContext{context state description target_url:targetUrl created_at:createdAt}
+      }
+    }}
+  }}}
+}`;
 
 /** GitHub refused the call because a rate-limit bucket is spent. */
 function isRateLimited(error) {
@@ -791,6 +869,9 @@ export function normalizeRestChecks(runs = [], statuses = [], workflowRuns = [])
     const description = extractCheckRunDescription(checkRun);
     return {
       name: checkRun.name,
+      app: checkRun.app?.slug,
+      suiteId: checkRun.check_suite?.id,
+      startedAt: checkRun.started_at ?? null,
       state: (done ? conclusion : checkRun.status).toUpperCase(),
       bucket: checkBucket(done, conclusion),
       link: checkRun.html_url ?? checkRun.details_url ?? null,
@@ -822,6 +903,46 @@ function restChecks(owner, repo, sha, workflowRuns = []) {
     .flatMap((page) => page.check_runs ?? []);
   const statuses = JSON.parse(run("gh", ["api", "--paginate", "--slurp", `repos/${owner}/${repo}/commits/${sha}/status?per_page=100`]))
     .flatMap((page) => page.statuses ?? []);
+  return normalizeRestChecks(runs, statuses, workflowRuns);
+}
+
+// gh pr checks omits the app and suite IDs needed to establish CI identity.
+// Pin every page to the same commit as the Actions runs, even across a push.
+export function fetchGraphqlChecks(owner, repo, sha, workflowRuns, execute = run) {
+  const runs = [];
+  const statuses = [];
+  let after = null;
+  for (;;) {
+    const args = ["api", "graphql", "-f", `query=${CHECKS_QUERY}`, "-f", `o=${owner}`, "-f", `r=${repo}`, "-f", `oid=${sha}`];
+    if (after) args.push("-f", `after=${after}`);
+    const result = JSON.parse(execute("gh", args, { maxBuffer: 16 * 1024 * 1024 }));
+    const commit = result.data?.repository?.object;
+    if (result.errors?.length || commit?.oid !== sha) throw new Error("Could not verify the commit for the GraphQL checks");
+    if (commit.statusCheckRollup === null && !after) return [];
+    const page = commit.statusCheckRollup?.contexts;
+    if (!Array.isArray(page?.nodes) || typeof page.pageInfo?.hasNextPage !== "boolean") {
+      throw new Error("Incomplete GraphQL checks page");
+    }
+    for (const node of page.nodes) {
+      if (node?.__typename === "CheckRun") {
+        runs.push({
+          ...node,
+          app: node.check_suite?.app,
+          status: node.status.toLowerCase(),
+          conclusion: node.conclusion?.toLowerCase(),
+          output: { title: node.title, summary: node.summary },
+        });
+      } else if (node?.__typename === "StatusContext") {
+        statuses.push({ ...node, state: node.state === "EXPECTED" ? "pending" : node.state.toLowerCase() });
+      } else {
+        throw new Error("Unrecognized GraphQL check context");
+      }
+    }
+    if (!page.pageInfo.hasNextPage) break;
+    const cursor = page.pageInfo.endCursor;
+    if (!cursor || cursor === after) throw new Error("Incomplete GraphQL checks pagination");
+    after = cursor;
+  }
   return normalizeRestChecks(runs, statuses, workflowRuns);
 }
 
@@ -888,6 +1009,7 @@ export function formatText(summary) {
           : "";
   const lines = [`next: ${summary.next}  head ${summary.headSha.slice(0, 9)} → ${summary.baseBranch}${mergeSuffix}`];
   if (summary.ciDispatch) lines.push(`ci: no CI on this head (base is not ${CI_PR_BASE}); start it: ${summary.ciDispatch}`);
+  if (summary.ciSeen && !summary.ciPassed) lines.push("ci-pass has not succeeded on this head");
   lines.push(`ci: ${summary.ciSeen ? "" : "no CI run on this head yet, "}${summary.ciRunning.length} running, ${summary.ciFailed.length} failed, ${summary.ciInterrupted.length} cancelled or timed out${summary.ciFailed.map((check) => `\n  FAIL ${check.name} ${check.link ?? ""}`).join("")}${summary.ciInterrupted.map((check) => `\n  STOPPED ${check.name} ${check.link ?? ""}`).join("")}${summary.ciReruns.map((command) => `\n  RERUN ${command}`).join("")}`);
   lines.push(`review bots running: ${summary.pendingReviewBots.join(", ") || "none"}`);
   if (summary.rateLimitNotes?.length) lines.push(`rate limit: ${summary.rateLimitNotes.join("; ")}`);
@@ -920,6 +1042,7 @@ export function formatText(summary) {
 }
 
 function main() {
+  const pollStartedAt = Date.now();
   const options = parseArgs(process.argv.slice(2));
   if (options.help) {
     process.stdout.write(USAGE);
@@ -985,7 +1108,7 @@ function main() {
     workflowRuns = JSON.parse(run("gh", [
       "api", `repos/${owner}/${repo}/actions/runs?head_sha=${pr.headRefOid}&per_page=100`,
       "-q", "[.workflow_runs[] | {id, workflowId: .workflow_id, name, suiteId: .check_suite_id, status, conclusion, attempt: .run_attempt, createdAt: .created_at, url: .html_url}]",
-    ]) || "[]");
+    ]));
     const slurp = (endpoint) => JSON.parse(run("gh", ["api", "--paginate", "--slurp", endpoint])).flat();
     issueComments = slurp(`repos/${owner}/${repo}/issues/${pr.number}/comments`);
     reviews = slurp(`repos/${owner}/${repo}/pulls/${pr.number}/reviews`);
@@ -1006,18 +1129,7 @@ function main() {
     if (!isRateLimited(restChecksError)) throw restChecksError;
     const resetAt = rateLimitResetAt("core");
     rateLimitNotes.push(`GitHub REST rate limit spent${resetAt ? `; resets ${resetAt}` : ""}`);
-    let checksJson;
-    try {
-      checksJson = run("gh", [
-        "pr", "checks", String(pr.number), "--repo", `${owner}/${repo}`,
-        "--json", "name,state,bucket,link,description",
-      ]);
-    } catch (error) {
-      checksJson = String(error.stdout ?? "").trim();
-      if (!checksJson && /no checks reported/i.test(String(error.stderr ?? ""))) checksJson = "[]";
-      if (!checksJson) throw error;
-    }
-    checks = JSON.parse(checksJson || "[]");
+    checks = fetchGraphqlChecks(owner, repo, pr.headRefOid, workflowRuns);
   }
   // Thread resolution exists only in GraphQL: with that bucket spent the
   // threads are unread, and the poll says so instead of reporting none.
@@ -1044,9 +1156,29 @@ function main() {
       localAhead = Number(run("git", ["rev-list", "--count", `${pr.headRefOid}..HEAD`], { cwd: root })) > 0;
     }
   }
+  let requiredChecks = null;
+  if (checks.some((check) => greptileDelivered(pr, check, reviews, pollStartedAt)
+    || (isBotCheck(check) && ["fail", "cancel", "skipping"].includes(check.bucket)))) {
+    let output;
+    try {
+      output = run("gh", ["pr", "checks", String(pr.number), "--repo", `${owner}/${repo}`,
+        "--required", "--json", "name,bucket,link"]);
+    } catch (error) {
+      // gh exits nonzero for failed and pending checks but still prints JSON.
+      output = String(error.stdout ?? "").trim();
+      if (!output) {
+        const reason = String(error.stderr ?? "").trim().split(/\r?\n/, 1)[0].slice(0, 300);
+        process.stderr.write(`ship-poll: gh pr checks --required: ${reason || `gh exited ${error.status}`}\n`);
+        // gh distinguishes a branch with no reported requirements from
+        // a failed lookup. Only a skipped bot can use this empty result.
+        if (/^no required checks reported\b/i.test(reason)) output = "[]";
+      }
+    }
+    if (output) requiredChecks = JSON.parse(output);
+  }
   const summary = summarizePoll({
     pr, checks, workflowRuns, issueComments, reviews, threads, behindBy, localAhead, state: readState(statePath),
-    threadsUnavailable, rateLimitNotes,
+    threadsUnavailable, rateLimitNotes, requiredChecks, nowMs: pollStartedAt,
   });
   process.stdout.write(options.text ? `${formatText(summary)}\n` : `${JSON.stringify(summary, null, 2)}\n`);
 }
