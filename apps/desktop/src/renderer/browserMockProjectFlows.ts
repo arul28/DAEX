@@ -42,7 +42,7 @@ const copyCase = params.get("mockProjectCopy");
 
 if (typeof window !== "undefined" && params.has("mockWeb")) window.__adeWebClient = true;
 
-function accountProject(id: string, over: Record<string, unknown>) {
+export function accountProject(id: string, over: Record<string, unknown>) {
   const name = String(over.name);
   const repoKey = over.storageKind === "daex"
     ? `repo:git.ade-app.dev/p/${id.padEnd(24, "0")}`

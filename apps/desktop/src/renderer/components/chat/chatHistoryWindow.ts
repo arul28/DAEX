@@ -945,6 +945,8 @@ export function detachedLiveBufferSeed(
       case "tool_result":
       case "command":
       case "file_change":
+      // A timed-out card stays listed after its receipt, which is what says so.
+      case "pending_input_resolved":
         if (pendingItemIds.has(event.itemId)) keep.add(index);
         break;
       case "done":

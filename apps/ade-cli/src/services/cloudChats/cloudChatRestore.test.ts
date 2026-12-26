@@ -20,13 +20,14 @@ describe("restoreCloudChat for a CLI", () => {
   const setup = (saved: { copy: boolean; moveFails?: boolean; failedReads?: number }) => {
     const steps: string[] = [];
     const groups: unknown[] = [];
+    const places: unknown[] = [];
     let failedReads = saved.failedReads ?? 0;
     const warnings: string[] = [];
     const api = {
       savedSession: async (machineKey: string) => {
         if (failedReads-- > 0) throw new Error("DAEX Cloud is busy.");
         return saved.copy && machineKey === "key-old"
-          ? { session: { kind: "cli", toolType: "claude", title: "Fix the login page", workGroup: { id: "wg-1", name: "Group" } }, format: "text", text: "$ ready\n" }
+          ? { session: { kind: "cli", toolType: "claude", title: "Fix the login page", workGroup: { id: "wg-1", name: "Group" }, parentChatId: "lead-1", spawnKind: "peer", startedAt: "2026-07-01T00:00:00.000Z", statusNote: "Reading" }, format: "text", text: "$ ready\n" }
           : null;
       },
       capsuleManifest: async (machineKey: string) => (machineKey === "key-old"
@@ -48,19 +49,21 @@ describe("restoreCloudChat for a CLI", () => {
       adopt: async () => true,
       hold: () => {},
       release: () => {},
-      restoreCli: async (args: { sessionId: string; capsule: unknown; workGroup?: unknown }) => {
+      restoreCli: async (args: { sessionId: string; capsule: unknown; workGroup?: unknown; parentChatId?: unknown; spawnKind?: unknown; startedAt?: unknown; statusNote?: unknown }) => {
         groups.push(args.workGroup);
+        places.push([args.parentChatId, args.spawnKind, args.startedAt, args.statusNote]);
         steps.push(`restore ${args.sessionId} ${args.capsule ? "with capsule" : "fresh"}`);
         return { sessionId: args.sessionId, restoredWith: "capsule" as const };
       },
     } satisfies CloudChatRestoreDeps;
     const args = { fromMachineKey: "key-old", chatId: "cli-1", laneId: "lane-1", modelId: null, prompt: "Go on.", clientMessageId: "m1", kind: "cli" as const };
-    return { steps, groups, warnings, run: () => restoreCloudChat(deps, args) };
+    return { steps, groups, places, warnings, run: () => restoreCloudChat(deps, args) };
   };
 
   it("moves the saved copy only after the CLI runs here, moves nothing for a capsule-only CLI, and keeps a running CLI when the move fails", async () => {
     const withCopy = setup({ copy: true });
     expect(await withCopy.run()).toMatchObject({ sessionId: "cli-1", promptSent: true, moved: true });
+    expect(withCopy.places).toEqual([["lead-1", "peer", "2026-07-01T00:00:00.000Z", "Reading"]]);
     expect(withCopy.steps).toEqual(["restore cli-1 with capsule", "move key-old/cli-1 -> key-new by newbox1234"]);
 
     // Its screen copy was pruned: the capsule alone restores it, and there is no copy to move.

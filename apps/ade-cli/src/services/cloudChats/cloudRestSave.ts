@@ -1271,6 +1271,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         const rowChatSessionId = row.chatSessionId?.trim() || null;
         const rowParentChatId = row.orchestrationParentSessionId?.trim() || null;
         const workGroup = redactedWorkGroup(row.workGroup, redactSecrets);
+        const statusNote = row.statusNote ? redactSecrets(row.statusNote) : null;
         const set = JSON.stringify({
           pinned: row.pinned || undefined,
           snoozedUntil: row.snoozedUntil || undefined,
@@ -1282,6 +1283,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
           chatSessionId: rowChatSessionId || undefined,
           parentChatId: rowParentChatId || undefined,
           workGroup: workGroup || undefined,
+          statusNote: statusNote || undefined,
           editedAt: deps.sessionEditedAt?.(row.id),
         });
         const marks = set === "{}" ? "" : `|${createHash("sha256").update(set).digest("hex").slice(0, 16)}`;
@@ -1339,6 +1341,8 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
           snoozedUntil: row.snoozedUntil ?? null,
           settledAt: row.settledAt ?? null,
           workGroup,
+          startedAt: row.startedAt || null,
+          statusNote,
         };
         // Deleted since this save listed it, or while its copy was on the way: nothing else would take that copy off the account again.
         const deleted = () => !runtime.sessionService.get(row.id);

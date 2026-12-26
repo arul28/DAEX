@@ -55,6 +55,7 @@
 
 import fs from "node:fs";
 
+import { deriveSubagentCardName } from "../../../../../shared/chatSubagents";
 import { SESSION_STALE_AFTER_MS } from "../../../../../shared/sessionCanonicalState";
 import { sleptBetweenTicks } from "../../../power/wakeSettle";
 import type { AcpBackgroundEvent, AcpBackgroundWork } from "../acpHostTypes";
@@ -189,6 +190,12 @@ function parseLaunch(args: string): Launch {
   return { role: role || "Subagent", named: Boolean(role), prompt: str("Prompt"), typeName: str("TypeName") || null };
 }
 
+/** How one of a launch's `count` subagents is named: its label, and the description its card is titled from. */
+function launchWords(info: Launch, index: number, count: number): { label: string; description: string } {
+  const label = count > 1 ? `${info.role} ${index + 1}` : info.role;
+  return { label, description: bounded(info.named ? label : info.prompt || label, DESCRIPTION_LIMIT) };
+}
+
 function bounded(text: string, limit: number): string {
   return text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
 }
@@ -265,6 +272,8 @@ export function createAntigravityBackgroundWork(args: {
   const commands = new Map<number, number>();
   /** The open turn's launches, read off the parent's log without moving its own cursor. */
   const turnLaunches = { cursor: -1, signature: "", ids: new Set<string>() };
+  /** What each launched subagent is called, also while its turn is open and it has no card yet. */
+  const names = new Map<string, string>();
   /** The parent log's signature when the commands' statuses were last read. */
   let commandSignature = "";
   let inTurn = false;
@@ -421,7 +430,8 @@ export function createAntigravityBackgroundWork(args: {
       if (seenChildIds.has(childId) || children.has(childId) || children.size >= MAX_TRACKED_CHILDREN) return;
       seenChildIds.add(childId);
       children.set(childId, createChild(childId, parentId, depth, step.atMs ?? now()));
-      const label = ids.length > 1 ? `${info.role} ${index + 1}` : info.role;
+      const { label, description } = launchWords(info, index, ids.length);
+      names.set(childId, deriveSubagentCardName({ description, label, agentType: info.typeName }));
       events.push({
         kind: "subagent_started",
         taskId: childId,
@@ -429,7 +439,7 @@ export function createAntigravityBackgroundWork(args: {
         // A card is titled from its description (`deriveSubagentCardName`), so
         // the name the model gave (`Role`) goes there; the prompt stays on the
         // parent's `invoke_subagent` tool row. With no name, the prompt titles it.
-        description: bounded(info.named ? label : info.prompt || label, DESCRIPTION_LIMIT),
+        description,
         agentType: info.typeName,
         parentToolUseId: step.toolCall.id || null,
       });
@@ -837,9 +847,18 @@ export function createAntigravityBackgroundWork(args: {
     // A launch names its helper once it is done: read on from the first open one next time.
     let open = false;
     for (const step of steps) {
-      if (step.kind === "tool" && step.toolCall.name === "invoke_subagent") {
+      if (step.kind === "reply") {
+        for (const call of step.toolCalls) {
+          if (call.name === "invoke_subagent" && call.id) launches.set(call.id, parseLaunch(call.args));
+        }
+      } else if (step.kind === "tool" && step.toolCall.name === "invoke_subagent") {
         if (step.status === "running" || step.status === "waiting") open = true;
-        for (const id of antigravityLaunchedConversationIds(step.text)) turnLaunches.ids.add(id);
+        const info = launches.get(step.toolCall.id) ?? parseLaunch(step.toolCall.args);
+        const ids = antigravityLaunchedConversationIds(step.text);
+        ids.forEach((id, index) => {
+          turnLaunches.ids.add(id);
+          names.set(id, deriveSubagentCardName({ ...launchWords(info, index, ids.length), agentType: info.typeName }));
+        });
       }
       if (!open) turnLaunches.cursor = step.idx;
     }
@@ -899,6 +918,13 @@ export function createAntigravityBackgroundWork(args: {
     runningCount: () => (disposed ? 0 : activeChildCount() + commands.size + workflows.runningCount()),
     swarmWorkerState: (conversationId) =>
       children.get(conversationId)?.swarm?.state ?? (refusedSwarmIds.has(conversationId) ? "stopped" : null),
+    subagentName(conversationId) {
+      if (disposed) return null;
+      const worker = children.get(conversationId)?.swarm?.member;
+      if (worker) return `@${worker.name}`;
+      if (!names.has(conversationId)) launchedThisTurn();
+      return names.get(conversationId) ?? null;
+    },
     quietEvidence(sinceMs) {
       if (disposed) return { helperActiveAt: null, helperStopped: false, retry: null };
       noteSleep();
