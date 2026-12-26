@@ -52,7 +52,7 @@ import { retryGithubChecks } from "../src/cloud/freePlanGithub";
 import { runStripeBackstop } from "../src/cloud/stripeBackstop";
 import { handleAccountSelfDeleteRequest, type AccountSelfDeleteEnv } from "../src/accountSelfDelete";
 import { handleRequest as handleDirectoryRequest, type Env as DirectoryEnv } from "../src/directory";
-import { applyCloudPlanChange, liveUsedMilli, type CloudEnv, type ComputerRow } from "../src/cloud/store";
+import { applyCloudPlanChange, liveUsedMilli, takeFromDeletes, type CloudEnv, type ComputerRow } from "../src/cloud/store";
 import { MAC_MILLI_PER_MINUTE } from "../src/cloud/plans";
 import { runDailyCostReport } from "../src/cloud/costReport";
 import { grantAad, seal, tokenKey } from "../src/githubApp/seal";
@@ -15337,6 +15337,7 @@ describe("Pricing v3's ad price", () => {
         expect((await fromHome("GET", `/cloud/instances/${MAC}`)).status).toBe(404);
         // Its delete's claim no longer counts, the delete the sweep owes does.
         expect(await cleanupBusy(harness.env, MAC, clock + 21 * MINUTE)).toMatchObject({ code: "computer_deleting" });
+        expect(await takeFromDeletes(harness.env, MAC, clock + 21 * MINUTE)).toBe(false);
         label = { status: 404 };
         await tickAt(clock + MINUTE);
         await sweep();

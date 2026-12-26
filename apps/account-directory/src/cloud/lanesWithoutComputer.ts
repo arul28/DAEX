@@ -145,7 +145,8 @@ export function unmarkKeepLaneStatement(env: CloudDb, instanceId: string): D1Pre
  * The statement that keeps a computer's lane as its row closes, from the row
  * itself: it writes only when the row was marked (`lane_keep_reason`) and
  * names a lane, and no other live computer of the account holds that lane (a
- * move's new computer does: then the lane still has a computer). It must run
+ * move's new computer does: then the lane still has a computer; one whose
+ * delete is owed, as an undone move's new computer, doesn't). It must run
  * before the close clears the row's lane facts. The machine it names is the
  * computer's own, or for a continue launch's computer that never finished
  * (`markContinuedLaneKept`) the continued chat's machine, where its chats are.
@@ -167,7 +168,7 @@ export function keepLaneStatement(env: CloudDb, instanceId: string, now: number)
       and c.lane_id is not null and c.lane_name is not null
       and not exists (
         select 1 from cloud_computers o
-        where o.user_id = c.user_id and o.lane_id = c.lane_id and o.deleted_at is null and o.instance_id <> c.instance_id
+        where o.user_id = c.user_id and o.lane_id = c.lane_id and o.deleted_at is null and o.mac_delete_after_save_at is null and o.instance_id <> c.instance_id
       )
     on conflict (user_id, lane_id) do update set
       lane_name = excluded.lane_name, project_origin = excluded.project_origin,

@@ -15,7 +15,7 @@ import { UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, fail, json, readJ
 import { COMPUTER_RESIZING_MESSAGE, JOB_RECORD_TTL_MS, claimComputerDelete, deleteClaimCutoff, jobMayStartSql, jobStartRefusal, nudgeJob, readJob, registerJobKind, runJob, unclaimComputerDelete, type CloudJobDeps, type JobContext, type JobRow, type StepResult } from "./jobs";
 import { laneFactsOf, laneFactsOfRow, markKeepLaneStatement, mergeLaneFacts, namesLane, unmarkKeepLaneStatement } from "./lanesWithoutComputer";
 import { IDLE_BUSY_RECENT_MS, type IdleBusyCause } from "./idleSleep";
-import { isMacRow } from "./macProvider";
+import { isMacRow, markMacDeleteAfterSave } from "./macProvider";
 import { CloudProviderError } from "./provider";
 import { ComputerCloseError, deleteComputer, logCloud, ownedComputer, statusChangeStatements, takeFromDeletes, type CloudEnv, type ComputerRow } from "./store";
 
@@ -304,8 +304,10 @@ async function remove(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<Step
     await deleteComputer(env, ctx.provider, computer, { who: "free", reason: "freed" }, ctx.now);
   } catch (error) {
     // The step runs again, with a claim of its own. Deleted with only its row still open: held until the tick closes it.
+    // A Mac is listed from that row, so no tick finds it gone: the sweep closes it, and this job waits for that.
     if (!(error instanceof ComputerCloseError)) await unclaimComputerDelete(env, computer.instance_id, ctx.now);
-    throw error;
+    if (!(error instanceof ComputerCloseError) || !isMacRow(computer)) throw error;
+    await markMacDeleteAfterSave(env, computer, { who: "free", reason: "freed" }, ctx.now);
   }
   return { kind: "next", step: "confirm_delete", patch: { source_deleted: 1, facts_json: withFacts(job, { laneMarked: true }) } };
 }
