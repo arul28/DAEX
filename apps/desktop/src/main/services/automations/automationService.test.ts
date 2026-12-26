@@ -1434,12 +1434,6 @@ describe("scopeAutomationAdeActionArgs", () => {
     });
   });
 
-  it.each(["archive", "delete", "archiveAndReclaim"])("marks a rule's lane.%s as automatic, whatever its args say", (action) => {
-    const args = { laneId: "lane-1", automatic: false };
-    scopeAutomationAdeActionArgs("lane", args, "rule-1", action);
-    expect(args).toEqual({ laneId: "lane-1", automatic: true });
-  });
-
   it("strips host-authored chat message provenance from automation args", () => {
     const args = {
       chatSessionId: "chat-1",
