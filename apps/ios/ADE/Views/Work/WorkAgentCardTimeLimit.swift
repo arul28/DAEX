@@ -16,7 +16,8 @@ struct WorkAgentCardTimeLimit: Hashable {
 
   @MainActor
   func remaining(sessionId: String) -> TimeInterval {
-    min(waits, max(0, waits - WorkHostClock.now(sessionId: sessionId).timeIntervalSince(askedAt)))
+    let hostNow = Date().addingTimeInterval(-WorkHostClock.shared.offset(sessionId: sessionId))
+    return min(waits, max(0, waits - hostNow.timeIntervalSince(askedAt)))
   }
 }
 
@@ -39,19 +40,29 @@ func workReadAgentCardTimeLimit(_ metadata: [String: Any]) -> WorkAgentCardTimeL
 /// it arrives, so the smallest difference seen is the nearest to the truth.
 /// Desktop parity: `hostClock.ts`.
 @MainActor
-enum WorkHostClock {
-  private static var offsets: [String: TimeInterval] = [:]
+@Observable
+final class WorkHostClock {
+  static let shared = WorkHostClock()
+  private var offsets: [String: TimeInterval] = [:]
 
-  static func note(sessionId: String, hostTime: String?) {
+  func note(sessionId: String, hostTime: String?) {
     guard let host = workParsedDate(hostTime) else { return }
     let offset = Date().timeIntervalSince(host)
-    if let known = offsets[sessionId], known <= offset { return }
+    // A smaller gain is not worth drawing a card again.
+    if let known = offsets[sessionId], known - offset < 0.25 { return }
     offsets[sessionId] = offset
   }
 
-  static func now(sessionId: String) -> Date {
-    Date().addingTimeInterval(-(offsets[sessionId] ?? 0))
-  }
+  /// How far the phone's clock is ahead of the host's. 0 until the host said its time.
+  func offset(sessionId: String) -> TimeInterval { offsets[sessionId] ?? 0 }
+}
+
+/// Restarts a card's clock: another card, the app back in front, or the host's
+/// time learned after a card from saved history was drawn.
+struct WorkCardClockKey: Equatable {
+  var itemId = ""
+  var scenePhase: ScenePhase?
+  let hostOffset: TimeInterval
 }
 
 /// Timed-out cards the person closed on this phone with Dismiss or Ask to
@@ -120,7 +131,7 @@ struct WorkAgentCardTimeLine: View {
       .allowsHitTesting(false)
       .accessibilityHidden(true)
       // Back from the background, a finished animation would show the end of the wait.
-      .task(id: scenePhase) {
+      .task(id: WorkCardClockKey(scenePhase: scenePhase, hostOffset: WorkHostClock.shared.offset(sessionId: sessionId))) {
         let remaining = limit.remaining(sessionId: sessionId)
         var still = Transaction()
         still.disablesAnimations = true

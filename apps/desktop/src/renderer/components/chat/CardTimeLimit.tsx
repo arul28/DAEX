@@ -1,8 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { Clock } from "@phosphor-icons/react";
 import { AGENT_CARD_LABELS } from "../../../shared/agentCard";
 import { TIME_LIMIT_ENDING_MS, type PendingInputTimeLimit } from "../../../shared/pendingInputTimeLimit";
-import { hostNowMs } from "./hostClock";
+import { hostClockOffsetMs, subscribeHostClock } from "./hostClock";
 
 /**
  * How long the agent still waits on this card (`providerMetadata.timeLimit`),
@@ -10,22 +10,26 @@ import { hostNowMs } from "./hostClock";
  * and a short note beside the buttons. Both change color once, for the last
  * 15 seconds. Neither closes the card: the agent does (`timedOutCard.ts`).
  *
- * The time already gone is read once, against the host's clock, so a reload or
- * a second device joins at the right point; CSS moves the line from there.
- * Mount one per card (`key`).
+ * The time already gone is read against the host's clock when the card mounts,
+ * so a reload or a second device joins at the right point, and again if that
+ * clock becomes known later (a card from saved history). CSS moves the line
+ * from there. Mount one per card (`key`).
  */
 export function useCardTimeLimit(limit: PendingInputTimeLimit | null, sessionId: string | null | undefined): { goneMs: number; ending: boolean } {
-  const [goneMs] = useState(() => (limit ? Math.min(limit.waitsMs, Math.max(0, hostNowMs(sessionId) - limit.askedAtMs)) : 0));
-  const untilEndingMs = limit ? limit.waitsMs - goneMs - TIME_LIMIT_ENDING_MS : 0;
-  const [ending, setEnding] = useState(limit !== null && untilEndingMs <= 0);
-  const counts = limit !== null;
+  const [mountedAtMs] = useState(Date.now);
+  const offsetMs = useSyncExternalStore(subscribeHostClock, () => hostClockOffsetMs(sessionId));
+  const goneMs = limit ? Math.min(limit.waitsMs, Math.max(0, mountedAtMs - offsetMs - limit.askedAtMs)) : 0;
+  /** On this window's clock. */
+  const endingAtMs = limit ? mountedAtMs + limit.waitsMs - goneMs - TIME_LIMIT_ENDING_MS : null;
+  const [ending, setEnding] = useState(endingAtMs !== null && endingAtMs <= mountedAtMs);
   useEffect(() => {
-    if (!counts || ending) return;
-    const timer = setTimeout(() => setEnding(true), untilEndingMs);
+    if (endingAtMs === null) return;
+    const untilMs = endingAtMs - Date.now();
+    setEnding(untilMs <= 0);
+    if (untilMs <= 0) return;
+    const timer = setTimeout(() => setEnding(true), untilMs);
     return () => clearTimeout(timer);
-    // The first reading holds for the card's life.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [counts, ending]);
+  }, [endingAtMs]);
   return { goneMs, ending };
 }
 

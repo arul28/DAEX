@@ -231,7 +231,7 @@ export type AcpSessionCallbacks = {
   /** Raise a permission card. Answer through `pending.select` or `.cancel`. */
   onPermissionRequested: (pending: AcpPendingPermission) => void;
   /** The permission request settled. Drop the card. */
-  onPermissionSettled: (requestId: string, outcome: AcpPermissionOutcome) => void;
+  onPermissionSettled: (requestId: string, outcome: AcpPermissionOutcome, toolCallId?: string) => void;
   /**
    * The agent asked for a form or a link (`elicitation/create`). Resolve with
    * the person's answer. `signal` aborts when the agent process exits or the

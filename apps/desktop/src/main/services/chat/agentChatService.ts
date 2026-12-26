@@ -48773,13 +48773,21 @@ export function createAgentChatService(args: {
   /**
    * The agent itself stopped waiting on this request (`AcpDialect.childQuestions`).
    * Its card closes now, with its waiter, so a later click can send nothing and
-   * save no grant for the chat.
+   * save no grant for the chat. Matched by tool call too: a replaced runtime
+   * counts its request ids from the same start as the live one.
    */
-  const closeAcpCardNobodyWaitsOn = (managed: ManagedChatSession, requestId: string, outcome: "timed_out" | "dropped"): void => {
+  const closeAcpCardNobodyWaitsOn = (
+    managed: ManagedChatSession,
+    asked: { requestId: string; toolCallId: string | undefined },
+    outcome: "timed_out" | "dropped",
+  ): void => {
     const parked = parkedAcpPermissions.get(managed);
-    if (parked) parkedAcpPermissions.set(managed, parked.filter(({ pending }) => pending.requestId !== requestId));
+    if (parked) {
+      parkedAcpPermissions.set(managed, parked.filter(({ pending }) =>
+        pending.requestId !== asked.requestId || pending.toolCall.toolCallId !== asked.toolCallId));
+    }
     for (const [itemId, { request }] of [...managed.localPendingInputs]) {
-      if (request.source !== "acp" || request.requestId !== requestId) continue;
+      if (request.source !== "acp" || request.requestId !== asked.requestId || request.itemId !== asked.toolCallId) continue;
       logger.info("agent_chat.acp_card_agent_stopped_waiting", {
         sessionId: managed.session.id,
         provider: managed.session.provider,
@@ -49555,9 +49563,9 @@ export function createAgentChatService(args: {
           if (!runtime) return { action: "cancel" };
           return answerAcpElicitation(managed, runtime, request, signal);
         },
-        onPermissionSettled: (runtime, requestId, outcome) => {
+        onPermissionSettled: (runtime, requestId, outcome, toolCallId) => {
           runtime?.openPermissionIds.delete(requestId);
-          if (outcome === "timed_out" || outcome === "dropped") closeAcpCardNobodyWaitsOn(managed, requestId, outcome);
+          if (outcome === "timed_out" || outcome === "dropped") closeAcpCardNobodyWaitsOn(managed, { requestId, toolCallId }, outcome);
         },
         onSlashCommands: (runtime, commands) => {
           if (!runtime || managed.runtime !== runtime) return;

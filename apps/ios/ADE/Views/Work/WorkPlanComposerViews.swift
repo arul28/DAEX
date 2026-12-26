@@ -711,7 +711,7 @@ struct WorkAgentCardStrip: View {
           .id(itemId)
       }
     }
-    .task(id: itemId) {
+    .task(id: WorkCardClockKey(itemId: itemId, hostOffset: WorkHostClock.shared.offset(sessionId: sessionId))) {
       guard let limit = card.timeLimit, timedOut == nil else { return }
       let untilEnding = limit.remaining(sessionId: sessionId) - WorkAgentCardTimeLimit.ending
       ending = untilEnding <= 0

@@ -161,8 +161,8 @@ export type AcpPendingPermission = {
 export type AcpPermissionBridgeCallbacks = {
   /** Raise a card. The bridge is waiting for `select` or `cancel`. */
   onPermissionRequested: (pending: AcpPendingPermission) => void;
-  /** The request settled. Drop the card. */
-  onPermissionSettled: (requestId: string, outcome: AcpPermissionOutcome) => void;
+  /** The request settled. Drop the card. Request ids start again with each bridge; the tool call says which card. */
+  onPermissionSettled: (requestId: string, outcome: AcpPermissionOutcome, toolCallId?: string) => void;
 };
 
 /**
@@ -327,7 +327,7 @@ export function createAcpPermissionBridge(args: CreateAcpPermissionBridgeArgs): 
         if (entry.toolCallId !== toolCallId || entry.settled) continue;
         entry.settled = true;
         open.delete(requestId);
-        args.callbacks.onPermissionSettled(requestId, outcome);
+        args.callbacks.onPermissionSettled(requestId, outcome, toolCallId);
       }
     },
     openRequestIds: () => [...open.keys()],
