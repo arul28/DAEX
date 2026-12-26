@@ -21,9 +21,10 @@ import { THIS_MACHINE_ID } from "../../../../shared/machineIdentity";
 import { formatBytes, relativeWhen } from "../../../lib/format";
 import { formatStorageBytes } from "../../../../shared/formatting";
 import { useMachinePlacementPreferences } from "../../../state/machinePlacement";
+import { useMachineChecksAllowed } from "../../../state/machineChecks";
 import { useMachineStatsMap } from "../../../state/machineStats";
 import { showToast } from "../../app/toast/toastStore";
-import { ModernRow, SettingsSelect } from "../primitives";
+import { ModernRow, SettingsSelect, SettingsToggle } from "../primitives";
 import { freeSpaceLevel } from "../storage/storageView";
 import { plainErrorText } from "../../../lib/plainError";
 import { BRAND } from "../../../../shared/brand";
@@ -248,6 +249,66 @@ export function MachinePreferenceRow({ machineKey, name }: { machineKey: string 
                 if (!synced) showToast({ tone: "warning", title: "Saved on this computer only", message: "Your other computers keep the old setting until you are signed in and online." });
               })
               .catch((error: unknown) => showToast({ tone: "error", title: "Couldn't save the setting", message: plainErrorText(error, `${BRAND.NAME} couldn't save the setting.`, name) }))
+              .finally(() => setSaving(false));
+          }}
+        />
+      )}
+    />
+  );
+}
+
+/**
+ * "Let agents run checks here without asking" (`machine.checks-allowed.<key>`).
+ * Default ON for your own local computers while they have comfortable memory/CPU
+ * headroom; toggle OFF to always ask with a card first. Stays visible and dimmed
+ * with reason for DAEX Cloud computers and signed-out accounts (`settings-map.md`).
+ */
+export function MachineChecksRow({
+  machineKey,
+  name,
+  isCloud,
+}: {
+  machineKey: string | null;
+  name: string;
+  isCloud: boolean;
+}): ReactNode {
+  const { loaded, signedIn, failed, error, isAllowed, setAllowed } = useMachineChecksAllowed();
+  const [saving, setSaving] = useState(false);
+  const known = Boolean(machineKey && machineKey !== THIS_MACHINE_ID);
+  const disabled = isCloud || !known || !loaded || !signedIn || failed || saving;
+  const checked = !isCloud && known && loaded && signedIn && !failed && isAllowed(machineKey);
+  const hint = isCloud
+    ? `${BRAND.CLOUD_NAME} computers use credits, so agents always ask before running checks there.`
+    : !known
+      ? "Still identifying this computer…"
+      : !loaded
+        ? "Checking your account setting…"
+        : !signedIn
+          ? `Sign in to ${BRAND.NAME} to sync this across your computers.`
+          : failed
+            ? (error || "Couldn't load your account setting. Try again in a moment.")
+            : checked
+              ? "iPhone simulators and Android emulators from your other computers run here automatically while this computer has room. Still asks if it’s busy or low on memory."
+              : "Always asks you with a card before agents on your other computers run simulators or emulators here.";
+  return (
+    <ModernRow
+      anchor="checks-allowed"
+      title="Let agents run checks here without asking"
+      hint={hint}
+      control={(
+        <SettingsToggle
+          checked={checked}
+          disabled={disabled}
+          label={`Let agents run checks on ${name} without asking`}
+          onChange={(next) => {
+            if (!machineKey || disabled) return;
+            setSaving(true);
+            void setAllowed(machineKey, next)
+              .catch((error: unknown) => showToast({
+                tone: "error",
+                title: "Couldn't save the setting",
+                message: plainErrorText(error, `${BRAND.NAME} couldn't save the setting.`, name),
+              }))
               .finally(() => setSaving(false));
           }}
         />

@@ -646,7 +646,7 @@ describe("a push on a Mac it just started", () => {
         { machineKey: "mk-laptop", name: "My Laptop", cloud: null },
         "chat-1",
       );
-      expect(ok).toEqual({ allowAutoClone: false });
+      expect(ok).toEqual({ allowAutoClone: false, verifiedOwn: true });
       expect(instanceCalls).toBe(2);
 
       // A directory-marked cloud machine missing from the warm TTL cache forces an uncached re-read and fails closed.
@@ -684,6 +684,19 @@ describe("a push on a Mac it just started", () => {
       await expect(
         failingAccess.checkRemoteWorkTarget({ machineKey: "mk-laptop", name: "My Laptop", cloud: null }, "chat-1"),
       ).rejects.toThrow(/Couldn't verify/);
+
+      // Signed-out account cannot masquerade as a verified non-Cloud local computer.
+      const signedOutAccess = createCloudBrainAccess(cloudAccessDepsFor({
+        account: () => ({
+          getStatus: () => ({ signedIn: false, userId: null, email: null, name: null, expiresAt: null }),
+          getAccessToken: async () => "",
+        }),
+        directoryBaseUrl: () => "https://directory.invalid",
+        logger: quiet,
+      }));
+      expect(
+        await signedOutAccess.checkRemoteWorkTarget({ machineKey: "mk-laptop", name: "My Laptop", cloud: null }, "chat-1"),
+      ).toEqual({ allowAutoClone: false, verifiedOwn: false });
     } finally {
       vi.stubGlobal("fetch", originalFetch);
     }
@@ -723,7 +736,7 @@ describe("a push on a Mac it just started", () => {
       const settled = Promise.allSettled(checks);
       // Past every retry's own limit.
       await vi.advanceTimersByTimeAsync(13_000);
-      expect(await settled).toEqual(checks.map(() => ({ status: "fulfilled", value: { allowAutoClone: false } })));
+      expect(await settled).toEqual(checks.map(() => ({ status: "fulfilled", value: { allowAutoClone: false, verifiedOwn: true } })));
       expect(lists).toBe(2);
     } finally {
       vi.unstubAllGlobals();

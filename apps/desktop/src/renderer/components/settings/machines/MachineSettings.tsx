@@ -15,7 +15,7 @@ import { DefaultProjectsFolderRow } from "./DefaultProjectsFolderRow";
 import { osLabel, platformWord, type MachineFacts } from "./machineFacts";
 import { useSettingsMachines } from "./settingsMachinesContext";
 import type { useThisComputerFacts } from "./useThisComputerFacts";
-import { MachineCapabilitiesArea, MachinePreferenceRow } from "./machineSeams";
+import { MachineCapabilitiesArea, MachineChecksRow, MachinePreferenceRow } from "./machineSeams";
 import { MachineMemoryPanel } from "../../machineStress/MachineMemoryPanel";
 import { MachineWorkCopies } from "./MachineWorkCopies";
 import { MachineOnThisComputer } from "./MachineOnThisComputer";
@@ -114,6 +114,8 @@ export function MachineSettings({
         ) : null}
         {/* How often "Least loaded" sends new work here (kept in the account). */}
         <MachinePreferenceRow machineKey={fact?.colorKey ?? null} name={name} />
+        {/* Zero-nag local simulator/emulator checks (account-wide, dimmed for Cloud / signed out). */}
+        <MachineChecksRow machineKey={fact?.colorKey ?? null} name={name} isCloud={isCloud} />
       </ModernRows>
 
       {/* What it has: AI sign-ins, logins and passkeys, secrets, connected apps (read-only). */}
