@@ -4732,6 +4732,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     Drag inside a window (--real: onto another app)
     $ daex screen present main | display --text     Show the lane's windows on the user's screen, and back (Mac)
     $ daex screen wait --label "Done" --timeout 8000 --text
+    $ daex screen wait --window 42 --gone "Saving" --text
     $ daex screen watch --pattern "Build succeeded" --text
                                                     Watch for a settled screen change (also watches, unwatch, settle)
 

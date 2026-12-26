@@ -3,6 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 
+import { createMacDesktopInput, type MacDesktopInputDeps } from "./macDesktopInput";
+import { buildMacDesktopDomainService, type MacDesktopActionRuntime } from "./macDesktopActionDomain";
 import type { MacDesktopObservation } from "../../../shared/types/macDesktop";
 import {
   createMacDesktopObservations,
@@ -386,3 +388,54 @@ describe("macDesktopObservations proof", () => {
   });
 });
 
+
+it("waits on the selected window and blocking dialogs across the desktop action boundary", async () => {
+  const target = { laneId: "lane-1", windowId: 42, timeoutMs: 0 };
+  const orders = {
+    windows: [{ id: 42, pid: 7, title: "Order A" }, { id: 43, pid: 8, title: "Order B" }],
+    elements: [{ windowId: 42, value: "Pending" }, { windowId: 43, value: "Ready" }],
+  };
+  let snapshot: Record<string, unknown> = orders;
+  const published: MacDesktopObservation[] = [];
+  const service = createMacDesktopInput({
+    now: Date.now,
+    requireDisplay: () => observation("screen").display,
+    ensureProvider: async () => ({
+      // A native display-wide wait would find the other window.
+      input: async () => ({ ok: true, stalledApps: ["Orders"] }),
+      observe: async ({ windowId }: { windowId?: number }) => {
+        if (windowId === 404) throw new Error("WINDOW_NOT_FOUND");
+        return snapshot;
+      },
+    }),
+    observations: { remember: (value: MacDesktopObservation) => published.push(value) },
+    ownership: { touchDisplay() {}, reconcileWindows() {} },
+    emit() {},
+  } as unknown as MacDesktopInputDeps);
+  const domain = buildMacDesktopDomainService({
+    macDesktopService: { wait: service.wait, getStatus: async () => ({ supported: true }) },
+  } as unknown as MacDesktopActionRuntime)!;
+  const wait = (condition: Record<string, string>) => domain.wait({ ...target, ...condition });
+  await expect(wait({ text: "Ready" })).resolves.toMatchObject({ ok: false });
+  await expect(wait({ gone: "Ready" })).resolves.toMatchObject({ ok: true, matched: null });
+  await expect(wait({ text: "pend" })).resolves.toMatchObject({ ok: true, matched: { windowId: 42 } });
+  await expect(wait({ windowTitle: "Order B" })).resolves.toMatchObject({ ok: false });
+  expect(published).toHaveLength(4);
+  await expect(service.wait(target)).rejects.toThrow(/one of/);
+  await expect(domain.wait({ ...target, windowId: 404, gone: "Ready" })).rejects.toThrow("WINDOW_NOT_FOUND");
+  for (const dialog of [{ sheetOf: 42 }, { pid: 7, layer: 8 }]) {
+    snapshot = {
+      windows: [...orders.windows, { id: 44, ...dialog }, { id: 45, layer: 8, pid: 8 }],
+      elements: [...orders.elements, { windowId: 44, title: "Saving" }, { windowId: 45, label: "Other" }],
+    };
+    await expect(wait({ text: "Saving" })).resolves.toMatchObject({ ok: true, matched: { windowId: 44 } });
+    await expect(wait({ gone: "Saving" })).resolves.toMatchObject({ ok: false });
+    await expect(wait({ text: "Other" })).resolves.toMatchObject({ ok: false });
+  }
+  for (const incomplete of [{ truncated: true }, { stalledApps: ["Orders"] }, { elements: [] }, { windows: [] }]) {
+    snapshot = { ...orders, ...incomplete };
+    await expect(wait({ gone: "Ready" })).resolves.toMatchObject({ ok: false });
+  }
+  snapshot = orders;
+  await expect(domain.wait({ laneId: target.laneId, gone: "Ready", timeoutMs: 0 })).resolves.toMatchObject({ ok: false });
+});
