@@ -313,6 +313,8 @@ function AgentCardComposerBody({
   );
 }
 
+const SUBJECT_LABELS = { command: "Command", path: "Path", details: "Details" } as const;
+
 /**
  * What an approval is about, as it will run: the provider's words, then the
  * exact command or path, masked, with every character a screen would not
@@ -342,7 +344,7 @@ function ApproveSubject({ request, card }: { request: PendingInputRequest; card:
         <div data-testid="agent-card-subject">
           <ApprovalText
             text={detail.text}
-            label={detail.kind === "command" ? "Command" : "Path"}
+            label={SUBJECT_LABELS[detail.kind]}
             className="ade-acf-subject"
           />
         </div>

@@ -97,6 +97,7 @@ function readRunPushedBranches(
 
 function normalizeRunStatus(status: string | null): CursorCloudFleetRunStatus | undefined {
   const lower = status?.toLowerCase();
+  if (lower === "waiting_for_background_work") return "running";
   if (
     lower === "creating"
     || lower === "running"

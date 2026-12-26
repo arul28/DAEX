@@ -106,6 +106,8 @@ type AgentCardBody =
     `allowForChat`: desktop and the iPhone strip draw only the choices and
     Deny, so no Allow goes out as a cancel. A host that knows the choices
     always sends `choices`, even empty; its absence marks an older host.
+    `providerMetadata.subjectText` replaces a file or tool subject's text: Cursor's
+    own question puts the path with its diff there, or the tool's arguments.
   - `deriveAgentCard`: applied once in `emitPendingInputRequest`, so every
     provider-raised card carries a descriptor even when no specific builder
     ran.

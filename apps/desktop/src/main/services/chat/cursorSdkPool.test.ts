@@ -1286,7 +1286,7 @@ describe("Cursor SDK pool paths", () => {
     releaseCursorSdkConnection(poolKey, acquired.generation);
   });
 
-  it("answers MCP link requests over worker IPC and closes the open ones when the worker dies", async () => {
+  it("answers MCP links and Cursor's tool approvals over worker IPC, and closes the open ones when the worker dies", async () => {
     const child = new FakeSdkChild();
     forkMock.mockReturnValue(child);
     const args = poolArgs("test-mcp-elicitation-exit");
@@ -1310,9 +1310,19 @@ describe("Cursor SDK pool paths", () => {
       expect(child.sent).toContainEqual({ type: "mcp_elicitation_response", requestId: "answered", payload: { action: "accept" } });
     });
 
-    // A dead worker can no longer say the run ended: the pool closes the card.
+    // Cursor's own tool approvals: with nobody to ask, the answer is no.
+    const approval = (id: string) => ({ type: "tool_approval_request", requestId: id, request: { id, kind: "delete", path: "/lane/a.txt" } });
+    child.emit("message", approval("unasked"));
+    await vi.waitFor(() => {
+      expect(child.sent).toContainEqual({ type: "tool_approval_response", requestId: "unasked", payload: expect.objectContaining({ kind: "rejected" }) });
+    });
+    acquired.pooled.bridge.onToolApproval = () => new Promise(() => {});
+    acquired.pooled.bridge.onToolApprovalAbandoned = (requestId) => abandoned.push(requestId);
+    child.emit("message", approval("open-approval"));
+
+    // A dead worker can no longer say the run ended: the pool closes the cards.
     child.finishExit(1, null);
-    expect(abandoned).toEqual(["open"]);
+    expect(abandoned).toEqual(["open", "open-approval"]);
 
     releaseCursorSdkConnection(poolKey, acquired.generation);
   });

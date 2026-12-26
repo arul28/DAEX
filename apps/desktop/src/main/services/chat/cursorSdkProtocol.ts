@@ -1,3 +1,4 @@
+import type { ToolApprovalDecision, ToolApprovalRequest } from "@cursor/sdk";
 import { isSandboxUnsupportedFailureText, type ChatErrorPresentation } from "../../../shared/chatErrorPresentation";
 import { isCursorSdkInlineMcpBlockedText } from "./cursorSdkInlineMcpPolicy";
 
@@ -159,6 +160,15 @@ export type CursorSdkMcpElicitationRequest = {
  * retry the tool call at once, so it means "done on that page", not "will open".
  */
 export type CursorSdkMcpElicitationAction = "accept" | "decline" | "cancel";
+
+/**
+ * A call Cursor's own check stopped, on a run in Agent mode (`local.onToolApproval`).
+ * The worker forwards the SDK's request with its own `id`.
+ */
+export type CursorSdkToolApprovalRequest = ToolApprovalRequest & { id: string };
+
+/** `rejected` carries a `reason` that the agent reads. Cursor has no "always allow". */
+export type CursorSdkToolApprovalDecision = ToolApprovalDecision;
 
 export type CursorSdkWorkerInit = {
   sessionId: string;
@@ -591,7 +601,8 @@ export type CursorSdkWorkerRequest =
       payload: { apiKey?: string | null; agentId: string; runId?: string | null };
     }
   | { type: "hook_response"; requestId: string; payload: CursorSdkHookDecision }
-  | { type: "mcp_elicitation_response"; requestId: string; payload: { action: CursorSdkMcpElicitationAction } };
+  | { type: "mcp_elicitation_response"; requestId: string; payload: { action: CursorSdkMcpElicitationAction } }
+  | { type: "tool_approval_response"; requestId: string; payload: CursorSdkToolApprovalDecision };
 
 export type CursorSdkRuntime = "local" | "cloud";
 
@@ -672,6 +683,10 @@ export type CursorSdkWorkerResponse =
    * DAEX retires the card.
    */
   | { type: "mcp_elicitation_abandoned"; requestId: string }
+  /** Cursor's own question about a call; answered with `tool_approval_response`. */
+  | { type: "tool_approval_request"; requestId: string; request: CursorSdkToolApprovalRequest }
+  /** As `mcp_elicitation_abandoned`: the SDK already has its answer (rejected), so DAEX retires the card. */
+  | { type: "tool_approval_abandoned"; requestId: string }
   /**
    * The local agent's transport retry changed state (`local.onConnectionStateChange`,
    * @cursor/sdk 1.4.2+). `reconnecting` comes after the SDK's stall detector
