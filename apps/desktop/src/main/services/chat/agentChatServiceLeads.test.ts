@@ -12,7 +12,7 @@ import {
   writeTestTranscriptEnvelopes,
 } from "./agentChatService.testHarness";
 import { resolveAdeLayout } from "../../../shared/adeLayout";
-import { APPLE_PLAN_REPLACED } from "../../../shared/applePlan";
+import { APPLE_PLAN_CARD_METADATA_KEY, APPLE_PLAN_REPLACED } from "../../../shared/applePlan";
 import { createDefaultLeadConfig, LEAD_AVATAR_CATALOG } from "../../../shared/lead";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { openFreshKvDb } from "../../../test/freshKvDb";
@@ -275,24 +275,13 @@ describe("DAEX Leads runtime contracts", () => {
   }
 
   async function createLead(service: ReturnType<typeof createService>["service"]): Promise<string> {
-    const lead = await service.createSession({
-      laneId: "lane-1",
-      provider: "claude",
-      model: "opus",
-      title: "Cloud lead",
-      lead: createDefaultLeadConfig({ seed: "cloud-lead" }),
-    });
-    return lead.id;
+    const lead = createDefaultLeadConfig({ seed: "cloud-lead" });
+    return (await service.createSession({ laneId: "lane-1", provider: "claude", model: "opus", title: "Cloud lead", lead })).id;
   }
 
   async function createChild(service: ReturnType<typeof createService>["service"], leadId: string, title: string): Promise<string> {
     const child = await service.createSession({
-      laneId: "lane-2",
-      provider: "claude",
-      model: "sonnet",
-      title,
-      orchestrationParentSessionId: leadId,
-      spawnKind: "subagent",
+      laneId: "lane-2", provider: "claude", model: "sonnet", title, orchestrationParentSessionId: leadId, spawnKind: "subagent",
     });
     return child.id;
   }
@@ -741,6 +730,20 @@ describe("DAEX Leads runtime contracts", () => {
     await vi.waitFor(() => expect(
       events.some((e) => e.sessionId === leadA && e.event.type === "approval_request" && e.event.itemId === cardId),
     ).toBe(true));
+
+    // "Where should iPhone work run?" does not hold the child up, but it shows here too. A question asked in passing does not.
+    const where = "Where should iPhone work run?";
+    const options = [{ id: "cloud-iphone", label: "DAEX Cloud iPhone", costKind: "credits" }];
+    const plan = { v: 1, planId: "where:ios:1", intent: "preview", question: where, options, canRemember: false, rememberScopeLabel: "", defaultSpendCapMinutes: 30, where: { kind: "ios", scopes: ["chat"], defaultScope: "chat" } };
+    const asked = [{ title: "By the way?", providerMetadata: {} }, { title: where, providerMetadata: { [APPLE_PLAN_CARD_METADATA_KEY]: plan } }].map((ask) =>
+      service.requestChatInput({ ...ask, chatSessionId: child, body: ask.title, blocking: false, allowsFreeform: false, questions: [{ id: "apple_plan_option", question: ask.title }] }));
+    const onLead = () => service.listPendingInputs({ sessionId: leadA }).requests.map((request) => request.title);
+    expect(service.listPendingInputs({ sessionId: leadA }).requests.find((request) => request.title === where)?.providerMetadata).toMatchObject({ [APPLE_PLAN_CARD_METADATA_KEY]: { where: { helper: true, askerName: "Worker" } } });
+    expect(onLead()).not.toContain("By the way?");
+    const open = service.listPendingInputs({ sessionId: child }).requests.filter((request) => request.blocking === false);
+    await Promise.all(open.map(({ itemId }) => service.respondToInput({ sessionId: child, itemId: itemId!, decision: "cancel" })));
+    await Promise.all(asked);
+    expect(onLead()).not.toContain(where);
 
     // Re-parenting cancels old Lead A's mirrored card and opens it on Lead B.
     service.setParent({ sessionId: child, parentSessionId: leadB });

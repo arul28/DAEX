@@ -1,4 +1,4 @@
-import { APPLE_PLAN_CARD_METADATA_KEY, APPLE_PLAN_CLOSED_ANSWER_KEY, APPLE_PLAN_REPLACED, readApplePlanCard } from "../../../shared/applePlan";
+import { APPLE_PLAN_CLOSED_ANSWER_KEY, APPLE_PLAN_REPLACED, readApplePlanCard } from "../../../shared/applePlan";
 import { closedAsTimedOut, PENDING_INPUT_TIMED_OUT, PENDING_INPUT_TIME_LIMIT_KEY, type PendingInputTimeLimit } from "../../../shared/pendingInputTimeLimit";
 import { DAEX_ENV_MIRROR_KEY, applyDaexEnvAliases, daexEnvCopies, withDaexEnvAliases } from "../../../shared/envAliases";
 import {
@@ -1359,6 +1359,7 @@ import { describePendingInputForAgent, pendingInputIsAnswerable, pendingInputIte
 import {
   applyPendingInputEvent,
   pendingInputEnvelopeOutlivesTurnStart,
+  pendingInputRequestOutlivesItsTurn,
   resolvePreWindowUnresolvedApprovals,
   retainUnresolvedApprovalRequests,
   unresolvedApprovalRequestEnvelopes,
@@ -6178,17 +6179,6 @@ function hasLivePendingInput(managed: ManagedChatSession | null | undefined): bo
  */
 function hasOpenQuestion(managed: ManagedChatSession | null | undefined): boolean {
   return hasLivePendingInput(managed) || managed?.awaitingInputAtLoad === true;
-}
-
-/**
- * A card that stays open after the turn that raised it completes: an Apple
- * plan card (`daex apple plan --ask`) or a scout's "Buy this?" card waits for
- * the person while the agent ends its turn, and the person's answer arrives as
- * a message that wakes it.
- */
-function cardOutlivesTurn(request: PendingInputRequest | null | undefined): boolean {
-  const card = request?.providerMetadata?.[APPLE_PLAN_CARD_METADATA_KEY];
-  return Boolean(card && typeof card === "object") || request?.providerMetadata?.[PURCHASE_CARD_METADATA_KEY] === true;
 }
 
 /**
@@ -40449,7 +40439,7 @@ export function createAgentChatService(args: {
       if (options.planApprovals === "retain-waiters") {
         for (const [itemId, pending] of [...managed.localPendingInputs]) {
           if (pending.request.source !== "codex" && pending.request.source !== "ade") continue;
-          if (cardOutlivesTurn(pending.request)) continue;
+          if (pendingInputRequestOutlivesItsTurn(pending.request)) continue;
           cancelLocalPendingInput(managed, itemId);
         }
       } else {
@@ -68630,7 +68620,8 @@ export function createAgentChatService(args: {
   ): request is PendingInputRequest => Boolean(
     request
     && typeof request === "object"
-    && request.blocking !== false
+    // A device question lets the child go on, but the person must still answer it.
+    && (request.blocking !== false || isDevicePickCard(request))
     && (pendingInputIsAnswerable(request) || request.kind === "approval" || request.kind === "plan_approval"),
   );
 
@@ -69436,7 +69427,7 @@ export function createAgentChatService(args: {
     const textAt = (at: { link: string; machine: string }) => [
       `Your subagent "${childTitle}" (${child.session.id}) on ${at.machine} is waiting on the user: ${what}.`,
       `The card is in that chat: [Open "${childTitle}"](${at.link}).`,
-      cardOutlivesTurn(request)
+      pendingInputRequestOutlivesItsTurn(request)
         ? "Only the user can answer this card; an agent cannot answer or decline it. The subagent ended its turn to wait and picks up again on its own once they answer."
         : "Only the user can answer this card; an agent cannot answer or decline it. The subagent is paused on it and continues on its own once they answer.",
       "Do not start another chat for the same work. Tell the user (include the link) if it is urgent, then carry on with other work.",
