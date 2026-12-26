@@ -25,6 +25,7 @@ import {
   cloudSessionLeadOf,
   cloudWorkGroupOf,
 } from "./contract";
+import { LEAD_STAYS_OPEN_MESSAGE } from "../../../desktop/src/shared/lead";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, pageCursorOf, pageCursorSql, readJson } from "./http";
 import { inList, projectKeysOf } from "./repositoryAddresses";
 import { lastLaneSizes, type PreloadedKeptLanes } from "./lanesWithoutComputer";
@@ -656,9 +657,10 @@ export function rowToJson(row: CopyRow, summary: Record<string, unknown> | null)
     settings: cloudChatRowSettingsOf(summary?.settings),
     laneColor: cloudLaneColorOf(summary?.laneColor),
     lastActivityAt: row.last_activity_at != null ? new Date(row.last_activity_at).toISOString() : null,
-    settledAt: row.settled_at != null ? new Date(row.settled_at).toISOString() : null,
+    // A Lead stays open: a mark an older app left on it is not told to anyone.
+    settledAt: row.settled_at != null && !lead ? new Date(row.settled_at).toISOString() : null,
     pinned: summary?.pinned === true,
-    snoozedUntil: isoTimeOf(summary?.snoozedUntil),
+    snoozedUntil: lead ? null : isoTimeOf(summary?.snoozedUntil),
     ...(workGroup !== undefined ? { workGroup } : {}),
     ...(lead !== undefined ? { lead } : {}),
     ...(startedAt ? { startedAt } : {}),
@@ -682,6 +684,18 @@ export async function openSummary(keys: UserKeys, row: CopyRow): Promise<Record<
   }
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
+
+/** The Leads among these chats, as the newest saved copy of each says. A chat in several copies moved between computers. */
+export async function savedLeadIds(env: CloudEnv, keys: UserKeys, userId: string, chatIds: readonly string[]): Promise<Set<string>> {
+  const rows = (await env.DB.prepare("select * from cloud_chat_copies where user_id = ? and chat_id in (select value from json_each(?)) order by updated_at")
+    .bind(userId, JSON.stringify(chatIds)).all<CopyRow>()).results ?? [];
+  const newest = new Map(rows.map((row) => [row.chat_id, row] as const));
+  const leads = await Promise.all([...newest.values()].map(async (row) => (cloudSessionLeadOf((await openSummary(keys, row))?.lead) ? [row.chat_id] : [])));
+  return new Set(leads.flat());
+}
+
+/** 403: every app version shows the sentence of one as it is. */
+export const leadStaysOpen = () => fail("lead_stays_open", LEAD_STAYS_OPEN_MESSAGE, 403);
 
 /** The title of a chat or CLI session as its newest saved copy has it; null when none is saved, or it can't be read. */
 export async function savedChatTitle(env: CloudEnv, userId: string, chatId: string, now: number): Promise<string | null> {
@@ -1373,9 +1387,17 @@ async function handleSettleChats(
   if (!rawIds || settled === null) {
     return fail("bad_request", "Expected { chatIds, settled }.", 400);
   }
-  const chatIds: string[] = [...new Set(rawIds.filter((id: unknown): id is string => typeof id === "string" && ROW_ID.test(id)))].slice(0, 200);
+  let chatIds: string[] = [...new Set(rawIds.filter((id: unknown): id is string => typeof id === "string" && ROW_ID.test(id)))].slice(0, 200);
   if (chatIds.length === 0) {
     return json({ ok: true, chatIds: [], settledAt: settled ? new Date(now).toISOString() : null } satisfies CloudChatSettleResponse);
+  }
+  if (settled) {
+    const keys = await userKeys(env, userId, now);
+    if (!keys) return unavailable();
+    // The others of the request still settle; a Lead is left out of the answer.
+    const leads = await savedLeadIds(env, keys, userId, chatIds);
+    chatIds = chatIds.filter((id) => !leads.has(id));
+    if (chatIds.length === 0) return leadStaysOpen();
   }
   const nextSettledAt = settled ? now : null;
   const results = await env.DB.batch([

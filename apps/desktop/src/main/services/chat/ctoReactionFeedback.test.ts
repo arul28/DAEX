@@ -201,11 +201,13 @@ describe("silent reaction wakes", () => {
 describe("a Lead's no-reply", () => {
   it("shows what a Lead writes about news that came after its no-reply, and stays quiet without it", () => {
     const step = (wake: ReturnType<typeof newLeadWakeTurn>, event: Record<string, unknown>) => stepLeadWakeTurn(wake, event as any, "claude") as any;
-    const command = (status: string, text = "npm test") => ({ type: "command", itemId: text, command: text, status, output: "", cwd: "/" });
+    const command = (status: string, id = "npm test", text = id) => ({ type: "command", itemId: id, command: text, status, output: "", cwd: "/" });
     const wake = newLeadWakeTurn();
     step(wake, command("running"));
     step(wake, command("running", "daex chat no-reply"));
     wake.silent = true;
+    // Codex sends a command's output without the command's text.
+    step(wake, command("running", "daex chat no-reply", "command"));
     step(wake, command("completed", "daex chat no-reply"));
     expect(step(wake, { type: "text", text: "Noted." }).metadata?.leadInternal).toBe(true);
 

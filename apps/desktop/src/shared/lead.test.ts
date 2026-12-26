@@ -20,6 +20,7 @@ import {
   validateLeadAvatarSpec,
   type LeadAvatarSpec,
 } from "./lead";
+import { leadNoteAtRest, leadRestLine } from "./leadRestLine";
 import { buildWorkNesting, indexNestedSubagents, type SpawnNestingSession } from "./sessionSpawnNesting";
 
 function makeSession(overrides: Partial<SpawnNestingSession> & { id: string; laneId: string }): SpawnNestingSession {
@@ -314,6 +315,21 @@ describe("parseSetSessionLeadArgs & parseGenerateLeadAvatarArgs", () => {
 
 describe("indexNestedSubagents — DAEX Lead nesting rules", () => {
   const nowMs = Date.parse("2026-12-24T10:00:00.000Z");
+
+  it("says at rest only what is surely true: a finished note, or a short resting status", () => {
+    const rest = (note: string | null, extra: Partial<Parameters<typeof leadRestLine>[0]> = {}) =>
+      leadRestLine({ note, needsPerson: false, crewAtWork: 0, waitsFor: null, stopped: false, ...extra });
+    for (const note of ["Login fix merged", "Done: all three shipped", "All tests passed."]) expect(rest(note)).toBe(note);
+    for (const note of ["Build in progress", "I'm running tests", "Not done", "2 of 5 done", "Merge once tests passed", "Review the merged branch"]) {
+      expect(rest(note)).toBe("Done");
+      expect(rest(note, { stopped: true })).toBeNull();
+      expect(leadNoteAtRest(note)).toBeNull();
+    }
+    expect(rest("Login fix merged", { waitsFor: "Waiting for PR #12" })).toBe("Waiting for PR #12");
+    expect(rest("Login fix merged", { crewAtWork: 2 })).toBe("Waiting for 2 threads");
+    // A saved copy carries these lines as its note.
+    for (const line of ["Waiting for 2 threads", "Waiting for PR #12", "Needs you", "Done"]) expect(leadNoteAtRest(line)).toBe(line);
+  });
 
   it("nests cross-lane subagents under a Lead parent, but not under a regular chat", () => {
     const leadConfig = createDefaultLeadConfig({ seed: "lead-1", promotedAt: "2026-12-24T09:00:00.000Z" });

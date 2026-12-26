@@ -3964,7 +3964,10 @@ export async function createAdeRuntime(args: {
                 note: row.statusNote,
                 needsPerson,
                 crewAtWork: agentChatService?.countLeadCrewAtWork?.(sessionId) ?? 0,
-                waitsFor: leadWaitsForLine(summary ?? {}),
+                waitsFor: leadWaitsForLine(summary ?? {}) ?? await agentChatService?.leadCrewWaitsFor?.(sessionId).catch((error: unknown) => {
+                  logger.warn("cloud.lead_crew_waits_read_failed", { sessionId, error: error instanceof Error ? error.message : String(error) });
+                  return null;
+                }) ?? null,
                 stopped: stoppedForRest || Boolean(row.lastTurnFailedAt),
               })
               : row.statusNote;

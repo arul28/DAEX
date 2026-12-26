@@ -2,41 +2,62 @@
 
 import { prWatchHint, type SessionActivePrWatch } from "./prWatch";
 
-/** "Working on the login bug": a status line that claims work goes on right now. "Waiting for review" doesn't. */
-const WORK_CLAIM_NOTE = /^(?:(?:still|now|currently)\s+)?(?!(?:waiting|awaiting|pending|standing|nothing|everything|anything|something|missing|during|remaining|holding|pausing)\b)[a-z]{2,}ing\b/i;
+/** What a session waits for on its own: a pull request it watches, its next scheduled check. */
+type SessionWaits = { activePrWatch?: SessionActivePrWatch | null; nextWakeAt?: string | null };
 
-/** "Testing done" ends on its result; "Working on the merged branch" only names one. */
-const FINISHED_NOTE = /\b(?:done|completed?|finished|merged|passed)\W*$/i;
+/** "Login fix merged", "Done: all three shipped". */
+const FINISHED_NOTE = /^(?:all\s+)?(?:done|finished|completed|merged|shipped)\b|\b(?:done|completed?|finished|merged|shipped|passed)\W*$/i;
 
-/** A Lead's status line while no turn of it runs: null when it claims work that is over. */
+/**
+ * Words that leave open whether it is over: "Not done", "Merging once checks
+ * passed", "2 of 5 done". Broad on purpose: a finished note that goes missing
+ * costs little, a stale claim of work misleads.
+ */
+const UNSURE_NOTE = /\b(?:\w+ing|no|not|never|\w+n['’]t|yet|still|now|next|then|until|till|when|once|if|after|before|while|but|except|almost|nearly|half|part\w*|some|first|to|be|will|should|must|can|could|may|might|needs?|waits?|left|remain\w*|started|queued|in progress)\b|\d\s*(?:\/|of)\s*\d|[?…]/i;
+
+/** The lines `leadRestLine` makes itself, as a saved copy carries them. */
+const REST_LINE = /^(?:Needs you|Done|Waiting for (?:\d+ threads?|PR #\d+|\d+ pull requests|a pull request|its next check|a thread's next check))$/;
+
+/** The agent's own last words, only when they surely say that something is finished. */
+function finishedNote(note: string | null | undefined): string | null {
+  const line = note?.trim();
+  return line && FINISHED_NOTE.test(line) && !UNSURE_NOTE.test(line) ? line : null;
+}
+
+/** A Lead's status line while no turn of it runs: null unless it is a finished note or DAEX's own resting line. */
 export function leadNoteAtRest(note: string | null | undefined): string | null {
   const line = note?.trim();
-  return line && (FINISHED_NOTE.test(line) || !WORK_CLAIM_NOTE.test(line)) ? line : null;
+  return line && REST_LINE.test(line) ? line : finishedNote(line);
 }
 
 /** What a Lead at rest waits for on its own: a pull request it watches or its next scheduled check. */
-export function leadWaitsForLine(
-  lead: { activePrWatch?: SessionActivePrWatch | null; nextWakeAt?: string | null },
-  nowMs: number = Date.now(),
-): string | null {
+export function leadWaitsForLine(lead: SessionWaits, nowMs: number = Date.now()): string | null {
   if (lead.activePrWatch) return `Waiting for ${prWatchHint(lead.activePrWatch) ?? "a pull request"}`;
   return lead.nextWakeAt && Date.parse(lead.nextWakeAt) > nowMs ? "Waiting for its next check" : null;
 }
 
+/** What a Lead waits for through the children that only wait themselves; null when none does. */
+export function crewWaitsForLine(waiting: readonly SessionWaits[], nowMs: number = Date.now()): string | null {
+  if (waiting.length !== 1) return waiting.length > 1 ? `Waiting for ${waiting.length} threads` : null;
+  const only = waiting[0]!;
+  if (only.activePrWatch) return leadWaitsForLine(only, nowMs);
+  return leadWaitsForLine(only, nowMs) ? "Waiting for a thread's next check" : "Waiting for 1 thread";
+}
+
 /**
- * What the saved copy of a Lead says while its computer sleeps: whom it waits
- * for, else its own last words, else that it is done. Null: its status alone
- * says it (a turn that was stopped).
+ * What the saved copy of a Lead says while its computer sleeps: whom or what
+ * it waits for, else its own last words when they say it finished, else that
+ * it is done. Null: its status alone says it (a turn that was stopped).
  */
 export function leadRestLine(args: {
   note: string | null | undefined;
   needsPerson: boolean;
   crewAtWork: number;
-  /** {@link leadWaitsForLine} */
+  /** {@link leadWaitsForLine}, else {@link crewWaitsForLine} */
   waitsFor: string | null;
   stopped: boolean;
 }): string | null {
   if (args.needsPerson) return "Needs you";
   if (args.crewAtWork > 0) return `Waiting for ${args.crewAtWork} ${args.crewAtWork === 1 ? "thread" : "threads"}`;
-  return leadNoteAtRest(args.note) ?? args.waitsFor ?? (args.stopped ? null : "Done");
+  return args.waitsFor ?? finishedNote(args.note) ?? (args.stopped ? null : "Done");
 }

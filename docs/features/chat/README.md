@@ -123,9 +123,11 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   abort reason `lead`), and the menus, the board's Done column, the nudge and the merge
   follow-up (`prMergeAutoSettlementService.ts`) leave it out. `setLead` takes a settle or a
   snooze off the chat it promotes, also one still in its window; `reopenSettledLeads` does so
-  at startup for older Leads this computer runs. Readers ignore both on a Lead
+  at startup for older Leads that live on this computer now, not one that moved away. Readers ignore both on a Lead
   (`withoutLeadSettleAndSnooze`, `canonicalStateFromSummary`, `isSessionSnoozed`), as an older
-  computer may still send them. Its crew settles by the usual rules.
+  computer may still send them. The account server refuses both for a saved Lead
+  (`lead_stays_open`, `/settle` and `/edits`) and tells no app of an old mark. The hourly lane
+  clean-up keeps a lane with an open Lead (`laneLifecycleScan.ts`). Its crew settles by the usual rules.
 - **Clean Lead feed & bottom working indicator:** Lead transcripts stay Grokbot-clean —
   hiding raw child relay bars (`metadata.leadRelay` / `spawnCompletion`), `spawn_completed`
   notices, inline subagent spawn cards, and silent `done.quiet` / `leadInternal` wakes while
@@ -135,10 +137,11 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   step, its `statusNote`, its only thread's note, or "Working on N threads", never a list of
   titles. Three dots after it move (CSS only, opacity only, still under reduced motion) while the Lead or its
   crew works; with nothing at work there are none and the line says what the Lead waits for
-  ("Waiting for PR #12"). A Lead gets an automatic status line after its opening turn too.
+  ("Waiting for PR #12"). A child that only waits (a timer, a pull request, a monitor) is not at work
+  and not in the count (`summarizeLeadCrew`). A Lead gets an automatic status line after its opening turn too.
 - **What it says at rest:** `leadRestLine` (`shared/leadRestLine.ts`) is read when the row is saved or uploaded, not when
-  the Lead last wrote: "Needs you", "Waiting for N threads", its own finished note, or "Done".
-  A "Working on…" note is dropped, so a sleeping Lead never reads as at work.
+  the Lead last wrote: "Needs you", "Waiting for N threads", what it waits for, its own note when that
+  surely says something is finished, or "Done". Any other note is dropped, so a sleeping Lead never reads as at work.
 - **Deterministic `Needs you` bubbling:** Blocking pending-input cards on managed
   children mirror into the Lead's composer queue (`scoutMirroredChildCards.ts`) and
   switch the Lead's avatar to `blocked`: its own shape, head tilted, eyes on the person

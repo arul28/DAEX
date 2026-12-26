@@ -18,10 +18,12 @@ export type LeadWakeTurn = {
   replyChars: number;
   /** Commands and helpers this turn started that still run: what comes of them can be news. */
   runningWork: Set<string>;
+  /** The Lead's own words to DAEX that still run: later events of one may not repeat its command text. */
+  housekeeping: Set<string>;
 };
 
 export function newLeadWakeTurn(): LeadWakeTurn {
-  return { silent: false, reopened: false, surfaced: false, replyChars: 0, runningWork: new Set() };
+  return { silent: false, reopened: false, surfaced: false, replyChars: 0, runningWork: new Set(), housekeeping: new Set() };
 }
 
 /** The events of a silent Lead turn that say what it did; status, errors, cards and `done` stay as they are. */
@@ -48,9 +50,16 @@ function leadWorkEnded(wake: LeadWakeTurn, event: AgentChatEvent): boolean {
       : null;
   if (!key) return false;
   if (event.type === "subagent_started" || (event.type === "command" && event.status === "running")) {
-    if (event.type !== "command" || !LEAD_HOUSEKEEPING_COMMAND.test(event.command)) wake.runningWork.add(key);
+    if (event.type === "command" && LEAD_HOUSEKEEPING_COMMAND.test(event.command)) {
+      wake.housekeeping.add(key);
+      // Its first events may have come without the text.
+      wake.runningWork.delete(key);
+    } else if (!wake.housekeeping.has(key)) {
+      wake.runningWork.add(key);
+    }
     return false;
   }
+  if (wake.housekeeping.delete(key)) return false;
   return wake.runningWork.delete(key);
 }
 

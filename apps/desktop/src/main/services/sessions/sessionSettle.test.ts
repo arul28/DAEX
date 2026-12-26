@@ -377,8 +377,11 @@ describe("settle race matrix", () => {
     // What a check that refused reports back (a working chat).
     let checkAbortedBy: SettleAbortedReason | null = null;
     const remoteWrites: Array<{ columns: string[]; changesetSessionCount: number }> = [];
+    const subagentsOf = new Map<string, string[]>();
     const service = createSessionService({
       db,
+      listSubagentLinks: async (parentIds) => parentIds.flatMap((parentSessionId) =>
+        (subagentsOf.get(parentSessionId) ?? []).map((sessionId) => ({ sessionId, parentSessionId }))),
       onRemoteSettleWrite: (args) => { remoteWrites.push(args); },
       checkSettle: async (sessionId) => {
         await duringCheck(sessionId);
@@ -410,6 +413,7 @@ describe("settle race matrix", () => {
       setDuringCheck,
       setCheckAbortedBy,
       remoteWrites,
+      subagentsOf,
     };
   }
 
@@ -499,7 +503,7 @@ describe("settle race matrix", () => {
   });
 
   it("a Lead never settles or snoozes, and a chat made one comes back", async () => {
-    const { db, service, create, setDuringCheck } = await fixture();
+    const { db, service, create, setDuringCheck, subagentsOf } = await fixture();
     create("other");
     const later = "2099-01-01T00:00:00.000Z";
     const lead = createDefaultLeadConfig({ seed: "session-1" });
@@ -510,6 +514,13 @@ describe("settle race matrix", () => {
     const raced = await service.settleSessionsReportingAborts(["session-1", "other"]);
     expect(raced.settled).toEqual(["other"]);
     expect(raced.aborted).toEqual([{ sessionId: "session-1", reason: "lead" }]);
+
+    // The same through sync, which announces nothing here: a bare row write.
+    create("synced");
+    setDuringCheck((id) => db.run("update terminal_sessions set lead_json = ? where id = ?", [JSON.stringify(lead), id]));
+    expect(await service.settleSessionsReportingAborts(["synced"])).toEqual({ settled: [], aborted: [{ sessionId: "synced", reason: "lead" }] });
+    service.deleteSession("synced");
+    setDuringCheck(() => {});
 
     expect(service.snoozeSessions(["session-1", "other"], later)).toEqual(["other"]);
     expect(() => service.snoozeSession("session-1", later)).toThrow(/Lead/);
@@ -522,6 +533,12 @@ describe("settle race matrix", () => {
     // An older app still writes both: hidden at once, cleared by the Lead's own computer only.
     db.run("update terminal_sessions set settled_at = ?, snoozed_until = ? where id = 'session-1'", [later, later]);
     expect(service.get("session-1")).toMatchObject({ settledAt: null, snoozedUntil: null });
+    // A refused settle of it does not pass that mark on to its crew either.
+    create("crew");
+    subagentsOf.set("session-1", ["crew"]);
+    expect((await service.settleSessionsReportingAborts(["session-1"])).settled).toEqual([]);
+    expect(service.get("crew")?.settledAt).toBeNull();
+    service.deleteSession("crew");
     // The Work list keeps it, also as a subagent its parent would fold away, and past a full settled page.
     create("parent");
     service.upsertSpawnLineage([

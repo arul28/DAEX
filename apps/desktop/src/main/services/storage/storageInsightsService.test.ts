@@ -1584,12 +1584,19 @@ describe("storageMaintenanceJournal", () => {
   });
 
   /** An idle lane and the archive rules, with the lane's facts as given; whether it was archived. */
-  async function archiveScanWith(facts: ReturnType<typeof finishedLaneFacts>): Promise<boolean> {
+  async function archiveScanWith(facts: ReturnType<typeof finishedLaneFacts>, lead?: "open" | "archived"): Promise<boolean> {
     const fixture = await makeStorageFixture();
     const { projectRoot, adeHome, db } = fixture;
     const worktreePath = path.join(projectRoot, ".ade", "worktrees", "lane-a");
     writeSized(path.join(worktreePath, "file.bin"), 16);
     seedLane(db, { id: "lane-a", name: "lane-a", worktreePath });
+    if (lead) {
+      db.run(
+        `insert into terminal_sessions(id, lane_id, title, started_at, transcript_path, status, tool_type, lead_json, archived_at)
+         values ('lead', 'lane-a', 'Lead', '2026-07-01T00:00:00.000Z', '', 'completed', 'claude-chat', '{"version":1}', ?)`,
+        [lead === "archived" ? "2026-07-02T00:00:00.000Z" : null],
+      );
+    }
     const archive = vi.fn(async () => undefined);
     const service = createStorageInsightsService({
       projectRoot,
@@ -1627,8 +1634,10 @@ describe("storageMaintenanceJournal", () => {
       prMerged: true, mergedPrHasHead: true, mergedIntoBase: false, unpushedCommitCount: 3,
     }, true],
     ["a merged PR, then commits made after it", { prMerged: true, mergedIntoBase: false, unpushedCommitCount: 1 }, false],
-  ])("auto-archive decides from the lane's facts: %s", async (_case, overrides, archived) => {
-    expect(await archiveScanWith({ ...finishedLaneFacts(), ...overrides })).toBe(archived);
+    ["merged work, but a Lead rests in it", {}, false, "open" as const],
+    ["merged work and an archived Lead", {}, true, "archived" as const],
+  ])("auto-archive decides from the lane's facts: %s", async (_case, overrides, archived, lead?: "open" | "archived") => {
+    expect(await archiveScanWith({ ...finishedLaneFacts(), ...overrides }, lead)).toBe(archived);
   });
 
   // Deleting an archived lane loses its folder for good (and its local branch

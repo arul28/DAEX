@@ -673,7 +673,6 @@ import { useMachinePlacement } from "../lanes/useMachinePlacement";
 import { chatLaunchLaneStart } from "../../../shared/chatLaunch";
 import { DEFAULT_LANE_START } from "../../../shared/laneStart";
 import { LEAD_PROMOTION_MANAGED_THRESHOLD, type SessionLeadConfig } from "../../../shared/lead";
-import { leadWaitsForLine } from "../../../shared/leadRestLine";
 import { DevinCloudMenu } from "./DevinCloudMenu";
 import {
   LaneCombobox,
@@ -26451,10 +26450,10 @@ function AgentChatPaneContent({
     waitingThreadCount: chatLeadWaitingThreadCount,
     waitingThreadBinding: chatLeadWaitingThreadBinding,
     onlyThreadNote: chatLeadOnlyThreadNote,
+    waitsFor: chatLeadWaitsFor,
   } = chatLeadStatus;
   const chatLeadStatusNote = chatLeadStatus.sessionSummary?.statusNote ?? null;
   // At rest, with a crew or a watch: the line says what the Lead waits for.
-  const chatLeadWaitsFor = chatLeadStatus.sessionSummary ? leadWaitsForLine(chatLeadStatus.sessionSummary) : null;
   const showsLeadWaiting = !chatComputerAway
     && (chatLeadStatus.isWaiting || (chatLeadStatus.isDone && chatLeadStatus.totalCrewCount > 0));
   const showsLeadWorking = chatLead != null

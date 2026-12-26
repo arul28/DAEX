@@ -333,6 +333,26 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     await box.save("peer", { workGroup: sleepy, lead }, 5);
     await box.save("peer", {}, 6);
     expect(await peer()).toMatchObject({ workGroup: sleepy, lead });
+
+    // Nor does an older app settle or snooze it, by either route; the other chats of the request go on, and it can come back.
+    const until = new Date(NOW + DAY_MS).toISOString();
+    const settle = async (chatIds: string[]) => {
+      const url = new URL("https://dir.test/cloud/chats/mk-1/settle");
+      const response = await routeSavedChats(new Request(url, { method: "POST", body: JSON.stringify({ chatIds, settled: true }) }), url, url.pathname, box.env, "user-1", NOW + 1000);
+      return { status: response.status, body: await response.json() };
+    };
+    expect(await settle(["peer"])).toMatchObject({ status: 403, body: { error: { code: "lead_stays_open" } } });
+    expect(await settle(["peer", "stray"])).toMatchObject({ status: 200, body: { chatIds: ["stray"] } });
+    expect(await box.call("POST", "", { sessionIds: ["peer"], edit: { settled: true } })).toMatchObject({ error: { code: "lead_stays_open" } });
+    expect(await box.call("POST", "", { sessionIds: ["peer", "main"], edit: { snoozedUntil: until } })).toMatchObject({ sessionIds: ["main"] });
+    expect((await box.pending()).map((edit) => edit.sessionId)).toEqual(["main"]);
+    expect(await box.env.DB.prepare("select settled_at from cloud_chat_copies where chat_id = 'peer'").first()).toEqual({ settled_at: null });
+    // A mark from before this rule is not told to any app.
+    box.exec("update cloud_chat_copies set settled_at = ? where chat_id = 'peer'", NOW);
+    expect(await peer()).toMatchObject({ lead, settledAt: null });
+    expect(await box.call("POST", "", { sessionIds: ["peer"], edit: { settled: false } })).toMatchObject({ sessionIds: ["peer"] });
+    box.exec("delete from cloud_session_edits");
+
     expect(JSON.stringify((await box.env.DB.prepare("select * from cloud_chat_copies").all()).results)).not.toContain("private fox");
     // The newest part again with the same text (its answer was lost) still brings a newer row; an older part brings nothing.
     // Null: the chat reports to nobody now; from an older computer, which doesn't say that it knows, it says nothing.

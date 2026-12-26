@@ -884,6 +884,40 @@ describe("createAgentChatService", () => {
       expect(service.hasActiveWorkloads()).toBe(false);
     });
 
+  it("cleans up after a restart only the Leads that live here now, not one that moved or is being moved", async () => {
+    const kv = new Map<string, unknown>();
+    const db = {
+      getJson: (key: string) => kv.get(key) ?? null,
+      setJson: (key: string, value: unknown) => { kv.set(key, value); },
+    };
+    const first = createService({ db });
+    const ids: Record<string, string> = {};
+    for (const state of ["none", "failed", "sending", "unknown", "continued"]) {
+      const { id } = await first.service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
+      ids[state] = id;
+      if (state === "none") continue;
+      const target = { handoffId: `handoff-${state}`, targetMachineName: "Studio", targetSessionId: state === "continued" ? "there" : null };
+      kv.set(`agent-chat-cross-machine-move:v1:${id}`, {
+        request: { handoffId: target.handoffId },
+        record: { ...target, state, ...(state === "continued" ? { continuedOn: target } : {}) },
+      });
+    }
+    first.service.forceDisposeAll();
+
+    ids["another machine's"] = "synced-row";
+    const seen: string[][] = [];
+    const clean = vi.fn((accepts: (sessionId: string) => boolean) => {
+      seen.push(Object.keys(ids).filter((state) => accepts(ids[state]!)));
+      return 0;
+    });
+    const again = createService({
+      db,
+      sessionService: { ...first.sessionService, reopenSettledLeads: clean, clearStaleLeadDrawings: clean },
+    });
+    expect(seen).toEqual([["none", "failed"], ["none", "failed"]]);
+    again.service.forceDisposeAll();
+  });
+
   it("carries Claude WebSearch/WebFetch hits as tool_result sources and text citations as a sources event", async () => {
     // WebSearchOutput / WebFetchOutput from claude-agent-sdk sdk-tools.d.ts;
     // TextBlock.citations (web_search_result_location) from @anthropic-ai/sdk.

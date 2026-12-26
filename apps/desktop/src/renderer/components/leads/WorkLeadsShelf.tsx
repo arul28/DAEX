@@ -32,7 +32,7 @@ function leadPreviewStatusLine(item: WorkLeadShelfItem): string {
   }
   if (item.activeCrewCount > 0) return `Monitoring · ${item.activeCrewCount} active${prs}`;
   if (item.hasFailed) return "Attention needed · Failed";
-  if (item.isWaiting) return "Waiting";
+  if (item.isWaiting) return item.waitsFor ?? "Waiting";
   if (item.isDone) return `Done${prs}`;
   if (item.totalCrewCount > 0) {
     return `${item.totalCrewCount} ${item.totalCrewCount === 1 ? "thread" : "threads"} managed`;

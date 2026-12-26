@@ -10,6 +10,7 @@ import type { LaneAutoArchiveFacts } from "../lanes/laneService";
 import { isLaneFinishUndone } from "../lanes/laneFinishService";
 import { LaneUnsavedWorkError } from "../lanes/laneFolderRemoval";
 import type { Logger } from "../logging/logger";
+import { isLeadSql } from "../sessions/settleLifecycleWriter";
 import type { AdeDb } from "../state/kvDb";
 import { BRAND } from "../../../shared/brand";
 import { errorMessage } from "../../../shared/runtimeErrors";
@@ -31,6 +32,7 @@ const PENDING_REMOVAL_RETRY_MS = 10 * 60_000;
 const PENDING_REMOVAL_MAX_ATTEMPTS = 12;
 
 const STARTED_DURING_CHECK = "Kept: something started in it during the check.";
+const LEAD_IS_OPEN = "Kept: a Lead is open in it.";
 const FOLDER_IN_USE = `Folder kept: files in it are still in use. ${BRAND.NAME} will try again.`;
 
 export type LaneLifecycleBackend = {
@@ -133,6 +135,12 @@ export function createLaneLifecycleScan(options: {
   /** Chats or terminals the database records as running in the lane, loaded into memory or not. */
   const hasPersistedRunningSession = (laneId: string): boolean => Boolean(options.db.get<{ found: number }>(
     "select 1 as found from terminal_sessions where lane_id = ? and status = 'running' and ended_at is null limit 1",
+    [laneId],
+  ));
+
+  /** A Lead that a person has not archived or deleted: it stays, and its lane with it, however long it rests. */
+  const hasOpenLead = (laneId: string): boolean => Boolean(options.db.get<{ found: number }>(
+    `select 1 as found from terminal_sessions where lane_id = ? and archived_at is null and ${isLeadSql("terminal_sessions")} limit 1`,
     [laneId],
   ));
 
@@ -373,6 +381,10 @@ export function createLaneLifecycleScan(options: {
               keep(blocked);
               continue;
             }
+            if (hasOpenLead(lane.id)) {
+              keep(LEAD_IS_OPEN);
+              continue;
+            }
             const rawFacts = await laneService.getAutoArchiveFacts(lane.id);
             const facts: LaneAutoArchiveFacts = {
               ...rawFacts,
@@ -394,7 +406,7 @@ export function createLaneLifecycleScan(options: {
               continue;
             }
             const because = `${doneBy.prMerged ? "PR merged, " : ""}idle ${formatAge(Date.now() - activityMs)}`;
-            const started = startedMeanwhile(lane.id);
+            const started = startedMeanwhile(lane.id) ?? (hasOpenLead(lane.id) ? LEAD_IS_OPEN : null);
             if (started) {
               keep(started);
               continue;

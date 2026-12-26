@@ -10,7 +10,7 @@ import {
   type CloudSessionEditResponse,
 } from "./contract";
 import type { CloudWaitUntil } from "./analytics";
-import { deleteSavedChat, isoTimeOf, patchChatSummary, type CopyRow } from "./chats";
+import { deleteSavedChat, isoTimeOf, leadStaysOpen, patchChatSummary, savedLeadIds, type CopyRow } from "./chats";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, readJson } from "./http";
 import { dropChatFromMentionSnapshots } from "./mentionSnapshots";
 import type { CloudProvider } from "./provider";
@@ -248,10 +248,17 @@ async function handleEdit(
   const body = await readJson(request);
   const edit = readEdit(body?.edit);
   const named: unknown[] = Array.isArray(body?.sessionIds) ? body.sessionIds : [];
-  const sessionIds = [...new Set(named.filter((id): id is string => typeof id === "string" && ROW_ID.test(id)))];
+  let sessionIds = [...new Set(named.filter((id): id is string => typeof id === "string" && ROW_ID.test(id)))];
   if (!edit || !sessionIds.length || sessionIds.length > CLOUD_SESSION_EDIT_MAX_IDS) return fail("bad_request", UNREADABLE_REQUEST_MESSAGE, 400);
   const keys = edit.deleted === undefined ? await userKeys(env, userId, now) : null;
   if (edit.deleted === undefined && !keys) return fail("unavailable", "Saved chats aren't available right now. Try again soon.", 503);
+
+  if (keys && (edit.settled || edit.snoozedUntil)) {
+    // A Lead stays open: the edit is refused for it as a whole, and goes on for the others.
+    const leads = await savedLeadIds(env, keys, userId, sessionIds);
+    sessionIds = sessionIds.filter((id) => !leads.has(id));
+    if (!sessionIds.length) return leadStaysOpen();
+  }
 
   // Each session is changed where it lives now.
   const own = await liveComputer(env, userId, machineKey);

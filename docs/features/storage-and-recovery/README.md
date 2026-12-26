@@ -445,7 +445,7 @@ remote branches never deleted), `cleanBuildOutputAfterDays` (7).
 `coerceLaneCleanupConfig` maps old hour keys.
 
 The daemon scans about hourly while a rule needs it (`laneCleanupChecksOn`). It
-archives only a clean, finished, idle managed worktree lane with nothing running
+archives only a clean, finished, idle managed worktree lane with nothing running and no open Lead in it
 (`getAutoArchiveFacts`: nothing unpushed, and merged per PR record or an
 ancestor of its base with its own commits). Delete and free-up get the same
 checks; an open PR keeps a lane; the primary lane is never touched. Each lane's

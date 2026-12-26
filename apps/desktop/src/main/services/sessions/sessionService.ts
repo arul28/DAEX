@@ -1798,6 +1798,9 @@ export function createSessionService({
     return attachSettledSubagentCounts(rows.map(mapRow) as TerminalSessionSummary[]);
   };
 
+  /** Never a Lead: one can arrive by sync while a settle runs, which moves no lifecycle revision. */
+  const SETTLE_GUARD = `(settled_at is null or settle_override is not null) and not (${isLeadSql("terminal_sessions")})`;
+
   const settleMany = (
     sessionIds: string[],
     options: { outcome?: string; settledAt?: string; source?: SessionSettleSource } = {},
@@ -1812,7 +1815,7 @@ export function createSessionService({
     const settling = db.all<{ id: string; laneId: string; toolType: string | null; resumeCommand: string | null }>(
       `
         select id, lane_id as laneId, tool_type as toolType, resume_command as resumeCommand from terminal_sessions
-        where (settled_at is null or settle_override is not null)
+        where ${SETTLE_GUARD}
           and id in (${placeholders})
       `,
       ids,
@@ -1836,7 +1839,7 @@ export function createSessionService({
           attention_message: null,
           attention_source: null,
         },
-        guard: "(settled_at is null or settle_override is not null)",
+        guard: SETTLE_GUARD,
         sessionIds: newlySettled,
       });
       // The row's settle columns are wiped by the next turn, so this line is the
@@ -1979,6 +1982,11 @@ export function createSessionService({
             sessionId: id,
             reason: settleLifecycle.settling.abortedBy(id) ?? "lifecycle_changed",
           });
+          return outcome;
+        }
+        // Made a Lead on another computer while the check ran.
+        if (leadIdsAmong([id]).size > 0) {
+          outcome.aborted.push({ sessionId: id, reason: "lead" });
           return outcome;
         }
         // The revision catches everything the abort flag cannot: a settle-tuple
@@ -2229,7 +2237,7 @@ export function createSessionService({
 
   const settledAtMs = (sessionId: string): number | null => {
     const row = db.get<{ settledAt: string | null }>(
-      "select settled_at as settledAt from terminal_sessions where id = ? limit 1",
+      `select ${settledAtSql("terminal_sessions")} as settledAt from terminal_sessions where id = ? limit 1`,
       [sessionId],
     );
     const ms = row?.settledAt ? Date.parse(row.settledAt) : Number.NaN;

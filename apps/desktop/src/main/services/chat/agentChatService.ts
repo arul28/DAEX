@@ -619,6 +619,7 @@ import {
   type LeadChildReportMode,
   type SessionLeadConfig,
 } from "../../../shared/lead";
+import { crewWaitsForLine, leadWaitsForLine } from "../../../shared/leadRestLine";
 import { checkAgentSpawn, createAgentSpawnBurstTracker, isLiveSpawnChild } from "./agentSpawnGuard";
 import { createPersistedRateWindow } from "../shared/persistedRateWindow";
 import { withDeadline } from "../shared/withTimeout";
@@ -69056,20 +69057,6 @@ export function createAgentChatService(args: {
       }
     },
   });
-  try {
-    // Chats this service keeps state for: a synced row of another machine's Lead is not ours to change.
-    const cleared = sessionService.clearStaleLeadDrawings?.((sessionId) => readPersistedState(sessionId) !== null) ?? 0;
-    if (cleared > 0) logger.info("agent_chat.lead_avatar_stale_drawings_cleared", { count: cleared });
-  } catch (error) {
-    logger.warn("agent_chat.lead_avatar_stale_drawings_failed", { error: getErrorMessage(error) });
-  }
-  try {
-    const reopened = sessionService.reopenSettledLeads?.((sessionId) => readPersistedState(sessionId) !== null) ?? 0;
-    if (reopened > 0) logger.info("agent_chat.settled_leads_reopened", { count: reopened });
-  } catch (error) {
-    logger.warn("agent_chat.settled_leads_reopen_failed", { error: getErrorMessage(error) });
-  }
-
   const forgetLeadState = (sessionId: string): void => {
     leadAvatars.forget(sessionId);
     lastKnownLeads.delete(sessionId);
@@ -97632,6 +97619,14 @@ export function createAgentChatService(args: {
     return children;
   };
 
+  /** What a Lead waits for through children here that only wait themselves (a timer, a pull request), in words. */
+  const leadCrewWaitsFor = async (leadSessionId: string): Promise<string | null> => {
+    const children = await Promise.all((await listSubagentLinks([leadSessionId])).map(({ sessionId }) => getSessionSummary(sessionId)));
+    return crewWaitsForLine(children.flatMap((child) => (
+      child && !child.archivedAt && leadWaitsForLine(child) ? [child] : []
+    )));
+  };
+
   // --- Event-driven waits ---------------------------------------------------
   /** Another live brain runs the chat; a CLI's terminal is claimed by the runtime that runs its PTY, not by a chat runtime claim. */
   const chatOwnedByAnotherBrain = (sessionId: string): boolean =>
@@ -97641,6 +97636,23 @@ export function createAgentChatService(args: {
     ownedElsewhere: chatOwnedByAnotherBrain(sessionId) ? true : null,
     crossMachineHandoff: readCrossMachineMove(sessionId)?.record,
   });
+  // At startup, on the Leads that live here now: these writes sync, so a Lead
+  // that moved away, is being moved, or runs under another brain is left to
+  // its owner. Runs here because the move records are readable only by now.
+  const ownsLeadNow = (sessionId: string): boolean =>
+    readPersistedState(sessionId) !== null && !isCrossMachineMovedCopy(sessionId) && !chatOwnedByAnotherBrain(sessionId);
+  try {
+    const cleared = sessionService.clearStaleLeadDrawings?.(ownsLeadNow) ?? 0;
+    if (cleared > 0) logger.info("agent_chat.lead_avatar_stale_drawings_cleared", { count: cleared });
+  } catch (error) {
+    logger.warn("agent_chat.lead_avatar_stale_drawings_failed", { error: getErrorMessage(error) });
+  }
+  try {
+    const reopened = sessionService.reopenSettledLeads?.(ownsLeadNow) ?? 0;
+    if (reopened > 0) logger.info("agent_chat.settled_leads_reopened", { count: reopened });
+  } catch (error) {
+    logger.warn("agent_chat.settled_leads_reopen_failed", { error: getErrorMessage(error) });
+  }
   const readEventWaitPr = async (fullName: string, number: number) => {
     const repo = await githubService?.detectRepo?.();
     if (!repo || !githubService?.apiRequest || fullName.toLowerCase() !== `${repo.owner}/${repo.name}`.toLowerCase()) {
@@ -116775,6 +116787,7 @@ ${schedule.prompt}`
     markLeadTurnSilent,
     /** Children of a Lead still at work, here or on other machines. */
     countLeadCrewAtWork: countRunningCrew,
+    leadCrewWaitsFor,
     setParent,
     dismissSubagentTakeoverPrompt,
     reconcileThreadPointerFromRedundantSources,

@@ -1,6 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
 import type { SessionLeadConfig } from "../../../shared/lead";
-import { leadNoteAtRest } from "../../../shared/leadRestLine";
 import { basenameCrossPlatform } from "../../../shared/pathDisplay";
 import { SESSION_TONE_TEXT_CLASS } from "../../../shared/sessionStatusPresentation";
 import { clipWords, ctoLatestStepWords } from "../chat/cto/ctoToolWords";
@@ -111,8 +110,8 @@ function workingLine({
   const step = liveStep(toolEntries);
   if (step && !VAGUE_STEPS.has(step)) return step;
   const said = activity?.trim();
-  // Its own line tells of its own turn: while only the crew works, a claim of work is stale.
-  return usableNote(leadAtWork ? statusNote : leadNoteAtRest(statusNote))
+  // Its own line tells of its own turn: while only the crew works, it is from before.
+  return (leadAtWork ? usableNote(statusNote) : null)
     ?? usableNote(onlyThreadNote)
     ?? crewLine(subagentLabels, threadTitles)
     ?? step
