@@ -969,14 +969,17 @@ for the current branch tips.
   only there (`saveFirst`; 409 `work_not_saved` deletes nothing). Restore makes
   it a lane without a computer again. When the account's 1 GB is full, the
   oldest deleted lane goes first. An account delete removes all at once.
-- **An archived lane keeps no computer** (`laneArchive.ts`). The report before a
-  rest says the lane is archived (`archivedAt`); the minute tick then deletes the
-  computer, only while it still rests from that save, with the ignored files in
-  it and no message or timed wake-up waiting. The lane stays, archived, with its
-  chats, and its next message after Unarchive makes a new computer. A lane whose
-  computer sleeps is archived with `POST /cloud/lanes/archived/:lane`, with no
-  wake. If a save fails or doesn't fit, the lane is archived and its computer
-  stays asleep with the work.
+- **An archived lane keeps no computer** (`laneArchive.ts`). Every report before a
+  rest says whether the lane is archived (`archivedAt`, null when it is in use).
+  A last report with `archivedSaved` says that its chats, histories and ignored
+  files are saved too. The minute tick then deletes the computer, only while it
+  still rests from that save and no message or timed wake-up waits. The lane
+  stays, archived, with its chats, and its next message after Unarchive makes a
+  new computer. A lane whose computer sleeps is archived with `POST
+  /cloud/lanes/archived/:lane`, with no wake; the computer archives its own copy
+  of the lane when it next wakes (`archiveLanes` in the report's answer). If a
+  save fails or doesn't fit, the lane is archived and its computer stays asleep
+  with the work.
 - Sealed with the account key (encryption at rest, not end to end). Git LFS and
   submodule changes can't travel (that lane fails its backup and the computer is
   kept). A main folder with no commit yet is read against `FIRST_COMMIT`: with no
