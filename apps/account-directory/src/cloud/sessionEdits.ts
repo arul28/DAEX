@@ -248,18 +248,10 @@ async function handleEdit(
   const body = await readJson(request);
   const edit = readEdit(body?.edit);
   const named: unknown[] = Array.isArray(body?.sessionIds) ? body.sessionIds : [];
-  let sessionIds = [...new Set(named.filter((id): id is string => typeof id === "string" && ROW_ID.test(id)))];
+  const sessionIds = [...new Set(named.filter((id): id is string => typeof id === "string" && ROW_ID.test(id)))];
   if (!edit || !sessionIds.length || sessionIds.length > CLOUD_SESSION_EDIT_MAX_IDS) return fail("bad_request", UNREADABLE_REQUEST_MESSAGE, 400);
   const keys = edit.deleted === undefined ? await userKeys(env, userId, now) : null;
   if (edit.deleted === undefined && !keys) return unavailable();
-
-  if (edit.settled || edit.snoozedUntil) {
-    // A Lead stays open: the edit is refused for it as a whole, and goes on for the others.
-    const leads = await savedLeadIds(env, userId, sessionIds, now);
-    if (!leads) return unavailable();
-    sessionIds = sessionIds.filter((id) => !leads.has(id));
-    if (!sessionIds.length) return leadStaysOpen();
-  }
 
   // Each session is changed where it lives now.
   const own = await liveComputer(env, userId, machineKey);
@@ -268,6 +260,15 @@ async function handleEdit(
   const targets: Array<{ computer: ComputerRow | null; key: string; ids: string[] }> = [{ computer: own, key: machineKey, ids: here }];
   for (const key of new Set(moved.values())) {
     targets.push({ computer: await liveComputer(env, userId, key), key, ids: sessionIds.filter((id) => moved.get(id) === key) });
+  }
+  if (edit.settled || edit.snoozedUntil) {
+    // A Lead stays open: the edit is refused for it as a whole, and goes on for the others.
+    for (const target of targets) {
+      const leads = await savedLeadIds(env, userId, target.ids, target.key, now);
+      if (!leads) return unavailable();
+      target.ids = target.ids.filter((id) => !leads.has(id));
+    }
+    if (!targets.some((target) => target.ids.length)) return leadStaysOpen();
   }
   // Asked of every target, the one a lane moved to as well: it can be deleted by now too.
   if (edit.deleted && !edit.permanent && targets.some((target) => !target.computer && target.ids.length)) {

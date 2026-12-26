@@ -1583,15 +1583,19 @@ describe("storageMaintenanceJournal", () => {
     fixture.cleanup();
   });
 
+  type RestingLead = "open" | "ended" | "archived";
+  const seedLead = (db: Awaited<ReturnType<typeof makeStorageFixture>>["db"], laneId: string, lead: RestingLead) => db.run(
+    "insert into terminal_sessions(id, lane_id, title, started_at, transcript_path, status, lead_json, archived_at) values ('lead', ?, 'Lead', '2026-07-01T00:00:00.000Z', '', ?, '{\"version\":1}', ?)",
+    [laneId, lead === "ended" ? "disposed" : "completed", lead === "archived" ? "2026-07-02T00:00:00.000Z" : null]);
+
   /** An idle lane and the archive rules, with the lane's facts as given; whether it was archived. */
-  async function archiveScanWith(facts: ReturnType<typeof finishedLaneFacts>, lead?: "open" | "archived"): Promise<boolean> {
+  async function archiveScanWith(facts: ReturnType<typeof finishedLaneFacts>, lead?: RestingLead): Promise<boolean> {
     const fixture = await makeStorageFixture();
     const { projectRoot, adeHome, db } = fixture;
     const worktreePath = path.join(projectRoot, ".ade", "worktrees", "lane-a");
     writeSized(path.join(worktreePath, "file.bin"), 16);
     seedLane(db, { id: "lane-a", name: "lane-a", worktreePath });
-    const values = `'lead', 'lane-a', 'Lead', '2026-07-01T00:00:00.000Z', '', 'completed', '{"version":1}', ${lead === "archived" ? "'2026-07-02T00:00:00.000Z'" : "null"}`;
-    if (lead) db.run(`insert into terminal_sessions(id, lane_id, title, started_at, transcript_path, status, lead_json, archived_at) values (${values})`);
+    if (lead) seedLead(db, "lane-a", lead);
     const archive = vi.fn(async () => undefined);
     const service = createStorageInsightsService({
       projectRoot, adeHome, db, logger, projectId: "project-1",
@@ -1627,7 +1631,8 @@ describe("storageMaintenanceJournal", () => {
     ["a merged PR, then commits made after it", { prMerged: true, mergedIntoBase: false, unpushedCommitCount: 1 }, false],
     ["merged work, but a Lead rests in it", {}, false, "open" as const],
     ["merged work and an archived Lead", {}, true, "archived" as const],
-  ])("auto-archive decides from the lane's facts: %s", async (_case, overrides, archived, lead?: "open" | "archived") => {
+    ["merged work and a Lead a person ended", {}, true, "ended" as const],
+  ])("auto-archive decides from the lane's facts: %s", async (_case, overrides, archived, lead?: RestingLead) => {
     expect(await archiveScanWith({ ...finishedLaneFacts(), ...overrides }, lead)).toBe(archived);
   });
 
@@ -1639,27 +1644,23 @@ describe("storageMaintenanceJournal", () => {
     ["commits no remote has (on its branch or its checked-out HEAD)", { unpushedCommitCount: 1 }, false],
     ["its PR still open", { prOpen: true }, false],
     ["squash-merged with the merged head checked out", { prMerged: true, mergedPrHasHead: true, unpushedCommitCount: 2 }, true],
-  ])("auto-delete of an archived lane: %s", async (_case, overrides, deleted) => {
+    ["a Lead in it that a person restored alone", {}, false, "open" as const],
+  ])("auto-delete of an archived lane: %s", async (_case, overrides, deleted, lead?: RestingLead) => {
     const fixture = await makeStorageFixture();
     const { projectRoot, adeHome, db } = fixture;
     const worktreePath = path.join(projectRoot, ".ade", "worktrees", "lane-old");
     writeSized(path.join(worktreePath, "file.bin"), 16);
     seedLane(db, { id: "lane-old", name: "lane-old", worktreePath, archivedAt: "2026-01-01T00:00:00.000Z" });
+    if (lead) seedLead(db, "lane-old", lead);
     const remove = vi.fn(async () => undefined);
     const archiveAndReclaim = vi.fn(async () => ({ keptForRetry: false }));
     const service = createStorageInsightsService({
-      projectRoot,
-      adeHome,
-      db,
-      logger,
-      projectId: "project-1",
+      projectRoot, adeHome, db, logger, projectId: "project-1",
       laneService: {
         list: vi.fn(async () => []),
         getAutoArchiveFacts: vi.fn(async () => ({ ...finishedLaneFacts(), ...overrides })),
         getLiveWorkCounts: NOTHING_RUNNING,
-        archive: vi.fn(async () => undefined),
-        delete: remove,
-        archiveAndReclaim,
+        archive: vi.fn(async () => undefined), delete: remove, archiveAndReclaim,
       } as any,
       projectConfigService: {
         get: () => ({ effective: { laneCleanup: { deleteArchivedAfterDays: 7, deleteLocalBranchOnAutoDelete: true } } }),
@@ -1680,7 +1681,6 @@ describe("storageMaintenanceJournal", () => {
 });
 
 describe("storageLedger", () => {
-
   it("declares a storage policy (or explicit unmanaged waiver) for every layout directory", () => {
     // CI guard: adding a new tracked directory to ADE_LAYOUT_DEFINITIONS without
     // declaring its storage policy here must fail. Either map it to a ledger id

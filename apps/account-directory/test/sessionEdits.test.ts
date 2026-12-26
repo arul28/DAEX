@@ -38,12 +38,12 @@ async function sleepingComputer() {
      values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     "inst1", "user-1", "mk-1", "lane-cloud", "fix login", "Box", "container", 2, 4, 20, 1000, "sleeping", NOW, NOW,
   );
-  const save = async (chatId: string, row: Partial<CloudChatRow>, part = 1) => {
-    const url = new URL(`https://dir.test/cloud/chats/mk-1/${chatId}/parts/${part}`);
+  const save = async (chatId: string, row: Partial<CloudChatRow>, part = 1, key = "mk-1", instanceId = "inst1") => {
+    const url = new URL(`https://dir.test/cloud/chats/${key}/${chatId}/parts/${part}`);
     const response = await routeSavedChats(new Request(url, {
       method: "PUT",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ instanceId: "inst1", text: "{}\n", row: { title: chatId, laneId: "lane-cloud", laneName: "fix login", projectKey: "github.com/acme/repo", ...row } }),
+      body: JSON.stringify({ instanceId, text: "{}\n", row: { title: chatId, laneId: "lane-cloud", laneName: "fix login", projectKey: "github.com/acme/repo", ...row } }),
     }), url, url.pathname, env, "user-1", NOW);
     expect(response.status).toBe(200);
   };
@@ -54,8 +54,8 @@ async function sleepingComputer() {
   await save("stray", { laneId: "lane-primary", laneName: "Primary", laneColor: "#112233" });
 
   const nudged: string[] = [];
-  const call = async (method: string, tail: string, body?: unknown, userId = "user-1", now = NOW + 1000) => {
-    const url = new URL(`https://dir.test/cloud/chats/mk-1/edits${tail}`);
+  const call = async (method: string, tail: string, body?: unknown, userId = "user-1", now = NOW + 1000, key = "mk-1") => {
+    const url = new URL(`https://dir.test/cloud/chats/${key}/edits${tail}`);
     // Only the computer itself reads its edits and answers for them.
     const headers = method === "GET" || tail ? { [CLOUD_INSTANCE_HEADER]: "inst1" } : undefined;
     const response = await routeSessionEdits(
@@ -336,8 +336,8 @@ describe("changes to a chat whose cloud computer is not awake", () => {
 
     // Nor does an older app settle or snooze it, by either route; the other chats of the request go on, and it can come back.
     const until = new Date(NOW + DAY_MS).toISOString();
-    const settle = async (chatIds: string[]) => {
-      const url = new URL("https://dir.test/cloud/chats/mk-1/settle");
+    const settle = async (chatIds: string[], key = "mk-1") => {
+      const url = new URL(`https://dir.test/cloud/chats/${key}/settle`);
       const response = await routeSavedChats(new Request(url, { method: "POST", body: JSON.stringify({ chatIds, settled: true }) }), url, url.pathname, box.env, "user-1", NOW + 1000);
       return { status: response.status, body: await response.json() };
     };
@@ -352,6 +352,23 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     expect(await peer()).toMatchObject({ lead, settledAt: null });
     expect(await box.call("POST", "", { sessionIds: ["peer"], edit: { settled: false } })).toMatchObject({ sessionIds: ["peer"] });
     box.exec("delete from cloud_session_edits");
+    // On two computers after a move: the one the edit goes to says whether it is a Lead, not the copy that changed last.
+    box.exec("insert into cloud_computers (instance_id, user_id, machine_key, name, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at) values ('inst2', 'user-1', 'mk-2', 'Box', 'container', 2, 4, 20, 1000, 'sleeping', ?, ?)", NOW, NOW);
+    for (const [here, there] of [[lead, null], [null, lead]]) {
+      await box.save("moved", { lead: here }, here ? 1 : 2);
+      box.exec("delete from cloud_chat_copies where machine_key = 'mk-2'");
+      await box.save("moved", { lead: there }, 1, "mk-2", "inst2");
+      box.exec("update cloud_chat_copies set updated_at = ? where chat_id = 'moved' and machine_key = 'mk-1'", NOW + 5000);
+      const refused = { error: { code: "lead_stays_open" } };
+      for (const [key, isLead] of [["mk-1", here], ["mk-2", there]] as const) {
+        expect((await settle(["moved"], key)).body).toMatchObject(isLead ? refused : { chatIds: ["moved"] });
+        expect(await box.call("POST", "", { sessionIds: ["moved"], edit: { snoozedUntil: until } }, "user-1", NOW + 1000, key))
+          .toMatchObject(isLead ? refused : { sessionIds: ["moved"] });
+      }
+    }
+    box.exec("delete from cloud_session_edits");
+    box.exec("delete from cloud_chat_copies where chat_id = 'moved'");
+    box.exec("delete from cloud_computers where machine_key = 'mk-2'");
 
     expect(JSON.stringify((await box.env.DB.prepare("select * from cloud_chat_copies").all()).results)).not.toContain("private fox");
     // The newest part again with the same text (its answer was lost) still brings a newer row; an older part brings nothing.

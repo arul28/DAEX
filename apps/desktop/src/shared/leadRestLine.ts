@@ -10,10 +10,11 @@ const FINISHED_NOTE = /^(?:all\s+)?(?:done|finished|completed|merged|shipped)\b|
 
 /**
  * Words that leave open whether it is over: "Not done", "Merging once checks
- * passed", "2 of 5 done". Broad on purpose: a finished note that goes missing
+ * passed", "2 of 5 done", "Merged PR, tests underway" (what follows the comma can be
+ * open). Broad on purpose: a finished note that goes missing
  * costs little, a stale claim of work misleads.
  */
-const UNSURE_NOTE = /\b(?:\w+ing|no|not|never|\w+n['’]t|yet|still|now|next|then|until|till|when|once|if|after|before|while|but|except|almost|nearly|half|part\w*|some|first|to|be|will|should|must|can|could|may|might|needs?|waits?|left|remain\w*|started|queued|in progress)\b|\d\s*(?:\/|of)\s*\d|[?…]/i;
+const UNSURE_NOTE = /\b(?:\w+ing|no|not|never|\w+n['’]t|yet|still|now|next|then|until|till|when|once|if|after|before|while|but|except|almost|nearly|half|part\w*|some|first|to|be|will|should|must|can|could|may|might|needs?|waits?|left|remain\w*|started|queued|in progress|under ?way)\b|\d\s*(?:\/|of)\s*\d|[?…,;]|\s[-–—]\s/i;
 
 /** The lines `leadRestLine` makes itself, as a saved copy carries them. */
 const REST_LINE = /^(?:Needs you|Done|Waiting for (?:\d+ threads?|PR #\d+|\d+ pull requests|a pull request|its next check|a thread's next check))$/;

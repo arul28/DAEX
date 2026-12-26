@@ -2065,12 +2065,16 @@ export function createSessionService({
     // and is not reported as an abort: the caller asked about the parent, and
     // the PR-merge poller must not treat a busy subagent as a failure to file
     // the merged lane.
-    const settledParents = ids.filter((id) => settled.includes(id) || settledAtMs(id) != null);
+    // Read now, and again after the lineage read: a parent can become a Lead
+    // while another session of this call is still checked.
+    const settledParents = ids.filter((id) => settledAtMs(id) != null);
     if (settledParents.length && listSubagentLinks) {
       const requested = new Set(ids);
       let childIds: string[] = [];
       try {
-        childIds = (await listSubagentLinks(settledParents)).map((child) => child.sessionId);
+        childIds = (await listSubagentLinks(settledParents))
+          .filter((child) => settledAtMs(child.parentSessionId) != null)
+          .map((child) => child.sessionId);
       } catch {
         childIds = [];
       }

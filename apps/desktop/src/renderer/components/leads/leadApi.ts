@@ -23,7 +23,6 @@ import {
   canonicalInputFromSummary,
   sessionCanonicalUiState,
   sessionNeedsYou,
-  sessionStatusBucket,
 } from "../../lib/terminalAttention";
 import { useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
 import {
@@ -548,7 +547,8 @@ export function summarizeLeadCrew(
       continue;
     }
     if (childPhase === "failed") anyFailed = true;
-    if (sessionStatusBucket(input) === "running" && liveness !== "pr_watch" && liveness !== "monitoring") {
+    // `stale` is none: its turn or its background job has said nothing for hours.
+    if ((childPhase === "running" || childPhase === "starting") && liveness !== "pr_watch" && liveness !== "monitoring") {
       activeThreads.push(child);
     } else if (subagentKeepsParentBusy(child, nowMs)) {
       restingThreads.push(child);

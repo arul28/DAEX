@@ -97873,9 +97873,14 @@ export function createAgentChatService(args: {
     return children;
   };
 
-  /** What a Lead waits for through children here that only wait themselves (a timer, a pull request), in words. */
+  /**
+   * What a Lead waits for through children here that only wait themselves (a
+   * timer, a pull request), in words. Read at each save of the Lead: from the
+   * lineage index, so only its own children are read, in whatever lane they are.
+   */
   const leadCrewWaitsFor = async (leadSessionId: string): Promise<string | null> => {
-    const children = await Promise.all((await listSubagentLinks([leadSessionId])).map(({ sessionId }) => getSessionSummary(sessionId)));
+    const childIds = (sessionService.listIndexedSubagentIds?.(leadSessionId) ?? []).filter((id) => !getSessionLead(id));
+    const children = await Promise.all(childIds.map((id) => getSessionSummary(id)));
     return crewWaitsForLine(children.flatMap((child) => (
       child && !child.archivedAt && leadWaitsForLine(child) ? [child] : []
     )));

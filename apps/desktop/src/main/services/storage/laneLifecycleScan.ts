@@ -138,9 +138,9 @@ export function createLaneLifecycleScan(options: {
     [laneId],
   ));
 
-  /** A Lead that a person has not archived or deleted: it stays, and its lane with it, however long it rests. */
+  /** A Lead that a person has not ended, archived or deleted: it stays, and its lane with it, however long it rests. */
   const hasOpenLead = (laneId: string): boolean => Boolean(options.db.get<{ found: number }>(
-    `select 1 as found from terminal_sessions where lane_id = ? and archived_at is null and ${isLeadSql("terminal_sessions")} limit 1`,
+    `select 1 as found from terminal_sessions where lane_id = ? and archived_at is null and status != 'disposed' and ${isLeadSql("terminal_sessions")} limit 1`,
     [laneId],
   ));
 
@@ -323,7 +323,7 @@ export function createLaneLifecycleScan(options: {
         recentlyUsedCount,
         lanes: outcomes,
       });
-      /** Something runs in the lane, or ADE can't tell yet; the reason to keep it, or null. */
+      /** Something runs in the lane, a Lead is open in it, or ADE can't tell yet; the reason to keep it, or null. */
       const busyReason = (laneId: string): string | null => {
         if (options.hasActiveLaneWorktreeLock(laneId)) return "Kept: another operation is using it.";
         // In memory and in the database: right after ADE starts, chats are
@@ -334,12 +334,13 @@ export function createLaneLifecycleScan(options: {
         if (live.activeChatCount + live.activePtyCount + live.activeWatcherCount > 0 || hasPersistedRunningSession(laneId)) {
           return "Kept: a chat or terminal is running in it.";
         }
+        if (hasOpenLead(laneId)) return LEAD_IS_OPEN;
         return null;
       };
       /**
        * The gate every automatic action passes before it touches a lane; the
        * reason to keep it, or null. Without `facts`, the cheap part (no git):
-       * protected, or something runs in it. With them: its folder is not a
+       * protected, or something runs or a Lead is open in it. With them: its folder is not a
        * working checkout (`folderMustBeCheckout`), or has uncommitted files.
        */
       const laneSafeToTouch = (
@@ -356,7 +357,10 @@ export function createLaneLifecycleScan(options: {
         return null;
       };
       /** Checked again right before acting: a chat may have started meanwhile. */
-      const startedMeanwhile = (laneId: string): string | null => (busyReason(laneId) ? STARTED_DURING_CHECK : null);
+      const startedMeanwhile = (laneId: string): string | null => {
+        const why = busyReason(laneId);
+        return why && why !== LEAD_IS_OPEN ? STARTED_DURING_CHECK : why;
+      };
       try {
         const rows = options.listLanes();
         const rowById = new Map(rows.map((row) => [row.id, row] as const));
@@ -381,10 +385,6 @@ export function createLaneLifecycleScan(options: {
               keep(blocked);
               continue;
             }
-            if (hasOpenLead(lane.id)) {
-              keep(LEAD_IS_OPEN);
-              continue;
-            }
             const rawFacts = await laneService.getAutoArchiveFacts(lane.id);
             const facts: LaneAutoArchiveFacts = {
               ...rawFacts,
@@ -406,7 +406,7 @@ export function createLaneLifecycleScan(options: {
               continue;
             }
             const because = `${doneBy.prMerged ? "PR merged, " : ""}idle ${formatAge(Date.now() - activityMs)}`;
-            const started = startedMeanwhile(lane.id) ?? (hasOpenLead(lane.id) ? LEAD_IS_OPEN : null);
+            const started = startedMeanwhile(lane.id);
             if (started) {
               keep(started);
               continue;

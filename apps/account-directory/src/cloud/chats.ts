@@ -685,15 +685,22 @@ export async function openSummary(keys: UserKeys, row: CopyRow): Promise<Record<
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
 
-/** The Leads among these chats, as the newest saved copy of each says (a chat that moved has several); null when that can't be read now. */
-export async function savedLeadIds(env: CloudEnv, userId: string, chatIds: readonly string[], now: number): Promise<Set<string> | null> {
-  const rows = (await env.DB.prepare("select * from cloud_chat_copies where user_id = ? and chat_id in (select value from json_each(?)) order by updated_at")
-    .bind(userId, JSON.stringify(chatIds)).all<CopyRow>()).results ?? [];
-  const newest = new Map(rows.map((row) => [row.chat_id, row] as const));
-  if (![...newest.values()].some((row) => row.summary_sealed)) return new Set();
+/**
+ * The Leads among these chats, as the copy says that the computer `machineKey` saved. A chat that moved has several, and an
+ * edit of an old one makes it the newest: only without a copy of that computer does the one with the last work speak.
+ * Null when that can't be read now.
+ */
+export async function savedLeadIds(env: CloudEnv, userId: string, chatIds: readonly string[], machineKey: string, now: number): Promise<Set<string> | null> {
+  const rows = (await env.DB.prepare(`
+    select * from cloud_chat_copies where user_id = ? and chat_id in (select value from json_each(?))
+    order by lower(machine_key) = lower(?), coalesce(last_activity_at, 0), updated_at
+  `).bind(userId, JSON.stringify(chatIds), machineKey).all<CopyRow>()).results ?? [];
+  // The last row of a chat wins.
+  const copies = new Map(rows.map((row) => [row.chat_id, row] as const));
+  if (![...copies.values()].some((row) => row.summary_sealed)) return new Set();
   const keys = await userKeys(env, userId, now);
   if (!keys) return null;
-  const leads = await Promise.all([...newest.values()].map(async (row) => (cloudSessionLeadOf((await openSummary(keys, row))?.lead) ? [row.chat_id] : [])));
+  const leads = await Promise.all([...copies.values()].map(async (row) => (cloudSessionLeadOf((await openSummary(keys, row))?.lead) ? [row.chat_id] : [])));
   return new Set(leads.flat());
 }
 
@@ -1396,7 +1403,7 @@ async function handleSettleChats(
   }
   if (settled) {
     // The others of the request still settle; a Lead is left out of the answer.
-    const leads = await savedLeadIds(env, userId, chatIds, now);
+    const leads = await savedLeadIds(env, userId, chatIds, machineKey, now);
     if (!leads) return unavailable();
     chatIds = chatIds.filter((id) => !leads.has(id));
     if (chatIds.length === 0) return leadStaysOpen();

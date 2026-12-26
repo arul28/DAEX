@@ -538,7 +538,19 @@ describe("settle race matrix", () => {
     subagentsOf.set("session-1", ["crew"]);
     expect((await service.settleSessionsReportingAborts(["session-1"])).settled).toEqual([]);
     expect(service.get("crew")?.settledAt).toBeNull();
-    service.deleteSession("crew");
+    // Nor one settled in this very call, made a Lead while the check of the next one still waits.
+    create("early");
+    create("late");
+    subagentsOf.set("early", ["crew"]);
+    setDuringCheck(async (id) => {
+      if (id !== "late") return;
+      await vi.waitFor(() => expect(service.get("early")?.settledAt).toBeTruthy());
+      service.setLead("early", lead);
+    });
+    expect((await service.settleSessionsReportingAborts(["early", "late"])).settled).toEqual(["early", "late"]);
+    expect(service.get("crew")?.settledAt).toBeNull();
+    for (const id of ["early", "late", "crew"]) service.deleteSession(id);
+    setDuringCheck(() => {});
     // The Work list keeps it, also as a subagent its parent would fold away, and past a full settled page.
     create("parent");
     service.upsertSpawnLineage([
