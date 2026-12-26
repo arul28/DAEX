@@ -2667,16 +2667,19 @@ A chat can keep its agent where it runs while offloading heavy tools (`app-contr
   - **Only this time** saves nothing on the account and covers the one start on
     the card, for an hour. The other starts ask again.
   - **"Only this time" is one claim.** The answer is a record of what the person
-    saw: the account, the start (task, repository, the computer it wakes, size,
-    its price and how the size may move), the picked size and its price, the
-    account's last no, and the end time. It is kept in the computer's credential
+    saw: the account, the start (its kind, its prompt or command, the reason, the
+    task, repository, the computer it wakes, size, its price and how the size may
+    move), the picked size and its price, the account's last no, and the end time.
+    Another prompt or reason is another start, and asks for itself. It is kept in the computer's credential
     store, so a restart keeps it. A start finds, checks and removes it in one
     locked step (`claim`), so of all processes one starts. With no claim DAEX
-    asks again.
+    asks again. A card can wait for hours, so a "once" answer reads the price one
+    more time: when it changed, nothing starts, and the agent's next run asks
+    with the new price.
   - A yes for every agent covers every size. Its record only remembers the size
-    the person picked, and the message to the agent names that size and its
-    option (`--size` or `--shape`). When the record is lost, the start uses the
-    size the agent asked for.
+    the person picked. The message to the agent names that size and says to leave
+    the command as it was: DAEX starts the picked size. When the record is lost,
+    the start uses the size the agent asked for.
   - **Only the account's own answer starts anything.** A yes that only this
     computer's copy holds, or that an older server has not confirmed, asks. A
     no in that copy still stops. With no read of the plan and prices, nothing is
@@ -2701,13 +2704,15 @@ A chat can keep its agent where it runs while offloading heavy tools (`app-contr
     server. After a no an agent is
     refused with no card, until the person asks for the cloud in that chat (then
     the question may show again; their words grant nothing).
-  - The answer also covers the wake of a Linux computer, with or without a lane.
+  - The answer also covers the wake of a Linux computer, with or without a lane,
+    and an update of one that is asleep, because the update wakes it.
   - Closing the card saves nothing and holds the question for that root for ten
     minutes, or until the person writes there.
   - Settings › DAEX Cloud › Can agents use DAEX Cloud? changes the answer. A
     save names the list it was made from, so an older window can't undo a newer
-    no. A server that doesn't keep the field answers without it, and the card
-    then reads the answer through a computer.
+    no. A server that doesn't keep the field answers without it. The card then
+    reads the answer through a computer, and that computer's copy counts as
+    unconfirmed: a yes in it starts nothing, a no in it still stops.
   - Not covered: Macs, the iPhone, limit cards, terminal and DAEX MCP callers
     and automations. A saved no refuses a DAEX MCP start or wake, and with no
     confirmed read of the answer DAEX MCP is told to try again.
