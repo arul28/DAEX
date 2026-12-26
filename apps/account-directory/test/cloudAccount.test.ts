@@ -2969,7 +2969,7 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     expect((await harness.send(OWNER, "POST", "/cloud/billing/free-unlock", {})).status).toBe(409);
   });
 
-  it.each(["open", "closed"])("connecting a young GitHub keeps admitted credits with the gate %s, but a used GitHub still loses them", async (gate) => {
+  it.each(["open", "closed"])("connecting a young GitHub keeps admitted credits with the gate %s; a used GitHub loses them until an unused one replaces it", async (gate) => {
     withGithub();
     seedAccount(harness, OWNER);
     openFreeGate();
@@ -2979,6 +2979,10 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     expect([(await stateOf()).freePlan?.github?.state, included(), githubClaims()]).toEqual(["ok", 100_000, []]);
     harness.insert("cloud_free_github_claims", { github_user_id: 77, user_id: OTHER, claimed_at: clock });
     expect([(await stateOf()).freePlan?.github?.state, included()]).toEqual(["used", 0]);
+    harness.exec("delete from github_app_grants where user_id = ?", OWNER);
+    expect([(await stateOf()).freePlan?.github?.state, included()]).toEqual(["used", 0]);
+    await connectGithub(OWNER, 88, 10);
+    expect([(await stateOf()).freePlan?.github?.state, included()]).toEqual(gate === "open" ? ["ok", 50_000] : ["too_new", 0]);
   });
 
   // `lock`: ADE Free Models follow the same rule (`freeModelsLockOf`): its reason, or null when unlocked.

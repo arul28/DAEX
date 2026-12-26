@@ -538,7 +538,8 @@ export async function canUnlockFreeWithCard(env: CloudEnv, account: AccountRow):
 
 async function withoutGithub(env: CloudEnv, account: AccountRow, ctx: Ctx, hold: "no_github" | "github_too_new" = "no_github"): Promise<boolean> {
   if (account.free_github_exempt === 1) return applyHold(env, account, null, ctx);
-  if (account.free_github_hold === "github_used") return false;
+  // Disconnecting a used GitHub account clears nothing; an unused young one in its place follows the rules below.
+  if (hold === "no_github" && account.free_github_hold === "github_used") return false;
   if (account.free_refused_at == null && (await readCloudSettings(env)).free_github_gate === "open"
       && !await isCloudBlocked(env, account.user_id)) {
     settledCardOffer.set(account, verifiedByClaimOnly(account));
