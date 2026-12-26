@@ -5864,6 +5864,7 @@ function DoneTurnDivider({
                 onOpen={(item) => openChatInfoFromActivity(sessionId, item.event.sourceTaskId ?? item.event.id)}
               />
             ) : null}
+            {scheduledWork?.length && wakeChain ? <span className="text-fg/25" aria-hidden>·</span> : null}
             {wakeChain ? (
               <WakeChainChip
                 chainId={wakeChain.chainId}
