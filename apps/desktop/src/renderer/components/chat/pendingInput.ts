@@ -4,7 +4,9 @@ import type {
   PendingInputOption,
   PendingInputRequest,
 } from "../../../shared/types";
+import { isPersonAuthoredUserMessage } from "../../../shared/chatMessageAuthorship";
 import { isAskQuestionRequest } from "../../../shared/pendingInputAnswers";
+import { closedAsTimedOut, readPendingInputTimeLimit } from "../../../shared/pendingInputTimeLimit";
 import { readRecord } from "./chatTranscriptRows";
 import { readPendingInputOption, readPendingInputRequest } from "../../../shared/pendingInputRequest";
 import {
@@ -23,6 +25,12 @@ export type DerivedPendingInput = {
    * {@link resolvePendingInputs} — never by a renderer directly.
    */
   sweptWithoutReceipt?: true;
+  /**
+   * Closed: its agent stopped waiting. Kept so the composer can say so until
+   * the person sends a message or the turn ends. Never answerable, so
+   * {@link resolvePendingInputs} leaves it out (`timedOutCard.ts` reads it).
+   */
+  timedOut?: true;
 };
 
 export function getPendingInputQuestionCount(request: PendingInputRequest | null | undefined): number {
@@ -138,7 +146,7 @@ export function resolvePendingInputs(
   // `|| null` collapses both "no id" and "blank id" into one sentinel that no
   // real itemId can equal, so the claim check needs no separate empty branch.
   const liveItemId = summary?.pendingInputItemId?.trim() || null;
-  return derived.filter((entry) => !entry.sweptWithoutReceipt || entry.itemId === liveItemId);
+  return derived.filter((entry) => !entry.timedOut && (!entry.sweptWithoutReceipt || entry.itemId === liveItemId));
 }
 
 export function derivePendingInputRequests(events: AgentChatEventEnvelope[]): DerivedPendingInput[] {
@@ -147,14 +155,26 @@ export function derivePendingInputRequests(events: AgentChatEventEnvelope[]): De
   // are handed to React state and must never be mutated in place.
   const sweep = (itemId: string): void => {
     const entry = pending.get(itemId);
-    if (!entry || entry.sweptWithoutReceipt) return;
+    if (!entry || entry.sweptWithoutReceipt || entry.timedOut) return;
     pending.set(itemId, { ...entry, sweptWithoutReceipt: true });
+  };
+  /** Timed-out cards are over with the turn, with the person's next message, and with their subagent's next question. */
+  const dropTimedOut = (subagentKey?: string): void => {
+    for (const [itemId, entry] of pending) {
+      if (entry.timedOut && (!subagentKey || entry.request.subagent?.key === subagentKey)) pending.delete(itemId);
+    }
   };
 
   for (const envelope of events) {
     const event = envelope.event;
 
+    if (event.type === "user_message") {
+      if (isPersonAuthoredUserMessage(event.metadata)) dropTimedOut();
+      continue;
+    }
+
     if (event.type === "status" && event.turnStatus === "started" && event.silentTurn !== true) {
+      dropTimedOut();
       // A later non-silent turn moving on from an older turn's receiptless
       // blocking card is evidence that card is over (older builds dropped a
       // restart-preserved wait without writing `pending_input_resolved`).
@@ -173,6 +193,7 @@ export function derivePendingInputRequests(events: AgentChatEventEnvelope[]): De
     }
 
     if (event.type === "done") {
+      dropTimedOut();
       if (event.status !== "completed") {
         for (const [itemId, entry] of pending) {
           if (pendingInputRequestOutlivesStoppedTurn(entry.request)) continue;
@@ -196,6 +217,7 @@ export function derivePendingInputRequests(events: AgentChatEventEnvelope[]): De
       const detail = readRecord(event.detail);
       const request = readPendingInputRequest(detail?.request) ?? buildLegacyPendingInputFromApprovalEvent(envelope);
       if (!request) continue;
+      if (request.subagent) dropTimedOut(request.subagent.key);
       pending.set(event.itemId, {
         sessionId: envelope.sessionId,
         itemId: event.itemId,
@@ -217,7 +239,13 @@ export function derivePendingInputRequests(events: AgentChatEventEnvelope[]): De
 
     // A hard delete, not a sweep: this is an explicit receipt.
     if (event.type === "pending_input_resolved") {
-      pending.delete(event.itemId);
+      const entry = pending.get(event.itemId);
+      if (entry && closedAsTimedOut(event.answers) && readPendingInputTimeLimit(entry.request)) {
+        pending.set(event.itemId, { sessionId: entry.sessionId, itemId: entry.itemId, request: entry.request, timedOut: true });
+      } else if (!entry?.timedOut) {
+        // A timed-out card's first receipt stands, as in the transcript.
+        pending.delete(event.itemId);
+      }
       continue;
     }
 

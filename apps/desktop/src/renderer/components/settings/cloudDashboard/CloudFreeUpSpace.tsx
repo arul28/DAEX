@@ -5,7 +5,7 @@ import { ipcErrorMessage } from "../../../lib/format";
 import { showToast } from "../../app/toast/toastStore";
 import { CloudMark, CloudSizeIcon } from "../../remoteTargets/cloudBrand";
 import { Dialog, confirmDialog } from "../../ui/dialog";
-import { cleanupOrder, lastRunText, type DashLane } from "./cloudDashboardModel";
+import { cleanupOrder, lastRunText, reportedPrOf, type DashLane } from "./cloudDashboardModel";
 import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneLifeAvailable, cloudLaneWorkState, deleteCloudLane, freeCloudLane } from "../../cloudLane/cloudLaneActions";
 import { CLOUD_LANE_JOB_RESULT_MS } from "../../cloudLane/deleteCloudLane";
 import { BORROWED_COMPUTERS_GO, BORROWED_COMPUTER_GOES, borrowedLead } from "../../cloudLane/borrowedLead";
@@ -149,6 +149,8 @@ export function CloudFreeUpSpace({
       <div className="adecd-free">
         {ordered.map((lane) => {
           const choice = choices[lane.key] ?? "keep";
+          const reported = reportedPrOf(lane.work, lane.machine?.lane?.laneId);
+          const prState = reported === undefined ? lane.work?.prState ?? null : reported?.state ?? null;
           const set = (next: Choice) => setChoices((current) => ({ ...current, [lane.key]: next }));
           return (
             <div key={lane.key} className="kit-panel adecd-fl" data-safe={lane.safe ? "1" : "0"}>
@@ -166,7 +168,7 @@ export function CloudFreeUpSpace({
                 <div className="adecd-fl-safe">
                   {lane.work ? (
                     <>
-                      <Mark state={lane.work.prState === "merged"} yes="Pull request merged" no={lane.work.prState ? `Pull request ${lane.work.prState}` : "No pull request"} />
+                      <Mark state={prState === "merged"} yes="Pull request merged" no={prState ? `Pull request ${prState}` : "No pull request"} />
                       <Mark state={!lane.work.unpushed} yes="Nothing unpushed" no="Has unpushed work" />
                     </>
                   ) : (

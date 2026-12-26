@@ -404,6 +404,14 @@ own log. What comes over ACP (verified 1.5.19, Windows):
 - Refusing a subagent's call, with "deny" or a `cancelled` answer, makes agy
   cancel that whole subagent at once (`CancelCascadeInvocation`, 1.5.20). It
   never reports back.
+- The main agent's permission question waits without a limit. A subagent's runs
+  out after 60 seconds (1.6.4): agy sends no cancel, only a `tool_call_update`
+  for that id that goes to `failed`, with "timed out waiting for user response".
+  The subagent goes on, and a later answer is ignored without an error.
+  `antigravityChildQuestions` reads that frame, and the card says "Timed out"
+  ([agent cards](agent-cards.md#a-question-its-agent-stops-waiting-on)).
+- A subagent's card carries its name while the turn is still open: DAEX reads
+  the launch from the parent's log (`backgroundWork.subagentName`).
 - Work after a turn (a daemon command, `IsDaemon`, that wakes agy when it
   finishes) comes over ACP as it happens (1.5.10): the tool's update and agy's
   reply, outside any turn.

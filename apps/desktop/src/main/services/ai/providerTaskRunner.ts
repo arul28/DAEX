@@ -39,6 +39,7 @@ import {
 import { resolveCliProviderForModel } from "../../../shared/modelRegistry";
 import type { Item } from "@muse-code/sdk/dist/src/msp.js";
 import { isMuseKnownNotification, startPinnedMuseHost } from "../chat/museSdkHost";
+import { museAccessServeArgs } from "../chat/museSessionSupport";
 import { addUsage, museCompletionUsage, type MuseTurnUsage } from "../chat/museSdkEventMapper";
 import { acquireCopilotSdkConnection, releaseCopilotSdkConnection } from "../chat/copilotSdkPool";
 import { copilotConfigHome } from "../shared/providerConfigHomes";
@@ -510,8 +511,8 @@ async function runCursorTask(args: ProviderTaskRunnerArgs): Promise<ProviderTask
 
 /**
  * One prompt through a short-lived `muse serve` host: start a session, run a
- * single turn, collect the reply, close. Read-only tasks select Muse's
- * `denyUnmatched` mode, so a title or summary can never touch the workspace.
+ * single turn, collect the reply, close. The host has no file-writing or shell
+ * tools, so a title or summary can never touch the workspace.
  */
 async function runMuseTask(args: ProviderTaskRunnerArgs): Promise<ProviderTaskRunnerResult> {
   const prompt = appendStructuredOutputInstruction(args.prompt, args.jsonSchema);
@@ -522,6 +523,7 @@ async function runMuseTask(args: ProviderTaskRunnerArgs): Promise<ProviderTaskRu
   const host = await startPinnedMuseHost({
     baseEnv: { ...baseEnv, ...mcpOff.env },
     noSessionLog: true,
+    extraServeArgs: museAccessServeArgs("denyUnmatched"),
     cwd: args.cwd,
     clientVersion: "ade",
     userInputDialogs: false,

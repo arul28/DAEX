@@ -564,8 +564,8 @@ With `mcp` on, the worker adds `createMcpExtension()`,
 ### Muse
 
 Muse approval modes map from the ladder (`MUSE_BY_LEVEL`): plan →
-`denyUnmatched` (plus DAEX plan guidance), ask → `promptUnmatched`, auto-edit
-and auto → `onRequest`, full-auto → `allowAll`.
+`denyUnmatched` (plus DAEX plan guidance and no write or shell tools), ask →
+`promptUnmatched`, auto-edit and auto → `onRequest`, full-auto → `allowAll`.
 
 Plan mode for Droid and Muse is read from the provider's own fields, not from
 the generic `permissionMode` beside them (`droidSessionInPlanMode`,
@@ -606,8 +606,41 @@ create.
   `git checkout`/`git switch`, `git push --mirror`/`--prune`, and commands that
   print a credential. The reviewer allows, refuses or asks. No Muse setting
   turns these checks off one by one. Full access never asks. Muse's "Always
-  allow in this workspace: git checkout ..." choice, DAEX's "Allow bash for
-  this chat" button, saves a rule that covers the forced form too.
+  allow in this workspace: git checkout ..." choice saves a rule that covers
+  the forced form too.
+- For a shell command that choice is the only lasting one, so the card's second
+  button sends it and says "Always allow git checkout in this project"
+  (`savesProjectRule` in `buildMuseApprovalCard`, read by
+  `sessionAllowButtonLabel`; "Always allow this in this project" when Muse's
+  preview names no command). MCP tools and network hosts also offer a choice for
+  the session: the button sends that one and keeps "for this chat". A command
+  Muse will not remember (a loop, `python3 -c`) gets no second button.
+
+#### Muse in Plan and Read-only (1.5.5)
+
+- `denyUnmatched` holds back only shell commands. `write_file`, `edit_file`, a
+  project memory note and a workflow helper's writes run in every approval mode
+  with no question, and a saved "always allow" rule lets a shell write through.
+  Muse has no way to ask for its file tools, so DAEX takes the tools away: the
+  chat host starts with `--disable-write --disable-shell`
+  (`museAccessServeArgs`). Reading and searching files need no question.
+- Muse cannot tell an always-allowed read (`git status`) from an always-allowed
+  write, so neither runs. An always-allowed MCP tool still runs.
+- The flags are part of the host's reuse key. Leaving Plan starts a new host at
+  the next turn, which resumes the same session and can write again. A mode
+  change during a turn sends the approval mode at once; the flags wait for the
+  next turn, so the running turn keeps its file tools and the chat says so.
+  Queued messages move to the new host. A turn Muse started by itself (a goal, a
+  finished subagent) is stopped and its host replaced at once
+  (`endMuseOwnTurnWithTools`).
+- Each turn tells the agent that the tools are off (`museReadOnlyDirective`).
+- `--disable-shell` also refuses the person's own `!command`, so that command
+  gets a host with only `--disable-write`; the next message takes the shell
+  away again, and ends a `!command` that still runs.
+- A Muse terminal starts with `--permission-profile :read-only` instead: file
+  tools are refused and a shell command asks. A project memory note still runs
+  there. It keeps the profile because the mode can be changed inside Muse, and
+  the flags cannot.
 
 #### Muse rewind (1.4.25, 1.4.28 and 1.5.5)
 
