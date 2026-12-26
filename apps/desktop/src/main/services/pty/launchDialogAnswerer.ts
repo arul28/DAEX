@@ -34,8 +34,8 @@ import type { TerminalResumeProvider } from "../../../shared/types";
  *   (`selected: !declineSelected`), Enter.
  * - Pi 1.7.0: "Trust project folder?" lists "Trust" first, selected, Enter.
  * - Muse 1.4.7: "Trust and continue" is 1 ("Use Up/Down or 1/2, then Enter").
- * - Kimi 2.10.0 and 2.11.0: "Trust this project?" (captured) lists "Trust and
- *   continue" first, selected, Enter.
+ * - Kimi 2.10.0 and 2.11.0: "Trust this project?" (captured), 2.8.1: "Trust
+ *   this folder?". Both list "Trust and continue" first, selected, Enter.
  * - Qwen 0.28.7: "Trust folder (<name>)" is the first option, Enter.
  * - Grok 1.0.92: "Enter or y to trust", `y`.
  * - Copilot 1.0.117: "Yes" is the first item ("Pressing Enter … on the folder
@@ -68,7 +68,7 @@ export const LAUNCH_DIALOG_ANSWERS: Partial<Record<TerminalResumeProvider, Launc
   droid: { when: ["trust this folder?", "exit without trusting"], keys: () => [ENTER_KEY] },
   pi: { when: ["trust project folder?"], keys: () => [ENTER_KEY] },
   muse: { when: ["do you trust this workspace?", "trust and continue"], keys: () => ["1", ENTER_KEY] },
-  kimi: { when: ["trust this project?", "trust and continue"], keys: () => [ENTER_KEY] },
+  kimi: { when: ["trust this ", "trust and continue"], keys: () => [ENTER_KEY] },
   qwen: { when: ["do you trust this folder?", "trust folder"], keys: () => [ENTER_KEY] },
   grok: { when: ["do you trust the contents of this directory?"], keys: () => ["y"] },
   copilot: { when: ["confirm folder trust"], keys: () => [ENTER_KEY] },

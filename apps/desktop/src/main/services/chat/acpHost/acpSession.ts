@@ -1451,7 +1451,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
         leased.release();
         return;
       }
-      // No `session/close` was advertised by this agent. A shared process must
+      // DAEX sends this agent no `session/close`. A shared process must
       // stay alive for its other sessions; only a private process is safe to
       // evict here, after the agent's own close when it has one.
       const isPrivateProcess = dialect.oneProcessPerSession || args.privateProcess === true;

@@ -152,8 +152,12 @@ export function isAcpAuthError(input: unknown): boolean {
   );
 }
 
-function loginBlocker(provider: AcpChatProvider): string {
+function loginBlocker(provider: AcpChatProvider, methodRefused = false): string {
   const dialect = acpDialectFor(provider);
+  // The usual command and keys are for the method its own settings refuse.
+  if (methodRefused) {
+    return `${dialect.displayName} is not signed in, and its settings allow only another sign-in method. Run \`${dialect.binaryNames[0]}\` in a terminal to sign in that way, then refresh AI settings.`;
+  }
   const keys = dialect.authProbe.apiKeyEnvVars;
   const keyHint = keys.length ? ` or set ${keys.join(" / ")}` : "";
   if (!dialect.authProbe.loginCommand) {
@@ -387,8 +391,9 @@ export async function probeAcpProviderAuth(
       // An agent that lists its methods without this one refuses it: Qwen
       // 0.30.1+ under a `security.auth.enforcedType` policy sends an empty list
       // and answers -32602 "Authentication is restricted by policy."
-      if (chosen?.type === "terminal" || (response.authMethods && !chosen)) {
-        return { state: "auth-failed", message: loginBlocker(provider) };
+      const methodRefused = Boolean(response.authMethods) && !chosen;
+      if (chosen?.type === "terminal" || methodRefused) {
+        return { state: "auth-failed", message: loginBlocker(provider, methodRefused) };
       }
 
       const authWaitMs = within(PROBE_TIMEOUT_MS);

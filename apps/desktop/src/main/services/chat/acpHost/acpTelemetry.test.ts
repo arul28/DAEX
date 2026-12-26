@@ -531,17 +531,15 @@ describe("kimi telemetry", () => {
   });
 
   // The rejections Kimi 2.10.0 sent on 2026-12-26 with a stub model server. Read
-  // as plain errors, a rate limit loses its card and the automatic resume.
+  // as plain errors, a rate limit loses its card.
   const rateLimited = { code: -32603, message: "Rate limit reached for requests", data: { code: "provider.rate_limit" } };
   const staleSession = { code: -32600, message: "Invalid request: Session was updated by another client.", data: { code: "session.stale" } };
-  const withoutHook: AcpDialect = { ...kimiDialect, promptErrorFailure: undefined };
   it.each([
-    { name: "reads a rejected turn as a usage limit", dialect: kimiDialect, error: rateLimited, stopped: false, kind: "usage_limit" },
-    { name: "leaves a rejected turn the person stopped an error", dialect: kimiDialect, error: rateLimited, stopped: true, kind: null },
-    { name: "leaves a prompt Kimi did not start an error", dialect: kimiDialect, error: staleSession, stopped: false, kind: null },
-    { name: "leaves the same rejection an error without the hook", dialect: withoutHook, error: rateLimited, stopped: false, kind: null },
-  ])("$name", async ({ dialect, error, stopped, kind }) => {
-    const harness = openHarness({ dialect, sessionId: "01KIMI", configHome: tempDir("kimi-failed") });
+    { name: "reads a rejected turn as a usage limit", error: rateLimited, stopped: false, kind: "usage_limit" },
+    { name: "leaves a rejected turn the person stopped an error", error: rateLimited, stopped: true, kind: null },
+    { name: "leaves a prompt Kimi did not start an error", error: staleSession, stopped: false, kind: null },
+  ])("$name", async ({ error, stopped, kind }) => {
+    const harness = openHarness({ dialect: kimiDialect, sessionId: "01KIMI", configHome: tempDir("kimi-failed") });
     harness.agent.on(ACP_METHOD.sessionPrompt, () => ({ error }));
     const session = await withDeadline("open", harness.open());
     const turn = withDeadline("turn", session.prompt({ turnId: "t1", blocks: [textPromptBlock("go")], isInterrupted: () => stopped }));

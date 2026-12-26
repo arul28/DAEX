@@ -48,12 +48,17 @@ export function neutralRecord(
   return { type: role, timestamp: timestamp ?? null, message: { role, content: text } };
 }
 
-const PRODUCT_HEADING_PROMPT = new RegExp(String.raw`^\s*(?:<user_query>\s*)?## ${PRODUCT_NAME_PATTERN}\b`, "u");
+const PRODUCT_HEADING_PROMPT = new RegExp(
+  String.raw`(?:^\s*(?:<user_query>\s*)?|\n\n---\n\n)## ${PRODUCT_NAME_PATTERN}\b`,
+  "u",
+);
 
 /**
- * DAEX's own ACP chats open with the guidance block, headed "## DAEX" (or
- * "## ADE" before the rename). Some providers wrap the
- * prompt in `<user_query>` first, so the check looks inside that wrapper too.
+ * The first prompt of DAEX's own ACP chats carries the guidance block, headed
+ * "## DAEX" (or "## ADE" before the rename): after the person's text and a
+ * `---` rule, or first in older chats. Some providers wrap the prompt in
+ * `<user_query>`, so the check looks inside that wrapper too. A DAEX terminal's
+ * block has another heading ("DAEX session guidance"), so it does not match.
  */
 export function startsWithAdeGuidance(text: string | null | undefined): boolean {
   if (!text) return false;

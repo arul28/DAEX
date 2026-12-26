@@ -426,7 +426,7 @@ connected computer, the Import button is off and says so.
 
 ### Pi
 
-- Discovery drops sessions owned by a DAEX chat (`.ade-owner` owner `sdk`) or opening with the `## DAEX` (older: `## ADE`) guidance block. The tracked-terminal lookup uses `defaultHomeOnly`.
+- Discovery drops sessions owned by a DAEX chat (`.ade-owner` owner `sdk`) or whose first prompt carries the `## DAEX` (older: `## ADE`) guidance block: at its start, or after the person's text and a `---` rule. The tracked-terminal lookup uses `defaultHomeOnly`.
 
 ### Muse
 

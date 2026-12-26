@@ -226,7 +226,7 @@ describe("dialect capability declarations", () => {
     expect(dialect.includeSlashCommand(command("logout"))).toBe(false);
   });
 
-  it("qwen owns one process per session because 0.24.0 has no session/close", () => {
+  it("qwen owns one process per session", () => {
     expect(qwenDialect.closeStyle).toBe("kill_process");
     expect(qwenDialect.oneProcessPerSession).toBe(true);
     expect(qwenDialect.authProbe.methodId).toBe("openai");

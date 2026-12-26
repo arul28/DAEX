@@ -4052,7 +4052,7 @@ describe("ptyService", () => {
     });
 
     // A typed first message and the person's own keys, in launch order. A key
-    // that answers a launch dialog (Kimi 2.8.1's folder trust) leaves the
+    // that answers a launch dialog (Kimi's folder trust) leaves the
     // message pending until the prompt shows; a message the person submits at
     // the prompt cancels it for good, even while the CLI then works on theirs
     // (Codex before its first OSC 7501 report).

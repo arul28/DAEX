@@ -49832,12 +49832,22 @@ export function createAgentChatService(args: {
     const providerLabel = providerDisplayLabel(managed.session.provider, String(managed.session.provider));
     const usageLimit = failure.kind === "usage_limit";
     runtime.usageLimitResetAt = usageLimit ? failure.resetAt : null;
-    const presented = presentChatFailure({
-      kind: usageLimit ? "rate_limit" : "unknown",
-      message: failure.message,
-      errorCode: failure.code,
-      provider: providerLabel,
-    });
+    // This error brings its own card, which skips the shared plan and model
+    // cards, so those refusals are read here.
+    const refusal = usageLimit ? null : classifyProviderAccountRefusal(failure.message, failure.code);
+    const presented = refusal === "plan" || refusal === "model"
+      ? presentProviderAccountRefusal({
+        refusal,
+        provider: providerLabel,
+        message: failure.message,
+        detail: failure.code,
+      })
+      : presentChatFailure({
+        kind: usageLimit ? "rate_limit" : "unknown",
+        message: failure.message,
+        errorCode: failure.code,
+        provider: providerLabel,
+      });
     emitChatEvent(managed, {
       type: "error",
       message: presented.body,

@@ -105,8 +105,8 @@ Pins: `apps/ade-cli/scripts/pins/<tool>.json`.
 |---|---|---|---|---|
 | grok | 1.0.116 | 1.0.92 | 1.0.116 (Linux x64, signed in): handshake identical to 1.0.92 apart from the version, the per-run ids and the default model, `session/new`, an Ask turn that asked before `rm`, a model picked for a terminal or a chat leaving the saved default alone. 1.0.92 (2026-11-28): handshake, live turns (image, write, delete), permissions (write and execute), Claude-settings kill switch, close | 2026-12-26 |
 | qwen | 0.32.0 | 0.29.10 | 0.32.0 (linux-x64, no login): handshake as 0.29.10 plus session close, delete and fork and `_meta.automaticMemory` (fixture re-captured), the same unauthenticated `session/new` error, no npm registry request with DAEX's system-defaults file (a run without it made one), the `tools.executionSandbox` and `security.auth.enforcedType` refusals (the off-Linux one with a faked platform). With a stub model server: `session/new` with a stdio MCP server, mode change, turns with a shell command, resume and load of a 0.29.10 session, and a terminal launch; no turn on a real model. 0.28.7 (2026-11-28): config options, resume/load of a 0.25.0 session, cancel, close, fork, stdio MCP injection; no live turn | 2026-12-26 |
-| kimi | 2.8.1 | 2.3.1 | Handshake, config options, fork/close/resume/load across 2.3.1↔2.8.1 homes, stdio MCP injection (API-key provider on a dead loopback endpoint); no login, no live turn | 2026-11-28 |
-| devin | 3000.15.14 | 3000.11.3 | Handshake, methods without a prompt, set mode, unauthenticated prompt (auth error), signed-in session new/close/delete, each of the five chat modes set and read back, one Ask turn refusing an edit, terminal modes (`--permission-mode` footers, Normal asking before a write, `/ask`, `/plan`); no other signed-in chat turn | 2026-11-28 |
+| kimi | 2.10.0 | 2.8.1 | 2.10.0 (Linux x64, no login, stub model server): failed, cancelled, bad-key and normal turns, `--prompt=<text>`, the trust dialog; fixture captured from it. 2.8.1 (2026-11-28): handshake, config options, fork/close/resume/load across 2.3.1↔2.8.1 homes, stdio MCP injection (API-key provider on a dead loopback endpoint); no login, no live turn | 2026-12-26 |
+| devin | 3000.17.16 | 3000.15.14 | 3000.17.16 (Linux x64): `--version` and both help pages only. 3000.15.14 (2026-11-28): handshake, methods without a prompt, set mode, unauthenticated prompt (auth error), signed-in session new/close/delete, each of the five chat modes set and read back, one Ask turn refusing an edit, terminal modes (`--permission-mode` footers, Normal asking before a write, `/ask`, `/plan`); no other signed-in chat turn | 2026-12-26 |
 | antigravity | 1.6.4 | 1.5.32 | 1.6.4 (Linux x64, signed in): handshake identical to 1.5.32 apart from the version (fixture updated), `session/new`, the model list, an Ask turn that asked before a command, the update switch, the terminal's mode line without Auto; no terminal turn. 1.5.32 (2026-12-16): signed-in edit, command, subagent, steer and `/usage`, resume/load of an empty session, the terminal's trust dialog. 1.5.19: handshake, signed-in turns (edit and command permissions, a subagent, a background and a daemon command, a large read, a stdio MCP tool, cancel, an API error), usage, terminal modes ([antigravity-provider.md](antigravity-provider.md)) | 2026-12-26 |
 
 ## Architecture
@@ -246,7 +246,7 @@ quirks, cancel/close/usage behavior and the slash-command allowlist.
   `end_turn` (`watchKimiTurnOutcome`).
 - Caps (the same on 0.39.1, 2.1.1, 2.3.1 and 2.8.1): loadSession, list, resume,
   `session/close`, delete, fork, additionalDirectories; images, no audio; MCP
-  http/sse. `fixtures/kimi.initialize.json` is from 2.8.1. With an API-key
+  http/sse. `fixtures/kimi.initialize.json` is from 2.10.0. With an API-key
   provider in a scratch home, `session/new`, the config options, fork, close,
   resume and load answer the same on 2.3.1 and 2.8.1, and each opens the
   other's sessions.
@@ -649,8 +649,8 @@ the user's install.
   (`QWEN_CODE_SYSTEM_DEFAULTS_PATH`, `qwenSkillDefaults.ts`) with
   `general.enableAutoUpdate: false`; kimi `KIMI_CODE_NO_AUTO_UPDATE=1`; grok
   `GROK_DISABLE_AUTOUPDATER=1` + `--no-auto-update`; devin none; antigravity
-  `AGY_CLI_DISABLE_AUTO_UPDATE=true` (chats and terminals; only `true` works,
-  `1` is ignored; verified on 1.5.6 and 1.5.19).
+  `AGY_CLI_DISABLE_AUTO_UPDATE=true` (chats and terminals; before 1.6.2 any
+  value but `true` is ignored, so DAEX keeps `true` for the previous pin).
 - **Logins** stay in the default homes, shared with the user's CLI. Login
   terminals run the pinned binary (`acpProviderMetadata.ts`).
 - **Bumping:** `npm run tools:pin -- <tool>`, then a live check (handshake,
