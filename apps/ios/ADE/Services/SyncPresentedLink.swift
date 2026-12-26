@@ -108,10 +108,12 @@ extension SyncService {
     fileprivate let id: String?
     fileprivate let rootPath: String?
     fileprivate let computer: String?
+    fileprivate let origin: String?
   }
 
   var openProject: OpenProject {
-    OpenProject(scope: screenScope, id: activeProjectId, rootPath: activeProjectRootPath, computer: openProjectComputer)
+    OpenProject(scope: screenScope, id: activeProjectId, rootPath: activeProjectRootPath, computer: openProjectComputer,
+      origin: cloudProjectOrigin)
   }
 
   /// Also when it only got its computer's own id since.
@@ -124,5 +126,12 @@ extension SyncService {
       previousHost: project.computer,
       nextHost: openProjectComputer
     )
+  }
+
+  /// `isStillOpen`, or the same project of the account while another computer
+  /// answers for it, or none. What the account keeps for a project, such as its
+  /// Linear and Jira connections, is the same there.
+  func isSameAccountProject(_ project: OpenProject) -> Bool {
+    isStillOpen(project) || (project.origin != nil && project.origin == cloudProjectOrigin)
   }
 }

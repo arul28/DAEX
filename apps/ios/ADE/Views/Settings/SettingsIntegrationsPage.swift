@@ -779,13 +779,13 @@ struct SettingsIntegrationsPage: View {
       }
       if hasProject, linearChecked {
         if canManageLinear {
-          let title = linearStatus?.connected == true ? "Manage Linear" : "Connect Linear"
+          let title = linear == .notConnected ? "Connect Linear" : "Manage Linear"
           ADESettingsPageLink(title: title) {
             SettingsLinearConnectionPage(syncService: syncService)
           } label: { _, _ in
             SettingsIconRow(title: title, symbol: "link", tint: .violet) { ADESettingsChevron() }
           }
-        } else if linearStatus?.connected != true {
+        } else if linear == .notConnected {
           SettingsIconRow("Connect on your computer", hint: "Settings › Integrations › Linear", symbol: "desktopcomputer")
         }
       }

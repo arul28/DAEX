@@ -4,22 +4,29 @@ import SwiftUI
 /// When connected, shows the workspace (logo + name + viewer + auth/expiry
 /// status) with Reconnect and Disconnect. When disconnected, offers the same
 /// inline connect actions as the pane's empty state so the gear is never a
-/// dead end.
+/// dead end. It closes when another project opens.
 struct LinearConnectionScreen: View {
   @ObservedObject var store: LinearPaneStore
+  /// Previews only.
+  var previewStatus: LinearConnectionStatus?
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
   @Environment(\.dismiss) private var dismiss
   @Environment(\.colorScheme) private var scheme
 
   @StateObject private var runner = LinearOAuthRunner()
+  /// The project that the page opened on.
+  @State private var project = SyncMenuSafePublisher.shared.service.openProject
+  @State private var checking = false
+  /// The connect form is in use. A check that fails meanwhile must not take it away.
+  @State private var connecting = false
   @State private var showDisconnectConfirm = false
   @State private var disconnecting = false
   @State private var actionError: String?
   @State private var confirmation: String?
 
   private var status: LinearConnectionStatus? {
-    syncService.linearConnectionStatus ?? store.quickView?.connection
+    previewStatus ?? syncService.linearConnectionStatus ?? store.quickView?.connection
   }
 
   private var isConnected: Bool { status?.connected == true }
@@ -50,8 +57,10 @@ struct LinearConnectionScreen: View {
   var body: some View {
     ScrollView {
       VStack(spacing: 20) {
-        if isConnected {
+        if isConnected || runner.isRunning {
           connectedCard
+        } else if status?.checkFailed == true, !connecting {
+          checkFailedCard
         } else {
           connectHero
         }
@@ -82,6 +91,7 @@ struct LinearConnectionScreen: View {
     .navigationTitle("Linear")
     .navigationBarTitleDisplayMode(.inline)
     .settingsPageClose()
+    .closes(whenLeaving: project)
     .alert(
       "Disconnect Linear?",
       isPresented: $showDisconnectConfirm
@@ -175,6 +185,29 @@ struct LinearConnectionScreen: View {
     .adeKitCard(padding: 20)
   }
 
+  // MARK: Not known
+
+  /// Nobody answered, so Linear can be connected: no offer to connect it.
+  private var checkFailedCard: some View {
+    ADEEmptyStateView(
+      symbol: "exclamationmark.triangle",
+      title: "Couldn't check Linear",
+      message: status?.message ?? "\(Brand.name) got no answer about this project's Linear connection.",
+      tint: ADEColor.warning
+    ) {
+      Button {
+        Task { await checkAgain() }
+      } label: {
+        HStack(spacing: 8) {
+          if checking { ProgressView().controlSize(.small) }
+          Text(checking ? "Checking\u{2026}" : "Retry")
+        }
+      }
+      .buttonStyle(ADEKitButtonStyle())
+      .disabled(checking)
+    }
+  }
+
   // MARK: Disconnected
 
   private var connectHero: some View {
@@ -209,7 +242,7 @@ struct LinearConnectionScreen: View {
       }
       .multilineTextAlignment(.center)
 
-      LinearConnectActions(store: store) { status in
+      LinearConnectActions(store: store, onUse: { connecting = $0 }) { status in
         ADEHaptics.success()
         withAnimation { confirmation = "Connected to \(status.organizationName ?? orgName)" }
       }
@@ -238,6 +271,7 @@ struct LinearConnectionScreen: View {
   // MARK: Actions
 
   private func reconnect() async {
+    guard syncService.isSameAccountProject(project) else { return }
     actionError = nil
     let outcome = await runner.connect(using: syncService)
     switch outcome {
@@ -253,13 +287,22 @@ struct LinearConnectionScreen: View {
     }
   }
 
+  private func checkAgain() async {
+    checking = true
+    defer { checking = false }
+    await syncService.refreshLinearConnection()
+    if isConnected { await store.restartAfterConnectionChange() }
+  }
+
   private func disconnect() async {
+    guard syncService.isSameAccountProject(project) else { return }
     actionError = nil
     confirmation = nil
     disconnecting = true
     defer { disconnecting = false }
     do {
       let status = try await syncService.clearLinearToken()
+      guard syncService.isSameAccountProject(project) else { return }
       await store.restartAfterConnectionChange()
       guard !status.connected else {
         ADEHaptics.warning()
@@ -291,6 +334,8 @@ func linearConnectIntro(shared: Bool) -> String {
 /// the pane store on success before calling `onConnected`.
 struct LinearConnectActions: View {
   @ObservedObject var store: LinearPaneStore
+  /// A sign-in runs, or the key field is open.
+  var onUse: (Bool) -> Void = { _ in }
   var onConnected: (LinearConnectionStatus) -> Void = { _ in }
 
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
@@ -375,6 +420,7 @@ struct LinearConnectActions: View {
     }
     .frame(maxWidth: 420)
     .frame(maxWidth: .infinity)
+    .onChange(of: busy || showApiKey) { _, inUse in onUse(inUse) }
   }
 
   private var apiKeyForm: some View {

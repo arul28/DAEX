@@ -5634,6 +5634,8 @@ export const CLOUD_INTEGRATION_ERROR_CODES = {
   /** The server is renewing the project's Linear sign-in (`linearRenewal.ts`); try again in a minute. */
   linear_renewing: 409,
   jira_not_connected: 409,
+  /** Jira does not accept the saved API token (401, 403). */
+  jira_refused: 409,
   jira_site_unsupported: 409,
   integration_failed: 502,
 } as const;

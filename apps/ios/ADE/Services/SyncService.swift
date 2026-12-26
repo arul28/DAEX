@@ -16245,6 +16245,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     sessionId: String, code: String, state: String, chatSessionId: String? = nil
   ) async throws -> LinearConnectionStatus {
     let target = linearSignInTarget(chatSessionId: chatSessionId)
+    let project = openProject
     let status = try await sendDecodableCommand(
       action: "cto.completeLinearMobileOAuth",
       args: ["sessionId": sessionId, "code": code, "state": state],
@@ -16258,14 +16259,20 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       Task { await refreshLinearConnection() }
       return status
     }
-    linearConnectionChanged(to: status)
+    linearConnectionChanged(to: status, of: project)
     return status
   }
 
+  /// `project`: the open project when the change was asked for.
   @MainActor
-  private func linearConnectionChanged(to status: LinearConnectionStatus) {
+  private func linearConnectionChanged(to status: LinearConnectionStatus, of project: OpenProject) {
     // The account's answers of the last minute are about the old connection.
     AccountLinearCache.shared.reset()
+    guard isSameAccountProject(project) else {
+      // Another project opened meanwhile, and this answer is not about it.
+      Task { await refreshLinearConnection() }
+      return
+    }
     linearConnectionStatus = status
     Task { await refreshLinearWorkspaceTeamKeys(force: true) }
   }
@@ -16277,12 +16284,13 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     // Fail here instead of a request that the computer refuses: for a time,
     // computers took no key from a phone. One that sends no policy still passes.
     try requireInvokableRemoteAction("cto.setLinearToken")
+    let project = openProject
     let status = try await sendDecodableCommand(
       action: "cto.setLinearToken",
       args: ["token": token],
       as: LinearConnectionStatus.self
     )
-    linearConnectionChanged(to: status)
+    linearConnectionChanged(to: status, of: project)
     return status
   }
 
@@ -16294,11 +16302,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     // The owner's own phone may (`controllerAllowed`), and only live: a late
     // disconnect could remove a newer connection. Older computers refuse it.
     try requireInvokableRemoteAction("cto.clearLinearToken")
+    let project = openProject
     let status = try await sendDecodableCommand(
       action: "cto.clearLinearToken",
       as: LinearConnectionStatus.self
     )
-    linearConnectionChanged(to: status)
+    linearConnectionChanged(to: status, of: project)
     return status
   }
 

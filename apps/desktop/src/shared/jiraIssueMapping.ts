@@ -54,7 +54,9 @@ export function buildJiraIssueJql(args: JiraListIssuesArgs): string {
   else if (state === "done") clauses.push("statusCategory = Done");
   if (args.assignee === "me") clauses.push("assignee = currentUser()");
   if (args.query?.trim()) clauses.push(`text ~ ${quoteJiraJqlValue(args.query.trim())}`);
-  return `${clauses.length ? clauses.join(" AND ") : "ORDER BY updated DESC"}${clauses.length ? " ORDER BY updated DESC" : ""}`;
+  // Jira refuses a search with no restriction (400, "Unbounded JQL queries are not allowed here").
+  if (!clauses.length) clauses.push("project IS NOT EMPTY");
+  return `${clauses.join(" AND ")} ORDER BY updated DESC`;
 }
 
 export function mapJiraUser(value: unknown): JiraUser | null {

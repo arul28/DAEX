@@ -1,10 +1,14 @@
+import OSLog
 import SwiftUI
+
+private let settingsJiraLog = Logger(subsystem: "com.ade.ios", category: "SettingsJira")
 
 /// Settings › Integrations › Jira: connects the open project to a Jira Cloud
 /// site, shows the account that it uses, and disconnects it. As for Linear, a
 /// computer makes the change: it checks the token with Jira and keeps it, and
 /// the phone never gets it back. With no computer, the page only shows what
-/// the account says (desktop `JiraSection.tsx`).
+/// the account says (desktop `JiraSection.tsx`). It closes when another project
+/// opens: its status and its buttons are about one project.
 struct SettingsJiraConnectionPage: View {
   /// So that a computer that comes or goes changes what the page offers.
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
@@ -17,7 +21,10 @@ struct SettingsJiraConnectionPage: View {
   private enum Change { case connect, disconnect }
   private enum Field { case site, email, token }
 
+  /// The project that the page opened on.
+  @State private var project = SyncMenuSafePublisher.shared.service.openProject
   @State private var status: SettingsJiraStatus?
+  @State private var reading = false
   @State private var readFailed = false
   @State private var change: Change?
   @State private var actionError: String?
@@ -56,8 +63,9 @@ struct SettingsJiraConnectionPage: View {
         if let problem = status.error {
           ADESettingsNotice(
             message: problem.message ?? "Jira doesn't accept the saved API token.",
-            actionTitle: "Check again", action: { Task { await load() } }
+            actionTitle: reading ? "Checking\u{2026}" : "Check again", action: { Task { await load() } }
           )
+          .disabled(reading || change != nil)
         }
         if !status.connected { form(again: status.error != nil) }
         if let actionError {
@@ -72,7 +80,8 @@ struct SettingsJiraConnectionPage: View {
       }
     }
     .scrollDismissesKeyboard(.interactively)
-    .task(id: syncService.computerCanChangeConnections) { await load() }
+    .task(id: [syncService.screenScope, "\(syncService.computerCanChangeConnections)"]) { await load() }
+    .closes(whenLeaving: project)
     .alert("Disconnect Jira?", isPresented: $confirmDisconnect) {
       Button("Disconnect Jira", role: .destructive) { Task { await disconnect() } }
       Button("Cancel", role: .cancel) {}
@@ -218,15 +227,19 @@ struct SettingsJiraConnectionPage: View {
   }
 
   private func load() async {
-    guard !isPreview, change == nil else { return }
+    guard !isPreview, change == nil, syncService.isSameAccountProject(project) else { return }
     turn += 1
     let mine = turn
+    reading = true
     readFailed = false
+    // A newer read or a change took over: it says when it ends.
+    defer { if turn == mine { reading = false } }
     do {
       let answer = try await syncService.jiraStatusOfOpenProject()
-      guard turn == mine else { return }
+      guard turn == mine, syncService.isSameAccountProject(project) else { return }
       show(answer)
     } catch {
+      settingsJiraLog.warning("Jira status read failed: \(error.localizedDescription, privacy: .public)")
       guard turn == mine else { return }
       // The last answer stays; only a page that never had one says so.
       readFailed = status == nil
@@ -256,21 +269,50 @@ struct SettingsJiraConnectionPage: View {
   }
 
   private func run(_ kind: Change, _ make: () async throws -> SettingsJiraStatus) async {
-    guard !isPreview, change == nil else { return }
+    guard !isPreview, change == nil, syncService.isSameAccountProject(project) else { return }
     change = kind
     actionError = nil
     // A read that still runs would put the old answer back.
     turn += 1
+    reading = false
     do {
-      show(try await make())
+      let answer = try await make()
       change = nil
+      guard syncService.isSameAccountProject(project) else { return }
+      show(answer)
       ADEHaptics.success()
     } catch {
+      settingsJiraLog.warning("Jira change failed: \(error.localizedDescription, privacy: .private)")
       change = nil
       actionError = jiraErrorSentence(error)
       ADEHaptics.warning()
       // A computer that answered too late can have done it.
       await load()
+      let done = kind == .connect ? status?.connected == true : status?.connected == false && status?.error == nil
+      if done {
+        actionError = nil
+        if kind == .connect { apiToken = "" }
+      }
+    }
+  }
+}
+
+extension View {
+  /// For a page about one project: closes it when another project opens, for
+  /// example from a link, so that nothing on it changes the other one.
+  func closes(whenLeaving project: SyncService.OpenProject) -> some View {
+    modifier(ClosesWithProject(project: project))
+  }
+}
+
+private struct ClosesWithProject: ViewModifier {
+  let project: SyncService.OpenProject
+  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  @Environment(\.dismiss) private var dismiss
+
+  func body(content: Content) -> some View {
+    content.onChange(of: syncPublishes.service.screenScope) {
+      if !syncPublishes.service.isSameAccountProject(project) { dismiss() }
     }
   }
 }

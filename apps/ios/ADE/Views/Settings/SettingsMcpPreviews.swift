@@ -5,6 +5,7 @@ import SwiftUI
 /// - `-adePreviewScreen settings-integrations-mcp`: Settings › Integrations with MCP servers
 /// - `-adePreviewScreen settings-integrations-offline`: the same with no computer; the account answers for Linear and Jira
 /// - `-adePreviewScreen settings-jira-connect` / `settings-jira-connected` / `settings-jira-broken`: the Jira page
+/// - `-adePreviewScreen settings-linear-unchecked`: the Linear page when nobody answered
 /// - `-adePreviewScreen settings-mcp-detail`: Unified MCP detail page (`sentry`, scoped to Mac Studio + DAEX Cloud)
 /// - `-adePreviewScreen settings-mcp-add`: Add MCP server sheet with `"Use it on"` computer tiles (DAEX Cloud unchecked)
 struct SettingsMcpPreviewHost: View {
@@ -12,6 +13,7 @@ struct SettingsMcpPreviewHost: View {
     case integrations
     case integrationsOffline
     case jira(SettingsJiraStatus)
+    case linear(LinearConnectionStatus)
     case detail
     case addSheet
   }
@@ -47,6 +49,10 @@ struct SettingsMcpPreviewHost: View {
     case .jira(let status):
       NavigationStack {
         SettingsJiraConnectionPage(status: status, isPreview: true)
+      }
+    case .linear(let status):
+      NavigationStack {
+        LinearConnectionScreen(store: LinearPaneStore(sync: syncService), previewStatus: status)
       }
     case .detail:
       NavigationStack {

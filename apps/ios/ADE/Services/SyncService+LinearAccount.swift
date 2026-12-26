@@ -179,8 +179,11 @@ extension SyncService {
     }
     do {
       return SettingsJiraStatus(connected: true, siteUrl: try await client.jiraSiteUrl(origin: origin))
-    } catch CloudServerClient.Failure.refused(let code, _, _) where code == "jira_not_connected" || code == "jira_site_unsupported" {
+    } catch CloudServerClient.Failure.refused("jira_not_connected", _, _) {
       return SettingsJiraStatus(connected: false)
+    } catch CloudServerClient.Failure.refused(let code, let message, _) where code == "jira_refused" || code == "jira_site_unsupported" {
+      // A connection is saved, but it does not work here: the server says why.
+      return SettingsJiraStatus(connected: false, error: .init(message: message))
     }
   }
 

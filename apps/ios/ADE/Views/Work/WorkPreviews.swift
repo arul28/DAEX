@@ -2386,6 +2386,7 @@ enum ADEPreviewScreen: String, CaseIterable {
   case settingsJiraConnect = "settings-jira-connect"
   case settingsJiraConnected = "settings-jira-connected"
   case settingsJiraBroken = "settings-jira-broken"
+  case settingsLinearUnchecked = "settings-linear-unchecked"
   case settingsMcpDetail = "settings-mcp-detail"
   case settingsMcpAdd = "settings-mcp-add"
   /// Settings › Integrations › App Store Connect: a connected key, and no key.
@@ -3087,6 +3088,8 @@ struct ADEPreviewScreenHost: View {
         connected: false, siteUrl: "https://acme.atlassian.net", email: "sam@example.com",
         error: .init(message: "Jira rejected the saved email or API token."), credentialStorage: .init(storage: "account")
       )))
+    case .settingsLinearUnchecked:
+      SettingsMcpPreviewHost(kind: .linear(LinearConnectionStatus(connected: false, checkFailed: true)))
     case .settingsMcpDetail:
       SettingsMcpPreviewHost(kind: .detail)
     case .settingsMcpAdd:
