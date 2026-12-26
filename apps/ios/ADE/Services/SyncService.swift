@@ -38385,6 +38385,12 @@ extension SyncService: ChatThreadTransport {
     return await AccountCloudStore.shared.savedProof(accountMachineKey: accountKey, chatId: key.sessionId, artifactId: artifactId, fresh: fresh, using: self)
   }
 
+  /// The same picture from the copy one of the chat's helpers saved, for a
+  /// proof this chat's own places don't have. On any machine the chat runs on.
+  func helperCloudChatProof(sessionId: String, artifactId: String) async -> CloudSavedChatProof? {
+    await AccountCloudStore.shared.helperSavedProof(chatId: chatThreadKey(for: sessionId)?.sessionId ?? sessionId, artifactId: artifactId, using: self)
+  }
+
   /// Wakes the chat's own computer (a saved video's "Wake to play").
   func wakeSavedCloudChatComputer(sessionId: String, reason: CloudWakeReason = .userButton) async {
     guard let key = chatThreadKey(for: sessionId), savedCloudChatAccountKey(forThreadKey: key) != nil else { return }
