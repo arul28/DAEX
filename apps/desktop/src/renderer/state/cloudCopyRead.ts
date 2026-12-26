@@ -2,11 +2,11 @@ import React from "react";
 import { adeCloudBinding } from "../../shared/adeCloud/binding";
 import { normalizeGitRemoteIdentity } from "../../shared/crossMachineHandoff";
 import { cloudLaneLifeAvailable } from "../components/cloudLane/cloudLaneActions";
-import { originUrlForBinding } from "../components/lanes/laneMachines";
 import { ipcErrorMessage } from "../lib/format";
 import { useAppStore } from "./appStore";
 import { useAdeCloudEnabled } from "./cloudAccess";
 import type { CopyRead } from "./everyCopyRead";
+import { useBindingOriginUrl } from "./repositoryScope";
 
 /**
  * DAEX Cloud's part of a list that `useEveryCopyRead` reads from every computer
@@ -18,8 +18,8 @@ import type { CopyRead } from "./everyCopyRead";
  */
 function useCloudCopyRead<T>(read: (origin: string) => Promise<T>): { cloud: CopyRead<T> | null; reload: () => void } {
   const enabled = useAdeCloudEnabled();
-  const binding = useAppStore((state) => state.projectBinding);
-  const origin = enabled && cloudLaneLifeAvailable() ? normalizeGitRemoteIdentity(originUrlForBinding(binding)) : null;
+  const originUrl = useBindingOriginUrl(useAppStore((state) => state.projectBinding));
+  const origin = enabled && cloudLaneLifeAvailable() ? normalizeGitRemoteIdentity(originUrl) : null;
   const [answer, setAnswer] = React.useState<{ origin: string; value: T | null; error: string | null } | null>(null);
   const seq = React.useRef(0);
   const readRef = React.useRef(read);
