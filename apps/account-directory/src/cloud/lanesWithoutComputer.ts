@@ -310,6 +310,8 @@ export async function routeLanesWithoutComputer(request: Request, path: string, 
   // A lane a computer still holds is not a lane without one: its saved work stays with it.
   const live = await env.DB.prepare("select 1 as n from cloud_computers where user_id = ? and lane_id = ? and deleted_at is null and mac_delete_after_save_at is null limit 1").bind(userId, laneId).first<{ n: number }>();
   if (live) return fail("lane_has_computer", "This lane has a computer on DAEX Cloud. Delete the lane instead.", 409);
+  // A computer whose delete is owed keeps its lane when the sweep closes it: not one that was forgotten here.
+  await env.DB.prepare("update cloud_computers set lane_keep_reason = null where user_id = ? and lane_id = ? and deleted_at is null and mac_delete_after_save_at is not null").bind(userId, laneId).run();
   // The lane is gone from ADE Cloud, so its saved work and its chats on every computer go with it
   // (all but what moved to the person's machine). First, and the record last: a delete that fails
   // part way keeps the record, so the same forget again finishes it (each delete finds only what is left).
